@@ -722,6 +722,33 @@ pub fn macos_read_screencapture_default(w : World, key : String) -> Option[Strin
   }
 }
 
+///|
+/// The screenshot folder and name the person set (`com.apple.screencapture`'s `location` and `name`, read as
+/// file-intent-watchers.ts reads them): `location` with a leading `~` made `home`, when it is a folder, else
+/// `fallback` (`~/Desktop`); `name` trimmed, as the prefix of a screenshot's name, when there is one.
+pub fn screenshot_folder(
+  location : Option[String],
+  name : Option[String],
+  home : String,
+  fallback : String,
+  is_dir : (String) -> Bool,
+) -> (String, Option[String]) {
+  let dir = match location {
+    Some(l) => {
+      let t = l.trim().to_string()
+      let p = if t == "~" || t.starts_with("~/") { home + t.slice(1, t.length()).to_string() } else { t }
+      let p = if p.length() > 1 && p.ends_with("/") { p.slice(0, p.length() - 1).to_string() } else { p }
+      if p.starts_with("/") && is_dir(p) { p } else { fallback }
+    }
+    None => fallback
+  }
+  let prefix = match name {
+    Some(n) if n.trim().to_string() != "" => Some(n.trim().to_string())
+    _ => None
+  }
+  (dir, prefix)
+}
+
 pub fn macos_spotlight_probe(w : World, home_directory : String, query : String) -> LaneFSpotlightResult {
   match macos_run_bounded_command(w, ["/usr/bin/mdfind", "-onlyin", home_directory, "-name", query], SPOTLIGHT_TIMEOUT_MS) {
     Some(stdout) => {
@@ -1131,10 +1158,26 @@ struct VerifiedLocalDoc {
   stat : LocalDocStat
 }
 
+///|
+/// What the document read takes of a pool entry (`Pick<HotFile, "path" | "lastSeenMs" | "openedAtMs" | "t0SeenMs">`):
+/// plain values, so it crosses to the worker that reads.
+#derive(Eq)
+pub struct LocalDocCandidate {
+  pub path : String
+  pub last_seen_ms : Int64
+  pub opened_at_ms : Option[Int64]
+  pub t0_seen_ms : Option[Int64]
+}
+
+///|
+pub fn local_doc_candidate(f : HotFile) -> LocalDocCandidate {
+  LocalDocCandidate::{ path: f.path, last_seen_ms: f.last_seen_ms, opened_at_ms: f.opened_at_ms, t0_seen_ms: f.t0_seen_ms }
+}
+
 /// Collects up to 2 authorized, non-sensitive, non-hardlinked, materialized local text/markdown/csv docs
 /// under user-consented roots, with TOCTOU verification and redaction.
 pub fn collect_authorized_local_docs(
-  files : Array[HotFile],
+  files : Array[LocalDocCandidate],
   roots : () -> Array[String],
   now_ms : Int64,
   aborted : () -> Bool,
@@ -1142,7 +1185,7 @@ pub fn collect_authorized_local_docs(
 ) -> Array[LocalDoc] {
   let consent = roots()
   // Sort descending by last_seen_ms
-  let sorted : Array[HotFile] = []
+  let sorted : Array[LocalDocCandidate] = []
   for f in files {
     sorted.push(f)
   }
@@ -1156,7 +1199,7 @@ pub fn collect_authorized_local_docs(
     sorted[j + 1] = key
   }
   let seen : Map[String, Bool] = Map::new()
-  let candidates : Array[HotFile] = []
+  let candidates : Array[LocalDocCandidate] = []
   for f in sorted {
     if candidates.length() >= 8 {
       break

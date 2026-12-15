@@ -1,0 +1,54 @@
+// A message that is only a generated UI, its read failed, as the bridge gives it to the app (#7796): one message, its
+// summary then the notice with Retry, never the message twice; Retry reads it once more, and read it is its card.
+
+import "comma_app_state"
+
+let DUF_PATH : String = "/v1/comma/groups/g_demo/conversations/r-demo/messages/m-ui/attachments/0"
+let DUF_ONLY_UI : String = "{\"message_id\":\"m-ui\",\"seq\":5,\"kind\":\"message\",\"actor_type\":\"agent\",\"created_at\":1720000000,\"content\":[{\"type\":\"dynamic_ui\",\"summary\":\"3 家酒店\",\"ui_ref\":\"ui_hotels\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10}}],\"agent_id\":\"ag_demo\"}"
+
+// (the messages of Home's chat that hold the widget: its summary or a card of it)
+fn duf_holders(msgs : Array[comma_app_state::Message]) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for m in msgs {
+    let mut holds = false
+    for p in m.parts {
+      match p {
+        comma_app_state::Part::Markdown(w) => if w == "3 家酒店" { holds = true }
+        comma_app_state::Part::Card(c) => if c.id() == "ui:m-ui:0" { holds = true }
+        _ => ()
+      }
+    }
+    if holds {
+      out.push(m)
+    }
+  }
+  out
+}
+
+test "Generated UI: a message that is only its generated UI, failed, is one message: its summary, then the notice with Retry; Retry reads it once more" {
+  let r = signed_in()
+  let m = r.b.model
+  debug_assert(r.app.host.stream_push(HOME_EVENTS, "data: {\"type\":\"snapshot\",\"messages\":[" + DUF_ONLY_UI + "]}\n\n"), "Home's chat is live")
+  r.app.settle()
+  debug_assert(sent(r, "LoadDynamicUi") == 1 && asked(r, "GET", DUF_PATH) == 1, "asked for once")
+  debug_assert(r.app.host.respond("GET", DUF_PATH, 404, "{\"error\":\"not_found\"}"), "its read failed")
+  r.app.settle()
+  let held = duf_holders(m.chat.get())
+  debug_assert(held.length() == 1, "one message holds it (old behavior: its summary and its notice each a message): \{held.length()}")
+  let ids : Array[String] = []
+  for x in m.chat.get() {
+    debug_assert(!ids.contains(x.id), "no message twice: " + x.id)
+    ids.push(x.id)
+  }
+  let failed = comma_app_state::Card::UiFailed("ui:m-ui:0", "load")
+  debug_assert(held[0].parts == [comma_app_state::Part::Markdown("3 家酒店"), comma_app_state::Part::Card(failed)], "its summary, then the notice")
+  r.b.act(comma_app_state::AppAction::CardSubmit(failed))
+  debug_assert(sent(r, "LoadDynamicUi") == 2 && asked(r, "GET", DUF_PATH) == 2, "Retry reads it once more: \{sent(r, "LoadDynamicUi")} \{asked(r, "GET", DUF_PATH)}")
+  debug_assert(r.app.host.respond("GET", DUF_PATH, 200, DEMO_HOTELS), "read")
+  r.app.settle()
+  match model_card(m.chat.get(), "ui:m-ui:0") {
+    Some(comma_app_state::Card::Options(_, _, items)) => debug_assert(items.length() == 2, "its card")
+    _ => debug_assert(false, "read, the widget is its card")
+  }
+  debug_assert(model_card(m.chat.get(), "ui:m-ui:0") != Some(failed) && duf_holders(m.chat.get()).length() == 1, "the notice gone, still one message")
+}

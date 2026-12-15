@@ -119,7 +119,7 @@ test("TestWindowsGetAppStateReadsTheAppsWindowWithItsScreenshot", async () => {
     window_id: 131594,
     tree_format: "both",
     include_screenshot: true,
-    max_image_dimension: 1568,
+    max_image_dimension: 1536,
   });
 });
 

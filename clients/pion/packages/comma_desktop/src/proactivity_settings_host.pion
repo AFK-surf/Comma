@@ -2,7 +2,7 @@
 // AppSettingsRoute.tsx's `proactivity.*` calls and proactivity-service.ts `#snapshot`). What the page shows of the
 // sensor is said to the model whole (`SettingsAction::ProactivityLoaded`) whenever it changes; what the page asks
 // (`SettingsCmd::Proactivity`) is done here: the folder and app pickers (answers kept in this device's preferences),
-// a mute ended, the system's settings opened, the sample suggestion shown on the desktop, a ready draft opened, and
+// the system's settings opened, the sample suggestion shown on the desktop, a ready draft opened, and
 // the default coding tool and folder of a Task run here.
 
 import "comma_app_state"
@@ -59,11 +59,7 @@ pub fn ProactivityHost::settings_runtime(self : ProactivityHost) -> comma_app_st
   if !self.service.supported {
     return comma_app_state::proactivity_runtime_none
   }
-  let now = (self.now_ms)()
-  let muted : Array[comma_app_state::ProactivityMutedApp] = []
-  for m in self.service.governance.muted_apps(now) {
-    muted.push(comma_app_state::ProactivityMutedApp::{ bundle_id: m.bundle_id, app_name: m.app_name, muted_until_ms: m.muted_until_ms })
-  }
+  let now = (self.wall_ms)()
   let paste : Array[String] = []
   for a in self.paste_adapters {
     if a.verified && !paste.contains(a.app_name) {
@@ -85,13 +81,14 @@ pub fn ProactivityHost::settings_runtime(self : ProactivityHost) -> comma_app_st
     paused_by_user: self.service.cfg.paused,
     shown_today: shown,
     daily_show_limit: limit,
-    muted: muted.to_imm(),
     paste_apps: paste.to_imm(),
     app_names: names.to_imm(),
     pausing: false,
     picking: self.settings_picking,
     local_cli: self.local_cli_view(),
     drafts: if self.drafts_ws != "" && self.drafts_ws == self.service.cfg.workspace_id { self.ready_drafts.to_imm() } else { [].to_imm() },
+    // (the live trigger diagnostics, #7536: `#snapshot`'s `diagnostics`)
+    diagnostics: self.diagnostics(),
   }
 }
 
@@ -187,15 +184,6 @@ fn ProactivityHost::save_local_choice(self : ProactivityHost, runtime : String, 
 }
 
 ///|
-/// An app's mute ended now (`unmuteApp`), kept.
-pub fn ProactivityHost::unmute_app(self : ProactivityHost, bundle_id : String) -> Unit {
-  let now = (self.now_ms)()
-  if self.service.governance.unmute(bundle_id) {
-    self.apply_service_effects([ProactivityEffect::PersistGovernance(self.service.governance.persisted(now))])
-  }
-}
-
-///|
 /// Does what Settings › Proactive suggestions asked of this Mac (`desk` reads an app picked).
 pub fn ProactivityHost::settings_cmd(self : ProactivityHost, cmd : comma_app_state::ProactivityCmd, bridge : comma_bridge::Bridge, desk : Option[DeskHost]) -> Unit {
   if !self.service.supported {
@@ -227,7 +215,6 @@ pub fn ProactivityHost::settings_cmd(self : ProactivityHost, cmd : comma_app_sta
           _ => ()
         }
       })
-    comma_app_state::ProactivityCmd::Unmute(bid) => self.unmute_app(bid)
     // (trigger the helper's Accessibility prompt off the render thread, falling back to the Accessibility pane)
     comma_app_state::ProactivityCmd::RequestAccessibility => self.request_accessibility()
     comma_app_state::ProactivityCmd::TryOnDesktop(kind) => { let _ = self.preview_file_card(if kind == "image" { "image" } else { "file" }, None) }

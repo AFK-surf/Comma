@@ -82,7 +82,7 @@ defmodule SalixVoice.CallActorTest do
         audio_format: :pcmu_8k,
         key_id: "key_1",
         key_name: "Desk phone",
-        principal: "api_key:key_1:usr_creator",
+        principal: "api_key|key_1|comma_user|usr_creator",
         display_name: "Ada"
       },
       overrides
@@ -642,7 +642,10 @@ defmodule SalixVoice.CallActorTest do
       await_end(call, :caller_hangup)
 
       # The group's words are not handed to the Router as its own conversation.
-      settle_receive({:ingress, _, content, %{"event_type" => "voice.call_ended"}, _, _})
+      settle_receive({:ingress, _, content, metadata, _, _})
+      assert metadata["event_type"] == "voice.call_ended"
+      assert metadata["voice_carrier"] == "signal"
+      assert metadata["voice_caller_kind"] == "signal_group"
       refute content =~ "What was said"
     end
   end
@@ -692,7 +695,7 @@ defmodule SalixVoice.CallActorTest do
   end
 
   test "a delegation becomes Router provider input with the caller's words up to its offset" do
-    {_call, info, model} = live_call()
+    {call, info, model} = live_call()
 
     Fake.emit(model, {:output_transcript, "Hello, how can I help? ", true})
     Fake.emit(model, {:output_transcript, "Tell me more.", true})
@@ -725,19 +728,40 @@ defmodule SalixVoice.CallActorTest do
              "event_type" => "voice.delegation",
              "event_id" => "dlg_1",
              "source_actor_type" => "provider_system",
+             "voice_carrier" => "websocket",
+             "voice_caller_kind" => "api_key",
              "api_key_id" => "key_1",
              "api_key_name" => "Desk phone",
-             "api_key_principal" => "api_key:key_1:usr_creator",
+             "api_key_principal" => "api_key|key_1|comma_user|usr_creator",
              "source_sent_at_ms" => sent_at
            } = metadata
 
     assert chat_id == info.call_id
     assert is_integer(sent_at)
 
+    assert {:ok, "usr_creator"} =
+             SalixStore.VoiceDevicePolicy.authorize_origins(%{
+               trusted_origins: [%{"provider" => "voice", "provider_context" => metadata}]
+             })
+
     # The next delegation carries only the words after the previous one.
     Fake.emit(model, {:delegation, "dlg_2", 4_000})
     settle_receive({:ingress, _, _content, _, _, opts})
     assert opts[:trusted_source_text] == "Also book"
+
+    # Call-end metadata carries the same carrier/caller/principal facts.
+    SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
+    await_end(call, :caller_hangup)
+    settle_receive({:ingress, _, _, end_metadata, _, _})
+    assert end_metadata["event_type"] == "voice.call_ended"
+    assert end_metadata["voice_carrier"] == "websocket"
+    assert end_metadata["voice_caller_kind"] == "api_key"
+    assert end_metadata["api_key_principal"] == "api_key|key_1|comma_user|usr_creator"
+
+    assert {:ok, "usr_creator"} =
+             SalixStore.VoiceDevicePolicy.authorize_origins(%{
+               trusted_origins: [%{"provider" => "voice", "provider_context" => end_metadata}]
+             })
   end
 
   test "voice.say speaks through commentary in chunks and answers the oldest delegation" do
@@ -806,6 +830,145 @@ defmodule SalixVoice.CallActorTest do
 
     assert {:error, {:bad_request, _}} = provider(call, :transfer, info, %{"text" => "hi"})
     refute_received {:fake_model, ^model, {:append, _, _, _}}
+  end
+
+  describe "voice.present_file" do
+    defp present(call, info, device_id, extra \\ %{}) do
+      provider(
+        call,
+        :present_file,
+        info,
+        Map.merge(
+          %{
+            "device_id" => device_id,
+            "path" => "/Users/lin/Desktop/a.zip",
+            "caller_user_id" => "usr_creator"
+          },
+          extra
+        )
+      )
+    end
+
+    test "the desktop that holds the file gets call.file cards; the Router learns the device" do
+      {call, info, model} = live_call(%{local_device_id: "dev_mac"})
+
+      assert {:ok, %{"ok" => true, "presented" => "desktop_card", "delivery_id" => "vf_1"}} =
+               present(call, info, "dev_mac", %{"label" => "a.zip"})
+
+      settle_receive(
+        {:voice_call, :file,
+         %{id: "vf_1", device_id: "dev_mac", path: "/Users/lin/Desktop/a.zip", label: "a.zip"}}
+      )
+
+      assert {:ok, %{"delivery_id" => "vf_2"}} = present(call, info, "dev_mac")
+      settle_receive({:voice_call, :file, %{id: "vf_2"} = file})
+      assert file.label == nil
+
+      emit(model, call, {:delegation, "dlg_1", 500})
+      settle_receive({:ingress, _, _, %{"voice_local_device_id" => "dev_mac"}, _, _})
+    end
+
+    test "a call on another device never gets call.file: phone, remote screen, another Mac" do
+      # An iOS call, plain and viewing the Mac's screen in Quick CUA.
+      {call, info, _model} = live_call()
+
+      assert {:ok, %{"ok" => false, "presented" => "different_device", "message" => message}} =
+               present(call, info, "dev_mac")
+
+      assert message =~ "env.copy"
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "dev_mac"},
+         SystemsRuntime.Proc.self()}
+      )
+
+      settle_receive({:voice_call, :call_mode, :cua, "dev_mac"})
+      assert {:ok, %{"presented" => "different_device"}} = present(call, info, "dev_mac")
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
+      await_end(call, :caller_hangup)
+
+      # Mac B asks for a file of Mac A.
+      {call, info, _model} = live_call(%{local_device_id: "dev_b"})
+      assert {:ok, %{"presented" => "different_device"}} = present(call, info, "dev_a")
+      refute_received {:voice_call, :file, _}
+    end
+
+    test "only the call's own authenticated Comma app user may present a file" do
+      {call, info, _model} = live_call(%{local_device_id: "dev_mac"})
+
+      for user <- ["usr_other", nil, ""] do
+        assert {:error, :voice_device_access_denied} =
+                 present(call, info, "dev_mac", %{"caller_user_id" => user})
+      end
+
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :normal})
+      await_end(call, :caller_hangup)
+
+      {call, info, _model} = live_call(%{local_device_id: "dev_mac", principal: nil})
+      assert {:error, :voice_device_access_denied} = present(call, info, "dev_mac")
+      refute_received {:voice_call, :file, _}
+    end
+
+    test "a resume replays the newest 8 cards only to the device that holds them" do
+      {call, info, _model} = live_call(%{local_device_id: "dev_mac"})
+      opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+      for _ <- 1..9, do: {:ok, %{"ok" => true}} = present(call, info, "dev_mac")
+
+      assert_files = fn range ->
+        for n <- range do
+          id = "vf_#{n}"
+          settle_receive({:voice_call, :file, %{id: ^id}})
+        end
+      end
+
+      assert_files.(1..9)
+
+      # A resume without local_device_id keeps the call's device.
+      assert {:ok, ^call, _} =
+               SalixVoice.resume(info.resume_token, SystemsRuntime.Proc.self(), opts)
+
+      assert_files.(2..9)
+      refute_received {:voice_call, :file, _}
+
+      assert {:ok, ^call, _} =
+               SalixVoice.resume(
+                 info.resume_token,
+                 SystemsRuntime.Proc.self(),
+                 Keyword.put(opts, :local_device_id, "dev_other")
+               )
+
+      _ = :sys.get_state(call, :infinity)
+      refute_received {:voice_call, :file, _}
+      assert {:ok, %{"presented" => "different_device"}} = present(call, info, "dev_mac")
+    end
+
+    test "a call moved A -> B -> A replays only the cards of the device it is on" do
+      {call, info, _model} = live_call(%{local_device_id: "dev_a"})
+      opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+
+      resume =
+        &SalixVoice.resume(
+          info.resume_token,
+          SystemsRuntime.Proc.self(),
+          Keyword.put(opts, :local_device_id, &1)
+        )
+
+      assert {:ok, %{"delivery_id" => "vf_1"}} = present(call, info, "dev_a")
+      settle_receive({:voice_call, :file, %{id: "vf_1"}})
+
+      assert {:ok, ^call, _} = resume.("dev_b")
+      assert {:ok, %{"delivery_id" => "vf_2"}} = present(call, info, "dev_b")
+      settle_receive({:voice_call, :file, %{id: "vf_2", device_id: "dev_b"}})
+      assert {:ok, ^call, _} = resume.("dev_b")
+      settle_receive({:voice_call, :file, %{id: "vf_2"}})
+      refute_received {:voice_call, :file, _}
+
+      assert {:ok, ^call, _} = resume.("dev_a")
+      settle_receive({:voice_call, :file, %{id: "vf_1", device_id: "dev_a"}})
+      _ = :sys.get_state(call, :infinity)
+      refute_received {:voice_call, :file, _}
+    end
   end
 
   test "an unanswered delegation gets one thinking update and one spoken apology" do
@@ -1036,6 +1199,112 @@ defmodule SalixVoice.CallActorTest do
     )
   end
 
+  test "a call.command's client_request_id is on every update of its delegation, a resume's replay too" do
+    enable_router_persona()
+    {call, info, _model} = live_call()
+    opts = [group_id: info.group_id, key_id: "key_1", audio_format: :pcmu_8k]
+    socket = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.Proc.send(
+      call,
+      {:voice_carrier, :call_command,
+       %{text: "open calendar", device_id: "dev_mac", client_request_id: "req_a"}, socket}
+    )
+
+    # The person's words are not said back on a named request.
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "cmd_1", status: "started", summary: nil, client_request_id: "req_a"}}
+    )
+
+    # One without an id carries none.
+    SystemsRuntime.Proc.send(
+      call,
+      {:voice_carrier, :call_command, %{text: "open mail", device_id: "dev_mac"}, socket}
+    )
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "cmd_2", status: "started", client_request_id: nil}}
+    )
+
+    parent = SystemsRuntime.Proc.self()
+
+    new_socket =
+      SystemsRuntime.Proc.spawn(fn ->
+        Stream.repeatedly(fn ->
+          receive(do: (message -> SystemsRuntime.Proc.send(parent, {:new_socket, message})))
+        end)
+        |> Stream.run()
+      end)
+
+    on_exit(fn -> SystemsRuntime.Proc.exit(new_socket, :kill) end)
+    assert {:ok, ^call, _} = SalixVoice.resume(info.resume_token, new_socket, opts)
+
+    settle_receive(
+      {:new_socket,
+       {:voice_call, :delegation,
+        %{delegation_id: "cmd_1", status: "started", client_request_id: "req_a"}}}
+    )
+  end
+
+  test "a named request handed to a Task reaches the client with the Task from its start to its result" do
+    enable_router_persona()
+    {call, info, _model} = live_call()
+    socket = SystemsRuntime.Proc.self()
+
+    SystemsRuntime.Proc.send(
+      call,
+      {:voice_carrier, :call_command,
+       %{text: "reply to Lin about Friday", device_id: "dev_mac", client_request_id: "req_a"},
+       socket}
+    )
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "cmd_1", status: "started", summary: nil, client_request_id: "req_a"}}
+    )
+
+    # The Router confirms the Task it started: the request is the Task's, and the client gets its id and title.
+    assert {:ok, %{"delegation_id" => "cmd_1"}} =
+             provider(call, :say, info, %{
+               "text" => "On it.",
+               "delegation_id" => "cmd_1",
+               "task_id" => "tsk_1",
+               "task_title" => "Lin · Friday dinner"
+             })
+
+    task = %{task_id: "tsk_1", task_title: "Lin · Friday dinner", client_request_id: "req_a"}
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "cmd_1", status: "progress", summary: "On it."} = update}
+    )
+
+    assert Map.take(update, Map.keys(task)) == task
+
+    # Its steps keep the Task.
+    assert {:ok, _} =
+             provider(call, :note, info, %{"text" => "Writing.", "delegation_id" => "cmd_1"})
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "cmd_1", status: "progress", summary: "Writing."} = update}
+    )
+
+    assert Map.take(update, Map.keys(task)) == task
+
+    # The result names the Task: the request is done, with it.
+    assert {:ok, _} = provider(call, :say, info, %{"text" => "Sent.", "task_id" => "tsk_1"})
+
+    settle_receive(
+      {:voice_call, :delegation,
+       %{delegation_id: "cmd_1", status: "done", summary: "Sent."} = update}
+    )
+
+    assert Map.take(update, Map.keys(task)) == task
+  end
+
   test "requests handed to one Worker Task stay open until the Task reports, then all are done" do
     handler = attach_telemetry()
     {call, info, model} = live_call()
@@ -1260,6 +1529,8 @@ defmodule SalixVoice.CallActorTest do
     settle_receive({:ingress, _, _, metadata, _, _})
     assert metadata["source_actor_type"] == "provider_user"
     assert metadata["from_user_id"] == "+15551234567"
+    assert metadata["voice_carrier"] == "twilio"
+    assert metadata["voice_caller_kind"] == "e164"
     refute Map.has_key?(metadata, "api_key_principal")
 
     assert {:ok, %{"ending" => true}} =
@@ -1933,6 +2204,1433 @@ defmodule SalixVoice.CallActorTest do
     SystemsRuntime.put_env(:salix_voice, :test_s3_list_mode, :fail)
     assert {:error, :s3_unavailable} = SalixVoice.MeteringSpool.drain_once()
     assert_received {:spool_telemetry, [:salix_voice, :metering, :spool_list_failed]}
+  end
+
+  describe "visual CUA fast lane (call.mode and call.command)" do
+    defp enable_router_persona do
+      SystemsRuntime.put_env(:salix_voice, :test_preferences, %{
+        "voice" => nil,
+        "custom_voice" => nil,
+        "router_calls" => true
+      })
+
+      SystemsRuntime.put_env(
+        :salix_voice,
+        :test_persona,
+        {:ok,
+         %{
+           name: "Dot",
+           agent_id: "agt_dot",
+           tenant_id: "ten_1",
+           persona: "",
+           notes: "",
+           sections: [],
+           input: []
+         }}
+      )
+
+      on_exit(fn ->
+        SystemsRuntime.delete_env(:salix_voice, :test_preferences)
+        SystemsRuntime.delete_env(:salix_voice, :test_persona)
+      end)
+    end
+
+    test "call.mode updates mode, appends model instructions with nil delegation_id, dedupes, replays on resume, and ignores stale/non-ws" do
+      enable_router_persona()
+      {call, info, model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :call_mode, :cua, "dev_mac"})
+      settle_receive({:fake_model, ^model, {:append, :instructions, nil, mode_instr}})
+      refute mode_instr =~ "dev_mac"
+
+      # Duplicate mode + device_id is a no-op.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "dev_mac"}, socket}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+      settle_refute_receive({:voice_call, :call_mode, :cua, "dev_mac"}, 30)
+
+      # Explicit invalid device_id is rejected and does not overwrite or fallback.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "bad id;rm"}, socket}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+      settle_refute_receive({:voice_call, :call_mode, :cua, _}, 30)
+
+      # Stale socket cannot change mode.
+      stale = SystemsRuntime.Proc.spawn(fn -> SystemsClock.sleep(:infinity) end)
+      on_exit(fn -> SystemsRuntime.Proc.exit(stale, :kill) end)
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :voice, device_id: nil}, stale}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+      settle_refute_receive({:voice_call, :call_mode, :voice, _}, 50)
+
+      # Reconnect replays active CUA mode to the resumed socket.
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, socket})
+      _ = :sys.get_state(call, :infinity)
+
+      assert {:ok, ^call, _} =
+               SalixVoice.resume(info.resume_token, socket,
+                 group_id: info.group_id,
+                 key_id: "key_1",
+                 audio_format: :pcmu_8k
+               )
+
+      settle_receive({:voice_call, :call_mode, :cua, "dev_mac"})
+
+      # Switching back to voice clears device_id and appends mode instruction with nil delegation_id.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :voice, device_id: nil}, socket}
+      )
+
+      settle_receive({:voice_call, :call_mode, :voice, nil})
+      settle_receive({:fake_model, ^model, {:append, :instructions, nil, _}})
+
+      # Resuming in voice mode also replays authoritative :voice mode.
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, socket})
+      _ = :sys.get_state(call, :infinity)
+
+      assert {:ok, ^call, _} =
+               SalixVoice.resume(info.resume_token, socket,
+                 group_id: info.group_id,
+                 key_id: "key_1",
+                 audio_format: :pcmu_8k
+               )
+
+      settle_receive({:voice_call, :call_mode, :voice, nil})
+
+      # Non-websocket (Twilio) carrier ignores call.mode and call.command.
+      {twilio_call, _tinfo, _tmodel} =
+        live_call(%{
+          carrier: :twilio,
+          carrier_call_id: "CA_cua_ignore",
+          caller: %{"kind" => "e164", "value" => "+15551234567"},
+          key_id: nil
+        })
+
+      SystemsRuntime.Proc.send(
+        twilio_call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "dev_mac"}, socket}
+      )
+
+      SystemsRuntime.Proc.send(
+        twilio_call,
+        {:voice_carrier, :call_command, %{text: "open safari", device_id: "dev_mac"}, socket}
+      )
+
+      _ = :sys.get_state(twilio_call, :infinity)
+      settle_refute_receive({:voice_call, :call_mode, :cua, _}, 50)
+      settle_refute_receive({:ingress, _, _, %{"message_id" => "cmd_1"}, _, _}, 50)
+    end
+
+    test "call.mode before model start syncs on :started, and early call.command hangup still emits call_ended" do
+      enable_router_persona()
+      {call, _info, model} = live_call(%{}, start_model: false)
+      socket = SystemsRuntime.Proc.self()
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :call_mode, :cua, "dev_mac"})
+      settle_refute_receive({:fake_model, ^model, {:append, :instructions, _, _}}, 30)
+
+      emit(model, call, {:started, "sess_cua_sync"})
+      settle_receive({:fake_model, ^model, {:append, :commentary, nil, _greeting}})
+      settle_receive({:fake_model, ^model, {:append, :instructions, nil, _cua_instr}})
+
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :caller_hangup, socket})
+      await_down(call)
+
+      # Admitted call.command before greeting still sends voice.call_ended on hangup.
+      {early_call, early_info, _early_model} = live_call(%{}, start_model: false)
+
+      SystemsRuntime.Proc.send(
+        early_call,
+        {:voice_carrier, :call_command, %{text: "find budget.pdf", device_id: "dev_mac"}, socket}
+      )
+
+      early_group = early_info.group_id
+
+      settle_receive(
+        {:ingress, ^early_group, _,
+         %{"event_type" => "voice.delegation", "message_id" => "cmd_1"}, _, _}
+      )
+
+      SystemsRuntime.Proc.send(early_call, {:voice_carrier, :hangup, :caller_hangup, socket})
+      await_down(early_call)
+      settle_receive({:ingress, ^early_group, _, %{"event_type" => "voice.call_ended"}, _, _})
+    end
+
+    test "early call.command after identity (before profile_done and model :started) holds voice.say until :started" do
+      put_timer(:progress_thinking_ms, 20)
+      enable_router_persona()
+
+      SystemsRuntime.put_env(:salix_voice, :test_persona_identity, %{
+        name: "Dot",
+        agent_id: "agt_dot",
+        tenant_id: "ten_1"
+      })
+
+      SystemsRuntime.put_env(:salix_voice, :test_persona_sleep_ms, 120)
+
+      on_exit(fn ->
+        SystemsRuntime.delete_env(:salix_voice, :test_persona_identity)
+        SystemsRuntime.delete_env(:salix_voice, :test_persona_sleep_ms)
+      end)
+
+      {:ok, %{call_id: call_id}} = admit(%{})
+      socket = SystemsRuntime.Proc.self()
+      {:ok, call, info} = SalixVoice.attach(call_id, socket)
+      watch(call)
+
+      # Router identity may arrive right before or after attach.
+      unless info.router_call, do: settle_receive({:voice_call, :identity, "Dot", true})
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "open calendar", device_id: "dev_mac"}, socket}
+      )
+
+      group_id = info.group_id
+
+      settle_receive(
+        {:ingress, ^group_id, _, %{"event_type" => "voice.delegation", "message_id" => "cmd_1"},
+         _, _}
+      )
+
+      # Thinking progress timer fires before model :started, and Router answers with voice.say.
+      SystemsClock.sleep(30)
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "Calendar opened.",
+                 "delegation_id" => "cmd_1"
+               })
+
+      # Model starts after profile finishes, but has not emitted :started yet: zero appends sent.
+      settle_receive({:fake_model, model, {:started, _opts}})
+      settle_refute_receive({:fake_model, ^model, {:append, _, _, _}}, 30)
+
+      # Once model reports :started, greeting and held voice.say are sent in order with nil delegation_id.
+      emit(model, call, {:started, "sess_early_cmd"})
+      settle_receive({:fake_model, ^model, {:append, :commentary, nil, _greeting}})
+      settle_receive({:fake_model, ^model, {:append, :commentary, nil, "Calendar opened."}})
+    end
+
+    test "early voice.hang_up farewell is held until model :started and sent with nil delegation_id" do
+      enable_router_persona()
+      {call, info, model} = live_call(%{}, start_model: false)
+      socket = SystemsRuntime.Proc.self()
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "end now", device_id: "dev_mac"}, socket}
+      )
+
+      group_id = info.group_id
+
+      settle_receive(
+        {:ingress, ^group_id, _, %{"event_type" => "voice.delegation", "message_id" => "cmd_1"},
+         _, _}
+      )
+
+      assert {:ok, %{"ending" => true}} =
+               provider(call, :hang_up, info, %{
+                 "text" => "See you soon.",
+                 "delegation_id" => "cmd_1"
+               })
+
+      # Before model :started, no append is sent.
+      settle_refute_receive({:fake_model, ^model, {:append, _, _, _}}, 30)
+
+      # On model :started, held farewell is flushed with delegation_id: nil.
+      emit(model, call, {:started, "sess_early_hangup"})
+      settle_receive({:fake_model, ^model, {:append, :commentary, nil, "See you soon."}})
+    end
+
+    test "inflight local command cap counts :task delegations, releases on :done, and rate limit persists across resume" do
+      enable_router_persona()
+      {call, info, _model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      # 8 commands handed off to :task still occupy all 8 inflight slots.
+      for idx <- 1..8 do
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :call_command, %{text: "task #{idx}", device_id: "dev_mac"}, socket}
+        )
+
+        id = "cmd_#{idx}"
+        settle_receive({:voice_call, :delegation, %{delegation_id: ^id, status: "started"}})
+
+        assert {:ok, _} =
+                 provider(call, :say, info, %{
+                   "text" => "Started #{idx}",
+                   "delegation_id" => id,
+                   "task_id" => "tsk_#{idx}",
+                   "task_title" => "Task #{idx}"
+                 })
+      end
+
+      # 9th command is rejected while all 8 are in :task.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 9", device_id: "dev_mac"}, socket}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+      settle_refute_receive({:voice_call, :delegation, %{delegation_id: "cmd_9", status: _}}, 30)
+
+      # Finishing task 1 frees one inflight slot so cmd_9 succeeds.
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Finished 1", "task_id" => "tsk_1"})
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}})
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 9", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_9", status: "started"}})
+
+      # Finish task 2 and disconnect/resume: rate limit (10 per 10s) persists across resume.
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Finished 2", "task_id" => "tsk_2"})
+
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, socket})
+      _ = :sys.get_state(call, :infinity)
+
+      assert {:ok, ^call, _} =
+               SalixVoice.resume(info.resume_token, socket,
+                 group_id: info.group_id,
+                 key_id: "key_1",
+                 audio_format: :pcmu_8k
+               )
+
+      # 10th command within window succeeds, 11th is rate-limited even with a free inflight slot.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 10", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_10", status: "started"}})
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Finished 3", "task_id" => "tsk_3"})
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 11", device_id: "dev_mac"}, socket}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+      settle_refute_receive({:voice_call, :delegation, %{delegation_id: "cmd_11", status: _}}, 30)
+    end
+
+    test "a text-only call runs Router commands with no voice model, speech, Home ending or metered time" do
+      enable_router_persona()
+
+      # Even with Router phone calls turned off for the Group, the desktop channel is the Router's.
+      SystemsRuntime.put_env(:salix_voice, :test_preferences, %{
+        "voice" => nil,
+        "custom_voice" => nil,
+        "router_calls" => false
+      })
+
+      {:ok, %{call_id: call_id}} = admit(%{audio_format: :pcm16_24k, text_only?: true})
+      {:ok, call, info} = SalixVoice.attach(call_id, SystemsRuntime.Proc.self())
+      watch(call)
+      socket = SystemsRuntime.Proc.self()
+      assert info.text_only? == true
+      assert settle_until(fn -> :sys.get_state(call, :infinity).router_call? end)
+
+      # Compatibility silence from an older client goes nowhere.
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :audio, :binary.copy(<<0>>, 960)})
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "open mail", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "started"}})
+
+      settle_receive(
+        {:ingress, _, content, %{"event_type" => "voice.delegation"} = metadata, _, _}
+      )
+
+      assert metadata["voice_text_only"] == true
+      assert content =~ "open mail"
+
+      # The Router cannot hang the person's channel up; it stays open.
+      assert {:error, {:bad_request, _}} = provider(call, :hang_up, info, %{})
+      assert :sys.get_state(call, :infinity).phase == :live
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Mail is open.", "delegation_id" => "cmd_1"})
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "done", summary: "Mail is open."}}
+      )
+
+      # Minutes attached still meter no model or carrier time.
+      state = :sys.get_state(call, :infinity)
+      later = state.started_mono + System.convert_time_unit(300, :second, :native)
+
+      assert [
+               %{component: :model_seconds, quantity: 0},
+               %{component: :carrier_seconds, quantity: 0}
+             ] = SalixVoice.CallActor.metering_attrs(%{state | ended_mono: later}).components
+
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :caller_hangup, socket})
+      await_end(call, :caller_hangup)
+
+      # Nothing to charge.
+      refute_received {:metered, _}
+      refute_received {:fake_model, _, {:started, _}}
+      settle_refute_receive({:ingress, _, _, %{"event_type" => "voice.call_ended"}, _, _}, 50)
+    end
+
+    test "a text-only call needs neither the voice model key nor voice-seconds admission" do
+      {:ok, _} = Settings.update(%{"clear_secrets" => ["openai_api_key"]})
+
+      SystemsRuntime.put_env(
+        :salix_voice,
+        :test_admission,
+        {:error,
+         {:billing_unavailable,
+          struct!(BillingCore.FeeControl.Decision,
+            allowed?: false,
+            reason: "insufficient_credits"
+          )}}
+      )
+
+      on_exit(fn -> SystemsRuntime.put_env(:salix_voice, :test_admission, :ok) end)
+
+      assert {:error, :not_configured} = admit(%{})
+      assert {:ok, %{call_id: call_id}} = admit(%{text_only?: true})
+      assert SystemsRuntime.Proc.is_process(SalixVoice.whereis(call_id))
+      settle_refute_receive({:fake_model, _, {:started, _}}, 20)
+    end
+
+    test "the Router's implicit word for a pruned command reaches no delegation of its Task" do
+      enable_router_persona()
+      {call, info, _model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 1", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "started"}})
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "Started",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "tsk_T"
+               })
+
+      # cmd_1 was answered and then pruned from the call's delegations.
+      :sys.replace_state(call, fn state ->
+        %{state | delegations: Map.delete(state.delegations, "cmd_1")}
+      end)
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 2", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_2", status: "started"}})
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "B started",
+                 "delegation_id" => "cmd_2",
+                 "task_id" => "tsk_T"
+               })
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "A late",
+                 "delegation_id" => "cmd_1",
+                 "delegation_implicit" => true,
+                 "task_id" => "tsk_T"
+               })
+
+      assert :sys.get_state(call, :infinity).delegations["cmd_2"].status == :task
+
+      # Named explicitly, an unknown id is still refused.
+      assert {:error, {:bad_request, "unknown delegation_id"}} =
+               provider(call, :say, info, %{"text" => "A late", "delegation_id" => "cmd_1"})
+    end
+
+    test "call.task_cancelled frees the inflight places of the cancelled commands, also before a Task is confirmed" do
+      enable_router_persona()
+      {call, info, _model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+      stale = SystemsRuntime.Proc.spawn(fn -> SystemsClock.sleep(:infinity) end)
+      on_exit(fn -> SystemsRuntime.Proc.exit(stale, :kill) end)
+
+      inflight = fn ->
+        call
+        |> :sys.get_state(:infinity)
+        |> Map.fetch!(:delegations)
+        |> Enum.count(fn {_id, d} -> d[:local?] == true and d.status in [:pending, :task] end)
+      end
+
+      cancel = fn id, task_id, from ->
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :task_cancelled, %{delegation_id: id, task_id: task_id}, from}
+        )
+      end
+
+      for idx <- 1..8 do
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :call_command, %{text: "task #{idx}", device_id: "dev_mac"}, socket}
+        )
+
+        id = "cmd_#{idx}"
+        settle_receive({:voice_call, :delegation, %{delegation_id: ^id, status: "started"}})
+
+        # Only noted with its Task: the command is still pending.
+        assert {:ok, _} =
+                 provider(call, :note, info, %{
+                   "text" => "Working #{idx}",
+                   "delegation_id" => id,
+                   "task_id" => "tsk_#{idx}"
+                 })
+      end
+
+      assert inflight.() == 8
+
+      # A stale socket's cancel, another Task's, or an unknown command's ends nothing.
+      cancel.("cmd_1", "tsk_1", stale)
+      cancel.("cmd_1", "tsk_2", socket)
+      cancel.("cmd_404", "tsk_1", socket)
+      assert inflight.() == 8
+      settle_refute_receive({:voice_call, :delegation, %{status: "done"}}, 30)
+
+      for idx <- 1..8 do
+        id = "cmd_#{idx}"
+        cancel.(id, "tsk_#{idx}", socket)
+
+        settle_receive(
+          {:voice_call, :delegation, %{delegation_id: ^id, status: "done", summary: nil}}
+        )
+
+        # The Router's late word for it changes nothing.
+        assert {:ok, _} =
+                 provider(call, :say, info, %{
+                   "text" => "Stopped #{idx}",
+                   "delegation_id" => id,
+                   "task_id" => "tsk_#{idx}"
+                 })
+      end
+
+      assert inflight.() == 0
+      settle_refute_receive({:voice_call, :delegation, %{status: "done"}}, 30)
+
+      # Again for the same command: nothing more.
+      cancel.("cmd_1", "tsk_1", socket)
+      _ = :sys.get_state(call, :infinity)
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}},
+        30
+      )
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "task 9", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_9", status: "started"}})
+      assert inflight.() == 1
+    end
+
+    test "call.task_cancelled ends only the named command, never another of the same Task nor the Router's own" do
+      enable_router_persona()
+      {call, info, model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      status = fn id -> :sys.get_state(call, :infinity).delegations[id].status end
+
+      for idx <- 1..2 do
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :call_command, %{text: "task #{idx}", device_id: "dev_mac"}, socket}
+        )
+
+        id = "cmd_#{idx}"
+        settle_receive({:voice_call, :delegation, %{delegation_id: ^id, status: "started"}})
+
+        assert {:ok, _} =
+                 provider(call, :say, info, %{
+                   "text" => "Started",
+                   "delegation_id" => id,
+                   "task_id" => "tsk_shared"
+                 })
+      end
+
+      emit(model, call, {:delegation, "dlg_1", 500})
+      settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_1", status: "started"}})
+
+      assert {:ok, _} =
+               provider(call, :note, info, %{
+                 "text" => "Looking",
+                 "delegation_id" => "dlg_1",
+                 "task_id" => "tsk_shared"
+               })
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :task_cancelled, %{delegation_id: "dlg_1", task_id: "tsk_shared"},
+         socket}
+      )
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :task_cancelled, %{delegation_id: "cmd_1", task_id: "tsk_shared"},
+         socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}})
+      assert status.("cmd_1") == :done
+      assert status.("cmd_2") == :task
+      assert status.("dlg_1") == :pending
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_2", status: "done"}},
+        30
+      )
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "dlg_1", status: "done"}},
+        30
+      )
+    end
+
+    test "a cancelled command's late Router words reach no other delegation of its Task" do
+      enable_router_persona()
+      {call, info, model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      status = fn id -> :sys.get_state(call, :infinity).delegations[id].status end
+
+      command = fn idx ->
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :call_command, %{text: "task #{idx}", device_id: "dev_mac"}, socket}
+        )
+
+        id = "cmd_#{idx}"
+        settle_receive({:voice_call, :delegation, %{delegation_id: ^id, status: "started"}})
+      end
+
+      # A only noted on Task T, then cancelled by the client.
+      command.(1)
+
+      assert {:ok, _} =
+               provider(call, :note, info, %{
+                 "text" => "A working",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "tsk_T"
+               })
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :task_cancelled, %{delegation_id: "cmd_1", task_id: "tsk_T"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}})
+
+      # B and the Router's own delegation are handed to the same Task.
+      command.(2)
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "B started",
+                 "delegation_id" => "cmd_2",
+                 "task_id" => "tsk_T"
+               })
+
+      emit(model, call, {:delegation, "dlg_1", 500})
+      settle_receive({:voice_call, :delegation, %{delegation_id: "dlg_1", status: "started"}})
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "Router started",
+                 "delegation_id" => "dlg_1",
+                 "task_id" => "tsk_T"
+               })
+
+      assert status.("cmd_2") == :task
+      assert status.("dlg_1") == :task
+
+      # A's late words, named or implicit, reach neither.
+      for op <- [:say, :note], implicit? <- [false, true] do
+        assert {:ok, _} =
+                 provider(call, op, info, %{
+                   "text" => "A late",
+                   "delegation_id" => "cmd_1",
+                   "delegation_implicit" => implicit?,
+                   "task_id" => "tsk_T"
+                 })
+      end
+
+      assert status.("cmd_2") == :task
+      assert status.("dlg_1") == :task
+      settle_refute_receive({:voice_call, :delegation, %{summary: "A late"}}, 30)
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{status: "done", delegation_id: "cmd_2"}},
+        30
+      )
+
+      # The Task's own result, naming no delegation, still ends both.
+      assert {:ok, _} = provider(call, :say, info, %{"text" => "T done", "task_id" => "tsk_T"})
+
+      settle_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_2", status: "done", summary: "T done"}}
+      )
+
+      settle_receive(
+        {:voice_call, :delegation, %{delegation_id: "dlg_1", status: "done", summary: "T done"}}
+      )
+    end
+
+    test "completing an older long local task after 32 short commands emits done and replays on resume" do
+      enable_router_persona()
+      {call, info, _model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      # Start 1 old long Task (cmd_1).
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "long job", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "started"}})
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{
+                 "text" => "Running long job",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "tsk_long",
+                 "task_title" => "Long job"
+               })
+
+      # Complete 32 short commands across rate-limit windows.
+      for idx <- 2..33 do
+        if rem(idx - 2, 8) == 0, do: SystemsClock.sleep(10_001)
+
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :call_command, %{text: "short #{idx}", device_id: "dev_mac"}, socket}
+        )
+
+        id = "cmd_#{idx}"
+        settle_receive({:voice_call, :delegation, %{delegation_id: ^id, status: "started"}})
+
+        assert {:ok, _} =
+                 provider(call, :say, info, %{"text" => "Short done", "delegation_id" => id})
+
+        settle_receive({:voice_call, :delegation, %{delegation_id: ^id, status: "done"}})
+      end
+
+      # Now finish the old long Task: its "done" update must be emitted and retained for resume.
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Long job done", "task_id" => "tsk_long"})
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "done", summary: "Long job done"}}
+      )
+
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :disconnected, socket})
+      _ = :sys.get_state(call, :infinity)
+
+      assert {:ok, ^call, _} =
+               SalixVoice.resume(info.resume_token, socket,
+                 group_id: info.group_id,
+                 key_id: "key_1",
+                 audio_format: :pcmu_8k
+               )
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "done", summary: "Long job done"}}
+      )
+    end
+
+    test "call.command uses nil model delegation_id, snapshots mode, caps inflight, and keeps CUA progress quiet" do
+      put_timer(:progress_thinking_ms, 30)
+      put_timer(:progress_apology_ms, 60)
+
+      # Ignored when router_call? is false.
+      {non_router, _nr_info, _nr_model} = live_call()
+      socket = SystemsRuntime.Proc.self()
+
+      SystemsRuntime.Proc.send(
+        non_router,
+        {:voice_carrier, :call_command, %{text: "open notes", device_id: "dev_mac"}, socket}
+      )
+
+      _ = :sys.get_state(non_router, :infinity)
+      settle_refute_receive({:ingress, _, _, %{"message_id" => "cmd_1"}, _, _}, 50)
+      SystemsRuntime.Proc.send(non_router, {:voice_carrier, :hangup, :caller_hangup, socket})
+      await_down(non_router)
+
+      enable_router_persona()
+      {call, info, model} = live_call()
+      expected_group_id = info.group_id
+
+      # Snapshot: real model delegation created in CUA mode keeps its snapshot even after mode flips.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :cua, device_id: "dev_snap"}, socket}
+      )
+
+      settle_receive({:voice_call, :call_mode, :cua, "dev_snap"})
+      emit(model, call, {:delegation, "dlg_real", 100})
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_mode, %{mode: :voice, device_id: nil}, socket}
+      )
+
+      settle_receive(
+        {:ingress, ^expected_group_id, _,
+         %{"event_type" => "voice.delegation", "message_id" => "dlg_real"} = real_meta, _, _}
+      )
+
+      assert real_meta["voice_cua_mode"] == true
+      assert real_meta["voice_cua_device_id"] == "dev_snap"
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Real done.", "delegation_id" => "dlg_real"})
+
+      settle_receive({:fake_model, ^model, {:append, :commentary, "dlg_real", "Real done."}})
+
+      # Invalid explicit device_id on call.command is rejected without falling back.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "bad dev", device_id: "bad id"}, socket}
+      )
+
+      _ = :sys.get_state(call, :infinity)
+
+      settle_refute_receive(
+        {:ingress, ^expected_group_id, _, %{"message_id" => "cmd_1"}, _, _},
+        30
+      )
+
+      # Valid call.command bypasses model delegation and sends nil delegation_id on model append.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "open safari on mac", device_id: "dev_mac"},
+         socket}
+      )
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "started", summary: "open safari on mac"}}
+      )
+
+      settle_receive({:voice_call, :state, :working})
+
+      settle_receive(
+        {:ingress, ^expected_group_id, _content,
+         %{"event_type" => "voice.delegation", "message_id" => "cmd_1"} = metadata, source_id,
+         opts}
+      )
+
+      assert source_id == "im_provider:voice:conn_voice:#{info.call_id}:cmd_1"
+      assert opts[:trusted_source_text] == "open safari on mac"
+      assert metadata["message_id"] == "cmd_1"
+      assert metadata["voice_cua_mode"] == true
+      assert metadata["voice_cua_device_id"] == "dev_mac"
+      assert metadata["voice_carrier"] == "websocket"
+      assert metadata["api_key_principal"] == "api_key|key_1|comma_user|usr_creator"
+
+      # CUA progress timers skip the spoken apology, and never repeat the command's own words as progress.
+      SystemsClock.sleep(80)
+      _ = :sys.get_state(call, :infinity)
+
+      settle_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_1", status: "progress", summary: nil}}
+      )
+
+      settle_refute_receive({:fake_model, ^model, {:append, :commentary, _, _}}, 30)
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Done.", "delegation_id" => "cmd_1"})
+
+      settle_receive({:fake_model, ^model, {:append, :commentary, nil, "Done."}})
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}})
+
+      # In-flight local command cap (8) rejects the 9th concurrent command.
+      for idx <- 1..9 do
+        SystemsRuntime.Proc.send(
+          call,
+          {:voice_carrier, :call_command, %{text: "cmd #{idx}", device_id: "dev_mac"}, socket}
+        )
+      end
+
+      _ = :sys.get_state(call, :infinity)
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_9", status: "started"}})
+      settle_refute_receive({:voice_call, :delegation, %{delegation_id: "cmd_10", status: _}}, 40)
+    end
+
+    test "text-only QCC call dispatches directly to Worker Task, handles :fail, cancels orphans on in-flight cancel, and falls back on error" do
+      enable_router_persona()
+
+      defmodule DirectQccIngress do
+        @moduledoc false
+        def set_owner(pid), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :owner}, pid)
+        def set_mode(mode), do: SystemsRuntime.PersistentTerm.put({__MODULE__, :mode}, mode)
+
+        def reset do
+          SystemsRuntime.PersistentTerm.erase({__MODULE__, :owner})
+          SystemsRuntime.PersistentTerm.erase({__MODULE__, :mode})
+        end
+
+        def dispatch_quick_cua_task(group_id, router_agent_id, attrs) do
+          owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
+          send(owner, {:direct_qcc_dispatch, group_id, router_agent_id, attrs})
+
+          case SystemsRuntime.PersistentTerm.get({__MODULE__, :mode}, :ok) do
+            :ok ->
+              {:ok, %{"task_id" => "conv_direct_1", "task_title" => "Check Slack"}}
+
+            {:hold, gate_pid} ->
+              ref = make_ref()
+              send(gate_pid, {:dispatch_held, self(), ref})
+
+              receive do
+                {:release, ^ref, reply} -> reply
+              end
+
+            :fallback ->
+              {:fallback, :placement_unavailable}
+
+            :error ->
+              {:error, :indeterminate_timeout}
+          end
+        end
+
+        def cancel_quick_cua_task(group_id, task_id) do
+          owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
+          send(owner, {:direct_qcc_cancel, group_id, task_id})
+          :ok
+        end
+
+        def enqueue_group_router_im_provider_message(group_id, content, metadata, source_id, opts) do
+          owner = SystemsRuntime.PersistentTerm.get({__MODULE__, :owner})
+          send(owner, {:router_fallback_ingress, group_id, content, metadata, source_id, opts})
+          {:ok, %{}}
+        end
+      end
+
+      prev_ingress = SystemsRuntime.fetch_env(:salix_voice, :ingress_mod)
+      DirectQccIngress.set_owner(SystemsRuntime.Proc.self())
+      DirectQccIngress.set_mode(:ok)
+      SystemsRuntime.put_env(:salix_voice, :ingress_mod, DirectQccIngress)
+
+      on_exit(fn ->
+        DirectQccIngress.reset()
+
+        case prev_ingress do
+          {:ok, mod} -> SystemsRuntime.put_env(:salix_voice, :ingress_mod, mod)
+          :error -> SystemsRuntime.delete_env(:salix_voice, :ingress_mod)
+        end
+      end)
+
+      {:ok, %{call_id: call_id}} = admit(%{audio_format: :pcm16_24k, text_only?: true})
+      {:ok, call, info} = SalixVoice.attach(call_id, SystemsRuntime.Proc.self())
+      watch(call)
+      socket = SystemsRuntime.Proc.self()
+      assert settle_until(fn -> :sys.get_state(call, :infinity).router_call? end)
+
+      # 1. Direct single-hop dispatch: hands off to :task with task_id/task_title and zero Router ingress.
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command,
+         %{
+           text: "Reply to Bob",
+           device_id: "dev_mac",
+           client_request_id: "req-qcc-1",
+           active_app: "Slack"
+         }, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "started"}})
+
+      settle_receive(
+        {:direct_qcc_dispatch, _, _,
+         %{
+           "device_id" => "dev_mac",
+           "delegation_id" => "cmd_1",
+           "text" => "Reply to Bob",
+           "active_app" => "Slack"
+         }}
+      )
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{
+           delegation_id: "cmd_1",
+           status: "progress",
+           task_id: "conv_direct_1",
+           task_title: "Check Slack",
+           client_request_id: "req-qcc-1"
+         }}
+      )
+
+      settle_refute_receive({:router_fallback_ingress, _, _, _, _, _}, 30)
+
+      # 2. Duplicate :note text is deduplicated; :fail ends the :task delegation as "failed".
+      assert {:ok, _} =
+               provider(call, :note, info, %{
+                 "text" => "Opening Slack…",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "conv_direct_1"
+               })
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "progress", summary: "Opening Slack…"}}
+      )
+
+      assert {:ok, _} =
+               provider(call, :note, info, %{
+                 "text" => "Opening Slack…",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "conv_direct_1"
+               })
+
+      settle_refute_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "progress", summary: "Opening Slack…"}},
+        30
+      )
+
+      assert {:ok, _} =
+               provider(call, :fail, info, %{
+                 "text" => "Slack not signed in.",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "conv_direct_1"
+               })
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{
+           delegation_id: "cmd_1",
+           status: "failed",
+           summary: "Slack not signed in.",
+           task_id: "conv_direct_1"
+         }}
+      )
+
+      # 3. Definite pre-create refusal ({:fallback, ...}) falls back to Router ingress.
+      DirectQccIngress.set_mode(:fallback)
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "Fallback task", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:direct_qcc_dispatch, _, _, %{"delegation_id" => "cmd_2"}})
+
+      settle_receive(
+        {:router_fallback_ingress, _, content, %{"event_type" => "voice.delegation"}, _, _}
+      )
+
+      assert content =~ "Fallback task"
+
+      assert {:ok, _} =
+               provider(call, :say, info, %{"text" => "Handled.", "delegation_id" => "cmd_2"})
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_2", status: "done"}})
+
+      # 3b. Indeterminate {:error, ...} NEVER falls back to Router; fails the delegation directly.
+      DirectQccIngress.set_mode(:error)
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "Indeterminate task", device_id: "dev_mac"},
+         socket}
+      )
+
+      settle_receive({:direct_qcc_dispatch, _, _, %{"delegation_id" => "cmd_3"}})
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_3", status: "failed", summary: "Couldn't finish."}}
+      )
+
+      settle_refute_receive({:router_fallback_ingress, _, _, _, _, _}, 30)
+
+      # 4. Call ending while direct dispatch is in flight cancels the orphan Task instead of reactivating.
+      DirectQccIngress.set_mode({:hold, SystemsRuntime.Proc.self()})
+
+      SystemsRuntime.Proc.send(
+        call,
+        {:voice_carrier, :call_command, %{text: "Orphan task", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:dispatch_held, worker_pid, gate_ref})
+      SystemsRuntime.Proc.send(call, {:voice_carrier, :hangup, :caller_hangup, socket})
+      assert settle_until(fn -> not SystemsRuntime.Proc.alive?(call) end)
+
+      send(
+        worker_pid,
+        {:release, gate_ref, {:ok, %{"task_id" => "conv_orphan_1", "task_title" => "Orphan"}}}
+      )
+
+      settle_receive({:direct_qcc_cancel, _, "conv_orphan_1"})
+
+      # 5. Early settlement / progress races before {:quick_cua_dispatched, ...} arrives.
+      {:ok, %{call_id: race_call_id}} = admit(%{audio_format: :pcm16_24k, text_only?: true})
+      {:ok, race_call, race_info} = SalixVoice.attach(race_call_id, SystemsRuntime.Proc.self())
+      watch(race_call)
+      assert settle_until(fn -> :sys.get_state(race_call, :infinity).router_call? end)
+
+      # 5a. :complete arrives before {:quick_cua_dispatched, ...}: stays done, no orphan cancel,
+      #     and a second :complete (ready_for_review -> completed) is a no-op.
+      DirectQccIngress.set_mode({:hold, SystemsRuntime.Proc.self()})
+
+      SystemsRuntime.Proc.send(
+        race_call,
+        {:voice_carrier, :call_command, %{text: "Fast complete", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:dispatch_held, p_complete, ref_complete})
+
+      assert {:ok, _} =
+               provider(race_call, :complete, race_info, %{
+                 "text" => "Done fast.",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "conv_fast_done"
+               })
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{
+           delegation_id: "cmd_1",
+           status: "done",
+           summary: "Done fast.",
+           task_id: "conv_fast_done"
+         }}
+      )
+
+      send(
+        p_complete,
+        {:release, ref_complete,
+         {:ok, %{"task_id" => "conv_fast_done", "task_title" => "Fast complete"}}}
+      )
+
+      _ = :sys.get_state(race_call, :infinity)
+      settle_refute_receive({:direct_qcc_cancel, _, "conv_fast_done"}, 30)
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_1", status: "progress"}},
+        30
+      )
+
+      # Second :complete on already-done delegation has no side effect.
+      assert {:ok, _} =
+               provider(race_call, :complete, race_info, %{
+                 "text" => "Done again.",
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "conv_fast_done"
+               })
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_1", summary: "Done again."}},
+        30
+      )
+
+      # 5b. :fail arrives before {:quick_cua_dispatched, ...}: stays failed, no orphan cancel.
+      SystemsRuntime.Proc.send(
+        race_call,
+        {:voice_carrier, :call_command, %{text: "Fast fail", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:dispatch_held, p_fail, ref_fail})
+
+      assert {:ok, _} =
+               provider(race_call, :fail, race_info, %{
+                 "text" => "Failed fast.",
+                 "delegation_id" => "cmd_2",
+                 "task_id" => "conv_fast_fail"
+               })
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{
+           delegation_id: "cmd_2",
+           status: "failed",
+           summary: "Failed fast.",
+           task_id: "conv_fast_fail"
+         }}
+      )
+
+      send(
+        p_fail,
+        {:release, ref_fail, {:ok, %{"task_id" => "conv_fast_fail", "task_title" => "Fast fail"}}}
+      )
+
+      _ = :sys.get_state(race_call, :infinity)
+      settle_refute_receive({:direct_qcc_cancel, _, "conv_fast_fail"}, 30)
+
+      # 5c. :note arrives before {:quick_cua_dispatched, ...}: hand_off preserves earlier summary.
+      SystemsRuntime.Proc.send(
+        race_call,
+        {:voice_carrier, :call_command, %{text: "Fast note", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:dispatch_held, p_note, ref_note})
+
+      assert {:ok, _} =
+               provider(race_call, :note, race_info, %{
+                 "text" => "Clicking button…",
+                 "delegation_id" => "cmd_3",
+                 "task_id" => "conv_fast_note"
+               })
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_3", status: "progress", summary: "Clicking button…"}}
+      )
+
+      send(
+        p_note,
+        {:release, ref_note, {:ok, %{"task_id" => "conv_fast_note", "task_title" => "Fast note"}}}
+      )
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{
+           delegation_id: "cmd_3",
+           status: "progress",
+           summary: "Clicking button…",
+           task_id: "conv_fast_note",
+           task_title: "Fast note"
+         }}
+      )
+
+      # 6. text_only call without authenticated user caller_user_id falls back to Router (fail-closed).
+      DirectQccIngress.set_mode(:ok)
+
+      {:ok, %{call_id: sys_call_id}} =
+        admit(%{
+          audio_format: :pcm16_24k,
+          text_only?: true,
+          principal: "api_key|key_1|tenant|ten_1"
+        })
+
+      {:ok, sys_call, _sys_info} = SalixVoice.attach(sys_call_id, SystemsRuntime.Proc.self())
+      watch(sys_call)
+      assert settle_until(fn -> :sys.get_state(sys_call, :infinity).router_call? end)
+
+      SystemsRuntime.Proc.send(
+        sys_call,
+        {:voice_carrier, :call_command, %{text: "Unauthorized direct", device_id: "dev_mac"},
+         socket}
+      )
+
+      settle_receive(
+        {:router_fallback_ingress, _, content, %{"event_type" => "voice.delegation"}, _, _}
+      )
+
+      assert content =~ "Unauthorized direct"
+      settle_refute_receive({:direct_qcc_dispatch, _, _, %{"text" => "Unauthorized direct"}}, 30)
+
+      # 7. Server-side :cancelled frees the 8-command slot so a 9th command is admitted.
+      {:ok, %{call_id: slot_call_id}} = admit(%{audio_format: :pcm16_24k, text_only?: true})
+      {:ok, slot_call, slot_info} = SalixVoice.attach(slot_call_id, SystemsRuntime.Proc.self())
+      watch(slot_call)
+      assert settle_until(fn -> :sys.get_state(slot_call, :infinity).router_call? end)
+      DirectQccIngress.set_mode(:ok)
+
+      for idx <- 1..8 do
+        SystemsRuntime.Proc.send(
+          slot_call,
+          {:voice_carrier, :call_command, %{text: "slot #{idx}", device_id: "dev_mac"}, socket}
+        )
+
+        id = "cmd_#{idx}"
+
+        settle_receive(
+          {:voice_call, :delegation,
+           %{delegation_id: ^id, status: "progress", task_id: "conv_direct_1"}}
+        )
+      end
+
+      # Cancel cmd_1 via server-side :cancelled (simulating Task-page cancellation): frees 1 slot
+      # without touching cmd_2..cmd_8 even though they share task_id in this fake.
+      assert {:ok, _} =
+               provider(slot_call, :cancelled, slot_info, %{
+                 "delegation_id" => "cmd_1",
+                 "task_id" => "conv_direct_1"
+               })
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}})
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_2", status: "done"}},
+        30
+      )
+
+      SystemsRuntime.Proc.send(
+        slot_call,
+        {:voice_carrier, :call_command, %{text: "slot 9", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:voice_call, :delegation, %{delegation_id: "cmd_9", status: "started"}})
+
+      # 8. Slow/suspended CallActor does NOT false-cancel a valid Task even past the old 5s timeout.
+      {:ok, %{call_id: slow_call_id}} = admit(%{audio_format: :pcm16_24k, text_only?: true})
+      {:ok, slow_call, slow_info} = SalixVoice.attach(slow_call_id, SystemsRuntime.Proc.self())
+      watch(slow_call)
+      assert settle_until(fn -> :sys.get_state(slow_call, :infinity).router_call? end)
+      DirectQccIngress.set_mode({:hold, SystemsRuntime.Proc.self()})
+
+      SystemsRuntime.Proc.send(
+        slow_call,
+        {:voice_carrier, :call_command, %{text: "Slow ack", device_id: "dev_mac"}, socket}
+      )
+
+      settle_receive({:dispatch_held, slow_worker, slow_ref})
+      :ok = SystemsRuntime.Server.suspend(slow_call)
+
+      send(
+        slow_worker,
+        {:release, slow_ref, {:ok, %{"task_id" => "conv_slow_1", "task_title" => "Slow"}}}
+      )
+
+      SystemsClock.advance(10_000)
+      settle_refute_receive({:direct_qcc_cancel, _, "conv_slow_1"}, 40)
+      :ok = SystemsRuntime.Server.resume(slow_call)
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "progress", task_id: "conv_slow_1"}}
+      )
+
+      settle_refute_receive({:direct_qcc_cancel, _, "conv_slow_1"}, 30)
+
+      # 9. handle_cast({:voice_provider_notify, ...}): rejects cross-group/cross-connect, settles in FIFO order,
+      #    frees slot, and silently ignores notifications after call ends.
+      SystemsRuntime.Server.cast(
+        slow_call,
+        {:voice_provider_notify, :complete,
+         %{
+           "group_id" => "grp_other",
+           "connect_id" => slow_info.connect_id,
+           "delegation_id" => "cmd_1",
+           "task_id" => "conv_slow_1",
+           "text" => "Wrong group"
+         }}
+      )
+
+      SystemsRuntime.Server.cast(
+        slow_call,
+        {:voice_provider_notify, :complete,
+         %{
+           "group_id" => slow_info.group_id,
+           "connect_id" => "con_other",
+           "delegation_id" => "cmd_1",
+           "task_id" => "conv_slow_1",
+           "text" => "Wrong connect"
+         }}
+      )
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{delegation_id: "cmd_1", status: "done"}},
+        30
+      )
+
+      SystemsRuntime.Server.cast(
+        slow_call,
+        {:voice_provider_notify, :note,
+         %{
+           "group_id" => slow_info.group_id,
+           "connect_id" => slow_info.connect_id,
+           "delegation_id" => "cmd_1",
+           "task_id" => "conv_slow_1",
+           "text" => "Step 1 via cast"
+         }}
+      )
+
+      SystemsRuntime.Server.cast(
+        slow_call,
+        {:voice_provider_notify, :complete,
+         %{
+           "group_id" => slow_info.group_id,
+           "connect_id" => slow_info.connect_id,
+           "delegation_id" => "cmd_1",
+           "task_id" => "conv_slow_1",
+           "text" => "Finished via cast"
+         }}
+      )
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "progress", summary: "Step 1 via cast"}}
+      )
+
+      settle_receive(
+        {:voice_call, :delegation,
+         %{delegation_id: "cmd_1", status: "done", summary: "Finished via cast"}}
+      )
+
+      # Cast after call disconnects/exits does not raise or emit any delegation update.
+      DirectQccIngress.set_mode(:ok)
+      SystemsRuntime.Proc.send(slow_call, {:voice_carrier, :disconnected, socket})
+      assert settle_until(fn -> not Process.alive?(slow_call) end)
+
+      assert :ok ==
+               SystemsRuntime.Server.cast(
+                 slow_call,
+                 {:voice_provider_notify, :note,
+                  %{
+                    "group_id" => slow_info.group_id,
+                    "connect_id" => slow_info.connect_id,
+                    "delegation_id" => "cmd_1",
+                    "task_id" => "conv_slow_1",
+                    "text" => "Late note after end"
+                  }}
+               )
+
+      settle_refute_receive(
+        {:voice_call, :delegation, %{summary: "Late note after end"}},
+        30
+      )
+    end
   end
 
   defp attach_telemetry do

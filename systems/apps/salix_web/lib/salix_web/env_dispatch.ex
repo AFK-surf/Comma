@@ -166,6 +166,13 @@ defmodule SalixWeb.EnvDispatch do
     end
   end
 
+  def device_owner(agent_id, device_id) do
+    with {:ok, %{group_id: group_id, tenant_id: tenant_id}} <-
+           ok_or(agent_scope(agent_id), :no_environment) do
+      Control.device_owner_user_id(device_id, group_id, tenant_id)
+    end
+  end
+
   def exec(agent_id, environment_ref, command, opts) do
     with_vm_operation(
       agent_id,
@@ -216,10 +223,20 @@ defmodule SalixWeb.EnvDispatch do
     with_vm_operation(agent_id, environment_ref, "computer_use", fn target ->
       # The connector does not need the environment reference; bind the calling
       # agent as session_id so concurrent agents cannot stomp on each other.
+      # A scoped call (phone or Quick CUA on the physical screen) gets its own session.
+      session_owner =
+        case action["session_scope"] do
+          scope when is_binary(scope) and scope != "" and is_binary(agent_id) ->
+            "#{agent_id}:#{scope}"
+
+          _ ->
+            agent_id
+        end
+
       params =
         action
-        |> Map.drop(["device_id", "environment"])
-        |> put_computer_use_session_id(agent_id)
+        |> Map.drop(["device_id", "environment", "session_scope"])
+        |> put_computer_use_session_id(session_owner)
 
       ConnectorRecovery.request(target, "computer_use", params)
     end)
@@ -427,7 +444,12 @@ defmodule SalixWeb.EnvDispatch do
 
   defp prepare_target(agent_id, ref, kind, allow_missing) do
     with {:ok, %{group_id: group, entry: entry} = resolved} <-
-           resolve(agent_id, ref, kind in ["read", "list", "stat", "read_stream"], allow_missing),
+           resolve(
+             agent_id,
+             ref,
+             kind in ["read", "list", "stat", "read_stream", "find_files"],
+             allow_missing
+           ),
          {:ok, operation_id} <- begin_vm_operation(group, entry, kind, agent_id) do
       {:ok, resolved, operation_id}
     end
@@ -822,17 +844,32 @@ defmodule SalixWeb.EnvDispatch do
   defp operation_state({:error, _}), do: "failed"
   defp operation_state(_result), do: "completed"
 
-  defp finish_result(group_id, operation_id, result) do
+  @doc false
+  def finish_result(group_id, operation_id, result) do
     case SalixWeb.GroupStationLifecycle.finish_operation(
            group_id,
            operation_id,
            operation_state(result),
-           result
+           sanitize_lifecycle_result(result)
          ) do
       :ok -> result
       {:error, reason} -> {:error, {:vm_operation_finish_failed, reason}}
     end
   end
+
+  defp sanitize_lifecycle_result({tag, value}) when tag in [:ok, :error],
+    do: {tag, sanitize_lifecycle_result(value)}
+
+  defp sanitize_lifecycle_result(%{} = map) when not is_struct(map) do
+    map
+    |> Map.drop(["inline_image_base64", "image_base64", :inline_image_base64, :image_base64])
+    |> Map.new(fn {k, v} -> {k, sanitize_lifecycle_result(v)} end)
+  end
+
+  defp sanitize_lifecycle_result(list) when is_list(list),
+    do: Enum.map(list, &sanitize_lifecycle_result/1)
+
+  defp sanitize_lifecycle_result(other), do: other
 
   defp cloud_vm_entry?(entry) do
     entry["environment_provider"] in ["cloud-vm", "cloudflare"] or

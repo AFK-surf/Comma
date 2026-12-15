@@ -260,7 +260,7 @@ pub fn proxy_checks(world : World, failures : Array[String]) -> Unit {
 
     // 5. Direct: NO_PROXY, no proxy at all, and a proxy that does not answer.
     let before = logged(px.log).length()
-    let settings = comma_net::ProxySettings::{ https: Some(good), http: Some(good), bypass: ["127.0.0.1", "internal.example"] }
+    let settings = comma_net::ProxySettings::{ https: Some(good), http: Some(good), secure: None, bypass: ["127.0.0.1", "internal.example"] }
     let routed = settings.for_origin(o)
     let (st_np, body_np, _) = run_exchange(world, o, routed, "/v1/no-proxy")
     check(world, routed is None && st_np == 200 && body_np.contains("/v1/no-proxy"), "a NO_PROXY host went direct", failures)

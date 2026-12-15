@@ -1,0 +1,554 @@
+// The tunnel to the phone through an HTTPS proxy (passkey_host.pion's `tunnel_open`), over real loopback TLS: TLS to
+// the proxy, CONNECT inside it, TLS to the tunnel server inside that, the WebSocket's upgrade and a binary message each
+// way, nothing left open; how each failure is told (before the proxy's 200: 0, the route then goes directly; after it:
+// 1, the request fails); a cancel cutting it at once; and the HTTPS proxy as the system gives it and Chromium writes it.
+
+import "comma_host"
+import "comma_net"
+import "comma_tls"
+import "ui"
+
+// (a self-signed certificate for localhost and 127.0.0.1, comma_net's voice tests')
+let pk_cert : String = "-----BEGIN CERTIFICATE-----\nMIIBnDCCAUGgAwIBAgIUeLfVBrd1+BhjjhikfKHNLFF8ALwwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwOTAwNDAwMFoYDzIxMjYxMTE1\nMDA0MDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAShvpryfikFDviLXljepIGHslgH6twWOrONVMyfHouBEcKyIXphri//\n1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0o28wbTAdBgNVHQ4EFgQUAtdAchsARn43\n8YcJaQqNkYq81Z4wHwYDVR0jBBgwFoAUAtdAchsARn438YcJaQqNkYq81Z4wDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSQAwRgIhAPdjaDWjqhqyFEYn8cBeDcmBV5H6d8dkIlGPW/zntef6AiEA\nl9LiDKrJ8j+3QphZJnp5gTkTF5MFapsp0ToOz4zTz2k=\n-----END CERTIFICATE-----\n"
+let pk_key : String = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFwyp5PFxCv0DoDFf\nce21GPN9Cd8FG6f1U+HpVipL42KhRANCAAShvpryfikFDviLXljepIGHslgH6twW\nOrONVMyfHouBEcKyIXphri//1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0\n-----END PRIVATE KEY-----\n"
+
+// (the bytes of `c` read until a head's end, and what came after it)
+fn px_head(w : World, c : comma_tls::TestTlsConn) -> (String, Bytes) {
+  let mut raw = Bytes::new(0)
+  while passkey_head_end(raw) < 0 {
+    let b = comma_tls::test_tls_read(w, c)
+    if b.length() == 0 {
+      return ("", raw)
+    }
+    raw = raw.concat(b)
+  }
+  let at = passkey_head_end(raw)
+  (raw.slice(0, at).to_string(), raw.slice(at + 4, raw.length()))
+}
+
+// (the test proxy, once: `answer` to the CONNECT; for a 200, the tunnel carried to 127.0.0.1:`to` until either ends)
+fn px_serve(w : World, l : comma_tls::TestTlsListener, answer : String, to : Int, heard : Mutex[Array[String]]) -> Unit {
+  let c = match comma_tls::test_tls_accept(w, l) {
+    Ok(c) => c
+    Err(e) => {
+      heard.with_lock(fn(h : Array[String]) -> Unit { h.push("no TLS: " + e) })
+      return
+    }
+  }
+  let (head, _) = px_head(w, c)
+  heard.with_lock(fn(h : Array[String]) -> Unit { h.push(head) })
+  let _ = comma_tls::test_tls_write(w, c, answer.to_bytes())
+  if answer.starts_with("HTTP/1.1 200") {
+    let fd = tcp_connect(w, "127.0.0.1", to)
+    comma_tls::test_tls_carry(c, fd)
+    tcp_close(w, fd)
+  }
+  comma_tls::test_tls_close(w, c)
+}
+
+// (the test tunnel server, once: `refuse` a 403, else the upgrade to `fido.cable` (`hello`: and a message "hi" after it,
+// in a record of its own, then silence) and each binary message echoed back reversed, until the client closes)
+fn ws_serve(w : World, l : comma_tls::TestTlsListener, refuse : Bool, hello~ : Bool = false) -> Unit {
+  let c = match comma_tls::test_tls_accept(w, l) {
+    Ok(c) => c
+    Err(_) => return
+  }
+  let (head, rest) = px_head(w, c)
+  let mut key = ""
+  for line in head.split("\r\n") {
+    if comma_host::ascii_lower(line).starts_with("sec-websocket-key:") {
+      key = line.slice(18, line.length()).trim()
+    }
+  }
+  if refuse {
+    let _ = comma_tls::test_tls_write(w, c, "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n".to_bytes())
+    comma_tls::test_tls_close(w, c)
+    return
+  }
+  let _ = comma_tls::test_tls_write(w, c, ("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + comma_net::ws_accept_key(key) + "\r\nsec-websocket-protocol: fido.cable\r\n\r\n").to_bytes())
+  if hello {
+    let _ = comma_tls::test_tls_write(w, c, Bytes::new(0).concat(comma_host::cable_bytes([0x82, 2])).concat("hi".to_bytes()))
+  }
+  let mut raw = rest
+  while true {
+    // (a client frame: masked, under 126 bytes)
+    if raw.length() >= 6 && raw.length() >= 6 + (raw[1].to_int() & 0x7F) {
+      let n = raw[1].to_int() & 0x7F
+      let op = raw[0].to_int() & 0x0F
+      if op == 8 {
+        break
+      }
+      let out = Bytes::new(n + 2)
+      out[0] = (0x82).to_byte()
+      out[1] = n.to_byte()
+      for i in 0..<n {
+        out[2 + n - 1 - i] = (raw[6 + i].to_int() ^ raw[2 + i % 4].to_int()).to_byte()
+      }
+      let _ = comma_tls::test_tls_write(w, c, out)
+      raw = raw.slice(6 + n, raw.length())
+      continue
+    }
+    let b = comma_tls::test_tls_read(w, c)
+    if b.length() == 0 {
+      break
+    }
+    raw = raw.concat(b)
+  }
+  comma_tls::test_tls_close(w, c)
+}
+
+// (a tunnel's outcome in words)
+fn pk_said(r : Result[String, (Int, String)]) -> String {
+  match r {
+    Ok(s) => "Ok " + s
+    Err((k, why)) => "Err " + k.to_string() + " " + why
+  }
+}
+
+// (this process's open descriptors, Linux; -1 elsewhere)
+fn pk_fds() -> Int {
+  let fds = ls_fs_list_dir("/proc/self/fd")
+  if fds.length() == 0 { -1 } else { fds.length() }
+}
+
+struct PkLoop {
+  dir : String
+  cert : String
+  key : String
+}
+
+fn PkLoop::new(w : World) -> PkLoop {
+  let dir = "/tmp/comma-pkproxy-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_p(w, dir)
+  let _ = fs_write(w, dir + "/cert.pem", pk_cert)
+  let _ = fs_write(w, dir + "/key.pem", pk_key)
+  PkLoop::{ dir, cert: dir + "/cert.pem", key: dir + "/key.pem" }
+}
+
+fn PkLoop::listen(self : PkLoop, w : World) -> comma_tls::TestTlsListener {
+  match comma_tls::test_tls_listen(w, "127.0.0.1", 0, self.cert, self.key) {
+    Ok(l) => l
+    Err(e) => abort("tls listen: " + e)
+  }
+}
+
+fn PkLoop::done(self : PkLoop, w : World) -> Unit {
+  let _ = fs_remove(w, self.cert)
+  let _ = fs_remove(w, self.key)
+  let _ = fs_remove(w, self.dir)
+}
+
+// (one tunnel through the test proxy answering `answer`, to a tunnel server that `refuse`s or not; the proxy's
+// certificate checked when `verify`: Ok the message echoed, else how it failed; what the proxy heard)
+fn pk_through(w : World, answer : String, refuse : Bool, verify : Bool) -> (Result[String, (Int, String)], String) {
+  let at = PkLoop::new(w)
+  let px = at.listen(w)
+  let ws = at.listen(w)
+  let heard : Mutex[Array[String]] = Mutex::new([])
+  let mut got : Result[String, (Int, String)] = Err((9, "not run"))
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { px_serve(w, px, answer, ws.port, heard) })
+    if answer.starts_with("HTTP/1.1 200") {
+      spawn(s, fn() -> Unit { ws_serve(w, ws, refuse) })
+    }
+    let url = "wss://localhost:" + ws.port.to_string() + "/cable/connect/00/00"
+    // (the tunnel's pump runs in a scope of its own, as tunnel_run's: ended and waited for before the servers are)
+    scope(w, fn(ts : Scope) -> Unit {
+      got = match tunnel_open(w, ts, url, "wss://cable.example", "https://127.0.0.1:" + px.port.to_string(), comma_tls::Interrupt::new(), verify~) {
+        Ok((conn, leftover, proto)) => {
+          let frames = comma_net::WsParser::new(initial=leftover, max_message_bytes=1024)
+          let _ = comma_tls::secure_write_bytes(w, conn, comma_net::ws_encode_client_frame(2, "caBLE".to_bytes(), comma_host::cable_bytes([0x37, 0xFA, 0x21, 0x3D])))
+          let mut echo = ""
+          while echo == "" {
+            match frames.next_event() {
+              Ok(Some(comma_net::WsParseStep::Frame(comma_net::WsFrame::Binary(b)))) => echo = proto + " " + b.to_string()
+              Ok(None) => {
+                let chunk = comma_tls::secure_read(w, conn)
+                if chunk.length() == 0 {
+                  echo = "closed"
+                }
+                frames.feed(chunk)
+              }
+              _ => echo = "?"
+            }
+          }
+          let _ = comma_tls::secure_write_bytes(w, conn, comma_net::ws_encode_client_frame(8, comma_net::ws_close_payload(Some(1000)), comma_host::cable_bytes([0x37, 0xFA, 0x21, 0x3D])))
+          comma_tls::secure_close(w, conn)
+          Ok(echo)
+        }
+        Err(e) => Err(e)
+      }
+    })
+    // (the tunnel server never reached (the proxy failed before its 200): its accept ended by a connection that closes)
+    if answer.starts_with("HTTP/1.1 200") && got is Err((0, _)) {
+      let poke = tcp_connect(w, "127.0.0.1", ws.port)
+      tcp_close(w, poke)
+    }
+  })
+  comma_tls::test_tls_listener_close(w, px)
+  comma_tls::test_tls_listener_close(w, ws)
+  at.done(w)
+  (got, heard.with_lock(fn(h : Array[String]) -> String { h.join(" | ") }))
+}
+
+test "passkey tunnels through an HTTPS proxy: TLS inside TLS to the tunnel server, a message each way, nothing left open" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    // (std/tls listens nowhere on Windows: no loopback TLS server to run against)
+    return
+  }
+  // (once before counting: what the first TLS loads stays)
+  let _ = pk_through(w, "HTTP/1.1 200 Connection established\r\n\r\n", false, false)
+  let before = pk_fds()
+  let (got, heard) = pk_through(w, "HTTP/1.1 200 Connection established\r\n\r\n", false, false)
+  debug_assert(got == Ok("fido.cable ELBac"), "upgraded to fido.cable through both TLS layers, the message echoed: " + pk_said(got))
+  debug_assert(!heard.contains(" | ") && heard.starts_with("CONNECT localhost:") && heard.contains("\r\nhost: localhost:"), "the proxy was asked CONNECT for the tunnel server, in TLS: " + heard)
+  debug_assert(before < 0 || pk_fds() == before, "no descriptor left open (the pair, the proxy's connection)")
+}
+
+test "passkey tunnels through an HTTPS proxy: before its 200 the failure is the proxy's (then directly), after it the tunnel's" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  // (the proxy's certificate is checked: a self-signed one fails as the proxy, before any CONNECT)
+  let (strict, heard) = pk_through(w, "HTTP/1.1 200 OK\r\n\r\n", false, true)
+  let before = pk_fds()
+  debug_assert(strict is Err((0, _)) && !heard.contains(" | ") && heard.starts_with("no TLS"), "the proxy's certificate checked: " + pk_said(strict))
+  for answer in ["HTTP/1.1 407 Proxy Authentication Required\r\n\r\n", "HTTP/1.1 502 Bad Gateway\r\n\r\n"] {
+    let (got, _) = pk_through(w, answer, false, false)
+    debug_assert(got is Err((0, _)), "the proxy refused CONNECT: as before its 200: " + pk_said(got))
+  }
+  let (refused, _) = pk_through(w, "HTTP/1.1 200 OK\r\n\r\n", true, false)
+  debug_assert(refused is Err((1, _)), "after the 200, the tunnel server's refusal is the tunnel's: never directly: " + pk_said(refused))
+  debug_assert(before < 0 || pk_fds() == before, "no descriptor left open")
+}
+
+test "passkey tunnels through an HTTPS proxy: TLS inside that fails is the tunnel's; a cancel ends it at once" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  let mut before = -1
+  let at = PkLoop::new(w)
+  let px = at.listen(w)
+  // (the tunnel server: a plain socket that closes once it hears the inner TLS begin, or, `cut`, cancels the tunnel)
+  let plain = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, plain)
+  for cut in [false, true] {
+    let heard : Mutex[Array[String]] = Mutex::new([])
+    let intr = comma_tls::Interrupt::new()
+    let mut got : Result[(comma_tls::SecureConn, Bytes, String), (Int, String)] = Err((9, "not run"))
+    // (a watchdog: the tunnel ended within 5 s, its gate opened, else it is cut and the test fails)
+    let (ga, gb) = pk_gate(w)
+    let late = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        if !comma_tls::plain_readable(gb, 5000) {
+          let _ = late.fetch_add(1)
+          intr.fire()
+        }
+      })
+      spawn(s, fn() -> Unit { px_serve(w, px, "HTTP/1.1 200 OK\r\n\r\n", port, heard) })
+      spawn(s, fn() -> Unit {
+        let fd = tcp_accept(w, plain)
+        let _ = tcp_read(w, fd, 1)
+        if cut {
+          intr.fire()
+          // (held open until the client lets go: only the cancel ends the handshake)
+          while tcp_read(w, fd, 4096).length() > 0 {}
+        }
+        tcp_close(w, fd)
+      })
+      scope(w, fn(ts : Scope) -> Unit {
+        got = tunnel_open(w, ts, "wss://localhost:" + port.to_string() + "/cable/connect/00/00", "wss://cable.example", "https://127.0.0.1:" + px.port.to_string(), intr, verify=false)
+      })
+      let _ = tcp_write(w, ga, "x")
+    })
+    tcp_close(w, ga)
+    tcp_close(w, gb)
+    debug_assert(got is Err((1, _)), "after the 200: the tunnel's failure, never directly (cut " + cut.to_string() + "): " + (match got { Ok(_) => "opened"  Err((k, why)) => k.to_string() + " " + why }))
+    debug_assert(late.load() == 0, "ended at once, not at a timeout")
+    // (counted after the first, so what the first TLS loads stays out of it)
+    if !cut {
+      before = pk_fds()
+    } else {
+      debug_assert(before < 0 || pk_fds() == before, "no descriptor left open")
+    }
+  }
+  tcp_close(w, plain)
+  comma_tls::test_tls_listener_close(w, px)
+  at.done(w)
+}
+
+test "passkey tunnels: the environment's HTTPS proxy as Chromium writes it, NO_PROXY's hosts directly, the HTTP proxy first" {
+  let env = fn(vars : Array[(String, String)]) -> comma_net::ProxySettings {
+    match comma_net::proxy_settings_from_env(fn(n : String) -> String {
+      for v in vars {
+        if v.0 == n {
+          return v.1
+        }
+      }
+      ""
+    }) {
+      Some(s) => s
+      None => abort("no proxy")
+    }
+  }
+  // (the URL looked up as the route asks it: wss: as https:)
+  let url = "https://cable.ua5v.com/cable/connect/00/00"
+  debug_assert(passkey_proxy_answer(env([("HTTPS_PROXY", "https://secure.example:8443")]), url) == "HTTPS secure.example:8443", "HTTPS host:port")
+  debug_assert(passkey_proxy_answer(env([("all_proxy", "https://[2001:db8::1]")]), url) == "HTTPS [2001:db8::1]:443", "ALL_PROXY, IPv6 in brackets, the port 443")
+  debug_assert(passkey_proxy_answer(env([("https_proxy", "https://secure.example"), ("NO_PROXY", ".ua5v.com")]), url) == "DIRECT", "NO_PROXY's host: directly")
+  debug_assert(passkey_proxy_answer(env([("https_proxy", "http://plain.example:3128"), ("all_proxy", "https://secure.example")]), url) == "PROXY plain.example:3128", "https_proxy's HTTP proxy wins")
+  debug_assert(passkey_proxy_answer(env([("https_proxy", "https://secure.example")]), "notaurl") == "", "no URL: no answer")
+  // (read back by the route as the proxy to open it through, an https: one passkey_proxy_of takes)
+  let back = comma_host::tunnel_proxy("HTTPS [2001:db8::1]:443")
+  debug_assert(back == Some("https://[2001:db8::1]"), "the route's proxy: " + back.unwrap_or("none"))
+  debug_assert(passkey_proxy_of(back.unwrap_or("")) is Ok(_), "an HTTPS proxy is gone through")
+  // (the app's own requests still never speak to an HTTPS proxy: directly, as before)
+  debug_assert(env([("https_proxy", "https://secure.example")]).for_origin(comma_net::Origin::{ scheme: "https", host: "salix.comma.surf", port: 443 }) is None, "requests: directly")
+}
+
+test "passkey tunnels' thread: a lone message after the upgrade comes at once, a send goes out while the server is silent, a close ends it" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  let at = PkLoop::new(w)
+  let ws = at.listen(w)
+  let (worker, ctx) : (ui::Worker[PasskeyTunnelCmd, PasskeyTunnelEv], ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) = ui::Worker::pair()
+  let got : Array[String] = []
+  // (what the thread said, until `n` words or `turns` turns of at least 1 ms each (a wait on a gate nobody opens))
+  let (idle_a, idle_b) = pk_gate(w)
+  let hear = fn(n : Int, turns : Int) -> Bool {
+    let mut left = turns
+    while got.length() < n && left > 0 {
+      left = left - 1
+      let _ = comma_tls::plain_readable(idle_b, 1)
+      for e in worker.take_events() {
+        match e.1 {
+          PasskeyTunnelEv::Opened(_, _, p) => got.push("opened " + p)
+          PasskeyTunnelEv::Message(_, _, m) => got.push(m.to_bytes().to_string())
+          PasskeyTunnelEv::OpenFailed(_, _, why) => got.push("failed " + why)
+          PasskeyTunnelEv::Broke(_, _, why) => got.push("broke " + why)
+          PasskeyTunnelEv::Closed(_, _) => got.push("closed")
+          _ => ()
+        }
+      }
+    }
+    got.length() >= n
+  }
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { ws_serve(w, ws, false, hello=true) })
+    spawn(s, fn() -> Unit { passkey_tunnels_run(w, ctx, verify=false) })
+    let _ = worker.send(PasskeyTunnelCmd::Open(1, 1, "wss://localhost:" + ws.port.to_string() + "/cable/connect/00/00", "wss://cable.example", ""))
+    let soon = hear(2, 2000)
+    debug_assert(got.length() == 2 && got[0] == "opened fido.cable" && got[1] == "hi", "the lone message after the upgrade: " + got.join(", "))
+    debug_assert(soon, "at once, not on a later read")
+    // (the server silent: the send still goes, its echo comes back)
+    let _ = worker.send(PasskeyTunnelCmd::Send(1, 1, ImmBytes::from_string("ok?")))
+    let _ = hear(3, 5000)
+    debug_assert(got.length() == 3 && got[2] == "?ko", "sent while the server was silent: " + got.join(", "))
+    let _ = worker.send(PasskeyTunnelCmd::Close(1, 1))
+    worker.close()
+  })
+  tcp_close(w, idle_a)
+  tcp_close(w, idle_b)
+  comma_tls::test_tls_listener_close(w, ws)
+  at.done(w)
+}
+
+// (a client's side of a test proxy's tunnel: TLS to it, CONNECT, its 200, then nested: the pump's side and the near end)
+fn pk_nest(w : World, port : Int, intr : comma_tls::Interrupt) -> (comma_tls::Nest, Int) {
+  let fd = match comma_tls::plain_connect_timeout(w, "127.0.0.1", port, 5000, intr) {
+    Ok(f) => f
+    Err(e) => abort("connect: " + e)
+  }
+  let outer = match comma_tls::secure_over_insecure_for_test(w, fd, "localhost", intr) {
+    Ok(c) => c
+    Err(e) => abort("tls: " + e)
+  }
+  let _ = comma_tls::secure_write(w, outer, "CONNECT localhost:1 HTTP/1.1\r\nhost: localhost:1\r\n\r\n")
+  match head_of(fn() { comma_tls::secure_read(w, outer, cap=1).to_string() }) {
+    Some(h) if status_of(h) == 200 => ()
+    _ => abort("no 200")
+  }
+  match comma_tls::nest_open(w, outer, intr) {
+    Ok(x) => x
+    Err(e) => abort("nest: " + e)
+  }
+}
+
+// (a loopback pair of plain sockets: a gate one thread waits on and another opens)
+fn pk_gate(w : World) -> (Int, Int) {
+  let l = tcp_listen(w, "127.0.0.1", 0)
+  let a = tcp_connect(w, "127.0.0.1", tcp_local_port(w, l))
+  let b = tcp_accept(w, l)
+  tcp_close(w, l)
+  (a, b)
+}
+
+let pk_pattern : String = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ+/"
+
+// (`n` bytes of the pattern from `fd`: true when every one came, in order)
+fn pk_read_all(w : World, fd : Int, n : Int) -> Bool {
+  let mut at = 0
+  while at < n {
+    let got = tcp_read(w, fd, 65536)
+    if got.length() == 0 {
+      return false
+    }
+    for j in 0..<got.length() {
+      if got.code_unit_at(j) != pk_pattern.code_unit_at((at + j) % 64) {
+        return false
+      }
+    }
+    at = at + got.length()
+  }
+  at == n
+}
+
+// (`n` bytes of the pattern to `fd`, 64 KiB at a time)
+fn pk_write_all(w : World, fd : Int, n : Int) -> Bool {
+  let sb = StringBuilder::new()
+  for _ in 0..<1024 {
+    sb.write_string(pk_pattern)
+  }
+  let chunk = sb.to_string()
+  let mut at = 0
+  while at < n {
+    if tcp_write(w, fd, chunk) < 0 {
+      return false
+    }
+    at = at + chunk.length()
+  }
+  true
+}
+
+test "passkey tunnels through an HTTPS proxy: both ways at once, a side that writes all before it reads holds nothing up, every byte through" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  let at = PkLoop::new(w)
+  let px = at.listen(w)
+  let srv = tcp_listen(w, "127.0.0.1", 0)
+  let up = 16 * 1048576
+  let down = 4 * 1048576
+  let intr = comma_tls::Interrupt::new()
+  let ok = AtomicInt::new(0)
+  let timed_out = AtomicInt::new(0)
+  let (gate_a, gate_b) = pk_gate(w)
+  // (opened once the server has read all it was sent: the client closes only then)
+  let (read_a, read_b) = pk_gate(w)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { px_serve(w, px, "HTTP/1.1 200 OK\r\n\r\n", tcp_local_port(w, srv), Mutex::new([])) })
+    // (the server reads and writes at once, on two threads)
+    spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, srv)
+      scope(w, fn(ss : Scope) -> Unit {
+        spawn(ss, fn() -> Unit {
+          if pk_read_all(w, fd, up) {
+            let _ = ok.fetch_add(1)
+          }
+          let _ = tcp_write(w, read_a, "x")
+        })
+        let _ = pk_write_all(w, fd, down)
+      })
+      tcp_close(w, fd)
+    })
+    let (nest, near) = pk_nest(w, px.port, intr)
+    spawn(s, fn() -> Unit { nest.pump(w) })
+    // (a stuck tunnel cut after 30 s, so a deadlock fails here rather than hangs)
+    spawn(s, fn() -> Unit {
+      if !comma_tls::plain_readable(gate_b, 30000) {
+        let _ = timed_out.fetch_add(1)
+        intr.fire()
+      }
+    })
+    // (the client writes all it has before it reads a byte, as a side busy writing does)
+    if pk_write_all(w, near, up) && pk_read_all(w, near, down) {
+      let _ = ok.fetch_add(1)
+    }
+    let _ = comma_tls::plain_readable(read_b, 30000)
+    let _ = tcp_write(w, gate_a, "x")
+    intr.detach()
+    tcp_close(w, near)
+  })
+  debug_assert(timed_out.load() == 0, "no deadlock: done before the 30 s watchdog")
+  debug_assert(ok.load() == 2, "every byte through both ways, in order")
+  for g in [gate_a, gate_b, read_a, read_b] {
+    tcp_close(w, g)
+  }
+  tcp_close(w, srv)
+  comma_tls::test_tls_listener_close(w, px)
+  at.done(w)
+}
+
+test "passkey tunnels through an HTTPS proxy: a cancel cuts at once a write the proxy reads nothing of, nothing left open" (w : World) {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return
+  }
+  // (once before counting: what the first TLS loads stays)
+  let _ = pk_through(w, "HTTP/1.1 200 Connection established\r\n\r\n", false, false)
+  let before = pk_fds()
+  let at = PkLoop::new(w)
+  let px = at.listen(w)
+  let (gate_a, gate_b) = pk_gate(w)
+  let intr = comma_tls::Interrupt::new()
+  let written = AtomicInt::new(0)
+  // (an idle gate to wait on; the pump's end opens `done_a`, a watchdog gives it 1.5 s from the cancel)
+  let (idle_a, idle_b) = pk_gate(w)
+  let (done_a, done_b) = pk_gate(w)
+  let late = AtomicInt::new(0)
+  let mut near = -1
+  scope(w, fn(s : Scope) -> Unit {
+    // (the proxy: a 200, then nothing read until the test lets it go)
+    spawn(s, fn() -> Unit {
+      match comma_tls::test_tls_accept(w, px) {
+        Ok(c) => {
+          let _ = px_head(w, c)
+          let _ = comma_tls::test_tls_write(w, c, "HTTP/1.1 200 OK\r\n\r\n".to_bytes())
+          let _ = tcp_read(w, gate_b, 1)
+          comma_tls::test_tls_close(w, c)
+        }
+        Err(_) => ()
+      }
+    })
+    let (nest, n) = pk_nest(w, px.port, intr)
+    near = n
+    spawn(s, fn() -> Unit {
+      nest.pump(w)
+      let _ = tcp_write(w, done_a, "x")
+    })
+    spawn(s, fn() -> Unit {
+      let chunk = pk_pattern + pk_pattern + pk_pattern + pk_pattern
+      while tcp_write(w, n, chunk) > 0 {
+        let _ = written.fetch_add(chunk.length())
+      }
+    })
+    // (until the writes stop for 300 ms: every buffer to the proxy full, the pump stuck writing to it)
+    let mut last = -1
+    while true {
+      let now = written.load()
+      if now > 0 && now == last {
+        break
+      }
+      last = now
+      let _ = comma_tls::plain_readable(idle_b, 300)
+    }
+    spawn(s, fn() -> Unit {
+      if !comma_tls::plain_readable(done_b, 1500) {
+        let _ = late.fetch_add(1)
+      }
+      // (the proxy let go once the watchdog has its answer)
+      let _ = tcp_write(w, gate_a, "x")
+    })
+    intr.fire()
+  })
+  debug_assert(late.load() == 0, "the cancel ended the pump at once (within 1.5 s), not at its 10 s write timeout")
+  intr.detach()
+  tcp_close(w, near)
+  for g in [gate_a, gate_b, idle_a, idle_b, done_a, done_b] {
+    tcp_close(w, g)
+  }
+  comma_tls::test_tls_listener_close(w, px)
+  at.done(w)
+  debug_assert(before < 0 || pk_fds() == before, "no descriptor left open")
+}

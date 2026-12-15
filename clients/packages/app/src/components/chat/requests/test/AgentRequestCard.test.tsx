@@ -1027,4 +1027,47 @@ describe("AgentRequestCard (personal_im_send)", () => {
     );
     expect(receipt().textContent).toContain("No message was sent");
   });
+
+  it("renders Slack personal_im_send confirmation card with Slack title and verified channel label", async () => {
+    const user = userEvent.setup({ advanceTimers: (ms) => vi.advanceTimersByTime(ms) });
+    const req = asked(
+      { id: "cap-slack-1" },
+      {
+        provider: "slack",
+        senderOpenId: "U0TEST123",
+        senderName: "Lin Chen",
+        targetType: "chat_id",
+        targetId: "C0TEST123",
+        targetLabel: "#engineering",
+        targetLabelVerified: true,
+        text: "Phase 3C is ready for review.",
+        contentSha256: "slack-sha256-test",
+      }
+    );
+    const { core } = show(req);
+
+    const card = screen.getByTestId("agent-request-card");
+    expect(within(card).getByText("Confirm Slack message")).toBeVisible();
+    expect(within(card).getByText("Lin Chen")).toBeVisible();
+    expect(within(card).getByText("#engineering")).toBeVisible();
+    expect(within(card).getByText("Phase 3C is ready for review.")).toBeVisible();
+
+    await user.click(
+      within(card).getByRole("checkbox", {
+        name: "Always send to this target without asking",
+      })
+    );
+    await user.click(within(card).getByRole("button", { name: "Confirm & send" }));
+
+    expect(core.sentTo("agentRequests.decidePersonalImSend")).toEqual([
+      {
+        group: "grp-1",
+        conversation: "cnv-1",
+        request: "cap-slack-1",
+        approved: true,
+        trustTarget: true,
+        contentSha256: "slack-sha256-test",
+      },
+    ]);
+  });
 });

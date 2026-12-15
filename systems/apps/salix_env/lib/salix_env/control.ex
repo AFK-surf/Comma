@@ -149,6 +149,15 @@ defmodule SalixEnv.Control do
     end
   end
 
+  @doc "Fetch the `meta.owner_user_id` of a tenant-scoped stable device, or nil if unowned."
+  @spec device_owner_user_id(String.t(), String.t(), String.t()) ::
+          {:ok, String.t() | nil} | {:error, term()}
+  def device_owner_user_id(device_id, group_id, tenant_id) do
+    with {:ok, device} <- device_record(device_id, group_id, tenant_id) do
+      {:ok, get_in(device, ["meta", "owner_user_id"])}
+    end
+  end
+
   defp device_record(device_id, group_id, tenant_id) do
     if Ids.valid_group_id_for_tenant?(group_id, tenant_id) do
       case Registry.get_device(tenant_id, group_id, device_id) do

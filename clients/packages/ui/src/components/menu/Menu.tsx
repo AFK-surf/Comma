@@ -234,10 +234,6 @@ export const MenuItem = <T extends object = object>({
                     (appearance === "sidebar"
                       ? menuItemClasses.activeSidebar
                       : menuItemClasses.active))),
-              state.isPressed &&
-                (layout === "row"
-                  ? menuItemClasses.pressed
-                  : menuItemClasses.tilePressed),
               layout === "tile" && state.isSelected && menuItemClasses.tileSelected,
               state.isFocusVisible &&
                 (layout === "row"

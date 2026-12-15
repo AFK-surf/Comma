@@ -5,10 +5,12 @@ defmodule SalixVoice.Carrier.WebSocket do
   Every text frame is a JSON object that names its message in `type`. Binary
   frames are raw audio in the agreed format, at most 16 KB each; paced silence
   frames are audio too. The first client frame must be `session.start`
-  `{audio_format, client, display_name?}`, where `client` names the client and
-  version (for example `comma-voice/1.0.0`), or `session.resume
-  {resume_token, audio_format, client}` to take over a live call after a lost
-  connection. `client.metrics {underruns, jitter_ms, buffer_ms, rtt_ms}` is
+  `{audio_format, client, display_name?, local_device_id?}`, where `client`
+  names the client and version (for example `comma-voice/1.0.0`), or
+  `session.resume {resume_token, audio_format, client, local_device_id?}` to
+  take over a live call after a lost connection. `local_device_id` is the
+  station device the desktop client runs on; it lets `call.file` show a
+  local file there. `client.metrics {underruns, jitter_ms, buffer_ms, rtt_ms}` is
   optional playback telemetry; a malformed one is ignored. `error.code` is the
   integer close code that follows the error. Unknown fields and message types
   are ignored in both directions.
@@ -30,7 +32,13 @@ defmodule SalixVoice.Carrier.WebSocket do
   @subprotocol "comma.voice.v1"
   @max_frame_bytes 16 * 1024
   @max_text_bytes 16 * 1024
+  @max_command_bytes 4_096
+  @max_active_app_bytes 128
+  @max_task_id_bytes 256
+  @device_id_regex ~r/\A[A-Za-z0-9._:-]{1,128}\z/
+  @client_request_id_regex ~r/\A[A-Za-z0-9._:-]{1,64}\z/
   @formats %{"pcmu_8k" => :pcmu_8k, "pcm16_24k" => :pcm16_24k}
+  @modes %{"cua" => :cua, "voice" => :voice}
   @metrics [
     {"underruns", :underruns},
     {"jitter_ms", :jitter_ms},
@@ -89,9 +97,17 @@ defmodule SalixVoice.Carrier.WebSocket do
     with {:ok, format} <- Map.fetch(@formats, message["audio_format"]),
          client when is_binary(client) and client != "" and byte_size(client) <= 128 <-
            message["client"],
-         {:ok, display_name} <- display_name(message["display_name"]) do
-      {:ok, [{:start, %{audio_format: format, client: client, display_name: display_name}}],
-       %{state | phase: :started, audio_format: format}}
+         {:ok, display_name} <- display_name(message["display_name"]),
+         {:ok, local} <- local_device_id(message) do
+      start = %{
+        audio_format: format,
+        client: client,
+        display_name: display_name,
+        local_device_id: local,
+        text_only?: message["text_only"] == true
+      }
+
+      {:ok, [{:start, start}], %{state | phase: :started, audio_format: format}}
     else
       _ ->
         {:error,
@@ -104,8 +120,11 @@ defmodule SalixVoice.Carrier.WebSocket do
          client when is_binary(client) and client != "" and byte_size(client) <= 128 <-
            message["client"],
          token when is_binary(token) and token != "" and byte_size(token) <= 256 <-
-           message["resume_token"] do
-      {:ok, [{:resume, %{audio_format: format, client: client, resume_token: token}}],
+           message["resume_token"],
+         {:ok, local} <- local_device_id(message) do
+      resume = %{audio_format: format, client: client, resume_token: token}
+
+      {:ok, [{:resume, Map.put(resume, :local_device_id, local)}],
        %{state | phase: :started, audio_format: format}}
     else
       _ ->
@@ -137,7 +156,104 @@ defmodule SalixVoice.Carrier.WebSocket do
     if metrics == %{}, do: {:ok, [], state}, else: {:ok, [{:metrics, metrics}], state}
   end
 
+  defp decode_message("call.mode", message, state) do
+    with {:ok, mode} <- Map.fetch(@modes, message["mode"]),
+         {:ok, device_id} <- parse_device_id(message) do
+      {:ok, [{:call_mode, %{mode: mode, device_id: device_id}}], state}
+    else
+      _ -> {:ok, [], state}
+    end
+  end
+
+  defp decode_message("call.command", %{"text" => text} = message, state) when is_binary(text) do
+    with trimmed when trimmed != "" and byte_size(trimmed) <= @max_command_bytes <-
+           String.trim(text),
+         {:ok, device_id} <- parse_device_id(message),
+         {:ok, request_id} <- parse_client_request_id(message) do
+      {:ok,
+       [
+         {:call_command,
+          %{
+            text: trimmed,
+            device_id: device_id,
+            client_request_id: request_id,
+            active_app: parse_active_app(message)
+          }}
+       ], state}
+    else
+      _ -> {:ok, [], state}
+    end
+  end
+
+  defp decode_message("call.command", _message, state), do: {:ok, [], state}
+
+  defp decode_message("call.task_cancelled", message, state) do
+    with {:ok, delegation_id} <- bounded_id(message["delegation_id"]),
+         {:ok, task_id} <- bounded_id(message["task_id"]) do
+      {:ok, [{:task_cancelled, %{delegation_id: delegation_id, task_id: task_id}}], state}
+    else
+      _ -> {:ok, [], state}
+    end
+  end
+
   defp decode_message(_type, _message, state), do: {:ok, [], state}
+
+  defp bounded_id(value) when is_binary(value) do
+    case String.trim(value) do
+      trimmed when trimmed != "" and byte_size(trimmed) <= @max_task_id_bytes -> {:ok, trimmed}
+      _ -> :error
+    end
+  end
+
+  defp bounded_id(_value), do: :error
+
+  defp local_device_id(%{"local_device_id" => nil}), do: {:ok, nil}
+  defp local_device_id(message), do: parse_device_id(message, "local_device_id")
+
+  defp parse_device_id(message, key \\ "device_id") do
+    case Map.fetch(message, key) do
+      :error ->
+        {:ok, nil}
+
+      {:ok, id} when is_binary(id) ->
+        trimmed = String.trim(id)
+        if Regex.match?(@device_id_regex, trimmed), do: {:ok, trimmed}, else: :error
+
+      {:ok, _} ->
+        :error
+    end
+  end
+
+  # The client's own id for a command, echoed on its delegation's updates.
+  defp parse_client_request_id(message) do
+    case Map.fetch(message, "client_request_id") do
+      :error ->
+        {:ok, nil}
+
+      {:ok, id} when is_binary(id) ->
+        if Regex.match?(@client_request_id_regex, id), do: {:ok, id}, else: :error
+
+      {:ok, _} ->
+        :error
+    end
+  end
+
+  # Optional frontmost application name on `call.command`; control characters and newlines are
+  # normalized to spaces and malformed/oversized values are ignored without rejecting the frame.
+  defp parse_active_app(%{"active_app" => value}) when is_binary(value) do
+    if String.valid?(value) do
+      cleaned =
+        value
+        |> String.replace(~r/[\r\n\x00-\x1F\x7F]+/u, " ")
+        |> String.trim()
+
+      if cleaned != "" and byte_size(cleaned) <= @max_active_app_bytes, do: cleaned, else: nil
+    else
+      nil
+    end
+  end
+
+  defp parse_active_app(_message), do: nil
 
   defp display_name(nil), do: {:ok, nil}
 
@@ -182,6 +298,15 @@ defmodule SalixVoice.Carrier.WebSocket do
       when call_state in [:listening, :speaking, :thinking, :working],
       do: {[json(%{"type" => "call.state", "state" => Atom.to_string(call_state)})], state}
 
+  def encode({:call_mode, mode, device_id}, state) when mode in [:cua, :voice] do
+    {[
+       json(
+         %{"type" => "call.mode", "mode" => Atom.to_string(mode)}
+         |> put_text("device_id", device_id)
+       )
+     ], state}
+  end
+
   def encode({:delegation, %{delegation_id: id, status: status} = update}, state)
       when is_binary(id) and status in ["started", "progress", "done", "failed"] do
     {[
@@ -190,6 +315,16 @@ defmodule SalixVoice.Carrier.WebSocket do
          |> put_text("summary", update[:summary])
          |> put_text("task_id", update[:task_id])
          |> put_text("task_title", update[:task_title])
+         |> put_text("client_request_id", update[:client_request_id])
+       )
+     ], state}
+  end
+
+  def encode({:file, %{id: id, device_id: device_id, path: path} = file}, state) do
+    {[
+       json(
+         %{"type" => "call.file", "id" => id, "device_id" => device_id, "path" => path}
+         |> put_text("label", file[:label])
        )
      ], state}
   end

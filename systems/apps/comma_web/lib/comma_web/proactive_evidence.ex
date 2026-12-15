@@ -328,6 +328,27 @@ defmodule CommaWeb.ProactiveEvidence do
 
   def unfurl_allowed_item?(_item), do: false
 
+  @doc """
+  Whether `ProactiveResearch` may run `web_read` for `matter`. In addition to
+  the primary item being permitted, any grouped untrusted item or private
+  Gmail/Outlook item (outside watched-term `mentions_your_work`) blocks
+  `web_read` for the whole matter so related private mail cannot inherit a
+  Slack member's fetch permission.
+  """
+  def unfurl_allowed_matter?(matter) when is_map(matter) do
+    unfurl_allowed_item?(matter) and
+      not Enum.any?(ProactiveMatters.items([matter]), &blocks_matter_web_read?/1)
+  end
+
+  def unfurl_allowed_matter?(_matter), do: false
+
+  defp blocks_matter_web_read?(item) when is_map(item) do
+    CommaWeb.ProactiveTrust.untrusted?(item) or
+      (item["toolkit"] in ~w(gmail outlook) and item["relationship"] != "mentions_your_work")
+  end
+
+  defp blocks_matter_web_read?(_item), do: false
+
   # A permalink's `p` digits are the message ts without its dot.
   defp permalink_ts(digits) when byte_size(digits) > 6 do
     {seconds, micros} = String.split_at(digits, -6)

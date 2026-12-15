@@ -1273,16 +1273,6 @@ button.comma-chat-user-bubble-toggle:focus-visible {
   background: var(--color-bg-secondary);
 }
 
-.comma-chat-ref-card:active {
-  scale: 0.99;
-  transition-duration:
-    var(--motion-duration-press-travel), var(--motion-duration-press-travel),
-    var(--motion-duration-press-travel), var(--motion-duration-press-travel);
-  transition-timing-function:
-    var(--motion-easing-press-travel), var(--motion-easing-press-travel),
-    var(--motion-easing-press-travel), var(--motion-easing-press-travel);
-}
-
 .comma-chat-ref-card:focus-visible {
   outline: 2px solid var(--color-border-brand);
   outline-offset: 2px;
@@ -1507,7 +1497,6 @@ button.comma-chat-attachment-pill:hover {
 }
 
 .comma-chat-skill-option {
-  --button-press-scale: 0.985;
   display: flex;
   min-width: 0;
   cursor: pointer;
@@ -1938,8 +1927,4 @@ button.comma-chat-attachment-pill:hover {
 .comma-chat-message-action-button:hover {
   background: var(--color-sidebar-bg-item);
   color: var(--color-text-primary);
-}
-
-.comma-chat-message-action-button:active {
-  scale: 0.97;
 }

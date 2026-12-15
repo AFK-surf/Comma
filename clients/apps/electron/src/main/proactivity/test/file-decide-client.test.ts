@@ -153,13 +153,16 @@ describe("createFileDecideClient", () => {
     expect(outgoing!.headers.has("x-comma-client-capabilities")).toBe(false);
   });
 
-  it("answers null for a skipped ranking or a refusal", async () => {
+  it("preserves skipped_reason for a skipped ranking and answers null for a refusal", async () => {
     const skipped = client({
       ok: false,
       skipped_reason: "budget_exhausted",
       elapsed_ms: 1,
     });
-    expect(await skipped.decide(request, new AbortController().signal)).toBeNull();
+    expect(await skipped.decide(request, new AbortController().signal)).toMatchObject({
+      ok: false,
+      skipped_reason: "budget_exhausted",
+    });
     const refused = client({ error: "invalid" }, 400);
     expect(await refused.decide(request, new AbortController().signal)).toBeNull();
   });

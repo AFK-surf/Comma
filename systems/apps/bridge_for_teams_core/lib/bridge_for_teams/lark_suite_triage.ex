@@ -8,26 +8,63 @@ defmodule BridgeForTeams.LarkSuiteTriage do
 
   require Logger
 
-  alias BridgeForTeams.{Observability, Projects}
+  alias BridgeForTeams.{Observability, Operators, Projects}
   alias BridgeForTeams.Salix.Client
   alias BridgeForTeams.Schema.{Organization, User}
 
   @audit_action "integration.lark_suite.triage_text_revealed"
   @audit_resource_type "im_triage_message_text"
 
+  # The writes that can change which chats an AI colleague listens in.
+  @listening_changes [:add_chats, :set_chat, :set_source]
+
   @doc """
   Calls one admin function for the Router of `group_id` in `org`'s tenant.
+  A write that can change which chats an AI colleague listens in reads the
+  triage overview before and after it, and tells the colleague
+  (`Operators.after_listening_change/3`) when the write succeeded or its
+  answer was lost (`:timeout`, `:unavailable`); a refusal reads nothing more.
   """
   @spec call(Organization.t(), String.t(), atom(), map()) :: {:ok, term()} | {:error, term()}
-  def call(%Organization{salix_tenant_id: tenant_id}, group_id, function, request)
-      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) do
+  def call(%Organization{salix_tenant_id: tenant_id} = org, group_id, function, request)
+      when function in @listening_changes and is_binary(tenant_id) and tenant_id != "" and
+             is_binary(group_id) do
+    case Operators.listening_operator(org, group_id) do
+      nil ->
+        admin_call(org, group_id, function, request)
+
+      project ->
+        before = Operators.triage_connects(org, group_id)
+        result = admin_call(org, group_id, function, request)
+
+        # A refusal changed nothing; a write whose answer was lost may have.
+        if may_have_changed?(result),
+          do:
+            Operators.after_listening_change(
+              project,
+              before,
+              Operators.triage_connects(org, group_id)
+            )
+
+        result
+    end
+  end
+
+  def call(org, group_id, function, request), do: admin_call(org, group_id, function, request)
+
+  defp admin_call(%Organization{salix_tenant_id: tenant_id}, group_id, function, request)
+       when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) do
     Client.impl().lark_suite_triage(
       function,
       Map.merge(request, %{tenant_id: tenant_id, group_id: group_id})
     )
   end
 
-  def call(_org, _group_id, _function, _request), do: {:error, :tenant_not_ready}
+  defp admin_call(_org, _group_id, _function, _request), do: {:error, :tenant_not_ready}
+
+  defp may_have_changed?({:ok, _answer}), do: true
+  defp may_have_changed?({:error, reason}), do: reason in [:timeout, :unavailable]
+  defp may_have_changed?(_other), do: false
 
   @doc "The name of the org's project (Agent Swarm) whose Group is `group_id`, or nil."
   @spec swarm_name(Organization.t(), String.t() | nil) :: String.t() | nil

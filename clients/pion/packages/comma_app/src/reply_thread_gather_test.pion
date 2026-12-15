@@ -1,0 +1,873 @@
+// The reply thread gathered over a conversation (P-90; ReplyThreadOverlay.tsx): every message of the thread leaves its
+// row in the transcript for its place above the composer and goes back as it closes, one of it drawn in every frame;
+// a reply come while it is open glides the others up; with motion reduced nothing moves; and Back to bottom is the
+// thread's own while it is open, by the thread's own scroll.
+
+fn rtg_said(id : String, words : String, at : Int) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms + at.to_int64() * 1000L, parts: [comma_app_state::Part::Said(words)] }
+}
+
+fn rtg_agent(id : String, words : String, at : Int) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms + at.to_int64() * 1000L, parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+fn rtg_link(message : String, reply_to : String, root : String) -> comma_app_state::ReplyLink {
+  comma_app_state::ReplyLink::{ message, reply_to, thread_root: root }
+}
+
+// (a Task's conversation: the thread of `m1` (its reply `m2` and a later one `m5`) and another turn between them)
+fn rtg_short() -> Array[comma_app_state::Message] {
+  [
+    rtg_said("m1", "Alpha asks about staging", 0),
+    rtg_agent("m2", "Bravo says staging is ready", 1),
+    rtg_said("m3", "Charlie asks about the changelog", 2),
+    rtg_agent("m4", "Delta says the changelog is written", 3),
+    rtg_agent("m5", "Echo follows up on staging", 4),
+  ]
+}
+
+fn rtg_short_links() -> Array[comma_app_state::ReplyLink] {
+  // (no line of the other turn's own: `m5`'s runs clear to `m2`, so no preview of the root repeats its words)
+  [rtg_link("m2", "m1", "m1"), rtg_link("m5", "m2", "m1")]
+}
+
+fn rtg_model(msgs : Array[comma_app_state::Message], links : Array[comma_app_state::ReplyLink]) -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", msgs)])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  m
+}
+
+fn rtg_page(m : comma_app_state::AppModel, reduced~ : Bool = false) -> (ui::Tester, Array[view::Scroll]) {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  ui::set_reduced_motion(Some(reduced))
+  let made : Array[view::Scroll] = []
+  thread_scroll_probe[0] = Some(fn(sc : view::Scroll) { made.push(sc) })
+  // (a copy flying back to its row passes over the rows between, their words under the backdrop as it fades: the
+  // flight itself, as ReplyThreadOverlay's)
+  ui::words_over_known([("", 8)])
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_reduce_motion(reduced)
+  t.run_for(800.0)
+  (t, made)
+}
+
+fn rtg_done(t : ui::Tester) -> Unit {
+  thread_scroll_probe[0] = None
+  ui::set_reduced_motion(None)
+  t.dispose()
+}
+
+fn rtg_open(m : comma_app_state::AppModel, id : String) -> Unit {
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: id, from: "", excerpt: "x" }))
+}
+
+// (every place `words` is drawn in the frame just drawn, with how opaque: (y, alpha), those seen at all)
+fn rtg_drawn(t : ui::Tester, words : String) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for d in t.drawn() {
+    if d.words == words && d.alpha > 0.01 {
+      out.push((d.y, d.alpha))
+    }
+  }
+  out
+}
+
+fn rtg_y(t : ui::Tester, words : String) -> Double {
+  let ds = rtg_drawn(t, words)
+  debug_assert(ds.length() == 1, "\"\{words}\" drawn once: \{ds.length()} times")
+  if ds.length() > 0 { ds[0].0 } else { -1.0 }
+}
+
+fn rtg_s(xs : Array[Double]) -> String {
+  let out : Array[String] = []
+  for x in xs {
+    out.push("\{x}")
+  }
+  out.join(", ")
+}
+
+fn rtg_back(t : ui::Tester) -> Int {
+  t.all(view::Role::Button, label=msg("chat_back_to_bottom")).length()
+}
+
+// (`frames` frames a 60th of a second apart, `words` each: where it is drawn in each; never drawn twice in a frame)
+fn rtg_track(t : ui::Tester, words : Array[String], frames : Int, label : String) -> Array[Array[Double]] {
+  let out : Array[Array[Double]] = []
+  for _w in words {
+    out.push([])
+  }
+  for f in 0..<frames {
+    t.frame(ms=16.0)
+    for i, w in words {
+      let ds = rtg_drawn(t, w)
+      debug_assert(ds.length() <= 1, "\{label}: \"\{w}\" drawn \{ds.length()} times in frame \{f}: its row and its copy both seen")
+      debug_assert(ds.length() == 1 && ds[0].1 > 0.99, "\{label}: \"\{w}\" whole in frame \{f} (one picture moves, none fades): \{ds.length()} drawn")
+      out[i].push(if ds.length() > 0 { ds[0].0 } else { -1.0 })
+    }
+  }
+  out
+}
+
+// (a way from `from` to `to` in steps: it sets out near `from`, never jumps more than `most` of the way in a frame,
+// never turns back, has places in between and ends at `to`)
+fn rtg_assert_way(ys : Array[Double], from : Double, to : Double, label : String, most~ : Double = 0.35) -> Unit {
+  let far = (to - from).abs()
+  debug_assert(far > 24.0, "\{label}: it has a way to go: \{from} -> \{to}")
+  let dir = if to > from { 1.0 } else { -1.0 }
+  debug_assert((ys[0] - from).abs() < far * most, "\{label}: it sets out from where it was (\{from}), not from \{ys[0]}")
+  let mut between = 0
+  let mut prev = from
+  for i, y in ys {
+    debug_assert((y - prev) * dir >= -0.51, "\{label}: frame \{i} goes back: \{prev} -> \{y}")
+    debug_assert((y - prev).abs() <= far * most + 1.0, "\{label}: frame \{i} jumps \{(y - prev).abs()} of \{far}")
+    if (y - from).abs() > 1.0 && (y - to).abs() > 1.0 {
+      between += 1
+    }
+    prev = y
+  }
+  debug_assert(between >= 4, "\{label}: \{between} frames on the way between \{from} and \{to}: \{rtg_s(ys)}")
+  debug_assert((ys[ys.length() - 1] - to).abs() <= 0.51, "\{label}: it ends at \{to}, not \{ys[ys.length() - 1]}")
+}
+
+test "reply thread: the whole thread gathers above the composer, each message flown from its row and back, one of it drawn in every frame" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let (t, _made) = rtg_page(m)
+  let thread = ["Alpha asks about staging", "Bravo says staging is ready", "Echo follows up on staging"]
+  let others = ["Charlie asks about the changelog", "Delta says the changelog is written"]
+  let at_rest : Array[Double] = []
+  for w in thread {
+    at_rest.push(rtg_y(t, w))
+  }
+  let others_rest : Array[Double] = []
+  for w in others {
+    others_rest.push(rtg_y(t, w))
+  }
+  // (opened from the reply in the middle of it: its root and its later reply come too)
+  rtg_open(m, "m2")
+  let ways = rtg_track(t, thread, 40, "opening")
+  t.run_for(400.0)
+  let (_gx, gy, _gw, gh) = match t.query(view::Role::Group, label=msg("chat_reply_thread")) { Some(n) => n.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert(gh > 0.0, "the thread's layer")
+  let gathered : Array[Double] = []
+  for w in thread {
+    gathered.push(rtg_y(t, w))
+  }
+  debug_assert(gathered[0] < gathered[1] && gathered[1] < gathered[2], "gathered in the conversation's order: \{rtg_s(gathered)}")
+  debug_assert(gathered[2] > gy + gh - 160.0, "gathered at the layer's foot, over the composer: \{gathered[2]} in \{gy}..\{gy + gh}")
+  // (packed together: the other thread's messages that stood between them are not among them)
+  debug_assert(gathered[2] - gathered[0] < at_rest[2] - at_rest[0] - 40.0, "packed together: \{rtg_s(gathered)} from \{rtg_s(at_rest)}")
+  for i, w in thread {
+    rtg_assert_way(ways[i], at_rest[i], gathered[i], "opening, \"\{w}\"")
+  }
+  for i, w in others {
+    debug_assert((rtg_y(t, w) - others_rest[i]).abs() <= 0.51, "\"\{w}\" is none of the thread: where it was, under the backdrop")
+  }
+  // (closed by the space around it: each goes back to its row)
+  t.tap(700.0, gy + 8.0)
+  debug_assert(m.reply_thread_root("t-smoke") is None, "a press on the space around it closes it")
+  let back = rtg_track(t, thread, 30, "closing")
+  t.run_for(400.0)
+  for i, w in thread {
+    rtg_assert_way(back[i], gathered[i], at_rest[i], "closing, \"\{w}\"")
+    debug_assert((rtg_y(t, w) - at_rest[i]).abs() <= 0.51, "\"\{w}\" back in its row")
+  }
+  debug_assert(t.query(view::Role::Group, label=msg("chat_reply_thread")) is None, "the layer gone once its way out is over")
+  t.run_for(600.0)
+  t.assert_idle()
+  rtg_done(t)
+}
+
+test "reply thread: closed on its way in, each copy turns back from where it is drawn; a press on a copy keeps it open" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let (t, _made) = rtg_page(m)
+  let w = "Alpha asks about staging"
+  let rest = rtg_y(t, w)
+  rtg_open(m, "m1")
+  let _ = rtg_track(t, [w], 6, "opening")
+  let mid = rtg_y(t, w)
+  t.run_for(600.0)
+  let up = rtg_y(t, w)
+  debug_assert((mid - rest).abs() > 4.0 && (mid - up).abs() > 4.0, "six frames in it is on its way: \{rest} .. \{mid} .. \{up}")
+  // (a press on a copy is not one on the space around it)
+  match t.drawn_of(w) {
+    Some((x, y)) => t.tap(x + 4.0, y + 4.0)
+    None => debug_assert(false, "the copy drawn")
+  }
+  t.run_for(200.0)
+  debug_assert(m.reply_thread_root("t-smoke") == Some("m1"), "a press on a copy keeps the thread")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, true))
+  debug_assert(m.reply_thread_root("t-smoke") is None, "Escape closes it")
+  let _ = rtg_track(t, [w], 5, "closing")
+  let part = rtg_y(t, w)
+  // (opened again before it is back: it goes on from where it is drawn, no jump to either end)
+  rtg_open(m, "m1")
+  t.frame(ms=16.0)
+  let again = rtg_y(t, w)
+  debug_assert((again - part).abs() < (up - rest).abs() * 0.35, "opened again from where it was drawn (\{part}), not from \{again}")
+  t.run_for(800.0)
+  debug_assert((rtg_y(t, w) - up).abs() <= 0.51, "gathered again")
+  rtg_done(t)
+}
+
+test "reply thread: a reply come while it is open rises in at the foot as the ones before it glide up" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "m1")
+  t.run_for(800.0)
+  let before = ["Alpha asks about staging", "Bravo says staging is ready", "Echo follows up on staging"]
+  let was : Array[Double] = []
+  for w in before {
+    was.push(rtg_y(t, w))
+  }
+  let more = rtg_short()
+  more.push(rtg_agent("m6", "Foxtrot adds a last note on staging", 5))
+  let links = rtg_short_links()
+  links.push(rtg_link("m6", "m5", "m1"))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", more))
+  let ways = rtg_track(t, before, 24, "a reply come")
+  t.run_for(400.0)
+  let now : Array[Double] = []
+  for w in before {
+    now.push(rtg_y(t, w))
+  }
+  let came = rtg_y(t, "Foxtrot adds a last note on staging")
+  debug_assert(came > now[2], "the reply come at the foot: \{came} under \{now[2]}")
+  for i, w in before {
+    // (spatial-move on surface-smooth-out is quickest as it sets out: over half its way in no single frame)
+    rtg_assert_way(ways[i], was[i], now[i], "a reply come, \"\{w}\"", most=0.6)
+  }
+  rtg_done(t)
+}
+
+test "reply thread: with motion reduced nothing moves; the copies fade in and out and the rows show again at once" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let (t, _made) = rtg_page(m, reduced=true)
+  let w = "Bravo says staging is ready"
+  let rest = rtg_y(t, w)
+  rtg_open(m, "m2")
+  let ys : Array[Double] = []
+  let alphas : Array[Double] = []
+  for f in 0..<16 {
+    t.frame(ms=16.0)
+    let ds = rtg_drawn(t, w)
+    debug_assert(ds.length() <= 1, "reduced, opening: drawn \{ds.length()} times in frame \{f}")
+    if ds.length() == 1 {
+      ys.push(ds[0].0)
+      alphas.push(ds[0].1)
+    }
+  }
+  t.run_for(400.0)
+  let up = rtg_y(t, w)
+  debug_assert((up - rest).abs() > 24.0, "gathered: \{rest} -> \{up}")
+  let mut partly = 0
+  for i, y in ys {
+    debug_assert((y - up).abs() <= 0.51, "reduced, opening: frame \{i} drawn at \{y}, not where it is gathered (\{up}): nothing moves")
+    if alphas[i] > 0.05 && alphas[i] < 0.95 {
+      partly += 1
+    }
+    debug_assert(i == 0 || alphas[i] >= alphas[i - 1] - 0.001, "reduced, opening: it only fades in: \{rtg_s(alphas)}")
+  }
+  debug_assert(partly >= 3, "reduced, opening: it fades in over frames, never at once: \{rtg_s(alphas)}")
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  let mut fading = 0
+  for f in 0..<16 {
+    t.frame(ms=16.0)
+    let ds = rtg_drawn(t, w)
+    // (its row shows again at once, where it was; its copy fades where it is gathered)
+    let mut row = 0
+    for d in ds {
+      if (d.0 - rest).abs() <= 0.51 {
+        debug_assert(d.1 > 0.99, "reduced, closing: its row whole at once in frame \{f}")
+        row += 1
+      } else {
+        debug_assert((d.0 - up).abs() <= 0.51, "reduced, closing: its copy stays where it is gathered in frame \{f}: \{d.0}")
+        if d.1 > 0.05 && d.1 < 0.95 {
+          fading += 1
+        }
+      }
+    }
+    debug_assert(row == 1, "reduced, closing: its row shown in frame \{f}")
+  }
+  debug_assert(fading >= 3, "reduced, closing: its copy fades out over frames: \{fading}")
+  t.run_for(600.0)
+  debug_assert((rtg_y(t, w) - rest).abs() <= 0.51, "back in its row")
+  t.assert_idle()
+  rtg_done(t)
+}
+
+// (a long conversation, and in it a long thread: `u-0` and every agent's message after it)
+fn rtg_long() -> (Array[comma_app_state::Message], Array[comma_app_state::ReplyLink]) {
+  let msgs : Array[comma_app_state::Message] = []
+  let links : Array[comma_app_state::ReplyLink] = []
+  for i in 0..<60 {
+    if i % 2 == 0 {
+      msgs.push(rtg_said("u-\{i}", "Question \{i}: how is the release going today?", i * 60))
+    } else {
+      msgs.push(rtg_agent("a-\{i}", "Answer \{i}: the build passed.\n\nThe checks ran on every platform and the notes are drafted for review.", i * 60))
+      links.push(rtg_link("a-\{i}", "u-0", "u-0"))
+    }
+  }
+  (msgs, links)
+}
+
+test "reply thread: Back to bottom is the thread's own while it is open, by the thread's own scroll; the conversation's comes back as it closes" {
+  let (msgs, links) = rtg_long()
+  let m = rtg_model(msgs, links)
+  let (t, made) = rtg_page(m)
+  debug_assert(made.length() >= 1, "the conversation's scroll made")
+  let sc = made[made.length() - 1]
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let cx = area.rect.0 + area.rect.2 * 0.5
+  let cy = area.rect.1 + area.rect.3 * 0.5
+  // (the conversation scrolled up off its foot: its Back to bottom shown)
+  t.wheel(cx, cy, -2400.0)
+  t.run_for(600.0)
+  let held = sc.drawn_now()
+  debug_assert(sc.most() - held > 200.0 && rtg_back(t) == 1, "the conversation off its foot shows its Back to bottom: at=\{held} most=\{sc.most()}")
+  // (a thread of one message, all of it in sight: no Back to bottom at all, the conversation's hidden)
+  let mut lone_at = -1
+  for i in 1..<30 {
+    let ds = rtg_drawn(t, "Question \{i * 2}: how is the release going today?")
+    if lone_at < 0 && ds.length() == 1 && ds[0].0 > cy - 150.0 && ds[0].0 < cy + 150.0 {
+      lone_at = i * 2
+    }
+  }
+  debug_assert(lone_at > 0, "a message of no thread in sight")
+  rtg_open(m, "u-\{lone_at}")
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Group, label=msg("chat_reply_thread")) is Some(_), "the thread's layer")
+  debug_assert(rtg_back(t) == 0, "a thread all in sight shows no Back to bottom, and the conversation's is hidden: \{rtg_back(t)}")
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  t.run_for(600.0)
+  debug_assert(rtg_back(t) == 1 && (sc.drawn_now() - held).abs() <= 1.0, "closed: the conversation's Back to bottom again, by its own scroll")
+  // (a thread longer than the window: at its own foot as it opens, no Back to bottom)
+  rtg_open(m, "u-0")
+  t.run_for(800.0)
+  let newest = "Answer 59: the build passed."
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (_lx, ly, _lw, lh) = layer.rect
+  let seen_in_layer = fn(w : String) -> Bool {
+    for d in t.drawn() {
+      if d.alpha > 0.5 && d.words.contains(w) && d.y >= ly && d.y < ly + lh {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(seen_in_layer(newest), "the long thread opens at its own foot")
+  debug_assert(rtg_back(t) == 0, "at its own foot: no Back to bottom, whatever the conversation's scroll")
+  // (the wheel over it scrolls the thread, never the conversation under it)
+  t.wheel(cx, ly + lh * 0.5, -900.0)
+  t.run_for(600.0)
+  debug_assert((sc.drawn_now() - held).abs() <= 1.0, "the conversation under it stays where it was: \{sc.drawn_now()} from \{held}")
+  debug_assert(!seen_in_layer(newest), "the wheel took the thread up off its foot")
+  debug_assert(rtg_back(t) == 1, "the thread off its own foot shows its own Back to bottom: \{rtg_back(t)}")
+  t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+  t.run_for(600.0)
+  debug_assert(m.reply_thread_root("t-smoke") == Some("u-0"), "Back to bottom keeps the thread open")
+  debug_assert(seen_in_layer(newest) && rtg_back(t) == 0, "it brings the thread to its own foot, and goes")
+  debug_assert((sc.drawn_now() - held).abs() <= 1.0, "the conversation under it not moved by it")
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  t.run_for(600.0)
+  debug_assert(rtg_back(t) == 1, "closed: the conversation's Back to bottom again")
+  t.tap_text(msg("chat_back_to_bottom"))
+  t.run_for(800.0)
+  debug_assert((sc.drawn_now() - sc.most()).abs() <= 1.0 && rtg_back(t) == 0, "and it is the conversation's: it goes to the conversation's foot")
+  rtg_done(t)
+}
+
+test "reply thread: a send in it answers the message picked and keeps it open; the reply being sent and the one streaming in join it" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "m2")
+  t.run_for(800.0)
+  debug_assert(m.dispatch(comma_app_state::AppAction::SendTo("t-smoke", "Golf answers in the thread")) == [comma_app_state::Effect::SendReply("t-smoke", "Golf answers in the thread", "m2")], "the first send answers the message picked")
+  debug_assert(m.reply_thread_root("t-smoke") == Some("m1") && m.reply_target.get() is None, "the thread stays open, the pick taken")
+  // (the send not yet taken and the reply streaming in have no root from the owner: they join by what they answer)
+  let more = rtg_short()
+  more.push(rtg_said("crid-1", "Golf answers in the thread", 6))
+  more.push(rtg_agent("draft:d1", "Hotel streams an answer", 7))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplyJoins([rtg_link("crid-1", "m2", ""), rtg_link("draft:d1", "crid-1", "")]))))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", more))
+  t.run_for(800.0)
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (_lx, ly, _lw, lh) = layer.rect
+  for w in ["Golf answers in the thread", "Hotel streams an answer"] {
+    let y = rtg_y(t, w)
+    debug_assert(y >= ly && y < ly + lh, "\"\{w}\" gathered in the thread: \{y} in \{ly}..\{ly + lh}")
+  }
+  // (a later send answers the thread's newest committed message: never the send not yet taken, nor the stream)
+  debug_assert(m.dispatch(comma_app_state::AppAction::SendTo("t-smoke", "India")) == [comma_app_state::Effect::SendReply("t-smoke", "India", "m5")], "a later send answers its newest committed message")
+  rtg_done(t)
+}
+
+fn rtg_layers(t : ui::Tester) -> Int {
+  t.all(view::Role::Group, label=msg("chat_reply_thread")).length()
+}
+
+test "reply thread: another root chosen while one is open retires that one; closed, none is left, and a layer on its way out shows no Back to bottom" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let (t, _made) = rtg_page(m)
+  let a = "Alpha asks about staging"
+  let c = "Charlie asks about the changelog"
+  let a_rest = rtg_y(t, a)
+  let c_rest = rtg_y(t, c)
+  rtg_open(m, "m1")
+  t.run_for(800.0)
+  debug_assert(rtg_layers(t) == 1 && (rtg_y(t, a) - a_rest).abs() > 24.0, "the first thread gathered")
+  // (the other turn's message chosen while it is open: its thread opens in the first one's place)
+  rtg_open(m, "m3")
+  t.run_for(800.0)
+  debug_assert(m.reply_thread_root("t-smoke") == Some("m3"), "the thread chosen is the one open")
+  debug_assert(rtg_layers(t) == 1, "one layer once the first is gone: \{rtg_layers(t)}")
+  debug_assert((rtg_y(t, a) - a_rest).abs() <= 0.51, "the first thread's message back in its row")
+  debug_assert((rtg_y(t, c) - c_rest).abs() > 24.0, "the second thread's message gathered")
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  t.run_for(800.0)
+  debug_assert(rtg_layers(t) == 0, "closed: no layer left, the first one's neither: \{rtg_layers(t)}")
+  debug_assert((rtg_y(t, c) - c_rest).abs() <= 0.51 && (rtg_y(t, a) - a_rest).abs() <= 0.51, "every message back in its row")
+  t.assert_idle()
+  rtg_done(t)
+}
+
+test "reply thread: a long thread off its foot closed and a short one opened at once: the one on its way out shows no Back to bottom" {
+  let (msgs, links) = rtg_long()
+  let m = rtg_model(msgs, links)
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "u-0")
+  t.run_for(800.0)
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (lx, ly, lw, lh) = layer.rect
+  t.wheel(lx + lw * 0.5, ly + lh * 0.5, -900.0)
+  t.run_for(600.0)
+  debug_assert(rtg_back(t) == 1, "the long thread off its foot shows its Back to bottom")
+  // (closed, and a thread of one message opened before the long one's way out is over)
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  rtg_open(m, "u-58")
+  for f in 0..<12 {
+    t.frame(ms=16.0)
+    debug_assert(rtg_back(t) == 0, "frame \{f}: no Back to bottom, the layer on its way out shows none: \{rtg_back(t)}")
+  }
+  t.run_for(800.0)
+  debug_assert(rtg_layers(t) == 1 && rtg_back(t) == 0, "the short thread alone, all of it in sight")
+  rtg_done(t)
+}
+
+// (what the core says of `thread`'s older pages: whether one can be read now, and where from ("": not said))
+fn rtg_older(m : comma_app_state::AppModel, thread : String, older : Bool, from~ : String = "") -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([comma_app_state::ChatLive::{ thread, status: None, activity: None, older, older_cursor: from, reply: comma_app_state::ReplyWait::NotAwaited }]))))
+}
+
+fn rtg_asked(fx : Array[comma_app_state::Effect], cmd : comma_app_state::MoreCmd) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(cmd) {
+      n += 1
+    }
+  }
+  n
+}
+
+// (the long conversation from its message `from` on: what a page of its history not read yet leaves held)
+fn rtg_from(msgs : Array[comma_app_state::Message], from : Int) -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i, x in msgs {
+    if i >= from {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (whether `words` is drawn in the thread's layer, after its scroll is taken to its top)
+fn rtg_at_thread_top(t : ui::Tester, words : String) -> Bool {
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (lx, ly, lw, lh) = layer.rect
+  t.wheel(lx + lw * 0.5, ly + lh * 0.5, -100000.0)
+  t.run_for(600.0)
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words == words && d.y >= ly && d.y < ly + lh {
+      return true
+    }
+  }
+  false
+}
+
+// (the whole of it on one conversation `id`, whose thread of `u-0` is opened from a reply while only its newest 40
+// messages are held; `context`: whether the read around its root is one the core answers)
+fn rtg_history(id : String) -> Unit {
+  let (msgs, links) = rtg_long()
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(id)), threads=[(id, rtg_from(msgs, 20))])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let context = comma_app_state::MoreCmd::MessageContext(id, "u-0")
+  let older = comma_app_state::MoreCmd::LoadOlder(id)
+  let (t, _made) = rtg_page(m)
+  // (the server has more; the conversation, long and at its foot, asks for none of it by itself)
+  rtg_older(m, id, true)
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, context) == 0 && rtg_asked(fx, older) == 0, "nothing read before a thread opens: \{rtg_asked(fx, older)}")
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: id, message_id: "a-21", from: "", excerpt: "x" }))
+  t.run_for(800.0)
+  debug_assert(m.reply_thread_root(id) == Some("u-0"), "the thread of the root its reply names")
+  debug_assert(rtg_asked(fx, context) == 1, "its root asked for with the messages around it, once: \{rtg_asked(fx, context)}")
+  debug_assert(rtg_asked(fx, older) == 1, "and the page before what is held, not waiting on that read: \{rtg_asked(fx, older)}")
+  // (that page being read: nothing asked meanwhile; come without the root, the next one)
+  rtg_older(m, id, false)
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, older) == 1, "none asked while one is read")
+  m.act(comma_app_state::AppAction::ChatLoaded(id, rtg_from(msgs, 10)))
+  rtg_older(m, id, true)
+  t.run_for(400.0)
+  debug_assert(rtg_asked(fx, older) == 2 && rtg_asked(fx, context) == 1, "a page come without the root: the next one, the root's own read not asked again: \{rtg_asked(fx, older)}")
+  // (a read that failed, or brought the page held already: read from the same place still, and not asked again)
+  rtg_older(m, id, false)
+  t.run_for(100.0)
+  rtg_older(m, id, true)
+  t.run_for(200.0)
+  rtg_older(m, id, false)
+  t.run_for(100.0)
+  rtg_older(m, id, true)
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, older) == 2, "a read that reached no further back is not asked again: \{rtg_asked(fx, older)}")
+  // (the core says where it reads from; a page all hidden that reached further back shows nothing new: the next one)
+  rtg_older(m, id, true, from="11")
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, older) == 3, "the core reads from further back: the next page: \{rtg_asked(fx, older)}")
+  rtg_older(m, id, false, from="11")
+  t.run_for(100.0)
+  rtg_older(m, id, true, from="11")
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, older) == 3, "from the same place again: none asked: \{rtg_asked(fx, older)}")
+  // (a server whose word of where it reads from goes forward again: no page asked for that)
+  rtg_older(m, id, false, from="11")
+  t.run_for(100.0)
+  rtg_older(m, id, true, from="14")
+  t.run_for(200.0)
+  rtg_older(m, id, false, from="14")
+  t.run_for(100.0)
+  rtg_older(m, id, true, from="11")
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, older) == 3, "from no further back: none asked: \{rtg_asked(fx, older)}")
+  // (the root come: gathered at the thread's head, and no page more)
+  rtg_older(m, id, false, from="11")
+  m.act(comma_app_state::AppAction::ChatLoaded(id, msgs))
+  rtg_older(m, id, true, from="2")
+  t.run_for(800.0)
+  debug_assert(rtg_asked(fx, older) == 3, "the root held and nothing apart: no page more: \{rtg_asked(fx, older)}")
+  // (the root held, what was read around it standing apart from what is held: the pages between only with the thread
+  // at its top; none once they meet, nor for a thread closed)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::HistoryBoundaries(["u-20"]))))
+  t.run_for(200.0)
+  debug_assert(rtg_asked(fx, older) == 3, "apart, the thread at its foot: none asked")
+  debug_assert(rtg_at_thread_top(t, "Question 0: how is the release going today?"), "the root at the thread's head")
+  debug_assert(rtg_asked(fx, older) == 4, "apart, the thread at its top: the page between: \{rtg_asked(fx, older)}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::HistoryBoundaries([]))))
+  t.run_for(200.0)
+  m.act(comma_app_state::AppAction::ClearReplyTarget)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::HistoryBoundaries(["u-20"]))))
+  t.run_for(800.0)
+  debug_assert(rtg_asked(fx, older) == 4 && rtg_asked(fx, context) == 1, "closed: nothing read for it")
+  rtg_done(t)
+}
+
+test "reply thread: opened from a reply whose root the conversation does not hold, the pages before what is held are read till the root is held and they meet" {
+  rtg_history("t-smoke")
+}
+
+test "reply thread: in a Task its station hosts, where no read around its root answers, the pages before what is held bring the root" {
+  rtg_history("station:ws-1:thr-9")
+}
+
+test "reply thread: its root said anew as a page of history comes, the thread open stays up, gathers the whole of it and is answered in it" {
+  // (the conversation held from its 20th message on. `a-21` answers `u-10`, not held, which is all that is known of
+  // its thread)
+  let (msgs, _) = rtg_long()
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", rtg_from(msgs, 20))])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([rtg_link("a-21", "u-10", "u-10"), rtg_link("a-23", "a-21", "u-10")]))))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let (t, _made) = rtg_page(m)
+  rtg_older(m, "t-smoke", true)
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "a-21", from: "", excerpt: "x" }))
+  t.run_for(800.0)
+  debug_assert(m.reply_thread_root("t-smoke") == Some("u-10"), "the thread of the one it answers, as far as is known")
+  debug_assert(rtg_asked(fx, comma_app_state::MoreCmd::LoadOlder("t-smoke")) == 1, "its root not held: the page before")
+  let layers = fn() -> Int { t.all(view::Role::ScrollArea, label=msg("chat_reply_thread")).length() }
+  let gathered = fn(words : String) -> Bool {
+    let (lx, ly, lw, lh) = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread")).rect
+    for d in t.drawn() {
+      if d.alpha > 0.5 && d.words.contains(words) && d.x >= lx && d.x < lx + lw && d.y >= ly && d.y < ly + lh {
+        return true
+      }
+    }
+    false
+  }
+  debug_assert(layers() == 1 && gathered("Answer 21:"), "the thread up, the reply chosen in it")
+  // (the page comes: `u-10` is itself an answer in `u-4`'s thread, so `a-21` and `a-23` are in that one)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", msgs))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies([rtg_link("u-10", "u-4", "u-4"), rtg_link("a-21", "u-10", "u-4"), rtg_link("a-23", "a-21", "u-4")]))))
+  rtg_older(m, "t-smoke", false)
+  t.frame(ms=16.0)
+  debug_assert(m.reply_thread_root("t-smoke") == Some("u-4"), "its root as the conversation says it now")
+  debug_assert(layers() == 1, "the same layer, not one going and one coming: \{layers()}")
+  t.run_for(800.0)
+  debug_assert(layers() == 1 && gathered("Answer 21:") && gathered("Answer 23:"), "the thread still up with what it held")
+  debug_assert(gathered("Question 10:") && gathered("Question 4:"), "and the whole of it gathered: the one answered and its root")
+  // (answered: the message picked first, then the thread's newest committed message)
+  debug_assert(m.dispatch(comma_app_state::AppAction::SendTo("t-smoke", "One")) == [comma_app_state::Effect::SendReply("t-smoke", "One", "a-21")], "the first send answers the message picked")
+  debug_assert(m.dispatch(comma_app_state::AppAction::SendTo("t-smoke", "Two")) == [comma_app_state::Effect::SendReply("t-smoke", "Two", "a-23")], "a later send answers the thread's newest, in the thread as it is now")
+  rtg_done(t)
+}
+
+test "reply thread: the pages one opening asks for by itself are counted; spent, the reader back at the thread's top has more asked" {
+  let (msgs, links) = rtg_long()
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", rtg_from(msgs, 20))])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(links))))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let older = comma_app_state::MoreCmd::LoadOlder("t-smoke")
+  let (t, _made) = rtg_page(m)
+  rtg_older(m, "t-smoke", true, from="1000")
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "a-21", from: "", excerpt: "x" }))
+  t.run_for(800.0)
+  // (page after page that shows nothing, each read from further back: the root never comes)
+  for i in 1..<30 {
+    rtg_older(m, "t-smoke", false, from="\{1000 - i}")
+    t.run_for(32.0)
+    rtg_older(m, "t-smoke", true, from="\{1000 - i}")
+    t.run_for(32.0)
+  }
+  debug_assert(rtg_asked(fx, older) == 20, "no more than its count asked by itself: \{rtg_asked(fx, older)}")
+  // (the reader takes the thread, long and at its foot, to its top: asked again, once, from where the last reached)
+  let _ = rtg_at_thread_top(t, "")
+  debug_assert(rtg_asked(fx, older) == 21, "back at its top by the reader's own doing: the next page: \{rtg_asked(fx, older)}")
+  t.run_for(400.0)
+  debug_assert(rtg_asked(fx, older) == 21, "and none by itself for the same place: \{rtg_asked(fx, older)}")
+  rtg_done(t)
+}
+
+test "reply thread: a history boundary elsewhere in the conversation is not a thread's that is held whole: no page read for it" {
+  // (a short thread at the conversation's foot, held whole; the conversation's held messages stand apart far before it)
+  let (msgs, _) = rtg_long()
+  let m = rtg_model(msgs, [rtg_link("a-57", "u-56", "u-56")])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let (t, _made) = rtg_page(m)
+  rtg_older(m, "t-smoke", true)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::HistoryBoundaries(["u-20"]))))
+  t.run_for(200.0)
+  m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "a-57", from: "", excerpt: "x" }))
+  t.run_for(800.0)
+  debug_assert(m.reply_thread_root("t-smoke") == Some("u-56"), "the short thread open")
+  debug_assert(rtg_asked(fx, comma_app_state::MoreCmd::LoadOlder("t-smoke")) == 0 && rtg_asked(fx, comma_app_state::MoreCmd::MessageContext("t-smoke", "u-56")) == 0, "held whole, the boundary before it another's: nothing read: \{rtg_asked(fx, comma_app_state::MoreCmd::LoadOlder("t-smoke"))}")
+  // (the boundary between its own two messages: the page between, the thread at its top)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::HistoryBoundaries(["a-57"]))))
+  t.run_for(400.0)
+  debug_assert(rtg_asked(fx, comma_app_state::MoreCmd::LoadOlder("t-smoke")) == 1, "apart within itself: the page between: \{rtg_asked(fx, comma_app_state::MoreCmd::LoadOlder("t-smoke"))}")
+  rtg_done(t)
+}
+
+test "reply thread: a page of its history come at its head leaves a reader off its foot where they read" {
+  let (msgs, links) = rtg_long()
+  // (the conversation from its 21st message on: the thread's root and its first replies not held)
+  let held : Array[comma_app_state::Message] = []
+  for i, x in msgs {
+    if i >= 20 {
+      held.push(x)
+    }
+  }
+  let m = rtg_model(held, links)
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "a-21")
+  t.run_for(800.0)
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (lx, ly, lw, lh) = layer.rect
+  t.wheel(lx + lw * 0.5, ly + lh * 0.5, -700.0)
+  t.run_for(600.0)
+  debug_assert(rtg_back(t) == 1, "the reader off the thread's foot")
+  // (a reply in sight in the thread, and where it is drawn)
+  let mut read = -1
+  let mut read_y = 0.0
+  for i in 11..<30 {
+    for d in t.drawn() {
+      if read < 0 && d.alpha > 0.5 && d.words.contains("Answer \{i * 2 + 1}: the build passed.") && d.y > ly + 60.0 && d.y < ly + lh - 60.0 {
+        read = i * 2 + 1
+        read_y = d.y
+      }
+    }
+  }
+  debug_assert(read > 0, "a reply read in the thread")
+  // (the page before comes: the thread's root and its earlier replies at its head)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", msgs))
+  t.run_for(800.0)
+  let mut now_y = -1.0e9
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains("Answer \{read}: the build passed.") && d.y >= ly && d.y < ly + lh {
+      now_y = d.y
+    }
+  }
+  debug_assert((now_y - read_y).abs() <= 1.0, "what was read stays where it was: \{read_y} -> \{now_y}")
+  debug_assert(rtg_back(t) == 1, "still off its foot: its Back to bottom stays")
+  rtg_done(t)
+}
+
+test "reply thread: the reply streaming in grown by a word on the same line brings a reader off its foot back at once" {
+  let (msgs, links) = rtg_long()
+  let with_stream = fn(words : String) -> Array[comma_app_state::Message] {
+    let next = msgs.copy()
+    next.push(rtg_agent("draft:s1", words, 4000))
+    next
+  }
+  let m = rtg_model(with_stream("Streaming"), links)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplyJoins([rtg_link("draft:s1", "a-59", "")]))))
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "u-0")
+  t.run_for(800.0)
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (lx, ly, lw, lh) = layer.rect
+  t.wheel(lx + lw * 0.5, ly + lh * 0.5, -900.0)
+  t.run_for(600.0)
+  debug_assert(rtg_back(t) == 1, "off its foot by the hand")
+  // (one more word, the line no longer: as tall as it was)
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", with_stream("Streaming on")))
+  t.run_for(300.0)
+  let mut seen = false
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains("Streaming on") && d.y >= ly && d.y + d.h <= ly + lh + 1.0 {
+      seen = true
+    }
+  }
+  debug_assert(seen && rtg_back(t) == 0, "back at its foot at once, its Back to bottom gone: \{rtg_back(t)}")
+  rtg_done(t)
+}
+
+test "reply thread: Reply is offered on a committed message alone, and answers the message its row shows as it is pressed" {
+  let msgs = rtg_short()
+  msgs.push(rtg_said("crid-9", "Juliet was not sent", 6))
+  msgs.push(rtg_agent("draft:d9", "Kilo is still streaming", 7))
+  let m = rtg_model(msgs, rtg_short_links())
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Change("send:crid-9", "failed:network"))))
+  let (t, _made) = rtg_page(m)
+  let menu = fn(words : String) -> Bool {
+    match t.drawn_of(words) {
+      Some((x, y)) => t.right_click(x + 4.0, y + 4.0)
+      None => debug_assert(false, "\"\{words}\" drawn")
+    }
+    t.run_for(400.0)
+    let offered = t.query(view::Role::MenuItem, label=msg("chat_reply")) is Some(_)
+    debug_assert(t.query(view::Role::MenuItem, label=msg("common_copy")) is Some(_), "the menu of \"\{words}\" open")
+    offered
+  }
+  let shut = fn() {
+    t.key(ui::key_escape)
+    t.run_for(400.0)
+  }
+  debug_assert(!menu("Juliet was not sent"), "a send that failed offers no Reply")
+  shut()
+  debug_assert(!menu("Kilo is still streaming"), "the reply streaming in offers no Reply")
+  shut()
+  debug_assert(menu("Delta says the changelog is written"), "a committed message offers Reply")
+  t.click(view::Role::MenuItem, label=msg("chat_reply"))
+  t.run_for(200.0)
+  debug_assert(m.reply_target.get() == Some(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m4", from: "Worker", excerpt: "Delta says the changelog is written" }), "Reply picks the message pressed")
+  rtg_done(t)
+}
+
+test "reply thread: the reply streaming in keeps the thread at its foot as it grows" {
+  let (msgs, links) = rtg_long()
+  let m = rtg_model(msgs, links)
+  let (t, _made) = rtg_page(m)
+  rtg_open(m, "u-0")
+  t.run_for(800.0)
+  let layer = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread"))
+  let (lx, ly, lw, lh) = layer.rect
+  let stream = fn(k : Int) -> String {
+    let mut words = "Streaming in the thread:"
+    for i in 0..<k {
+      words = words + "\n\nPart \{i} of the reply, a paragraph of it."
+    }
+    words
+  }
+  let foot_seen = fn(k : Int) -> Bool {
+    let last = if k == 0 { "Streaming in the thread:" } else { "Part \{k - 1} of the reply, a paragraph of it." }
+    for d in t.drawn() {
+      if d.alpha > 0.5 && d.words.contains(last) && d.y >= ly && d.y + d.h <= ly + lh + 1.0 {
+        return true
+      }
+    }
+    false
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplyJoins([rtg_link("draft:s1", "a-59", "")]))))
+  for k in 0..<5 {
+    let next = msgs.copy()
+    next.push(rtg_agent("draft:s1", stream(k), 4000))
+    m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", next))
+    t.run_for(400.0)
+    debug_assert(foot_seen(k), "part \{k}: the stream's newest words in sight at the thread's foot")
+    debug_assert(rtg_back(t) == 0, "part \{k}: at its foot, no Back to bottom")
+  }
+  // (taken up off its foot by the hand, the next part brings it back: ReplyThreadOverlay's
+  // `viewport.scrollTop = viewport.scrollHeight` on every change of the thread)
+  t.wheel(lx + lw * 0.5, ly + lh * 0.5, -900.0)
+  t.run_for(600.0)
+  debug_assert(rtg_back(t) == 1, "off its foot by the hand")
+  let next = msgs.copy()
+  next.push(rtg_agent("draft:s1", stream(5), 4000))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", next))
+  t.run_for(400.0)
+  debug_assert(foot_seen(5) && rtg_back(t) == 0, "the stream grown brings it back to its foot")
+  rtg_done(t)
+}
+
+test "reply thread: a row taken for another message as the list scrolls replies to the message it shows" {
+  let (msgs, links) = rtg_long()
+  let m = rtg_model(msgs, links)
+  let (t, _made) = rtg_page(m)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region"))
+  let (ax, ay, aw, ah) = area.rect
+  // (the questions in sight now, each with where it is drawn)
+  let in_sight = fn() -> Array[(Int, Double, Double)] {
+    let out : Array[(Int, Double, Double)] = []
+    for i in 1..<30 {
+      for d in t.drawn() {
+        if d.alpha > 0.5 && d.words == "Question \{i * 2}: how is the release going today?" && d.y > ay + 40.0 && d.y + d.h < ay + ah - 40.0 {
+          out.push((i * 2, d.x, d.y))
+        }
+      }
+    }
+    out
+  }
+  // (each one's menu opened and shut once: made for the row that shows it now)
+  let first = in_sight()
+  debug_assert(first.length() >= 2, "questions in sight at the foot: \{first.length()}")
+  for q in first {
+    t.right_click(q.1 + 4.0, q.2 + 4.0)
+    t.run_for(300.0)
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+  }
+  // (scrolled far up: the rows are taken for other messages)
+  t.wheel(ax + aw * 0.5, ay + ah * 0.5, -3000.0)
+  t.run_for(800.0)
+  let then = in_sight()
+  debug_assert(then.length() >= 2, "other questions in sight further up: \{then.length()}")
+  for q in then {
+    for was in first {
+      debug_assert(q.0 != was.0, "another message than those at the foot")
+    }
+    t.right_click(q.1 + 4.0, q.2 + 4.0)
+    t.run_for(300.0)
+    t.click(view::Role::MenuItem, label=msg("chat_reply"))
+    t.run_for(200.0)
+    let picked = match m.reply_target.get() { Some(r) => r.message_id; None => "" }
+    debug_assert(picked == "u-\{q.0}", "Reply on question \{q.0} picks it, not \{picked}")
+    m.act(comma_app_state::AppAction::ClearReplyTarget)
+    t.run_for(600.0)
+  }
+  rtg_done(t)
+}

@@ -44,19 +44,53 @@ defmodule Salix.Control.OAuthBindings do
     end
   end
 
+  @lookup_page_size 64
+
   def get_by_alias(group_id, provider, alias_name)
       when is_binary(group_id) and is_binary(provider) and is_binary(alias_name) do
-    case SalixStore.S3.list(Keys.ctl_oauth_group_bindings_prefix(group_id), max_keys: 64) do
-      {:ok, %{objects: objects}} ->
-        Enum.reduce_while(objects, {:error, :not_found}, fn %{key: key}, acc ->
-          case Store.get_record(key) do
-            {:ok, %{"provider" => ^provider, "alias" => ^alias_name} = binding} ->
-              {:halt, {:ok, binding}}
+    find_by_alias_page(
+      Keys.ctl_oauth_group_bindings_prefix(group_id),
+      provider,
+      alias_name,
+      nil,
+      MapSet.new()
+    )
+  end
 
-            _ ->
-              {:cont, acc}
-          end
-        end)
+  defp find_by_alias_page(prefix, provider, alias_name, token, seen) do
+    opts = [max_keys: @lookup_page_size]
+    opts = if token, do: Keyword.put(opts, :continuation_token, token), else: opts
+
+    case SalixStore.S3.list(prefix, opts) do
+      {:ok, %{objects: objects, next: next}} ->
+        found =
+          Enum.reduce_while(objects, :not_found, fn %{key: key}, acc ->
+            case Store.get_record(key) do
+              {:ok, %{"provider" => ^provider, "alias" => ^alias_name} = binding} ->
+                {:halt, {:ok, binding}}
+
+              _ ->
+                {:cont, acc}
+            end
+          end)
+
+        case found do
+          {:ok, binding} ->
+            {:ok, binding}
+
+          :not_found when is_nil(next) ->
+            {:error, :not_found}
+
+          :not_found when is_binary(next) and next != "" ->
+            if MapSet.member?(seen, next) do
+              {:error, :invalid_pagination}
+            else
+              find_by_alias_page(prefix, provider, alias_name, next, MapSet.put(seen, next))
+            end
+
+          :not_found ->
+            {:error, :invalid_pagination}
+        end
 
       {:error, reason} ->
         {:error, reason}
@@ -118,32 +152,69 @@ defmodule Salix.Control.OAuthBindings do
   # Only a complete lookup can establish absence or a unique account.
   # The conventional alias is an explicit choice and can return immediately.
   def select_provider_record(group_id, provider, preferred_alias) do
-    with {:ok, %{objects: objects, next: next}} <-
-           SalixStore.S3.list(Keys.ctl_oauth_group_bindings_prefix(group_id), max_keys: 64) do
-      Enum.reduce_while(objects, {:candidates, []}, fn %{key: key}, {:candidates, found} ->
-        case Store.get_record(key) do
-          {:ok, %{"provider" => ^provider, "alias" => ^preferred_alias} = binding} ->
-            {:halt, {:ok, binding}}
+    select_provider_record_page(
+      Keys.ctl_oauth_group_bindings_prefix(group_id),
+      provider,
+      preferred_alias,
+      nil,
+      MapSet.new(),
+      []
+    )
+  end
 
-          {:ok, %{"provider" => ^provider} = binding} ->
-            {:cont, {:candidates, [binding | found]}}
+  defp select_provider_record_page(prefix, provider, preferred_alias, token, seen, found) do
+    opts = [max_keys: @lookup_page_size]
+    opts = if token, do: Keyword.put(opts, :continuation_token, token), else: opts
 
-          {:ok, _other} ->
-            {:cont, {:candidates, found}}
+    case SalixStore.S3.list(prefix, opts) do
+      {:ok, %{objects: objects, next: next}} ->
+        objects
+        |> Enum.reduce_while({:candidates, found}, fn %{key: key}, {:candidates, acc} ->
+          case Store.get_record(key) do
+            {:ok, %{"provider" => ^provider, "alias" => ^preferred_alias} = binding} ->
+              {:halt, {:ok, binding}}
 
-          {:error, reason} ->
-            {:halt, {:error, {:oauth_binding_read_failed, reason}}}
+            {:ok, %{"provider" => ^provider} = binding} ->
+              {:cont, {:candidates, [binding | acc]}}
+
+            {:ok, _other} ->
+              {:cont, {:candidates, acc}}
+
+            {:error, reason} ->
+              {:halt, {:error, {:oauth_binding_read_failed, reason}}}
+          end
+        end)
+        |> case do
+          {:candidates, acc} when is_nil(next) ->
+            case acc do
+              [] -> {:error, :not_found}
+              [binding] -> {:ok, binding}
+              _ -> {:error, :ambiguous_oauth_accounts}
+            end
+
+          {:candidates, acc} when is_binary(next) and next != "" ->
+            if MapSet.member?(seen, next) do
+              {:error, :invalid_pagination}
+            else
+              select_provider_record_page(
+                prefix,
+                provider,
+                preferred_alias,
+                next,
+                MapSet.put(seen, next),
+                acc
+              )
+            end
+
+          {:candidates, _acc} ->
+            {:error, :invalid_pagination}
+
+          result ->
+            result
         end
-      end)
-      |> case do
-        {:candidates, _} when not is_nil(next) -> {:error, :oauth_binding_lookup_incomplete}
-        {:candidates, []} -> {:error, :not_found}
-        {:candidates, [binding]} -> {:ok, binding}
-        {:candidates, _} -> {:error, :ambiguous_oauth_accounts}
-        result -> result
-      end
-    else
-      {:error, reason} -> {:error, {:oauth_binding_lookup_failed, reason}}
+
+      {:error, reason} ->
+        {:error, {:oauth_binding_lookup_failed, reason}}
     end
   end
 

@@ -53,6 +53,7 @@ let TRAY_CAPSULE_HEIGHT : Double = comma_tokens::space_xl
 pub enum TrayMenuAction {
   OpenComma
   QuickChat
+  QuickCua
   PointAsk
   OpenTask(String)
   MoreTasks
@@ -76,6 +77,8 @@ pub struct TrayMenuExtras {
   pub point_to_ask_hint : String
   pub quick_chat_enabled : Bool
   pub quick_chat_hint : String
+  // Quick Control Computer's row (macOS, while it runs): its shortcut's keys ("" none); None no row.
+  pub quick_cua : Option[String]
   pub usage_refreshing : Bool
   pub usage_refresh_failed : Bool
   pub now_ms : Int64
@@ -90,6 +93,7 @@ pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
   point_to_ask_hint: "",
   quick_chat_enabled: false,
   quick_chat_hint: "",
+  quick_cua: None,
   usage_refreshing: false,
   usage_refresh_failed: false,
   now_ms: 0L,
@@ -215,7 +219,9 @@ pub fn tray_menu_skin(platform : comma_app_state::Platform, dark : Bool) -> Tray
       }
     }
   } else {
-    let c = comma_ui::colors()
+    // (the colours of `dark`, as its alphas below are: never the window's theme read again, which a tray panel
+    // beside the first window may not share)
+    let c = comma_ui::colors_as(dark)
     TraySkin::{
       windows: false,
       dark,
@@ -727,6 +733,12 @@ pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras
   push_row(rows, row_ids, "action:open", TrayRowKind::ActionRow(msg("electron_tray_open", args=name_args), open_hint, TrayMenuAction::OpenComma, false, false, false, false, "", false))
   if signed_in && extras.quick_chat_enabled {
     push_row(rows, row_ids, "action:quick-chat", TrayRowKind::ActionRow(msg("electron_tray_quick_chat"), extras.quick_chat_hint, TrayMenuAction::QuickChat, false, false, false, false, "", false))
+  }
+  // (status-tray.ts `quick-cua`: after Quick Chat, on macOS while it runs)
+  match extras.quick_cua {
+    Some(keys) if mac && signed_in =>
+      push_row(rows, row_ids, "action:quick-cua", TrayRowKind::ActionRow(msg("electron_tray_quick_control_computer"), tray_shortcut_display(keys, m.platform), TrayMenuAction::QuickCua, false, false, false, false, "", false))
+    _ => ()
   }
   if mac && signed_in && extras.point_to_ask_enabled {
     push_row(rows, row_ids, "action:point-ask", TrayRowKind::ActionRow(msg("electron_tray_point_to_ask"), extras.point_to_ask_hint, TrayMenuAction::PointAsk, false, false, false, false, "", false))

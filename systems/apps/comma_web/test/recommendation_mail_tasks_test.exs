@@ -109,6 +109,64 @@ defmodule CommaWeb.RecommendationMailTasksTest do
     assert byte_size(SalixIM.MailInteraction.key(matter["source_id"], matter["source_ref"])) < 600
   end
 
+  test "prepare and keep_mail preserve Outlook calendar events in data.items and reserve up to 5 slots for replied_in_your_thread" do
+    inbox_msgs =
+      for n <- 1..40 do
+        %{
+          "threadId" => "t-#{n}",
+          "messageId" => "m-#{n}",
+          "webUrl" => "https://outlook.office.com/mail/m-#{n}"
+        }
+      end
+
+    reply_msg = %{
+      "threadId" => "t-reply",
+      "messageId" => "m-reply",
+      "webUrl" => "https://outlook.office.com/mail/m-reply"
+    }
+
+    event_item = %{"webUrl" => "https://outlook.office.com/calendar/e-1", "id" => "e-1"}
+
+    candidates =
+      Enum.map(
+        inbox_msgs,
+        &%{"url" => &1["webUrl"], "relationship" => "your_recent_inbox_and_upcoming_events"}
+      ) ++
+        [%{"url" => reply_msg["webUrl"], "relationship" => "replied_in_your_thread"}] ++
+        [
+          %{
+            "url" => event_item["webUrl"],
+            "relationship" => "your_recent_inbox_and_upcoming_events"
+          }
+        ]
+
+    collection = %{
+      facts: [
+        %{
+          "sourceId" => "ca-out",
+          "toolkit" => "outlook",
+          "items" => candidates,
+          "data" => %{"messages" => inbox_msgs ++ [reply_msg], "items" => [event_item]}
+        }
+      ]
+    }
+
+    kept =
+      collection
+      |> RecommendationMailTasks.prepare(%{
+        "default_group_id" => "unavailable",
+        "router_agent_id" => "router"
+      })
+      |> CommaWeb.MemberSourceIngest.keep_mail()
+
+    [fact] = kept.facts
+    assert length(fact["data"]["messages"]) == 40
+    kept_urls = MapSet.new(fact["items"], & &1["url"])
+    assert MapSet.member?(kept_urls, "https://outlook.office.com/calendar/e-1")
+    assert MapSet.member?(kept_urls, "https://outlook.office.com/mail/m-reply")
+    assert MapSet.size(kept_urls) == 41
+  end
+
   defp snapshot do
     %{
       "protocolVersion" => 1,

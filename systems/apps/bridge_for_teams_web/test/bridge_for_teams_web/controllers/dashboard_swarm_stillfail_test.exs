@@ -571,6 +571,45 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfailTest do
                |> data()
     end
 
+    test "linking a Monoid workspace to an AI colleague queues its self-onboarding catch-up",
+         %{conn: conn, org: org, project: target} do
+      {:ok, source} =
+        Projects.create_project(org.id, %{"name" => "Platform", "slug" => "platform"})
+
+      onboard_rows = fn project ->
+        import Ecto.Query
+
+        BridgeForTeams.Repo.all(
+          from(r in BridgeForTeams.Schema.ReconcileOutbox,
+            where:
+              r.aggregate_id == ^project.id and r.status == "pending" and
+                fragment("?->>'mode' = 'sync' AND ?->>'onboard' = 'true'", r.payload, r.payload)
+          )
+        )
+      end
+
+      reuse = fn ->
+        conn
+        |> post(swarm_path(org, target, "/stillfail/reuse"), %{
+          "source_project_id" => source.id,
+          "device_id" => "dev_plat"
+        })
+        |> json_response(200)
+      end
+
+      # An ordinary Swarm queues nothing.
+      reuse.()
+      assert onboard_rows.(target) == []
+
+      target
+      |> Ecto.Changeset.change(operator_role_template: "custom", operator_charter: "Help.")
+      |> BridgeForTeams.Repo.update!()
+
+      reuse.()
+      assert [_row] = onboard_rows.(target)
+      assert onboard_rows.(source) == []
+    end
+
     test "GET /stillfail and GET /connections filter available_org_stations by permission and expose monoid summary",
          %{conn: conn, org: org, project: target} do
       {:ok, src_a} = Projects.create_project(org.id, %{"name" => "Alpha", "slug" => "alpha"})

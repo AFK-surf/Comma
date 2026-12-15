@@ -443,7 +443,9 @@ fn notifications_category(c : view::View, m : comma_app_state::AppModel) -> Unit
 // a word, `padding-inline: spacing-xs`), a ridge under it in its ridge colour moved down spacing-xxs, the cap over it:
 // radius-md, a border-width-default edge, shadow-xs, text-md (15px) × 0.9 = 13.5 medium; `state` 1 recording (the
 // editing colours, the dark theme's own in dark), 2 a refused chord (the error ones, no ridge showing))
-fn keycap(parent : view::View, cap : String, state : Int) -> Unit {
+// (`held`: its control pressed while it waits (`.settings-shortcut[data-state="idle"]:active`): the cap down to its
+// ridge by border-width-default over feedback-in, back over feedback-out, on smooth-out; kept still with motion reduced)
+fn keycap(parent : view::View, cap : String, state : Int, held~ : () -> Bool = fn() { false }) -> Unit {
   let side = (comma_tokens::space_5xl + comma_tokens::space_xs) * 0.9
   let wide = cap.length() > 1
   let looks = fn() -> (Int64, Int64, Int64, Int64) {
@@ -468,7 +470,12 @@ fn keycap(parent : view::View, cap : String, state : Int) -> Unit {
       comma_ui::face(ridge, fn() { comma_tokens::radius_md }, fn() { looks().3 })
     })
     let _ = shell.box(fn(k : view::View) -> Unit {
+      let sunk = comma_ui::Eased::new(0.0)
+      k.reacts(fn() { state == 0 && held() && !ui::reduced_motion() }, fn(on : Bool) {
+        sunk.go(k, if on { 1.0 } else { 0.0 }, if on { comma_tokens::ms_feedback_in } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_smooth_out)
+      }, at_start=false)
       let _ = k.min_width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+      .offset(view::Live::By(fn() { (0.0, comma_tokens::border_width_default * sunk.shown(k)) }))
       if wide {
         let _ = k.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
       }
@@ -500,10 +507,10 @@ fn shortcut_keys(x : view::View, m : comma_app_state::AppModel, state : Int, tar
       open_dialog(m, if state == 0 { comma_app_state::SettingsDialog::Recording(target) } else { comma_app_state::SettingsDialog::NoDialog })
     })
     if state == 1 && caps.length() == 0 {
-      keycap(b, msg("settings_press_shortcut"), state)
+      keycap(b, msg("settings_press_shortcut"), state, held=fn() { b.pressed() })
     }
     for cap in caps {
-      keycap(b, keycap_symbol(cap), state)
+      keycap(b, keycap_symbol(cap), state, held=fn() { b.pressed() })
     }
     // (while its keys are recorded, a Clear over its top right corner where it can be cleared (SettingsShortcut.tsx
     // `showClear`, `.settings-shortcut__clear`: spacing-3xl round, spacing-lg out from the corner, CircleMinusIcon
@@ -3225,7 +3232,7 @@ pub fn settings_dialogs(f : Frame) -> Unit {
         for col in all {
           let cc = col
           let _ = plain_button(row_box, fn() { msg("settings_labels_color") + " " + cc }, fn() { lcolor.set(cc) }, fn(k : view::View) {
-            let _ = k.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(cc))).ring(view::Live::By(fn() { if lcolor.get() == cc { (2.0, 1.0, comma_ui::colors().border_brand) } else { (0.0, 0.0, 0L) } }))
+            let _ = k.width(view::Live::Is(Some(comma_tokens::space_3xl))).height(view::Live::Is(Some(comma_tokens::space_3xl))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::Is(label_dot_color(cc))).ring(view::Live::By(fn() { if lcolor.get() == cc { (2.0, 1.0, comma_ui::colors().border_brand) } else if comma_ui::lit(k, fn() { true }) { (2.0, 1.0, comma_ui::colors().border_primary) } else { (0.0, 0.0, 0L) } }))
           })
         }
       })
@@ -4677,8 +4684,12 @@ fn debug_category(c : view::View, f : Frame) -> Unit {
     ("settings_debug_computer_use_screen_title", "settings_debug_computer_use_screen", "settings_debug_computer_use_screen_description", "computerUseScreenEnabled", false),
     ("settings_condensed_workspace", "settings_debug_condensed_workspace", "settings_debug_condensed_workspace_description", "condensedWorkspaceSettingsVisible", false),
     ("settings_debug_people_title", "settings_debug_people", "settings_debug_people_description", "peopleEnabled", false),
-    ("settings_debug_personal_meeting_bot_title", "settings_debug_personal_meeting_bot", "settings_debug_personal_meeting_bot_description", "personalMeetingBotEnabled", false),
   ]
+  // (`debug.quick-control-computer`: beside Quick Chat's overlay, on macOS)
+  if m.platform == comma_app_state::Platform::MacOS && signals::untracked(fn() { m.can("quick_chat") }) {
+    switches.push(("settings_debug_quick_control_computer_title", "settings_debug_quick_control_computer", "settings_debug_quick_control_computer_description", comma_app_state::quick_cua_pref, false))
+  }
+  switches.push(("settings_debug_personal_meeting_bot_title", "settings_debug_personal_meeting_bot", "settings_debug_personal_meeting_bot_description", "personalMeetingBotEnabled", false))
   for sw in switches {
     let (head, title, about, key, default) = sw
     section(c, msg(head), fn(card : view::View) {

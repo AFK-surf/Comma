@@ -960,6 +960,27 @@ defmodule SalixWeb.ConnectorSocketTest do
       {:reply, {:text, Jason.encode!(frame)}, state}
     end
 
+    defp handle_request(%{"id" => id, "method" => "find_files", "params" => p}, state) do
+      reply = %{
+        "id" => id,
+        "type" => "response",
+        "result" => %{
+          "ok" => true,
+          "files" => [
+            %{
+              "path" => "/Users/lin/#{p["query"] || "recent"}.pdf",
+              "name" => "#{p["query"] || "recent"}.pdf"
+            }
+          ],
+          "truncated" => false,
+          "timed_out" => false,
+          "source" => "spotlight"
+        }
+      }
+
+      {:reply, {:text, Jason.encode!(reply)}, state}
+    end
+
     defp handle_request(%{"id" => id, "method" => "read_stream", "params" => p} = msg, state) do
       SystemsRuntime.Proc.send(
         state.test,
@@ -2630,6 +2651,17 @@ defmodule SalixWeb.ConnectorSocketTest do
                  EnvDispatch.computer_use(agent_id, target, %{"action" => "snapshot"})
       end,
       fn ->
+        direct_session = "#{agent_id}:direct-screen"
+
+        assert {:ok, %{"params" => %{"session_id" => ^direct_session} = params}} =
+                 EnvDispatch.computer_use(agent_id, target, %{
+                   "action" => "snapshot",
+                   "session_scope" => "direct-screen"
+                 })
+
+        refute Map.has_key?(params, "session_scope")
+      end,
+      fn ->
         assert {:ok, stream, _} = EnvDispatch.read_stream(agent_id, target, "/exact-stream")
         assert IO.iodata_to_binary(Enum.to_list(stream)) == "stream@/exact-stream"
       end,
@@ -2730,6 +2762,9 @@ defmodule SalixWeb.ConnectorSocketTest do
     # does not require granting the command and write capabilities.
     assert {:ok, stream, _} = EnvDispatch.read_stream(agent_id, target, "/read-only")
     assert IO.iodata_to_binary(Enum.to_list(stream)) == "stream@/read-only"
+
+    assert {:ok, %{"ok" => true, "files" => [%{"name" => "report.pdf"}]}} =
+             EnvDispatch.request(agent_id, target, "find_files", %{"query" => "report"})
 
     assert {:error, {:permission_required, _}} =
              EnvDispatch.write_stream(agent_id, target, "/read-only", ["changed"])

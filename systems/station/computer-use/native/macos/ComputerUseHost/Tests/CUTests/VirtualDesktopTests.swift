@@ -1560,7 +1560,7 @@ struct VirtualDesktopTests {
     }
 
     @Test @MainActor
-    func postMigrationRecaptureRequiresVerifiedAXWindowIDHandlesPartialResizeAndNeverReturnsStaleSnapshot() {
+    func postMigrationRecaptureRequiresVerifiedAXWindowIDHandlesPartialResizeAndNeverReturnsStaleSnapshot() throws {
         let sameFrame = CGRect(x: 1500, y: 40, width: 1200, height: 800)
         let cgCandidates = [
             CUWindowSnapshot(windowID: 100, ownerName: "Google Chrome", name: "Docs", layer: 0, alpha: 1, bounds: sameFrame),
@@ -1639,7 +1639,7 @@ struct VirtualDesktopTests {
         #expect(unchangedOutcome == .unchanged)
 
         // When recapture throws after migration/resize, never return a stale snapshot ID; instruct caller to re-query.
-        let failedOutput = BackgroundModeRuntime.resolvePostMigrationOutput(
+        let failedOutput = try BackgroundModeRuntime.resolvePostMigrationOutput(
             appName: "Google Chrome",
             windowTitle: "Docs",
             insideVirtualDesktop: false
@@ -1665,7 +1665,7 @@ struct VirtualDesktopTests {
             fingerprint: "fp-fresh",
             nodeSignatures: []
         )
-        let okOutput = BackgroundModeRuntime.resolvePostMigrationOutput(
+        let okOutput = try BackgroundModeRuntime.resolvePostMigrationOutput(
             appName: "Google Chrome",
             windowTitle: "Docs"
         ) {
@@ -2081,6 +2081,23 @@ struct VirtualDesktopTests {
 
     @Test
     @MainActor
+    func aPhysicalScreenStartReleasesAnEarlierVirtualDesktopConfinement() async throws {
+        let stale = CGRect(x: 1920, y: 0, width: 1440, height: 900)
+        DaemonCursor.shared.confinementAppKitBounds = stale
+        VirtualDesktopClickRipple.shared.confinementAppKitBounds = stale
+        defer { DaemonCursor.shared.tearDown() }
+
+        let runtime = BackgroundModeRuntime()
+        try await runtime.activate(payload: SessionControl(op: .start, background: BackgroundStartArgs(virtualDesktop: false)))
+
+        #expect(DaemonCursor.shared.confinementAppKitBounds == nil)
+        #expect(VirtualDesktopClickRipple.shared.confinementAppKitBounds == nil)
+        #expect(DaemonCursor.shared.emitClickRipples)
+        #expect(DaemonCursor.panelPlacement(forScreen: CGPoint(x: 400, y: 300), in: DaemonCursor.shared.confinementAppKitBounds) != nil)
+    }
+
+    @Test
+    @MainActor
     func virtualDesktopStreamDeliversFramesOffMainActorAndDropsStaleGenerations() {
         guard #available(macOS 14.0, *) else { return }
 
@@ -2139,14 +2156,7 @@ struct VirtualDesktopTests {
 
     @Test
     @MainActor
-    func actionOverlayKindRipplePolicyAndVectorFallbackDrawsBlueCursor() {
-        #expect(ActionOverlayKind.click(button: .left).emitsClickRipple)
-        #expect(ActionOverlayKind.accessibilityAction.emitsClickRipple)
-        #expect(ActionOverlayKind.secondaryAction.emitsClickRipple)
-        #expect(!ActionOverlayKind.drag(button: .left).emitsClickRipple)
-        #expect(!ActionOverlayKind.scroll(direction: "down").emitsClickRipple)
-        #expect(!ActionOverlayKind.focusElement.emitsClickRipple)
-
+    func vectorFallbackDrawsBlueCursor() {
         let width = 64
         let height = 64
         var pixels = [UInt8](repeating: 0, count: width * height * 4)

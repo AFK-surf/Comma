@@ -20,7 +20,7 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
-  alias BridgeForTeams.{Cmft, Memberships, Observability, Projects}
+  alias BridgeForTeams.{Cmft, Memberships, Observability, Operators, Projects}
   alias BridgeForTeams.Salix.Client
 
   @takeover_action "project.monoid_takeover_changed"
@@ -146,6 +146,9 @@ defmodule BridgeForTeamsWeb.DashboardSwarmStillfail do
           device_id,
           station["workspace_id"]
         )
+
+      # An AI colleague of this Swarm catches up with its new mentor workspace.
+      :ok = Operators.mentor_workspace_ready(org.salix_tenant_id, project.salix_group_id)
 
       {:ok,
        %{

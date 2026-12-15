@@ -27,7 +27,28 @@ defmodule SalixVoice.Carrier.WebSocketTest do
         })
 
       assert {:ok, [{:start, info}], state} = WebSocket.decode({:text, start}, WebSocket.new())
-      assert info == %{audio_format: :pcm16_24k, client: "comma-voice/1", display_name: "Ada"}
+
+      assert info == %{
+               audio_format: :pcm16_24k,
+               client: "comma-voice/1",
+               display_name: "Ada",
+               local_device_id: nil,
+               text_only?: false
+             }
+
+      # Only a literal `true` asks for the text-only channel; anything else is an ordinary call.
+      for {value, text_only?} <- [{true, true}, {false, false}, {"true", false}, {1, false}] do
+        frame =
+          Jason.encode!(%{
+            "type" => "session.start",
+            "audio_format" => "pcm16_24k",
+            "client" => "comma-desktop/1",
+            "text_only" => value
+          })
+
+        assert {:ok, [{:start, %{text_only?: ^text_only?}}], _} =
+                 WebSocket.decode({:text, frame}, WebSocket.new())
+      end
 
       assert {:ok, [{:audio, <<1, 2, 3, 4>>}], _} =
                WebSocket.decode({:binary, <<1, 2, 3, 4>>}, state)
@@ -91,6 +112,194 @@ defmodule SalixVoice.Carrier.WebSocketTest do
                WebSocket.decode({:text, ~s({"type":"client.metrics","underruns":"x"})}, state)
     end
 
+    test "call.task_cancelled decodes a bounded delegation and Task id after the start, and ignores anything else" do
+      frame = fn fields ->
+        {:text, Jason.encode!(Map.put(fields, "type", "call.task_cancelled"))}
+      end
+
+      assert {:error, {:bad_frame, _}} =
+               WebSocket.decode(
+                 frame.(%{"delegation_id" => "cmd_1", "task_id" => "tsk_1"}),
+                 WebSocket.new()
+               )
+
+      state = started("pcm16_24k")
+
+      assert {:ok, [{:task_cancelled, %{delegation_id: "cmd_1", task_id: "tsk_1"}}], ^state} =
+               WebSocket.decode(
+                 frame.(%{"delegation_id" => " cmd_1 ", "task_id" => "  tsk_1  "}),
+                 state
+               )
+
+      for bad <- ["", "   ", 7, nil, String.duplicate("t", 257)],
+          fields <- [
+            %{"delegation_id" => "cmd_1", "task_id" => bad},
+            %{"delegation_id" => bad, "task_id" => "tsk_1"}
+          ] do
+        assert {:ok, [], ^state} = WebSocket.decode(frame.(fields), state)
+      end
+
+      assert {:ok, [], ^state} = WebSocket.decode(frame.(%{"task_id" => "tsk_1"}), state)
+      assert {:ok, [], ^state} = WebSocket.decode(frame.(%{"delegation_id" => "cmd_1"}), state)
+    end
+
+    test "call.mode and call.command decode, sanitize and encode" do
+      await = WebSocket.new()
+
+      assert {:error, {:bad_frame, _}} =
+               WebSocket.decode({:text, ~s({"type":"call.mode","mode":"cua"})}, await)
+
+      assert {:error, {:bad_frame, _}} =
+               WebSocket.decode({:text, ~s({"type":"call.command","text":"open safari"})}, await)
+
+      state = started("pcm16_24k")
+
+      assert {:ok, [{:call_mode, %{mode: :cua, device_id: "dev_mac"}}], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.mode","mode":"cua","device_id":" dev_mac "})},
+                 state
+               )
+
+      assert {:ok, [{:call_mode, %{mode: :voice, device_id: nil}}], ^state} =
+               WebSocket.decode({:text, ~s({"type":"call.mode","mode":"voice"})}, state)
+
+      over_dev = String.duplicate("d", 129)
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text,
+                  Jason.encode!(%{
+                    "type" => "call.mode",
+                    "mode" => "cua",
+                    "device_id" => over_dev
+                  })},
+                 state
+               )
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.mode","mode":"cua","device_id":"bad id;rm"})},
+                 state
+               )
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.mode","mode":"cua","device_id":""})},
+                 state
+               )
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.command","text":"open safari","device_id":"bad id"})},
+                 state
+               )
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.mode","mode":"cua","device_id":null})},
+                 state
+               )
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.command","text":"open safari","device_id":null})},
+                 state
+               )
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode({:text, ~s({"type":"call.mode","mode":"invalid"})}, state)
+
+      assert {:ok,
+              [
+                {:call_command,
+                 %{text: "find report.pdf", device_id: "dev_mac", active_app: "Finder"}}
+              ], ^state} =
+               WebSocket.decode(
+                 {:text,
+                  ~s({"type":"call.command","text":"  find report.pdf  ","device_id":"dev_mac","active_app":"  Finder  "})},
+                 state
+               )
+
+      # Control characters and newlines in active_app are normalized to spaces.
+      assert {:ok, [{:call_command, %{text: "open", active_app: "Slack App"}}], ^state} =
+               WebSocket.decode(
+                 {:text,
+                  Jason.encode!(%{
+                    "type" => "call.command",
+                    "text" => "open",
+                    "active_app" => "  Slack\r\n\tApp\x00 "
+                  })},
+                 state
+               )
+
+      # Malformed or oversized active_app is silently dropped as nil without rejecting the command.
+      for bad_app <- ["   ", String.duplicate("a", 129), 42, nil] do
+        frame =
+          Jason.encode!(%{
+            "type" => "call.command",
+            "text" => "open mail",
+            "active_app" => bad_app
+          })
+
+        assert {:ok, [{:call_command, %{text: "open mail", active_app: nil}}], ^state} =
+                 WebSocket.decode({:text, frame}, state)
+      end
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode({:text, ~s({"type":"call.command","text":"   "})}, state)
+
+      # The client's own id goes with the command; one that is not an id refuses it.
+      assert {:ok, [{:call_command, %{text: "open mail", client_request_id: "req-1.a:b"}}],
+              ^state} =
+               WebSocket.decode(
+                 {:text,
+                  ~s({"type":"call.command","text":"open mail","client_request_id":"req-1.a:b"})},
+                 state
+               )
+
+      for bad <- [~s("bad id"), ~s(""), "7", ~s(") <> String.duplicate("r", 65) <> ~s(")] do
+        assert {:ok, [], ^state} =
+                 WebSocket.decode(
+                   {:text, ~s({"type":"call.command","text":"go","client_request_id":#{bad}})},
+                   state
+                 )
+      end
+
+      assert {[{:text, updated}], ^state} =
+               WebSocket.encode(
+                 {:delegation,
+                  %{delegation_id: "cmd_1", status: "progress", client_request_id: "req-1"}},
+                 state
+               )
+
+      assert Jason.decode!(updated) == %{
+               "type" => "delegation.updated",
+               "delegation_id" => "cmd_1",
+               "status" => "progress",
+               "client_request_id" => "req-1"
+             }
+
+      over_cmd = String.duplicate("a", 4_097)
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode(
+                 {:text, Jason.encode!(%{"type" => "call.command", "text" => over_cmd})},
+                 state
+               )
+
+      assert {[{:text, mode_cua}], ^state} =
+               WebSocket.encode({:call_mode, :cua, "dev_mac"}, state)
+
+      assert Jason.decode!(mode_cua) == %{
+               "type" => "call.mode",
+               "mode" => "cua",
+               "device_id" => "dev_mac"
+             }
+
+      assert {[{:text, mode_voice}], ^state} = WebSocket.encode({:call_mode, :voice, nil}, state)
+      assert Jason.decode!(mode_voice) == %{"type" => "call.mode", "mode" => "voice"}
+    end
+
     test "session.resume is the other first frame; it needs a token" do
       resume =
         Jason.encode!(%{
@@ -105,7 +314,8 @@ defmodule SalixVoice.Carrier.WebSocketTest do
       assert info == %{
                audio_format: :pcm16_24k,
                client: "comma-desktop/1",
-               resume_token: "vc_1.secret"
+               resume_token: "vc_1.secret",
+               local_device_id: nil
              }
 
       assert {:error, {:bad_frame, _}} = WebSocket.decode({:text, resume}, state)
@@ -117,6 +327,50 @@ defmodule SalixVoice.Carrier.WebSocketTest do
                )
 
       assert WebSocket.close_code(:resume_expired) == 4404
+    end
+
+    test "local_device_id on session.start and session.resume is optional and validated" do
+      base = %{
+        "audio_format" => "pcmu_8k",
+        "client" => "comma-desktop/1",
+        "resume_token" => "vc_1.s"
+      }
+
+      for type <- ["session.start", "session.resume"] do
+        frame = &Jason.encode!(Map.merge(base, Map.put(&1, "type", type)))
+
+        assert {:ok, [{_, %{local_device_id: "dev_mac"}}], _} =
+                 WebSocket.decode(
+                   {:text, frame.(%{"local_device_id" => " dev_mac "})},
+                   WebSocket.new()
+                 )
+
+        assert {:ok, [{_, %{local_device_id: nil}}], _} =
+                 WebSocket.decode({:text, frame.(%{"local_device_id" => nil})}, WebSocket.new())
+
+        for bad <- ["", "dev/../x", String.duplicate("a", 129), 7] do
+          assert {:error, {:bad_frame, _}} =
+                   WebSocket.decode({:text, frame.(%{"local_device_id" => bad})}, WebSocket.new())
+        end
+      end
+    end
+
+    test "call.file encodes the card with an optional label" do
+      file = %{id: "vf_1", device_id: "dev_mac", path: "/Users/lin/Desktop/a.zip"}
+
+      assert {[{:text, json}], _} = WebSocket.encode({:file, file}, WebSocket.new())
+
+      assert Jason.decode!(json) == %{
+               "type" => "call.file",
+               "id" => "vf_1",
+               "device_id" => "dev_mac",
+               "path" => "/Users/lin/Desktop/a.zip"
+             }
+
+      assert {[{:text, json}], _} =
+               WebSocket.encode({:file, Map.put(file, :label, "a.zip")}, WebSocket.new())
+
+      assert Jason.decode!(json)["label"] == "a.zip"
     end
 
     test "server messages encode to documented JSON and audio splits at 16 KB" do

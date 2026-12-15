@@ -1026,7 +1026,7 @@ defmodule SalixAgent.ToolPolicy do
   defp router_task_prompt(%{"automatic_task_model" => true} = tool_disclosure),
     do:
       fill(@router_task_prompt, tool_disclosure) <>
-        " For internal Tasks without an explicit model, the Group policy chooses the model. Omit model to use automatic selection. Supply runs_on as usual. Do not call decide for Task model selection."
+        " For internal Tasks without an explicit model, the Group policy chooses the model. Omit model to use automatic selection. Supply runs_on as usual. Do not call decide for Task model selection. Computer-use Tasks (computer_use: true or Quick CUA) skip Group/platform automatic selection and default to gpt-6.1-terra (low) when allowed and served."
 
   defp router_task_prompt(tool_disclosure), do: fill(@router_task_prompt, tool_disclosure)
 

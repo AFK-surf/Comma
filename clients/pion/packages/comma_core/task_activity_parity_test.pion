@@ -164,3 +164,51 @@ test "milestone activity parity: router message without a request" {
     td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\"", "[{\"type\":\"text\",\"text\":\"Done\"}]"),
   ], [("follow_up", [("Step", "m4")])], ["m1", "m3", "m4"])
 }
+
+test "task_live_milestone tracks latest unsettled milestone and isolates rounds" {
+  let check = fn(rows : Array[String], want : String, label : String) {
+    let h = td_host()
+    h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+    debug_assert(h.answer_detail("g_1", "t1", td_page(rows)), label + ": transcript")
+    let got = h.core.task_live_milestone("t1")
+    debug_assert(got == want, label + ": got '" + got + "', want '" + want + "'")
+  }
+
+  check([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Step 1\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Step 2\"}]"),
+  ], "Step 2", "consecutive milestones")
+
+  check([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Step 2\"}]"),
+    td_msg("m3", 3, "agent", "delegator", ",\"agent_id\":\"agt_r\",\"participant_id\":\"p_r\"", "[{\"type\":\"text\",\"text\":\"Tracking\"}]"),
+  ], "Step 2", "router message keeps worker live_milestone")
+
+  check([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Step 2\"}]"),
+    td_msg("m3", 3, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"text\",\"text\":\"Finished\"}]"),
+  ], "", "worker visible reply clears live_milestone")
+
+  check([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Old round\"}]"),
+    td_msg("m3", 3, "user", "", "", "[{\"type\":\"text\",\"text\":\"Follow up\"}]"),
+  ], "", "user follow-up clears live_milestone")
+
+  let loop_wake = "{\"message_id\":\"m_wake\",\"seq\":3,\"kind\":\"agent_input\",\"actor_type\":\"system\",\"created_at\":1720000003,\"content\":[],\"agent_input\":{\"trusted_origin\":{\"provider\":\"loop\"}}}"
+  check([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Run 1 step\"}]"),
+    loop_wake,
+  ], "", "loop wake alone clears stale live_milestone")
+
+  check([
+    td_msg("m1", 1, "user", "", ",\"client_request_id\":\"delegate-task-t1\"", "[{\"type\":\"text\",\"text\":\"Go\"}]"),
+    td_msg("m2", 2, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Run 1 step\"}]"),
+    loop_wake,
+    td_msg("m4", 4, "agent", "worker", ",\"agent_id\":\"agt_w\",\"participant_id\":\"p_w\"", "[{\"type\":\"milestone\",\"title\":\"Run 2 step\"}]"),
+  ], "Run 2 step", "new run milestone shows after loop wake")
+}

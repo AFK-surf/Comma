@@ -16,6 +16,8 @@ test "Cycle 15 parity: TrayMenuHost skips redundant set_frame on cold & unchange
     focus_no_activate: fn(_wid : Int) { () },
     close: fn(_wid : Int) { alive = false },
     is_open: fn(_wid : Int) { alive },
+    set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
   }
   let host = TrayMenuHost::new(ports~)
   let m = comma_app_state::AppModel::new()
@@ -64,6 +66,8 @@ test "a right click on the tray icon opens and closes the panel as a left click 
     focus_no_activate: fn(_wid : Int) { () },
     close: fn(_wid : Int) { alive = false },
     is_open: fn(_wid : Int) { alive },
+    set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
   }
   let host = TrayMenuHost::new(ports~)
   let m = comma_app_state::AppModel::new()
@@ -80,4 +84,146 @@ test "a right click on the tray icon opens and closes the panel as a left click 
   debug_assert(host.on_blur(42, 4000L) && !open(), "the blur closes it")
   debug_assert(!host.on_activate(ev, 4000L + TRAY_RECLICK_DEBOUNCE_MS - 1L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "the right click right behind the blur does not reopen it")
   debug_assert(host.on_activate(ev, 4000L + TRAY_RECLICK_DEBOUNCE_MS, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "a later right click opens it")
+}
+
+test "the tray's panel takes no click while hidden: made letting clicks through, its card's rect set before it shows and takes clicks, lets them through before it hides" {
+  let calls : Array[String] = []
+  let rects : Array[(Double, Double, Double, Double)] = []
+  let mut alive = false
+  let ports = TrayPanelPorts::{
+    open: fn(spec : String) { calls.push(if spec.contains("\"ignoresMouseEvents\":true") { "open ignoring" } else { "open taking" }); alive = true; 42 },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    set_visible: fn(wid : Int, on : Bool) { calls.push("visible \{wid} \{on}") },
+    focus_no_activate: fn(_wid : Int) { () },
+    close: fn(wid : Int) { calls.push("close \{wid}"); alive = false },
+    is_open: fn(_wid : Int) { alive },
+    set_hit_rects: fn(wid : Int, rs : Array[(Double, Double, Double, Double)]) { calls.push("rects \{wid} \{rs.length()}"); for r in rs { rects.push(r) } },
+    ignores_mouse: fn(wid : Int, on : Bool) { calls.push("ignores \{wid} \{on}") },
+  }
+  let host = TrayMenuHost::new(ports~)
+  let m = comma_app_state::AppModel::new()
+  let ev = hostapi::TrayActivate::{ kind: "click", x: 1200.0, y: 0.0, w: 24.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+  let no_dispatch = fn(_cmd : comma_core::CoreCmd) { () }
+  debug_assert(host.on_activate(ev, 1000L, m, comma_app::tray_menu_extras_default, no_dispatch), "opens")
+  debug_assert(calls == ["open ignoring", "rects 42 1", "visible 42 true", "ignores 42 false"], "made hidden and letting clicks through, its card's rect, then takes them once shown: \{calls.join(", ")}")
+  // (the card's rect: the window less the clear shadow margin round it, all of the card kept)
+  let (_, _, fw, fh) = host.last_frame
+  let pad = comma_app::TRAY_SHADOW_PAD
+  debug_assert(rects == [(pad, pad, fw - pad * 2.0, fh - pad * 2.0)] && fw > pad * 2.0 && fh > pad * 2.0, "hit rect is the card inside the shadow margin: \{fw} \{fh}")
+  calls.clear()
+  host.hide(2000L)
+  debug_assert(calls == ["ignores 42 true", "visible 42 false"], "every click let through before it hides: \{calls.join(", ")}")
+  calls.clear()
+  debug_assert(host.on_activate(ev, 3000L, m, comma_app::tray_menu_extras_default, no_dispatch), "warm reopen")
+  host.close_panel(4000L)
+  debug_assert(calls == ["rects 42 1", "visible 42 true", "ignores 42 false", "ignores 42 true", "visible 42 false", "close 42"], "closed: \{calls.join(", ")}")
+}
+
+test "the tray's panel closed by the system and its id given to Quick Chat's clear window: the tray never makes that window take clicks nor closes it" {
+  // (the host's windows by id, the lowest free id given to the next window opened, as Windows' slots are)
+  let shows : Map[Int, String] = Map::new()
+  let calls : Array[String] = []
+  let open_window = fn(spec : String) -> Int {
+    let mut wid = 1
+    while shows.contains(wid) { wid = wid + 1 }
+    shows.set(wid, spec)
+    wid
+  }
+  let ports = TrayPanelPorts::{
+    open: fn(spec : String) { let wid = open_window(spec); calls.push("open \{wid}"); wid },
+    set_frame: fn(wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { calls.push("frame \{wid}") },
+    set_visible: fn(wid : Int, on : Bool) { calls.push("visible \{wid} \{on}") },
+    focus_no_activate: fn(wid : Int) { calls.push("focus \{wid}") },
+    close: fn(wid : Int) { calls.push("close \{wid}"); shows.remove(wid) },
+    is_open: fn(wid : Int) { tray_menu_shown_as(shows.get(wid)) },
+    set_hit_rects: fn(wid : Int, _rs : Array[(Double, Double, Double, Double)]) { calls.push("rects \{wid}") },
+    ignores_mouse: fn(wid : Int, on : Bool) { calls.push("ignores \{wid} \{on}") },
+  }
+  let m = comma_app_state::AppModel::new()
+  let ev = hostapi::TrayActivate::{ kind: "click", x: 1200.0, y: 0.0, w: 24.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+  let no_dispatch = fn(_cmd : comma_core::CoreCmd) { () }
+  let fx_spec = "{\"what\":\"quick-chat-fx:main\",\"ignoresMouseEvents\":true}"
+  // (any call on window `wid`: made to take clicks, shown, hidden, moved, focused or closed)
+  let touched = fn(wid : Int) -> Bool {
+    for c in calls {
+      for k in ["ignores", "visible", "close", "rects", "frame", "focus"] {
+        if c == "\{k} \{wid}" || c.starts_with("\{k} \{wid} ") { return true }
+      }
+    }
+    false
+  }
+  for told in [true, false] {
+    let host = TrayMenuHost::new(ports~)
+    debug_assert(host.on_activate(ev, 1000L, m, comma_app::tray_menu_extras_default, no_dispatch) && host.wid == 1, "the tray's panel is window 1")
+    host.hide(2000L)
+    // (the system closes the hidden panel; told of it or not, Quick Chat's clear full-screen window takes its id)
+    shows.remove(1)
+    if told {
+      host.host_closed(1)
+      debug_assert(host.wid == 0 && !host.open, "told: forgotten at once")
+    }
+    debug_assert(open_window(fx_spec) == 1, "Quick Chat's window is window 1 now")
+    calls.clear()
+    // (clicked again: a new panel, window 1 left alone)
+    debug_assert(host.on_activate(ev, 3000L, m, comma_app::tray_menu_extras_default, no_dispatch) && host.wid == 2, "a new panel: \{host.wid}")
+    debug_assert(!touched(1), "window 1 never made to take clicks: \{calls.join(", ")}")
+    // (and the panel closed as the menu bar icon is turned off: its own window, never window 1)
+    host.close_panel(4000L)
+    debug_assert(!touched(1) && calls.contains("close 2") && shows.get(1) == Some(fx_spec), "only the tray's own window closed: \{calls.join(", ")}")
+    // (hidden and closed while its window is gone and its id another's: window 1 left alone)
+    debug_assert(host.on_activate(ev, 5000L, m, comma_app::tray_menu_extras_default, no_dispatch) && host.wid == 2, "opened again")
+    shows.remove(2)
+    shows.set(2, fx_spec)
+    calls.clear()
+    host.hide(6000L)
+    host.close_panel(7000L)
+    debug_assert(!touched(2) && host.wid == 0, "a stale id is forgotten, never touched: \{calls.join(", ")}")
+    shows.remove(1)
+    shows.remove(2)
+  }
+}
+
+test "the tray's panel: a click outside it, said by the host as its window_blur, hides it once; the tray icon's next click opens it once" {
+  let spec = tray_menu_spec(1100.0, 25.0, 296.0, 480.0)
+  debug_assert(spec.contains("\"panel\":true") && spec.contains("\"noActivate\":true") && spec.contains("\"dismissOnOutsideClick\":true"), "a non-activating panel the host hides on an outside click: " + spec)
+  let calls : Array[String] = []
+  let mut alive = false
+  let ports = TrayPanelPorts::{
+    open: fn(_spec : String) { calls.push("open"); alive = true; 42 },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    set_visible: fn(wid : Int, on : Bool) { calls.push("visible \{wid} \{on}") },
+    focus_no_activate: fn(_wid : Int) { () },
+    close: fn(wid : Int) { calls.push("close \{wid}"); alive = false },
+    is_open: fn(_wid : Int) { alive },
+    set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+  }
+  let host = TrayMenuHost::new(ports~)
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS)
+  let no_dispatch = fn(_cmd : comma_core::CoreCmd) { () }
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1200.0, y: 0.0, w: 28.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+  let open = fn() { signals::untracked(fn() { host.open_sig.get() }) }
+  debug_assert(host.on_activate(ev, 1000L, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "the tray icon opens the panel")
+  // (another window's blur: the panel stays)
+  guard hostapi::system_window_blur("{\"window_blur\":3}") is Some(other) else { panic("tray_menu_test: window_blur not read") }
+  debug_assert(!host.on_blur(other, 1500L) && open(), "another window's blur leaves the panel open")
+  // (a click on the desktop: the host says the panel's blur once; it hides, kept warm, not closed)
+  guard hostapi::system_window_blur("{\"window_blur\":42}") is Some(wid) else { panic("tray_menu_test: window_blur not read") }
+  let before = calls.length()
+  debug_assert(host.on_blur(wid, 2000L) && !open() && !host.open, "the outside click hides the panel")
+  debug_assert(calls.length() == before + 1 && calls[before] == "visible 42 false", "hidden once, never closed: " + calls.join(", "))
+  // (AppKit's own resign that may follow: nothing more, no flicker)
+  debug_assert(!host.on_blur(wid, 2010L) && calls.length() == before + 1, "a second blur does nothing")
+  // (the tray icon clicked later: opens it once, the warm panel again)
+  debug_assert(host.on_activate(ev, 2000L + TRAY_RECLICK_DEBOUNCE_MS, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "the tray icon opens it again")
+  let mut opens = 0
+  for c in calls {
+    if c == "open" {
+      opens = opens + 1
+    }
+  }
+  debug_assert(opens == 1 && !calls.contains("close 42"), "the same panel, made once: " + calls.join(", "))
+  // (the tray icon while it is open: the host says no blur for it (not outside); the click closes it, once)
+  debug_assert(!host.on_activate(ev, 5000L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "the tray icon closes the open panel")
+  debug_assert(!host.on_activate(ev, 5000L + TRAY_RECLICK_DEBOUNCE_MS - 1L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "never reopened by the same click")
 }

@@ -39,18 +39,6 @@
   opacity: 0.6;
 }
 
-.comma-choice-list-option:not(.comma-choice-list-row):not(
-    :has(.comma-choice-list-input:disabled)
-  ):active {
-  scale: 0.99;
-  transition-duration:
-    var(--motion-duration-press-travel), var(--motion-duration-press-travel),
-    var(--motion-duration-press-travel);
-  transition-timing-function:
-    var(--motion-easing-press-travel), var(--motion-easing-press-travel),
-    var(--motion-easing-press-travel);
-}
-
 @media (hover: hover) {
   .comma-choice-list-option:not(:has(.comma-choice-list-input:disabled)):hover {
     --comma-choice-list-option-bg: var(--color-bg-secondary);

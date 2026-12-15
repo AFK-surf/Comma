@@ -1,0 +1,668 @@
+import AppKit
+import QuartzCore
+import QuickChatCore
+
+/// Quick Control Computer: a listening capsule above the Dock and, right
+/// above it, the Router's steps as bubbles. Its shortcut or menu-bar row
+/// opens it listening, and Comma's own pointer flies in to the middle of the
+/// screen; the person's pointer stays theirs and shows throughout. It never
+/// takes the keyboard, and the words never show.
+///
+/// Each pause in speech closes what was said so far into a segment and the
+/// next words are heard at once. A segment waits for its settled words at most
+/// `fastSettleLimit` when live words were shown by the pause, else
+/// `settleLimit`; segments go to Main in the order they were said, those with
+/// no words not at all, for the listening (`epoch`) Main named last. The
+/// newest step enters at the bottom and older ones rise and fade, at most
+/// three; a click on a step opens its Task.
+///
+/// While the Router runs a Task, the capsule shows its title in place of
+/// "Listening" (`QuickCuaPill`), the newest Main names. The button with
+/// something at Main stops it: the run ends, and the overlay listens again
+/// for what comes next, "Listening" back and nothing of the last words left;
+/// with nothing at Main, the button closes the overlay. Esc stops the run and
+/// closes it at once. It stays open, run over or nothing said, until the person
+/// or Main closes it. Each listening source is made anew once it is
+/// `idleRotateLimit` old, before the server's socket limit: at once if nothing
+/// is being said, else once the words are done.
+/// While a computer-use daemon's own pointer shows on the person's screens
+/// (`agentPointer`), Comma's steps aside, and fades back to the middle once it
+/// is gone. When the overlay goes by the button or Esc, Comma's pointer leaves
+/// along its arc; when something else closes it, at once. With Reduce Motion,
+/// all of it fades, and turning Reduce Motion on or off takes effect at once.
+@MainActor
+final class QuickCuaController {
+    static let settleLimit: TimeInterval = 3.5
+    /// With live words shown by the pause, they go this soon if the server's do not come first.
+    static let fastSettleLimit: TimeInterval = 0.18
+    /// Words that stop changing for this long end a segment, should the microphone hear no pause.
+    static let textPause: TimeInterval = 2.5
+    /// A listening source this old is made anew, well before the server ends its connection.
+    static let idleRotateLimit: TimeInterval = 120
+    /// The capsule drawing in and Comma's pointer leaving.
+    private static let closing: TimeInterval = max(QuickCuaPill.collapsing, QuickCuaPointer.leaving) + 0.04
+    private static let gap: CGFloat = 8
+    private static let margin: CGFloat = 20
+
+    /// Calls `exited` on the main thread once process `pid` ends; the result stops watching.
+    typealias ProcessExitWatch = (_ pid: Int32, _ exited: @escaping @MainActor () -> Void) -> () -> Void
+
+    /// Runs `work` after some seconds; the result cancels it.
+    typealias Schedule = @MainActor (_ seconds: TimeInterval, _ work: @escaping @MainActor () -> Void) -> () -> Void
+
+    static let mainQueue: Schedule = { seconds, work in
+        let item = DispatchWorkItem { MainActor.assumeIsolated { work() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+        return { item.cancel() }
+    }
+
+    /// What was said up to a pause, until its words settle.
+    private final class Segment {
+        let id = UUID().uuidString.lowercased()
+        let source: TranscriptSource
+        var words: String?
+        var cancelLimit: (() -> Void)?
+
+        init(source: TranscriptSource) {
+            self.source = source
+        }
+    }
+
+    private let emit: (HostEvent) -> Void
+    private let makeSource: (_ draft: String) -> TranscriptSource
+    private let schedule: Schedule
+    private let reduceMotion: () -> Bool
+    private let panel: QuickCuaPanel
+    let pill = QuickCuaPill()
+    private let pointer = QuickCuaPointer()
+    private let stack = CALayer()
+    private var bubbles: [QuickCuaBubble] = []
+    private(set) var model = QuickCuaModel()
+    private var strings = QuickCuaStrings.english
+    private var failed = QuickChatStrings.english.sendFailed
+    private var speechUnavailable = QuickChatStrings.english.speechUnavailable
+    private var speechFailed = false
+    /// The listening Main named last: the overlay's run, requests and closing are its.
+    private var epoch = 0
+    /// Each opening's number: what a closing left to do is not done for a later opening.
+    private var opening = 0
+    private var source: TranscriptSource?
+    /// Speech began and has not paused yet.
+    private var speechBegan = false
+    private var segments: [Segment] = []
+    private var level: CGFloat = 0
+    /// The listening source's age limit: it is made anew when this fires, at once if nothing is being said.
+    private var idleRotate: (() -> Void)?
+    /// The source reached its age limit while words were being said: it is made anew once they are done.
+    private var rotateWhenQuiet = false
+    /// The words shown stopped changing: a pause, unless more comes.
+    private var textQuiet: (() -> Void)?
+    /// Each time Comma's pointer comes or goes: a later one cancels what an earlier one left to do.
+    private var handover = 0
+    /// Comma's pointer is leaving.
+    private var leaving = false
+    /// Computer-use daemons whose own pointer shows on the person's screens, by process, each with the cancel of the
+    /// watch on its process's end: Comma's standing one stays away while any of them, still alive, does.
+    private var daemons: [Int32: () -> Void] = [:]
+    private let isProcessAlive: (Int32) -> Bool
+    private let watchProcessExit: ProcessExitWatch
+    private let frontmostApp: @MainActor () -> String?
+    private var appearance: NSKeyValueObservation?
+    private var motionPreference: NSObjectProtocol?
+
+    init(
+        emit: @escaping (HostEvent) -> Void,
+        makeSource: @escaping (_ draft: String) -> TranscriptSource,
+        panel: QuickCuaPanel = QuickCuaPanel(),
+        schedule: @escaping Schedule = QuickCuaController.mainQueue,
+        reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
+        isProcessAlive: @escaping (Int32) -> Bool = QuickCuaController.processAlive,
+        watchProcessExit: @escaping ProcessExitWatch = QuickCuaController.watchExit,
+        frontmostApp: @escaping @MainActor () -> String? = QuickCuaController.currentFrontmostApp
+    ) {
+        self.emit = emit
+        self.makeSource = makeSource
+        self.panel = panel
+        self.schedule = schedule
+        self.reduceMotion = reduceMotion
+        self.isProcessAlive = isProcessAlive
+        self.watchProcessExit = watchProcessExit
+        self.frontmostApp = frontmostApp
+        let content = panel.contentView!.layer!
+        for child in [stack, pill.layer] { content.addSublayer(child) }
+        panel.onClick = { [weak self] point in self?.click(at: point) }
+        panel.onEscape = { [weak self] in self?.escapePressed() }
+        // Light or dark: the capsule and the steps take the new colors, the title scrolling on.
+        appearance = panel.observe(\.effectiveAppearance) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.restyle() }
+        }
+        // Reduce Motion turned on or off: the title stops or starts scrolling at once.
+        motionPreference = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.restyle() }
+        }
+    }
+
+    /// The frontmost non-Comma application's name, trimmed and bounded to 128 UTF-8 bytes, or nil.
+    static func currentFrontmostApp() -> String? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        if app.bundleIdentifier?.hasPrefix("surf.comma.") == true { return nil }
+        guard let raw = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return truncateUTF8(raw, maxBytes: 128)
+    }
+
+    private static func truncateUTF8(_ text: String, maxBytes: Int) -> String {
+        if text.utf8.count <= maxBytes { return text }
+        var out = ""
+        var used = 0
+        for ch in text {
+            let n = ch.utf8.count
+            if used + n > maxBytes { break }
+            out.append(ch)
+            used += n
+        }
+        return out
+    }
+
+    /// Whether process `pid` still runs; never asks about 0 or a negative number, which name groups of processes.
+    nonisolated static func processAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    /// The kernel's word that process `pid` ended (a dispatch process source), on the main queue.
+    nonisolated static func watchExit(_ pid: Int32, _ exited: @escaping @MainActor () -> Void) -> () -> Void {
+        guard pid > 0 else { return {} }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        source.setEventHandler { MainActor.assumeIsolated { exited() } }
+        source.resume()
+        return { source.cancel() }
+    }
+
+    /// A computer-use daemon posts these (distributed, at once, with its `pid`) as its own pointer comes onto the
+    /// person's screens, before it is drawn, and once it has left them; asked (`agentPointerQuery`), one on screen says
+    /// so again (`DaemonCursor` in `ComputerUseHost`, which names them the same).
+    static let agentPointerShown = Notification.Name("com.comma.cua.daemonCursorActive")
+    static let agentPointerHidden = Notification.Name("com.comma.cua.daemonCursorIdle")
+    static let agentPointerQuery = Notification.Name("com.comma.cua.daemonCursorQuery")
+
+    isolated deinit {
+        appearance?.invalidate()
+        if let motionPreference { NSWorkspace.shared.notificationCenter.removeObserver(motionPreference) }
+        for stopWatching in daemons.values { stopWatching() }
+        panel.unwatch()
+        panel.orderOut(nil)
+        panel.hidePointer()
+    }
+
+    func configure(_ strings: QuickChatStrings) {
+        self.strings = strings.cua ?? .english
+        failed = strings.sendFailed
+        speechUnavailable = strings.speechUnavailable
+        panel.contentView?.setAccessibilityLabel(self.strings.label)
+        if isOpen { layOutPill() }
+    }
+
+    var isOpen: Bool { model.phase != .idle }
+
+    // MARK: Main
+
+    /// The shortcut or the menu-bar row: it opens, or goes on, listening, and Comma's pointer comes to the middle of
+    /// the screen. Each time Main names a new listening (`epoch`): an open overlay goes on as that one, without
+    /// closing, and so do words still settling.
+    func summon(epoch: Int) {
+        if epoch != self.epoch { model.relisten() }
+        self.epoch = epoch
+        if model.phase == .idle {
+            model.compose()
+            present()
+        }
+        bringPointer()
+        if source == nil { listen() }
+    }
+
+    /// Main's run, for the listening `epoch`: one for an earlier listening, or with the overlay closed, is not this one's.
+    func receive(_ status: QuickCuaStatus, epoch: Int) {
+        guard model.phase != .idle, epoch == self.epoch else { return }
+        model.receive(status)
+        showRun()
+    }
+
+    /// Main's answer for one of its requests; false when the request is not Quick CUA's.
+    func result(requestId: String, ok: Bool, message: String?) -> Bool {
+        guard model.answer(requestId, ok: ok, message: message ?? failed) else { return false }
+        showRun()
+        return true
+    }
+
+    /// Quick Chat opening, or Main turning it off or moving the focus: the overlay goes, a run going on, and Comma's
+    /// pointer at once.
+    func close() {
+        guard model.phase != .idle else {
+            // Closed already, Comma's pointer still leaving: it goes at once.
+            if leaving { pointerAway(.now) }
+            return
+        }
+        close(handing: .now)
+    }
+
+    /// The overlay goes, a run going on unless stopped; Comma's pointer leaves by `handing`.
+    private func close(handing: Handing) {
+        guard model.phase != .idle else { return }
+        dropSegments()
+        stopListening()
+        panel.unwatchEscape()
+        pointerAway(handing)
+        if model.close() { emit(.cuaDismiss(epoch: epoch)) }
+        speechFailed = false
+        pill.shimmer(false, reduced: true)
+        pill.collapse(reduced: reduceMotion())
+        // The steps fade as the capsule draws in.
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.duration = 0.18
+        stack.add(fade, forKey: "fade")
+        stack.opacity = 0
+        let closed = opening
+        _ = schedule(Self.closing) { [weak self] in
+            guard let self, opening == closed else { return }
+            panel.orderOut(nil)
+            removeBubbles()
+        }
+    }
+
+    // MARK: The person
+
+    /// The button. With something at Main: Main stops the run, and the overlay listens again for what comes next,
+    /// words still settling and words being said dropped. With nothing at Main, it closes, as Esc.
+    func stopPressed() {
+        guard model.phase != .idle else { return }
+        // Nothing at Main, or a stop already on its way: the overlay only listens, and closes.
+        guard model.atMain, !model.stopping else { return escapePressed() }
+        if model.stop(stopped: strings.stopped) { emit(.cuaStop(epoch: epoch)) }
+        dropSegments()
+        stopListening()
+        listen()
+        showRun()
+    }
+
+    /// Esc: closes at once, stopping the run.
+    func escapePressed() {
+        guard model.phase != .idle else { return }
+        if model.stop(stopped: strings.stopped) { emit(.cuaStop(epoch: epoch)) }
+        close(handing: .leaving)
+    }
+
+    /// Daemon `pid`'s own pointer came onto the person's screens (`shows`), or left them. While any daemon's shows,
+    /// Comma's standing pointer stays away: one Comma pointer, the daemon's, beside the person's own. Once none shows,
+    /// Comma's fades back to the middle of the screen, should the overlay still be open.
+    func agentPointer(pid: Int32, shows: Bool) {
+        guard pid > 0 else { return }
+        if !shows {
+            daemons.removeValue(forKey: pid)?()
+        } else if daemons[pid] == nil, isProcessAlive(pid) {
+            // Ended without saying its pointer left (a crash): it counts no more from that moment.
+            daemons[pid] = watchProcessExit(pid) { [weak self] in self?.agentPointer(pid: pid, shows: false) }
+        }
+        followAgentPointer()
+    }
+
+    /// Comma's standing pointer as the daemons' say, while the overlay is open.
+    private func followAgentPointer() {
+        if leaving, agentPointerShows { return pointerAway(.now) }
+        guard isOpen, !leaving else { return }
+        if agentPointerShows, pointer.visible {
+            pointer.remove()
+            panel.hidePointer()
+        } else if !agentPointerShows, !pointer.visible {
+            showPointer(reduced: true)
+        }
+    }
+
+    /// A daemon's pointer shows: one whose process ended without a word counts no more, should its watch be late.
+    private var agentPointerShows: Bool {
+        for (pid, stopWatching) in daemons where !isProcessAlive(pid) {
+            stopWatching()
+            daemons.removeValue(forKey: pid)
+        }
+        return !daemons.isEmpty
+    }
+
+    // MARK: Showing
+
+    private func present() {
+        // A closing still fading out leaves this opening alone.
+        opening += 1
+        removeBubbles()
+        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
+            ?? NSScreen.main
+        let area = screen?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let dock = max((screen?.visibleFrame.minY ?? area.minY) - area.minY, 0)
+        let width = QuickCuaBubble.maximumWidth + 2 * Self.margin
+        let stackBottom = Self.margin + QuickCuaPill.height + 10
+        let height = stackBottom + CGFloat(QuickCuaModel.shownSteps) * (QuickCuaBubble.height + Self.gap) + Self.margin
+        panel.setFrame(CGRect(x: area.midX - width / 2, y: area.minY + dock + 4, width: width, height: height),
+                       display: false)
+        stack.frame = CGRect(x: 0, y: stackBottom, width: width, height: height - stackBottom)
+        layOutPill()
+        stack.removeAnimation(forKey: "fade")
+        stack.opacity = 1
+        panel.orderFrontRegardless()
+        pill.unfurl(reduced: reduceMotion())
+        panel.watch()
+    }
+
+    /// The capsule: the run's Task title while one runs, otherwise "Listening" (or why it cannot listen), as wide as
+    /// "Listening" at least and, for a title, `QuickCuaPill.titleWidth` at most; centered, so it grows about its
+    /// middle. The same again changes nothing, so a title that comes with each step keeps scrolling where it is.
+    private func layOutPill(animated: Bool = false) {
+        let listening = speechFailed ? speechUnavailable : strings.listening
+        let title = speechFailed ? nil : model.taskTitle
+        let rest = QuickCuaPill.width(for: listening)
+        let width = title.map { max(rest, min(QuickCuaPill.width(for: $0), QuickCuaPill.titleWidth)) } ?? rest
+        let reduced = reduceMotion()
+        let origin = CGPoint(x: ((panel.frame.width - width) / 2).rounded(), y: Self.margin)
+        pill.show(title ?? listening, width: width, at: origin,
+                  palette: QuickCuaPalette.current(panel.effectiveAppearance), scale: panel.backingScaleFactor,
+                  reduced: reduced, animated: animated)
+        pill.shimmer(isOpen && !speechFailed, reduced: reduced)
+    }
+
+    /// The colors of light or dark, on what shows.
+    private func restyle() {
+        guard isOpen else { return }
+        layOutPill()
+        showRun()
+    }
+
+    /// Without the stack's own cross-fade, which would show its old picture.
+    private func removeBubbles() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for bubble in bubbles { bubble.layer.removeFromSuperlayer() }
+        CATransaction.commit()
+        bubbles = []
+    }
+
+    /// Comma's pointer flies in to the middle of the screen; one still leaving comes back. While a daemon's pointer
+    /// shows, Comma's stays away until it goes, and one still leaving goes now.
+    private func bringPointer() {
+        handover += 1
+        guard !pointer.visible || leaving else { return }
+        let left = leaving
+        leaving = false
+        guard !agentPointerShows else {
+            if left {
+                pointer.remove()
+                panel.hidePointer()
+            }
+            return
+        }
+        showPointer(reduced: reduceMotion())
+    }
+
+    /// Comma's pointer flies in (`reduced`: fades in) to the middle of the screen the person's pointer is on.
+    private func showPointer(reduced: Bool) {
+        let screen = panel.pointerPlace.screen
+        panel.showPointer(pointer.layer, over: screen)
+        let middle = CGPoint(x: (screen.width / 2).rounded(), y: (screen.height / 2).rounded())
+        pointer.enter(at: middle, on: CGRect(origin: .zero, size: screen.size), reduced: reduced)
+    }
+
+    enum Handing {
+        /// Comma's pointer goes at once: something else closed the overlay.
+        case now
+        /// Comma's pointer leaves along its arc.
+        case leaving
+    }
+
+    /// Comma's pointer goes.
+    private func pointerAway(_ handing: Handing) {
+        if handing == .leaving, leaving { return }
+        handover += 1
+        guard handing == .leaving, pointer.visible else {
+            leaving = false
+            pointer.remove()
+            panel.hidePointer()
+            return
+        }
+        leaving = true
+        let took = pointer.leave(reduced: reduceMotion())
+        let handed = handover
+        _ = schedule(took) { [weak self] in
+            guard let self, handover == handed, leaving else { return }
+            leaving = false
+            panel.hidePointer()
+        }
+    }
+
+    // MARK: Listening
+
+    private func listen() {
+        // A new microphone: what failed before may work now.
+        if speechFailed {
+            speechFailed = false
+            layOutPill(animated: true)
+        }
+        let source = makeSource("")
+        // The source keeps these: they hold neither it nor the controller.
+        source.onText = { [weak self, weak source] text in
+            guard let self, let source, self.source === source else { return }
+            textQuiet?()
+            textQuiet = nil
+            // Only with no speech heard here: speech heard ends at its own pause, however slow its words come.
+            let quiet = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !speechBegan, !quiet {
+                textQuiet = schedule(Self.textPause) { [weak self] in
+                    self?.textQuiet = nil
+                    self?.paused()
+                }
+            }
+            // Words taken back, nothing said, and the source past its age: it is made anew now.
+            if rotateWhenQuiet, !speechBegan, quiet { rotate() }
+        }
+        source.onSpeech = { [weak self, weak source] edge in
+            guard let self, let source, self.source === source else { return }
+            switch edge {
+            case .began:
+                speechBegan = true
+                textQuiet?()
+                textQuiet = nil
+            case .paused:
+                paused()
+            }
+        }
+        source.onLevel = { [weak self, weak source] loudness in
+            guard let self, let source, self.source === source else { return }
+            level += (loudness - level) * (loudness > level ? 0.5 : 0.12)
+            pill.setLevel(level)
+        }
+        source.onFailure = { [weak self, weak source] _ in
+            guard let self, let source, self.source === source else { return }
+            speechFailed = true
+            layOutPill()
+        }
+        self.source = source
+        source.start()
+        // Its age counts from now, whatever the run shows meanwhile.
+        rotateWhenQuiet = false
+        idleRotate?()
+        idleRotate = schedule(Self.idleRotateLimit) { [weak self] in
+            guard let self else { return }
+            idleRotate = nil
+            let speaking = speechBegan || self.source?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            if speaking { rotateWhenQuiet = true } else { rotate() }
+        }
+    }
+
+    /// The source is made anew: nothing is being said, so nothing is lost.
+    private func rotate() {
+        stopListening()
+        listen()
+    }
+
+    private func stopListening() {
+        idleRotate?()
+        idleRotate = nil
+        rotateWhenQuiet = false
+        source?.stop()
+        source = nil
+        speechBegan = false
+        textQuiet?()
+        textQuiet = nil
+        level = 0
+        pill.setLevel(0)
+    }
+
+    /// A pause: what was said so far becomes a segment, and the next words are heard at once.
+    private func paused() {
+        speechBegan = false
+        textQuiet?()
+        textQuiet = nil
+        guard let source else { return }
+        let segment = Segment(source: source)
+        segments.append(segment)
+        model.finish(segment.id)
+        self.source = nil
+        listen()
+        settle(segment)
+    }
+
+    /// The segment's settled words, or after the limit the words shown by then, whichever comes first: a short limit
+    /// when live words were shown by the pause, so they go at once and the old connection closes.
+    private func settle(_ segment: Segment) {
+        let source = segment.source
+        let shown = !source.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let limit = shown ? Self.fastSettleLimit : Self.settleLimit
+        segment.cancelLimit = schedule(limit) { [weak self] in self?.complete(segment, source.text) }
+        Task { [weak self] in
+            _ = await source.finish()
+            let settled = await source.serverWords(waitForSlot: true)
+            self?.complete(segment, settled ?? source.text)
+        }
+    }
+
+    private func complete(_ segment: Segment, _ words: String) {
+        guard segment.words == nil else { return }
+        segment.cancelLimit?()
+        segment.source.stop()
+        segment.words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        deliver()
+    }
+
+    /// Settled segments go in the order they were said, until one still settles.
+    private func deliver() {
+        while let first = segments.first, let words = first.words {
+            segments.removeFirst()
+            guard model.take(first.id), !words.isEmpty else { continue }
+            model.send(first.id)
+            emit(.cuaSubmit(requestId: first.id, text: words, epoch: epoch, activeApp: frontmostApp()))
+        }
+        showRun()
+    }
+
+    /// Segments still settling never go, nor their limits fire.
+    private func dropSegments() {
+        for segment in segments {
+            segment.cancelLimit?()
+            segment.cancelLimit = nil
+            segment.source.stop()
+        }
+        segments = []
+    }
+
+    private func click(at point: CGPoint) {
+        if pill.buttonTarget.contains(point) { return stopPressed() }
+        let inStack = stack.convert(point, from: panel.contentView?.layer)
+        guard let bubble = bubbles.first(where: { $0.layer.frame.contains(inStack) }) else { return }
+        if let task = bubble.step.taskId { emit(.cuaOpenTask(taskId: task)) }
+    }
+
+    // MARK: The run
+
+    /// The steps as bubbles: the newest enters at the bottom, older ones rise, and one past the third fades.
+    private func showRun() {
+        guard model.phase != .idle else { return }
+        layOutPill(animated: true)
+        var steps = model.steps
+        if steps.isEmpty, model.atMain { steps = [QuickCuaStep(text: strings.working, state: .working)] }
+        let palette = QuickCuaPalette.current(panel.effectiveAppearance)
+        let scale = panel.backingScaleFactor
+        // Bubbles of the same words stay, their state shown anew; "Working…" becomes the first step; the rest are new.
+        var pool = bubbles
+        var next: [QuickCuaBubble] = []
+        var entering: [QuickCuaBubble] = []
+        for step in steps {
+            let index = pool.firstIndex { $0.step.text == step.text }
+                ?? pool.firstIndex { $0.step.text == strings.working && $0.step.state == .working }
+            if let index {
+                let reused = pool.remove(at: index)
+                reused.show(step, palette: palette, scale: scale)
+                next.append(reused)
+            } else {
+                let bubble = QuickCuaBubble(step, palette: palette, scale: scale)
+                // Without the stack's own cross-fade, which would show its old picture over the moving bubbles.
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                stack.addSublayer(bubble.layer)
+                CATransaction.commit()
+                entering.append(bubble)
+                next.append(bubble)
+            }
+        }
+        for gone in pool {
+            CATransaction.begin()
+            CATransaction.setCompletionBlock {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                gone.layer.removeFromSuperlayer()
+                CATransaction.commit()
+            }
+            // It rises a whole place with the others, so the next one never runs into it.
+            CATransaction.setAnimationDuration(0.24)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1))
+            gone.layer.opacity = 0
+            gone.layer.position.y += QuickCuaBubble.height + Self.gap
+            CATransaction.commit()
+        }
+        bubbles = next
+        let now = stack.convertTime(CACurrentMediaTime(), from: nil)
+        let ease = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.28)
+        CATransaction.setAnimationTimingFunction(ease)
+        for (index, bubble) in bubbles.reversed().enumerated() {
+            let y = CGFloat(index) * (QuickCuaBubble.height + Self.gap) + QuickCuaBubble.height / 2
+            let target = CGPoint(x: stack.bounds.midX, y: y)
+            // Older steps recede.
+            let opacity: Float = index == 0 ? 1 : index == 1 ? 0.9 : 0.7
+            guard entering.contains(where: { $0 === bubble }) else {
+                bubble.layer.position = target
+                bubble.layer.opacity = opacity
+                continue
+            }
+            // A new step rises from below its place once the older ones have made room.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            bubble.layer.position = target
+            bubble.layer.opacity = opacity
+            CATransaction.commit()
+            let rise = CABasicAnimation(keyPath: "position.y")
+            rise.fromValue = target.y - 14
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            let group = CAAnimationGroup()
+            group.animations = [rise, fade]
+            group.duration = 0.3
+            group.timingFunction = ease
+            group.beginTime = now + 0.08
+            group.fillMode = .backwards
+            bubble.layer.add(group, forKey: "enter")
+        }
+        CATransaction.commit()
+    }
+}

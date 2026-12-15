@@ -406,7 +406,7 @@ test "proactivity scope/veto chain and sensitive text redaction" {
     }
   }
   debug_assert(
-    card_placement_for(with_bounds(notes_body)) == Some(FileCardPlacement::{ kind: "inside", avoid_rect: Some(text_bounds) }),
+    card_placement_for(with_bounds(notes_body)) == Some(FileCardPlacement::Inside(Some(text_bounds))),
     "tall Notes body: inside, around its text",
   )
   debug_assert(
@@ -418,11 +418,11 @@ test "proactivity scope/veto chain and sensitive text redaction" {
     "tall Slack composer: beside",
   )
   debug_assert(
-    card_placement_for(test_focus("com.apple.Notes", veto=Some(SensorVeto::NotAllowlisted))) == Some(FileCardPlacement::{ kind: "inside", avoid_rect: None }),
+    card_placement_for(test_focus("com.apple.Notes", veto=Some(SensorVeto::NotAllowlisted))) == Some(FileCardPlacement::Inside(None)),
     "not allowlisted: inside",
   )
   debug_assert(
-    card_placement_for(with_bounds(test_focus("com.apple.mail", role=Some("AXWebArea")))) == Some(FileCardPlacement::{ kind: "inside", avoid_rect: Some(text_bounds) }),
+    card_placement_for(with_bounds(test_focus("com.apple.mail", role=Some("AXWebArea")))) == Some(FileCardPlacement::Inside(Some(text_bounds))),
     "Mail web-area composer: inside, around its text",
   )
   // Sensitive text redaction
@@ -497,24 +497,28 @@ test "proactivity safe paste: 5 TOCTOU checks downgrade and U+FFFC draft confirm
 test "proactivity governance, arbiter, and Slack 403 TTL cache" {
   let gov = ProactivityGovernance::new(1_700_000_000_000L)
   let dk = DismissKey::{ auth_epoch: 0, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p1", canonical_path: "/tmp/a.pdf", window_id: Some(1) }
-  // 3 rejections -> 7 day mute
+  // Repeated rejections trigger 30m cooldown only and never auto-mute.
   debug_assert(!gov.record_rejected(dk, "Slack", true, 1_700_000_000_000L), "1st reject")
   debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_000_001_000L) == Some(ShowBlockReason::Cooldown), "30m cooldown")
   debug_assert(!gov.record_rejected(dk, "Slack", true, 1_700_002_000_000L), "2nd reject")
-  debug_assert(gov.record_rejected(dk, "Slack", true, 1_700_004_000_000L), "3rd reject triggers 7d mute")
-  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_004_001_000L) == Some(ShowBlockReason::Muted), "muted for 7d")
-  // Persistence roundtrip
-  let raw = encode_persisted_governance(gov.persisted(1_700_004_001_000L))
-  let parsed_mutes = match parse_persisted_governance(raw) {
-    Some(p) => p.mutes.length()
-    None => -1
+  debug_assert(!gov.record_rejected(dk, "Slack", true, 1_700_004_000_000L), "3rd reject does not auto-mute")
+  debug_assert(!gov.record_rejected(dk, "Slack", true, 1_700_006_000_000L), "4th reject does not auto-mute")
+  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_006_000_000L + APP_COOLDOWN_MS) is None, "cooldown lifts after 30m")
+  // Legacy JSON containing `mutes` parses cleanly, preserves daily counters, never blocks, and writes back without `mutes`.
+  let day = day_key_from_ms(1_700_006_001_000L)
+  let legacy_raw = "{\"version\":2,\"day\":\"" + day + "\",\"shownToday\":3,\"t1Today\":9,\"mutes\":[{\"bundleId\":\"com.tinyspeck.slackmacgap\",\"mutedUntilMs\":9999999999999}]}"
+  match parse_persisted_governance(legacy_raw) {
+    Some(p) => {
+      debug_assert(p.shown_today == 3 && p.t1_today == 9, "legacy counters preserved")
+      gov.restore(p, 1_700_006_001_000L)
+    }
+    None => debug_assert(false, "legacy json with mutes must parse")
   }
-  debug_assert(parsed_mutes == 1, "persisted mute roundtrips")
-  // Auth epoch bump clears dismissals but keeps mutes
+  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_006_000_000L + APP_COOLDOWN_MS) is None, "legacy mutes ignored")
+  let encoded = encode_persisted_governance(gov.persisted(1_700_006_002_000L))
+  debug_assert(!encoded.contains("\"mutes\""), "persisted json omits mutes")
   let _ = gov.bump_auth_epoch()
-  debug_assert(!gov.is_dismissed(dk, 1_700_004_001_000L), "dismissals cleared on auth epoch bump")
-  debug_assert(gov.show_blocked("com.tinyspeck.slackmacgap", 1_700_004_001_000L) == Some(ShowBlockReason::Muted), "mutes survive auth epoch bump")
-  debug_assert(gov.unmute("com.tinyspeck.slackmacgap"), "unmute succeeds")
+  debug_assert(!gov.is_dismissed(dk, 1_700_006_002_000L), "dismissals cleared on auth epoch bump")
 
   // Arbiter hierarchy: explicit > file card > proposal float
   let arb = ActiveProposalArbiter::new()
@@ -522,7 +526,7 @@ test "proactivity governance, arbiter, and Slack 403 TTL cache" {
   let (v1, preempt1) = arb.request_file_card()
   debug_assert(v1 == ArbiterVerdict::Show && preempt1, "file card preempts proposal float")
   debug_assert(arb.request_proposal_float() == ArbiterVerdict::Suppressed, "proposal float suppressed while file card visible")
-  let (hide_fc, _) = arb.set_explicit("quick_chat", true)
+  let (hide_fc, _, _) = arb.set_explicit("quick_chat", true)
   debug_assert(hide_fc, "explicit surface preempts file card")
 
   // Slack 403 TTL = 60s vs transient error = 30s
@@ -701,7 +705,7 @@ test "proactivity P0 #1/#3/P1: CSPRNG token fail-closed, 0700 socket path, app b
   host_bad_rng.apply_service_effects(host_bad_rng.service.sync_config(cfg_on))
   debug_assert(host_bad_rng.active_sensor.is_none(), "empty CSPRNG fails closed without starting sensor")
   host_bad_rng.dispose()
-  debug_assert(s_ctx.recv().is_none(), "no Start command sent when CSPRNG failed")
+  debug_assert(s_ctx.recv() is Some(SensorWorkerCmd::Wake(_, _, _)), "no Start command sent when CSPRNG failed; backoff Wake scheduled instead")
 
   // P0 #3: app bundle fallback never passes bare binary to /usr/bin/open
   debug_assert(resolve_sensor_app_bundle_fallback("/Applications/Comma.app/Contents/Resources/CommaComputerUseHelper.app") == Some("/Applications/Comma.app/Contents/Resources/CommaComputerUseHelper.app"), ".app kept")
@@ -859,49 +863,36 @@ fn restart_cfg() -> ProactivityConfig {
   }
 }
 
-test "proactivity P1-5: a closed sensor restarts after 5s, at most 3 times; only a sensor up 30s clears the count" {
+test "proactivity P1-5: a closed sensor restarts with exponential backoff (5s..300s); stable 30s resets, pause/off cancels" {
   let svc = ProactivityService::new(true, 0L)
   debug_assert(svc.sync_config(restart_cfg()).contains(ProactivityEffect::StartSensor), "sensor wanted: started")
   let mut now = 1_000L
-  // 1. Three quick deaths (hello timeout or crash) each schedule one restart, 5s later
-  for i in 0..<MAX_SENSOR_RESTARTS {
+  let expected : Array[Int64] = [5_000L, 10_000L, 20_000L, 40_000L, 80_000L, 160_000L, 300_000L, 300_000L]
+  for i in 0..<expected.length() {
     let _ = svc.on_sensor_admitted(now)
     let fx = svc.on_sensor_closed(now + 100L)
     match scheduled_restart(fx) {
       Some((token, delay)) => {
-        debug_assert(delay == SENSOR_RESTART_DELAY_MS, "restart waits SENSOR_RESTART_DELAY_MS (5s)")
+        debug_assert(delay == expected[i], "backoff " + i.to_string() + " expected " + expected[i].to_string() + ", got " + delay.to_string())
         debug_assert(svc.on_sensor_restart_due(token - 1) == [], "a stale delay starts nothing")
         debug_assert(svc.on_sensor_restart_due(token) == [ProactivityEffect::StartSensor], "restart " + i.to_string() + " starts the sensor")
         debug_assert(svc.on_sensor_restart_due(token) == [], "a delay fires once")
       }
       None => debug_assert(false, "death " + i.to_string() + " schedules a restart")
     }
-    now = now + SENSOR_RESTART_DELAY_MS + 1_000L
+    now = now + expected[i] + 1_000L
   }
-  // 2. The fourth death in a row: the restarts are used up
+  // Staying up SENSOR_STABLE_MS clears backoff back to 5s.
   let _ = svc.on_sensor_admitted(now)
-  debug_assert(scheduled_restart(svc.on_sensor_closed(now + 100L)) is None, "4th death: MAX_SENSOR_RESTARTS (3) used up")
-
-  // 3. Turning suggestions off and on clears the count (Electron's #stop)
+  match scheduled_restart(svc.on_sensor_closed(now + SENSOR_STABLE_MS)) {
+    Some((_, delay)) => debug_assert(delay == SENSOR_RESTART_DELAY_MS, "stable sensor resets backoff to 5s")
+    None => debug_assert(false, "stable sensor's death restarts")
+  }
+  // Turning suggestions off clears pending restart and resets backoff.
   let off = svc.sync_config(ProactivityConfig::{ ..restart_cfg(), sensor_enabled: false })
   debug_assert(off.contains(ProactivityEffect::StopSensor), "off stops")
   debug_assert(svc.sync_config(restart_cfg()).contains(ProactivityEffect::StartSensor), "on starts again")
-  now = now + 1_000L
-  for _ in 0..<MAX_SENSOR_RESTARTS {
-    let _ = svc.on_sensor_admitted(now)
-    match scheduled_restart(svc.on_sensor_closed(now + 100L)) {
-      Some((token, _)) => { let _ = svc.on_sensor_restart_due(token) }
-      None => debug_assert(false, "count cleared by off/on")
-    }
-    now = now + SENSOR_RESTART_DELAY_MS + 1_000L
-  }
-  // 4. A sensor that stayed up SENSOR_STABLE_MS clears the count, so the next death restarts again
-  let _ = svc.on_sensor_admitted(now)
-  debug_assert(scheduled_restart(svc.on_sensor_closed(now + SENSOR_STABLE_MS)) is Some(_), "stable sensor's death restarts")
-  // 5. Paused while the delay runs: the restart is dropped
-  let paused = svc.sync_config(ProactivityConfig::{ ..restart_cfg(), paused: true })
-  debug_assert(paused.contains(ProactivityEffect::StopSensor) || scheduled_restart(paused) is None, "paused")
-  let _ = svc.sync_config(restart_cfg())
+  // Paused while the delay runs: the restart is dropped.
   let _ = svc.on_sensor_admitted(now)
   match scheduled_restart(svc.on_sensor_closed(now + 200L)) {
     Some((token, _)) => {
@@ -910,19 +901,20 @@ test "proactivity P1-5: a closed sensor restarts after 5s, at most 3 times; only
     }
     None => debug_assert(false, "after resume a death restarts")
   }
-  // 6. Not supported: nothing
+  // Not supported: nothing.
   let win = ProactivityService::new(false, 0L)
   let _ = win.sync_config(restart_cfg())
   debug_assert(win.on_sensor_closed(1_000L) == [], "non-macOS: no restart")
 }
 
-test "proactivity P1-5 E2E: hello_timeout and a crash restart the sensor through the worker, 3 times at most" {
+test "proactivity P1-5 E2E: hello_timeout and crash restart with exponential backoff (5s, 10s, 20s, 40s)" {
   let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
   let (s_w, s_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
   let mut clock_ms = 1_000L
   let host = ProactivityHost::new(Some(fc_w), Some(s_w), supported=true, now_ms=fn() { clock_ms })
   host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
   host.apply_service_effects(host.service.sync_config(restart_cfg()))
+  let delays : Array[Int64] = [5_000L, 10_000L, 20_000L, 40_000L]
   for round in 1..<5 {
     let (gen, tok) = match s_ctx.recv() {
       Some(SensorWorkerCmd::Start(g, "/App/CommaComputerUseHelper.app", t, _)) => (g, t)
@@ -933,42 +925,38 @@ test "proactivity P1-5 E2E: hello_timeout and a crash restart the sensor through
     }
     debug_assert(gen == round && host.active_sensor.is_some(), "round " + round.to_string() + " starts generation " + round.to_string())
     if round == 1 {
-      // The daemon said hello, then crashed.
       s_ctx.emit(SensorWorkerEv::Line(gen, "{\"type\":\"hello\",\"token\":\"" + tok + "\",\"protocol\":2,\"pid\":88,\"accessibilityGranted\":true}"))
       host.drain()
       debug_assert(host.service.sensor_running, "admitted")
       clock_ms = clock_ms + 2_000L
       s_ctx.emit(SensorWorkerEv::Closed(gen))
     } else {
-      // No hello within 10s: the worker says so, then closes (as `sensor_run_session` does).
       clock_ms = clock_ms + 10_000L
       s_ctx.emit(SensorWorkerEv::Failed(gen, "hello_timeout"))
       s_ctx.emit(SensorWorkerEv::Closed(gen))
     }
     host.drain()
     debug_assert(host.active_sensor.is_none() && !host.service.sensor_running, "sensor gone")
-    if round <= MAX_SENSOR_RESTARTS {
-      match s_ctx.recv() {
-        Some(SensorWorkerCmd::Wake(token, delay, cancel)) => {
-          debug_assert(delay == SENSOR_RESTART_DELAY_MS && cancel.stop.load() == 0, "the worker waits 5s, not cancelled")
-          clock_ms = clock_ms + delay
-          s_ctx.emit(SensorWorkerEv::WakeDue(token))
-          host.drain()
-        }
-        _ => debug_assert(false, "round " + round.to_string() + ": restart delay expected")
+    match s_ctx.recv() {
+      Some(SensorWorkerCmd::Wake(token, delay, cancel)) => {
+        debug_assert(delay == delays[round - 1] && cancel.stop.load() == 0, "round " + round.to_string() + " backoff mismatch")
+        clock_ms = clock_ms + delay
+        s_ctx.emit(SensorWorkerEv::WakeDue(token))
+        host.drain()
       }
+      _ => debug_assert(false, "round " + round.to_string() + ": restart delay expected")
     }
   }
-  // After the third restart died too, nothing more is asked of the worker.
+  // 5th generation started after 4th failure (no 3-restart death cap).
+  debug_assert(s_ctx.recv() is Some(SensorWorkerCmd::Start(5, _, _, _)), "5th start after 4th failure")
   host.dispose()
-  debug_assert(s_ctx.recv().is_none(), "restarts used up: no 5th start")
 }
 
 test "proactivity #7536: privacy-safe diagnostics snapshot, host_skipped reason, cleared on context reset" {
   let mut now = 1_000L
   let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, home_directory="/Users/lin")
   let empty = host.diagnostics()
-  debug_assert(empty == ProactivityDiagnostics::{
+  debug_assert(empty == comma_app_state::ProactivityDiagnosticsView::{
     last_focus_bundle_id: None,
     last_focus_role: None,
     last_focus_veto: None,
@@ -1326,7 +1314,7 @@ test "proactivity failed apply: terminal errors clear primary action label, tran
       None,
       svc.governance.auth_epoch,
       true,
-      ApplyTaskResult::Failed(err_code, false),
+      ApplyTaskResult::Failed(err_code, false, true),
       51_400L,
     )
     let items = svc.shown_proposal_items()
@@ -1360,4 +1348,1117 @@ test "proactivity_api_request_bytes encodes POST body, GET empty body, bearer au
   debug_assert(get_raw.contains("authorization: Bearer test-token\r\n"), "GET authorization header")
   debug_assert(get_raw.contains("connection: keep-alive\r\n"), "GET keep-alive header")
   debug_assert(get_raw.ends_with("\r\n\r\n"), "GET has empty body")
+}
+
+test "proactivity PR1: IME composing pauses without bumping contextEpoch or hiding card; Slack web pending keeps local T0-A; funnel & skipped_reason" {
+  let mut now = 10_000L
+  let shot = "/Users/lin/Desktop/Screenshot 2026-01-15 at 12.00.00.png"
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(
+    None,
+    None,
+    api_worker=Some(api_w),
+    supported=true,
+    now_ms=fn() { now },
+    home_directory="/Users/lin",
+    stat_probe=fn(p : String) { if p == shot { Some(HotFileStat::{ inode_key: "1:2", mtime_ms: 5L, size_bytes: 100L }) } else { None } },
+  )
+  host.apply_config(ProactivityConfig::{ ..restart_cfg(), file_local_match_enabled: true, file_cloud_rank_enabled: true })
+  host.handle_sensor_admitted(42)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  let _ = host.hot_pool.admit(HotFileAdmission::new(shot, HotFileSource::Screenshot, source_edge=Some("com.tinyspeck.slackmacgap")))
+
+  // 1. Chrome + Slack web pending: T0-A still triggers locally; switching thread A -> B in same window hides A's card.
+  let slack_a = "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000100"
+  let slack_b = "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000200"
+  let f_slack = SensorFocus::{
+    ..test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some(slack_a)),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some("发你 \"Screenshot 2026-01-15 at 12.00.00.png\""),
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_slack), now)
+  now += 400L
+  host.drain()
+  debug_assert(host.card.is_some(), "Chrome Slack web pending still triggers local T0-A card")
+  debug_assert(host.funnel_count("t0_selected") == 1 && host.funnel_count("t0_shown") == 0, "t0_shown waits for receipt")
+
+  // 2. IME composing on same Chrome target: keeps contextEpoch and card intact; no_receipt counts host_skipped.
+  let ep_before = host.service.tracker.current_epoch()
+  let f_ime = SensorFocus::{
+    ..f_slack,
+    veto: Some(SensorVeto::ImeComposing),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: None,
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: Some(3),
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_ime), now)
+  debug_assert(host.service.tracker.current_epoch() == ep_before, "IME composing keeps contextEpoch")
+  debug_assert(host.card.is_some() && host.ime_composing, "IME composing keeps card alive")
+  now += SHOWN_RECEIPT_TIMEOUT_MS + 10L
+  host.drain()
+  debug_assert(host.card.is_none() && host.funnel_count("host_skipped") == 1 && host.funnel_count("t0_shown") == 0, "no_receipt counts host_skipped")
+
+  // Unresolved Slack A -> B in SAME window (42 -> 42) and SAME title ("General - Slack") bumps contextEpoch; stale auth_epoch leaves cache/pending/note untouched.
+  let f_slack_b = SensorFocus::{ ..f_slack, window: Some(SensorWindow::{ window_id: Some(42), title: Some("General - Slack"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), document_path: None, page_origin: None, fullscreen: false, anchor_url: Some(slack_b) }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_slack_b), now)
+  debug_assert(host.service.tracker.current_epoch() > ep_before, "unresolved Slack A -> B in same window 42 & title bumps contextEpoch")
+  debug_assert(host.service.pending_slack.is_some(), "pending_slack exists before stale callback")
+  host.service.lane_f_note = None
+  let stale_fx = host.service.on_slack_resolved("T123456", "C123456", SlackResolveResult::Ok(SlackChannelInfo::{ team: "T123456", host: "acme", channel: "C123456" }), now, auth_epoch=host.service.governance.auth_epoch + 99, origin_window_id=Some(42))
+  debug_assert(stale_fx.length() == 0 && host.service.lane_f_note.is_none() && host.service.slack_cache.lookup("T123456/C123456", now) == Some(SlackCacheEntry::Pending) && host.service.pending_slack.is_some(), "stale auth_epoch leaves cache, pending_slack & lane_f_note untouched")
+  // R2-BB3 + R3-BB3: cross-window (42 -> 43) AND origin_window_id = None must NOT replay pending window 43; only populate cache.
+  let f_slack_w43 = SensorFocus::{ ..f_slack_b, window: Some(SensorWindow::{ window_id: Some(43), title: Some("General - Slack"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), document_path: None, page_origin: None, fullscreen: false, anchor_url: Some(slack_b) }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_slack_w43), now)
+  host.service.lane_f_note = None
+  let _ = host.service.on_slack_resolved("T123456", "C123456", SlackResolveResult::Ok(SlackChannelInfo::{ team: "T123456", host: "acme", channel: "C123456" }), now, auth_epoch=host.service.governance.auth_epoch, origin_window_id=Some(42))
+  debug_assert(host.service.slack_cache.lookup("T123456/C123456", now) is Some(SlackCacheEntry::Resolved(_)) && host.service.lane_f_note.is_none(), "cross-window 42->43 caches without replaying window 43")
+  let slack_c = "https://app.slack.com/client/T123456/C999999/thread/C999999-1700000000.000300"
+  let f_slack_c_w43 = SensorFocus::{ ..f_slack_w43, window: Some(SensorWindow::{ window_id: Some(43), title: Some("General - Slack"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), document_path: None, page_origin: None, fullscreen: false, anchor_url: Some(slack_c) }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_slack_c_w43), now)
+  host.service.lane_f_note = None
+  let _ = host.service.on_slack_resolved("T123456", "C999999", SlackResolveResult::Ok(SlackChannelInfo::{ team: "T123456", host: "acme", channel: "C999999" }), now, auth_epoch=host.service.governance.auth_epoch, origin_window_id=None)
+  debug_assert(host.service.slack_cache.lookup("T123456/C999999", now) is Some(SlackCacheEntry::Resolved(_)) && host.service.lane_f_note.is_none(), "origin_window_id=None caches without replaying window 43")
+  // Screen sharing clears pending_slack (verify pending_slack is armed right before screen sharing).
+  let slack_d = "https://app.slack.com/client/T123456/C888888/thread/C888888-1700000000.000400"
+  let f_slack_d = SensorFocus::{ ..f_slack_w43, window: Some(SensorWindow::{ window_id: Some(44), title: Some("General - Slack"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), document_path: None, page_origin: None, fullscreen: false, anchor_url: Some(slack_d) }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_slack_d), now)
+  debug_assert(host.service.pending_slack.is_some(), "pending_slack is armed before screen sharing")
+  host.handle_sensor_event(SensorToMain::Environment(false, true, true, true, false), now)
+  debug_assert(host.service.pending_slack.is_none(), "screen sharing clears pending_slack")
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+
+  // Obsidian IME composing cancels pending desktop_note timer (verified armed first).
+  let f_obs = SensorFocus::{
+    ..test_focus("md.obsidian", role=Some("AXTextArea")),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some("我们需要尽快把技术方案整理成文档并发送给团队评审"),
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_obs), now)
+  debug_assert(host.desktop_note.has_pending(), "Obsidian tech-spec note arms desktop_note timer before IME")
+  let f_obs_ime = SensorFocus::{
+    ..f_obs,
+    veto: Some(SensorVeto::ImeComposing),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: None,
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: Some(2),
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_obs_ime), now)
+  debug_assert(host.ime_composing && !host.desktop_note.has_pending(), "Obsidian IME cancels pending desktop_note")
+
+  // Browser-thread IME composing keeps admission_gate intact (thread_key preserved).
+  let f_gh = SensorFocus::{
+    ..test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some("https://github.com/AFK-surf/Cue/pull/7519")),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some("发你"),
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_gh), now)
+  let gate_before = host.admission_gate.policy_epoch()
+  let f_gh_ime = SensorFocus::{
+    ..f_gh,
+    veto: Some(SensorVeto::ImeComposing),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: None,
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: Some(2),
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_gh_ime), now)
+  debug_assert(host.admission_gate.policy_epoch() == gate_before && host.ime_composing, "browser-thread IME keeps admission_gate valid")
+  let f_other_win = SensorFocus::{
+    ..f_gh_ime,
+    window: Some(SensorWindow::{ window_id: Some(999), title: Some("Other"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 800.0, height: 600.0 }), document_path: None, page_origin: None, fullscreen: false, anchor_url: None }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_other_win), now)
+  debug_assert(!host.ime_composing, "switching window during IME clears ime_composing")
+
+  // 3. Server { ok: false, skipped_reason } allowlisted vs digits -> unknown; reconnect resets environment; bad token schedules restart.
+  now += 130_000L
+  let skipped_resp = file_decide_response_from_json("{\"ok\":false,\"skipped_reason\":\"budget_exhausted\"}")
+  debug_assert(skipped_resp == Some(FileDecideResponse::{ need_bp: 0, pick: "", top1_bp: 0, margin_bp: 0, skipped_reason: Some("budget_exhausted") }), "skipped_reason parsed")
+  let f_t1 = SensorFocus::{
+    ..test_focus("com.tinyspeck.slackmacgap", role=Some("AXTextArea")),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some("看看我刚截的图"),
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_t1), now)
+  now += 400L
+  host.drain()
+  let mut req_id = ""
+  let mut auth_ep = 0
+  for _ in 0..<16 {
+    match api_ctx.recv() {
+      Some(ProactivityApiCmd::FileDecide(id, ep, _)) => { req_id = id; auth_ep = ep; break }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(req_id != "", "T1 FileDecide dispatched")
+  api_ctx.emit(ProactivityApiEv::FileDecideResult(req_id, auth_ep, file_decide_response_from_json("{\"ok\":false,\"skipped_reason\":\"2025550142\"}")))
+  host.drain()
+  debug_assert(host.funnel_count("t1_skipped") == 1 && host.funnel_count("t1_no_answer") == 0, "t1_skipped counted, not t1_no_answer")
+  debug_assert(host.diagnostics().last_eval_reason == Some("t1_skipped:unknown"), "non-allowlisted digits mapped to unknown")
+
+  // R4-BB1 + R4-BB2: policy invalidation / FocusMoved revokes fresh-evidence eligibility; in-flight T1 + IME + Slack resolve + cancel IME queues 2nd anchored FileDecide.
+  let slack_q = "https://app.slack.com/client/T123456/C777777/thread/C777777-1700000000.000500"
+  let f_q = SensorFocus::{
+    ..test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some(slack_q)),
+    element: Some(SensorElement::{
+      role: Some("AXTextArea"),
+      subrole: None,
+      editable: true,
+      value: Some("看看我刚截的图"),
+      frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }),
+      marked_text_length: None,
+      text_bounds: None,
+    }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_q), now)
+  now += 400L
+  host.drain()
+  let mut q_req1 = ""
+  let mut q_ep1 = 0
+  for _ in 0..<16 {
+    match api_ctx.recv() {
+      Some(ProactivityApiCmd::FileDecide(id, ep, body)) => {
+        debug_assert(!body.contains("\"anchor\""), "first pending-Slack T1 has no anchor")
+        q_req1 = id; q_ep1 = ep; break
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(q_req1 != "", "first unanchored T1 dispatched")
+  let f_q_ime = SensorFocus::{
+    ..f_q,
+    veto: Some(SensorVeto::ImeComposing),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: None, frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: Some(2), text_bounds: None }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_q_ime), now)
+  api_ctx.emit(ProactivityApiEv::SlackResolved("T123456", "C777777", host.service.governance.auth_epoch, Some(42), SlackResolveResult::Ok(SlackChannelInfo::{ team: "T123456", host: "acme", channel: "C777777" })))
+  host.drain()
+  debug_assert(host.ime_composing && host.lane_f_last_thread_anchor.is_some(), "SlackResolved via drain during IME keeps ime_composing and sets anchor")
+  now += 10L
+  // Cancel IME back to original text while first unanchored T1 is still in flight
+  host.handle_sensor_event(SensorToMain::Focus(f_q), now)
+  now += 20L
+  api_ctx.emit(ProactivityApiEv::FileDecideResult(q_req1, q_ep1, Some(FileDecideResponse::{ need_bp: 1000, pick: "none", top1_bp: 1000, margin_bp: 0, skipped_reason: None })))
+  host.drain()
+  now += 400L
+  host.drain()
+  let mut q_req2_anchored = false
+  for _ in 0..<6 {
+    match api_ctx.recv() {
+      Some(ProactivityApiCmd::FileDecide(_, _, body)) => { if body.contains("\"anchor\"") { q_req2_anchored = true }; break }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(q_req2_anchored, "R4-BB2: 2nd FileDecide dispatched with Slack anchor after in-flight unanchored T1 returns none")
+  // R4-BB1: FocusMoved and blocked app config revoke fresh-evidence reevaluation
+  host.handle_sensor_event(SensorToMain::FocusMoved(99), now)
+  host.lane_f_fresh_evidence()
+  now += 500L
+  host.drain()
+  debug_assert(host.cancel_debounce.is_none() && host.active_eval_seq.is_none() && host.pending_ocr_reeval.is_none(), "R4-BB1: FocusMoved revokes fresh-evidence reeval")
+  host.handle_sensor_event(SensorToMain::Focus(f_q), now)
+  let blocked_cfg = ProactivityConfig::{ ..host.service.cfg, blocked_app_bundle_ids: ["com.google.Chrome"] }
+  host.apply_config(blocked_cfg)
+  host.lane_f_fresh_evidence()
+  now += 500L
+  host.drain()
+  debug_assert(host.cancel_debounce.is_none() && host.active_eval_seq.is_none() && host.pending_ocr_reeval.is_none(), "R4-BB1: blocked app config revokes fresh-evidence reeval")
+
+  // R5: apply_config clears pre-existing pending_slack (0 requests before new Focus, 1 anchored request after new Focus).
+  host.apply_config(ProactivityConfig::{ ..host.service.cfg, blocked_app_bundle_ids: [], file_cloud_rank_enabled: false })
+  let slack_cfg = "https://app.slack.com/client/T123456/C666666/thread/C666666-1700000000.000600"
+  let f_cfg = SensorFocus::{
+    ..test_focus("com.google.Chrome", role=Some("AXTextArea"), anchor_url=Some(slack_cfg)),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("看看我刚截的图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_cfg), now)
+  debug_assert(host.service.pending_slack.is_some(), "pending_slack armed before apply_config")
+  host.apply_config(ProactivityConfig::{ ..host.service.cfg, file_cloud_rank_enabled: true })
+  debug_assert(host.service.pending_slack.is_none(), "apply_config clears pending_slack")
+  api_ctx.emit(ProactivityApiEv::SlackResolved("T123456", "C666666", host.service.governance.auth_epoch, Some(42), SlackResolveResult::Ok(SlackChannelInfo::{ team: "T123456", host: "acme", channel: "C666666" })))
+  host.drain()
+  now += 500L
+  host.drain()
+  debug_assert(host.cancel_debounce.is_none() && host.active_eval_seq.is_none(), "resolved old pending_slack does not fire before new Focus")
+  // New Focus with a bumped focus_change_epoch now uses the cached anchor and fires 1 anchored FileDecide.
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_cfg, focus_change_epoch: f_cfg.focus_change_epoch + 1 }), now)
+  now += 400L
+  host.drain()
+  let mut cfg_anchored = false
+  for _ in 0..<16 {
+    match api_ctx.recv() {
+      Some(ProactivityApiCmd::FileDecide(_, _, body)) => { if body.contains("C666666") { cfg_anchored = true }; break }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(cfg_anchored, "new Focus after apply_config dispatches 1 anchored FileDecide")
+
+  // Reconnect resets environment to unreported; pre-start empty token schedules backoff restart.
+  let _ = host.service.on_sensor_admitted(now)
+  debug_assert(host.service.environment == environment_unreported(), "reconnect resets environment to unreported")
+  let (s_w2, s_ctx2) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let bad_tok_host = ProactivityHost::new(None, Some(s_w2), supported=true, now_ms=fn() { now }, random_hex=fn(_) { "" })
+  bad_tok_host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  bad_tok_host.apply_service_effects(bad_tok_host.service.sync_config(restart_cfg()))
+  match s_ctx2.recv() {
+    Some(SensorWorkerCmd::Wake(_, d, _)) => debug_assert(d == 5_000L, "empty CSPRNG token schedules 5s backoff")
+    _ => debug_assert(false, "empty CSPRNG token schedules exponential backoff restart")
+  }
+  bad_tok_host.dispose()
+  debug_assert(!bad_tok_host.service.restart_pending, "dispose clears restart_pending")
+  host.dispose()
+  for _ in 0..<32 {
+    match api_ctx.recv() {
+      Some(ProactivityApiCmd::FileDecide(_, _, _)) => debug_assert(false, "no unexpected FileDecide emitted after R4-BB1")
+      Some(_) => ()
+      None => break
+    }
+  }
+}
+
+test "proactivity PR2: dual clock wall_ms (2026-12-15) vs mono_ms (60000), async fs_worker 0 sync stat, recall_pool and watcher wiring" {
+  let home = "/Users/lin"
+  let dl_dir = home + "/Downloads"
+  let ss_dir = home + "/Desktop"
+  let mut wall : Int64 = 1_797_336_000_000L // 2026-12-15 UTC
+  let mut mono : Int64 = 60_000L
+  let mut sync_stats = 0
+  let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (s_w, s_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
+  let (api_w, api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
+  let (fs_w, fs_ctx) : (ui::Worker[ProactivityFsCmd, ProactivityFsEv], ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv]) = ui::Worker::pair()
+  let mut has_watch_evs = false
+  let host = ProactivityHost::new(
+    Some(fc_w),
+    Some(s_w),
+    api_worker=Some(api_w),
+    fs_worker=Some(fs_w),
+    supported=true,
+    wall_ms=Some(fn() { wall }),
+    mono_ms=Some(fn() { mono }),
+    home_directory=home,
+    downloads_dir=dl_dir,
+    screenshot_dir=ss_dir,
+    watch_has_events=fn() { has_watch_evs },
+    stat_probe=fn(_p) { sync_stats += 1; None },
+  )
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let cfg = ProactivityConfig::{
+    ..restart_cfg(),
+    file_local_match_enabled: true,
+    file_cloud_rank_enabled: true,
+  }
+  host.apply_config(cfg)
+  // StartSensor sent Start to sensor_worker; WatchStart fires once sensor is admitted with ax=true and environment active.
+  let _ = s_ctx.recv()
+  host.handle_sensor_admitted(9001, ax=true)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), mono)
+  let mut watch_gen = 0
+  for _ in 0..<4 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::WatchStop) => ()
+      Some(ProactivityFsCmd::WatchStart(g, d, s, wms)) => {
+        debug_assert(d == dl_dir && s == ss_dir && wms == wall, "WatchStart carries downloads_dir, screenshot_dir and wall_ms")
+        watch_gen = g
+        break
+      }
+      _ => { debug_assert(false, "admitted active sensor must send WatchStart"); break }
+    }
+  }
+  debug_assert(watch_gen > 0, "WatchStart received")
+
+  // 1) AXDocument on non-composer (vetoed) window -> recall_pool; on eligible composer -> hot_pool.
+  let f_preview = SensorFocus::{
+    ..test_focus("com.apple.Preview", role=None, veto=Some(SensorVeto::NotAllowlisted)),
+    window: Some(SensorWindow::{ window_id: Some(10), title: Some("spec.pdf"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 800.0, height: 600.0 }), document_path: Some(home + "/Docs/spec.pdf"), page_origin: None, fullscreen: false, anchor_url: None }),
+    element: None,
+    focus_change_epoch: 1,
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_preview), mono)
+  debug_assert(host.recall_pool.get(home + "/Docs/spec.pdf").is_some(), "non-composer AXDocument routes to recall_pool")
+  debug_assert(host.hot_pool.get(home + "/Docs/spec.pdf").is_none(), "non-composer AXDocument does not enter hot_pool")
+
+  let f_composer = SensorFocus::{
+    ..test_focus("com.tinyspeck.slackmacgap", role=Some("AXTextArea")),
+    window: Some(SensorWindow::{ window_id: Some(11), title: Some("General - Slack"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), document_path: Some(home + "/Docs/draft.pdf"), page_origin: None, fullscreen: false, anchor_url: None }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("please check this doc"), frame: Some(SensorRect::{ x: 20.0, y: 600.0, width: 400.0, height: 60.0 }), marked_text_length: Some(0), text_bounds: None }),
+    focus_change_epoch: 2,
+    element_hash: Some(2L),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_composer), mono)
+  debug_assert(host.hot_pool.get(home + "/Docs/draft.pdf").is_some(), "composer AXDocument enters hot_pool")
+
+  // 2) Dual clock + async StatBatch: advance mono past debounce, verify 0 sync stat and localDate == "2026-12-15".
+  mono += 300L
+  host.drain()
+  debug_assert(sync_stats == 0, "render thread must perform 0 sync stat_probe calls")
+  // (the documents' realpath asks, `directPath`, go first)
+  let mut next = fs_ctx.recv()
+  while next is Some(ProactivityFsCmd::Realpath(_, _)) { next = fs_ctx.recv() }
+  match next {
+    Some(ProactivityFsCmd::StatBatch(bid, paths)) => {
+      debug_assert(paths.length() >= 2, "StatBatch includes hot_pool + recall_pool candidates")
+      let stats : Array[Option[HotFileStat]] = []
+      for i in 0..<paths.length() {
+        stats.push(Some(HotFileStat::{ inode_key: "1:" + i.to_string(), mtime_ms: wall - 5_000L, size_bytes: 2048L }))
+      }
+      fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array(stats)))
+    }
+    _ => debug_assert(false, "expected StatBatch on fs_worker")
+  }
+  host.drain()
+  match api_ctx.recv() {
+    Some(ProactivityApiCmd::FileDecide(_, _, body)) => {
+      debug_assert(body.contains("\"local_date\":\"2026-12-15\""), "FileDecideRequest.local_date must use wall_ms (2026-12-15), got: " + body)
+      debug_assert(body.contains("\"remaining_budget_ms\":4500"), "remaining_budget_ms must use mono_ms")
+      debug_assert(!body.contains("1970-01-01"), "local_date must never be 1970-01-01")
+      let gov_persisted = host.service.governance.persisted(wall)
+      debug_assert(gov_persisted.day == "2026-12-15" && gov_persisted.t1_today == 1, "governance persisted day uses wall_ms (2026-12-15) and counts T1 call")
+      // BB-1: settings_runtime() must use wall_ms and never reset shown_today / t1_today.
+      host.service.governance.record_shown(wall)
+      let rt = host.settings_runtime()
+      let gov_after = host.service.governance.persisted(wall)
+      debug_assert(rt.shown_today == 1 && gov_after.shown_today == 1 && gov_after.t1_today == 1, "settings_runtime preserves daily quota under dual clock")
+      // BB-2: jumping wall_ms forward 31 min must NOT bypass 30-min monotonic app cooldown.
+      let dk = DismissKey::{ auth_epoch: 1, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p", canonical_path: home + "/Docs/draft.pdf", window_id: Some(11) }
+      let _ = host.service.governance.record_rejected(dk, "Slack", true, wall, mono_ms=mono)
+      debug_assert(host.service.governance.show_blocked("com.tinyspeck.slackmacgap", wall + 1_860_000L, mono_ms=mono) == Some(ShowBlockReason::Cooldown), "wall jump must not bypass monotonic app cooldown")
+    }
+    _ => debug_assert(false, "expected FileDecide after async StatBatchResult")
+  }
+
+  // 3) Downloads partial->final & Screenshot 0-byte->150ms retry via fs_worker + admission_gate.
+  let st_dl = Some(HotFileStat::{ inode_key: "9:99", mtime_ms: wall, size_bytes: 4096L })
+  fs_ctx.emit(ProactivityFsEv::DownloadsEntry(watch_gen, dl_dir, "invoice.pdf.crdownload", st_dl, true))
+  fs_ctx.emit(ProactivityFsEv::DownloadsEntry(watch_gen, dl_dir, "invoice.pdf", st_dl, true))
+  fs_ctx.emit(ProactivityFsEv::ScreenshotEntry(watch_gen, ss_dir, "Screenshot 2026-12-15 at 10.00.png", Some(HotFileStat::{ inode_key: "9:100", mtime_ms: wall, size_bytes: 0L })))
+  host.drain()
+  match host.hot_pool.get(dl_dir + "/invoice.pdf") {
+    Some(f) => debug_assert(f.tier == HotFileTier::T0, "completed download enters hot_pool as T0")
+    None => debug_assert(false, "completed download must enter hot_pool")
+  }
+  debug_assert(host.screenshot_watch.waiting() == 1, "0-byte screenshot schedules 150ms retry")
+  mono += SCREENSHOT_RETRY_MS + 10L
+  host.drain()
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatScreenshot(g, p, stamp)) => {
+      debug_assert(g == watch_gen && p == ss_dir + "/Screenshot 2026-12-15 at 10.00.png", "retry stats screenshot off render thread")
+      fs_ctx.emit(ProactivityFsEv::ScreenshotRetryResult(g, p, stamp, Some(HotFileStat::{ inode_key: "9:100", mtime_ms: wall, size_bytes: 8192L })))
+    }
+    _ => debug_assert(false, "expected StatScreenshot after 150ms retry")
+  }
+  host.drain()
+  debug_assert(host.hot_pool.get(ss_dir + "/Screenshot 2026-12-15 at 10.00.png").is_some(), "ready screenshot enters hot_pool")
+
+  // 4) R2-BB1: FSEvents WatchDrain filters non-screenshots before stat_probe, skips old mtime,
+  //    emits stat=None screenshot for 150ms retry, StatScreenshot rejects old mtime, StatBatch soft deadline.
+  let fs_st = ProactivityFsState::new()
+  let mut stat_paths : Array[String] = []
+  let mut evs : Array[ProactivityFsEv] = []
+  proactivity_fs_step(fs_st, ProactivityFsCmd::WatchStart(1, dl_dir, ss_dir, wall), fn(e) { evs.push(e) }, stat_probe=fn(p) { stat_paths.push(p); None })
+  proactivity_fs_step(
+    fs_st,
+    ProactivityFsCmd::WatchDrain(1, dl_dir, ss_dir),
+    fn(e) { evs.push(e) },
+    stat_probe=fn(p) { stat_paths.push(p); if p.contains("old.png") { Some(HotFileStat::{ inode_key: "2:1", mtime_ms: wall - 5_000L, size_bytes: 10L }) } else { None } },
+    watch_drain=fn() { [("S", "notes.txt"), ("S", "Screenshot old.png"), ("S", "Screenshot pending.png")] },
+  )
+  debug_assert(!stat_paths.contains(ss_dir + "/notes.txt"), "non-screenshot Desktop file must never be statted")
+  debug_assert(evs.length() == 2 && (evs[0] is ProactivityFsEv::ScreenshotEntry(1, _, "Screenshot pending.png", None)) && (evs[1] is ProactivityFsEv::WatchDrainDone(1)), "stat=None screenshot emits for 150ms retry and old mtime skipped")
+  // Old screenshot on StatScreenshot retry is rejected (mtime_ms < started_wall_ms -> None).
+  evs.clear()
+  proactivity_fs_step(fs_st, ProactivityFsCmd::StatScreenshot(1, ss_dir + "/Screenshot old.png", AdmissionStamp::{ auth_epoch: 1, admission_epoch: 1 }), fn(e) { evs.push(e) }, stat_probe=fn(_) { Some(HotFileStat::{ inode_key: "2:1", mtime_ms: wall - 5_000L, size_bytes: 10L }) })
+  debug_assert(evs.length() == 1 && (evs[0] is ProactivityFsEv::ScreenshotRetryResult(1, _, _, None)), "StatScreenshot retry rejects file older than started_wall_ms")
+  evs.clear()
+  let mut fake_mono : Int64 = 1_000L
+  proactivity_fs_step(
+    fs_st,
+    ProactivityFsCmd::StatBatch(7, ImmArray::from_array(["/a", "/b", "/c"])),
+    fn(e) { evs.push(e) },
+    stat_probe=fn(_p) { fake_mono += STAT_BATCH_DEADLINE_MS; Some(HotFileStat::{ inode_key: "1:1", mtime_ms: wall, size_bytes: 1L }) },
+    mono_ms=fn() { fake_mono },
+  )
+  match evs[0] {
+    ProactivityFsEv::StatBatchResult(7, res) => debug_assert(res.length() == 1, "soft deadline stops slow StatBatch early as incomplete")
+    _ => debug_assert(false, "expected StatBatchResult")
+  }
+
+  // 5) R2-BB1 WatchDrain dispatch on watch_has_events + R2-BB2 1+1 StatBatch slot & cancel + R2-BB3/BB5/BB4 gates.
+  has_watch_evs = true
+  host.drain()
+  has_watch_evs = false
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::WatchDrain(g, _, _)) => {
+      debug_assert(g == watch_gen, "WatchDrain dispatched for active gen")
+      fs_ctx.emit(ProactivityFsEv::WatchDrainDone(g))
+      host.drain()
+    }
+    _ => debug_assert(false, "drain() must dispatch WatchDrain when watch_has_events() is true")
+  }
+  // R3-SCB1: 1+1 StatBatch real dispatch sequence + exact None/Some callback counts (canceled & uncanceled).
+  let mut cba_n = 0; let mut cbb_n = 0; let mut cbc_n = 0
+  host.ask_stat_batch(["/a"], fn(r) { if r.is_none() { cba_n += 1 } })
+  host.ask_stat_batch(["/b"], fn(r) { if r.is_none() { cbb_n += 1 } })
+  host.ask_stat_batch(["/c"], fn(r) { if r.is_none() { cbc_n += 1 } })
+  host.cancel_stat_batches()
+  debug_assert(cba_n == 1 && cbb_n == 1 && cbc_n == 1, "canceled A/B/C each receive exactly one None")
+  let dispatched1 : Array[Array[String]] = []
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(id_a, ps)) => {
+      let arr : Array[String] = []; for i in 0..<ps.length() { arr.push(ps[i]) }; dispatched1.push(arr)
+      fs_ctx.emit(ProactivityFsEv::StatBatchResult(id_a, ImmArray::from_array([])))
+      host.drain()
+    }
+    _ => debug_assert(false, "only batch A was sent while worker busy")
+  }
+  host.stop_fs_watch()
+  for _ in 0..<8 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(_, ps)) => { let arr : Array[String] = []; for i in 0..<ps.length() { arr.push(ps[i]) }; dispatched1.push(arr) }
+      Some(ProactivityFsCmd::WatchStop) => break
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(dispatched1 == [["/a"]], "canceled B and C are never sent to fs_worker")
+  let mut a2_n = 0; let mut b2_n = 0; let mut c2_n = 0; let mut c2_s = 0
+  host.ask_stat_batch(["/a2"], fn(r) { if r.is_none() { a2_n += 1 } })
+  host.ask_stat_batch(["/b2"], fn(r) { if r.is_none() { b2_n += 1 } })
+  host.ask_stat_batch(["/c2"], fn(r) { if r.is_none() { c2_n += 1 } else { c2_s += 1 } })
+  let dispatched2 : Array[Array[String]] = []
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(id_a2, ps)) => {
+      let arr : Array[String] = []; for i in 0..<ps.length() { arr.push(ps[i]) }; dispatched2.push(arr)
+      fs_ctx.emit(ProactivityFsEv::StatBatchResult(id_a2, ImmArray::from_array([])))
+      host.drain()
+    }
+    _ => debug_assert(false, "expected StatBatch a2")
+  }
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(id_c2, ps)) => {
+      let arr : Array[String] = []; for i in 0..<ps.length() { arr.push(ps[i]) }; dispatched2.push(arr)
+      fs_ctx.emit(ProactivityFsEv::StatBatchResult(id_c2, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:2", mtime_ms: wall, size_bytes: 1L })])))
+      host.drain()
+    }
+    _ => debug_assert(false, "expected StatBatch c2 after a2 finishes")
+  }
+  host.stop_fs_watch()
+  for _ in 0..<8 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(_, ps)) => { let arr : Array[String] = []; for i in 0..<ps.length() { arr.push(ps[i]) }; dispatched2.push(arr) }
+      Some(ProactivityFsCmd::WatchStop) => break
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(a2_n == 1 && b2_n == 1 && c2_n == 0 && c2_s == 1 && dispatched2 == [["/a2"], ["/c2"]], "superseded B2 never sent; C2 receives Some")
+  host.start_fs_watch()
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::WatchStart(g, _, _, _)) => watch_gen = g
+    _ => debug_assert(false, "expected WatchStart after StatBatch sequence test")
+  }
+  // R3-SCB2: dismissed_paths prunes expired entries on record_rejected/record_accepted.
+  let gov_prune = ProactivityGovernance::new(wall)
+  let dk_a = DismissKey::{ auth_epoch: 1, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p", canonical_path: home + "/Docs/exp_a.pdf", window_id: Some(1) }
+  let dk_b = DismissKey::{ auth_epoch: 1, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p", canonical_path: home + "/Docs/exp_b.pdf", window_id: Some(1) }
+  let _ = gov_prune.record_rejected(dk_a, "Slack", true, wall)
+  let _ = gov_prune.record_rejected(dk_b, "Slack", true, wall + DISMISS_TTL_MS + 1L)
+  debug_assert(gov_prune.dismissed_paths.get(home + "/Docs/exp_a.pdf").is_none() && gov_prune.dismissed_paths.get(home + "/Docs/exp_b.pdf").is_some(), "expired dismissed_paths pruned")
+  // R3-BB1 & R3-BB3: privacy/blocked app stops FSEvents immediately; switching back to Preview admits AXDocument on first frame.
+  let f_blocked = test_focus("com.1password.1password", role=Some("AXTextArea"), epoch=10)
+  host.handle_sensor_event(SensorToMain::Focus(f_blocked), mono)
+  debug_assert(!host.fs_watch_active, "blocked/privacy app immediately stops FSEvents")
+  let f_preview_rec = SensorFocus::{
+    ..f_preview,
+    window: Some(SensorWindow::{ window_id: Some(15), title: Some("recovered.pdf"), frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 800.0, height: 600.0 }), document_path: Some(home + "/Docs/recovered.pdf"), page_origin: None, fullscreen: false, anchor_url: None }),
+    focus_change_epoch: 11,
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_preview_rec), mono)
+  debug_assert(host.fs_watch_active && host.recall_pool.get(home + "/Docs/recovered.pdf").is_some() && host.working_set.front_ago_ms(home + "/Docs/recovered.pdf").is_some(), "blocked -> Preview first frame restarts watch and admits AXDocument")
+  // NB-1: WatchStartFailed clears fs_watch_active for matching gen.
+  fs_ctx.emit(ProactivityFsEv::WatchStartFailed(host.fs_watch_gen))
+  host.drain()
+  debug_assert(!host.fs_watch_active, "WatchStartFailed resets fs_watch_active")
+  host.start_fs_watch()
+  for _ in 0..<8 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::WatchStart(g, _, _, _)) if g == host.fs_watch_gen => { watch_gen = g; break }
+      Some(_) => ()
+      None => break
+    }
+  }
+  // R2-BB4: undo banner countdown uses wall_ms (10s window shows 10, not ~1.79e9).
+  host.preview_manager.discard_draft("ws-1", "d-undo", 1, done=fn(_) { () })
+  let undo_ack_id = match api_ctx.recv() {
+    Some(ProactivityApiCmd::PreviewDiscard(id, _, _, _)) => id
+    _ => { debug_assert(false, "expected PreviewDiscard"); 0 }
+  }
+  api_ctx.emit(ProactivityApiEv::PreviewDiscardDone(undo_ack_id, Ok(DiscardAck::{ row_generation: 1, burn_at_ms: wall + 10_000L, undo_window_ms: 10_000L })))
+  host.drain()
+  match host.preview_window_model.undo_state.untracked() {
+    Some(u) => debug_assert(u.seconds_left == 10, "undo countdown uses wall_ms (10s), got " + u.seconds_left.to_string())
+    None => debug_assert(false, "undo banner should be visible")
+  }
+  // R2-BB3 & BB-5: AX revoke clears downloads_tracker; lock+unlock+focus restarts watch; disabling file switches blocks AXDocument/Clipboard/OCR.
+  fs_ctx.emit(ProactivityFsEv::DownloadsEntry(watch_gen, dl_dir, "pending.zip.crdownload", st_dl, true))
+  host.drain()
+  debug_assert(host.downloads_tracker.pending_count() == 1, "pending download tracked before AX revoke")
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, false, false), mono)
+  debug_assert(host.downloads_tracker.pending_count() == 0, "AX revocation resets downloads_tracker")
+  host.handle_sensor_event(SensorToMain::Environment(true, true, false, true, false), mono)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), mono)
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_composer, focus_change_epoch: 3 }), mono)
+  let mut restarted_gen = 0
+  for _ in 0..<8 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::WatchStart(g, _, _, _)) => { restarted_gen = g; break }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(restarted_gen > watch_gen, "unlocking screen restarts fs_watch")
+  fs_ctx.emit(ProactivityFsEv::ScreenshotEntry(restarted_gen, ss_dir, "Screenshot 2026-12-15 at 10.01.png", None))
+  host.drain()
+  debug_assert(host.screenshot_watch.waiting() == 1, "missing screenshot queued retry")
+  host.apply_config(ProactivityConfig::{ ..cfg, file_local_match_enabled: false, file_cloud_rank_enabled: false })
+  debug_assert(host.screenshot_watch.waiting() == 0, "disabling file recommendations immediately cancels pending screenshot retries")
+  host.hot_pool.clear(); host.recall_pool.clear()
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_composer, focus_change_epoch: 4 }), mono)
+  host.handle_sensor_event(SensorToMain::Clipboard(10, [home + "/Docs/blocked.pdf"]), mono)
+  debug_assert(host.hot_pool.size() == 0 && host.recall_pool.size() == 0, "disabled file switches block AXDocument and Clipboard admission")
+  // R4-BB1: adding currently focused app to blocked_app_bundle_ids immediately vetoes & stops watch; 0 admission before next Focus.
+  host.apply_config(cfg)
+  let f_chrome = test_focus("com.google.Chrome", role=Some("AXTextArea"), epoch=20)
+  host.handle_sensor_event(SensorToMain::Focus(f_chrome), mono)
+  debug_assert(host.fs_watch_active, "focused Chrome has active fs_watch before blocking")
+  let gen_before_block = host.fs_watch_gen
+  host.hot_pool.clear(); host.recall_pool.clear()
+  host.apply_config(ProactivityConfig::{ ..cfg, blocked_app_bundle_ids: ["com.google.Chrome"] })
+  debug_assert(!host.fs_watch_active, "blocking focused Chrome via apply_config immediately stops fs_watch")
+  let blocked_clip = home + "/Docs/blocked_after_cfg.pdf"
+  let blocked_ss = ss_dir + "/Screenshot blocked_after_cfg.png"
+  host.handle_sensor_event(SensorToMain::Clipboard(11, [blocked_clip]), mono)
+  fs_ctx.emit(ProactivityFsEv::ScreenshotEntry(gen_before_block, ss_dir, "Screenshot blocked_after_cfg.png", Some(HotFileStat::{ inode_key: "9:201", mtime_ms: wall, size_bytes: 2048L })))
+  host.drain()
+  debug_assert(host.hot_pool.get(blocked_clip).is_none() && host.recall_pool.get(blocked_clip).is_none() && host.working_set.front_ago_ms(blocked_clip).is_none(), "blocked Chrome blocks Clipboard admission before next Focus")
+  debug_assert(host.hot_pool.get(blocked_ss).is_none() && host.recall_pool.get(blocked_ss).is_none() && host.working_set.front_ago_ms(blocked_ss).is_none(), "blocked Chrome blocks same-gen ScreenshotEntry before next Focus")
+  // R4-BB2: pause -> unpause must NOT start fs_watch or admit files until new sensor admission + safe Environment.
+  host.apply_config(cfg)
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_composer, focus_change_epoch: 21 }), mono)
+  debug_assert(host.fs_watch_active, "unblocked composer restores fs_watch before pause test")
+  host.apply_config(ProactivityConfig::{ ..cfg, paused: true })
+  debug_assert(!host.fs_watch_active, "paused stops fs_watch")
+  let _ = fs_w.send(ProactivityFsCmd::StatBatch(9991, ImmArray::from_array([])))
+  for _ in 0..<32 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(9991, _)) => break
+      Some(_) => ()
+      None => break
+    }
+  }
+  host.apply_config(ProactivityConfig::{ ..cfg, paused: false })
+  debug_assert(!host.fs_watch_active, "unpausing must not start fs_watch before new sensor handshake")
+  let _ = fs_w.send(ProactivityFsCmd::StatBatch(9992, ImmArray::from_array([])))
+  let mut watch_starts_before_handshake = 0
+  for _ in 0..<32 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(9992, _)) => break
+      Some(ProactivityFsCmd::WatchStart(_, _, _, _)) => watch_starts_before_handshake += 1
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(watch_starts_before_handshake == 0, "no WatchStart emitted before new sensor admission + Environment")
+  fs_ctx.emit(ProactivityFsEv::ScreenshotEntry(host.fs_watch_gen, ss_dir, "Screenshot before_handshake.png", Some(HotFileStat::{ inode_key: "9:202", mtime_ms: wall, size_bytes: 2048L })))
+  host.drain()
+  debug_assert(host.hot_pool.get(ss_dir + "/Screenshot before_handshake.png").is_none(), "no hot_pool admission before new sensor handshake")
+  host.handle_sensor_admitted(9002, ax=true)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), mono)
+  debug_assert(host.fs_watch_active, "new sensor admission + safe Environment restores fs_watch")
+  let _ = fs_w.send(ProactivityFsCmd::StatBatch(9993, ImmArray::from_array([])))
+  let mut watch_started_after_handshake = false
+  for _ in 0..<32 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(9993, _)) => break
+      Some(ProactivityFsCmd::WatchStart(g, _, _, _)) if g == host.fs_watch_gen => watch_started_after_handshake = true
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(watch_started_after_handshake, "new WatchStart emitted after sensor admission + safe Environment")
+  debug_assert(sync_stats == 0, "entire E2E flow performed 0 sync stat_probe calls on render thread")
+  host.dispose()
+}
+
+test "proactivity PR3: prewarm, async fs_worker thumbnail backfill with stale cardId guard, and benign-append card/in-flight protection" (w : World) {
+  let home = "/Users/lin"
+  let mut now : Int64 = 1_797_336_000_000L
+  let (fc_w, fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let (fs_w, fs_ctx) : (ui::Worker[ProactivityFsCmd, ProactivityFsEv], ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv]) = ui::Worker::pair()
+  let host = ProactivityHost::new(Some(fc_w), None, fs_worker=Some(fs_w), supported=true, now_ms=fn() { now }, home_directory=home, stat_probe=fn(_) { Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L }) })
+  host.set_helper_paths("/App/ProactiveFileCardHost", "/App/CommaComputerUseHelper.app")
+  let mut cfg = default_proactivity_config()
+  cfg = ProactivityConfig::{ ..cfg, proactivity_enabled: true, sensor_enabled: true, file_local_match_enabled: true, file_cloud_rank_enabled: false, session_id: "s1", workspace_id: "w1" }
+  host.apply_config(cfg)
+  host.service.sensor_running = true
+  host.ax_granted = true
+  host.service.environment = DeviceEnvironment::{ locked: false, session_active: true, screen_sharing: false }
+
+  // 1. Prewarm on fresh T0 clipboard file, and 0ms first frame + async Thumbnail backfill
+  host.handle_sensor_event(SensorToMain::Clipboard(1, [home + "/Desktop/shot.png"]), now)
+  debug_assert(host.service.file_card_host.is_running(), "fresh T0 prewarms card host")
+  let fc_link = match fc_ctx.recv() {
+    Some(FileCardWorkerCmd::Run(1, _, link)) => link
+    _ => { debug_assert(false, "expected prewarm Run"); ProactivityChildLink::new([]) }
+  }
+  fc_ctx.emit(FileCardWorkerEv::Line(1, "{\"type\":\"ready\"}"))
+  host.drain()
+
+  let f1 = SensorFocus::{
+    ..test_focus("com.tinyspeck.slackmacgap", role=Some("AXTextArea")),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f1), now)
+  now += 260L
+  host.drain()
+  // Answer async StatBatch for L0 verify (skip any WatchStart/WatchStop emitted during config)
+  let mut got_stat = false
+  for _ in 0..<8 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(bid, _)) => {
+        fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])))
+        got_stat = true
+        break
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(got_stat, "expected L0 StatBatch")
+  host.drain()
+  let card_id = match host.visible_card() {
+    Some(c) => { debug_assert(c.via == LaneFVia::T0A, "L0 card shown offline"); c.binding.card_id }
+    None => { debug_assert(false, "expected L0 card"); "" }
+  }
+  let show_lines = fc_link.take()
+  debug_assert(show_lines.length() == 1 && show_lines[0].contains("\"thumbnailPngBase64\":null"), "first frame sends null thumbnail at 0ms")
+  // Async Thumbnail cmd sent to fs_worker; stale cardId ignored, matching cardId sends updateThumbnail
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::Thumbnail(cid, _, _)) => {
+      debug_assert(cid == card_id, "Thumbnail cmd matches cardId")
+      fs_ctx.emit(ProactivityFsEv::ThumbnailResult("stale-card", Some("AAAA")))
+      fs_ctx.emit(ProactivityFsEv::ThumbnailResult(cid, Some("iVBORw0KGgo=")))
+    }
+    _ => debug_assert(false, "expected Thumbnail cmd on fs_worker")
+  }
+  host.drain()
+  let upd_lines = fc_link.take()
+  debug_assert(upd_lines.length() == 1 && upd_lines[0].contains("\"type\":\"updateThumbnail\"") && upd_lines[0].contains("iVBORw0KGgo="), "matching cardId sends updateThumbnail and stale ignored")
+
+  // 2. Benign append keeps unnamed L0 card alive; new filename, clause, or media conflict hides it
+  let f2 = SensorFocus::{ ..f1, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  host.handle_sensor_event(SensorToMain::Focus(f2), now)
+  debug_assert(host.visible_card().is_some(), "benign append keeps unnamed L0 card alive")
+  let f3 = SensorFocus::{ ..f1, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看，等下再说"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  host.handle_sensor_event(SensorToMain::Focus(f3), now)
+  debug_assert(host.visible_card().is_none(), "clause break hides card immediately")
+
+  // 2b. Screenshot L0 card hides on "给你看这个文件" -> "给你看这个文件的合同" and in-flight L0 verify blocks commit
+  let _ = host.hot_pool.admit(HotFileAdmission::new(home + "/Desktop/shot.png", HotFileSource::Screenshot))
+  let f_ss = SensorFocus::{ ..f1, focus_change_epoch: 2, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_ss), now)
+  now += 260L
+  host.drain()
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(bid, _)) => fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])))
+    _ => debug_assert(false, "expected StatBatch for screenshot L0")
+  }
+  host.drain()
+  debug_assert(host.visible_card().is_some(), "screenshot L0 card shown on 给你看这个文件")
+  let f_ss_conflict = SensorFocus::{ ..f_ss, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件的合同"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_ss_conflict), now)
+  debug_assert(host.visible_card().is_none(), "benign append introducing doc noun hides L0 screenshot card")
+  // In-flight L0 verify blocked when "给你看这个文件的合同" arrives before StatBatchResult
+  let _ = fs_ctx.recv() // drain Thumbnail from previous card
+  let f_ss2 = SensorFocus::{ ..f_ss, focus_change_epoch: 3 }
+  host.handle_sensor_event(SensorToMain::Focus(f_ss2), now)
+  now += 260L
+  host.drain()
+  let f_ss2_conflict = SensorFocus::{ ..f_ss2, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("给你看这个文件的合同"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }
+  host.handle_sensor_event(SensorToMain::Focus(f_ss2_conflict), now)
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(bid, _)) => fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])))
+    _ => debug_assert(false, "expected in-flight StatBatch")
+  }
+  host.drain()
+  debug_assert(host.visible_card().is_none(), "in-flight L0 screenshot commit blocked by benign append doc noun")
+
+  // 3. R2-SCB1: Real 1x1 PNG file driven through production proactivity_fs_prod_step -> ThumbnailResult -> host.drain -> UpdateThumbnail
+  let tmp_png = "/tmp/comma_pr3_thumb_test_" + comma_proc_pid().to_string() + ".png"
+  let png_bytes = base64::decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap_or(Bytes::new(0))
+  let pbuf = ptr_alloc(png_bytes.length().to_int64())
+  for i in 0..<png_bytes.length() { ptr_write_u8(pbuf, i.to_int64(), png_bytes[i].to_int()) }
+  let _ = comma_fs_write_atomic(tmp_png.as_cstr(), pbuf, png_bytes.length(), 1)
+  let _ = tmp_png.length()
+  ptr_free(pbuf)
+
+  // 4. R1-BB2/BB6 & R2-BB2/SCB1 host regressions: real prod thumbnail -> UpdateThumbnail, stepwise backspace, dynamic pageOrigin hide, file_local_match_enabled=false hide
+  host.apply_config(ProactivityConfig::{ ..cfg, file_cloud_rank_enabled: false })
+  let f_orig = SensorFocus::{
+    ..test_focus("com.google.Chrome", role=Some("AXTextArea")),
+    focus_change_epoch: 10,
+    window: Some(SensorWindow::{ window_id: Some(99), title: Some("Work Chat"), document_path: None, page_origin: Some("https://secret.example.com"), anchor_url: None, frame: Some(SensorRect::{ x: 0.0, y: 0.0, width: 1200.0, height: 800.0 }), fullscreen: false }),
+    element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }),
+  }
+  host.handle_sensor_event(SensorToMain::Focus(f_orig), now)
+  now += 260L; host.drain()
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(bid, _)) => fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])))
+    _ => debug_assert(false, "expected StatBatch for origin test")
+  }
+  host.drain()
+  debug_assert(host.visible_card().is_some(), "card shown on non-excluded origin")
+  let _ = fc_link.take() // clear show line
+  // Consume the live ProactivityFsCmd::Thumbnail through production proactivity_fs_prod_step with real PNG file
+  let fs_st = ProactivityFsState::new()
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::Thumbnail(cid, _, tms)) => proactivity_fs_prod_step(w, fs_st, ProactivityFsCmd::Thumbnail(cid, tmp_png, tms), fn(e) { fs_ctx.emit(e) })
+    _ => debug_assert(false, "expected Thumbnail cmd for prod_step E2E")
+  }
+  native_unlink(tmp_png)
+  host.drain()
+  if desktop_os() == DesktopOs::MacOS {
+    let prod_upd = fc_link.take()
+    debug_assert(prod_upd.length() == 1 && prod_upd[0].contains("\"type\":\"updateThumbnail\"") && prod_upd[0].contains("\"thumbnailPngBase64\":\"iVBOR"), "proactivity_fs_prod_step emits real PNG UpdateThumbnail")
+  }
+  // Stepwise backspace: "发你截图" -> "发你截图看看" -> "发你截图看" hides card
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_orig, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }), now)
+  debug_assert(host.visible_card().is_some(), "step append keeps card")
+  host.handle_sensor_event(SensorToMain::Focus(SensorFocus::{ ..f_orig, element: Some(SensorElement::{ role: Some("AXTextArea"), subrole: None, editable: true, value: Some("发你截图看"), frame: Some(SensorRect::{ x: 100.0, y: 500.0, width: 400.0, height: 40.0 }), marked_text_length: None, text_bounds: None }) }), now)
+  debug_assert(host.visible_card().is_none(), "stepwise backspace hides card")
+  // Re-show on secret.example.com and dynamically exclude origin via apply_config -> hides immediately
+  let f_orig2 = SensorFocus::{ ..f_orig, focus_change_epoch: 11 }
+  host.handle_sensor_event(SensorToMain::Focus(f_orig2), now)
+  now += 260L; host.drain()
+  match fs_ctx.recv() {
+    Some(ProactivityFsCmd::StatBatch(bid, _)) => fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])))
+    _ => debug_assert(false, "expected StatBatch for dynamic origin exclusion")
+  }
+  host.drain()
+  debug_assert(host.visible_card().is_some(), "card shown before dynamic exclusion")
+  host.apply_config(ProactivityConfig::{ ..cfg, blocked_window_patterns: ["secret.example.com"] })
+  debug_assert(host.visible_card().is_none(), "dynamic page_origin exclusion hides visible card")
+  let _ = fs_ctx.recv() // drain Thumbnail
+  // R2-BB2 & R3-SCB: with file_cloud_rank_enabled=true (gate stays open), disabling file_local_match_enabled
+  // hides visible T0-A card immediately and drops late ThumbnailResult for that card_id.
+  host.apply_config(ProactivityConfig::{ ..cfg, blocked_window_patterns: [], file_local_match_enabled: true, file_cloud_rank_enabled: true })
+  let f_orig3 = SensorFocus::{ ..f_orig, focus_change_epoch: 12 }
+  host.handle_sensor_event(SensorToMain::Focus(f_orig3), now)
+  now += 260L; host.drain()
+  let mut got_local_stat = false
+  for _ in 0..<8 {
+    match fs_ctx.recv() {
+      Some(ProactivityFsCmd::StatBatch(bid, _)) => { fs_ctx.emit(ProactivityFsEv::StatBatchResult(bid, ImmArray::from_array([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })]))); got_local_stat = true; break }
+      Some(_) => ()
+      None => break
+    }
+  }
+  debug_assert(got_local_stat, "expected StatBatch for local_match_enabled toggle")
+  host.drain()
+  let local_card_id = match host.visible_card() {
+    Some(c) => c.binding.card_id
+    None => { debug_assert(false, "T0-A card shown before local_match_enabled=false"); "" }
+  }
+  let _ = fc_link.take()
+  host.apply_config(ProactivityConfig::{ ..cfg, blocked_window_patterns: [], file_local_match_enabled: false, file_cloud_rank_enabled: true })
+  debug_assert(host.visible_card().is_none(), "file_local_match_enabled=false hides visible T0-A card even while cloud_rank_enabled=true")
+  let _ = fc_link.take() // clear hide line
+  fs_ctx.emit(ProactivityFsEv::ThumbnailResult(local_card_id, Some("LATEPNG")))
+  host.drain()
+  let late_upd = fc_link.take()
+  let mut saw_late = false
+  for s in late_upd { if s.contains("updateThumbnail") { saw_late = true } }
+  debug_assert(!saw_late, "late thumbnail dropped after file_local_match_enabled=false hide")
+  host.dispose()
+}
+
+test "PR4A: drag_completed live-card deferral, tightened has_strong_l0_send_cue, and zero-PII funnel_summary" {
+  debug_assert(
+    parse_file_card_host_line("{\"type\":\"action\",\"cardId\":\"c1\",\"action\":\"drag_completed\"}") ==
+      Some(FileCardHostMessage::Action("c1", FileCardAction::DragCompleted)) &&
+    parse_file_card_host_line("{\"type\":\"action\",\"cardId\":\"c1\",\"action\":\"drag_cancelled\"}") ==
+      Some(FileCardHostMessage::Action("c1", FileCardAction::DragCancelled)),
+    "protocol parses drag_completed and drag_cancelled"
+  )
+  // Negative and positive L0 send cue checks (1:1 with Electron: clause-local action AND file/media object).
+  for neg in ["我刚下班了", "我刚下地铁了", "看看明天天气怎么样", "文件打不开了", "how to attach a file?", "我看看", "看看再说", "文件晚点发", "怎么发给你？", "能不能发个文件", "thanks for sharing", "stop sending spam", "stop sending the file", "kept uploading", "kept uploading the video", "发个呆", "我刚下载了一个游戏", "你发给你爸了吗", "Here is why", "Here is my opinion", "Here is my opinion on the photo", "Here is a question about the screenshot", "Thanks for sharing this", "Thank you for sending a reminder", "Will you share this with me", "开发环境给你配好了", "沙发留给你", "沙发你搬走吧", "沙发你那张照片不错", "照片收到了，我转你一百块", "我转你一百块", "发你", "I am sending you a hug", "I love the photo. I am sending you a hug", "I'll send you a calendar invite", "发a-b给你", "发a\u{2009}b给你"] {
+    debug_assert(!has_strong_l0_send_cue(neg), "L0 cue must reject: " + neg)
+  }
+  for pos in ["发你截图", "发一张原图", "发个配图", "发一张长图", "发你文件", "发给你文件", "给你看文件", "附上文件", "发个pdf", "here's the screenshot", "Here's the screenshot", "Here's: the screenshot", "Here is my report", "sending you the file", "Please see attached", "Attaching this photo", "可以了，发你截图", "那么我现在发你截图", "就这么定了，发你截图", "我发一张截图给你", "发一张截图📷啊给你", "Sending a screenshot now", "I'll send the screenshot", "Iʼll send the screenshot"] {
+    debug_assert(has_strong_l0_send_cue(pos), "L0 cue must accept: " + pos)
+  }
+  // R4-BB1: single-source image objects conflict with pdf/mp4 and match png.
+  let f_pdf = HotFile::{ path: "/tmp/budget.pdf", file_name: "budget.pdf", ext: "pdf", sources: [HotFileSource::DownloadComplete], tier: HotFileTier::T0, t0_seen_ms: Some(1L), first_seen_ms: 1L, last_seen_ms: 1L, recommended: false, stat: None, direct_path: true, context: None, source_edges: [], opened_at_ms: None, modified_at_ms: None, ephemeral_expires_at_ms: None }
+  let f_mp4 = HotFile::{ ..f_pdf, path: "/tmp/meeting.mp4", file_name: "meeting.mp4", ext: "mp4" }
+  let f_png = HotFile::{ ..f_pdf, path: "/tmp/shot.png", file_name: "shot.png", ext: "png", sources: [HotFileSource::Screenshot] }
+  debug_assert(has_l0_media_conflict("发一张原图", f_pdf) && has_l0_media_conflict("发个配图", f_pdf) && has_l0_media_conflict("发一张长图", f_mp4), "R4-BB1: image nouns conflict with pdf/mp4")
+  debug_assert(!has_l0_media_conflict("发一张原图", f_png) && !has_l0_media_conflict("发个配图", f_png) && !has_l0_media_conflict("发一张长图", f_png), "R4-BB1: image nouns match png")
+  // R5-BB1 & R5-SCB1: single-source clause-bound matches_l0_for_file and Turkish İ parity.
+  debug_assert(!matches_l0_for_file("长图收到了，发你视频", f_png), "R5-BB1: clause-bound CN conflict on png")
+  debug_assert(!matches_l0_for_file("发你视频和截图", f_png), "R5-BB1: multi-family CN conflict on png")
+  debug_assert(!matches_l0_for_file("I read the document. Here's the screenshot.", f_pdf), "R5-BB1: cross-clause EN conflict on pdf")
+  debug_assert(!matches_l0_for_file("Sending a screenshot of the document", f_pdf), "R5-BB1: bound EN object conflict on pdf")
+  debug_assert(!matches_l0_for_file("Sending_the_screenshot", f_pdf), "R5-BB1: underscore EN object conflict on pdf")
+  debug_assert(!matches_l0_for_file("İ will send the screenshot", f_png), "R5-SCB1: Turkish İ does not match ASCII i")
+  debug_assert(matches_l0_for_file("Here's: the screenshot", f_png) && matches_l0_for_file("Here is my report", f_pdf), "R5-BB1: compatible targets match")
+  // R6: generic EN file/attachment binding constrains against clause's concrete families while concrete binding stays bound to itself.
+  debug_assert(!matches_l0_for_file("I'll send the file as a PDF", f_png) && !matches_l0_for_file("Sending the file in PDF format", f_png) && !matches_l0_for_file("Sending a file (PDF)", f_png), "R6: generic file + PDF rejects png")
+  debug_assert(matches_l0_for_file("I'll send the file as a PDF", f_pdf) && matches_l0_for_file("Sending the file in PDF format", f_pdf) && matches_l0_for_file("Sending a file (PDF)", f_pdf), "R6: generic file + PDF matches pdf")
+  debug_assert(!matches_l0_for_file("Sending the file as a PNG", f_pdf), "R6: generic file + PNG rejects pdf")
+  debug_assert(matches_l0_for_file("Sending a screenshot of the document", f_png) && !matches_l0_for_file("Sending a screenshot of the document", f_pdf), "R6: concrete screenshot binding ignores document")
+  let now = 1_700_000_000_000L
+  let host = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }))
+  let diag_events : Array[ProactivityDiag] = []
+  host.set_on_log_diag(fn(d : ProactivityDiag) { diag_events.push(d) })
+  host.service.cfg = ProactivityConfig::{ ..host.service.cfg, proactivity_enabled: true, sensor_enabled: true, file_local_match_enabled: true, session_id: "s1" }
+  host.service.sensor_running = true
+  host.service.environment = DeviceEnvironment::{ locked: false, session_active: true, screen_sharing: false }
+  let dk = DismissKey::{ auth_epoch: 0, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p1", canonical_path: "/tmp/q4.pdf", window_id: Some(7) }
+  let binding = ShownCardBinding::{
+    card_id: "c-drag-1", path: "/tmp/q4.pdf", file_name: "q4.pdf",
+    stat: HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L },
+    scope_key: "k1", window_id: 7, pid: 42, app_bundle_id: "com.tinyspeck.slackmacgap",
+    element_hash: None, clipboard_change_count: None, focus_at_show: unreadable_focus(), auth_epoch_at_show: 0,
+  }
+  let mk_card = fn(id : String, k : DismissKey) -> VisibleCard {
+    VisibleCard::{
+      binding: ShownCardBinding::{ ..binding, card_id: id }, via: LaneFVia::T0A, preview: false, dismiss_key: k,
+      app_name: "Slack", mode: FileCardActionMode::CopyOrDrag, shown: true, drag_state: CardDragState::Idle,
+      settled_at_ms: now, last_key_at_ms: now,
+      anchor_rect: SensorRect::{ x: 0.0, y: 0.0, width: 100.0, height: 30.0 }, placement: None, moment: None, cancel_timer: None,
+    }
+  }
+  // 0) BB-3: idle drag_completed is ignored.
+  host.card = Some(mk_card("c-drag-0", dk))
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-0", FileCardAction::DragCompleted))
+  debug_assert(host.visible_card().is_some() && !host.service.governance.is_dismissed(dk, now), "idle drag_completed ignored")
+  // 1) drag_started does not hide or accept; non-privacy context_changed enters Leaving; dismiss blocked during Leaving; drag_completed accepts.
+  host.card = Some(mk_card("c-drag-1", dk))
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-1", FileCardAction::DragStarted))
+  debug_assert(host.visible_card().is_some() && !host.service.governance.is_dismissed(dk, now), "drag_started keeps card alive")
+  host.hide_card("context_changed")
+  debug_assert(host.visible_card().is_some(), "non-privacy hide while dragging preserves live card")
+  host.hide_card("vetoed")
+  debug_assert(host.visible_card().is_some(), "BB-2: non-privacy vetoed hide while leaving preserves live card")
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-1", FileCardAction::Dismiss))
+  debug_assert(host.visible_card().is_some(), "dismiss blocked while leaving")
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-1", FileCardAction::DragCompleted))
+  debug_assert(host.visible_card().is_none() && host.service.governance.is_dismissed(dk, now), "drag_completed accepts and clears live card")
+
+  // 1b) BB-1: blocking current focused target app mid-drag hides immediately and rejects drag_completed.
+  let dk_bb1 = DismissKey::{ ..dk, canonical_path: "/tmp/bb1.pdf" }
+  host.card = Some(mk_card("c-bb1", dk_bb1))
+  host.on_card_host_event(FileCardHostMessage::Action("c-bb1", FileCardAction::DragStarted))
+  host.lane_f_last_focus = Some(test_focus("com.apple.TextEdit", value=Some("other")))
+  host.apply_config(ProactivityConfig::{ ..host.service.cfg, blocked_app_bundle_ids: ["com.apple.TextEdit"] })
+  debug_assert(host.visible_card().is_none(), "BB-1: apply_config blocking target app hides dragging card")
+  host.on_card_host_event(FileCardHostMessage::Action("c-bb1", FileCardAction::DragCompleted))
+  debug_assert(!host.service.governance.is_dismissed(dk_bb1, now), "BB-1: late drag_completed rejected after block")
+  host.apply_config(ProactivityConfig::{ ..host.service.cfg, blocked_app_bundle_ids: [] })
+  host.service.privacy_vetoed = false
+
+  // 2) Cross-app drag_started -> context_changed -> drag_cancelled -> closed fails closed with 0 acceptance.
+  let dk2 = DismissKey::{ ..dk, canonical_path: "/tmp/q5.pdf" }
+  host.card = Some(mk_card("c-drag-2", dk2))
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-2", FileCardAction::DragStarted))
+  host.hide_card("context_changed")
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-2", FileCardAction::DragCancelled))
+  host.on_card_host_event(FileCardHostMessage::Closed("c-drag-2", "hidden"))
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-2", FileCardAction::DragCompleted))
+  debug_assert(host.visible_card().is_none() && !host.service.governance.is_dismissed(dk2, now), "closed cancels drag fail-closed")
+
+  // 2b) Same-app drag_started -> drag_cancelled resets dragging so subsequent intent_changed hides immediately.
+  let dk3 = DismissKey::{ ..dk, canonical_path: "/tmp/q6.pdf" }
+  host.card = Some(mk_card("c-drag-3", dk3))
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-3", FileCardAction::DragStarted))
+  host.on_card_host_event(FileCardHostMessage::Action("c-drag-3", FileCardAction::DragCancelled))
+  debug_assert(host.visible_card().is_some(), "same-app drag_cancelled keeps card alive")
+  host.hide_card("intent_changed")
+  debug_assert(host.visible_card().is_none(), "subsequent intent_changed hides immediately after drag_cancelled")
+
+  // 3) Zero-PII funnel_summary emitted on lane_f_stop with delta.
+  host.record_funnel("t0_selected")
+  host.record_funnel("t0_l0_selected")
+  debug_assert(host.funnel_summary_line().contains("t0_l0_selected=1"), "funnel_summary_line formats stages")
+  host.lane_f_stop("sensor_off")
+  let mut saw_summary = false
+  for d in diag_events { if d.event == "funnel_summary" { saw_summary = true } }
+  debug_assert(saw_summary, "lane_f_stop emits funnel_summary diag")
+  host.dispose()
+
+  // 4) BB-5 SCB: async stat batch cancelled by lane_f_stop records (decided=1, abstained_other=1) once and late None does not double-count.
+  let mut now4 = 1_700_000_000_000L
+  let pending_cb : Array[(Option[Array[Option[HotFileStat]]]) -> Unit] = []
+  let h4 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now4 }, wall_ms=Some(fn() { now4 }))
+  let d4 : Array[ProactivityDiag] = []
+  h4.set_on_log_diag(fn(d : ProactivityDiag) { d4.push(d) })
+  let pool4 = HotFilePool::new(fn() { now4 }, "/Users/test")
+  let _ = pool4.admit(HotFileAdmission::new("/Users/test/Desktop/bb5_shot.png", HotFileSource::Screenshot))
+  let eng4 = LaneFEngine::new(
+    fn() { now4 },
+    fn() { now4 },
+    pool4,
+    "/Users/test",
+    fn(_) { None },
+    verify_batch=Some(fn(_p, cb) { pending_cb.push(cb) }),
+    on_funnel=fn(s) { h4.record_funnel(s) },
+  )
+  let g4 = DecisionGuard::{ auth_epoch: 0, context_epoch: 1, window_id: Some(7L), input_text_hash: "h" }
+  eng4.decide(
+    LaneFInput::{
+      anchor: None, text: "发你截图", app_bundle_id: "com.tinyspeck.slackmacgap",
+      place_labels: ["com.tinyspeck.slackmacgap"], scope_key: "k4",
+      settled_at_ms: now4, settled_at_mono_ms: Some(now4),
+      decision_guard: g4, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false },
+      local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None,
+    },
+    fn(_) { () },
+  )
+  debug_assert(pending_cb.length() == 1, "BB-5 SCB: async stat batch pending")
+  eng4.abort_in_flight()
+  h4.lane_f_stop("sensor_off")
+  let line4 = h4.funnel_summary_line()
+  debug_assert(line4.contains("decided=1") && line4.contains("abstained_other=1"), "BB-5 SCB: stop records decided=1 abstained_other=1: " + line4)
+  (pending_cb[0])(None)
+  debug_assert(h4.funnel_summary_line().contains("abstained_other=1"), "BB-5 SCB: late None does not double-count")
+  let mut cnt4 = 0
+  for d in d4 { if d.event == "funnel_summary" { cnt4 += 1 } }
+  debug_assert(cnt4 == 1, "BB-5 SCB: exactly 1 funnel_summary emitted")
+  // 4b) Production order (proactivity_card.pion:418-419): cb(None) fires before abort_in_flight() -> still (decided=2, abstained_other=2), no double-count.
+  eng4.decide(
+    LaneFInput::{
+      anchor: None, text: "发你截图", app_bundle_id: "com.tinyspeck.slackmacgap",
+      place_labels: ["com.tinyspeck.slackmacgap"], scope_key: "k4b",
+      settled_at_ms: now4, settled_at_mono_ms: Some(now4),
+      decision_guard: g4, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false },
+      local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None,
+    },
+    fn(_) { () },
+  )
+  debug_assert(pending_cb.length() == 2, "BB-5 SCB prod order: 2nd stat batch pending")
+  (pending_cb[1])(None)
+  eng4.abort_in_flight()
+  debug_assert(h4.funnel_summary_line().contains("decided=2") && h4.funnel_summary_line().contains("abstained_other=2"), "BB-5 SCB prod order: cb(None) then abort records exactly 1 abstained_other")
+  h4.dispose()
+}
+
+test "PR4B: ephemeral clipboard screenshot 30m TTL + 8-shot cap and governance store persistence" {
+  let mut now = 1_700_000_000_000L
+  let h = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }))
+  let clip_dir = "/tmp/comma-clip-shots-42"
+  let clip_shot = clip_dir + "/shot.png"
+  let _ = h.hot_pool.admit(HotFileAdmission::new(clip_shot, HotFileSource::Screenshot, allowed_temp_dir=Some(clip_dir)))
+  debug_assert(h.hot_pool.get(clip_shot) is Some(_), "ephemeral clip shot present before 30m")
+  now += EPHEMERAL_CLIPBOARD_SHOT_TTL_MS
+  debug_assert(h.hot_pool.get(clip_shot) is None, "ephemeral clip shot evicted at 30m")
+  // Ephemeral clipboard screenshots are capped at 8 (oldest 4 evicted when 12 admitted).
+  for i in 1..<13 {
+    let sp = clip_dir + "/cap-" + i.to_string() + ".png"
+    let _ = h.hot_pool.admit(HotFileAdmission::new(sp, HotFileSource::Screenshot, allowed_temp_dir=Some(clip_dir)))
+    now += 10L
+  }
+  debug_assert(h.hot_pool.size() == 8, "ephemeral pool capped at 8")
+  debug_assert(h.hot_pool.get(clip_dir + "/cap-4.png") is None && h.hot_pool.get(clip_dir + "/cap-5.png") is Some(_), "oldest 4 evicted, newest 8 retained")
+  h.dispose()
+
+  // Governance store persistence across restart: legacy JSON with `mutes` parses without blocking, preserves counters, and writes back without `mutes`.
+  let day = day_key_from_ms(now)
+  let mut saved_gov_json = "{\"version\":2,\"day\":\"" + day + "\",\"shownToday\":2,\"t1Today\":5,\"mutes\":[{\"bundleId\":\"com.apple.mail\",\"mutedUntilMs\":9999999999999}]}"
+  let h_gov1 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }))
+  h_gov1.attach_governance_store(saved_gov_json, fn(g : PersistedGovernance) { saved_gov_json = encode_persisted_governance(g) })
+  debug_assert(h_gov1.service.governance.show_blocked("com.apple.mail", now) is None, "legacy mute ignored on startup")
+  let (shown1, _) = h_gov1.service.governance.shown_stats(now)
+  debug_assert(shown1 == 2, "restored shown_today preserved")
+  h_gov1.service.governance.record_shown(now)
+  h_gov1.apply_service_effects([ProactivityEffect::PersistGovernance(h_gov1.service.governance.persisted(now))])
+  debug_assert(!saved_gov_json.contains("\"mutes\""), "rewritten governance json omits mutes")
+  h_gov1.dispose()
+  let h_gov2 = ProactivityHost::new(None, None, supported=true, now_ms=fn() { now }, wall_ms=Some(fn() { now }))
+  h_gov2.attach_governance_store(saved_gov_json, fn(_ : PersistedGovernance) { () })
+  let (shown2, _) = h_gov2.service.governance.shown_stats(now)
+  debug_assert(shown2 == 3 && h_gov2.service.governance.show_blocked("com.apple.mail", now) is None, "counters persist across restart without mutes")
+  h_gov2.dispose()
+}
+
+test "proactivity protocol: windowCorner encodes placement string and omits anchorRect and targetWindowNumber" {
+  let line = encode_main_to_file_card_host(MainToFileCardHost::Show(FileCardShow::{
+    card_id: "wc-1",
+    file_name: "report.pdf",
+    file_extension: "PDF",
+    file_kind: "file",
+    file_path: "/Users/lin/Downloads/report.pdf",
+    reason: "Delivered",
+    source_label: "Comma",
+    age_label: "just now",
+    thumbnail_png_base64: None,
+    action_mode: FileCardActionMode::CopyOrDrag,
+    primary_action_label: "Copy",
+    target: FileCardTarget::WindowCorner,
+    appearance: "system",
+    preview: None,
+    dismiss_label: Some("Dismiss"),
+    auto_dismiss_ms: None,
+  }))
+  debug_assert(line.contains("\"placement\":\"windowCorner\""), "windowCorner encodes string placement")
+  debug_assert(!line.contains("\"anchorRect\""), "windowCorner omits anchorRect")
+  debug_assert(!line.contains("\"targetWindowNumber\""), "windowCorner omits targetWindowNumber")
 }

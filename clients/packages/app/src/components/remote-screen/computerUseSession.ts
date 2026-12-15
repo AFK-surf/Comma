@@ -63,7 +63,16 @@ export function openComputerUseSession(
     const device = typeof args.device_id === "string" ? args.device_id : "";
     if (!device) continue;
     if (action === "start") session = { device, apps: startApps(args.args) };
-    else if (session?.device !== device && !PASSIVE_ACTIONS.has(action))
+    else if (
+      action === "get_app_state" &&
+      (session?.device !== device || session.apps.length === 0)
+    ) {
+      const app = (args.args as { app?: unknown } | null)?.app;
+      session = {
+        device,
+        apps: typeof app === "string" && app.trim() ? [app.trim()] : [],
+      };
+    } else if (session?.device !== device && !PASSIVE_ACTIONS.has(action))
       session = { device, apps: [] };
   }
   return session;

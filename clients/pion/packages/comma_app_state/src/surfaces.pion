@@ -1090,6 +1090,9 @@ pub enum Card {
   MiniApp(MiniAppCard)
   // A Mac app item card (Calendar, Reminders, Contacts, Maps, Notes: MacAppItemCards.tsx).
   MacAppItem(MacAppItemCard)
+  // A message's generated UI that did not come or could not show (WidgetFailureNotice.tsx): its id and why, `load`
+  // (it never came) or `display`; under its plain-text summary, with Retry.
+  UiFailed(String, String)
 }
 
 ///|
@@ -2674,6 +2677,7 @@ pub fn Card::id(self : Card) -> String {
     Card::Agent(a) => a.id
     Card::MiniApp(m) => m.id
     Card::MacAppItem(i) => i.id
+    Card::UiFailed(id, _) => id
   }
 }
 

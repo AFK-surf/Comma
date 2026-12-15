@@ -1,20 +1,11 @@
-import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
-import { electron, expect, test } from "./electron-test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { expect, test } from "./electron-test";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
-import { findElectronWindowByRole } from "../src/test-support/electron-window";
 import { findElectronWindowByNativeId } from "../src/test-support/electron-native-window";
-import { closeElectronTestApp } from "./close-electron-test-app";
 
-const electronAppDir = resolve(process.cwd(), "apps/electron");
-const electronMain = resolve(electronAppDir, ".vite/build/main.js");
-const TOKEN = "comma_sess_e2e_app_window";
 const EMAIL = "app-window-e2e@example.com";
 
 /** An uncompressed ustar archive of one file: the bundle format. */
@@ -48,10 +39,8 @@ function tar(name: string, text: string): Buffer {
 // @mac: it needs a desktop that shows windows.
 test(
   "Open in window opens the app on its panel's place, and the panel takes it back when the window closes",
-  { tag: "@mac" },
-  async () => {
-    const userDataDir = await mkdtemp(join(tmpdir(), "comma-app-window-e2e-"));
-    recordElectronOnboardingCompleted(userDataDir, [`e2e-user:${EMAIL}`]);
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron: { app, mainWindow: main, signIn, useApi } }) => {
     const bundle = tar(
       "index.html",
       "<!doctype html><html><body><p>Habits</p></body></html>"
@@ -122,22 +111,9 @@ test(
         return false;
       },
     });
-    const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = process.env;
-    const app = await electron.launch({
-      args: [electronMain, `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: {
-        ...env,
-        NODE_ENV: "test",
-        COMMA_API_BASE_URL: stub.baseUrl,
-        COMMA_ELECTRON_STARTUP_SESSION_TOKEN: TOKEN,
-        COMMA_ELECTRON_STARTUP_SESSION_EMAIL: EMAIL,
-      },
-    });
     try {
-      const main = await findElectronWindowByRole(app, "complementary", {
-        name: "App sidebar",
-      });
+      useApi(stub.server);
+      await signIn({ email: EMAIL, userId: stub.userId });
       await main.evaluate((hash) => {
         location.hash = hash;
       }, `#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`);
@@ -200,9 +176,13 @@ test(
       await expect(main.getByTestId("mini-app-notice-in-window")).toHaveCount(0);
       await expect(main.getByTestId("mini-app-frame")).toHaveCount(2);
     } finally {
-      await closeElectronTestApp(app);
+      // The held show's global goes with the test: the shared app runs on (a failed test's app is replaced).
+      await app
+        .evaluate(() => {
+          delete (globalThis as { releaseAppWindow?: () => void }).releaseAppWindow;
+        })
+        .catch(() => undefined);
       await stub.close();
-      await rm(userDataDir, { force: true, recursive: true });
     }
   }
 );

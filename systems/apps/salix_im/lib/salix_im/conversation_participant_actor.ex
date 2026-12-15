@@ -3150,6 +3150,12 @@ defmodule SalixIM.ConversationParticipantActor do
          # The chat scope a group triage investigation's Worker is held to
          # (`SalixAgent.GroupTriagePolicy`), as `ConversationMessage.delivery_record/4` carries it.
          "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),
+         "conversation_voice_device_access_denied" =>
+           get_in(conversation, ["metadata", "voice_device_access_denied"]),
+         "conversation_voice_caller_user_id" =>
+           get_in(conversation, ["metadata", "voice_caller_user_id"]),
+         "conversation_voice_cua_device_id" =>
+           get_in(conversation, ["metadata", "voice_cua_device_id"]),
          "conversation_title" => conversation["title"],
          "participant_id" => participant["participant_id"],
          "participant_actor_type" => participant["actor_type"],

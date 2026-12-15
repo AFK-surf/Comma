@@ -119,6 +119,18 @@ export class WorkspaceChats {
     return undefined;
   }
 
+  /** Whether `target` matches the workspace's resolved or kept Home chat. */
+  isHome(target: {
+    workspaceId: string;
+    groupId: string;
+    conversationId: string;
+  }): boolean {
+    const chat = this.known(target.workspaceId) ?? this.#kept(target.workspaceId);
+    return (
+      chat?.groupId === target.groupId && chat?.conversationId === target.conversationId
+    );
+  }
+
   #shown(): Topic[] {
     return this.#ctx.kernel.store
       .liveTopics()

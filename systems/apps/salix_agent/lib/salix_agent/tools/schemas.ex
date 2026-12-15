@@ -1119,6 +1119,46 @@ defmodule SalixAgent.Tools.Schemas do
       },
       "required" => ["device_id", "environment"]
     },
+    "device.find_files" => %{
+      "type" => "object",
+      "properties" => %{
+        "device_id" => %{
+          "type" => "string",
+          "description" =>
+            "Use a known device_id directly. Use device.list only if the device is unknown."
+        },
+        "environment" => %{
+          "type" => "string",
+          "description" =>
+            "Omit to use the computer's only non-VFS environment. If several exist, pass the target environment_id."
+        },
+        "query" => %{
+          "type" => "string",
+          "maxLength" => 160,
+          "description" =>
+            "Optional filename search text (up to 160 UTF-8 bytes). Omit or pass empty string to list recently modified files."
+        },
+        "kind" => %{
+          "type" => "string",
+          "enum" => ["any", "image", "document", "screenshot", "video", "audio"],
+          "description" => "Optional file kind filter; defaults to any."
+        },
+        "recent_hours" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 8760,
+          "description" => "Optional lookback window in hours (1..8760)."
+        },
+        "limit" => %{
+          "type" => "integer",
+          "minimum" => 1,
+          "maximum" => 20,
+          "description" =>
+            "Maximum number of file metadata matches to return (1..20; defaults to 8)."
+        }
+      },
+      "required" => ["device_id"]
+    },
     "env.computer_use" => %{
       "type" => "object",
       "properties" => %{
@@ -1130,7 +1170,7 @@ defmodule SalixAgent.Tools.Schemas do
         "environment" => %{
           "type" => "string",
           "description" =>
-            "Stable environment_id from device.get. Required for every action except action=help."
+            "Stable environment_id from device.get. Omit it to use the device's one computer_use_tool environment; pass it when the device has several."
         },
         "action" => %{
           "type" => "string",

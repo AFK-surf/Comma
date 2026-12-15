@@ -1349,6 +1349,8 @@ pub struct DesktopCallState {
   // "" | "listening" | "thinking" | "speaking" | "working"
   pub call_state : String
   pub muted : Bool
+  // The call takes text only (Quick Control Computer's): it has no microphone, so no Mute.
+  pub text_only : Bool
   pub connected_at_ms : Int64
   pub delegations : Array[DesktopCallDelegation]
   pub transcripts : Array[DesktopCallTranscript]
@@ -1377,6 +1379,7 @@ pub let desktop_call_idle : DesktopCallState = DesktopCallState::{
   agent_name: "",
   call_state: "",
   muted: false,
+  text_only: false,
   connected_at_ms: 0L,
   delegations: [],
   transcripts: [],
@@ -1393,9 +1396,9 @@ pub let desktop_call_idle : DesktopCallState = DesktopCallState::{
 }
 
 ///|
-/// Whether a desktop voice call is active (calling, connected, or reconnecting).
+/// Whether a desktop voice call is active (calling, connected, or reconnecting; excludes text-only Quick CUA calls).
 pub fn DesktopCallState::active(self : DesktopCallState) -> Bool {
-  self.phase != DesktopCallPhase::CallIdle
+  self.phase != DesktopCallPhase::CallIdle && !self.text_only
 }
 
 ///|
@@ -1457,6 +1460,7 @@ pub enum DesktopCallAct {
     Array[DesktopCallTranscript],
   )
   FedCallReady(Bool)
+  FedTextOnly(Bool)
   FedLevels(Double, Double)
   FedDevices(Array[String], Array[String], String, String)
   FedMediaError(String)

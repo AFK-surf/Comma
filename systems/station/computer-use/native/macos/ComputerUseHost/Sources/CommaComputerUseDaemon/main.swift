@@ -105,9 +105,7 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
                 if !currentHeld {
                     SessionRegistry.shared.touchActiveSessionActivity()
                 }
-                if let runtime = SessionRegistry.shared.active as? BackgroundModeRuntime {
-                    runtime.syncRemoteUserHold(currentHeld)
-                }
+                BackgroundModeRuntime.applyRemoteUserHold()
             }
         }
         socketServer.onRequest = { [weak self] request in
@@ -193,11 +191,11 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
                 ),
                 sessionId: effectiveSessionID
             )
-            return await commaResponse(from: SessionRegistry.shared.handle(session: control))
+            return await .fromDaemonResponse(SessionRegistry.shared.handle(session: control))
 
         case "end", "stop":
-            return await commaResponse(
-                from: SessionRegistry.shared.handle(
+            return await .fromDaemonResponse(
+                SessionRegistry.shared.handle(
                     session: SessionControl(op: .stop, sessionId: effectiveSessionID)
                 )
             )
@@ -223,20 +221,13 @@ private final class CommaComputerUseDaemonAppDelegate: NSObject, NSApplicationDe
             }
             do {
                 let argv = try commaArgv(for: action, display: display, thinking: thinking)
-                return await commaResponse(
-                    from: SessionRegistry.shared.handle(action: argv, sessionId: effectiveSessionID)
+                return await .fromDaemonResponse(
+                    SessionRegistry.shared.handle(action: argv, sessionId: effectiveSessionID)
                 )
             } catch {
                 return .failure("\(error)")
             }
         }
-    }
-
-    private func commaResponse(from response: DaemonResponse) -> CommaComputerUseResponse {
-        if response.ok {
-            return CommaComputerUseResponse.fromDaemonResponse(response)
-        }
-        return .failure(response.error ?? response.text ?? "computer_use failed")
     }
 
     private func permissionStatusText() -> String {
@@ -440,7 +431,40 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
             argv += ["--full", full ? "true" : "false"]
         }
     }
+    func appendTarget(_ argv: inout [String]) throws {
+        if action.optionalString("element_index") != nil {
+            try element(&argv, required: true)
+        } else {
+            argv += try ["--x", action.requiredString("x"), "--y", action.requiredString("y")]
+        }
+    }
     switch action.name {
+    case "press_global_key":
+        return try ["press-global-key", "--key", action.requiredString("key")]
+    case "point_to_ask":
+        var argv = try ["point-to-ask", "--op", action.requiredString("op")]
+        if let snapshotID, !snapshotID.isEmpty {
+            argv += ["--snapshot-id", snapshotID]
+        }
+        if let index = action.optionalString("element_index"), !index.isEmpty {
+            argv += ["--element-index", index]
+        }
+        if let x = action.optionalString("x"), !x.isEmpty {
+            argv += ["--x", x]
+        }
+        if let y = action.optionalString("y"), !y.isEmpty {
+            argv += ["--y", y]
+        }
+        if let w = action.optionalString("w"), !w.isEmpty {
+            argv += ["--w", w]
+        }
+        if let h = action.optionalString("h"), !h.isEmpty {
+            argv += ["--h", h]
+        }
+        if let text = action.verbatimString("text"), !text.isEmpty {
+            argv += ["--text", text]
+        }
+        return argv
     case "get_app_state":
         var argv = try ["get-app-state", "--app", action.requiredString("app")]
         if let title = action.optionalString("window_title"), !title.isEmpty {
@@ -488,22 +512,33 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
         }
         appendOutputFlags(&argv)
         return argv
-    case "click":
+    case "click", "left_click", "right_click", "middle_click", "double_click", "triple_click":
         guard let snapshotID, !snapshotID.isEmpty else { return nil }
         var argv = ["click", "--snapshot-id", snapshotID]
-        if action.optionalString("element_index") != nil {
-            try element(&argv, required: true)
-        } else {
-            argv += try ["--x", action.requiredString("x"), "--y", action.requiredString("y")]
-        }
+        try appendTarget(&argv)
+        if let btn = action.optionalString("button"), !btn.isEmpty { argv += ["--button", btn] }
+        else if action.name == "right_click" { argv += ["--button", "right"] }
+        else if action.name == "middle_click" { argv += ["--button", "middle"] }
+        if let c = action.optionalString("clicks") ?? action.optionalString("count"), !c.isEmpty { argv += ["--clicks", c] }
+        else if action.name == "double_click" { argv += ["--clicks", "2"] }
+        else if action.name == "triple_click" { argv += ["--clicks", "3"] }
+        let mods = action.stringArray("modifiers")
+        if !mods.isEmpty { argv += ["--modifiers", mods.joined(separator: ",")] }
+        else if let m = action.optionalString("modifiers") ?? action.optionalString("modifier"), !m.isEmpty { argv += ["--modifiers", m] }
+        appendOutputFlags(&argv)
+        return argv
+    case "hover", "mouse_move", "move":
+        guard let snapshotID, !snapshotID.isEmpty else { return nil }
+        var argv = ["hover", "--snapshot-id", snapshotID]
+        try appendTarget(&argv)
         appendOutputFlags(&argv)
         return argv
     case "scroll":
         guard let snapshotID, !snapshotID.isEmpty else { return nil }
         var argv = ["scroll", "--snapshot-id", snapshotID]
-        try element(&argv, required: true)
+        try appendTarget(&argv)
         argv += try ["--direction", action.requiredString("direction")]
-        if let pages = action.optionalString("pages") {
+        if let pages = action.optionalString("pages") ?? action.optionalString("amount"), !pages.isEmpty {
             argv += ["--pages", pages]
         }
         appendOutputFlags(&argv)

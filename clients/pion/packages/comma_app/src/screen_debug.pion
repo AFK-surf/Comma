@@ -1,0 +1,410 @@
+// What debugs an app on a device of the computer beside its picture (ScreenDebugBar.tsx), and the stage's Watch or
+// Control beside a simulator (ScreenStreamChrome.tsx `ScreenControlChoice`, ScreenStreamPanel.tsx `choosesOnStage`).
+//
+// The bar: under the picture, only in Control and only what the station lists for the device (`capabilities.debug`),
+// a row of icon buttons that wraps in a narrow panel, each named by its tooltip: the running app started again, a
+// screenshot (the shutter over the picture as it is pressed, the PNG written into Downloads and in the stage's corner,
+// Ask Comma on its notice), a recording started and stopped (the movie written into Downloads by the host as it
+// comes), an app put on it (a file of another kind, or larger than 1 GiB, refused here before it is read), light or
+// dark. As it comes while the picture is live it asks how the device stands (a recording started earlier, light or
+// dark); what the person pressed since says more. One action of each kind at a
+// time; every one waits for a live picture. A failure says the station's words. The bar let go (Watch, another device,
+// the panel closed), what comes back late for it is dropped.
+//
+// Deviations: the choice lies under the stage's picture room, not measured off the device's case (the Pion stage draws
+// no case).
+
+import "comma_app_state"
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// What the station lists for debugging a device (`capabilities.debug`): its actions (of `SCREEN_DEBUG_ACTIONS`), the
+/// ends of the files it installs, its name, and whether it folds (`poses`).
+#derive(Eq)
+pub struct ScreenDebugCaps {
+  pub actions : Array[String]
+  pub install : Array[String]
+  pub name : String
+  pub poses : Bool
+}
+
+///|
+/// What a station says of an action (`ScreenDebugAnswer`): only what each says ("" or None where it said nothing), a
+/// screenshot's bytes, and where a recording was written as it came (`saved`, its path).
+pub struct ScreenDebugAnswer {
+  pub recording : Option[Bool]
+  pub appearance : String
+  pub app : String
+  pub name : String
+  pub body : Bytes
+  pub saved : String
+}
+
+///|
+/// A file chosen to install: its name and size, sent as `install`'s body (told once; what it gives back gives it up),
+/// or let go unread.
+pub struct ScreenAppFile {
+  pub name : String
+  pub size : Int64
+  pub send : ((Result[ScreenDebugAnswer, String]) -> Unit) -> (() -> Unit)
+  pub drop : () -> Unit
+}
+
+///|
+/// How the host debugs a device by its device id: what its station lists (None: no debugging), one action with its
+/// query (told once: the answer, or why not in the station's words; `record-stop`'s movie written into Downloads as it
+/// comes; what it gives back gives it up), a file to install chosen (its ends; None: none chosen), and a picture
+/// written into Downloads (where: its path, or why not).
+pub struct ScreenDebugPort {
+  caps : (String) -> Option[ScreenDebugCaps]
+  act : (String, String, Array[(String, String)], (Result[ScreenDebugAnswer, String]) -> Unit) -> (() -> Unit)
+  pick : (String, Array[String], (Option[ScreenAppFile]) -> Unit) -> Unit
+  save : (String, Bytes, (Result[String, String]) -> Unit) -> Unit
+}
+
+///|
+/// A path's last part: the file's name as the system has it.
+pub fn screen_file_name(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 0x2F && path.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  if i < 0 { path } else { path.slice(i + 1, path.length()).to_string() }
+}
+
+///|
+/// Whether a file of `name` is one a device installs (`installTypes`, its end in any case); its station refuses any
+/// other.
+pub fn screen_app_installs(name : String, ends : Array[String]) -> Bool {
+  let lower = comma_app_state::ascii_lower(name)
+  for e in ends {
+    if e != "" && lower.ends_with(comma_app_state::ascii_lower(e)) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// The most installed from here (`MAX_APP_BYTES`): a larger file is refused before it is read.
+pub let screen_app_most_bytes : Int64 = 1073741824L
+
+// (an iPhone Duo's picture narrower than this, short side by long, is its cover's: `COVER_SHAPE`)
+let screen_cover_shape : Double = 0.695
+
+let screen_debug_toast : String = "comma-remote-screen-debug"
+
+// (a screen panel's debug notices' key)
+fn screen_debug_toast_of(panel : Int) -> String {
+  screen_debug_toast + "-" + panel.to_string()
+}
+
+///|
+/// A simulator or an emulator (`platformOf`: a simulator, or an Android device that is no person's phone): its Watch
+/// and Control are on the stage.
+pub fn screen_simulated(screen : String, phone : Bool) -> Bool {
+  screen.starts_with("simulator:") || (screen.starts_with("android:") && !phone)
+}
+
+///|
+/// `2026-11-09 11-43-09` of a moment (UTC), for a file's name (`stamp`).
+pub fn screen_stamp(ms : Int64) -> String {
+  let (y, mo, d) = civil_of(ms)
+  let day = (if ms >= 0L { ms } else { ms - 86399999L }) / 86400000L
+  let secs = ((ms - day * 86400000L) / 1000L).to_int()
+  let two = fn(n : Int) { if n < 10 { "0" + n.to_string() } else { n.to_string() } }
+  y.to_string() + "-" + two(mo) + "-" + two(d) + " " + two(secs / 3600) + "-" + two(secs / 60 % 60) + "-" + two(secs % 60)
+}
+
+///|
+/// Which panel of a folding device a recording is of (`record`'s `panel`): its picture `pw` × `ph` narrower than the
+/// cover's shape is the cover's; "" for a device that does not fold or before a picture.
+pub fn screen_record_panel(poses : Bool, pw : Int, ph : Int) -> String {
+  let long = if pw > ph { pw } else { ph }
+  let short = if pw > ph { ph } else { pw }
+  if !poses || long <= 0 {
+    ""
+  } else if short.to_double() / long.to_double() < screen_cover_shape {
+    "cover"
+  } else {
+    "inner"
+  }
+}
+
+// (styles.css `.comma-remote-screen-debug`: a row that wraps, in the middle, `gap-xs`, at least spacing-5xl high,
+// `py-xs px-lg` over a 0.5px border-primary rule at its top, on main-panel-bg; its buttons the bar's control, tooltips
+// over them (`placement="top"`), Stop's icon fg-error-primary while it records)
+fn screen_debug_bar(col : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, dp : ScreenDebugPort, caps : ScreenDebugCaps, live : () -> Bool, shutter : () -> Unit, taken : (String, Bytes) -> Unit, panel : Int) -> Unit {
+  let m = f.model
+  // (its notices this panel's own: let go with it, never another's)
+  let screen_debug_toast = screen_debug_toast_of(panel)
+  let _ = col.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_xs))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).min_height(view::Live::Is(Some(comma_tokens::space_5xl))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("remote_screen_debug"))) }))
+    let _ = bar.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    let busy : signals::Signal[Array[String]] = signals::signal([])
+    let recording = signals::signal(false)
+    let appearance = signals::signal("")
+    // (let go: what comes back late reaches nothing; pressed: what the device said before says less)
+    let gone = signals::ref_new(false)
+    let acted = signals::ref_new(false)
+    let asked = signals::ref_new(0)
+    let picking = signals::ref_new(false)
+    // (what is under way, given up as the bar goes: its streams closed, a recording's file let go)
+    let under_way : Array[() -> Unit] = []
+    let _ = bar.owns(fn() {
+      gone.v = true
+      for c in under_way {
+        c()
+      }
+      under_way.clear()
+    })
+    let go = fn(action : String, query : Array[(String, String)], told : (Result[ScreenDebugAnswer, String]) -> Unit) {
+      under_way.push((dp.act)(s.device, action, query, told))
+    }
+    bar.reacts(live, fn(on : Bool) {
+      asked.v = asked.v + 1
+      let mine = asked.v
+      if on {
+        go("state", [], fn(r : Result[ScreenDebugAnswer, String]) {
+          match r {
+            Ok(a) if !gone.v && mine == asked.v => {
+              if !acted.v {
+                recording.set(a.recording == Some(true))
+              }
+              if appearance.untracked() == "" {
+                appearance.set(a.appearance)
+              }
+            }
+            _ => ()
+          }
+        })
+      }
+    })
+    let failed = fn(why : String) { m.say("", said="remote_screen_debug_failed", detail=why, tone=comma_app_state::NoticeTone::NoticeFailed, key=screen_debug_toast) }
+    // (one of each kind at a time; its end told once, the bar's still)
+    let doing = fn(what : String, run : ((Result[Unit, String]) -> Unit) -> Unit) -> Bool {
+      if gone.v || busy.untracked().contains(what) {
+        return false
+      }
+      acted.v = true
+      let now = busy.untracked().copy()
+      now.push(what)
+      busy.set(now)
+      run(fn(r : Result[Unit, String]) {
+        if gone.v {
+          return
+        }
+        let left : Array[String] = []
+        for b in busy.untracked() {
+          if b != what {
+            left.push(b)
+          }
+        }
+        busy.set(left)
+        match r {
+          Err(why) => failed(why)
+          Ok(_) => ()
+        }
+      })
+      true
+    }
+    // (one action's answer, then `then` with it)
+    let act = fn(action : String, query : Array[(String, String)], done : (Result[Unit, String]) -> Unit, then : (ScreenDebugAnswer) -> Unit) {
+      go(action, query, fn(r : Result[ScreenDebugAnswer, String]) {
+        match r {
+          Ok(a) if !gone.v => {
+            then(a)
+            done(Ok(()))
+          }
+          Ok(_) => done(Ok(()))
+          Err(why) => done(Err(why))
+        }
+      })
+    }
+    let named = fn(fallback : String, ext : String) {
+      (if caps.name != "" { caps.name } else { fallback }) + " " + screen_stamp(m.clock.untracked()) + ext
+    }
+    let restart = fn() {
+      let _ = doing("restart", fn(done) {
+        act("restart", [], done, fn(a : ScreenDebugAnswer) { m.say("", said="remote_screen_debug_restarted", said_args=[("name", a.name)], tone=comma_app_state::NoticeTone::NoticeDone, key=screen_debug_toast) })
+      })
+    }
+    let screenshot = fn() {
+      let _ = doing("screenshot", fn(done) {
+        let name = named("Screenshot", ".png")
+        shutter()
+        go("screenshot", [], fn(r : Result[ScreenDebugAnswer, String]) {
+          match r {
+            Err(why) => done(Err(why))
+            Ok(a) => {
+            // (in the stage's corner as it comes, saved or not: `onScreenshot`)
+            if !gone.v {
+              taken(name, a.body)
+            }
+            (dp.save)(name, a.body, fn(saved : Result[String, String]) {
+              match saved {
+                Err(why) => done(Err(why))
+                Ok(file) => {
+                  // (Ask Comma holds it to mark in this screen's panel, as the corner's thumbnail does; no other)
+                  if !gone.v {
+                    m.say("", said="remote_screen_debug_screenshot_saved", detail=if file != "" { screen_file_name(file) } else { name }, tone=comma_app_state::NoticeTone::NoticeDone, key=screen_debug_toast, actions=[(msg("remote_screen_ask_comma"), comma_app_state::AppAction::AskScreenShot(panel, a.body))])
+                  }
+                  done(Ok(()))
+                }
+              }
+            })
+            }
+          }
+        })
+      })
+    }
+    let record = fn() {
+      let _ = doing("record", fn(done) {
+        if !recording.untracked() {
+          let panel = match (port.picture)(s.device) {
+            Some((_, pw, ph)) => screen_record_panel(caps.poses, pw, ph)
+            None => ""
+          }
+          act("record", if panel != "" { [("panel", panel)] } else { [] }, done, fn(_a) { recording.set(true) })
+          return
+        }
+        let name = named("Recording", ".mp4")
+        recording.set(false)
+        // (written into Downloads as it comes, by the host: `saveScreenRecording`)
+        go("record-stop", [("name", name)], fn(r : Result[ScreenDebugAnswer, String]) {
+          match r {
+            Err(why) => done(Err(why))
+            Ok(a) => {
+              if !gone.v {
+                m.say("", said="file_download_complete_title", detail=msg("file_download_complete_description", args=[("fileName", if a.saved != "" { screen_file_name(a.saved) } else { name })]), tone=comma_app_state::NoticeTone::NoticeDone, key=screen_debug_toast)
+              }
+              done(Ok(()))
+            }
+          }
+        })
+      })
+    }
+    // (one picker at a time; a file of another kind, or over 1 GiB, is refused unread, as its station would)
+    let install = fn() {
+      if picking.v || busy.untracked().contains("install") {
+        return
+      }
+      picking.v = true
+      (dp.pick)(s.device, caps.install, fn(chosen : Option[ScreenAppFile]) {
+        picking.v = false
+        let file = match chosen { Some(f) => f; None => return }
+        let ran = doing("install", fn(done) {
+          if !screen_app_installs(file.name, caps.install) {
+            (file.drop)()
+            done(Err("an app to install is a file of " + caps.install.join(", ")))
+            return
+          }
+          if file.size > screen_app_most_bytes {
+            (file.drop)()
+            done(Err(msg("remote_screen_debug_install_too_large")))
+            return
+          }
+          under_way.push((file.send)(fn(r : Result[ScreenDebugAnswer, String]) {
+            match r {
+              Ok(a) => {
+                if !gone.v {
+                  m.say("", said="remote_screen_debug_installed", detail=if a.app != "" { msg("remote_screen_debug_installed_app", args=[("app", a.app)]) } else { "" }, tone=comma_app_state::NoticeTone::NoticeDone, key=screen_debug_toast)
+                }
+                done(Ok(()))
+              }
+              Err(why) => done(Err(why))
+            }
+          }))
+        })
+        if !ran {
+          (file.drop)()
+        }
+      })
+    }
+    let switch_appearance = fn() {
+      let _ = doing("appearance", fn(done) {
+        let value = if appearance.untracked() == "dark" { "light" } else { "dark" }
+        act("appearance", [("value", value)], done, fn(a : ScreenDebugAnswer) { appearance.set(if a.appearance != "" { a.appearance } else { value }) })
+      })
+    }
+    let off = fn(key : String) { fn() { !live() || busy.get().contains(key) } }
+    for key in screen_debug_order {
+      if !caps.actions.contains(key) {
+        continue
+      }
+      match key {
+        "restart" => { let _ = screen_action(bar, f.layer, "ArrowsRepeatIcon", fn() { msg("remote_screen_debug_restart") }, restart, disabled=off(key), side=view::Side::Top) }
+        "screenshot" => { let _ = screen_action(bar, f.layer, "CameraIcon", fn() { msg("remote_screen_debug_screenshot") }, screenshot, disabled=off(key), side=view::Side::Top) }
+        "record" =>
+          bar.switch_by(fn() { recording.get() }, fn(slot : view::View, on : Bool) -> Unit {
+            let _ = slot.shrink(view::Live::Is(0.0))
+            let _ = screen_action(slot, f.layer, if on { "StopIcon" } else { "RecordIcon" }, fn() { msg(if on { "remote_screen_debug_record_stop" } else { "remote_screen_debug_record_start" }) }, record, disabled=off(key), pressed=fn() { on }, ink=fn() { if on { Some(comma_ui::colors().fg_error_primary) } else { None } }, side=view::Side::Top)
+          })
+        "install" => { let _ = screen_action(bar, f.layer, "DownloadIcon", fn() { msg("remote_screen_debug_install", args=[("types", caps.install.join(", "))]) }, install, disabled=off(key), side=view::Side::Top) }
+        _ =>
+          bar.switch_by(fn() { appearance.get() == "dark" }, fn(slot : view::View, dark : Bool) -> Unit {
+            let _ = slot.shrink(view::Live::Is(0.0))
+            let _ = screen_action(slot, f.layer, if dark { "SunIcon" } else { "MoonIcon" }, fn() { msg(if dark { "remote_screen_debug_light" } else { "remote_screen_debug_dark" }) }, switch_appearance, disabled=off(key), side=view::Side::Top)
+          })
+      }
+    }
+  })
+}
+
+///|
+/// The bar's buttons, in their order, as the station may list them.
+pub let screen_debug_order : Array[String] = ["restart", "screenshot", "record", "install", "appearance"]
+
+// (styles.css `.comma-remote-screen-shutter`: white over the picture from 0.85 to nothing,
+// picture-in-picture-enter calm-in-out, at each press; none with less motion)
+fn screen_shutter(stage : view::View, shots : signals::Signal[Int]) -> Unit {
+  stage.switch_by(fn() { shots.get() }, fn(v : view::View, n : Int) -> Unit {
+    if n == 0 || ui::reduced_motion() {
+      return
+    }
+    let e = comma_ui::Eased::new(1.0)
+    e.go(v, 0.0, comma_tokens::ms_picture_in_picture_enter, comma_tokens::ease_calm_in_out)
+    let _ = v.over(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::Is(comma_tokens::palette_base_white)).alpha(view::Live::By(fn() { 0.85 * e.shown(v) }))
+  })
+}
+
+// Under the device's picture: room for the choice (`--comma-remote-screen-keep-y`), the capsule's own height and the
+// gutter between.
+let screen_choice_room : Double = comma_tokens::space_3xl + 2.0 * comma_tokens::space_xs + 2.0 * comma_tokens::space_md
+
+// (ScreenStreamChrome.tsx `ScreenControlChoice`, `.comma-remote-screen-choice`: under the device in the middle, a
+// `rounded-full p-xs gap-xs` capsule on bg-primary in a 0.5px border-primary ring and shadow-xs; Watch and Control
+// `tertiary-gray xs` buttons spacing-3xl high, `px-md rounded-full text-xs`, the chosen one text-primary under a sliding
+// `rounded-full bg-sidebar-bg-item`. It comes (hover-card-enter) and goes (hover-card-exit), surface-smooth-out, fading,
+// 0.96 of its size and spacing-xs nearer the device while away; while away nothing in it takes a press)
+fn screen_stage_choice(stage : view::View, shown : () -> Bool, control : () -> Bool, can : () -> Bool, choose : (Bool) -> Unit) -> Unit {
+  stage.show(shown, leave=comma_tokens::ms_hover_card_exit, fn(c : view::View) -> Unit {
+    // (it makes its way only for a cause: a lease or a picture that comes puts it there at once)
+    let e = comma_ui::Eased::new(if c.allows_transition() && !ui::reduced_motion() { 0.0 } else { 1.0 })
+    c.reacts(shown, fn(now : Bool) {
+      let ms = if !c.allows_transition() { 0.0 } else if now { comma_tokens::ms_hover_card_enter } else { comma_tokens::ms_hover_card_exit }
+      e.go(c, if now { 1.0 } else { 0.0 }, ms, comma_tokens::ease_surface_smooth_out)
+    })
+    let _ = c.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_md))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+    let _ = c.box(fn(g : view::View) -> Unit {
+      let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+      .alpha(view::Live::By(fn() { e.shown(g) })).scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { comma_tokens::motion_scale_picture_in_picture + (1.0 - comma_tokens::motion_scale_picture_in_picture) * e.shown(g) } }), about=view::Pivot::At(0.5, 0.0))
+      .offset(view::Live::By(fn() { if ui::reduced_motion() { (0.0, 0.0) } else { (0.0, -comma_tokens::space_xs * (1.0 - e.shown(g))) } }))
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("remote_screen_control"))) }))
+      comma_ui::face(g, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      let seg = comma_ui::segmented_indicator_node(g, fn() { if control() { "control" } else { "watch" } }, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().sidebar_bg_item })
+      for one in [("watch", false), ("control", true)] {
+        let (key, on) = one
+        let b = comma_ui::button_node(g, fn() { msg(if on { "remote_screen_control" } else { "remote_screen_watch" }) }, fn() { if shown() { choose(on) } }, disabled=fn() { on && !can() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_md, 0.0), height=comma_tokens::space_3xl, words=comma_tokens::type_mini, corner=comma_tokens::radius_full, hover_ground=fn() { comma_ui::colors().sidebar_bg_item }, rest_ink=fn() { if control() == on { comma_ui::colors().text_primary } else { comma_ui::colors().button_tertiary_fg } })
+        // (`aria-pressed` on the one chosen)
+        let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg(if on { "remote_screen_control" } else { "remote_screen_watch" }), pressed=control() == on)) }))
+        seg.register(key, b)
+      }
+    })
+  })
+}

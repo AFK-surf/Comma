@@ -126,12 +126,16 @@ extension CommaStore {
     /// nil when that is not known (signed out, offline, or the read failed). It never touches a voice credential.
     func voiceCallsAvailable(workspace: Workspace) async -> Bool? {
         let id = workspace.id
-        return await core.first(["topic": "voice", "prefer": id]) { value -> Bool? in
-            guard let json = value as? NSDictionary, json.string("workspace") == id else { return nil }
-            if json.bool("integrationError") { return false }
-            guard let readiness = json.object("integration")?.object("readiness") else { return nil }
+        for await update in core.subscribe(["topic": "voice", "prefer": id], read: { CoreJSON(value: $0) }) {
+            guard case .value(let value) = update else { return nil }
+            guard let json = value.value as? NSDictionary else { continue }
+            if let workspace = json.string("workspace"), workspace != id { continue }
+            // End this read without caching an outage, even before the Workspace is known.
+            if json.bool("integrationError") { return nil }
+            guard json.string("workspace") == id, let readiness = json.object("integration")?.object("readiness") else { continue }
             // The readiness also covers calling in by phone: a platform without phone lines still takes app calls.
             return readiness.bool("ready") || ["twilio_not_configured", "no_platform_lines"].contains(readiness.string("reason") ?? "")
         }
+        return nil
     }
 }

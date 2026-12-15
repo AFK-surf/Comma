@@ -1,0 +1,856 @@
+// A workspace's compute workloads in Settings › Devices (useComputeWorkloadsSection.tsx, ComputeSettingsView.tsx): the
+// core's page (comma_core compute.pion) through the bridge (`compute_workloads_feed`, `set_compute_workloads_ask`), a
+// row in the devices list for each workload that needs the person, the list's footer (a creation waiting or failed,
+// a failed read, more pages, a paused check), New shell's screen, a workload's screen, and its Rename and Delete
+// dialogs. Each change goes with a ticket; its answer is taken only while the page still shows the workspace and the
+// selection it was asked for (`scope`, `epoch`), and one change is under way at a time (`pending`).
+
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A workload's deletion receipt (comma_protocol ComputeDeletionReceipt).
+#derive(Eq)
+pub struct WorkloadDeletion {
+  pub request_id : String
+  pub phase : String
+  pub generation : Int64
+  pub error : String
+}
+
+///|
+/// One workload as the core read it (comma_protocol ComputeWorkload): "" or 0 where not said.
+#derive(Eq)
+pub struct Workload {
+  pub id : String
+  pub environment_id : String
+  pub name : String
+  pub kind : String
+  pub revision : Int64
+  pub generation : Int64
+  pub desired_state : String
+  pub observed_state : String
+  pub phase : String
+  pub deletion : Option[WorkloadDeletion]
+  pub provider : String
+  pub device_id : String
+  pub can_rename : Bool
+  pub can_delete : Bool
+  pub can_retry : Bool
+  // (each use: kind, id, label)
+  pub uses : Array[(String, String, String)]
+  pub uses_truncated : Bool
+  pub owned : Bool
+  pub problem : String
+  // (whether it said its actions, uses, owner and problem: a list row or a kept receipt leaves them out)
+  pub has_actions : Bool
+  pub has_uses : Bool
+  pub has_owner : Bool
+  pub has_problem : Bool
+}
+
+///|
+/// The page as the core holds it (comma_core ComputeView): environments (id, can_create, unavailable reason), its
+/// workloads, the next page's cursor, the creation and deletion kept, and the changes' answers by ticket.
+#derive(Eq)
+pub struct WorkloadsShown {
+  pub workspace : String
+  pub read : Bool
+  pub can_manage : Bool
+  pub workspace_name : String
+  pub environments : Array[(String, Bool, String)]
+  pub workloads : Array[Workload]
+  pub next_cursor : String
+  pub error : Bool
+  // (the creation kept: request id, environment, name; "" none)
+  pub creation : (String, String, String)
+  pub accepted : Option[Workload]
+  pub creation_read_error : Bool
+  // (the deletion kept: workload id ("" none), request id, generation, uncertain, may continue, terminal phase)
+  pub deletion : (String, String, Int64, Bool, Bool, String)
+  pub deletion_workload : Option[Workload]
+  pub observation_paused : Bool
+  // (ticket, workload answered, failure code, HTTP status)
+  pub answers : Array[(Int, Option[Workload], String, Int)]
+  // (counts the lease's closings: each answered every change under way)
+  pub cancelled : Int
+}
+
+///|
+/// What the page asks of the core (comma_core ComputeCmd).
+pub enum WorkloadsAsk {
+  Open(String, String)
+  Close
+  Refresh
+  // (… the kept request a Retry continues ("" a new Shell))
+  Create(Int, String, String, String, String)
+  Detail(Int, String, String)
+  Retry(Int, String, String, Int64)
+  Rename(Int, String, String, String)
+  // (… the request to continue, whether the Delete dialog confirmed it just now)
+  Delete(Int, String, String, Int64, String, Bool)
+}
+
+pub fn workloads_none() -> WorkloadsShown {
+  WorkloadsShown::{ workspace: "", read: false, can_manage: false, workspace_name: "", environments: [], workloads: [], next_cursor: "", error: false, creation: ("", "", ""), accepted: None, creation_read_error: false, deletion: ("", "", 0L, false, false, ""), deletion_workload: None, observation_paused: false, answers: [], cancelled: 0 }
+}
+
+// --- The page's state (useComputeWorkloadsSection) ------------------------------------------------------------------
+
+let cw_shown : signals::Signal[WorkloadsShown] = signals::signal(workloads_none())
+let cw_ask_ref : signals::Ref[Option[(WorkloadsAsk) -> Unit]] = signals::ref_new(None)
+// (the page's cursor; the dialog: "" none, "rename", "delete")
+let cw_after : signals::Signal[String] = signals::signal("")
+let cw_dialog : signals::Signal[String] = signals::signal("")
+let cw_name : ui::Field = ui::Field::new()
+let cw_env : signals::Signal[String] = signals::signal("")
+let cw_selected : signals::Signal[Option[Workload]] = signals::signal(None)
+let cw_target : signals::Signal[Option[Workload]] = signals::signal(None)
+let cw_pending : signals::Signal[Bool] = signals::signal(false)
+let cw_create_error : signals::Signal[String] = signals::signal("")
+let cw_detail_error : signals::Signal[String] = signals::signal("")
+let cw_dialog_error : signals::Signal[String] = signals::signal("")
+// (a failed retry: workload, words, the row's revision and generation when it was asked)
+let cw_retry_error : signals::Signal[Option[(String, String, Int64, Int64)]] = signals::signal(None)
+let cw_epoch : signals::Ref[Int] = signals::ref_new(0)
+let cw_scope : signals::Ref[String] = signals::ref_new("")
+// (counts each time the account or workspace left: the page opens again for the next even in a workspace of the same id)
+let cw_forgot : signals::Signal[Int] = signals::signal(0)
+let cw_tickets : signals::Ref[Int] = signals::ref_new(0)
+// (each change waiting: its ticket, what it is, the workspace and selection it was asked under)
+let cw_waits : signals::Ref[Array[(Int, String, String, Int)]] = signals::ref_new([])
+let cw_seen_creation : signals::Ref[String] = signals::ref_new("")
+// (the lease closings seen (-1 none yet): one more answered all that was under way)
+let cw_cancel_seen : signals::Ref[Int] = signals::ref_new(-1)
+// (the retry under way: its workload, and the row's revision and the generation it was asked for)
+let cw_retrying : signals::Ref[(String, Int64, Int64)] = signals::ref_new(("", 0L, 0L))
+
+///|
+/// The bridge's way to the core (None: no core, nothing asked).
+pub fn set_compute_workloads_ask(ask : Option[(WorkloadsAsk) -> Unit]) -> Unit {
+  cw_ask_ref.v = ask
+}
+
+// (the screen over the list, a Settings subpage as a device's page is: "" none, "create", "workload")
+fn cw_mode() -> String {
+  match settings_subpage_now(comma_app_state::SettingsTab::Devices) { Some(SettingsSubpage::Workload(x)) => x; _ => "" }
+}
+
+fn cw_set_mode(mode : String) -> Unit {
+  if signals::untracked(cw_mode) != "" { comma_ui::cause(fn() { let _ = settings_pop_subpage() }) }
+  if mode != "" { settings_push_subpage(comma_app_state::SettingsTab::Devices, SettingsSubpage::Workload(mode)) }
+}
+
+fn cw_ask(a : WorkloadsAsk) -> Unit {
+  match cw_ask_ref.v { Some(f) => f(a); None => () }
+}
+
+///|
+/// The core's page as it changed: shown, and each change's answer taken by what asked it.
+pub fn compute_workloads_feed(given : WorkloadsShown) -> Unit {
+  // (a page of another workspace than the one shown says nothing here; its answers still reach what asked them)
+  let v = if given.workspace == "" || given.workspace == cw_scope.v { given } else { { ..workloads_none(), answers: given.answers } }
+  if v == signals::untracked(fn() { cw_shown.get() }) { return }
+  cw_shown.set(v)
+  // (the lease closed: nothing waits any more, however many answers it gave)
+  if cw_cancel_seen.v >= 0 && given.cancelled != cw_cancel_seen.v {
+    cw_waits.v = []
+    cw_pending.set(false)
+  }
+  cw_cancel_seen.v = given.cancelled
+  // (a creation answered clears what its failure said: useComputeWorkloadsSection `observedCreation`)
+  if v.creation.0 != "" {
+    cw_seen_creation.v = v.creation.0
+  } else if cw_seen_creation.v != "" {
+    cw_seen_creation.v = ""
+    cw_create_error.set("")
+  }
+  cw_clear_retry(v)
+  for a in v.answers {
+    let mut found : Option[(Int, String, String, Int)] = None
+    let rest : Array[(Int, String, String, Int)] = []
+    for w in cw_waits.v { if w.0 == a.0 { found = Some(w) } else { rest.push(w) } }
+    match found {
+      Some((_, kind, place, epoch)) => {
+        cw_waits.v = rest
+        cw_answered(kind, place == cw_scope.v, epoch == cw_epoch.v, a.1, a.2, a.3)
+      }
+      None => ()
+    }
+  }
+}
+
+// (a failed retry is let go once the row moved on from it: ready again, or gone)
+fn cw_clear_retry(v : WorkloadsShown) -> Unit {
+  match signals::untracked(fn() { cw_retry_error.get() }) {
+    Some((id, _, rev, gen)) => {
+      for r in v.workloads {
+        if r.id == id && r.generation == gen && r.revision > rev && ((r.phase == "ready" && r.observed_state == "ready" && r.problem == "") || r.phase == "deleted" || r.phase == "cloud_retired") {
+          cw_retry_error.set(None)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+// (the workload open takes a change's answer only while it is the same one and the answer is not older than it)
+fn cw_take(x : Workload) -> Bool {
+  match signals::untracked(fn() { cw_selected.get() }) {
+    Some(s) if s.id == x.id && x.revision >= s.revision => {
+      cw_selected.set(Some(x))
+      true
+    }
+    _ => false
+  }
+}
+
+fn cw_answered(kind : String, here : Bool, same : Bool, w : Option[Workload], code : String, status : Int) -> Unit {
+  if kind != "detail" && here { cw_pending.set(false) }
+  if !here { return }
+  let target = match signals::untracked(fn() { cw_target.get() }) { Some(t) => t.id; None => "" }
+  match (kind, w) {
+    // (not written, so not sent: said where it was asked; answered or replaced meanwhile: nothing to say)
+    ("create", None) if code == "store_failed" => cw_create_error.set(msg("compute_action_failed"))
+    ("create", None) if code == "settled" || code == "busy" => ()
+    ("create", None) => {
+      cw_set_mode("")
+      cw_create_error.set(match code {
+        "node_offline" => msg("compute_node_offline")
+        "capacity_unavailable" => msg("compute_capacity_unavailable")
+        "runtime_template_unavailable" => msg("compute_template_unavailable")
+        _ => if status == 403 { msg("compute_create_forbidden") } else if status == 503 { msg("compute_creation_service_failed") } else { msg("compute_creation_unknown") }
+      })
+    }
+    ("create", Some(_)) => cw_set_mode("")
+    ("detail", _) if same => match w { Some(x) => if cw_take(x) { cw_detail_error.set("") }; None => cw_detail_error.set(msg("compute_detail_read_failed")) }
+    // (a retry's answer: a detail read asked before it is older than it)
+    ("retry", Some(x)) => {
+      cw_retry_error.set(None)
+      if cw_take(x) { cw_epoch.v = cw_epoch.v + 1 }
+    }
+    ("rename", Some(x)) | ("delete", Some(x)) => {
+      let _ = cw_take(x)
+      if target == x.id { cw_dialog.set("") }
+    }
+    ("resume", Some(x)) => { let _ = cw_take(x) }
+    ("delete", None) if code == "store_failed" || code == "busy" => cw_dialog_error.set(msg("compute_action_failed"))
+    ("delete", None) if !compute_deletion_refused(code) => cw_dialog.set("")
+    ("delete", None) => cw_dialog_error.set(match code {
+      "revision_conflict" | "stale_generation" => msg("compute_delete_generation_changed")
+      "business_owner_required" => msg("compute_delete_business_owner")
+      "shared_allocation" => msg("compute_delete_shared_allocation")
+      "update_in_progress" => msg("compute_delete_update_in_progress")
+      "deletion_in_progress" => msg("compute_delete_in_progress")
+      "unsupported_provider" => msg("compute_delete_unsupported_provider")
+      _ => msg("compute_delete_refused")
+    })
+    ("rename", None) => cw_dialog_error.set(msg("compute_workload_mutation_failed"))
+    ("retry", None) => cw_retry_error.set(Some((cw_retrying.v.0, msg("compute_workload_mutation_failed"), cw_retrying.v.1, cw_retrying.v.2)))
+    _ => ()
+  }
+}
+
+///|
+/// The owner's refusals that commit no deletion (compute.ts `deletionRefusal`).
+pub fn compute_deletion_refused(code : String) -> Bool {
+  ["invalid_deletion_request", "revision_conflict", "stale_generation", "deletion_in_progress", "business_owner_required", "update_in_progress", "unsupported_provider", "shared_allocation"].contains(code)
+}
+
+// (one change asked: its ticket waits under the workspace and selection shown)
+fn cw_send(kind : String, make : (Int) -> WorkloadsAsk) -> Unit {
+  cw_tickets.v = cw_tickets.v + 1
+  let t = cw_tickets.v
+  cw_waits.v.push((t, kind, cw_scope.v, cw_epoch.v))
+  cw_ask(make(t))
+}
+
+///|
+/// Another workspace or account: what was chosen, typed, open, shown or under way is let go, as the hook's reset does
+/// ("" the account or workspace left: the page opens again as it shows).
+pub fn compute_workloads_reset(place : String) -> Unit {
+  cw_scope.v = place
+  cw_epoch.v = cw_epoch.v + 1
+  cw_waits.v = []
+  cw_seen_creation.v = ""
+  cw_cancel_seen.v = -1
+  cw_retrying.v = ("", 0L, 0L)
+  comma_ui::cause(fn() {
+    cw_shown.set(workloads_none())
+    if place == "" { cw_forgot.set(signals::untracked(fn() { cw_forgot.get() }) + 1) }
+    cw_env.set("")
+    cw_after.set("")
+    cw_pending.set(false)
+    cw_create_error.set("")
+    cw_detail_error.set("")
+    cw_dialog_error.set("")
+    cw_retry_error.set(None)
+    cw_set_mode("")
+    cw_selected.set(None)
+    cw_target.set(None)
+    cw_dialog.set("")
+  })
+}
+
+///|
+/// The page shown in its workspace: the core reads it.
+pub fn compute_workloads_open(place : String) -> Unit {
+  if place != cw_scope.v { compute_workloads_reset(place) }
+  cw_ask(WorkloadsAsk::Open(place, signals::untracked(fn() { cw_after.get() })))
+}
+
+///|
+/// What the page opens again for: the workspace, and each time the account or workspace was left.
+pub fn compute_workloads_place(m : comma_app_state::AppModel) -> (String, Int) {
+  (match current_workspace(m) { Some(w) => w.id; None => "" }, cw_forgot.get())
+}
+
+///|
+/// The window came back, or the local node changed: the page read again, its budget back.
+pub fn compute_workloads_refresh() -> Unit {
+  cw_ask(WorkloadsAsk::Refresh)
+}
+
+///|
+/// What the devices list is made again for: the page, what is under way and what failed.
+#derive(Eq)
+pub struct WorkloadsKey {
+  shown : WorkloadsShown
+  pending : Bool
+  create_error : String
+  retry_error : Option[(String, String, Int64, Int64)]
+}
+
+pub fn compute_workloads_key() -> WorkloadsKey {
+  WorkloadsKey::{ shown: cw_shown.get(), pending: cw_pending.get(), create_error: cw_create_error.get(), retry_error: cw_retry_error.get() }
+}
+
+///|
+/// How many workloads the devices list shows.
+pub fn compute_workloads_listed() -> Int {
+  let v = signals::untracked(fn() { cw_shown.get() })
+  let mut n = 0
+  for w in workload_rows(v) { if workload_listed(v, w) { n = n + 1 } }
+  n
+}
+
+// --- What the page says of a workload -------------------------------------------------------------------------------
+
+fn tail8(s : String) -> String {
+  s.slice(if s.length() > 8 { s.length() - 8 } else { 0 }, s.length()).to_string()
+}
+
+pub fn compute_preparing_w(w : Workload) -> Bool {
+  match w.deletion { Some(d) if d.phase != "complete" && d.phase != "cloud_retired" => true; _ => w.desired_state == "ready" && ["waiting_connection", "allocating", "starting"].contains(w.phase) }
+}
+
+fn cw_current(w : Workload) -> Bool {
+  !["deleted", "cloud_retired"].contains(w.phase) && (match w.deletion { Some(d) => d.phase != "complete" && d.phase != "cloud_retired"; None => true })
+}
+
+///|
+/// Its name, else `Shell <the id's last 8>`.
+pub fn workload_label(w : Workload) -> String {
+  if w.name != "" { w.name } else { (if w.kind == "shell" { "Shell" } else { w.kind }) + " " + tail8(w.id) }
+}
+
+///|
+/// The server says whether a member may retry; business owners recover their own workloads.
+pub fn workload_needs_retry(w : Workload) -> Bool {
+  w.can_retry && w.generation > 0L
+}
+
+fn cw_state_label(w : Workload) -> String {
+  if w.desired_state == "draining" || w.observed_state == "draining" { msg("compute_work_draining") }
+  else if w.desired_state == "stopped" || w.observed_state == "stopped" { msg("compute_work_stopped") }
+  else if w.phase == "waiting_connection" { msg("compute_work_waiting_connection") }
+  else if w.phase == "action_required" { msg("compute_work_failed") }
+  else if compute_preparing_w(w) { msg("compute_work_preparing") }
+  else if w.observed_state == "ready" { msg("compute_work_ready") }
+  else if w.observed_state == "failed" { msg("compute_work_failed") }
+  else { msg("compute_work_other") }
+}
+
+fn cw_uncertain(v : WorkloadsShown) -> String {
+  if v.deletion.3 { v.deletion.0 } else { "" }
+}
+
+///|
+/// How it stands, as its row and page say it (ComputeSettingsView `workloadStatus`).
+pub fn workload_status(v : WorkloadsShown, w : Workload) -> String {
+  let del = match w.deletion { Some(d) => d; None => WorkloadDeletion::{ request_id: "", phase: "", generation: 0L, error: "" } }
+  if cw_uncertain(v) == w.id { msg("compute_delete_result_unknown") }
+  else if w.phase == "cloud_retired" { msg("compute_cloud_retired") }
+  else if w.phase == "deleted" || del.phase == "complete" { msg("compute_deleted") }
+  else if del.error == "original_device_offline" { msg("compute_delete_waiting_original_device") }
+  else if w.deletion.is_some() { msg("compute_deleting") }
+  else { cw_state_label(w) }
+}
+
+fn cw_tone(v : WorkloadsShown, w : Workload) -> String {
+  if cw_uncertain(v) == w.id { "warning" }
+  else if w.phase == "ready" && w.deletion.is_none() && w.desired_state != "draining" { "good" }
+  else if w.deletion.is_some() { "neutral" }
+  else if w.phase == "action_required" || w.phase == "waiting_connection" || w.observed_state == "failed" { "warning" }
+  else { "neutral" }
+}
+
+fn cw_problem(w : Workload) -> String {
+  match w.problem {
+    "" => ""
+    "capacity_unavailable" | "image_unavailable" | "runtime_instance_changed" | "host_unreachable" => msg("compute_workload_problem_" + w.problem)
+    _ => msg("compute_workload_problem_other")
+  }
+}
+
+// (where it runs: the Cloud; a device by the devices list's name, this one until the list names it)
+fn cw_location(m : comma_app_state::AppModel, w : Workload) -> String {
+  if w.provider == "cloudflare" { return msg("compute_location_cloud") }
+  if w.provider != "agent_vmm" { return msg("compute_location_unknown") }
+  let feed = signals::untracked(fn() { m.devices.get() })
+  match feed.row(w.device_id) {
+    Some(r) if w.device_id != "" && r.name != "" => r.name
+    _ => if w.device_id != "" && w.device_id == feed.local { msg("compute_location_this_device") } else { msg("compute_location_device") }
+  }
+}
+
+fn cw_kind(kind : String) -> String {
+  match kind { "shell" => "Shell"; "meeting" => msg("settings_meeting"); "service" => msg("compute_use_service"); _ => "" }
+}
+
+fn cw_detail_line(m : comma_app_state::AppModel, w : Workload) -> String {
+  let k = cw_kind(w.kind)
+  let at = cw_location(m, w)
+  if k == "" { at } else { k + " · " + at }
+}
+
+///|
+/// The rows the page lists: the page's workloads (an observed deletion's newer snapshot in its stead), the deletion's
+/// and the accepted Shell's where the page does not list them yet, none deleted.
+pub fn workload_rows(v : WorkloadsShown) -> Array[Workload] {
+  let terminal = fn(w : Workload) { v.deletion.5 != "" && w.id == v.deletion.0 && w.generation == v.deletion.2 }
+  let out : Array[Workload] = []
+  for r in v.workloads {
+    // (a deletion's receipt of the very same version adds to the row; a newer one stands for it)
+    let row = match v.deletion_workload { Some(o) if o.id == r.id && o.generation == r.generation && o.revision == r.revision => cw_over(r, o); Some(o) if o.id == r.id && o.revision >= r.revision => o; _ => r }
+    if !terminal(row) && cw_current(row) { out.push(row) }
+  }
+  let has = fn(id : String) -> Bool { for r in out { if r.id == id { return true } }; false }
+  let front : Array[Workload] = []
+  match v.accepted { Some(a) if !terminal(a) && cw_current(a) && !has(a.id) => front.push(a); _ => () }
+  match v.deletion_workload { Some(o) if cw_current(o) && !has(o.id) && (match v.accepted { Some(a) => a.id != o.id; None => true }) => front.push(o); _ => () }
+  for r in out { front.push(r) }
+  front
+}
+
+///|
+/// The rows the devices list shows: only what needs the person (an external worker, a failed or retryable one, one
+/// being deleted or whose deletion is unknown); Shells and Services that run as they should stay out of it.
+pub fn workload_listed(v : WorkloadsShown, w : Workload) -> Bool {
+  w.kind == "external_worker" || w.phase == "action_required" || workload_needs_retry(w) || w.deletion.is_some() || cw_uncertain(v) == w.id
+}
+
+// (the workload open: the selection read, the list's newer row (of the same generation, over what only the detail
+// says: its uses and owner), a deletion's newer receipt over either)
+fn cw_open_current(v : WorkloadsShown) -> Option[Workload] {
+  let sel = match cw_selected.get() { Some(s) => s; None => return None }
+  let mut row : Option[Workload] = None
+  for r in workload_rows(v) { if r.id == sel.id { row = Some(r) } }
+  let listed = match row {
+    None => sel
+    Some(r) if sel.revision >= r.revision => sel
+    Some(r) if r.generation == sel.generation => cw_over(sel, r)
+    Some(r) => r
+  }
+  match v.deletion_workload {
+    Some(o) if o.id == sel.id && o.generation >= listed.generation && o.revision >= listed.revision =>
+      Some(if o.generation == listed.generation { { ..cw_over(listed, o), name: if o.name != "" { o.name } else { listed.name }, provider: if o.provider != "" { o.provider } else { listed.provider }, device_id: if o.device_id != "" { o.device_id } else { listed.device_id } } } else { o })
+    _ => Some(listed)
+  }
+}
+
+// (`{ ...a, ...b }`: b over a, but what b left out (its actions, problem, uses, owner) as a said it)
+fn cw_over(a : Workload, b : Workload) -> Workload {
+  let w = if b.has_actions { b } else { { ..b, can_rename: a.can_rename, can_delete: a.can_delete, can_retry: a.can_retry, has_actions: a.has_actions } }
+  let w = if b.has_problem { w } else { { ..w, problem: a.problem, has_problem: a.has_problem } }
+  let w = if b.has_uses { w } else { { ..w, uses: a.uses, uses_truncated: a.uses_truncated, has_uses: a.has_uses } }
+  if b.has_owner { w } else { { ..w, owned: a.owned, has_owner: a.has_owner } }
+}
+
+// --- Asks -----------------------------------------------------------------------------------------------------------
+
+fn cw_open_workload(w : Workload) -> Unit {
+  if cw_scope.v == "" { return }
+  cw_epoch.v = cw_epoch.v + 1
+  comma_ui::cause(fn() { cw_selected.set(Some(w)); cw_create_error.set(""); cw_detail_error.set(""); cw_set_mode("workload") })
+  let ws = cw_scope.v
+  cw_send("detail", fn(t : Int) { WorkloadsAsk::Detail(t, ws, w.id) })
+}
+
+fn cw_busy() -> Bool {
+  signals::untracked(fn() { cw_pending.get() })
+}
+
+fn cw_create() -> Unit {
+  let v = signals::untracked(fn() { cw_shown.get() })
+  if cw_scope.v == "" || cw_busy() { return }
+  let (env, name) = if v.creation.0 != "" { (v.creation.1, v.creation.2) } else { (cw_env_id(v), cw_name.text().trim(" \t\r\n").to_string()) }
+  if env == "" { return }
+  cw_pending.set(true)
+  cw_create_error.set("")
+  let ws = cw_scope.v
+  // (Retry this creation continues the request kept, never a new one)
+  let retry = v.creation.0
+  cw_send("create", fn(t : Int) { WorkloadsAsk::Create(t, ws, env, name, retry) })
+}
+
+fn cw_retry(w : Workload) -> Unit {
+  if cw_scope.v == "" || cw_busy() || w.generation < 1L { return }
+  cw_pending.set(true)
+  let ws = cw_scope.v
+  let mut rev = 0L
+  for r in signals::untracked(fn() { cw_shown.get() }).workloads { if r.id == w.id { rev = r.revision } }
+  // (its failure is said on its row until the row moves on)
+  cw_retrying.v = (w.id, rev, w.generation)
+  cw_send("retry", fn(t : Int) { WorkloadsAsk::Retry(t, ws, w.id, w.generation) })
+}
+
+fn cw_mutate() -> Unit {
+  let target = match signals::untracked(fn() { cw_target.get() }) { Some(x) => x; None => return }
+  if cw_scope.v == "" || cw_busy() { return }
+  let ws = cw_scope.v
+  let rename = signals::untracked(fn() { cw_dialog.get() }) == "rename"
+  if !rename && target.generation < 1L { return }
+  cw_pending.set(true)
+  cw_dialog_error.set("")
+  if rename {
+    let n = cw_name.text().trim(" \t\r\n").to_string()
+    cw_send("rename", fn(t : Int) { WorkloadsAsk::Rename(t, ws, target.id, n) })
+  } else {
+    // (every Delete dialog is a fresh confirmation; a receipt's request is continued)
+    let rid = match target.deletion { Some(d) => d.request_id; None => "" }
+    cw_send("delete", fn(t : Int) { WorkloadsAsk::Delete(t, ws, target.id, target.generation, rid, true) })
+  }
+}
+
+// (an unknown deletion: checked by reading its workload, or continued with its own request while it may be)
+fn cw_check_deletion(v : WorkloadsShown) -> Unit {
+  if cw_scope.v == "" || v.deletion.0 == "" || cw_busy() { return }
+  cw_pending.set(true)
+  let ws = cw_scope.v
+  cw_send("check", fn(t : Int) { WorkloadsAsk::Detail(t, ws, v.deletion.0) })
+}
+
+fn cw_resume_deletion(v : WorkloadsShown) -> Unit {
+  if cw_scope.v == "" || !v.deletion.3 || v.deletion.2 < 1L || cw_busy() { return }
+  cw_pending.set(true)
+  let ws = cw_scope.v
+  cw_send("resume", fn(t : Int) { WorkloadsAsk::Delete(t, ws, v.deletion.0, v.deletion.2, v.deletion.1, false) })
+}
+
+fn cw_open_dialog(kind : String, w : Workload) -> Unit {
+  cw_epoch.v = cw_epoch.v + 1
+  cw_name.set(workload_label(w))
+  comma_ui::cause(fn() { cw_dialog_error.set(""); cw_create_error.set(""); cw_detail_error.set(""); cw_target.set(Some(w)); cw_selected.set(Some(w)); cw_dialog.set(kind) })
+}
+
+// (New shell's screen (useComputeWorkloadsSection `openCreate`): a name to start from; none while one is kept)
+fn cw_open_create() -> Unit {
+  if signals::untracked(fn() { cw_shown.get() }).creation.0 != "" { return }
+  cw_name.set(msg("compute_ui_new_name"))
+  comma_ui::cause(fn() { cw_create_error.set(""); cw_set_mode("create") })
+}
+
+fn cw_close() -> Unit {
+  cw_epoch.v = cw_epoch.v + 1
+  comma_ui::cause(fn() { cw_detail_error.set(""); cw_set_mode("") })
+}
+
+// (the environment a new Shell goes to: the one chosen while it can take one, else the first that can)
+fn cw_env_id(v : WorkloadsShown) -> String {
+  let chosen = signals::untracked(fn() { cw_env.get() })
+  let mut first = ""
+  for e in v.environments {
+    if e.1 && e.0 == chosen { return chosen }
+    if e.1 && first == "" { first = e.0 }
+  }
+  first
+}
+
+// --- The list's part ------------------------------------------------------------------------------------------------
+
+///|
+/// The workloads' rows in the devices list's card (DeviceSettings.tsx `workloadRow`): its code mark, its label over
+/// what it is and where it runs, how it stands (what needs the person, a failed retry, under its status), a chevron.
+pub fn compute_workload_rows(card : view::View, m : comma_app_state::AppModel, first : Bool) -> Int {
+  let v = signals::untracked(fn() { cw_shown.get() })
+  let mut n = 0
+  for w in workload_rows(v) {
+    if !workload_listed(v, w) { continue }
+    let uncertain = cw_uncertain(v) == w.id
+    let attention = if uncertain { "" } else { match signals::untracked(fn() { cw_retry_error.get() }) { Some((id, words, _, _)) if id == w.id => words; _ => if w.phase == "action_required" { let p = cw_problem(w); if p != "" { p } else { workload_status(v, w) } } else { "" } } }
+    let label = workload_label(w)
+    let line = cw_detail_line(m, w)
+    let _ = plain_button(card, fn() { msg("settings_devices_open", args=[("name", label)]) }, fn() { cw_open_workload(w) }, fn(b : view::View) {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      if !first || n > 0 { device_rule(b) }
+      device_tile(b, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, ink : () -> Int64) { let _ = comma_ui::icon_node(t, ic("CodeIcon"), comma_tokens::space_xl, ink) })
+      let _ = b.box(fn(idn : view::View) -> Unit {
+        let _ = idn.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(idn, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+        let _ = words_node(idn, fn() { if attention != "" { attention } else { line } }, comma_tokens::type_small, fn() { if attention != "" { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_quaternary } }, wrap=true)
+      })
+      if attention != "" {
+        device_state_words(b, msg("settings_devices_needs_attention"), "warning")
+      } else { device_state_words(b, workload_status(v, w), cw_tone(v, w), pending=!v.observation_paused && !uncertain && (w.phase == "allocating" || w.phase == "starting")) }
+      let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+    })
+    n = n + 1
+  }
+  n
+}
+
+///|
+/// Under the list (ComputeSettingsView `workloadsFooter`): a creation waiting or failed with Retry, a failed read, and
+/// Continue checking, the first and the next page.
+pub fn compute_workloads_footer(l : view::View) -> Unit {
+  let v = signals::untracked(fn() { cw_shown.get() })
+  let creating = v.creation.0 != ""
+  let pending = signals::untracked(fn() { cw_pending.get() })
+  let err = signals::untracked(fn() { cw_create_error.get() })
+  let create_error = if err != "" { err } else if v.creation_read_error { msg("compute_detail_read_failed") } else { "" }
+  if creating || create_error != "" {
+    devices_notice(l, if creating && pending { msg("compute_workloads_creating") } else if create_error != "" { create_error } else { msg("compute_creation_unknown") }, error=create_error != "")
+    if creating {
+      devices_notice(l, msg("compute_creation_recovery"))
+      let _ = l.box(fn(p : view::View) -> Unit {
+        let _ = p.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_md)))
+        compute_actions(p, fn(a : view::View) { compute_act(a, msg("compute_retry_creation"), fn() { cw_create() }, disabled=pending) })
+      })
+    }
+  }
+  if v.error { devices_notice(l, msg("compute_read_failed"), error=true) }
+  let first = signals::untracked(fn() { cw_after.get() }) != ""
+  if v.observation_paused || first || v.next_cursor != "" {
+    let _ = l.box(fn(p : view::View) -> Unit {
+      let _ = p.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_md)))
+      compute_actions(p, fn(a : view::View) {
+        if v.observation_paused { compute_act(a, msg("compute_continue_checking"), fn() { cw_ask(WorkloadsAsk::Refresh) }) }
+        if first { compute_act(a, msg("compute_first_page"), fn() { comma_ui::cause(fn() { cw_after.set("") }); cw_ask(WorkloadsAsk::Open(cw_scope.v, "")) }) }
+        if v.next_cursor != "" { compute_act(a, msg("compute_next_page"), fn() { let c = v.next_cursor; comma_ui::cause(fn() { cw_after.set(c) }); cw_ask(WorkloadsAsk::Open(cw_scope.v, c)) }) }
+      })
+    })
+  }
+}
+
+// --- The screens ----------------------------------------------------------------------------------------------------
+
+// (a card of facts, a label and its value each (DeviceSettingsFacts))
+fn cw_facts(parent : view::View, facts : Array[(String, String)]) -> Unit {
+  device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
+    device_card(s, fn(card : view::View) {
+      for i, f in facts { row(card, f.0, f.1, fn(_x : view::View) { () }, dense=true, last=i == facts.length() - 1, whole=true) }
+    })
+  })
+}
+
+// (the head (SettingsDetailHeader): the way back, its mark, title and state, what it is; an action at its end)
+fn cw_head(page : view::View, back : String, title : String, sub : String, mark : String, status : Option[(String, String, Bool)], action : (view::View) -> Unit) -> Unit {
+  let _ = page.box(fn(h : view::View) -> Unit {
+    let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = h.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+      let _ = comma_ui::button_node(b, fn() { back }, cw_close, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+    })
+    let _ = h.box(fn(t : view::View) -> Unit {
+      let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+      if mark != "" { device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, ink : () -> Int64) { let _ = comma_ui::icon_node(v, ic(mark), comma_ui::tw(5.0), ink) }) }
+      let _ = t.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = w.box(fn(n : view::View) -> Unit {
+          let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+          // (`text-md leading-5 font-medium`, one line: a long name ends in an ellipsis)
+          let _ = words_node(n, fn() { title }, role_of(comma_tokens::type_scale_text_md.size, comma_tokens::type_small.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+          match status { Some((words, tone, pending)) => device_state_words(n, words, tone, pending~); None => () }
+        })
+        if sub != "" { let _ = words_node(w, fn() { sub }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true) }
+      })
+      action(t)
+    })
+  })
+}
+
+// (SettingsBanner: the warm wash and hairline, the warning's triangle, its title over its reason, an action)
+fn cw_banner(page : view::View, title : String, about : String, action : (view::View) -> Unit) -> Unit {
+  let _ = page.box(fn(bn : view::View) -> Unit {
+    let _ = bn.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Status, label=title))))
+    comma_ui::face(bn, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::css_comma_badge_warning_border(comma_ui::is_dark())) })
+    let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_warning_primary })
+    let _ = bn.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      if about != "" { let _ = words_node(w, fn() { about }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }
+    })
+    action(bn)
+  })
+}
+
+// (what the screens are made from)
+#derive(Eq)
+struct CwKey {
+  mode : String
+  shown : WorkloadsShown
+  selected : Option[Workload]
+  pending : Bool
+  errors : (String, String, Option[(String, String, Int64, Int64)])
+  env : String
+  locale : comma_i18n::Locale
+}
+
+///|
+/// The screen over the list (ComputeSettingsView `create` and `workload`), made again as what it shows changes.
+pub fn compute_workloads_screen(parent : view::View, f : Frame) -> Unit {
+  let m = f.model
+  parent.switch_by(fn() { CwKey::{ mode: cw_mode(), shown: cw_shown.get(), selected: cw_selected.get(), pending: cw_pending.get(), errors: (cw_create_error.get(), cw_detail_error.get(), cw_retry_error.get()), env: cw_env.get(), locale: locale() } }, fn(page : view::View, k : CwKey) -> Unit {
+    signals::untracked(fn() { if k.mode == "create" { cw_create_screen(page, f, k) } else { cw_workload_screen(page, m, k) } })
+  })
+}
+
+fn cw_create_screen(page : view::View, f : Frame, k : CwKey) -> Unit {
+  let v = k.shown
+  let envs : Array[(String, String)] = []
+  for e in v.environments { if e.1 { envs.push((e.0, msg("compute_host_environment_option", args=[("id", tail8(e.0))]))) } }
+  cw_head(page, msg("compute_back"), msg("compute_new_shell"), if v.workspace_name != "" { v.workspace_name } else { msg("compute_no_workspace") }, "", None, fn(_a : view::View) { () })
+  if !(v.read && v.can_manage && cw_env_id(v) != "") {
+    let why = if v.environments.length() > 0 { v.environments[0].2 } else { "" }
+    let reason = if cw_scope.v == "" { msg("compute_no_workspace") } else { match why { "template_unavailable" => msg("compute_template_unavailable"); "node_unavailable" => msg("compute_connection_problem"); "node_not_enabled" => msg("compute_node_not_enabled"); _ => msg("compute_create_unavailable") } }
+    device_section(page, msg("compute_ui_node_available"), fn(_a : view::View) { () }, fn(s : view::View) {
+      device_card(s, fn(card : view::View) {
+        let _ = card.box(fn(b : view::View) -> Unit {
+          let _ = b.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = words_node(b, fn() { reason }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          let _ = words_node(b, fn() { msg("compute_create_needs_host") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        })
+      })
+    })
+    return
+  }
+  let held = fn() { cw_pending.get() || cw_shown.get().creation.0 != "" }
+  let _ = page.box(fn(b : view::View) -> Unit {
+    let _ = b.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+    let _ = comma_ui::input_node(b, cw_name, label=msg("compute_name"), placeholder=msg("compute_ui_new_name"), max_length=80, disabled=held, submitted=fn(_t : String) { cw_create() })
+  })
+  if envs.length() > 1 {
+    device_section(page, "", fn(_a : view::View) { () }, fn(s : view::View) {
+      device_card(s, fn(card : view::View) {
+        row(card, msg("compute_host_environment"), "", fn(x : view::View) {
+          let _ = choice(x, f.layer, msg("compute_host_environment"), fn() { envs }, fn() { cw_env_id(cw_shown.get()) }, fn(id : String) { comma_ui::cause(fn() { cw_env.set(id) }) }, disabled=held)
+        }, last=true)
+      })
+    })
+  }
+  cw_facts(page, [(msg("compute_ui_workspace"), if v.workspace_name != "" { v.workspace_name } else { msg("compute_no_workspace") }), (msg("compute_location"), msg("compute_ui_allocation"))])
+  // (the new Shell's policy: what every Shell starts with)
+  device_section(page, msg("compute_shell_policy"), fn(_a : view::View) { () }, fn(s : view::View) {
+    device_card(s, fn(card : view::View) {
+      let facts = [(msg("compute_ui_disk_limit"), "2 GiB"), (msg("compute_ui_pid_limit"), "512"), (msg("compute_ui_network"), msg("compute_ui_no_network"))]
+      for i, x in facts { row(card, x.0, x.1, fn(_x : view::View) { () }, dense=true, last=i == 2, whole=true) }
+    })
+  })
+  if k.errors.0 != "" { compute_line(page, k.errors.0, error=true) }
+  // (`compute-bottom`: Cancel, then Create)
+  let _ = page.box(fn(b : view::View) -> Unit {
+    let _ = b.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_md))
+    compute_act(b, msg("settings_profile_cancel"), cw_close)
+    let _ = comma_ui::button_node(b, fn() { msg("compute_confirm_create") }, fn() { cw_create() }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=fn() { cw_pending.get() || cw_name.text().trim(" \t\r\n").to_string() == "" }, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+  })
+}
+
+fn cw_workload_screen(page : view::View, m : comma_app_state::AppModel, k : CwKey) -> Unit {
+  let v = k.shown
+  let item = match cw_open_current(v) { Some(w) => w; None => return }
+  let uncertain = cw_uncertain(v) == item.id
+  let problem = if !uncertain && item.phase == "action_required" { cw_problem(item) } else { "" }
+  let retry = !uncertain && workload_needs_retry(item)
+  let busy = fn() { cw_pending.get() }
+  cw_head(page, msg("settings_devices"), workload_label(item), cw_detail_line(m, item), if item.kind == "shell" { "CodeIcon" } else { "CubeIcon" }, if problem != "" || retry { None } else { Some((workload_status(v, item), cw_tone(v, item), !v.observation_paused && !uncertain && (item.phase == "allocating" || item.phase == "starting"))) }, fn(a : view::View) {
+    // (only while recovery is needed: an unknown deletion, or a failed detail read)
+    if uncertain {
+      let reconfirm = v.deletion.2 < 1L && item.generation > 0L && item.can_delete
+      let label = if v.deletion.4 { msg("compute_continue_deletion") } else if reconfirm { msg("compute_reconfirm_deletion") } else { msg("compute_check_status") }
+      compute_act(a, label, fn() { if v.deletion.4 { cw_resume_deletion(v) } else if reconfirm { cw_open_dialog("delete", item) } else { cw_check_deletion(v) } }, disabled=k.pending)
+    } else if k.errors.1 != "" {
+      let _ = comma_ui::button_node(a, fn() { msg("compute_check_status") }, fn() { cw_open_workload(item) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("ReloadIcon"), disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+    }
+  })
+  if problem != "" || retry {
+    cw_banner(page, workload_status(v, item), problem, fn(a : view::View) { if retry { compute_act(a, msg("compute_retry_workload"), fn() { cw_retry(item) }, disabled=k.pending) } })
+  }
+  let action_error = if k.errors.1 != "" { k.errors.1 } else { match k.errors.2 { Some((id, words, _, _)) if id == item.id && !uncertain => words; _ => "" } }
+  if action_error != "" { compute_line(page, action_error, error=true) }
+  if item.phase == "cloud_retired" { compute_line(page, msg("compute_cloud_retired_local_data")) }
+  match item.deletion {
+    Some(d) if d.phase != "complete" && d.phase != "cloud_retired" => compute_line(page, if d.error == "original_device_offline" { msg("compute_delete_original_device_help") } else { msg("compute_delete_cleanup_pending") })
+    _ => ()
+  }
+  if item.owned || item.uses.length() > 0 {
+    device_section(page, msg("compute_usage"), fn(_a : view::View) { () }, fn(s : view::View) {
+      compute_line(s, msg("compute_ui_owner_note"))
+      let uses : Array[(String, String)] = []
+      for u in item.uses { uses.push((if u.2 != "" { u.2 } else if u.0 == "meeting" { msg("settings_meeting") } else { msg("compute_use_service") }, "")) }
+      if uses.length() > 0 { cw_facts(s, uses) }
+      if item.uses_truncated { compute_line(s, msg("compute_more_uses")) }
+    })
+  }
+  let can_rename = !item.owned && !uncertain && item.can_rename
+  let can_delete = item.can_delete && !uncertain
+  if can_rename || can_delete {
+    device_section(page, msg("settings_devices_manage"), fn(_a : view::View) { () }, fn(s : view::View) {
+      device_card(s, fn(card : view::View) {
+        if can_rename {
+          row(card, msg("compute_rename"), msg("settings_devices_rename_description"), fn(x : view::View) { compute_act(x, msg("compute_rename"), fn() { cw_open_dialog("rename", item) }, disabled=k.pending) }, last=!can_delete)
+        }
+        if can_delete {
+          let words = if item.kind == "shell" { msg("compute_delete_shell") } else { msg("compute_ui_delete_section") }
+          row(card, words, msg("compute_ui_delete_note"), fn(x : view::View) {
+            let _ = comma_ui::button_node(x, fn() { words }, fn() { cw_open_dialog("delete", item) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, disabled=busy, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+          }, last=true)
+        }
+      })
+    })
+  }
+}
+
+///|
+/// Rename and Delete over Settings (useComputeWorkloadsSection `overlay`): the name (at most 80 characters, Save while
+/// it is not blank) or the confirmation with where it runs; held while the change goes, its refusal said under it.
+pub fn compute_workloads_dialogs(f : Frame) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let rename = fn() { cw_dialog.get() == "rename" }
+  let target = fn() -> Workload { match cw_target.get() { Some(w) => w; None => Workload::{ id: "", environment_id: "", name: "", kind: "", revision: 0L, generation: 0L, desired_state: "", observed_state: "", phase: "", deletion: None, provider: "", device_id: "", can_rename: false, can_delete: false, can_retry: false, uses: [], uses_truncated: false, owned: false, problem: "", has_actions: false, has_uses: false, has_owner: false, has_problem: false } } }
+  let _ = f.layer.node().reacts(fn() { cw_dialog.get() != "" && cw_target.get().is_some() }, fn(on : Bool) -> Unit { open.set(on) })
+  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit { if !on && signals::untracked(fn() { cw_dialog.get() }) != "" { cw_dialog.set("") } }, at_start=false)
+  comma_ui::dialog_node(f.layer, open, fn() { if rename() { msg("compute_rename") } else { msg("compute_delete_workload_title", args=[("name", workload_label(target()))]) } }, description=fn() { if rename() { "" } else { msg("compute_delete_shell_confirm") } }, body=fn(b : view::View) {
+    b.show(rename, fn(x : view::View) -> Unit {
+      let _ = comma_ui::input_node(x, cw_name, label=msg("compute_name"), max_length=80, disabled=fn() { cw_pending.get() }, submitted=fn(_t : String) { cw_mutate() })
+    })
+    // (where it runs, where the page can name it)
+    b.show(fn() { let t = target(); !rename() && (t.provider == "cloudflare" || (t.device_id != "" && (t.device_id == m.devices.get().local || m.devices.get().row(t.device_id).is_some()))) }, fn(x : view::View) -> Unit {
+      let _ = words_node(x, fn() { msg("compute_location") + ": " + cw_location(m, target()) + "." }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+    })
+    b.show(fn() { cw_dialog_error.get() != "" }, fn(e : view::View) -> Unit {
+      let _ = e.says(view::Live::By(fn() { Some(view::said(view::Role::Alert, label=cw_dialog_error.get())) }))
+      let _ = words_node(e, fn() { cw_dialog_error.get() }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { if !cw_busy() { comma_ui::cause(fn() { cw_dialog.set("") }) } }, disabled=fn() { cw_pending.get() })
+    a.switch_by(rename, fn(x : view::View, r : Bool) -> Unit {
+      let _ = comma_ui::dialog_action_node(x, fn() { if r { msg("compute_save_name") } else { msg("compute_delete_workload_action") } }, cw_mutate, hierarchy=if r { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::Destructive }, disabled=fn() { cw_pending.get() || (r && cw_name.text().trim(" \t\r\n").to_string() == "") })
+    })
+  }, dismiss_while=fn() { !cw_pending.get() })
+}

@@ -99,6 +99,42 @@ defmodule SalixWeb.StillfailWorkspaceConnectTest do
              Enum.find(paged, &(&1["id"] == second_device))
   end
 
+  defmodule MentorWorkspaceObserver do
+    @moduledoc "Stands in for CFT's `BridgeForTeams.Operators`: tells the test."
+    def mentor_workspace_ready(tenant_id, group_id) do
+      if pid = SystemsRuntime.get_env(:salix_web, :mentor_workspace_test_pid),
+        do: SystemsRuntime.Proc.send(pid, {:mentor_workspace_ready, tenant_id, group_id})
+
+      :ok
+    end
+  end
+
+  test "only a workspace's first claim for a Group tells an AI colleague of a new mentor",
+       %{tenant_id: tenant, group_id: group} do
+    SystemsRuntime.put_env(:salix_web, :mentor_workspace_test_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_web, :operators_module, MentorWorkspaceObserver)
+
+    on_exit(fn ->
+      SystemsRuntime.delete_env(:salix_web, :mentor_workspace_test_pid)
+      SystemsRuntime.delete_env(:salix_web, :operators_module)
+    end)
+
+    first = token(group, tenant)
+
+    # The first claim of the workspace, once the connect is verified.
+    assert {:ok, _} = connect(first, "ws_mentor")
+    settle_receive({:mentor_workspace_ready, ^tenant, ^group})
+
+    # The same station connecting again claims nothing new.
+    assert {:ok, _} = connect(first, "ws_mentor")
+
+    # Another device of the same workspace is refused before it registers.
+    assert {:error, %WebSockex.RequestError{code: 409}} =
+             connect(token(group, tenant), "ws_mentor")
+
+    refute_received {:mentor_workspace_ready, _, _}
+  end
+
   test "a CFT Swarm's Group takes one Monoid line until its station is removed",
        %{tenant_id: tenant, group_id: group} do
     assert {:ok, "comma " <> _line} = StillfailDevices.connect_swarm_line(group, tenant, %{})

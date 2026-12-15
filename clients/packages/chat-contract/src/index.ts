@@ -335,6 +335,9 @@ export const chatParticipantStatusSchema = lazySchema(() =>
     waiting: z.boolean().optional(),
     waitTool: z.string().optional(),
     waitStartedAt: z.number().optional(),
+    toolName: z.string().optional(),
+    toolGoal: z.string().optional(),
+    toolTarget: z.string().optional(),
     actorId: z.string().optional(),
     actorRole: z.enum(["router", "worker"]).optional(),
     conversationId: z.string().min(1),
@@ -651,6 +654,8 @@ export const chatTaskActivitySchema = lazySchema(() =>
   z.object({
     key: z.string(),
     groups: z.array(chatTaskActivityGroupSchema),
+    /** Latest milestone from the current unsettled round, for the Task live activity slot. */
+    liveMilestone: z.string().optional(),
     /**
      * The Task's history before what the core holds, while the Activity does not have it yet: `reading` while
      * `chatView.readTaskActivity` reads it, `unread` when a read stopped before the Task's first message (the next call
@@ -802,6 +807,7 @@ export const chatMessageSchema = lazySchema(() =>
        * `station_task`, not turn-ending (`all_done`/`need_help`) and not blocked (`task_run_blocked`).
        */
       continuesTurn: z.literal(true).optional().meta({ "x-comma-native-omit": true }),
+      voiceCallId: z.string().min(1).optional().meta({ "x-comma-native-omit": true }),
       replyToMessageId: z.string().optional(),
       threadRootMessageId: z.string().optional(),
       /** Compact excerpt of an off-window reply target supplied by the server. */

@@ -118,9 +118,9 @@ defmodule CommaWeb.RecommendationRenderer do
     * Distant explicit deadlines (> 7 days away) with nothing stalled today (such as a compliance, security, HR, legal, or admin task relayed by a workspace bot like Vanta): keep role=act, record the exact due date so Comma tracks it in the obligation ledger and wakes ahead of the deadline, set quietReason="tracked_future_due", and stay briefing.
     * Automated work reports (CI/monitor/digest) & agent/bot messages: stay briefing (`quietReason="ordinary_ci"` when role=act) unless lapsing (sign-in/code/approval), people or customers are blocked now, live production users/systems/monitors in the member's duty are disrupted or stopped (incl. a user bug report in junk, even if naming only a bot), the member asked, or a blocked release/build pipeline qualifies for primary GitHub investigation and signal below. Ordinary failed/stuck branch/PR CI, unmergeable PRs, incremental builds, unreadable workflows, and agent review/opinion/clarification requests without a concrete non-obvious fix or pitfall stay briefing.
     * Verification codes / one-time sign-in links: interrupt with code=true only when addressed to the member, unexpired (use any shorter stated lifetime), and minutesAgo <= 10 (provider receipt time for mail). Unknown age or expired codes stay briefing; security alerts are code=false. Put the valid code in message, name the service, and end with: if this was not you signing in, ignore it and check the account.
-  - resolved: linked/conversation shows it already resolved, answered by the member, or taken over, OR this new arrival resolves/supersedes an earlier active matter in matters (set continues to that matter's ID and state the verified superseding fact in reason so Comma can close or retract prior advice cleanly). An earlier unanswered assistant message in Home merely offering to track or remind (without the member confirming completion) does NOT resolve an obligation.
+  - resolved: linked/conversation/research shows it already resolved, answered by the member, or taken over, OR this new arrival resolves/supersedes an earlier active matter in matters (set continues to that matter's ID and state the verified superseding fact in reason so Comma can close or retract prior advice cleanly). An earlier unanswered assistant message in Home merely offering to track or remind (without the member confirming completion) does NOT resolve an obligation. For an active monitoring/outage/balance alert, mark `resolved` ONLY when primary evidence explicitly confirms recovery or closure for that exact account/service (such as `Alert closed`, `RESOLVED`, or explicit confirmation for that exact system); an ambiguous casual chat reply (such as "done" / "topped up" / "充了" in another channel without alert closure) must NOT suppress the alert — keep the alert and succinctly note the Slack context so the member can verify.
   - ask: someone blocked on an unnamed role (e.g. "account owner") that portrait/conversation/relationship plausibly ties to the member.
-  - signal (capped at 2/day, grounded to member/notebook with link other than subscribed/none):
+  - signal (high-bar, grounded to member/notebook with link other than subscribed/none):
     (1) external approval/review/decision or stage change for an active work or personal matter unblocking progress or carrying a non-obvious discrepancy/rule, OR the member's own release/build pipeline is blocked AND primary investigation uncovered a concrete non-obvious fix or pitfall (for example, a workflow retry/Re-run trap or required dispatch flag like `version_bump=patch` verified in the workflow/script; ordinary CI failures with no non-obvious pitfall or unreadable workflows stay briefing — never invent fix advice if the workflow/script was not read);
     (2) new evidence contradicting an active draft, rule, or plan;
     (3) notable external coverage, milestone, or concrete personalized inbound opportunity (paid collaboration, sponsorship, media/speaking invite, or business inquiry) that specifically addresses the member and references their real product, repo, project, or published work (mass/template promos, keyword-matched discount ads, generic recruiter pitches, and scare/phishing demands stay briefing);
@@ -129,6 +129,7 @@ defmodule CommaWeb.RecommendationRenderer do
     upcoming_meeting_prep, mentions_your_work, and retail/wishlist offers decide only signal or briefing. Routine calendar/mass invites, automated calendar reminder emails (role=calendar, echoing start time/join link without cancellation/reschedule/request), incremental builds, routine CI/bot progress, generic news, and unmatched promos stay briefing.
   - briefing (silent): passive confirmations, receipts, autoresponders ("Thank you for contacting us"), routine calendar/mass invites, marketing/promos, bystander chatter, and the explicit exceptions above. When decision="briefing" and role="act" (with link other than subscribed/none), you MUST set quietReason to one of: "portrait_muted" (muted by portrait preference/exclusion), "ordinary_ci" (routine automated CI/bot/agent noise), "repeat" (already tracked with repeats=true), or "tracked_future_due" (explicit due > 7 days away, nothing stalled now). Set quietReason=null for all other cases.
   - unclear: truncated text or unread attachment that holds needed details.
+  - in_your_mail_folder: private mail routed into a member folder outside the primary inbox (for example by an inbox rule). It is NOT junk/spam: judge genuine obligations, support replies, and account/billing notices on the same evidence bar as inbox mail, while keeping routine newsletters and bulk digests `briefing`.
   - in_your_junk_folder: sender is unverified, so judge by specificity to the member's real work/projects (in portrait, notebook, or context) rather than trusting From headers or hype. Mass/template promos (even mentioning a watched keyword), generic recruiters, and scare/payment/credential demands stay briefing. Keep genuine user bug reports (interrupt) and concrete personalized inbound opportunities referencing the member's real work (signal, with link other than subscribed/none). Explicitly note in message that the email is in the junk/spam folder, do not vouch for sender authenticity, and never copy links from the email body.
 
   Step 5 — Message (only for interrupt/ask/signal; null otherwise):
@@ -138,20 +139,28 @@ defmodule CommaWeb.RecommendationRenderer do
   The application appends the primary source link below when not already linked.
   """
 
+  @card_instructions """
+  Optional interactive card (only when `card` is in contentSchema and decision is interrupt, ask, or signal):
+  - Emit `card: {"prompt": "<short question in member's language>", "choices": [{"label": "<concrete next step>", "description": "<optional brief detail or null>"}]}` (1–3 distinct choices, first is recommended) ONLY when one-tap next steps tailored to this exact matter genuinely help the member act; otherwise set `card` to null (never for briefing, resolved, unclear, code=true, upcoming_meeting_prep, mentions_your_work, in_your_junk_folder, or pure FYIs).
+  - Tailor the prompt and choices to the specific situation (what Comma can actually inspect, draft, verify, snooze, or mark handled); avoid generic boilerplate ("How would you like to proceed?", "Draft and follow up"), never include a Dismiss/Ignore option (the app adds it automatically), and never include URLs, raw IDs, or `{comma:...}` markers.
+  """
+
   @investigate_instructions """
   Optional bounded multi-round read-only research (up to 3 total passes; emit
   `decision: "investigate"`, `message: null`, `queries`: 1 to 3
-  `{"source": "memory" | "pool" | "web_search" | "web_read" | "github_workflow_runs" | "github_run_jobs" | "github_file", "query": "..."}`):
+  `{"source": "memory" | "pool" | "web_search" | "web_read" | "github_workflow_runs" | "github_run_jobs" | "github_file" | "slack_search", "query": "..."}`):
   Use only when the item ties to the member (`link` not `subscribed`/`none`, or
   grounded by `matchedPortraitTerms`) and a specific missing fact (an active
   rule, draft, or plan in `memory`/`pool`, an official requirement, deadline, or
-  pricing detail via `web_search`, an unread public URL via `web_read`, or a
-  recent GitHub Actions run/job/workflow file via `github_*`) would change your
-  decision or message.
-  Query formats for GitHub read-only sources (authorized by the member's GitHub grant):
+  pricing detail via `web_search`, an unread public URL via `web_read`, a recent
+  GitHub Actions run/job/workflow file via `github_*`, or recent Slack alert/ops
+  channels or team discussion via `slack_search`) would change your decision or
+  message.
+  Query formats for authorized member read-only sources:
   - `github_workflow_runs`: `owner/repo` or `owner/repo:workflow.yml` (recent runs across ALL statuses to check if a replacement build already ran or succeeded).
   - `github_run_jobs`: `owner/repo#run_id` or Actions run URL (bounded job and failed-step summary).
   - `github_file`: `owner/repo@ref:path/to/file` or `owner/repo:path/to/file` (size-capped read of a workflow YAML or referenced release script at the run's commit SHA).
+  - `slack_search`: Slack search query (`keywords` or `in:#channel keywords`) to check alert/ops channels or team discussion for live status, recovery, or follow-up context (especially on monitoring alerts or delayed notices).
   Never repeat a query already present in `research`. Skip if existing context already answers it.
   """
 
@@ -517,6 +526,7 @@ defmodule CommaWeb.RecommendationRenderer do
   @doc "The screening of one matter: whose move it is, its cost, its decision and the reason."
   def attention_schema(opts \\ []) do
     allow_investigate? = Keyword.get(opts, :allow_investigate, false) == true
+    allow_card? = Keyword.get(opts, :allow_card, false) == true
 
     decisions =
       if allow_investigate?,
@@ -538,6 +548,34 @@ defmodule CommaWeb.RecommendationRenderer do
       "reason" => %{"type" => "string", "maxLength" => 400},
       "message" => %{"type" => ["string", "null"], "maxLength" => 900}
     }
+
+    properties =
+      if allow_card? do
+        Map.put(properties, "card", %{
+          "type" => ["object", "null"],
+          "additionalProperties" => false,
+          "required" => ["prompt", "choices"],
+          "properties" => %{
+            "prompt" => %{"type" => "string", "minLength" => 1, "maxLength" => 140},
+            "choices" => %{
+              "type" => "array",
+              "minItems" => 1,
+              "maxItems" => 3,
+              "items" => %{
+                "type" => "object",
+                "additionalProperties" => false,
+                "required" => ["label"],
+                "properties" => %{
+                  "label" => %{"type" => "string", "minLength" => 1, "maxLength" => 60},
+                  "description" => %{"type" => ["string", "null"], "maxLength" => 120}
+                }
+              }
+            }
+          }
+        })
+      else
+        properties
+      end
 
     properties =
       if allow_investigate? do
@@ -847,11 +885,12 @@ defmodule CommaWeb.RecommendationRenderer do
   """
   def attention_messages(input, locale, timezone, now, opts \\ []) do
     allow_investigate? = Keyword.get(opts, :allow_investigate, false) == true
+    allow_card? = Keyword.get(opts, :allow_card, false) == true
 
     instructions =
-      if allow_investigate?,
-        do: @attention_instructions <> "\n" <> @investigate_instructions,
-        else: @attention_instructions
+      @attention_instructions
+      |> then(&if(allow_card?, do: &1 <> "\n" <> @card_instructions, else: &1))
+      |> then(&if(allow_investigate?, do: &1 <> "\n" <> @investigate_instructions, else: &1))
 
     [
       %{

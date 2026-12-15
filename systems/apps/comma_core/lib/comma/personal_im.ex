@@ -14,7 +14,7 @@ defmodule Comma.PersonalIM do
   alias Comma.Ports.CftBridge
   alias Comma.{Repo, Workspaces}
 
-  @providers ~w(feishu lark)
+  @providers ~w(feishu lark slack)
   @target_types ~w(chat_id open_id)
   @locales ~w(zh_Hans en)
   @max_trusted_targets 50
@@ -241,7 +241,7 @@ defmodule Comma.PersonalIM do
 
     cond do
       provider not in @providers ->
-        {:error, {:bad_request, "provider must be feishu or lark"}}
+        {:error, {:bad_request, "provider must be feishu, lark, or slack"}}
 
       target_type not in @target_types ->
         {:error, {:bad_request, "target_type must be chat_id or open_id"}}
@@ -517,7 +517,7 @@ defmodule Comma.PersonalIM do
 
     cond do
       provider not in @providers ->
-        {:error, {:bad_request, "trusted_targets.provider must be feishu or lark"}}
+        {:error, {:bad_request, "trusted_targets.provider must be feishu, lark, or slack"}}
 
       target_type not in @target_types ->
         {:error, {:bad_request, "trusted_targets.target_type must be chat_id or open_id"}}

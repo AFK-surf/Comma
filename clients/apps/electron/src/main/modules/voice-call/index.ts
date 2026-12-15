@@ -4,16 +4,24 @@
 // order Salix sent it: frames, the marks it asks to hear back once played, and a clear when the caller interrupts.
 // The window's audio runs from the call's first open until the core closes the call: a socket that drops mid-call and
 // is reopened (`session.resume`) keeps the same speaker and microphone, so the caller hears no restart.
+//
+// A text-only call (Quick Control Computer's) uses no window audio: Main sends 20 ms of silence every 15 s once the
+// session started (an older Salix ends a call with no audio for 60 s; a current one keeps a `text_only` call open
+// without it) and tells Salix at once that each mark was played.
 import type {
   VoiceCallSocketEvent,
   VoiceCallSocketOp,
 } from "@comma/core/utility-protocol";
 import type { VoiceCallAudio } from "@comma/native-bridge";
 import { WebSocket } from "ws";
+import { clockInterval, realMainClock, type MainClock } from "../../clock";
 
 const SUBPROTOCOL = "comma.voice.v1";
 /** Salix's own limit on a frame (text or audio). */
 const MAX_FRAME_BYTES = 16 * 1024;
+/** 20 ms of `pcm16_24k` silence, and how often a text-only call sends it. */
+const SILENCE = new Uint8Array(960);
+const KEEP_ALIVE_MS = 15_000;
 
 /** What this module uses of a `ws` client socket. */
 export interface VoiceSocketLike {
@@ -37,6 +45,7 @@ export interface VoiceCallSocketDeps {
   /** Opens the socket (tests give a stand-in). */
   connect?(url: URL, key: string): VoiceSocketLike;
   logger?: { warn(message: string, meta?: Record<string, unknown>): void };
+  clock?: MainClock;
 }
 
 const connectWs = (url: URL, key: string): VoiceSocketLike => {
@@ -59,8 +68,13 @@ export class VoiceCallSocket {
   readonly #deps: VoiceCallSocketDeps;
   #socket: VoiceSocketLike | null = null;
   #open = false;
+  // The microphone stays on across reconnects. Core must send session.start or session.resume first.
+  #firstFrameSent = false;
   /** Whether the window's call audio is on (told `start`, not yet `stop`). */
   #audio = false;
+  /** The call is text only: no window audio, and silence keeps it alive. */
+  #textOnly = false;
+  #stopKeepAlive: (() => void) | undefined;
 
   constructor(deps: VoiceCallSocketDeps) {
     this.#deps = deps;
@@ -69,10 +83,21 @@ export class VoiceCallSocket {
   command(op: VoiceCallSocketOp): void {
     switch (op.op) {
       case "open":
+        this.#textOnly = op.textOnly === true;
         this.#connect(op.url, op.key);
         return;
       case "send":
-        if (this.#open) this.#socket?.send(op.text);
+        if (!this.#open || !this.#socket) return;
+        this.#socket.send(op.text);
+        this.#firstFrameSent = true;
+        if (this.#textOnly && !this.#stopKeepAlive)
+          this.#stopKeepAlive = clockInterval(
+            this.#deps.clock ?? realMainClock,
+            KEEP_ALIVE_MS,
+            () => {
+              if (this.#firstFrameSent) this.#socket?.send(SILENCE, { binary: true });
+            }
+          );
         return;
       case "close":
         this.#close();
@@ -82,7 +107,7 @@ export class VoiceCallSocket {
 
   /** One frame of the window's microphone. */
   microphone(pcm: Uint8Array): void {
-    if (!this.#open) return;
+    if (!this.#firstFrameSent || this.#textOnly) return;
     if (pcm.byteLength === 0 || pcm.byteLength > MAX_FRAME_BYTES || pcm.byteLength % 2)
       return;
     this.#socket?.send(pcm, { binary: true });
@@ -90,7 +115,8 @@ export class VoiceCallSocket {
 
   /** The window played the audio before the mark `name`. */
   played(name: string): void {
-    if (this.#open) this.#socket?.send(JSON.stringify({ type: "output.played", name }));
+    if (this.#firstFrameSent)
+      this.#socket?.send(JSON.stringify({ type: "output.played", name }));
   }
 
   #connect(url: string, key: string): void {
@@ -110,7 +136,8 @@ export class VoiceCallSocket {
     socket.on("open", () => {
       if (!mine()) return;
       this.#open = true;
-      if (!this.#audio) {
+      this.#firstFrameSent = false;
+      if (!this.#audio && !this.#textOnly) {
         this.#audio = true;
         this.#deps.audio({ kind: "start" });
       }
@@ -119,6 +146,7 @@ export class VoiceCallSocket {
     socket.on("message", (data, binary) => {
       if (!mine()) return;
       if (binary) {
+        if (this.#textOnly) return;
         const pcm = bytes(data);
         if (pcm.byteLength > 0 && pcm.byteLength % 2 === 0)
           this.#deps.audio({ kind: "audio", pcm });
@@ -126,9 +154,12 @@ export class VoiceCallSocket {
       }
       const text = bytes(data).toString();
       const message = parse(text);
-      if (message?.type === "output.mark" && typeof message.name === "string")
-        this.#deps.audio({ kind: "mark", name: message.name });
-      else if (message?.type === "output.clear") this.#deps.audio({ kind: "clear" });
+      if (message?.type === "output.mark" && typeof message.name === "string") {
+        // Nothing plays a text-only call's audio: its marks are played at once.
+        if (this.#textOnly) this.played(message.name);
+        else this.#deps.audio({ kind: "mark", name: message.name });
+      } else if (message?.type === "output.clear" && !this.#textOnly)
+        this.#deps.audio({ kind: "clear" });
       this.#deps.tell({ kind: "message", text });
     });
     socket.on("error", (error) => {
@@ -137,8 +168,7 @@ export class VoiceCallSocket {
     });
     socket.on("close", (code, reason) => {
       if (!mine()) return;
-      this.#socket = null;
-      this.#open = false;
+      this.#resetSocket();
       // The window keeps its audio: the core reopens the call or closes it.
       this.#deps.tell({ kind: "closed", code, reason: reason.toString() });
     });
@@ -152,13 +182,20 @@ export class VoiceCallSocket {
     this.#deps.audio({ kind: "stop" });
   }
 
+  #resetSocket(): void {
+    this.#socket = null;
+    this.#open = false;
+    this.#firstFrameSent = false;
+    this.#stopKeepAlive?.();
+    this.#stopKeepAlive = undefined;
+  }
+
   /** Lets the socket go, if any, without telling the core. */
   #drop(): void {
     const socket = this.#socket;
     if (!socket) return;
     const open = this.#open;
-    this.#socket = null;
-    this.#open = false;
+    this.#resetSocket();
     if (open) socket.close(1000);
     else socket.terminate();
   }

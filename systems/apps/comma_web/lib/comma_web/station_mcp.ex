@@ -1023,7 +1023,8 @@ defmodule CommaWeb.StationMcp do
            byte_size(content) <= @max_vfs_write_bytes || {:error, {:bad_request, "too large"}},
          {:ok, _written} <-
            SalixAgent.AgentActor.external_file_write(ctx.agent_id, ctx.session_id, path, content,
-             source_message_ids: ids
+             source_message_ids: ids,
+             source_message_ids_truncated: ctx[:source_message_ids_truncated] == true
            ) do
       {:ok,
        %{

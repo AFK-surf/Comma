@@ -146,3 +146,77 @@ test "paste dedup: secondary window (Quick Chat) never triggers main-window clip
   debug_assert(clip.attached == 0, "secondary window paste must not attach into main window")
   debug_assert(q.last_input != before, "secondary window key down still records quick chat input")
 }
+
+test "B6 opening Settings releases the Home composer" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let b = signed_in_bridge()
+  let clip = paste_clip_for(b, 4)
+  let cmd = ui::mod_cmd
+  let v = 1000 + 118
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    roots.push(root)
+    comma_bridge::render_app(root, b)
+    install_desktop_keys(root, b, cmd, clip~)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  let root = roots[0]
+
+  // Focus the Home composer field (registered via comma_app::register_composer_field).
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.run_shown(200.0)
+  let focused_thread = comma_app::focused_composer_thread()
+  debug_assert(focused_thread is Some(_), "Home composer field must be focused")
+  let thr = focused_thread.unwrap_or("home")
+
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  debug_assert(comma_app::focused_composer_thread() is None, "Settings released Home")
+  debug_assert(!desktop_key_down(b, v, cmd, cmd, root~, clip~), "leave paste to Settings")
+  clip.pump()
+  debug_assert(clip.attached == 0 && signals::untracked(fn() { b.model.attachments_for(thr) }).length() == 0, "no Home attachment")
+  t.dispose()
+}
+
+test "B6 Settings blocks both clipboard paths if Home retains focus" {
+  let b = signed_in_bridge()
+  let clip = paste_clip_for(b, 1)
+  let field = ui::Field::new()
+  // Mount only the real editor to keep it focused independently of the Settings layer.
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_app::compact_composer(root, field, fn(_text : String) { () }, model=b.model)
+  }, w=800.0, h=600.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(100.0)
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  field.focus()
+  t.run_shown(100.0)
+  debug_assert(comma_app::focused_composer_thread() == Some("home") && b.model.settings.get() is Some(_), "retained Home focus behind Settings")
+  for primary in [ui::mod_cmd, ui::mod_ctrl] {
+    debug_assert(desktop_key_down(b, 1118, primary, primary, clip~), "consume before field paste")
+    clip.pump()
+    debug_assert(clip.attached == 0 && b.model.attachments_for("home").length() == 0, "no background image")
+    debug_assert(desktop_key_down(b, 1118, primary, primary), "block text fallback even without ClipboardHost")
+  }
+  t.dispose()
+}
+
+test "B6 R2 Settings editor keeps its own paste shortcut" {
+  let b = signed_in_bridge()
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  let clip = paste_clip_for(b, 1)
+  let roots : Array[view::View] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    roots.push(root)
+    comma_bridge::render_app(root, b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.click(view::Role::TextField, label=comma_app::msg("settings_search"))
+  t.run_shown(100.0)
+  let root = roots[0]
+  debug_assert(b.model.settings.get() is Some(_) && ui::focused_editor_in_node(root) && comma_app::focused_composer_thread() is None, "Settings editor focused")
+  for primary in [ui::mod_cmd, ui::mod_ctrl] {
+    debug_assert(!desktop_key_down(b, 1118, primary, primary, root~, clip~), "paste belongs to the Settings editor")
+  }
+  clip.pump()
+  debug_assert(clip.attached == 0, "no background attachment")
+  t.dispose()
+}

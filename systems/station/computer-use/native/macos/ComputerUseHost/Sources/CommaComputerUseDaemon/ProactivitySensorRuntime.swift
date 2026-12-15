@@ -410,8 +410,12 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
             dropSnapshot(snapshotId)
         case let .copyFile(requestId, path):
             let pasteboard = NSPasteboard.general
+            guard let payload = ProactivityClipboardScreenshot.pasteboardPayload(atPath: path, inDir: clipShotDir.path) else {
+                send(.copyResult(requestId: requestId, ok: false, changeCount: pasteboard.changeCount))
+                return
+            }
             pasteboard.clearContents()
-            let ok = writeFileToPasteboard(path: path, to: pasteboard)
+            let ok = writePayloadToPasteboard(payload, to: pasteboard)
             let count = pasteboard.changeCount
             noteOwnWrite(count)
             send(.copyResult(requestId: requestId, ok: ok, changeCount: count))
@@ -450,7 +454,14 @@ final class ProactivitySensorRuntime: @unchecked Sendable {
     }
 
     private func writeFileToPasteboard(path: String, to pasteboard: NSPasteboard) -> Bool {
-        switch ProactivityClipboardScreenshot.pasteboardPayload(atPath: path, inDir: clipShotDir.path) {
+        guard let payload = ProactivityClipboardScreenshot.pasteboardPayload(atPath: path, inDir: clipShotDir.path) else {
+            return false
+        }
+        return writePayloadToPasteboard(payload, to: pasteboard)
+    }
+
+    private func writePayloadToPasteboard(_ payload: ProactivityClipboardScreenshot.PasteboardPayload, to pasteboard: NSPasteboard) -> Bool {
+        switch payload {
         case let .fileAndPNG(url, png):
             let item = NSPasteboardItem()
             item.setData(url.dataRepresentation, forType: .fileURL)

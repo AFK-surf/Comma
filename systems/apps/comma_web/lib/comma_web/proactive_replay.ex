@@ -268,6 +268,9 @@ defmodule CommaWeb.ProactiveReplay do
         "/v1.0/me" -> {:ok, %{"id" => owner["user"], "mail" => owner["mail"]}}
         "/v1.0/me/mailFolders/inbox/messages" -> {:ok, %{"value" => inbox}}
         "/v1.0/me/mailFolders/junkemail/messages" -> {:ok, %{"value" => junk}}
+        "/v1.0/me/mailFolders/SentItems/messages" -> {:ok, %{"value" => []}}
+        "/v1.0/me/mailFolders/inbox" -> {:ok, %{"id" => "inbox", "parentFolderId" => "root"}}
+        "/v1.0/me/messages" -> {:ok, %{"value" => []}}
         "/v1.0/me/calendarView" -> {:ok, %{"value" => []}}
       end
     end
@@ -476,13 +479,25 @@ defmodule CommaWeb.ProactiveReplay do
         end
       },
       llm: fn round_input, llm_opts ->
+        attention_opts =
+          [
+            allow_investigate: Keyword.get(llm_opts, :allow_investigate, false),
+            allow_card: Keyword.get(llm_opts, :allow_card, false)
+          ]
+          |> then(fn acc ->
+            case Keyword.get(llm_opts, :allowed_research_sources) do
+              [_ | _] = sources -> Keyword.put(acc, :allowed_research_sources, sources)
+              _ -> acc
+            end
+          end)
+
         messages =
           RecommendationRenderer.attention_messages(
             round_input,
             kase["locale"] || "en",
             kase["timezone"] || "UTC",
             now,
-            allow_investigate: Keyword.get(llm_opts, :allow_investigate, false)
+            attention_opts
           )
 
         msg_bytes = Enum.reduce(messages, 0, &(&2 + byte_size(&1.content)))

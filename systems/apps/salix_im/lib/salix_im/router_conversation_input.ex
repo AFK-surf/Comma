@@ -8,6 +8,8 @@ defmodule SalixIM.RouterConversationInput do
   Internal user mutations still enter through `ConversationServer`.
   """
 
+  require Logger
+
   alias SalixIM.{
     ControlCommand,
     ConversationIds,
@@ -92,8 +94,9 @@ defmodule SalixIM.RouterConversationInput do
           |> stringify()
           |> Map.put(:comma_owner_interaction, opts[:comma_owner_interaction] == true)
 
+        pure_choice_answer? = pure_choice_answer?(attrs["content"])
         command_text = command_text(attrs["content"])
-        command? = ControlCommand.parse(command_text) != :none
+        command? = not pure_choice_answer? and ControlCommand.parse(command_text) != :none
 
         station_sync =
           if command?,
@@ -143,115 +146,154 @@ defmodule SalixIM.RouterConversationInput do
                   {attrs, false, nil}
               end
 
-            dismiss_only? =
-              not command? and station_sync == :passthrough and
-                question_dismiss_only?(group_id, conversation["conversation_id"], attrs)
+            read_message =
+              Keyword.get(
+                opts,
+                :get_question_message,
+                &Conversations.get_group_conversation_message/3
+              )
 
-            # A message naming a model starts a Task with it instead of the Router's turn;
-            # one naming a person (and no model) sends them a Task request.
-            model_task =
-              if command? or station_handled? or dismiss_only?,
-                do: :none,
-                else: ModelMentionTask.parse(said_text(attrs["content"]), attrs["content"])
+            answer_lookup =
+              if station_sync == :passthrough,
+                do:
+                  lookup_answer_question(
+                    group_id,
+                    conversation["conversation_id"],
+                    attrs,
+                    read_message
+                  ),
+                else: {:ok, :none}
 
-            # One naming people for a shared task starts it with them (and sends no requests).
-            share =
-              if command? or station_handled? or dismiss_only? or model_task != :none,
-                do: :none,
-                else: ShareMention.parse(said_text(attrs["content"]), attrs["content"])
+            with {:ok, answer_question} <- answer_lookup do
+              dismiss_info =
+                case answer_question do
+                  {:question, _qid, question_msg} when not command? ->
+                    classify_dismiss_answer(attrs, question_msg)
 
-            request =
-              if command? or station_handled? or dismiss_only? or model_task != :none or
-                   share != :none,
-                 do: :none,
-                 else: RequestMention.parse(said_text(attrs["content"]), attrs["content"])
+                  _ ->
+                    :none
+                end
 
-            message =
-              user_message(
-                conversation,
-                attrs,
-                if(
-                  command? or station_handled? or dismiss_only? or model_task != :none or
-                    share != :none or request != :none,
-                  do: [],
-                  else: [conversation["router_participant_id"]]
+              dismiss_only? = match?({:dismiss, _, _, _}, dismiss_info)
+
+              # A message naming a model starts a Task with it instead of the Router's turn;
+              # one naming a person (and no model) sends them a Task request.
+              model_task =
+                if command? or station_handled? or dismiss_only? or pure_choice_answer?,
+                  do: :none,
+                  else: ModelMentionTask.parse(said_text(attrs["content"]), attrs["content"])
+
+              # One naming people for a shared task starts it with them (and sends no requests).
+              share =
+                if command? or station_handled? or dismiss_only? or pure_choice_answer? or
+                     model_task != :none,
+                   do: :none,
+                   else: ShareMention.parse(said_text(attrs["content"]), attrs["content"])
+
+              request =
+                if command? or station_handled? or dismiss_only? or pure_choice_answer? or
+                     model_task != :none or share != :none,
+                   do: :none,
+                   else: RequestMention.parse(said_text(attrs["content"]), attrs["content"])
+
+              message =
+                user_message(
+                  conversation,
+                  attrs,
+                  if(
+                    command? or station_handled? or dismiss_only? or model_task != :none or
+                      share != :none or request != :none,
+                    do: [],
+                    else: [conversation["router_participant_id"]]
+                  )
                 )
-              )
+                |> bind_proactive_card_answer_identity(attrs, answer_question)
 
-            with {:ok, result} <-
-                   ConversationServer.append_group_conversation_message(
-                     group_id,
-                     conversation["conversation_id"],
-                     message
-                   ) do
-              observe_append(
-                conversation,
-                message["source_message_id"],
-                message["metadata"],
-                result
-              )
+              with {:ok, result} <-
+                     ConversationServer.append_group_conversation_message(
+                       group_id,
+                       conversation["conversation_id"],
+                       message
+                     ) do
+                observe_append(
+                  conversation,
+                  message["source_message_id"],
+                  message["metadata"],
+                  result
+                )
 
-              if station_handled? and result["inserted"] == true do
-                StationTaskQuestionSync.after_commit(group_id, station_sync_info)
-              end
+                if station_handled? and result["inserted"] == true do
+                  StationTaskQuestionSync.after_commit(group_id, station_sync_info)
+                end
 
-              if command? and result["inserted"] do
-                metadata = %{
-                  "provider" => "internal",
-                  "connect_id" => "internal",
-                  "conversation_id" => conversation["conversation_id"],
-                  "source_message_id" => result["message_id"]
-                }
+                with :ok <-
+                       maybe_dismiss_mail_interaction(
+                         group_id,
+                         conversation,
+                         attrs,
+                         dismiss_info,
+                         result,
+                         read_message
+                       ) do
+                  if command? and result["inserted"] do
+                    metadata = %{
+                      "provider" => "internal",
+                      "connect_id" => "internal",
+                      "conversation_id" => conversation["conversation_id"],
+                      "source_message_id" => result["message_id"]
+                    }
 
-                # The committed Message is the at-most-once receipt. Neither it nor
-                # the command reply is agent input, including after delivery recovery.
-                case ControlCommand.intercept(group_id, command_text, metadata) do
-                  {:error, _reason} ->
-                    ControlCommand.respond(
-                      conversation["router_agent_id"],
-                      metadata,
-                      "Salix could not start this command. Please send it again shortly."
+                    # The committed Message is the at-most-once receipt. Neither it nor
+                    # the command reply is agent input, including after delivery recovery.
+                    case ControlCommand.intercept(group_id, command_text, metadata) do
+                      {:error, _reason} ->
+                        ControlCommand.respond(
+                          conversation["router_agent_id"],
+                          metadata,
+                          "Salix could not start this command. Please send it again shortly."
+                        )
+
+                      {:ok, :command} ->
+                        :ok
+                    end
+                  end
+
+                  with {:ok, mention} <- model_task,
+                       true <- result["inserted"] == true do
+                    ModelMentionTask.start(
+                      group_id,
+                      conversation,
+                      result["message_id"],
+                      attrs["user_id"],
+                      mention
                     )
+                  end
 
-                  {:ok, :command} ->
-                    :ok
+                  with {:ok, mention} <- share,
+                       true <- result["inserted"] == true do
+                    ShareMention.start(
+                      group_id,
+                      conversation,
+                      result["message_id"],
+                      requester(attrs),
+                      mention
+                    )
+                  end
+
+                  with {:ok, mention} <- request,
+                       true <- result["inserted"] == true do
+                    RequestMention.send_request(
+                      group_id,
+                      conversation,
+                      result["message_id"],
+                      requester(attrs),
+                      mention
+                    )
+                  end
+
+                  {:ok, result}
                 end
               end
-
-              with {:ok, mention} <- model_task,
-                   true <- result["inserted"] == true do
-                ModelMentionTask.start(
-                  group_id,
-                  conversation,
-                  result["message_id"],
-                  attrs["user_id"],
-                  mention
-                )
-              end
-
-              with {:ok, mention} <- share,
-                   true <- result["inserted"] == true do
-                ShareMention.start(
-                  group_id,
-                  conversation,
-                  result["message_id"],
-                  requester(attrs),
-                  mention
-                )
-              end
-
-              with {:ok, mention} <- request,
-                   true <- result["inserted"] == true do
-                RequestMention.send_request(
-                  group_id,
-                  conversation,
-                  result["message_id"],
-                  requester(attrs),
-                  mention
-                )
-              end
-
-              {:ok, result}
             end
         end
       end
@@ -557,31 +599,233 @@ defmodule SalixIM.RouterConversationInput do
     end
   end
 
-  defp question_dismiss_only?(group_id, conversation_id, attrs) do
+  defp pure_choice_answer?(content) when is_list(content) do
+    with :ok <- SalixIM.ConversationQuestion.validate_blocks(content),
+         %{} = answer <- SalixIM.ConversationQuestion.answer_block(content) do
+      case answer["other"] do
+        nil -> true
+        other when is_binary(other) -> String.trim(other) == ""
+        _ -> false
+      end
+    else
+      _ -> false
+    end
+  end
+
+  defp pure_choice_answer?(_), do: false
+
+  defp owner_proactive_card_answer?(%{comma_owner_interaction: true} = attrs, question_msg) do
+    owner = SalixIM.MailInteraction.proactive_card_owner(question_msg)
+
+    is_binary(owner) and attrs["user_id"] == owner and
+      get_in(attrs, ["metadata", "restricted_session"]) != true
+  end
+
+  defp owner_proactive_card_answer?(_attrs, _question_msg), do: false
+
+  # Bind the canonical first-answer-wins identity (`client_request:question-answer:<qid>`)
+  # strictly for verified owner answers to non-station-task proactive cards so standard
+  # clients keep matching across upgrades while the caller's `client_request_id` stays
+  # intact for receipt correlation. `ConversationActor` reserves this identity against
+  # unverified writers.
+  defp bind_proactive_card_answer_identity(message, attrs, {:question, qid, question_msg}) do
+    if owner_proactive_card_answer?(attrs, question_msg) and
+         byte_size("question-answer:" <> qid) <= 128 do
+      Map.put(message, :canonical_request_identity, "client_request:question-answer:" <> qid)
+    else
+      message
+    end
+  end
+
+  defp bind_proactive_card_answer_identity(message, _attrs, _answer_question), do: message
+
+  defp maybe_dismiss_mail_interaction(
+         group_id,
+         conversation,
+         attrs,
+         {:dismiss, qid, dismiss_kind, question_msg},
+         result,
+         read_message
+       ) do
+    conversation_id = conversation["conversation_id"]
+    user_id = attrs["user_id"]
+    mail_source = get_in(question_msg, ["metadata", "mail_source"])
+    request_id = "card-dismiss:" <> qid
+
+    if owner_proactive_card_answer?(attrs, question_msg) and byte_size(request_id) in 1..128 do
+      case confirmed_dismiss_append?(
+             group_id,
+             conversation_id,
+             result,
+             user_id,
+             qid,
+             dismiss_kind,
+             question_msg,
+             read_message
+           ) do
+        {:ok, true} ->
+          case ConversationServer.dismiss_mail_interaction_for_question(
+                 group_id,
+                 conversation_id,
+                 user_id,
+                 mail_source,
+                 qid,
+                 dismiss_kind,
+                 request_id,
+                 conversation["router_agent_id"]
+               ) do
+            {:ok, _} ->
+              :ok
+
+            {:error, reason} ->
+              Logger.warning(
+                "router_conversation_input dismiss_mail_interaction failed kind=#{dismiss_kind} reason=#{inspect(reason)}"
+              )
+
+              {:error, reason}
+          end
+
+        {:error, reason} ->
+          Logger.warning(
+            "router_conversation_input dismiss_mail_interaction confirm_failed kind=#{dismiss_kind} reason=#{inspect(reason)}"
+          )
+
+          {:error, reason}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp maybe_dismiss_mail_interaction(
+         _group_id,
+         _conversation,
+         _attrs,
+         _dismiss_info,
+         _result,
+         _read_message
+       ),
+       do: :ok
+
+  @unverified_answer_conflict {:error,
+                               {:conflict,
+                                "question answer was not recorded as a verified owner interaction"}}
+
+  defp confirmed_dismiss_append?(
+         _group_id,
+         _conversation_id,
+         %{"inserted" => true},
+         _user_id,
+         _qid,
+         _dismiss_kind,
+         _question_msg,
+         _read_message
+       ),
+       do: {:ok, true}
+
+  defp confirmed_dismiss_append?(
+         group_id,
+         conversation_id,
+         %{"message_id" => msg_id},
+         user_id,
+         qid,
+         dismiss_kind,
+         question_msg,
+         read_message
+       )
+       when is_binary(msg_id) and msg_id != "" do
+    case read_message.(group_id, conversation_id, msg_id) do
+      {:ok,
+       %{
+         "actor_type" => "user",
+         "user_id" => ^user_id,
+         "reply_to_message_id" => ^qid,
+         "owner_comma_interaction_v1" => true
+       } = existing} ->
+        if get_in(existing, ["metadata", "restricted_session"]) != true and
+             match?(
+               {:dismiss, ^qid, ^dismiss_kind, _},
+               classify_dismiss_answer(existing, question_msg)
+             ),
+           do: {:ok, true},
+           else: @unverified_answer_conflict
+
+      {:ok, _other} ->
+        @unverified_answer_conflict
+
+      {:error, :not_found} ->
+        @unverified_answer_conflict
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp confirmed_dismiss_append?(
+         _group_id,
+         _conversation_id,
+         _result,
+         _user_id,
+         _qid,
+         _dismiss_kind,
+         _question_msg,
+         _read_message
+       ),
+       do: @unverified_answer_conflict
+
+  defp lookup_answer_question(group_id, conversation_id, attrs, read_message) do
+    with content when is_list(content) <- attrs["content"],
+         :ok <- SalixIM.ConversationQuestion.validate_blocks(content),
+         %{"question_message_id" => qid} = answer when is_binary(qid) <-
+           SalixIM.ConversationQuestion.answer_block(content),
+         true <- attrs["reply_to_message_id"] == qid,
+         true <- SalixStore.Ids.valid_message_id?(qid) do
+      case read_message.(group_id, conversation_id, qid) do
+        {:ok, question_msg} ->
+          case SalixIM.ConversationQuestion.admit_answer(answer, question_msg) do
+            :ok -> {:ok, {:question, qid, question_msg}}
+            {:error, _} -> {:ok, :none}
+          end
+
+        {:error, :not_found} ->
+          {:ok, :none}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      _ -> {:ok, :none}
+    end
+  end
+
+  defp classify_dismiss_answer(attrs, question_msg) do
     with content when is_list(content) <- attrs["content"],
          :ok <- SalixIM.ConversationQuestion.validate_blocks(content),
          %{"question_message_id" => qid} = answer when is_binary(qid) <-
            SalixIM.ConversationQuestion.answer_block(content),
          true <- trim(answer["other"]) == "",
          true <- attrs["reply_to_message_id"] == qid,
-         {:ok, question_msg} <-
-           SalixIM.Conversations.get_group_conversation_message(group_id, conversation_id, qid),
          %{"type" => "question"} = question <-
            SalixIM.ConversationQuestion.question_block(question_msg["content"]),
          :ok <- SalixIM.ConversationQuestion.admit_answer(answer, question_msg) do
       cond do
         answer["skipped"] == true ->
-          question["skip_behavior"] == "dismiss"
+          if question["skip_behavior"] == "dismiss",
+            do: {:dismiss, qid, "card_skipped", question_msg},
+            else: :none
 
         is_list(answer["choice_ids"]) and answer["choice_ids"] != [] ->
           by_id = Map.new(question["choices"] || [], &{&1["id"], &1})
-          Enum.all?(answer["choice_ids"], &(get_in(by_id, [&1, "action"]) == "close"))
+
+          if Enum.all?(answer["choice_ids"], &(get_in(by_id, [&1, "action"]) == "close")),
+            do: {:dismiss, qid, "card_dismissed", question_msg},
+            else: :none
 
         true ->
-          false
+          :none
       end
     else
-      _ -> false
+      _ -> :none
     end
   end
 

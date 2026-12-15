@@ -645,3 +645,49 @@ pub fn QuickChatSends::clear(self : QuickChatSends) -> Unit {
   self.pending.clear()
   self.kept.clear()
 }
+
+// Quick CUA's bare DOMAIN: DNS labels, alphabetic TLD, optional decimal port.
+// Explicit http(s) addresses instead follow the URL parser, including IPv4.
+fn cua_domain(s : String) -> Bool {
+  let authority = s.split("/")[0].split("?")[0].split("#")[0].split(":")
+  if authority.length() > 2 { return false }
+  if authority.length() == 2 {
+    let port = authority[1]
+    if port.length() < 1 || port.length() > 5 { return false }
+    for i in 0..<port.length() {
+      if port.code_unit_at(i) < 48 || port.code_unit_at(i) > 57 { return false }
+    }
+  }
+  let labels = authority[0].split(".")
+  if labels.length() < 2 { return false }
+  for i, label in labels {
+    let last = i == labels.length() - 1
+    if label.length() < 1 || label.length() > 63 || label.starts_with("-") || label.ends_with("-") || (last && label.length() < 2) { return false }
+    for j in 0..<label.length() {
+      let c = label.code_unit_at(j)
+      if !(c >= 97 && c <= 122) && (last || !(c == 45 || (c >= 48 && c <= 57))) { return false }
+    }
+  }
+  true
+}
+
+/// A single printable web address for macOS open -u, with no credentials or steps.
+pub fn cua_web_address(s : String) -> Option[(String, String)] {
+  if s == "" || s.ends_with("?") { return None }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 33 || c > 126 || c == 44 || c == 59 || c == 34 || c == 39 || c == 92 || c == 60 || c == 62 { return None }
+  }
+  let low = ascii_lower(s)
+  let written = if low.starts_with("https://") || low.starts_with("http://") {
+    s
+  } else if cua_domain(low) {
+    "https://" + s
+  } else {
+    return None
+  }
+  match safe_http_url(written) {
+    Some(u) => if u.hostname().contains(".") { Some((u.hostname(), u.href())) } else { None }
+    None => None
+  }
+}

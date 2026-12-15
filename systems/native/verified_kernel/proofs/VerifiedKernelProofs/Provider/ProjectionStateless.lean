@@ -41,6 +41,7 @@ theorem conversationTurn.stateless (m : Term) : Stateless (conversationTurn m) :
 theorem syntheticRuntime.stateless (messages : List Term) (reminders system : Bool) :
     Stateless (syntheticRuntime messages reminders system) := by stateless
 theorem anthropicMessage.stateless (m model : Term) : Stateless (anthropicMessage m model) := by stateless
+theorem anthropicSystem.stateless (leading : List Term) : Stateless (anthropicSystem leading) := by stateless
 theorem anthropicParts.stateless (messages : List Term) (model : Term) :
     Stateless (anthropicParts messages model) := by stateless
 theorem chatMessage.stateless (m model : Term) : Stateless (chatMessage m model) := by stateless

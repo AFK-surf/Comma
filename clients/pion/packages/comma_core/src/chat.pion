@@ -40,6 +40,9 @@ fn new_chat(group : String, conv : String) -> ChatState {
     reading_activity: false,
     activity_read: false,
     activity_earlier: "",
+    activity_data_rev: 0,
+    activity_cache_rev: -1,
+    activity_cache: None,
     context: [],
     context_req: -1,
     kind: "",
@@ -100,6 +103,7 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
         }
       }
       c.messages = ms
+      c.activity_data_rev = c.activity_data_rev + 1
       // (what this device kept shows at once: the thread is not loading from nothing; and it is the history a later
       // read adds to, as a channel opened with what was kept: conversationChannel.ts `initialState`)
       c.history_known = ms.length() > 0
@@ -511,6 +515,10 @@ fn Core::advance_restored_sends(self : Core, c : ChatState) -> Unit {
 }
 
 fn Core::close_chat(self : Core, conv : String) -> Unit {
+  if self.home_conversation() == Some(conv) {
+    self.live.home.open = false
+    if self.voice_call.home_keepalive { return }
+  }
   self.close_station_chat(conv)
   match self.chats.get(conv) {
     Some(c) => {
@@ -661,6 +669,23 @@ fn Core::load_older(self : Core, conv : String) -> Unit {
   }
 }
 
+// (where `load_older` reads from next: the start of the oldest range read, else the oldest message's seq; in a Task
+// its station hosts the first entry held (`station_chat_read`'s `before`). "" where there is none. A read that
+// failed, or whose page reached no further back, leaves it as it was)
+fn Core::older_cursor(self : Core, c : ChatState) -> String {
+  if comma_protocol::is_station_hosted_task_id(c.conversation_id) {
+    return match self.stations.open.get(c.conversation_id) {
+      Some(o) => if o.first > 0L { o.first.to_string() } else { "" }
+      None => ""
+    }
+  }
+  let first = if c.coverage.length() > 0 { Some(c.coverage[0].0) } else { oldest_seq(c) }
+  match first {
+    Some(s) => s.to_string()
+    None => ""
+  }
+}
+
 fn Core::older_page(self : Core, c : ChatState, before : Int64, pages : Int) -> Bool {
   let path = self.chat_path(c.group_id, c.conversation_id, comma_protocol::messages_path(c.group_id, c.conversation_id, OLDER_PAGE, Some(before), None))
   match self.api_request("GET", path, None, Pending::OlderPage(self.lease_gen(), c.conversation_id, c.detail_round, pages, before)) {
@@ -791,6 +816,7 @@ fn Core::on_activity_page(self : Core, conv : String, before : Int64, v : json::
     older.push(m)
   }
   c.activity_history = older
+  c.activity_data_rev = c.activity_data_rev + 1
   self.ver_chats = self.ver_chats + 1
   if page.covered.is_none() || !page.has_older {
     c.activity_read = true
@@ -941,6 +967,7 @@ fn merge_messages(c : ChatState, incoming : Array[comma_protocol::SalixMessage])
     seqed.push(m)
   }
   c.messages = seqed
+  c.activity_data_rev = c.activity_data_rev + 1
   // A send the server took shows as its canonical message: the pending copy goes.
   let keep : Array[PendingSend] = []
   for s in c.sends {
@@ -1032,8 +1059,9 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
       }
     }
   }
+  let had_canonical = c.canonical
   let arrived : Map[String, Bool] = Map::new()
-  if c.canonical {
+  if had_canonical {
     for m in incoming {
       let newer = match (newest, m.seq) {
         (Some(n), Some(s)) => s > n
@@ -1058,6 +1086,11 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
   c.coverage = cov_add_runs(c.coverage, seqs)
   self.update_has_older(c)
   self.fill_gaps(c)
+  let active_call_id = self.voice_call.view.call_id
+  let is_home_kind = active_call_id.is_some() && (self.chat_kind(c) == "user_chat" || self.chat_kind(c) == "") && (match self.live.home.status { HomeStatus::Ready(hid) => hid == c.conversation_id && self.live.home.group == c.group_id; _ => false })
+  if !had_canonical && is_home_kind && active_call_id is Some(cid) {
+    for m in incoming { if !m.is_runtime_hidden() && call_file_delivery_of(c, m, cid) is Some(d) { self.live.call_file_deliveries.push(d); while self.live.call_file_deliveries.length() > 64 { let _ = self.live.call_file_deliveries.remove(0) } } }
+  }
   if arrived.keys().length() == 0 {
     return
   }
@@ -1072,9 +1105,12 @@ fn Core::merge_canonical(self : Core, c : ChatState, incoming : Array[comma_prot
   for m in (if all_seq { c.messages } else { incoming }) {
     if arrived.contains(m.message_id) {
       arrived.remove(m.message_id)
-      match self.notice_of(c, m) {
-        Some(n) => notices.push(n)
-        None => ()
+      match self.notice_of(c, m) { Some(n) => notices.push(n); None => () }
+      if is_home_kind && active_call_id is Some(cid) {
+        if call_file_delivery_of(c, m, cid) is Some(d) {
+          self.live.call_file_deliveries.push(d)
+          while self.live.call_file_deliveries.length() > 64 { let _ = self.live.call_file_deliveries.remove(0) }
+        }
       }
     }
   }
@@ -1240,6 +1276,15 @@ pub fn Core::take_committed_local_files(self : Core) -> Array[Array[String]] {
   self.live.committed_local_files = []
   out
 }
+
+pub struct CallFileDelivery { pub group_id : String; pub conversation_id : String; pub message_id : String; pub voice_call_id : String; pub attachment_index : Int; pub file_name : String; pub mime_type : String; pub size_bytes : Int64 }
+fn call_file_delivery_of(c : ChatState, m : comma_protocol::SalixMessage, cid : String) -> Option[CallFileDelivery] {
+  if m.actor_type != "agent" || m.from_platform() || !(m.agent_id is Some(aid) && aid != "") || (match m.raw.get("metadata") { Some(md) => md.get_str("voice_call_id"); None => None }) != Some(cid) { return None }
+  let mut found : Option[(Int, json::Json, Int64)] = None
+  for idx, part in m.content { if part is comma_protocol::ContentPart::Attachment(ty, raw) { if ty == "local_file" { return None }; if ty == "file" || ty == "image" { if found.is_some() { return None }; let br = match raw.get("blob_ref") { Some(v) => v; None => return None }; let bs = match br.get("size") { Some(json::Json::Int(n)) if n >= 0L => n; _ => return None }; if br.get_str("uuid").unwrap_or("") == "" || br.get_str("hash").unwrap_or("") == "" { return None }; found = Some((idx, raw, match raw.get("size") { Some(json::Json::Int(n)) if n >= 0L => n; Some(json::Json::Float(f)) if f >= 0.0 => f.to_int64(); _ => bs })) } } }
+  match found { None => None; Some((idx, raw, size_bytes)) => Some(CallFileDelivery::{ group_id: c.group_id, conversation_id: c.conversation_id, message_id: m.message_id, voice_call_id: cid, attachment_index: idx, file_name: raw.get_str("file_name").unwrap_or(raw.get_str("name").unwrap_or(raw.get_str("title").unwrap_or("file"))), mime_type: raw.get_str("mime_type").unwrap_or(raw.get_str("media_type").unwrap_or("")), size_bytes }) }
+}
+pub fn Core::take_call_file_deliveries(self : Core) -> Array[CallFileDelivery] { let out = self.live.call_file_deliveries; self.live.call_file_deliveries = []; out }
 
 pub fn Core::take_chat_notices(self : Core) -> Array[Array[ChatNotice]] {
   let out = self.live.chat_notices
@@ -1461,6 +1506,16 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
   self.ver_chats = self.ver_chats + 1
 }
 
+///|
+/// The message the send `crid` of conversation `conv` replies to, while the core holds that send (none: it replies to
+/// none, or is taken): what its row joins a reply thread by before the owner says its root.
+pub fn Core::send_reply_to(self : Core, conv : String, crid : String) -> Option[String] {
+  match self.chats.get(conv) {
+    Some(c) => c.reply_for.get(crid)
+    None => None
+  }
+}
+
 // The message the conversation's next send replies to (None: none); a message id outside 1..256 is refused.
 fn Core::set_reply_to(self : Core, conv : String, message : Option[String]) -> Unit {
   match self.chats.get(conv) {
@@ -1598,6 +1653,7 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
           }
         }
         self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSent(ws_id, c.group_id, conv, accepted))
+        self.note_quick_chat_message(crid, accepted)
         self.bump_qc()
       }
       self.prune_migrated_home_send(crid)
@@ -1867,8 +1923,8 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
         }
         self.tasks.retry = 0
       }
-    } else if self.chatx.history_stream_id == Some(id) {
-      self.on_history_stream_opened(id, status, body)
+    } else if self.history_slot_of(id) is Some(hs) {
+      self.on_history_stream_opened(hs, id, status, body)
     } else if self.steps_owns_stream(id) {
       self.on_steps_stream_opened(id, status, body)
     } else {
@@ -1893,8 +1949,8 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
     None =>
     if self.tasks.stream_id == Some(id) {
       self.on_tasks_stream_chunk(bytes)
-    } else if self.chatx.history_stream_id == Some(id) {
-      self.on_history_stream_chunk(id, bytes)
+    } else if self.history_slot_of(id) is Some(hs) {
+      self.on_history_stream_chunk(hs, id, bytes)
     } else if self.steps_owns_stream(id) {
       self.on_steps_stream_chunk(id, bytes)
     } else {
@@ -1928,8 +1984,8 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
       } else {
         self.tasks_stream_failed()
       }
-    } else if self.chatx.history_stream_id == Some(id) {
-      self.on_history_stream_ended(id, reason)
+    } else if self.history_slot_of(id) is Some(hs) {
+      self.on_history_stream_ended(hs, id, reason)
     } else if self.steps_owns_stream(id) {
       self.on_steps_stream_ended(id, reason)
     } else {

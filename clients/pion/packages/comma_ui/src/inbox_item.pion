@@ -114,12 +114,10 @@ pub fn inbox_item_node(
             .over(view::Live::Is(true), edges=(None, None, Some(-5.0), Some(-5.0)))
             .width(view::Live::Is(Some(tw(4.0))))
             .height(view::Live::Is(Some(tw(4.0))))
-            .radius(view::Live::Is(comma_tokens::radius_full))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .lies_along(view::Live::Is(view::Lies::Middle))
-            .ground(view::Live::By(fill))
-            .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, over_ground(ground(), behind())) }))
             .points(view::Live::Is(false))
+            seat_node(d, comma_tokens::space_xxs, fn() { over_ground(ground(), behind()) }, fill~)
             let g = icon_node(d, b.icon, tw(3.5), glyph)
             if b.spins {
               task_status_spin(g)
@@ -138,13 +136,11 @@ pub fn inbox_item_node(
             .over(view::Live::Is(true), edges=(None, None, Some(-5.0), Some(-5.0)))
             .width(view::Live::Is(Some(tw(4.0))))
             .height(view::Live::Is(Some(tw(4.0))))
-            .radius(view::Live::Is(comma_tokens::radius_full))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .lies_along(view::Live::Is(view::Lies::Middle))
             .hides(view::Live::By(fn() { bf() is None }))
-            .ground(view::Live::By(fill))
-            .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, over_ground(ground(), behind())) }))
             .points(view::Live::Is(false))
+            seat_node(d, comma_tokens::space_xxs, fn() { over_ground(ground(), behind()) }, fill~)
             d.switch_by(fn() { match bf() { Some(b) => Some((b.icon.svg, b.spins)); None => None } }, fn(g : view::View, k : Option[(String, Bool)]) -> Unit {
               match (k, signals::untracked(bf)) {
                 (Some(_), Some(b)) => {

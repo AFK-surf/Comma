@@ -19,9 +19,11 @@ final class DictationSocket: DictationConnection {
     private let continuation: AsyncStream<DictationEvent>.Continuation
     private let task: URLSessionWebSocketTask
 
-    init?(ticket: DictationTicket) {
+    /// `fast`: Salix keeps the live provider's words, with no second hearing (Quick CUA).
+    init?(ticket: DictationTicket, fast: Bool = false) {
         guard var components = URLComponents(string: ticket.url) else { return nil }
         components.queryItems = [URLQueryItem(name: "ticket", value: ticket.ticket)]
+            + (fast ? [URLQueryItem(name: "fast", value: "1")] : [])
         guard let url = components.url else { return nil }
         (events, continuation) = AsyncStream.makeStream(of: DictationEvent.self)
         task = URLSession.shared.webSocketTask(with: url)

@@ -8,8 +8,9 @@
 //   Reveal in Finder shows that file; a chat's file the same folder (`hostapi::save_file`).
 // - Voice: this build takes no microphone (Invar's host has no audio capture), said at once in a notice.
 // - The Chat Sidebar's browser (comma_app's `BrowserPort`): each tab a web view of the open web
-//   (`ui::NativeView::browser`: the system's own web view at the top level, nothing of the app's in its page, so a site
-//   that refuses to be framed shows as in any browser). A tab keeps its view for as long as it is open in any
+//   (`ui::NativeView::browser`: the system's own web view at the top level, nothing of the app's in its page but the
+//   WebAuthn guard and, on macOS, its way to the passkey dialog (passkey_host.pion), so a site that refuses to be
+//   framed shows as in any browser). A tab keeps its view for as long as it is open in any
 //   conversation's sidebar: shown again where it was left (its form, scroll and history), closed once its tab is.
 //   Back, forward, reload and stop are the view's own; where it is and its title are the host's word
 //   (`NativeView::page_at`). Only an http or https address is opened (comma_host's `browser_url`: no `javascript:`,
@@ -391,6 +392,10 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
     None => ()
   }
   let partition = signals::untracked(fn() { bridge.model.browser_partition() })
+  // (the WebAuthn guard in every document; its words to the app only where the web view says which frame and origin
+  // said them: passkey_host.pion)
+  let platform = hostapi::platform()
+  let said = if browser_passkey_bridged(platform) { Some(fn(words : String, origin : String, main_frame : Bool) { browser_passkey_heard(tab, words, origin, main_frame) }) } else { None }
   // Invar drains page events on a frame, after this view is in browser_views.
   let view = ui::NativeView::browser(url,
     leave_gesture=fn(u : String, gesture : Bool) { browser_leaves(bridge, u, gesture) }, partition~, persistent=browser_keeps_data.v,
@@ -406,7 +411,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String, files
         None => ()
       }
     },
-    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(hostapi::platform()))
+    media_ask=fn(ask : Int, origin : String, main_frame : Option[Bool], kinds : Array[String]) { media_asked(tab, ask, origin, main_frame, kinds) }, media_gone=fn(ask : Int) { media_gone(tab, ask) }, background=signals::untracked(fn() { browser_background() }), user_agent_app=browser_user_agent_app(platform), preload=browser_passkey_preload(platform), said?=said)
   if !view.here() {
     hostapi::log("browser: no web view (" + view.page_error() + ")")
     view.close()

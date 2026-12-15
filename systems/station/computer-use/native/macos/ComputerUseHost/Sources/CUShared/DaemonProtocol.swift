@@ -4,6 +4,7 @@ public struct DaemonResponse: Codable {
     public var ok: Bool
     public var text: String?
     public var error: String?
+    package var deniedPermission: PermissionPane?
     public var screenshotPath: String?
     public var screenshotWidth: Int?
     public var screenshotHeight: Int?

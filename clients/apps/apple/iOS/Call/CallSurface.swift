@@ -40,6 +40,7 @@ final class CallWindowAnchor: UIView {
     }
 
     func removeCallWindow() {
+        callWindow?.controller?.detach()
         callWindow?.isHidden = true
         callWindow?.rootViewController = nil
         callWindow = nil
@@ -56,16 +57,37 @@ private final class CallSurfaceWindow: UIWindow {
     }
 }
 
+/// What the minimized call shows with itself: nothing else, its work, or the open computer's live screen with its work.
+/// While another account is signed in it shows the call alone, so nothing of the call's account stays on screen.
+enum CallBubbleLayout: Equatable {
+    case call, work, screen
+
+    @MainActor init(_ call: CallController) {
+        if !call.scopeIsCurrent || call.endingRequested || call.phase == .ending { self = .call }
+        else if call.cuaScreenActive && call.quickControlEnabled { self = .screen }
+        else { self = call.hasVisibleWork ? .work : .call }
+    }
+
+    var size: CGSize {
+        switch self {
+        case .call: CGSize(width: 72, height: 88)
+        case .work: CGSize(width: 200, height: 72)
+        // A computer's 16:10 picture from edge to edge.
+        case .screen: CGSize(width: 200, height: 125)
+        }
+    }
+
+    var radius: CGFloat { self == .call ? 18 : 20 }
+}
+
 /// One surface that is the full call page at progress 0 and the floating bubble at progress 1.
 ///
 /// The page is laid out once at the window's size and only ever scaled down, so its text never blurs; the
 /// surface's frame and corners carry the size change. Expanding and collapsing run as Core Animation springs,
 /// which keep their pace while the main thread is busy. Gestures set the progress directly, frame by frame:
 /// dragging the bubble moves it under the finger, and a swipe from the page's left edge shrinks the page
-/// toward the bubble as far as the finger has gone.
+/// toward the bubble as far as the finger has gone. The bubble takes the size of what it shows (`CallBubbleLayout`).
 final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate {
-    static let bubbleSize = CGSize(width: 72, height: 88)
-    private static let bubbleRadius: CGFloat = 18
     private static let margin: CGFloat = 12
     /// How far the edge swipe travels, as a share of the width, to shrink the page all the way.
     private static let swipeTravel: CGFloat = 0.75
@@ -73,11 +95,15 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
 
     private let call: CallController
     /// The window this surface fills; shown while there is a call to show.
-    weak var hostWindow: UIWindow?
+    weak var hostWindow: UIWindow? { didSet { observeScene() } }
+    /// The scene whose activation the call's screen follows: it streams only while that scene is active.
+    private weak var observedScene: UIScene?
+    /// Where the scene's notifications come from; tests post them on their own.
+    var notifications = NotificationCenter.default
     /// Darkens the app behind the page while it shrinks, so the page's edges show; gone at the bubble.
     private let shade = UIView()
     /// Moves and resizes; carries the bubble's shadow, so it does not clip.
-    private let card = UIView()
+    let card = UIView()
     /// Clips the page and the bubble face to the rounded frame.
     private let surface = UIView()
     private let page: UIHostingController<CallPage>
@@ -96,11 +122,15 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
     /// Where the finger came down, before any recognizer's slop.
     private var touchDown: CGPoint?
     private var layoutSize: CGSize = .zero
+    private var layout = CallBubbleLayout.call
+    /// Hands the screen's picture over where the fades of a running animation cross.
+    private var handoff: Task<Void, Never>?
+    private var bubbleSize: CGSize { layout.size }
 
     init(call: CallController) {
         self.call = call
         page = UIHostingController(rootView: CallPage(call: call, insets: EdgeInsets()))
-        bubble = UIHostingController(rootView: CallBubbleFace(call: call))
+        bubble = UIHostingController(rootView: CallBubbleFace(call: call, layout: .call))
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -155,6 +185,34 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: Self, _) in
             if self.card.layer.animationKeys()?.isEmpty != false { self.apply(self.progress); self.settle() }
         }
+        followLayout()
+    }
+
+    deinit { notifications.removeObserver(self) }
+
+    private static let sceneNotifications = [UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification,
+                                             UIScene.didActivateNotification]
+
+    /// The call's screen streams only while the host scene is active, whether the page or the bubble shows.
+    private func observeScene() {
+        let center = notifications
+        if let old = observedScene { for name in Self.sceneNotifications { center.removeObserver(self, name: name, object: old) } }
+        observedScene = hostWindow?.windowScene
+        guard let scene = observedScene else { return }
+        for name in Self.sceneNotifications { center.addObserver(self, selector: #selector(sceneChanged(_:)), name: name, object: scene) }
+        call.setAppActive(scene.activationState == .foregroundActive)
+    }
+
+    @objc private func sceneChanged(_ note: Notification) {
+        call.setAppActive(note.name == UIScene.didActivateNotification)
+    }
+
+    /// The surface leaves the scene: nothing shows the screen any more.
+    func detach() {
+        handoff?.cancel()
+        notifications.removeObserver(self)
+        observedScene = nil
+        call.setAppActive(false)
     }
 
     override func viewDidLayoutSubviews() {
@@ -163,7 +221,7 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         layoutSize = view.bounds.size
         page.view.bounds = CGRect(origin: .zero, size: view.bounds.size)
         shade.frame = view.bounds
-        bubble.view.bounds = CGRect(origin: .zero, size: Self.bubbleSize)
+        bubble.view.bounds = CGRect(origin: .zero, size: bubbleSize)
         if let center = bubbleCenter { bubbleCenter = clamped(center) }
         apply(progress)
         settle()
@@ -174,7 +232,8 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         let insets = view.safeAreaInsets
         page.rootView = CallPage(call: call, insets: EdgeInsets(top: insets.top, leading: insets.left,
                                                                 bottom: insets.bottom, trailing: insets.right))
-        if let center = bubbleCenter { bubbleCenter = clamped(center); if target == 1 { apply(1) } }
+        if let center = bubbleCenter { bubbleCenter = clamped(center) }
+        if target == 1 { apply(1) }
     }
 
     // MARK: State
@@ -229,16 +288,58 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
+    /// Follows what the minimized call shows. At rest as the bubble, it springs to the new size from the corner it rests
+    /// nearest, so a bubble against an edge stays against it.
+    private func followLayout() {
+        let next = withObservationTracking { CallBubbleLayout(call) } onChange: { [weak self] in
+            Task { @MainActor in self?.followLayout() }
+        }
+        guard next != layout else { return }
+        let old = bubbleFrame
+        layout = next
+        bubble.rootView = CallBubbleFace(call: call, layout: next)
+        if let center = bubbleCenter {
+            let size = next.size
+            // Under the finger it keeps its place; elsewhere its nearest corner does.
+            bubbleCenter = clamped(grab != nil ? center : CGPoint(
+                x: old.midX < view.bounds.midX ? old.minX + size.width / 2 : old.maxX - size.width / 2,
+                y: old.midY < view.bounds.midY ? old.minY + size.height / 2 : old.maxY - size.height / 2))
+        }
+        guard shown, target == 1 else {
+            UIView.performWithoutAnimation { bubble.view.bounds = CGRect(origin: .zero, size: bubbleSize) }
+            return
+        }
+        let path = UIBezierPath(roundedRect: CGRect(origin: .zero, size: bubbleSize), cornerRadius: next.radius).cgPath
+        if reduceMotion {
+            UIView.performWithoutAnimation { bubble.view.bounds = CGRect(origin: .zero, size: bubbleSize); apply(1) }
+            card.layer.shadowPath = path
+            return
+        }
+        // The shadow follows the same spring as the frame.
+        let shadow = CASpringAnimation(perceptualDuration: 0.3, bounce: 0.12)
+        shadow.keyPath = "shadowPath"
+        shadow.fromValue = card.layer.presentation()?.shadowPath ?? card.layer.shadowPath
+        shadow.toValue = path
+        if card.layer.shadowPath != nil { card.layer.shadowPath = path; card.layer.add(shadow, forKey: "shadowPath") }
+        UIView.animate(springDuration: 0.3, bounce: 0.12, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            self.bubble.view.bounds = CGRect(origin: .zero, size: self.bubbleSize)
+            self.applyGeometry(1)
+            self.surface.backgroundColor = self.surfaceColor(1)
+        } completion: { _ in
+            if self.target == 1 { self.settle() }
+        }
+    }
+
     // MARK: Geometry
 
     private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
 
     private var bubbleBounds: CGRect {
         let insets = view.safeAreaInsets
-        let half = CGSize(width: Self.bubbleSize.width / 2, height: Self.bubbleSize.height / 2)
+        let half = CGSize(width: bubbleSize.width / 2, height: bubbleSize.height / 2)
         return CGRect(x: insets.left + Self.margin + half.width, y: insets.top + Self.margin + half.height,
-                      width: max(0, view.bounds.width - insets.left - insets.right - 2 * Self.margin - Self.bubbleSize.width),
-                      height: max(0, view.bounds.height - insets.top - insets.bottom - 2 * Self.margin - Self.bubbleSize.height))
+                      width: max(0, view.bounds.width - insets.left - insets.right - 2 * Self.margin - bubbleSize.width),
+                      height: max(0, view.bounds.height - insets.top - insets.bottom - 2 * Self.margin - bubbleSize.height))
     }
 
     private func clamped(_ point: CGPoint) -> CGPoint {
@@ -248,13 +349,13 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
 
     /// Top right, under the status bar, until the user moves it.
     private var restingCenter: CGPoint {
-        bubbleCenter ?? clamped(CGPoint(x: .greatestFiniteMagnitude, y: view.safeAreaInsets.top + 56 + Self.bubbleSize.height / 2))
+        bubbleCenter ?? clamped(CGPoint(x: .greatestFiniteMagnitude, y: view.safeAreaInsets.top + 56 + bubbleSize.height / 2))
     }
 
     private var bubbleFrame: CGRect {
         let center = restingCenter
-        return CGRect(x: center.x - Self.bubbleSize.width / 2, y: center.y - Self.bubbleSize.height / 2,
-                      width: Self.bubbleSize.width, height: Self.bubbleSize.height)
+        return CGRect(x: center.x - bubbleSize.width / 2, y: center.y - bubbleSize.height / 2,
+                      width: bubbleSize.width, height: bubbleSize.height)
     }
 
     /// Lays out the surface for `value` without fading: the frame, the corners and the page's scale.
@@ -266,7 +367,7 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         card.bounds = CGRect(origin: .zero, size: frame.size)
         card.center = CGPoint(x: frame.midX, y: frame.midY)
         // Hidden under the display's own corners at full size; the bubble's corners at the end.
-        surface.layer.cornerRadius = lerp(44, Self.bubbleRadius, value)
+        surface.layer.cornerRadius = lerp(44, layout.radius, value)
         let middle = CGPoint(x: frame.width / 2, y: frame.height / 2)
         page.view.center = middle
         bubble.view.center = middle
@@ -278,23 +379,24 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
     /// The page stays opaque while it shrinks and fades late; the surface turns from the page's color to the
     /// bubble's under it, so a half-way surface reads as a smaller page, not a gray card.
     private func applyFades(_ value: CGFloat) {
-        page.view.alpha = 1 - smoothstep(0.4, 0.85, value)
-        bubble.view.alpha = smoothstep(0.6, 1, value)
+        page.view.alpha = Self.pageAlpha(at: value)
+        bubble.view.alpha = Self.bubbleAlpha(at: value)
         surface.backgroundColor = surfaceColor(smoothstep(0.4, 0.9, value))
     }
 
     /// Between the page's background (0) and the bubble's card colour (1), for the current appearance: light in light
-    /// mode, dark in dark mode.
+    /// mode, dark in dark mode. A bubble with the computer's screen is the stage's dark in both.
     private func surfaceColor(_ amount: CGFloat) -> UIColor {
         let page = UIColor(CommaTheme.bgPrimary).resolvedColor(with: traitCollection)
         var a = (r: CGFloat(0), g: CGFloat(0), b: CGFloat(0), alpha: CGFloat(0))
         var b = a
         page.getRed(&a.r, green: &a.g, blue: &a.b, alpha: &a.alpha)
-        UIColor(CommaTheme.cardPrimary).resolvedColor(with: traitCollection).getRed(&b.r, green: &b.g, blue: &b.b, alpha: &b.alpha)
+        UIColor(layout == .screen ? Color(hex: 0x111214) : CommaTheme.cardPrimary).resolvedColor(with: traitCollection).getRed(&b.r, green: &b.g, blue: &b.b, alpha: &b.alpha)
         return UIColor(red: lerp(a.r, b.r, amount), green: lerp(a.g, b.g, amount), blue: lerp(a.b, b.b, amount), alpha: 1)
     }
 
     private func apply(_ value: CGFloat) {
+        hand(value)
         UIView.performWithoutAnimation {
             applyGeometry(value)
             applyFades(value)
@@ -303,14 +405,17 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
 
     /// At rest, the hidden side leaves the accessibility tree and the bubble gets its shadow.
     private func settle() {
+        hand(target)
         let collapsed = target == 1
         page.view.isHidden = collapsed
         bubble.view.isHidden = !collapsed
         card.layer.shadowPath = collapsed
-            ? UIBezierPath(roundedRect: CGRect(origin: .zero, size: Self.bubbleSize), cornerRadius: Self.bubbleRadius).cgPath
+            ? UIBezierPath(roundedRect: CGRect(origin: .zero, size: bubbleSize), cornerRadius: layout.radius).cgPath
             : nil
         UIView.animate(withDuration: 0.2) { self.card.layer.shadowOpacity = collapsed ? 0.14 : 0 }
-        surface.layer.borderColor = UIColor(CommaTheme.borderPrimary).resolvedColor(with: traitCollection).cgColor
+        // The screen's dark picture takes a faint light edge in either appearance.
+        surface.layer.borderColor = layout == .screen ? UIColor(white: 1, alpha: 0.12).cgColor
+            : UIColor(CommaTheme.borderPrimary).resolvedColor(with: traitCollection).cgColor
         surface.layer.borderWidth = collapsed ? 1 : 0
     }
 
@@ -322,6 +427,27 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         surface.layer.borderWidth = 0
     }
 
+    static func pageAlpha(at value: CGFloat) -> CGFloat { 1 - smoothstep(0.4, 0.85, value) }
+    static func bubbleAlpha(at value: CGFloat) -> CGFloat { smoothstep(0.6, 1, value) }
+
+    /// The screen's one picture is with whichever side shows more at `value`: the bubble from where the fades cross.
+    private func hand(_ value: CGFloat) {
+        handoff?.cancel(); handoff = nil
+        let bubble = Self.bubbleAlpha(at: value) >= Self.pageAlpha(at: value)
+        if call.screenInBubble != bubble { call.screenInBubble = bubble }
+    }
+
+    /// A running animation crosses its fades `delay` seconds in; the picture moves then, unless something else moves the
+    /// surface first.
+    private func hand(_ value: CGFloat, after delay: TimeInterval) {
+        handoff?.cancel()
+        handoff = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.target == value else { return }
+            self.hand(value)
+        }
+    }
+
     // MARK: Animation
 
     /// Springs from wherever the surface is now; `velocity` is progress per second toward `value`.
@@ -330,6 +456,10 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         unsettle()
         let from = progress
         progress = value
+        // The keyframes below cross their fades 56 % (collapsing) or 15 % (expanding) of the way through.
+        let side = { (v: CGFloat) in Self.bubbleAlpha(at: v) >= Self.pageAlpha(at: v) }
+        if side(from) == side(value) { hand(value) }
+        else { hand(value, after: reduceMotion ? 0.1 : Self.duration * 0.8 * (value > from ? 0.56 : 0.15)) }
         let remaining = abs(value - from)
         guard remaining > 0.001 else { apply(value); settle(); return }
         if reduceMotion {
@@ -383,10 +513,17 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
         case swipe:
             guard target == 0 else { return false }
             let start = swipe.location(in: view), velocity = swipe.velocity(in: view)
-            let x = touchDown?.x ?? (start.x - swipe.translation(in: view).x)
-            return x < 32 && velocity.x > abs(velocity.y)
+            let down = touchDown ?? CGPoint(x: start.x - swipe.translation(in: view).x, y: start.y - swipe.translation(in: view).y)
+            return Self.edgeSwipeBegins(at: down, velocity: velocity, strip: call.workCardStrip)
         default: return true
         }
+    }
+
+    /// The edge swipe that shrinks the page starts from its leading 32 points and heads right; a stashed work card's
+    /// own strip there keeps its touches.
+    static func edgeSwipeBegins(at point: CGPoint, velocity: CGPoint, strip: CGRect?) -> Bool {
+        if let strip, strip.insetBy(dx: 0, dy: -8).contains(point) { return false }
+        return point.x < 32 && velocity.x > abs(velocity.y)
     }
 
     @objc private func tapped() {
@@ -396,10 +533,19 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// The bubble stays under the finger, then rests where it is let go, inside the screen.
-    @objc private func dragged(_ recognizer: UIPanGestureRecognizer) {
+    @objc func dragged(_ recognizer: UIPanGestureRecognizer) {
         switch recognizer.state {
         case .began:
-            if card.layer.animationKeys()?.isEmpty == false { freeze() }
+            // Only a bubble at rest is dragged: a resize or a landing in flight ends where it shows now, at full progress,
+            // so the surface never takes the touches of the app around it.
+            if card.layer.animationKeys()?.isEmpty == false || progress < 1 {
+                let shown = card.layer.presentation()?.position
+                for layer in [card.layer, surface.layer, page.view.layer, bubble.view.layer, shade.layer] { layer.removeAllAnimations() }
+                progress = 1
+                if let shown { bubbleCenter = clamped(shown) }
+                apply(1)
+                settle()
+            }
             // From where the finger first touched, not where the pan was recognized: the slop counts too.
             let down = touchDown ?? recognizer.location(in: view)
             let center = card.layer.presentation()?.position ?? card.center
@@ -428,7 +574,7 @@ final class CallSurfaceController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// A swipe from the page's left edge shrinks it toward the bubble as far as the finger goes.
-    @objc private func swiped(_ recognizer: UIPanGestureRecognizer) {
+    @objc func swiped(_ recognizer: UIPanGestureRecognizer) {
         let travel = max(1, view.bounds.width * Self.swipeTravel)
         switch recognizer.state {
         case .began:

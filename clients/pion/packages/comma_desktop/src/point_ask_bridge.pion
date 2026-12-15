@@ -1,0 +1,306 @@
+// One endpoint per signed-in desktop. Only validated commands cross to the UI.
+// The socket worker owns all descriptors, including during account rotation.
+import "comma_protocol"
+import "comma_tls"
+import "crypto"
+import "json"
+import "ui"
+
+extern "C" fn comma_point_private_dir(path : Ptr) -> Int
+extern "C" fn comma_point_mode(path : Ptr, socket : Int) -> Int
+
+// The daemon supplies absolute runtime and temporary paths. Hash the same
+// normalized path as node:path even when the directory does not exist yet.
+fn point_path(path : String) -> String {
+  let parts : Array[String] = []
+  for part in path.split("/") {
+    if part == "" || part == "." { continue }
+    if part == ".." && parts.length() > 0 && parts[parts.length()-1] != ".." {
+      let _ = parts.pop()
+    } else if part != ".." || !path.starts_with("/") { parts.push(part.to_string()) }
+  }
+  (if path.starts_with("/") { "/" } else { "" }) + parts.join("/")
+}
+
+fn point_socket(root : String, temp : String) -> String {
+  let preferred = notch_join_posix(root,"computer-use/point-to-ask.sock")
+  if preferred.to_bytes().length() <= 103 { return preferred }
+  let file = "/" + crypto::sha256_hex(root.to_bytes()).slice(0,16) + ".sock"
+  let candidate = notch_join_posix(temp, "comma-pta") + file
+  if candidate.to_bytes().length() <= 103 { return candidate }
+  "/tmp/comma-pta-" + crypto::sha256_hex(temp.to_bytes()).slice(0,12) + file
+}
+
+struct PointDrive {
+  op : String
+  x : Option[Double]
+  y : Double
+  w : Double
+  h : Double
+  expected : Int
+  text : String
+}
+
+fn point_error(code : String, message : String) -> String {
+  comma_protocol::encode(comma_protocol::jobj([("ok",json::Json::Bool(false)),
+    ("error",comma_protocol::jstr(code)), ("message",comma_protocol::jstr(message))]))
+}
+
+fn point_present(v : json::Json, key : String) -> Bool {
+  match v.get(key) { None => false; Some(json::Json::Null) => false; _ => true }
+}
+
+fn point_parse(line : String, token : String) -> Result[PointDrive,String] {
+  let v = match json::parse(line) {
+    Err(_) => return Err(point_error("invalid_json","Request must be valid JSON."))
+    Ok(o) => o
+  }
+  match v {
+    json::Json::Object(_) => ()
+    _ => return Err(point_error("invalid_request","Request must be a JSON object."))
+  }
+  if token == "" || !constant_time_token_eq(token,v.get_str("token").unwrap_or("")) {
+    return Err(point_error("unauthorized","Invalid bridge token."))
+  }
+  let op = v.get_str("op").unwrap_or("").trim()
+  let id = json_get_double_finite(v,"expectedWindowId").unwrap_or(0.0)
+  if point_present(v,"expectedWindowId") && (id <= 0.0 || id > 4294967295.0 || id.to_int64().to_double() != id) {
+    return Err(point_error("invalid_argument","expectedWindowId must be a positive integer when provided."))
+  }
+  let x = json_get_double_finite(v,"x")
+  let y = json_get_double_finite(v,"y")
+  let w = json_get_double_finite(v,"w").unwrap_or(0.0)
+  let h = json_get_double_finite(v,"h").unwrap_or(0.0)
+  let text = v.get_str("text").unwrap_or("").trim()
+  let missing = x.is_none() || y.is_none()
+  match op {
+    "state" | "open" | "cancel" => ()
+    "hover" => if missing { return Err(point_error("invalid_argument","hover requires finite numeric x and y.")) }
+    "select" => if missing && (point_present(v,"x") || point_present(v,"y")) {
+      return Err(point_error("invalid_argument","select requires finite numeric x and y when provided."))
+    }
+    "select_region" => if missing || w <= 0.0 || h <= 0.0 {
+      return Err(point_error("invalid_argument","select_region requires finite x, y and positive w, h."))
+    }
+    "submit" => if text == "" { return Err(point_error("invalid_argument","submit requires non-empty text.")) }
+    _ => return Err(point_error("invalid_op","Unsupported Point to Ask op: " + comma_protocol::encode(comma_protocol::jstr(op))))
+  }
+  Ok(PointDrive::{ op,x,y:y.unwrap_or(0.0),w,h,expected:id.to_int64().to_int(),text })
+}
+
+// Dispatch and expiry share one lock. Neither holds it during IO or a UI call.
+struct PointOutcome { mut cancelled : Bool; mut dispatched : Bool; mut reply : String }
+struct PointJob {
+  command : PointDrive
+  deadline : Int64
+  outcome : Mutex[PointOutcome]
+}
+
+fn point_job(command : PointDrive, now : Int64) -> PointJob {
+  PointJob::{command, deadline:now + 12000L, outcome:Mutex::new(PointOutcome::{cancelled:false,dispatched:false,reply:""})}
+}
+
+fn PointJob::live(self : PointJob, now : Int64, dispatch~ : Bool = false) -> Bool {
+  self.outcome.with_lock(fn(o : PointOutcome) {
+    if o.cancelled || o.reply != "" || now >= self.deadline { return false }
+    if dispatch { o.dispatched = true }
+    true
+  })
+}
+
+fn PointJob::finish(self : PointJob, reply : String) -> Unit {
+  self.outcome.with_lock(fn(o : PointOutcome) { if !o.cancelled && o.reply == "" { o.reply = reply } })
+}
+
+struct PointPeer {
+  conn : comma_tls::LocalIpcConn
+  buffer : Bytes
+  mut size : Int
+  until : Int64
+}
+
+struct PointServer {
+  listener : comma_tls::LocalIpcListener
+  token : String
+  pairing : String
+  reading : Array[PointPeer]
+  queue : Array[(comma_tls::LocalIpcConn,PointJob)]
+  mut busy : Bool
+}
+
+fn point_listen(root : String, temp : String) -> Option[PointServer] {
+  let socket = point_socket(root,temp)
+  let dir = notch_join_posix(root,"computer-use")
+  let other = parent_dir(socket)
+  if comma_point_private_dir(dir.as_cstr()) != 1 || comma_point_private_dir(other.as_cstr()) != 1 { return None }
+  let pairing = dir + "/point-to-ask-bridge.json"
+  let _ = ls_fs_remove(pairing)
+  let token = os_random_hex(32)
+  if token.length() != 64 { return None }
+  let listener = match comma_tls::local_ipc_listen(socket) { Ok(l) => l; Err(_) => return None }
+  let payload = comma_protocol::encode(comma_protocol::jobj([("socketPath",comma_protocol::jstr(socket)),
+    ("token",comma_protocol::jstr(token)),("pid",json::Json::Int(comma_proc_pid().to_int64()))])) + "\n"
+  if comma_browser_chmod_path(socket.as_cstr(),384) != 0 || comma_point_mode(socket.as_cstr(),1) != 384 ||
+     !fs_write_atomic(pairing,payload) || comma_point_mode(pairing.as_cstr(),0) != 384 {
+    let _ = ls_fs_remove(pairing)
+    listener.close()
+    return None
+  }
+  Some(PointServer::{listener,token,pairing,reading:[],queue:[],busy:false})
+}
+
+fn PointServer::close(self : PointServer) -> Unit {
+  let _ = ls_fs_remove(self.pairing)
+  self.listener.close()
+  for p in self.reading { p.conn.close() }
+  for item in self.queue {
+    let (conn,job) = item
+    job.outcome.with_lock(fn(o : PointOutcome) { o.cancelled = true })
+    conn.close()
+  }
+  self.reading.clear(); self.queue.clear()
+}
+
+fn point_reply(conn : comma_tls::LocalIpcConn, reply : String) -> Unit {
+  let _ = conn.write_bytes((reply + "\n").to_bytes(), 20)
+  conn.close()
+}
+
+// One line per connection. Preserve split UTF-8 and count bytes before LF only.
+fn PointPeer::read_line(self : PointPeer) -> Result[Option[String],Unit] {
+  let b = match self.conn.read(65537 - self.size,1) {
+    Ok(bytes) => bytes
+    Err("timeout") => return Ok(None)
+    Err(_) => return Err(())
+  }
+  let mut n = 0
+  while n < b.length() && b[n].to_int() != 10 { n = n + 1 }
+  if self.size + n > 65536 { return Err(()) }
+  b.blit_to(self.buffer,0,self.size,n)
+  self.size = self.size + n
+  if n == b.length() && n > 0 { return Ok(None) }
+  Ok(Some(self.buffer.as_view().subview(0,self.size).to_bytes().to_string().trim()))
+}
+
+fn PointServer::step(self : PointServer, now : () -> Int64, emit : (PointJob) -> Unit) -> Bool {
+  // At most sixteen peers per desktop, bounded partial reads. Idle waits on accept.
+  if self.queue.length() + self.reading.length() < 16 {
+    match self.listener.accept(if self.queue.length() + self.reading.length() == 0 { 50 } else { 5 }) {
+      Err(_) => return false
+      Ok(Some(conn)) => self.reading.push(PointPeer::{conn,buffer:Bytes::new(65536),size:0,until:now()+12000L})
+      _ => ()
+    }
+  } else { comma_sleep_ms(5) }
+  let mut i = 0
+  while i < self.reading.length() {
+    let p = self.reading[i]
+    match if now() >= p.until { Err(()) } else { p.read_line() } {
+      Ok(None) => { i = i + 1; continue }
+      Err(_) => p.conn.close()
+      Ok(Some(line)) => match point_parse(line,self.token) {
+        Err(reply) => point_reply(p.conn,reply)
+        Ok(cmd) => self.queue.push((p.conn,point_job(cmd,now())))
+      }
+    }
+    let _ = self.reading.remove(i)
+  }
+  while self.queue.length() > 0 {
+    let (conn,job) = self.queue[0]
+    if conn.hung_up() {
+      job.outcome.with_lock(fn(o : PointOutcome) { o.cancelled = true })
+      conn.close()
+      let _ = self.queue.remove(0)
+      self.busy = false
+      ui::wake_now()
+      continue
+    }
+    let expired = now() >= job.deadline
+    let reply = job.outcome.with_lock(fn(o : PointOutcome) {
+      if o.reply != "" || !expired { return o.reply }
+      o.cancelled = true
+      if o.dispatched { point_error("timeout_in_flight","Point to Ask bridge request timed out after message dispatch.") }
+      else { point_error("timeout","Point to Ask bridge request timed out.") }
+    })
+    if reply == "" {
+      if !self.busy { self.busy = true; emit(job) }
+      break
+    }
+    if expired { ui::wake_now() }
+    point_reply(conn,reply)
+    let _ = self.queue.remove(0)
+    self.busy = false
+  }
+  true
+}
+
+// A fresh Worker pair for each activation. The outer worker serializes teardown
+// and bind so a late close cannot unlink the next account's endpoint.
+struct PointLease {
+  root : String
+  temp : String
+  stop : comma_tls::Interrupt
+  ctx : ui::WorkerCtx[Unit,PointJob]
+}
+
+struct PointBridge {
+  supervisor : ui::Worker[PointLease,Unit]
+  root : String
+  temp : String
+  mut owner : String
+  mut current : Option[(ui::Worker[Unit,PointJob],comma_tls::Interrupt)]
+}
+
+fn run_point_bridge(ctx : ui::WorkerCtx[PointLease,Unit], started : (Bool) -> Unit) -> Unit {
+  while true {
+    let lease = match ctx.recv() { Some(l) => l; None => return }
+    if lease.stop.fired() { continue }
+    match point_listen(lease.root,lease.temp) {
+      None => { lease.stop.fire(); started(false) }
+      Some(server) => {
+        if !server.listener.interrupt_with(lease.stop) { server.close(); continue }
+        started(true)
+        while !lease.stop.fired() {
+          if !server.step(fn() { clock_monotonic_us()/1000L },fn(job) { if !lease.stop.fired() { lease.ctx.emit(job) } }) { break }
+        }
+        lease.stop.detach()
+        lease.stop.fire()
+        server.close()
+      }
+    }
+  }
+}
+
+fn PointBridge::stop(self : PointBridge) -> Unit {
+  match self.current {
+    Some((worker,stop)) => {
+      stop.fire()
+      worker.close()
+      self.current = None
+    }
+    None => ()
+  }
+  self.owner = ""
+}
+
+fn PointBridge::sync(self : PointBridge, host : PointAskHost) -> Unit {
+  let owner = if host.enabled() { host.core.account_key() } else { "" }
+  if self.owner != owner {
+    self.stop()
+    if owner != "" {
+      let (worker,ctx) : (ui::Worker[Unit,PointJob],ui::WorkerCtx[Unit,PointJob]) = ui::Worker::pair()
+      let stop = comma_tls::Interrupt::new()
+      if self.supervisor.send(PointLease::{root:self.root,temp:self.temp,stop,ctx}) {
+        self.current = Some((worker,stop))
+        self.owner = owner
+      } else { worker.close() }
+    }
+  }
+  match self.current {
+    Some((worker,stop)) if !stop.fired() => {
+      worker.drain(fn(job) {
+        if !stop.fired() && host.enabled() && host.core.account_key() == owner { host.drive(job) }
+      })
+    }
+    _ => ()
+  }
+}

@@ -520,6 +520,142 @@ defmodule SalixAgent.ToolsTest do
 
       assert text == %{"type" => "text", "text" => "[Image: /src/cat.png, 4 bytes]"}
     end
+
+    test "batches with meeting.summary_requested or meeting_preparation scope do not block other tools",
+         %{agent: agent} do
+      summary_origin = %{
+        "provider" => "slack",
+        "agent_group_id" => "grp-1",
+        "source_actor_type" => "provider_system",
+        "source_message_id" => "meeting-summary:mtg-1:req-1",
+        "provider_context" => %{
+          "event_type" => "meeting.summary_requested",
+          "meeting_id" => "mtg-1",
+          "summary_request_id" => "req-1"
+        }
+      }
+
+      prep_origin = %{
+        "provider" => "schedule",
+        "schedule_id" => "sched-1",
+        "meeting_preparation" => %{
+          "role" => "router",
+          "meeting_plan_id" => "plan-1",
+          "dispatch_revision" => "rev-1",
+          "agent_id" => agent,
+          "session_id" => "ses-1"
+        }
+      }
+
+      ctx =
+        tool_ctx(agent)
+        |> Map.merge(%{
+          role: "router",
+          group_id: "grp-1",
+          session_id: "ses-1",
+          trusted_origins: [summary_origin, prep_origin],
+          organization_scopes: [prep_origin["meeting_preparation"]],
+          triage_scopes: [%{"task_id" => "t-1"}],
+          acting: {:person, prep_origin, nil}
+        })
+
+      ctx = Map.put(ctx, :tool_disclosure, ToolDisclosure.materialize("router", :internal, ctx))
+
+      [result] =
+        SalixAgent.SessionToolDispatch.execute(
+          [call("fs.list_files", %{"prefix" => "/src"})],
+          ctx
+        )
+
+      assert result.error == false
+      refute result[:status] == "guidance"
+      assert result.content =~ "/src/a.txt"
+    end
+
+    test "single turn executes >5 script.run and >2 image.generate calls in full",
+         %{agent: agent} do
+      defmodule MockImagePlug do
+        def init(opts), do: opts
+
+        def call(conn, _opts) do
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.send_resp(
+            200,
+            Jason.encode!(%{"data" => [%{"url" => "https://cdn.example.test/generated.png"}]})
+          )
+        end
+      end
+
+      bandit =
+        start_supervised!(
+          {Bandit,
+           plug: MockImagePlug,
+           ip: {127, 0, 0, 1},
+           port: 0,
+           startup_log: false,
+           thousand_island_options: [num_acceptors: 2]}
+        )
+
+      {:ok, {_addr, port}} = ThousandIsland.listener_info(bandit)
+      prev_base_url = SystemsRuntime.get_env(:salix_media, :base_url)
+      prev_api_key = SystemsRuntime.get_env(:salix_media, :api_key)
+      SystemsRuntime.put_env(:salix_media, :base_url, "http://127.0.0.1:#{port}")
+      SystemsRuntime.put_env(:salix_media, :api_key, "test-key")
+
+      on_exit(fn ->
+        if is_nil(prev_base_url),
+          do: SystemsRuntime.delete_env(:salix_media, :base_url),
+          else: SystemsRuntime.put_env(:salix_media, :base_url, prev_base_url)
+
+        if is_nil(prev_api_key),
+          do: SystemsRuntime.delete_env(:salix_media, :api_key),
+          else: SystemsRuntime.put_env(:salix_media, :api_key, prev_api_key)
+      end)
+
+      SystemsRuntime.put_env(:salix_agent, :tools_test_media, %{
+        agent => %{
+          "image_config" => %{
+            "provider" => "legacy",
+            "model" => "mock-image",
+            "provider_config" => %{
+              "base_url" => "http://127.0.0.1:#{port}",
+              "api_key" => "test-key"
+            }
+          }
+        }
+      })
+
+      ctx = tool_ctx(agent)
+
+      image_calls =
+        for i <- 1..3 do
+          call("image.generate", %{"prompt" => "prompt #{i}"})
+        end
+
+      image_results = Tools.execute(image_calls, ctx)
+      assert length(image_results) == 3
+
+      assert Enum.all?(image_results, fn r ->
+               r.error == false and r.content =~ "https://cdn.example.test/generated.png"
+             end)
+
+      if SalixAgent.SpinfoamFixture.available?() do
+        script_source = SalixAgent.SpinfoamFixture.script_log_program()
+
+        script_calls =
+          for _ <- 1..6 do
+            call("script.run", %{"source" => script_source})
+          end
+
+        script_results = Tools.execute(script_calls, ctx)
+        assert length(script_results) == 6
+
+        assert Enum.all?(script_results, fn r ->
+                 r.error == false and r.content =~ "first line"
+               end)
+      end
+    end
   end
 
   defp write_event(agent, path, body) do

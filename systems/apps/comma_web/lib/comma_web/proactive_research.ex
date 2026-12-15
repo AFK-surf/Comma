@@ -21,6 +21,9 @@ defmodule CommaWeb.ProactiveResearch do
     * `github_file` — size-capped UTF-8 repository file read (workflow YAML or
       referenced release script) at a commit SHA or ref (`owner/repo@ref:path`
       or `owner/repo:path`).
+    * `slack_search` — bounded read-only Slack `search.messages` query via the
+      owner's managed Slack grant (`keywords` or `in:#channel keywords`),
+      returning newest matches with attachment text and immediate neighbors.
 
   Research is strictly read-only, enforces tight per-round and cumulative
   wall-clock and byte budgets, deduplicates repeated queries across rounds, and
@@ -29,24 +32,35 @@ defmodule CommaWeb.ProactiveResearch do
 
   require Logger
 
-  alias Comma.MemberSourceItems
+  alias Comma.{MemberSourceItems, Repo}
+  alias Comma.Data.RecommendationProfile
 
   alias CommaWeb.{
     ProactiveAttentionSource,
     ProactiveEvidence,
     ProactiveOwner,
     ProactiveTrust,
-    RecommendationOAuthSource
+    RecommendationMemberIdentity,
+    RecommendationMemberRead,
+    RecommendationOAuthSource,
+    SlackLocalMirror
   }
 
   alias SalixAgent.AgentWorkspace
   alias SalixAgent.Tools.Web
   alias SalixStore.{Blob, ProactiveKernel}
 
-  @sources ~w(memory pool web_search web_read github_workflow_runs github_run_jobs github_file)
+  @sources ~w(memory pool web_search web_read github_workflow_runs github_run_jobs github_file slack_search)
   @max_rounds 3
   @max_queries 3
   @max_query_chars 200
+  @max_slack_query_chars 140
+  @max_slack_neighbor_bytes 160
+  @slack_id_re ~r/^[CDGWU][A-Z0-9]{7,}$/
+  @slack_host_re ~r/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+slack\.com$/
+  @slack_permalink_path_re ~r|^/archives/([CDGW][A-Z0-9]+)/p(\d{10,})$|
+  @slack_in_channel_re ~r/(?:^|\s)in:#([^\s,.;:!?()\[\]{}"'`]+)/iu
+  @url_token_re ~r/https?:\/\/[^\s<>)\]]+/i
   @max_matches_per_query 3
   @max_snippet_bytes 650
   @max_github_file_snippet_bytes 3_200
@@ -183,6 +197,15 @@ defmodule CommaWeb.ProactiveResearch do
                 []
             end
 
+          source == "slack_search" ->
+            case parse_slack_search_query(query) do
+              {:ok, canonical} ->
+                [%{"source" => "slack_search", "query" => canonical}]
+
+              :error ->
+                []
+            end
+
           true ->
             [%{"source" => source, "query" => query}]
         end
@@ -257,6 +280,8 @@ defmodule CommaWeb.ProactiveResearch do
         do: read_runtime_station_docs(ctx.group_id, profile.user_id, workspace),
         else: {[], :skipped}
 
+    slack_grant = pin_slack_grant(workspace, profile)
+
     %{
       personal?: personal?,
       memory_docs: memory_docs,
@@ -268,7 +293,8 @@ defmodule CommaWeb.ProactiveResearch do
       station_docs_status: station_docs_status,
       memory_index: build_doc_index(memory_docs),
       local_memory_index: build_doc_index(local_memory_docs),
-      pool_index: build_doc_index(pool_docs ++ station_docs)
+      pool_index: build_doc_index(pool_docs ++ station_docs),
+      slack_grant: slack_grant
     }
   end
 
@@ -283,6 +309,11 @@ defmodule CommaWeb.ProactiveResearch do
         profile.sources || [],
         &(&1["kind"] == "managed_oauth" and &1["appId"] == "github" and &1["enabled"] != false)
       )
+
+    slack_grant =
+      if Map.has_key?(snap, :slack_grant),
+        do: snap.slack_grant,
+        else: pin_slack_grant(workspace, profile)
 
     build_env(
       snap.memory_docs,
@@ -323,13 +354,25 @@ defmodule CommaWeb.ProactiveResearch do
       end,
       github_file: fn query ->
         runtime_github_file(workspace, profile.user_id, github_source, query)
-      end
+      end,
+      slack_search: fn query ->
+        runtime_slack_search(workspace, profile, slack_grant, query, exclude_url)
+      end,
+      slack_search_telemetry: true
     )
   end
 
   @doc "Builds a deterministic replay lookup environment from a replay case map."
   def from_replay(kase, exclude_url \\ nil, opts \\ []) do
-    today = replay_today(kase, opts)
+    now_dt = replay_now(kase, opts)
+    today = replay_today(now_dt, opts)
+
+    now_unix =
+      if match?(%DateTime{}, now_dt),
+        do: DateTime.to_unix(now_dt, :microsecond) / 1_000_000,
+        else: nil
+
+    exclude_ref = parse_exclude_slack_ref(exclude_url)
 
     memory_docs =
       for %{"path" => path, "text" => text} <- kase["memory"] || [],
@@ -373,6 +416,10 @@ defmodule CommaWeb.ProactiveResearch do
     github_runs = List.wrap(kase["github_runs"])
     github_jobs = List.wrap(kase["github_jobs"])
     github_files = List.wrap(kase["github_files"])
+    slack_searches = List.wrap(kase["slack_search"])
+
+    {slack_corpus_docs, slack_corpus_index} =
+      prepare_replay_slack_corpus(kase, exclude_ref, now_unix)
 
     build_env(
       memory_docs,
@@ -386,25 +433,39 @@ defmodule CommaWeb.ProactiveResearch do
       end,
       github_workflow_runs: &replay_github_workflow_runs(github_runs, &1),
       github_run_jobs: &replay_github_run_jobs(github_jobs, &1),
-      github_file: &replay_github_file(github_files, &1)
+      github_file: &replay_github_file(github_files, &1),
+      slack_search:
+        &replay_slack_search(
+          slack_searches,
+          slack_corpus_docs,
+          slack_corpus_index,
+          &1,
+          exclude_ref,
+          now_unix
+        )
     )
   end
 
-  defp replay_today(kase, opts) do
+  defp replay_now(kase, opts) do
     case Keyword.get(opts, :now) do
       %DateTime{} = dt ->
-        DateTime.to_date(dt)
-
-      %Date{} = d ->
-        d
+        dt
 
       _ ->
         with iso when is_binary(iso) <- kase["now"],
              {:ok, dt, _offset} <- DateTime.from_iso8601(iso) do
-          DateTime.to_date(dt)
+          dt
         else
           _ -> nil
         end
+    end
+  end
+
+  defp replay_today(now_dt, opts) do
+    case Keyword.get(opts, :now) do
+      %DateTime{} = dt -> DateTime.to_date(dt)
+      %Date{} = d -> d
+      _ -> if match?(%DateTime{}, now_dt), do: DateTime.to_date(now_dt), else: nil
     end
   end
 
@@ -453,7 +514,9 @@ defmodule CommaWeb.ProactiveResearch do
       web_read: web_read_fun,
       github_workflow_runs: Keyword.get(opts, :github_workflow_runs, fn _ -> [] end),
       github_run_jobs: Keyword.get(opts, :github_run_jobs, fn _ -> [] end),
-      github_file: Keyword.get(opts, :github_file, fn _ -> [] end)
+      github_file: Keyword.get(opts, :github_file, fn _ -> [] end),
+      slack_search: Keyword.get(opts, :slack_search, fn _ -> [] end),
+      slack_search_telemetry: Keyword.get(opts, :slack_search_telemetry, false)
     }
   end
 
@@ -461,15 +524,23 @@ defmodule CommaWeb.ProactiveResearch do
   def run(queries, env, opts \\ []) when is_list(queries) and is_map(env) do
     normalized = normalize_queries(queries, opts)
     timeout_ms = Keyword.get(opts, :timeout_ms, @timeout_ms)
+    telemetry? = Map.get(env, :slack_search_telemetry) == true
 
     if normalized == [] do
       []
     else
+      run_started_ms = if telemetry?, do: SystemsClock.monotonic_time(:millisecond)
+
       normalized
       |> SystemsClock.async_stream(
         fn %{"source" => source, "query" => query} ->
-          matches = execute_one(env, source, query)
-          %{"source" => source, "query" => query, "matches" => matches}
+          {matches, telemetry} = execute_one(env, source, query)
+
+          {%{
+             "source" => source,
+             "query" => display_research_query(source, query),
+             "matches" => matches
+           }, telemetry}
         end,
         max_concurrency: @max_queries,
         timeout: SystemsClock.timeout(timeout_ms),
@@ -478,11 +549,21 @@ defmodule CommaWeb.ProactiveResearch do
       )
       |> Enum.zip(normalized)
       |> Enum.map(fn
-        {{:ok, result}, _query} ->
+        {{:ok, {result, telemetry}}, %{"source" => "slack_search"}} ->
+          if telemetry? and is_map(telemetry), do: log_slack_search_telemetry(telemetry)
           result
 
-        {{:exit, _reason}, %{"source" => source, "query" => query}} ->
-          %{"source" => source, "query" => query, "matches" => []}
+        {{:ok, {result, _telemetry}}, _query} ->
+          result
+
+        {{:exit, reason}, %{"source" => source, "query" => query}} ->
+          if source == "slack_search" and telemetry? do
+            outcome = if reason == :timeout, do: "timeout", else: "exception"
+            duration_ms = max(SystemsClock.monotonic_time(:millisecond) - run_started_ms, 0)
+            log_slack_search_telemetry(%{outcome: outcome, duration_ms: duration_ms})
+          end
+
+          %{"source" => source, "query" => display_research_query(source, query), "matches" => []}
       end)
       |> bound_findings(@max_total_bytes)
     end
@@ -490,19 +571,97 @@ defmodule CommaWeb.ProactiveResearch do
 
   defp execute_one(env, source, query) do
     key = String.to_existing_atom(source)
+    track? = source == "slack_search" and Map.get(env, :slack_search_telemetry) == true
+    started_ms = if track?, do: SystemsClock.monotonic_time(:millisecond)
 
-    case Map.get(env, key) do
-      fun when is_function(fun, 1) ->
-        case fun.(query) do
-          list when is_list(list) -> Enum.take(list, @max_matches_per_query)
-          _ -> []
-        end
+    try do
+      case Map.get(env, key) do
+        fun when is_function(fun, 1) ->
+          case fun.(query) do
+            {:slack_search_result, list, %{} = meta} when is_list(list) ->
+              kept = Enum.take(list, @max_matches_per_query)
 
+              telemetry =
+                if track? do
+                  if meta[:outcome] == "ok",
+                    do: Map.put(meta, :kept_matches, length(kept)),
+                    else: meta
+                end
+
+              {kept, telemetry}
+
+            list when is_list(list) ->
+              kept = Enum.take(list, @max_matches_per_query)
+
+              telemetry =
+                if track? do
+                  %{
+                    outcome: "ok",
+                    raw_matches: length(list),
+                    kept_matches: length(kept),
+                    duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+                  }
+                end
+
+              {kept, telemetry}
+
+            _ ->
+              telemetry =
+                if track?,
+                  do: %{
+                    outcome: "search_error",
+                    duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+                  }
+
+              {[], telemetry}
+          end
+
+        _ ->
+          telemetry =
+            if track?,
+              do: %{
+                outcome: "no_grant",
+                duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+              }
+
+          {[], telemetry}
+      end
+    rescue
       _ ->
-        []
+        telemetry =
+          if track?,
+            do: %{
+              outcome: "exception",
+              duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+            }
+
+        {[], telemetry}
+    catch
+      _, _ ->
+        telemetry =
+          if track?,
+            do: %{
+              outcome: "exception",
+              duration_ms: max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+            }
+
+        {[], telemetry}
     end
-  rescue
-    _ -> []
+  end
+
+  defp log_slack_search_telemetry(%{
+         outcome: "ok",
+         raw_matches: raw,
+         kept_matches: kept,
+         duration_ms: duration_ms
+       }) do
+    Logger.info(
+      "proactive_research_slack_search outcome=ok raw_matches=#{raw} kept_matches=#{kept} duration_ms=#{duration_ms}"
+    )
+  end
+
+  defp log_slack_search_telemetry(%{outcome: outcome, duration_ms: duration_ms}) do
+    Logger.info("proactive_research_slack_search outcome=#{outcome} duration_ms=#{duration_ms}")
   end
 
   defp read_runtime_memory_docs(agent, today) do
@@ -867,6 +1026,883 @@ defmodule CommaWeb.ProactiveResearch do
     end
   end
 
+  defp select_enabled_slack_source(sources) when is_list(sources) do
+    Enum.find(sources, fn source ->
+      is_map(source) and source["enabled"] == true and source["kind"] == "managed_oauth" and
+        source["appId"] == "slack" and is_binary(source["connectionId"]) and
+        source["connectionId"] != ""
+    end)
+  end
+
+  defp select_enabled_slack_source(_sources), do: nil
+
+  defp pin_slack_grant(workspace, %RecommendationProfile{} = profile) do
+    with %{} = source <- select_enabled_slack_source(profile.sources),
+         {:ok, identity} <-
+           RecommendationMemberIdentity.resolve(workspace, profile.user_id, source) do
+      %{source: source, connection_id: source["connectionId"], identity: identity}
+    else
+      _ -> nil
+    end
+  end
+
+  defp pin_slack_grant(_workspace, _profile), do: nil
+
+  defp current_authorized_slack_source(%RecommendationProfile{id: id, user_id: user_id}, conn_id)
+       when not is_nil(id) and is_binary(conn_id) and conn_id != "" do
+    case Repo.get(RecommendationProfile, id) do
+      %RecommendationProfile{user_id: ^user_id, sources: sources} when is_list(sources) ->
+        case Enum.find(sources, fn source ->
+               is_map(source) and source["enabled"] == true and source["kind"] == "managed_oauth" and
+                 source["appId"] == "slack" and source["connectionId"] == conn_id
+             end) do
+          %{} = source -> {:ok, source}
+          nil -> {:error, :slack_source_disabled}
+        end
+
+      _ ->
+        {:error, :profile_missing}
+    end
+  end
+
+  defp current_authorized_slack_source(_profile, _conn_id), do: {:error, :slack_source_disabled}
+
+  defp runtime_slack_search(_workspace, _profile, nil, _query, _exclude_url) do
+    {:slack_search_result, [], %{outcome: "no_grant", duration_ms: 0}}
+  end
+
+  defp runtime_slack_search(
+         workspace,
+         %RecommendationProfile{} = profile,
+         %{connection_id: conn_id, identity: pinned_identity},
+         query,
+         exclude_url
+       ) do
+    started_ms = SystemsClock.monotonic_time(:millisecond)
+
+    with {:query, {:ok, canonical}} <- {:query, parse_slack_search_query(query)},
+         {:pre_auth, {:ok, live_source}} <-
+           {:pre_auth, current_authorized_slack_source(profile, conn_id)},
+         {:search, {:ok, matches, workspace_id}} <-
+           {:search,
+            RecommendationOAuthSource.slack_search(
+              workspace,
+              profile.user_id,
+              live_source,
+              canonical,
+              RecommendationMemberRead.deadline(),
+              expected_subject: pinned_identity
+            )},
+         {:post_auth, {:ok, post_source}} <-
+           {:post_auth, current_authorized_slack_source(profile, conn_id)},
+         {:post_id, {:ok, ^pinned_identity}} <-
+           {:post_id,
+            RecommendationMemberIdentity.resolve(workspace, profile.user_id, post_source)} do
+      exclude_ref = parse_exclude_slack_ref(exclude_url)
+
+      formatted =
+        format_slack_matches(
+          matches,
+          workspace_id,
+          exclude_ref,
+          provider_user_id: pinned_identity["provider_user_id"]
+        )
+
+      raw_count = length(matches)
+      duration_ms = max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+
+      {:slack_search_result, formatted,
+       %{
+         outcome: "ok",
+         raw_matches: raw_count,
+         kept_matches: length(formatted),
+         duration_ms: duration_ms
+       }}
+    else
+      {stage, _reason} ->
+        outcome =
+          case stage do
+            :query -> "invalid_query"
+            :pre_auth -> "source_disabled"
+            :search -> "search_error"
+            :post_auth -> "revoked_mid_request"
+            :post_id -> "rebound_mid_request"
+          end
+
+        duration_ms = max(SystemsClock.monotonic_time(:millisecond) - started_ms, 0)
+        {:slack_search_result, [], %{outcome: outcome, duration_ms: duration_ms}}
+    end
+  end
+
+  defp runtime_slack_search(_workspace, _profile, _grant, _query, _exclude_url) do
+    {:slack_search_result, [], %{outcome: "no_grant", duration_ms: 0}}
+  end
+
+  defp prepare_replay_slack_corpus(kase, exclude_ref, now_unix) when is_map(kase) do
+    slack_section = if is_map(kase["slack"]), do: kase["slack"], else: %{}
+
+    docs =
+      for search <- List.wrap(slack_section["search"]),
+          is_map(search),
+          match <- List.wrap(search["matches"]),
+          is_map(match),
+          within_replay_now?(match, now_unix),
+          not excluded_slack_match?(match, exclude_ref) do
+        combined =
+          [
+            safe_slack_match_body(match, nil, nil),
+            safe_slack_neighbor_text(match, "previous", nil, nil, exclude_ref, now_unix),
+            safe_slack_neighbor_text(match, "next", nil, nil, exclude_ref, now_unix)
+          ]
+          |> Enum.reject(&(&1 == ""))
+          |> Enum.join("\n")
+
+        %{
+          "text" => combined,
+          "match" => match,
+          "channel_down" => slack_channel_name_down(match),
+          "ts_float" => slack_item_unix(match) || 0.0
+        }
+      end
+
+    {docs, build_doc_index(docs)}
+  end
+
+  defp prepare_replay_slack_corpus(_kase, _exclude_ref, _now_unix),
+    do: {[], build_doc_index([])}
+
+  defp replay_slack_search(
+         recorded_searches,
+         corpus_docs,
+         corpus_index,
+         query,
+         exclude_ref,
+         now_unix
+       ) do
+    with {:ok, canonical} <- parse_slack_search_query(query) do
+      query_down = String.downcase(canonical)
+      query_tokens = tokens(canonical)
+      {channel_filters, remainder} = parse_slack_channel_filters(canonical)
+
+      {any_hit?, recorded_matches} =
+        Enum.reduce(recorded_searches, {false, []}, fn entry, {hit_acc, acc} ->
+          if is_map(entry) and recorded_slack_entry_hit?(entry, query_down, query_tokens) do
+            raw_list =
+              cond do
+                is_list(entry["matches"]) -> entry["matches"]
+                is_list(entry["results"]) -> entry["results"]
+                true -> []
+              end
+
+            {true, acc ++ raw_list}
+          else
+            {hit_acc, acc}
+          end
+        end)
+
+      results =
+        if any_hit? do
+          recorded_matches
+          |> Enum.filter(&is_map/1)
+          |> Enum.filter(&within_replay_now?(&1, now_unix))
+          |> Enum.reject(&excluded_slack_match?(&1, exclude_ref))
+          |> filter_slack_channel_matches(channel_filters)
+          |> Enum.sort_by(&(slack_item_unix(&1) || 0.0), :desc)
+        else
+          search_replay_slack_corpus(corpus_docs, corpus_index, channel_filters, remainder)
+        end
+
+      format_slack_matches(results, nil, exclude_ref, now_unix: now_unix)
+    else
+      _ -> []
+    end
+  end
+
+  defp recorded_slack_entry_hit?(entry, query_down, query_tokens) do
+    triggers =
+      case entry["match"] do
+        list when is_list(list) -> list
+        s when is_binary(s) -> [s]
+        _ -> []
+      end
+
+    Enum.any?(triggers, fn
+      trigger when is_binary(trigger) ->
+        t = String.downcase(String.trim(trigger))
+        t != "" and (String.contains?(query_down, t) or t in query_tokens)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp parse_slack_channel_filters(query) do
+    filters =
+      @slack_in_channel_re
+      |> Regex.scan(query, capture: :all_but_first)
+      |> List.flatten()
+      |> Enum.map(&String.downcase/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+
+    remainder =
+      query
+      |> String.replace(@slack_in_channel_re, " ")
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+      |> String.replace(~r/^[,.;:!?()\[\]{}"'`\s]+|[,.;:!?()\[\]{}"'`\s]+$/u, "")
+      |> String.trim()
+
+    {filters, remainder}
+  end
+
+  defp filter_slack_channel_matches(matches, []), do: matches
+
+  defp filter_slack_channel_matches(matches, channel_filters) do
+    Enum.filter(matches, fn match ->
+      slack_channel_name_down(match) in channel_filters
+    end)
+  end
+
+  defp search_replay_slack_corpus([], _corpus_index, _channel_filters, _remainder), do: []
+
+  defp search_replay_slack_corpus(corpus_docs, corpus_index, channel_filters, remainder) do
+    scoped =
+      if channel_filters == [] do
+        corpus_docs
+      else
+        Enum.filter(corpus_docs, &(&1["channel_down"] in channel_filters))
+      end
+
+    matched =
+      if remainder == "" do
+        scoped
+      else
+        search_opts = if channel_filters == [], do: [doc_index: corpus_index], else: []
+        search_documents(scoped, remainder, max(length(scoped), 1), search_opts)
+      end
+
+    matched
+    |> Enum.sort_by(& &1["ts_float"], :desc)
+    |> Enum.map(& &1["match"])
+    |> Enum.uniq_by(&slack_dedup_key/1)
+  end
+
+  defp format_slack_matches(matches, workspace_id, exclude_ref, opts) when is_list(matches) do
+    provider_user_id = Keyword.get(opts, :provider_user_id)
+    now_unix = Keyword.get(opts, :now_unix)
+
+    matches
+    |> Enum.filter(&is_map/1)
+    |> Enum.filter(&within_replay_now?(&1, now_unix))
+    |> Enum.reject(&excluded_slack_match?(&1, exclude_ref))
+    |> Enum.uniq_by(&slack_dedup_key/1)
+    |> Enum.flat_map(
+      &safe_format_slack_match(&1, workspace_id, provider_user_id, exclude_ref, now_unix)
+    )
+    |> Enum.take(@max_matches_per_query)
+  end
+
+  defp format_slack_matches(_other, _workspace_id, _exclude_ref, _opts), do: []
+
+  defp safe_format_slack_match(match, workspace_id, provider_user_id, exclude_ref, now_unix) do
+    format_slack_match(match, workspace_id, provider_user_id, exclude_ref, now_unix)
+  rescue
+    _ -> []
+  end
+
+  defp format_slack_match(match, workspace_id, provider_user_id, exclude_ref, now_unix) do
+    body =
+      match
+      |> slack_match_body(workspace_id, provider_user_id)
+      |> slice_utf8(@max_snippet_bytes)
+
+    context =
+      format_slack_neighbors(match, workspace_id, provider_user_id, exclude_ref, now_unix)
+
+    if body == "" and context == [] do
+      []
+    else
+      url =
+        case verified_slack_permalink(match["permalink"] || match["url"]) do
+          {:ok, %{url: verified}} -> verified
+          :error -> nil
+        end
+
+      [
+        %{
+          "channel" => slack_channel_label(match),
+          "author" => slack_author_label(match, workspace_id),
+          "at" => slack_ts_to_iso(match["ts"] || match["at"]),
+          "url" => url,
+          "text" => body,
+          "context" => context
+        }
+        |> Enum.reject(fn {_k, v} -> v in [nil, "", []] end)
+        |> Map.new()
+      ]
+    end
+  end
+
+  defp slack_channel_map(match) when is_map(match) do
+    if is_map(match["channel"]), do: match["channel"], else: %{}
+  end
+
+  defp slack_channel_map(_match), do: %{}
+
+  defp slack_channel_name_down(match) do
+    case slack_channel_map(match)["name"] do
+      name when is_binary(name) -> String.downcase(String.trim(name))
+      _ -> ""
+    end
+  end
+
+  defp slack_channel_label(match) do
+    channel = slack_channel_map(match)
+    channel_id = channel["id"]
+    raw_name = channel["name"]
+
+    cond do
+      channel["is_im"] == true ->
+        "DM"
+
+      channel["is_mpim"] == true ->
+        "group-dm"
+
+      SlackLocalMirror.valid_channel_name?(channel_id, raw_name) ->
+        "#" <> String.trim(raw_name)
+
+      true ->
+        nil
+    end
+  end
+
+  defp slack_author_label(match, workspace_id) when is_map(match) do
+    raw =
+      case match["username"] || match["author"] do
+        name when is_binary(name) -> valid_slack_display_label(name)
+        _ -> nil
+      end
+
+    raw ||
+      case SlackLocalMirror.cached_user_name(workspace_id, match["user"]) do
+        {:ok, name} -> valid_slack_display_label(name)
+        :miss -> nil
+      end
+  end
+
+  defp slack_author_label(_match, _workspace_id), do: nil
+
+  defp valid_slack_display_label(name) when is_binary(name) do
+    trimmed = String.trim(name)
+
+    if trimmed == "" or slack_raw_id?(trimmed) do
+      nil
+    else
+      cleaned =
+        trimmed
+        |> scrub_raw_slack_ids_outside_urls()
+        |> String.replace(~r/\s+/u, " ")
+        |> String.trim()
+
+      if cleaned in ["", "@teammate", "#channel"], do: nil, else: cleaned
+    end
+  end
+
+  defp valid_slack_display_label(_name), do: nil
+
+  defp display_research_query("slack_search", query) when is_binary(query) do
+    scrub_raw_slack_ids_outside_urls(query)
+  end
+
+  defp display_research_query(_source, query), do: query
+
+  defp slack_raw_id?(value) when is_binary(value) do
+    stripped = value |> String.trim() |> String.trim_leading("#") |> String.trim_leading("@")
+    Regex.match?(@slack_id_re, stripped) or Regex.match?(~r/^[CDGWU]\d[A-Z0-9]{5,}$/, stripped)
+  end
+
+  defp slack_raw_id?(_other), do: false
+
+  defp safe_slack_match_body(match, workspace_id, provider_user_id) do
+    slack_match_body(match, workspace_id, provider_user_id)
+  rescue
+    _ -> ""
+  end
+
+  defp slack_match_body(match, workspace_id, provider_user_id) do
+    main = clean_slack_text(match["text"], workspace_id, provider_user_id)
+
+    attachments =
+      extract_slack_attachment_texts(match["attachments"], workspace_id, provider_user_id)
+
+    blocks = extract_slack_block_texts(match["blocks"], workspace_id, provider_user_id)
+
+    ([main] ++ attachments ++ blocks)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.uniq()
+    |> Enum.join("\n")
+  end
+
+  defp extract_slack_attachment_texts(attachments, workspace_id, provider_user_id)
+       when is_list(attachments) do
+    attachments
+    |> Enum.filter(&is_map/1)
+    |> Enum.take(4)
+    |> Enum.flat_map(fn att ->
+      fields =
+        att["fields"]
+        |> List.wrap()
+        |> Enum.filter(&is_map/1)
+        |> Enum.take(6)
+        |> Enum.map(fn field ->
+          t = clean_slack_text(field["title"], workspace_id, provider_user_id)
+          v = clean_slack_text(field["value"], workspace_id, provider_user_id)
+
+          cond do
+            t != "" and v != "" -> "#{t}: #{v}"
+            v != "" -> v
+            true -> t
+          end
+        end)
+
+      primary =
+        [att["pretext"], att["title"], att["text"]]
+        |> Enum.map(&clean_slack_text(&1, workspace_id, provider_user_id))
+        |> Kernel.++(fields)
+        |> Enum.reject(&(&1 == ""))
+
+      if primary != [] do
+        primary
+      else
+        case clean_slack_text(att["fallback"], workspace_id, provider_user_id) do
+          "" -> []
+          fb -> [fb]
+        end
+      end
+    end)
+  end
+
+  defp extract_slack_attachment_texts(_other, _workspace_id, _provider_user_id), do: []
+
+  defp extract_slack_block_texts(blocks, workspace_id, provider_user_id) when is_list(blocks) do
+    blocks
+    |> Enum.filter(&is_map/1)
+    |> Enum.take(8)
+    |> Enum.flat_map(fn block ->
+      direct =
+        case block["text"] do
+          %{"text" => t} when is_binary(t) ->
+            [clean_slack_text(t, workspace_id, provider_user_id)]
+
+          t when is_binary(t) ->
+            [clean_slack_text(t, workspace_id, provider_user_id)]
+
+          _ ->
+            []
+        end
+
+      fields =
+        block["fields"]
+        |> List.wrap()
+        |> Enum.filter(&is_map/1)
+        |> Enum.take(6)
+        |> Enum.map(fn field ->
+          clean_slack_text(field["text"], workspace_id, provider_user_id)
+        end)
+
+      elements =
+        block["elements"]
+        |> List.wrap()
+        |> Enum.filter(&is_map/1)
+        |> Enum.take(6)
+        |> Enum.flat_map(&extract_slack_element_texts(&1, workspace_id, provider_user_id))
+
+      (direct ++ fields ++ elements) |> Enum.reject(&(&1 == ""))
+    end)
+  end
+
+  defp extract_slack_block_texts(_other, _workspace_id, _provider_user_id), do: []
+
+  defp extract_slack_element_texts(%{"text" => t}, workspace_id, provider_user_id)
+       when is_binary(t) do
+    case clean_slack_text(t, workspace_id, provider_user_id) do
+      "" -> []
+      clean -> [clean]
+    end
+  end
+
+  defp extract_slack_element_texts(%{"text" => %{"text" => t}}, workspace_id, provider_user_id)
+       when is_binary(t) do
+    case clean_slack_text(t, workspace_id, provider_user_id) do
+      "" -> []
+      clean -> [clean]
+    end
+  end
+
+  defp extract_slack_element_texts(%{"elements" => nested}, workspace_id, provider_user_id)
+       when is_list(nested) do
+    nested
+    |> Enum.filter(&is_map/1)
+    |> Enum.take(12)
+    |> Enum.flat_map(fn
+      %{"text" => t} when is_binary(t) -> [t]
+      _ -> []
+    end)
+    |> Enum.join("")
+    |> clean_slack_text(workspace_id, provider_user_id)
+    |> case do
+      "" -> []
+      clean -> [clean]
+    end
+  end
+
+  defp extract_slack_element_texts(_other, _workspace_id, _provider_user_id), do: []
+
+  defp format_slack_neighbors(match, workspace_id, provider_user_id, exclude_ref, now_unix) do
+    parent_channel_id = slack_match_channel_id(match)
+
+    for {key, tag} <- [{"previous", "prev"}, {"next", "next"}],
+        %{} = neighbor <- [match[key]],
+        within_replay_now?(neighbor, now_unix),
+        not excluded_slack_match?(neighbor, exclude_ref, parent_channel_id),
+        text = slack_neighbor_text(neighbor, workspace_id, provider_user_id),
+        text != "" do
+      author = slack_author_label(neighbor, workspace_id)
+      prefix = if is_binary(author), do: "[#{tag}] #{author}: ", else: "[#{tag}] "
+      slice_utf8(prefix <> text, @max_slack_neighbor_bytes)
+    end
+  end
+
+  defp safe_slack_neighbor_text(match, key, workspace_id, provider_user_id, exclude_ref, now_unix) do
+    parent_channel_id = slack_match_channel_id(match)
+
+    case match[key] do
+      %{} = neighbor ->
+        if within_replay_now?(neighbor, now_unix) and
+             not excluded_slack_match?(neighbor, exclude_ref, parent_channel_id) do
+          slack_neighbor_text(neighbor, workspace_id, provider_user_id)
+        else
+          ""
+        end
+
+      _ ->
+        ""
+    end
+  rescue
+    _ -> ""
+  end
+
+  defp slack_neighbor_text(%{} = neighbor, workspace_id, provider_user_id) do
+    slack_match_body(neighbor, workspace_id, provider_user_id)
+  end
+
+  defp clean_slack_text(text, workspace_id, provider_user_id) when is_binary(text) do
+    text
+    |> then(fn s ->
+      Regex.replace(~r/<#([CDGW][A-Z0-9]+)\|([^>]+)>/, s, fn _, ch_id, label ->
+        clean_channel_mention(ch_id, label, workspace_id, provider_user_id)
+      end)
+    end)
+    |> then(fn s ->
+      Regex.replace(~r/<#([CDGW][A-Z0-9]+)>/, s, fn _, ch_id ->
+        clean_channel_mention(ch_id, nil, workspace_id, provider_user_id)
+      end)
+    end)
+    |> then(fn s ->
+      Regex.replace(~r/<@([UW][A-Z0-9]+)\|([^>]+)>/, s, fn _, uid, label ->
+        clean_user_mention(uid, label, workspace_id)
+      end)
+    end)
+    |> then(fn s ->
+      Regex.replace(~r/<@([UW][A-Z0-9]+)>/, s, fn _, uid ->
+        clean_user_mention(uid, nil, workspace_id)
+      end)
+    end)
+    |> then(fn s ->
+      Regex.replace(~r/<!(?:here|channel|everyone)(?:\|[^>]+)?>/, s, fn
+        "<!here" <> _ -> "@here"
+        "<!channel" <> _ -> "@channel"
+        _ -> "@everyone"
+      end)
+    end)
+    |> then(fn s ->
+      Regex.replace(~r/<!subteam\^[A-Z0-9]+\|([^>]+)>/, s, fn _, label ->
+        case valid_slack_display_label(label) do
+          nil -> "@group"
+          clean -> clean
+        end
+      end)
+    end)
+    |> then(&Regex.replace(~r/<!subteam\^[A-Z0-9]+>/, &1, "@group"))
+    |> then(fn s ->
+      Regex.replace(~r/<(https?:\/\/[^|>]+)\|([^>]+)>/, s, fn _, url, label ->
+        if String.trim(label) == String.trim(url), do: url, else: "#{label} (#{url})"
+      end)
+    end)
+    |> then(&Regex.replace(~r/<(https?:\/\/[^>]+)>/, &1, "\\1"))
+    |> scrub_raw_slack_ids_outside_urls()
+    |> String.replace(~r/[ \t]+/u, " ")
+    |> String.replace(~r/\n{3,}/u, "\n\n")
+    |> String.trim()
+  end
+
+  defp clean_slack_text(_other, _workspace_id, _provider_user_id), do: ""
+
+  defp clean_channel_mention(channel_id, label, workspace_id, provider_user_id) do
+    cond do
+      is_binary(label) and SlackLocalMirror.valid_channel_name?(channel_id, label) and
+          not slack_raw_id?(label) ->
+        "#" <> String.trim_leading(String.trim(label), "#")
+
+      true ->
+        case SlackLocalMirror.cached_channel_name(workspace_id, provider_user_id, channel_id) do
+          {:ok, name} when is_binary(name) ->
+            if SlackLocalMirror.valid_channel_name?(channel_id, name) and not slack_raw_id?(name),
+              do: "#" <> String.trim(name),
+              else: "#channel"
+
+          _ ->
+            "#channel"
+        end
+    end
+  end
+
+  defp clean_user_mention(user_id, label, workspace_id) do
+    case valid_slack_display_label(label) do
+      clean when is_binary(clean) ->
+        "@" <> String.trim_leading(clean, "@")
+
+      nil ->
+        case SlackLocalMirror.cached_user_name(workspace_id, user_id) do
+          {:ok, name} when is_binary(name) ->
+            case valid_slack_display_label(name) do
+              nil -> "@teammate"
+              clean -> "@" <> String.trim_leading(clean, "@")
+            end
+
+          _ ->
+            "@teammate"
+        end
+    end
+  end
+
+  defp scrub_raw_slack_ids_outside_urls(text) when is_binary(text) do
+    @url_token_re
+    |> Regex.split(text, include_captures: true)
+    |> Enum.map_join("", fn segment ->
+      if Regex.match?(@url_token_re, segment) do
+        segment
+      else
+        segment
+        |> String.replace(~r/#[CDGW][A-Z0-9]{6,}\b/, "#channel")
+        |> String.replace(~r/@[UW][A-Z0-9]{6,}\b/, "@teammate")
+        |> String.replace(
+          ~r/(?<![A-Za-z0-9_\/-])(?=[CDGW][A-Z0-9]{7,}\b)(?=[A-Z0-9]*\d)[CDGW][A-Z0-9]{7,}\b/,
+          "#channel"
+        )
+        |> String.replace(
+          ~r/(?<![A-Za-z0-9_\/-])(?=[UW][A-Z0-9]{7,}\b)(?=[A-Z0-9]*\d)[UW][A-Z0-9]{7,}\b/,
+          "@teammate"
+        )
+      end
+    end)
+  end
+
+  defp slack_ts_to_iso(ts) when is_binary(ts) do
+    case parse_slack_timestamp_unix(ts) do
+      nil ->
+        nil
+
+      secs ->
+        trimmed = String.trim(ts)
+
+        case DateTime.from_iso8601(trimmed) do
+          {:ok, _dt, _offset} ->
+            trimmed
+
+          _ ->
+            case DateTime.from_unix(trunc(secs), :second) do
+              {:ok, dt} -> DateTime.to_iso8601(dt)
+              {:error, _} -> nil
+            end
+        end
+    end
+  end
+
+  defp slack_ts_to_iso(_other), do: nil
+
+  defp within_replay_now?(_item, nil), do: true
+
+  defp within_replay_now?(item, now_unix) when is_map(item) and is_number(now_unix) do
+    case slack_item_unix(item) do
+      nil -> true
+      secs -> secs <= now_unix
+    end
+  end
+
+  defp within_replay_now?(_item, _now_unix), do: true
+
+  defp slack_item_unix(item) when is_map(item) do
+    parse_slack_timestamp_unix(item["ts"]) || parse_slack_timestamp_unix(item["at"])
+  end
+
+  defp slack_item_unix(_item), do: nil
+
+  defp parse_slack_timestamp_unix(value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    if trimmed == "" do
+      nil
+    else
+      case DateTime.from_iso8601(trimmed) do
+        {:ok, dt, _offset} ->
+          DateTime.to_unix(dt, :microsecond) / 1_000_000
+
+        _ ->
+          case Float.parse(trimmed) do
+            {secs, ""} when secs > 0 -> secs
+            _ -> nil
+          end
+      end
+    end
+  end
+
+  defp parse_slack_timestamp_unix(_value), do: nil
+
+  defp verified_slack_permalink(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    if trimmed == "" or Regex.match?(~r/[\s\x00-\x1F\x7F]/u, trimmed) do
+      :error
+    else
+      uri = URI.parse(trimmed)
+      host = if is_binary(uri.host), do: String.downcase(uri.host), else: ""
+
+      with "https" <- uri.scheme,
+           nil <- uri.userinfo,
+           true <- uri.port in [nil, 443],
+           true <- Regex.match?(@slack_host_re, host),
+           path when is_binary(path) <- uri.path,
+           [_, channel_id, digits] <- Regex.run(@slack_permalink_path_re, path),
+           ts_key when not is_nil(ts_key) <- slack_permalink_digits_to_ts_key(digits) do
+        {:ok, %{url: trimmed, channel_id: channel_id, ts_key: ts_key}}
+      else
+        _ -> :error
+      end
+    end
+  end
+
+  defp verified_slack_permalink(_other), do: :error
+
+  defp slack_permalink_digits_to_ts_key(digits)
+       when is_binary(digits) and byte_size(digits) >= 10 do
+    sec = String.slice(digits, 0, 10)
+    frac = digits |> String.slice(10..-1//1) |> String.pad_trailing(6, "0") |> String.slice(0, 6)
+    {sec, frac}
+  end
+
+  defp slack_permalink_digits_to_ts_key(_other), do: nil
+
+  defp slack_ts_key(ts) when is_binary(ts) do
+    case String.split(String.trim(ts), ".", parts: 2) do
+      [sec] ->
+        if Regex.match?(~r/^\d{10}$/, sec), do: {sec, "000000"}, else: nil
+
+      [sec, frac] ->
+        if Regex.match?(~r/^\d{10}$/, sec) and Regex.match?(~r/^\d{1,6}$/, frac),
+          do: {sec, String.pad_trailing(frac, 6, "0")},
+          else: nil
+
+      _ ->
+        nil
+    end
+  end
+
+  defp slack_ts_key(_other), do: nil
+
+  defp parse_exclude_slack_ref(url) when is_binary(url) do
+    trimmed = String.trim(url)
+
+    identity =
+      case verified_slack_permalink(trimmed) do
+        {:ok, %{channel_id: ch, ts_key: ts_key}} -> {ch, ts_key}
+        :error -> nil
+      end
+
+    %{raw: trimmed, identity: identity}
+  end
+
+  defp parse_exclude_slack_ref(_other), do: %{raw: nil, identity: nil}
+
+  defp slack_match_channel_id(match) when is_map(match) do
+    channel_id =
+      case slack_channel_map(match)["id"] do
+        id when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
+    channel_id ||
+      case verified_slack_permalink(match["permalink"] || match["url"]) do
+        {:ok, %{channel_id: ch}} -> ch
+        :error -> nil
+      end
+  end
+
+  defp slack_match_channel_id(_other), do: nil
+
+  defp slack_message_identity(item, fallback_channel_id \\ nil)
+
+  defp slack_message_identity(item, fallback_channel_id) when is_map(item) do
+    case verified_slack_permalink(item["permalink"] || item["url"]) do
+      {:ok, %{channel_id: ch, ts_key: ts_key}} ->
+        {ch, ts_key}
+
+      :error ->
+        ch =
+          case slack_channel_map(item)["id"] do
+            id when is_binary(id) and id != "" -> id
+            _ -> fallback_channel_id
+          end
+
+        ts_key = slack_ts_key(item["ts"])
+        if is_binary(ch) and ch != "" and not is_nil(ts_key), do: {ch, ts_key}, else: nil
+    end
+  end
+
+  defp slack_message_identity(_item, _fallback_channel_id), do: nil
+
+  defp excluded_slack_match?(item, exclude_ref, fallback_channel_id \\ nil)
+
+  defp excluded_slack_match?(item, %{raw: raw, identity: exclude_identity}, fallback_channel_id)
+       when is_map(item) do
+    raw_match? =
+      is_binary(raw) and raw != "" and
+        ((is_binary(item["permalink"]) and String.trim(item["permalink"]) == raw) or
+           (is_binary(item["url"]) and String.trim(item["url"]) == raw))
+
+    id_match? =
+      not is_nil(exclude_identity) and
+        slack_message_identity(item, fallback_channel_id) == exclude_identity
+
+    raw_match? or id_match?
+  end
+
+  defp excluded_slack_match?(_item, _exclude_ref, _fallback_channel_id), do: false
+
+  defp slack_dedup_key(item) when is_map(item) do
+    case slack_message_identity(item) do
+      nil ->
+        case verified_slack_permalink(item["permalink"] || item["url"]) do
+          {:ok, %{url: verified}} -> {:url, verified}
+          :error -> {:fallback, slack_channel_map(item)["id"], item["ts"], item["text"]}
+        end
+
+      identity ->
+        {:slack, identity}
+    end
+  end
+
   defp replay_github_workflow_runs(recorded, query) do
     with {:ok, _canonical, {owner, repo, workflow}} <- parse_github_workflow_runs_query(query) do
       repo_down = String.downcase("#{owner}/#{repo}")
@@ -1106,6 +2142,21 @@ defmodule CommaWeb.ProactiveResearch do
   end
 
   def parse_github_file_query(_), do: :error
+
+  @doc false
+  def parse_slack_search_query(query) when is_binary(query) do
+    clean =
+      query
+      |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+      |> String.slice(0, @max_slack_query_chars)
+      |> String.trim()
+
+    if clean != "", do: {:ok, clean}, else: :error
+  end
+
+  def parse_slack_search_query(_), do: :error
 
   # ---------------------------------------------------------------------------
   # Structural anchor matching for automatic `local_context/2`

@@ -1501,7 +1501,10 @@ pub fn inline_task_node(parent : view::View, t : comma_app_state::TaskItem, on_b
     .padding(view::Live::Is((comma_tokens::space_xs, 1.0, comma_tokens::space_md, 1.0)))
     .margin(view::Live::Is((comma_tokens::space_xxs, 0.0, comma_tokens::space_xxs, 0.0)))
     .radius(view::Live::Is(comma_tokens::radius_sm))
-    .ground(view::Live::By(fn() { let c2 = comma_ui::colors(); if on_bubble { c2.fg_senary } else { c2.bg_tertiary } }))
+    // (deeper under the pointer and pressed (`.comma-inline-task:hover`, `:active`): fg-quinary in an agent's bubble,
+    // bg-quaternary elsewhere)
+    let hand = comma_ui::eased_by(c, fn() { comma_ui::lit(c, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = c.ground(view::Live::By(fn() { let c2 = comma_ui::colors(); if on_bubble { comma_ui::mix(c2.fg_quinary, hand.shown(c), c2.fg_senary) } else { comma_ui::mix(c2.bg_quaternary, hand.shown(c), c2.bg_tertiary) } }))
     let _ = status_glyph_node(c, t.state, comma_tokens::space_2xl)
     let _ = words_node(c, fn() { t.title }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary })
   })
@@ -2983,12 +2986,17 @@ pub fn thread_node(parent : view::View, messages : Array[comma_app_state::Messag
 /// again only as its own message changes; what reads the whole conversation (the stamp over its first message, the
 /// reply lines and previews) read again from it. `place` what asks its list for a block or its foot; `follows`, kept at
 /// its foot as the conversation grows while it is there; `reveal`, a message brought `3xl` under its top and lit once the
-/// conversation holds it (TaskConversationPreview's `revealMessageId`).
-pub fn live_thread_node(parent : view::View, messages : () -> Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], sender~ : Bool = false, tails~ : Bool = true, model? : comma_app_state::AppModel, scroll? : view::Scroll, place? : view::ListPlace[String], follows~ : Bool = false, thread~ : String = "", reveal~ : String = "") -> view::View {
-  let area = thread_scroller(parent, messages, tasks, sender~, tails~, model?=model, scroll?=scroll, place?=place, follows~, thread~, reveal~)
-  match model {
-    Some(mdl) => if thread != "" { reply_thread_layer(parent, area, mdl, thread, messages, tasks, sender~, tails~) }
-    None => ()
+/// conversation holds it (TaskConversationPreview's `revealMessageId`). `gathered`: told while a reply thread is up over
+/// it (`ThreadScroll`'s).
+pub fn live_thread_node(parent : view::View, messages : () -> Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], sender~ : Bool = false, tails~ : Bool = true, model? : comma_app_state::AppModel, scroll? : view::Scroll, place? : view::ListPlace[String], follows~ : Bool = false, thread~ : String = "", reveal~ : String = "", gathered? : signals::Signal[Bool]) -> view::View {
+  let gather = match model {
+    Some(_) if thread != "" => Some(ReplyGather::new(match gathered { Some(g) => g; None => signals::signal(false) }))
+    _ => None
+  }
+  let area = thread_scroller(parent, messages, tasks, sender~, tails~, model?=model, scroll?=scroll, place?=place, follows~, thread~, reveal~, gather?=gather)
+  match (model, gather) {
+    (Some(mdl), Some(g)) => reply_thread_layer(parent, area, mdl, thread, messages, tasks, g, sender~, tails~)
+    _ => ()
   }
   area
 }
@@ -2999,13 +3007,15 @@ pub fn live_thread_node(parent : view::View, messages : () -> Array[comma_app_st
 pub struct ThreadScroll {
   scroll : view::Scroll
   place : view::ListPlace[String]
+  // A reply thread is up over the conversation, from its opening till its way out is over (`reply_thread_layer`).
+  gathered : signals::Signal[Bool]
 }
 
 ///|
 /// A conversation's `ThreadScroll`, at its foot from the start (useStickToBottom's `following`): it opens at its newest
 /// message.
 pub fn thread_scroll() -> ThreadScroll {
-  let ts = ThreadScroll::{ scroll: view::Scroll::new(), place: view::ListPlace::new() }
+  let ts = ThreadScroll::{ scroll: view::Scroll::new(), place: view::ListPlace::new(), gathered: signals::signal(false) }
   ts.place.to_end(glide=false)
   match thread_scroll_probe[0] {
     Some(cb) => cb(ts.scroll)
@@ -3022,7 +3032,8 @@ let thread_scroll_probe : Array[Option[(view::Scroll) -> Unit]] = [None]
 /// (`thread_scroll`, the conversation's own), as useStickToBottom follows it: at its foot it follows it as the
 /// conversation grows (a reply streaming in), no further than the newest turn's top at the top inset; scrolled up off it
 /// by the hand it stays where it was put; Back to bottom over the thread's foot, centred, `xl` up, while it is more than
-/// `3xl` above its end (useStickToBottom's `showScrollToBottom`: held at the newest turn too); brought back to its end
+/// `3xl` above its end (useStickToBottom's `showScrollToBottom`: held at the newest turn too), none while a reply thread
+/// is open over it; brought back to its end
 /// (the hand, Back to bottom, a message sent: `follow_foot`) it follows again. Made narrower or wider off its foot, what
 /// is read stays where it is (useStickToBottom's reading anchor).
 pub fn followed_thread_node(parent : view::View, messages : () -> Array[comma_app_state::Message], m : comma_app_state::AppModel, thread : String, ts : ThreadScroll, sender~ : Bool = false, tails~ : Bool = true) -> Unit {
@@ -3035,12 +3046,14 @@ pub fn followed_thread_node(parent : view::View, messages : () -> Array[comma_ap
     let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
     let _ = words_node(b, words, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
   }, at_once=true)
-  let _ = live_thread_node(parent, messages, signals::untracked(fn() { m.tasks.get() }), sender~, tails~, model=m, scroll=sc, place=ts.place, follows=true, thread~)
+  let _ = live_thread_node(parent, messages, signals::untracked(fn() { m.tasks.get() }), sender~, tails~, model=m, scroll=sc, place=ts.place, follows=true, thread~, gathered=ts.gathered)
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
     // (there or gone at once: `.comma-chat-new-pill` has no transition, mounted only while `showScrollToBottom`
     // (ThreadScrollViewport.tsx:165-175))
-    b.show(fn() { !chat_in_motion.get(b) && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
+    // (none while a reply thread is up over the conversation: what scrolls then is the thread gathered, which shows
+    // its own by how far it is from its own foot (`reply_thread_layer`))
+    b.show(fn() { !chat_in_motion.get(b) && !ts.gathered.get() && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
       let _ = p.points(view::Live::Is(true))
       let _ = back_to_bottom(p, fn() { follow_foot(ts) })
     }, at_once=true)
@@ -3053,35 +3066,272 @@ pub fn follow_foot(ts : ThreadScroll) -> Unit {
   ts.place.to_end()
 }
 
+// How many conversations' reply threads were made (ReplyGather's `serial`).
+let reply_gathers_made : Array[Int] = [0]
+
 ///|
-/// An open reply thread over `area`, the transcript of `thread` (ReplyThreadOverlay.tsx, iMessage style: the transcript
-/// dims and blurs behind it (`.comma-chat-reply-thread-backdrop`: main-panel-bg at 72% and `blur(--blur-md)`, in over
-/// reply-thread-enter and out over reply-thread-exit on surface-smooth-out) and the message replied to is gathered
-/// above the composer (`.comma-chat-reply-thread-content`: at the column's foot, `3xl 3xl xl` in), sharp, with no
-/// actions of its own. A press on the empty space around it, or Escape, closes it; the transcript under it takes no press.
-fn reply_thread_layer(parent : view::View, area : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], sender~ : Bool, tails~ : Bool) -> Unit {
-  let target = fn() -> Option[String] {
-    match m.reply_target.get() {
-      Some(t) => if t.thread == thread { Some(t.message_id) } else { None }
-      None => None
+/// What a conversation's transcript and the reply thread open over it share (ReplyThreadOverlay.tsx's `hideSource`,
+/// `syncHiddenLines` and its flights). `ids`: the messages gathered, each read by member (a row is told only as it comes
+/// to be one or stops being one), kept as the thread closes, so its copies fly back to their rows, till another opens.
+/// `shown`: a thread is up, from its opening till its way out is over. `fades`: one is open with motion reduced (the
+/// rows gathered hidden at once and shown again at once, no copy flying). `rows`: the transcript's rows that were
+/// gathered, while each is made, with the message each shows now (a row is taken for another message as the list
+/// scrolls: `ReplyGather::row_of`). `closing`: the flight that sets out now goes back (said before it sets out). `serial`
+/// tells this transcript's rows from those of another showing the same conversation (the floating Router beside Home).
+struct ReplyGather {
+  ids : signals::Keyed[String]
+  shown : signals::Signal[Bool]
+  fades : signals::Signal[Bool]
+  rows : Array[(view::View, () -> String)]
+  closing : signals::Ref[Bool]
+  flight : view::Flight
+  serial : Int
+}
+
+fn ReplyGather::new(shown : signals::Signal[Bool]) -> ReplyGather {
+  reply_gathers_made[0] = reply_gathers_made[0] + 1
+  let closing : signals::Ref[Bool] = signals::ref_new(false)
+  // (ReplyThreadOverlay.tsx's flights: in over reply-thread-enter, back over reply-thread-exit, on the drawer's curve,
+  // however far)
+  let ease = comma_ui::curve(comma_tokens::ease_drawer)
+  let flight = view::Flight::{
+    way: fn(_far : Double) -> (Double, (Double) -> Double) {
+      let ms = if closing.v { comma_tokens::ms_reply_thread_exit } else { comma_tokens::ms_reply_thread_enter }
+      (ms, fn(t : Double) -> Double { if t >= ms { 1.0 } else if t <= 0.0 { 0.0 } else { ease(t / ms) } })
+    },
+  }
+  // (read by every row gathered, told only as a thread opens and as it is gone: a broadcast, no row's own)
+  let fades : signals::Signal[Bool] = signals::signal(false)
+  shown.set_broadcast(true)
+  fades.set_broadcast(true)
+  ReplyGather::{ ids: signals::keyed(), shown, fades, rows: [], closing, flight, serial: reply_gathers_made[0] }
+}
+
+// (a gathered row's box while a thread is up, `mine` its message's being in it: out over the avatar gutter beside it, what
+// it holds where it was, so the face that stands there flies with it; a flight draws what is within its box alone)
+fn ReplyGather::widen(self : ReplyGather, w : view::View, mine : () -> Bool) -> Unit {
+  let out = fn() -> Double { if self.shown.get() && mine() { chat_gutter(w) } else { 0.0 } }
+  let _ = w.margin(view::Live::By(fn() { (-out(), 0.0, 0.0, 0.0) })).padding(view::Live::By(fn() { (out(), 0.0, 0.0, 0.0) }))
+}
+
+// (a row of the transcript gathered once, `shows` the message it shows now: kept while it is made, by the row itself)
+fn ReplyGather::holds(self : ReplyGather, w : view::View, shows : () -> String) -> Unit {
+  self.rows.push((w, shows))
+  let _ = w.owns(fn() {
+    let mut at = -1
+    for i, r in self.rows {
+      if physical_equal(r.0, w) {
+        at = i
+      }
+    }
+    if at >= 0 {
+      let _ = self.rows.remove(at)
+    }
+  })
+}
+
+// (the transcript's row showing message `id` now, where one gathered is made)
+fn ReplyGather::row_of(self : ReplyGather, id : String) -> Option[view::View] {
+  for r in self.rows {
+    if r.0.alive() && (r.1)() == id {
+      return Some(r.0)
     }
   }
-  let open = fn() { target() != None }
+  None
+}
+
+// (what a gathered message's row and its copy are one thing by: View::shared's id)
+fn ReplyGather::share_id(self : ReplyGather, message : String) -> String {
+  "reply-thread:\{self.serial}:" + message
+}
+
+// (whether a page read from `now` reaches further back than the one last asked from `asked`: none asked yet; else a
+// smaller seq where both are seqs, as the core says them, so a server whose word of it goes back and forth has no page
+// asked twice; else a different word)
+fn reply_history_further(asked : Option[String], now : String) -> Bool {
+  let seq = fn(s : String) -> Option[Int64] {
+    if s == "" {
+      return None
+    }
+    let mut n = 0L
+    for i in 0..<s.length() {
+      let c = s.code_unit_at(i)
+      if c < 48 || c > 57 {
+        return None
+      }
+      n = n * 10L + (c - 48).to_int64()
+    }
+    Some(n)
+  }
+  match asked {
+    None => true
+    Some(a) =>
+      match (seq(a), seq(now)) {
+        (Some(x), Some(y)) => y < x
+        _ => a != now
+      }
+  }
+}
+
+// (the most reads of older pages one opening of a reply thread asks for by itself, each of which the core takes up to
+// `MAX_OLDER_PAGES` pages back)
+let reply_history_pages : Int = 20
+
+// (how a copy flies between its row in the transcript and its place in the thread: moved, never grown. Its row and its
+// copy may differ in what stands over the bubble (the writer's name over the first of a run, a reply's preview), so it
+// goes as big as where it lands, its foot and far side from the one's to the other's: the bubble, at the foot of both, moves in one
+// piece (ReplyThreadOverlay.tsx `flightAnchorRect`: the flight is measured by the bubble, the article translated))
+fn reply_route() -> view::FlightRoute {
+  // (where it sets out, as big as where it lands: by its foot, and by its far side, the side a box grown out over the
+  // avatar gutter keeps)
+  let from_at = fn(e : view::FlightEnds) -> (Double, Double) {
+    let (fx, fy, fw, fh) = e.from
+    let (_, _, tw, th) = e.to
+    (fx + fw - tw, fy + fh - th)
+  }
+  view::FlightRoute::{
+    far: fn(e : view::FlightEnds) -> Double {
+      let (x0, y0) = from_at(e)
+      let dx = (x0 - e.to.0).abs()
+      let dy = (y0 - e.to.1).abs()
+      if dx > dy { dx } else { dy }
+    },
+    place: fn(e : view::FlightEnds, p : Double) -> (Double, Double, Double, Double) {
+      let (x0, y0) = from_at(e)
+      (x0 + (e.to.0 - x0) * p, y0 + (e.to.1 - y0) * p, e.to.2, e.to.3)
+    },
+    opened: fn(e : view::FlightEnds, p : Double) -> Double { if e.from_stays { p } else { 1.0 - p } },
+    in_stays: fn(_e : view::FlightEnds, _p : Double) -> Bool { false },
+  }
+}
+
+// (one message gathered in a reply thread: its row's key, kept as its send is taken and as the reply streaming in is
+// committed (`conversationMessageTurnKey`), what it shows of who wrote it, whether its bubble has the tail, and the
+// room over it)
+#derive(Eq)
+struct GatheredRow {
+  key : String
+  msg : comma_app_state::Message
+  ident : RowIdent
+  tail : Bool
+  room : Double
+}
+
+// (what becomes of a gathered row's copy as its thread closes: `goes` 0 while the thread is open, 1 let go of to fly
+// back to its row in the transcript, 2 that row's copy no more, settling away where it is; `held` how tall its room in
+// the thread is kept from then on; `row` that room)
+struct GatheredFate {
+  goes : signals::Signal[Int]
+  held : signals::Signal[Option[Double]]
+  row : view::View
+}
+
+// (the thread's messages as its rows: each sender's run its name over the first and its face by the last, the tail
+// under the last (ReplyThreadOverlay.tsx's `relationships`: `messageRelationships(thread)` and its `tails`), `row_room`
+// apart; no stamp, no reply line or preview: gathered together they are visibly one thread)
+fn gathered_rows(list : Array[comma_app_state::Message], by : Map[String, comma_app_state::ChatSender], tails : Bool, key_of : (comma_app_state::Message) -> String, ident : (comma_app_state::Message, Bool, Bool, comma_app_state::ChatSender) -> RowIdent) -> Array[GatheredRow] {
+  let whos : Array[comma_app_state::ChatSender] = []
+  for x in list {
+    whos.push(match by.get(x.id) { Some(w) => w; None => guessed_sender(x) })
+  }
+  let joins = fn(i : Int) -> Bool {
+    if by.length() == 0 {
+      return mine(list[i - 1]) && mine(list[i])
+    }
+    let (p, w) = (whos[i - 1], whos[i])
+    if w.role == "member" || p.role == "member" {
+      p.role == w.role && p.actor == w.actor && p.platform == w.platform
+    } else {
+      p.role == w.role && p.actor == w.actor && p.participant == w.participant && p.platform == w.platform
+    }
+  }
+  let out : Array[GatheredRow] = []
+  for i, x in list {
+    let first = i == 0 || !joins(i)
+    let last = i + 1 >= list.length() || !joins(i + 1)
+    out.push(GatheredRow::{ key: key_of(x), msg: x, ident: ident(x, first, last, whos[i]), tail: tails && last, room: if i == 0 { 0.0 } else { row_room(list[i - 1], x, false) } })
+  }
+  out
+}
+
+///|
+/// An open reply thread over `area`, the transcript of `thread` (ReplyThreadOverlay.tsx, iMessage style). The transcript
+/// dims and blurs behind it (`.comma-chat-reply-thread-backdrop`: main-panel-bg at 72% and `blur(--blur-md)`, in over
+/// reply-thread-enter and out over reply-thread-exit on surface-smooth-out), and the thread's messages (its root, every
+/// reply in it, a reply still being sent and the one streaming in: `reply_thread_members`) are gathered above the
+/// composer (`.comma-chat-reply-thread-content`: at the column's foot, `3xl 3xl xl` in), sharp, with no actions of their
+/// own. Each leaves its row in the transcript for its place here and goes back as the thread closes (`gather`: one thing
+/// with its row, View::shared; a thread closed on its way in or opened again on its way out goes on from where it is
+/// drawn); one whose row is out of sight rises into place, and settles away as it closes. A reply come while it is open
+/// rises in at the foot as the ones before it glide up (spatial-move). With motion reduced nothing moves: the copies
+/// and the backdrop fade over state-change. A press on the empty space round them, or Escape, closes it; the transcript
+/// under it takes no press and no wheel. It scrolls by itself, at its foot as it opens and as a reply comes; Back to
+/// bottom over its foot while it is more than `3xl` above its own end.
+fn reply_thread_layer(parent : view::View, area : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], gather : ReplyGather, sender~ : Bool, tails~ : Bool) -> Unit {
+  let root_now = fn() -> Option[String] { m.reply_thread_root(thread) }
+  let open = fn() { root_now() != None }
+  let members = fn(root : String) -> Array[comma_app_state::Message] {
+    comma_app_state::reply_thread_members(messages(), comma_app_state::reply_roots(m.more.chat_replies.get(), m.more.chat_senders.get()), m.more.chat_reply_joins.get(), root)
+  }
+  let exit_ms = comma_tokens::ms_reply_thread_exit
   let _ = parent.box(fn(ly : view::View) -> Unit {
-    let shown = comma_ui::Eased::new(if signals::untracked(open) { 1.0 } else { 0.0 })
-    ly.reacts(open, fn(now : Bool) {
-      shown.go(ly, if now { 1.0 } else { 0.0 }, if now { comma_tokens::ms_reply_thread_enter } else { comma_tokens::ms_reply_thread_exit }, comma_tokens::ease_surface_smooth_out)
+    // (the conversation shows its reply thread here: a thread stays open over it after its first reply)
+    let _ = m.dispatch(comma_app_state::AppAction::ReplyThreadLayer(thread, true))
+    let _ = ly.owns(fn() { let _ = m.dispatch(comma_app_state::AppAction::ReplyThreadLayer(thread, false)) })
+    let shown = comma_ui::Fade::new(if signals::untracked(open) { 1.0 } else { 0.0 })
+    // (which opening or closing this is: what a closing leaves to be done once its way out is over is not done where
+    // the thread opened again meanwhile)
+    let turn : signals::Ref[Int] = signals::ref_new(0)
+    ly.reacts(fn() { (open(), ui::reduced_motion()) }, fn(now : (Bool, Bool)) {
+      let (on, reduced) = now
+      turn.v = turn.v + 1
+      gather.closing.v = !on
+      shown.go(ly, if on { 1.0 } else { 0.0 }, if reduced { comma_tokens::ms_state_change } else if on { comma_tokens::ms_reply_thread_enter } else { exit_ms }, comma_tokens::ease_surface_smooth_out)
+      if on {
+        signals::batch(fn() {
+          gather.shown.set(true)
+          gather.fades.set(reduced)
+        })
+      } else {
+        // (the rows gathered with motion reduced show again at once (`restoreSources` before the copies fade); the
+        // lines into them once the copies are back)
+        gather.fades.set(false)
+        let mine_turn = turn.v
+        let _ = ly.at_moment(ly.cause_at() + exit_ms, fn() {
+          if turn.v == mine_turn {
+            gather.shown.set(false)
+          }
+        })
+      }
+    })
+    // (the rows that stand for copies: the thread's as it is while it is open, kept as it closes)
+    ly.reacts(fn() -> Option[Array[String]] {
+      match root_now() {
+        Some(root) => {
+          let ids : Array[String] = []
+          for x in members(root) {
+            ids.push(x.id)
+          }
+          Some(ids)
+        }
+        None => None
+      }
+    }, fn(now : Option[Array[String]]) {
+      match now {
+        Some(ids) => gather.ids.set(ids)
+        None => ()
+      }
     })
     let _ = area.blur(view::Live::By(fn() { comma_tokens::backdrop_blur_md * shown.shown(area) }))
     let _ = ly
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
     .presses(view::Live::By(open))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().main_panel_bg, 0.72 * shown.shown(ly)) }))
-    // (the gathered message, once made: a press on it is not one on the space around it (ReplyThreadOverlay's
+    // (the copies, while made: a press on one is not one on the space around it (ReplyThreadOverlay's
     // `exitOnEmptySpace` skips an article))
-    let gathered : Array[view::View] = []
+    let copies : Array[view::View] = []
     let _ = ly.on_press(fn() {
-      for g in gathered {
+      for g in copies {
         if g.alive() {
           let (_x, _y, w, h) = g.rect()
           match g.pointer_here() {
@@ -3092,24 +3342,337 @@ fn reply_thread_layer(parent : view::View, area : view::View, m : comma_app_stat
       }
       m.act(comma_app_state::AppAction::ClearReplyTarget)
     })
-    // (the message replied to as it is now: one streaming in gathered again as it grows; the conversation read only
-    // while a reply thread is open)
-    let picked = fn() -> Option[comma_app_state::Message] {
-      let id = match target() { Some(x) => x; None => return None }
-      let mut found : Option[comma_app_state::Message] = None
-      for x in messages() {
-        if x.id == id {
-          found = Some(x)
-        }
+    let people = fn() -> Map[String, (String, String)] { signals::untracked(fn() { build_chat_people_index(m, thread) }) }
+    let vendor = fn() -> String {
+      match m.more.task_detail.get() {
+        Some(d) if d.id == thread => match d.run { Some(r) => r.vendor; None => "" }
+        _ => ""
       }
-      found
     }
-    ly.switch_by(picked, fn(slot : view::View, picked : Option[comma_app_state::Message]) -> Unit {
-      while gathered.length() > 0 {
-        let _ = gathered.pop()
+    // (the threads up: one layer each time one opens, made as it opens and kept, as it closes, till its way out is
+    // over (reply-thread-exit; state-change with motion reduced), by its own clock: whatever closes it, a press or the
+    // conversation's own doing, it goes the same way. One opened again before that is another layer, its copies made
+    // anew, so they set out from where the ones going back are drawn)
+    let up : signals::Signal[Array[(Int, String)]] = signals::signal([])
+    let opens : signals::Ref[Int] = signals::ref_new(0)
+    let closed : signals::Signal[Int] = signals::signal(0)
+    // (the layer open now goes: closed from here on, let go once its way out is over. Another root chosen while one is
+    // open retires that one first (ReplyThreadOverlay.tsx keeps one layer presented): never two open)
+    let retire = fn() {
+      let gone = opens.v
+      if gone == 0 || closed.get() >= gone {
+        return
       }
-      let msg_ = match picked { Some(x) => x; None => return }
-      let _ = slot.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_reply_thread")))))
+      closed.set(gone)
+      let _ = ly.at_moment(ly.cause_at() + (if ui::reduced_motion() { comma_tokens::ms_state_change } else { exit_ms }), fn() {
+        let left : Array[(Int, String)] = []
+        for u in up.get() {
+          if u.0 != gone {
+            left.push(u)
+          }
+        }
+        up.set(left)
+      })
+    }
+    // (one opening is one layer: the thread of the message it was opened from, whatever its root is said to be. A
+    // page of history come may say that root anew (the one first known a reply itself): the layer stays, its root
+    // the new one; so does it as another message of the same thread is chosen. Another thread's retires it)
+    let was : signals::Ref[Option[(String, String)]] = signals::ref_new(None)
+    ly.reacts(fn() -> Option[(String, String)] { m.reply_thread_open(thread) }, fn(now : Option[(String, String)]) {
+      let before = was.v
+      was.v = now
+      match (before, now) {
+        (Some(a), Some(b)) if a.0 == b.0 || a.1 == b.1 => {
+          if a.1 != b.1 {
+            let next : Array[(Int, String)] = []
+            for u in up.get() {
+              next.push(if u.0 == opens.v { (u.0, b.1) } else { u })
+            }
+            up.set(next)
+          }
+          return
+        }
+        _ => ()
+      }
+      retire()
+      match now {
+        Some((_, root)) => {
+          opens.v = opens.v + 1
+          let next = up.get().copy()
+          next.push((opens.v, root))
+          up.set(next)
+        }
+        None => ()
+      }
+    })
+    ly.each(fn() { up.get() }, fn(k : (Int, String)) -> Int { k.0 }, fn(slot : view::View, picked : signals::Signal[(Int, String)]) -> Unit {
+      let turn_ = signals::untracked(fn() { picked.get() }).0
+      // (its root, as said now: `was` above)
+      let root = fn() -> String { picked.get().1 }
+      let closing = fn() -> Bool { closed.get() >= turn_ }
+      // (how far its way out is: 0 while it is open, 1 as it is let go)
+      let out = comma_ui::Fade::new(0.0)
+      let born = slot.cause_at()
+      let sc = view::Scroll::new()
+      let _ = slot
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_reply_thread")))))
+      .presses(view::Live::By(fn() { !closing() }))
+      // (the transcript under it is inert: `transcript.inert = true`)
+      .on_wheel(fn(_w : view::Wheel) { })
+      // (a row's key: its send's while this device sent it, so its pending row and the server's message are one row;
+      // the streaming reply's kept by the message that commits it, which never comes in again (`shownDraftId`))
+      let aliases : Map[String, String] = Map::new()
+      let seen : Map[String, Bool] = Map::new()
+      let streaming : signals::Ref[String] = signals::ref_new("")
+      // (what it shows as it starts leaving, kept: a message come or a token streamed in after neither makes a row
+      // unmoved nor starts its way out again (`snapshotRef`))
+      let last : signals::Ref[Array[GatheredRow]] = signals::ref_new([])
+      let kept : signals::Ref[Bool] = signals::ref_new(false)
+      let tail_before : signals::Ref[String] = signals::ref_new("")
+      // (the rows come while it is open, counted; `lift`: how far the last of them still holds the column down (1 as it
+      // comes, 0 where it is laid out), `lift_tall` by how much, `lift_from` the first of the rows come then, which
+      // stand where they are laid out meanwhile, `lift_at` the moment they came)
+      let arrivals : signals::Ref[Int] = signals::ref_new(0)
+      let lift = comma_ui::Fade::new(0.0)
+      let lift_tall : signals::Ref[Double] = signals::ref_new(0.0)
+      let lift_from : signals::Ref[Int] = signals::ref_new(0)
+      let lift_at : signals::Ref[Double] = signals::ref_new(-1.0)
+      // (as it closes: which way what is left of it settles (1 down, -1 up), how much lower it stood before the layer
+      // was laid out anew, and its column)
+      let settle : signals::Ref[Double] = signals::ref_new(1.0)
+      let back : signals::Ref[Double] = signals::ref_new(0.0)
+      let column : signals::Ref[Option[view::View]] = signals::ref_new(None)
+      // (what becomes of each row's copy as the thread closes, by its key: `GatheredFate`)
+      let fates : Map[String, GatheredFate] = Map::new()
+      let rows = fn() -> Array[GatheredRow] {
+        if kept.v {
+          return last.v
+        }
+        let list = members(root())
+        let sent : Map[String, String] = Map::new()
+        for r in m.sent_rows_of(thread) {
+          sent.set(r.0, r.1)
+        }
+        let mut draft = ""
+        for x in list {
+          if x.id.starts_with("draft:") {
+            draft = x.id
+          }
+        }
+        if streaming.v != "" && draft != streaming.v {
+          for x in list {
+            if !seen.contains(x.id) && !mine(x) && !x.id.starts_with("draft:") {
+              aliases.set(x.id, "id:" + streaming.v)
+              break
+            }
+          }
+        }
+        streaming.v = draft
+        for x in list {
+          seen.set(x.id, true)
+        }
+        let by : Map[String, comma_app_state::ChatSender] = Map::new()
+        for w in m.more.chat_senders.get() {
+          by.set(w.message, w)
+        }
+        let out = gathered_rows(list, by, tails, fn(x : comma_app_state::Message) -> String {
+          match sent.get(x.id) {
+            Some(crid) => "send:" + crid
+            None => match aliases.get(x.id) { Some(k) => k; None => "id:" + x.id }
+          }
+        }, fn(x : comma_app_state::Message, first : Bool, last_ : Bool, who : comma_app_state::ChatSender) -> RowIdent {
+          row_ident_of(x, first, last_, Some(who), sender, Some(m), thread, people, vendor)
+        })
+        // (the last of the rows it showed before these: a row come after it is a reply come at the foot)
+        if last.v.length() > 0 {
+          let was_tail = last.v[last.v.length() - 1].key
+          let mut kept_tail = out.length() == last.v.length()
+          if kept_tail {
+            for i, r in out {
+              if r.key != last.v[i].key {
+                kept_tail = false
+              }
+            }
+          }
+          if !kept_tail {
+            tail_before.v = was_tail
+          }
+        }
+        last.v = out
+        out
+      }
+      // (a thread opened from a reply whose root, or an earlier member, the conversation does not hold (a page of its
+      // history not read yet): while its root is not held, or stands apart from what is held (a history boundary in
+      // this conversation) with the thread at its top, the pages before what is held are read one at a time
+      // (`MoreCmd::LoadOlder`: every conversation's way, a Task its station hosts too), each asked as the one before
+      // came, while the server has more and none is being read (`ChatLive`'s `older`), till the
+      // root is held and the two meet. Its root is asked for once besides with the messages around it
+      // (`MoreCmd::MessageContext`, useReplyHistory.ts `loadReplyTarget`), which where it answers brings the root at
+      // once; where it does not (a Task its station hosts, a read that fails) the pages still come to it. The core
+      // answers for the conversation it asked for alone; a layer on its way out asks nothing)
+      let root_asked : signals::Ref[String] = signals::ref_new("")
+      // (a page is asked only from where none was asked yet: the core's own word of where the next is read from
+      // (`ChatLive`'s `older_cursor`), else the oldest message held and how many are. A read that failed, or whose
+      // page reached no further back, leaves that as it was, and is not asked again; nor are more than
+      // `reply_history_pages` asked for one opening)
+      let asked_from : signals::Ref[Option[String]] = signals::ref_new(None)
+      let asked : signals::Ref[Int] = signals::ref_new(0)
+      // (the pages asked for this opening all spent: the reader taking the thread off its top and back to it has
+      // them asked again, by their own doing; never by itself)
+      let again : signals::Signal[Int] = signals::signal(0)
+      let off_top : signals::Ref[Bool] = signals::ref_new(false)
+      slot.reacts(fn() -> Bool { sc.drawn(slot.tree) <= 1.0 }, fn(top : Bool) {
+        if !top {
+          off_top.v = true
+        } else if off_top.v {
+          off_top.v = false
+          if asked.v >= reply_history_pages {
+            asked.v = 0
+            again.set(again.get() + 1)
+          }
+        }
+      })
+      slot.reacts(fn() -> (Int, String, Bool, Int) {
+        if closing() {
+          return (0, "", false, 0)
+        }
+        let list = messages()
+        let mut at_root = -1
+        for i, x in list {
+          if x.id == root() {
+            at_root = i
+          }
+        }
+        // (apart: a history boundary after the root and no later than the thread's last message held, so between
+        // two of its own; one elsewhere in the conversation is not this thread's)
+        let mut apart = false
+        if at_root >= 0 {
+          let bounds = m.more.history_boundaries.get()
+          if bounds.length() > 0 {
+            let of_thread : Map[String, Bool] = Map::new()
+            for x in members(root()) {
+              of_thread.set(x.id, true)
+            }
+            let mut last = at_root
+            for i, x in list {
+              if of_thread.contains(x.id) {
+                last = i
+              }
+            }
+            for i, x in list {
+              if i > at_root && i <= last && bounds.contains(x.id) {
+                apart = true
+              }
+            }
+          }
+        }
+        let need = if at_root < 0 { 1 } else if apart && sc.drawn(slot.tree) <= 1.0 { 2 } else { 0 }
+        if need == 0 {
+          return (0, "", false, 0)
+        }
+        let live = chat_live_of(m, thread)
+        let from = match live {
+          Some(l) if l.older_cursor != "" => l.older_cursor
+          _ => if list.length() > 0 { list[0].id + ":" + list.length().to_string() } else { "" }
+        }
+        (need, from, match live { Some(l) => l.older; None => false }, again.get())
+      }, fn(need : (Int, String, Bool, Int)) {
+        if need.0 == 0 {
+          return
+        }
+        let root_id = signals::untracked(root)
+        if need.0 == 1 && root_asked.v != root_id {
+          root_asked.v = root_id
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::MessageContext(thread, root_id))))
+        }
+        if need.2 && reply_history_further(asked_from.v, need.1) && asked.v < reply_history_pages {
+          asked_from.v = Some(need.1)
+          asked.v += 1
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::LoadOlder(thread))))
+        }
+      })
+      // (as it closes: each row keeps its room; the copy whose row shows in the transcript is let go of, and flies back
+      // to it; one whose row is out of sight is that row's copy no more, and settles away where it is: up where its
+      // row is over what shows of the transcript, else down (`travelY`). With motion reduced none flies)
+      slot.reacts(closing, fn(now : Bool) {
+        if !now || kept.v {
+          return
+        }
+        kept.v = true
+        let reduced = ui::reduced_motion()
+        out.go(slot, 1.0, if reduced { comma_tokens::ms_state_change } else { exit_ms }, comma_tokens::ease_surface_smooth_out)
+        let (_, top, _, tall) = area.rect()
+        let mut first_seen = -1
+        let sides : Array[Double] = []
+        for i, r in last.v {
+          let side = match gather.row_of(r.msg.id) {
+            Some(v) if !v.shown_nowhere() => {
+              let (_, y, _, h) = v.rect()
+              if y + h <= top { -1.0 } else if y >= top + tall { 1.0 } else { 0.0 }
+            }
+            _ => 2.0
+          }
+          if side == 0.0 && first_seen < 0 {
+            first_seen = i
+          }
+          sides.push(side)
+        }
+        let mut stay = 0
+        let mut stay_over = 0
+        for i, r in last.v {
+          match fates.get(r.key) {
+            Some(f) => {
+              let flies = !reduced && sides[i] == 0.0
+              if !flies {
+                stay += 1
+                if sides[i] == -1.0 || (sides[i] == 2.0 && i < first_seen) {
+                  stay_over += 1
+                }
+              }
+              f.held.set(Some(f.row.laid_size().1))
+              f.goes.set(if flies { 1 } else { 2 })
+            }
+            None => ()
+          }
+        }
+        // (those that stay settle as one: up where every one of them is over what shows of the transcript, else down;
+        // from where they stood as it closed, whatever the composer's reply line gave back to the layer under them)
+        settle.v = if stay > 0 && stay_over == stay { -1.0 } else { 1.0 }
+        match column.v {
+          Some(c) => {
+            let (_, y0, _, h0) = c.placed_window_now()
+            let (_, y1, _, h1) = c.laid_window_now()
+            back.v = (y0 + h0) - (y1 + h1)
+          }
+          None => ()
+        }
+      })
+      // (at its foot as it opens, and kept there as it grows while it is there. What changes at its foot (a reply come,
+      // the one streaming in grown by a word) brings it there at once, as tall as it is laid out now, and it is kept
+      // there as that is laid out taller: ReplyThreadOverlay's `viewport.scrollTop = viewport.scrollHeight`. Whatever
+      // else makes it taller or shorter while the reader is off its foot is over what they read (a page of its history
+      // come at its head, the name over a reply gone as an earlier one of its writer's comes before it): what is read
+      // stays where it is)
+      let reach_was : signals::Ref[Double] = signals::ref_new(0.0)
+      let opened : signals::Ref[Bool] = signals::ref_new(true)
+      let shown_was : signals::Ref[Array[GatheredRow]] = signals::ref_new(signals::untracked(rows))
+      slot.reacts(rows, fn(next : Array[GatheredRow]) {
+        let was = shown_was.v
+        shown_was.v = next
+        if was.length() == 0 || next.length() == 0 || was[was.length() - 1] != next[next.length() - 1] {
+          sc.put(sc.most())
+        }
+      }, at_start=false)
+      slot.reacts(fn() { sc.reach() }, fn(r : Double) {
+        if opened.v || reach_was.v - sc.at(slot.tree) <= 1.0 {
+          sc.put(r)
+          opened.v = false
+        } else {
+          sc.grew_above(r - reach_was.v)
+        }
+        reach_was.v = r
+      })
       let _ = comma_ui::scroll_area_node(slot, fn(s : view::View) {
         let _ = s
         .min_height(view::Live::Is(Some(0.0)))
@@ -3125,20 +3688,149 @@ fn reply_thread_layer(parent : view::View, area : view::View, m : comma_app_stat
           .shrink(view::Live::Is(1.0))
           .min_width(view::Live::Is(Some(0.0)))
           .padding(view::Live::By(fn() { (chat_gutter(col), 0.0, 0.0, 0.0) }))
-          let row = col.box(fn(row : view::View) -> Unit {
-            let _ = row.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xs))
-            if sender && msg_.from != "" {
-              let _ = row.box(fn(n : view::View) -> Unit {
-                let _ = n.padding(view::Live::Is((13.0, 0.0, 0.0, 0.0)))
-                let _ = words_node(n, fn() { msg_.from }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+          column.v = Some(col)
+          // (the column's own look, one binding for all its rows: held down by as much as a reply come takes, gliding
+          // up to where it is laid out (`lift`); and as the layer goes, what is left of it (the copies with no row in
+          // sight) settling away as one, reveal-item off and reply-thread-exit small, fading. With motion reduced it
+          // only fades)
+          let _ = col
+          .alpha(view::Live::By(fn() { 1.0 - out.shown(col) }))
+          .offset(view::Live::By(fn() {
+            let gone = out.shown(col)
+            let held_back = if kept.v { back.v } else { 0.0 }
+            if ui::reduced_motion() {
+              (0.0, held_back)
+            } else {
+              (0.0, held_back + lift_tall.v * lift.shown(col) + comma_tokens::motion_distance_reveal_item * settle.v * gone)
+            }
+          }))
+          .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 1.0 - (1.0 - comma_tokens::motion_scale_reply_thread_exit) * out.shown(col) } }))
+          // (each row's room is there at once; a reply come while it is open lifts the ones before it, which glide up
+          // to where they are laid out now (`lift`))
+          col.each(rows, fn(r : GatheredRow) -> String { r.key }, fn(row : view::View, item : signals::Signal[GatheredRow]) -> Unit {
+            let first_pass = row.cause_at() == born
+            let key = signals::untracked(fn() { item.get().key })
+            let fate = GatheredFate::{ goes: signals::signal(0), held: signals::signal(None), row }
+            fates.set(key, fate)
+            let _ = row.owns(fn() {
+              match fates.get(key) {
+                Some(f) if physical_equal(f, fate) => fates.remove(key)
+                _ => ()
+              }
+            })
+            // (its room: kept as tall as it was while the layer leaves, whatever becomes of its copy)
+            let _ = row.min_width(view::Live::Is(Some(0.0))).padding(view::Live::By(fn() { (0.0, item.get().room, 0.0, 0.0) })).height(view::Live::By(fn() { fate.held.get() }))
+            let came = comma_ui::Fade::new(0.0)
+            // (come while the thread is open: the rows before it were as much lower as it is tall a moment ago, and
+            // glide up from there over spatial-move (ReplyThreadOverlay's FLIP of `existingRows`); those come in one
+            // change lift them by all they take. Not with motion reduced)
+            // (one come before the rows it showed (a page of its history read) lifts nothing: it is there, over them)
+            let mut at_foot = !first_pass
+            if at_foot && tail_before.v != "" {
+              let mut me = -1
+              let mut tail = -1
+              for i, r in last.v {
+                if r.key == key {
+                  me = i
+                }
+                if r.key == tail_before.v {
+                  tail = i
+                }
+              }
+              at_foot = tail < 0 || me > tail
+            }
+            let mine = if at_foot { arrivals.v = arrivals.v + 1; arrivals.v } else { 0 }
+            if at_foot {
+              let _ = row.at_moment(0.0, fn() {
+                if ui::reduced_motion() {
+                  return
+                }
+                let tall = row.laid_size().1
+                let at = row.cause_at()
+                if lift_at.v == at {
+                  lift_tall.v = lift_tall.v + tall
+                } else {
+                  lift_tall.v = tall
+                  lift_from.v = mine
+                }
+                lift_at.v = at
+                lift.put(1.0)
+                lift.go(slot, 0.0, comma_tokens::ms_spatial_move, comma_tokens::ease_surface_smooth_out)
               })
             }
-            let _ = message_node(row, msg_, tasks, tail=tails, model=m)
-          })
-          gathered.push(row)
+            // (the copy: one thing with its row in the transcript (View::shared, the one that moves), let go of by
+            // itself as it is to fly back, so nothing that held it is left holding its box)
+            row.show(fn() { fate.goes.get() != 1 }, fn(copy : view::View) -> Unit {
+              // (its box out over the avatar gutter, as its row's is while the thread is up: `ReplyGather::widen`)
+              let _ = copy.min_width(view::Live::Is(Some(0.0))).margin(view::Live::By(fn() { (-chat_gutter(copy), 0.0, 0.0, 0.0) })).padding(view::Live::By(fn() { (chat_gutter(copy), 0.0, 0.0, 0.0) }))
+              let _ = copy.shared(view::Live::By(fn() { if ui::reduced_motion() || fate.goes.get() == 2 { "" } else { gather.share_id(item.get().msg.id) } }), gather.flight, with_stays=true, route=reply_route())
+              copy.switch_by(fn() { let i = item.get().ident; (i.label, i.guest) }, fn(l : view::View, k : (String, Bool)) -> Unit {
+                row_label_node(l, k.0, k.1)
+              })
+              let body = copy.box(fn(b : view::View) -> Unit { let _ = b.min_width(view::Live::Is(Some(0.0))) })
+              // (the message as it is now: one streaming in gathered again as it grows)
+              body.switch_by(fn() { let r = item.get(); (r.msg, r.ident.other, r.tail) }, fn(b : view::View, k : (comma_app_state::Message, Bool, Bool)) -> Unit {
+                let _ = b.min_width(view::Live::Is(Some(0.0)))
+                let _ = message_node(b, k.0, tasks, tail=k.2, model=m, other=k.1)
+              })
+              // (the face at the foot of the avatar gutter, as its row in the transcript has it)
+              body.switch_by(fn() { let i = item.get().ident; (i.avatar, i.vendor, i.person, i.avatar_key) }, fn(f : view::View, k : (Int, String, String, String)) -> Unit {
+                if k.0 == 0 {
+                  return
+                }
+                let _ = f.box(fn(a : view::View) -> Unit {
+                  let side = comma_tokens::space_3xl
+                  let _ = a.over(view::Live::Is(true), edges=(Some(-chat_avatar_gutter), None, None, Some(0.0))).width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).points(view::Live::Is(false))
+                  sender_face(a, k.0, k.1, k.2, model=m, avatar_key=k.3)
+                })
+              })
+              copies.push(copy)
+              let _ = copy.owns(fn() {
+                let mut at = -1
+                for i, g in copies {
+                  if physical_equal(g, copy) {
+                    at = i
+                  }
+                }
+                if at >= 0 {
+                  let _ = copies.remove(at)
+                }
+              })
+              // (a copy that flies from its row is there all along; one with no row in sight rises into place from
+              // opacity 0, reveal-item lower and menu-enter small: over reply-thread-enter with the layer, over
+              // feedback-out come later; with motion reduced it only fades, over state-change)
+              let _ = copy.at_moment(0.0, fn() {
+                came.go(copy, 1.0, if ui::reduced_motion() { comma_tokens::ms_state_change } else if first_pass { comma_tokens::ms_reply_thread_enter } else { comma_tokens::ms_feedback_out }, comma_tokens::ease_surface_smooth_out)
+              })
+              let here = fn() -> Double { if copy.flying_now() { 1.0 } else { came.shown(copy) } }
+              let _ = copy
+              .alpha(view::Live::By(here))
+              .offset(view::Live::By(fn() {
+                if ui::reduced_motion() {
+                  (0.0, 0.0)
+                } else {
+                  // (one come now stands where it is laid out while the column it is in is held down for the rows
+                  // before it (`lift`): only the newest read it)
+                  let stands = if mine > 0 && mine >= lift_from.v { -lift_tall.v * lift.shown(copy) } else { 0.0 }
+                  (0.0, stands + comma_tokens::motion_distance_reveal_item * (1.0 - here()))
+                }
+              }))
+              .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { comma_tokens::motion_scale_menu_enter + (1.0 - comma_tokens::motion_scale_menu_enter) * here() } }))
+            }, at_once=true)
+          }, at_once=true)
         })
-      }, label=msg("chat_reply_thread"))
-    })
+      }, label=msg("chat_reply_thread"), scroll=sc)
+      // (its own Back to bottom, by its own scroll, while it is the thread open (never a layer on its way out, whatever
+      // opens after it): centred `xl` over its foot while it is more than `3xl` above its
+      // end, there or gone at once as the conversation's is; none where all of it shows)
+      let _ = slot.box(fn(b : view::View) -> Unit {
+        let _ = b.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
+        b.show(fn() { !closing() && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
+          let _ = p.points(view::Live::Is(true))
+          let _ = back_to_bottom(p, fn() { sc.put(sc.most()) })
+        }, at_once=true)
+      })
+    }, at_once=true)
   })
 }
 
@@ -3478,7 +4170,8 @@ fn question_answer_preview(parent : view::View, target_id : String, prompt : Str
       .shrink(view::Live::Is(1.0))
       .min_width(view::Live::Is(Some(0.0)))
       .padding(view::Live::Is((10.0, 5.0, 10.0, 5.0)))
-      .alpha(view::Live::Is(0.7))
+      // (whole under the pointer, pressed or focused (`.comma-chat-reply-preview:hover`, `:focus-visible`))
+      .alpha(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) || b.focus_shown() { 1.0 } else { 0.7 } }))
       comma_ui::face(b, fn() { 14.0 }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
       let _ = words_node(b, fn() { prompt }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=2)
     })
@@ -3658,6 +4351,7 @@ fn reply_lines_overlay(
   pres_box : Array[Map[String, ReplyPres]],
   rows : ReplyRows,
   moved~ : () -> Double = fn() { 0.0 },
+  gather? : ReplyGather,
 ) -> Unit {
   let _ = turn.box(fn(ov : view::View) -> Unit {
     let _ = ov
@@ -3786,6 +4480,12 @@ fn reply_lines_overlay(
         let p = match pres.get(mid) { Some(p) => p; None => continue }
         if p.kind != "line" && p.kind != "preview" {
           continue
+        }
+        // (a line into or out of a message gathered in the open reply thread goes with it: ReplyThreadOverlay's
+        // `syncHiddenLines`)
+        match gather {
+          Some(g) if g.shown.get() && (g.ids.has(mid) || g.ids.has(p.source) || g.ids.has(p.anchor) || g.ids.has(p.target)) => continue
+          _ => ()
         }
         let source = match anchor_of(if hidden(mid) { mid } else { p.source }, true) { Some(a) => a; None => continue }
         let target = match (if p.kind == "line" { anchor_of(p.anchor, false) } else { preview_of(mid) }) { Some(a) => a; None => continue }
@@ -3994,6 +4694,56 @@ struct RowIdent {
 
 fn RowIdent::none() -> RowIdent {
   RowIdent::{ label: "", guest: false, avatar: 0, vendor: "", person: "", avatar_key: "", other: false }
+}
+
+// (what a row shows of who wrote it: in a Task (`sender`), an agent's name over the first of its run (the Router by
+// its name, Comma's; a Worker as WorkerSessionsRoster names it: @Comma in a Task together, else Worker) and its
+// face by the last (the Router's Comma mark, a Worker's model's maker); another person's name and face likewise.
+// Home's Router shows neither (`hidesRouterIdentity`). `people` the names and faces of the people it may name, `vendor`
+// the open Task's run's)
+fn row_ident_of(msg_ : comma_app_state::Message, first : Bool, last : Bool, who : Option[comma_app_state::ChatSender], sender : Bool, model : Option[comma_app_state::AppModel], thread : String, people : () -> Map[String, (String, String)], vendor : () -> String) -> RowIdent {
+  match who {
+    Some(w) if w.role == "member" => {
+      let (name, avatar_key) = lookup_chat_person(people(), w.actor, w.name)
+      let guest = w.actor.starts_with("guest:")
+      let shown = if name != "" { name } else if guest { msg("collab_guest_member_placeholder_guest") } else { msg("chat_reply_user") }
+      // Never pass "" to `avatar_node` (which renders the dashed `PlaceholderIcon`): fall back to `email_seat_name` (user silhouette).
+      let person = if name != "" { name } else { comma_ui::email_seat_name }
+      RowIdent::{ label: if first { shown } else { "" }, guest: guest && w.name != "" && first, avatar: if last { 3 } else { 0 }, vendor: "", person, avatar_key: if last { avatar_key } else { "" }, other: true }
+    }
+    _ if mine(msg_) || !sender => RowIdent::none()
+    Some(w) => {
+      let worker = w.role == "worker" || w.role == "system"
+      let name = if worker {
+        match model { Some(mdl) if mdl.is_together(thread) => msg("people_together_worker_name"); _ => msg("chat_actor_worker") }
+      } else {
+        // (AssistantResponseRow.tsx `routerName`: useRouterDisplayName, the workspace's Router's name)
+        match model { Some(mdl) => signals::untracked(fn() { mdl.assistant_name.get() }); None => comma_app_state::ASSISTANT_BRAND_NAME }
+      }
+      RowIdent::{ label: if first { name } else { "" }, guest: false, avatar: if !last { 0 } else if worker { 2 } else { 1 }, vendor: if worker { vendor() } else { "" }, person: "", avatar_key: "", other: false }
+    }
+    None => RowIdent::{ label: if first && msg_.from != "" { msg_.from } else { "" }, guest: false, avatar: if last && msg_.from != "" { 1 } else { 0 }, vendor: "", person: "", avatar_key: "", other: false }
+  }
+}
+
+// (a row's writer's name over it: `.comma-chat-assistant-source-label`: `13px` in, text-xs text-tertiary, `xxs` over the
+// message; a guest's name followed by ` · Guest` in text-quaternary; "" none)
+fn row_label_node(slot : view::View, label : String, guest : Bool) -> Unit {
+  if label == "" {
+    return
+  }
+  // (the words in a box of their own: a node's own words are drawn from its edge, past its padding)
+  let _ = slot.padding(view::Live::Is((user_bubble_pad_x, 0.0, 0.0, comma_tokens::space_xxs)))
+  let _ = slot.box(fn(w : view::View) -> Unit {
+    let _ = w.words_runs(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      let runs = [text::plain(label)]
+      if guest {
+        runs.push(text::Run::{ ..text::plain(" · " + msg("people_member_guest_tag")), color: c.text_quaternary })
+      }
+      runs
+    }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+  })
 }
 
 fn put_chat_person(idx : Map[String, (String, String)], id : String, name : String, avatar_key : String) -> Unit {
@@ -4218,7 +4968,7 @@ struct ThreadRows {
 // at its foot as the conversation grows while it is there (useStickToBottom). Over the messages, in what scrolls, the
 // stamp of the first; under them the tail (who is at work, the follow-up chips); the reply lines drawn over the
 // blocks in sight. The node of the whole.)
-fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], sender~ : Bool = false, tails~ : Bool = true, model? : comma_app_state::AppModel, scroll? : view::Scroll, place? : view::ListPlace[String], follows~ : Bool = false, thread~ : String = "", reveal~ : String = "") -> view::View {
+fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::Message], tasks : Array[comma_app_state::TaskItem], sender~ : Bool = false, tails~ : Bool = true, model? : comma_app_state::AppModel, scroll? : view::Scroll, place? : view::ListPlace[String], follows~ : Bool = false, thread~ : String = "", reveal~ : String = "", gather? : ReplyGather) -> view::View {
   let sc = match scroll { Some(x) => x; None => view::Scroll::new() }
   let place : view::ListPlace[String] = match place { Some(p) => p; None => view::ListPlace::new() }
   let revealed : signals::Signal[String] = signals::signal("")
@@ -4805,36 +5555,10 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
       }
       people_index.v
     }
-    // (what a row shows of who wrote it: in a Task (`sender`), an agent's name over the first of its run (the Router by
-    // its name, Comma's; a Worker as WorkerSessionsRoster names it: @Comma in a Task together, else Worker) and its
-    // face by the last (the Router's Comma mark, a Worker's model's maker); another person's name and face likewise.
-    // Home's Router shows neither (`hidesRouterIdentity`))
+    // (what a row shows of who wrote it: `row_ident_of`)
     let ident_of = fn(i : Int, msg_ : comma_app_state::Message, first : Bool, last : Bool, who : Option[comma_app_state::ChatSender]) -> RowIdent {
-      match who {
-        Some(w) if w.role == "member" => {
-          let (name, avatar_key) = lookup_chat_person(ensure_people_index(), w.actor, w.name)
-          let guest = w.actor.starts_with("guest:")
-          let shown = if name != "" { name } else if guest { msg("collab_guest_member_placeholder_guest") } else { msg("chat_reply_user") }
-          // Never pass "" to `avatar_node` (which renders the dashed `PlaceholderIcon`): fall back to `email_seat_name` (user silhouette).
-          let person = if name != "" { name } else { comma_ui::email_seat_name }
-          RowIdent::{ label: if first { shown } else { "" }, guest: guest && w.name != "" && first, avatar: if last { 3 } else { 0 }, vendor: "", person, avatar_key: if last { avatar_key } else { "" }, other: true }
-        }
-        _ if mine(msg_) || !sender => RowIdent::none()
-        Some(w) => {
-          let worker = w.role == "worker" || w.role == "system"
-          let name = if worker {
-            match model { Some(mdl) if mdl.is_together(thread) => msg("people_together_worker_name"); _ => msg("chat_actor_worker") }
-          } else {
-            // (AssistantResponseRow.tsx `routerName`: useRouterDisplayName, the workspace's Router's name)
-            match model { Some(mdl) => signals::untracked(fn() { mdl.assistant_name.get() }); None => comma_app_state::ASSISTANT_BRAND_NAME }
-          }
-          RowIdent::{ label: if first { name } else { "" }, guest: false, avatar: if !last { 0 } else if worker { 2 } else { 1 }, vendor: if worker { vendor() } else { "" }, person: "", avatar_key: "", other: false }
-        }
-        None => {
-          let _ = i
-          RowIdent::{ label: if first && msg_.from != "" { msg_.from } else { "" }, guest: false, avatar: if last && msg_.from != "" { 1 } else { 0 }, vendor: "", person: "", avatar_key: "", other: false }
-        }
-      }
+      let _ = i
+      row_ident_of(msg_, first, last, who, sender, model, thread, ensure_people_index, vendor)
     }
     // Compute a single mounted row's `(RowIdent, last)` on demand instead of eagerly allocating an O(N) table
     // across all off-screen rows in 2,000-message threads.
@@ -4951,21 +5675,11 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
       row_idents.set(key, sig)
       sig
     }
-    // O(1) keyed selection maps so each mounted row only reacts to its own reveal or reply-overlay hide state.
+    // O(1) keyed selection map so each mounted row only reacts to its own reveal state.
     let is_revealed = frame.selected(fn() {
       let r = revealed.get()
       if r != "" { Some(r) } else { None }
     })
-    let is_reply_hidden : Option[(String) -> Bool] = match model {
-      Some(mdl) if thread != "" =>
-        Some(frame.selected(fn() {
-          match mdl.reply_target.get() {
-            Some(t) if t.thread == thread => Some(t.message_id)
-            _ => None
-          }
-        }))
-      _ => None
-    }
     // (one message's row: its reply preview, its menu, a failed send's Retry)
     let message_row = fn(one : view::View, key : String, m : comma_app_state::Message, live_stream : Bool) {
       // (a Task's station turn that failed: one structured notice card instead of an assistant text bubble,
@@ -5030,17 +5744,25 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
           }
           w.reacts(fn() { is_revealed(mid) }, apply_rev, at_start=false)
         }
-        // (the message gathered in an open reply thread leaves its place in the transcript while its copy is up
-        // (ReplyThreadOverlay's `hideSource`))
-        match is_reply_hidden {
-          Some(hidden_fn) if mid != "" => {
-            let apply_hidden = fn(hidden : Bool) -> Unit {
-              let _ = w.alpha(view::Live::Is(if hidden { 0.0 } else { 1.0 }))
+        // (a message gathered in the reply thread open over this conversation leaves its place while its copy is up
+        // there (ReplyThreadOverlay's `hideSource`): one thing with that copy (View::shared, the end that stays), drawn
+        // nowhere while the copy lives, the copy flying from here and back; with motion reduced hidden and shown at
+        // once. Said only of a row gathered, from then on: the others carry nothing for it)
+        match gather {
+          Some(g) if mid != "" => {
+            let joined = signals::ref_new(false)
+            let join = fn(on : Bool) -> Unit {
+              if !on || joined.v {
+                return
+              }
+              joined.v = true
+              let _ = w.shared(view::Live::By(fn() { if g.ids.has(mid) && !g.fades.get() { g.share_id(mid) } else { "" } }), g.flight, stays=true)
+              let _ = w.alpha(view::Live::By(fn() { if g.fades.get() && g.ids.has(mid) { 0.0 } else { 1.0 } }))
+              g.widen(w, fn() { g.ids.has(mid) })
+              g.holds(w, fn() { mid })
             }
-            if signals::untracked(fn() { hidden_fn(mid) }) {
-              apply_hidden(true)
-            }
-            w.reacts(fn() { hidden_fn(mid) }, apply_hidden, at_start=false)
+            join(signals::untracked(fn() { g.ids.has(mid) }))
+            w.reacts(fn() { g.ids.has(mid) }, join, at_start=false)
           }
           _ => ()
         }
@@ -5196,24 +5918,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
       let own_user_row = is_user && !signals::untracked(fn() { ident().other })
       if !own_user_row {
         row_box.switch_by(fn() { let i = ident(); (i.label, i.guest) }, fn(slot : view::View, k : (String, Bool)) -> Unit {
-          let (label, guest) = k
-          if label == "" {
-            return
-          }
-          // (`.comma-chat-assistant-source-label`: `13px` in, text-xs text-tertiary, `xxs` over the message; a guest's
-          // name followed by ` · Guest` in text-quaternary)
-          // (the words in a box of their own: a node's own words are drawn from its edge, past its padding)
-          let _ = slot.padding(view::Live::Is((user_bubble_pad_x, 0.0, 0.0, comma_tokens::space_xxs)))
-          let _ = slot.box(fn(w : view::View) -> Unit {
-            let _ = w.words_runs(view::Live::By(fn() {
-              let c = comma_ui::colors()
-              let runs = [text::plain(label)]
-              if guest {
-                runs.push(text::Run::{ ..text::plain(" · " + msg("people_member_guest_tag")), color: c.text_quaternary })
-              }
-              runs
-            }), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-          })
+          row_label_node(slot, k.0, k.1)
         })
       }
       let body = row_box.box(fn(b : view::View) -> Unit { let _ = b.min_width(view::Live::Is(Some(0.0))) })
@@ -5504,19 +6209,20 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
           let _ = w.min_width(view::Live::Is(Some(0.0))).radius(view::Live::Is(comma_tokens::radius_xl))
           let prev_flags = signals::ref_new(0)
           let failed_mounted = signals::ref_new(false)
+          let gathered_once = signals::ref_new(false)
           let check_failed_live = fn() {
             let mid = read_msg().id
             mid != "" && failed.has(mid)
           }
-          // Unboxed bitmask (bit 0 = revealed, bit 1 = reply_hidden, bit 2 = failed) avoids per-scroll tuple allocs.
+          // Unboxed bitmask (bit 0 = revealed, bit 1 = gathered in the open reply thread, bit 2 = failed) avoids per-scroll tuple allocs.
           let read_row_flags = fn() -> Int {
             let mid = read_msg().id
             if mid == "" {
               return 0
             }
             let mut bits = if is_revealed(mid) { 1 } else { 0 }
-            match is_reply_hidden {
-              Some(hidden_fn) => if hidden_fn(mid) { bits = bits | 2 }
+            match gather {
+              Some(g) => if g.ids.has(mid) { bits = bits | 2 }
               None => ()
             }
             if is_user_kind && model.is_some() && thread != "" && failed.has(mid) {
@@ -5537,9 +6243,22 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
                 let _ = w.ground(view::Live::Is(0L))
               }
             }
-            if hid != ((prev & 2) != 0) {
-              let _ = w.alpha(view::Live::Is(if hid { 0.0 } else { 1.0 }))
+            // (gathered in the open reply thread: one thing with its copy there from then on, as `message_row` says
+            // it, by the message this row shows now)
+            if hid && !gathered_once.v {
+              match gather {
+                Some(g) => {
+                  gathered_once.v = true
+                  let mine_now = fn() -> Bool { let mid = read_msg().id; mid != "" && g.ids.has(mid) }
+                  let _ = w.shared(view::Live::By(fn() { if mine_now() && !g.fades.get() { g.share_id(read_msg().id) } else { "" } }), g.flight, stays=true)
+                  let _ = w.alpha(view::Live::By(fn() { if g.fades.get() && mine_now() { 0.0 } else { 1.0 } }))
+                  g.widen(w, mine_now)
+                  g.holds(w, fn() { signals::untracked(fn() { read_msg().id }) })
+                }
+                None => ()
+              }
             }
+
             if fail && !failed_mounted.v {
               match model {
                 Some(mdl) if is_user_kind && thread != "" => {
@@ -5818,7 +6537,7 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
           let _ = under.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false)).clips(view::Live::Is(true))
           // (inside the scroll area's mask as the column is: its ends fade with the rows')
           let _ = under.fades(view::Live::By(fn() { thread_edge_fades(sc.drawn(frame.tree), sc.reach()) }))
-          reply_lines_overlay(under, mdl, sender, pver, pbox, ReplyRows::{ frames: row_frames, views: row_views, bubbles: row_bubbles, avatars: row_avatars, previews: row_previews, is_user: row_is_user, ver: anchors_ver }, moved=fn() { sc.drawn(frame.tree) })
+          reply_lines_overlay(under, mdl, sender, pver, pbox, ReplyRows::{ frames: row_frames, views: row_views, bubbles: row_bubbles, avatars: row_avatars, previews: row_previews, is_user: row_is_user, ver: anchors_ver }, moved=fn() { sc.drawn(frame.tree) }, gather?=gather)
         })
       }
       _ => ()
@@ -6036,7 +6755,12 @@ fn selection_quote_bar(frame : view::View, lane : view::View, m : comma_app_stat
 /// taken away or sent again; one still uploading goes with the message, which stands as sending till it does. The
 /// prompt field's node. With `keeps_draft` (and a model) what is typed is `thread`'s draft: it comes back when the
 /// composer is made again, and goes once sent.
-pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true) -> view::View {
+/// `lead`: what stands at its start in the add button's place (a composer of its own's close, ScreenFrameMark.tsx
+/// `toolbarLeading`); `sends_empty`: it goes with no words too (`submitDisabled={false}`), its send arrow always there;
+/// `voice`: whether it dictates (a composer with no model has none); `clears_on_send`: whether its words go as it sends
+/// (false: what it sends to clears them, where it took them). The screens' selections staged with their pictures go
+/// folded after its words (`compose_with_screen_notes`).
+pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) -> Unit, placeholder~ : String = msg("chat_composer_placeholder"), model? : comma_app_state::AppModel, thread~ : String = "home", keeps_draft~ : Bool = true, lead? : (view::View, () -> Option[comma_ui::Layer]) -> Unit, sends_empty~ : Bool = false, voice~ : Bool = true, clears_on_send~ : Bool = true) -> view::View {
   let m = match model { Some(x) => x; None => comma_app_state::AppModel::new(tasks=[], threads=[]) }
   let drafts = model.is_some() && keeps_draft
   // (its mentions: each a token over its words, the label shown and what the Agent reads)
@@ -6124,7 +6848,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveSnippet(x.id))))
       }
     }
-    if !(can_send_text(s) || quotes.length() > 0 || signals::untracked(has_files)) {
+    if !(sends_empty || can_send_text(s) || quotes.length() > 0 || signals::untracked(has_files)) {
       return
     }
     // (a file that failed holds it: nothing goes, nothing is dropped)
@@ -6137,14 +6861,31 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
       m.say("Wait for the attachments to upload", title_zh="附件还在上传，请稍候")
       return
     }
-    let s = comma_app_state::compose_with_quotes(comma_app_state::compose_with_snippets(s, snippets), quotes)
+    let staged_keys : Array[String] = []
+    if model.is_some() {
+      for d in signals::untracked(fn() { m.pasted_for(thread) }).items {
+        staged_keys.push(d.key)
+      }
+    }
+    let screens = if model.is_some() { signals::untracked(fn() { m.screen_notes_for(thread, staged_keys) }) } else { [] }
+    let s = comma_app_state::compose_with_quotes(comma_app_state::compose_with_snippets(comma_app_state::compose_with_screen_notes(s, screens), snippets), quotes)
+    // (a screen's picture goes named as its note is numbered (draftSelections.ts `pictureName`))
+    let picture_names = comma_app_state::screen_picture_names(screens)
+    let named = fn(key : String, name : String) -> String {
+      for x in picture_names {
+        if x.0 == key {
+          return x.1
+        }
+      }
+      name
+    }
     let pasted = signals::untracked(fn() { m.pasted_for(thread) })
     let picked = signals::untracked(fn() { m.attachments_for(thread) })
     let going_ord : Array[(Int, String, String)] = []
     let mut waiting = false
     for d in pasted.items {
       match d.status {
-        comma_app_state::AttachmentStatus::Uploaded(path) => going_ord.push((m.attachment_order_of(d.key), d.name, path))
+        comma_app_state::AttachmentStatus::Uploaded(path) => going_ord.push((m.attachment_order_of(d.key), named(d.key, d.name), path))
         comma_app_state::AttachmentStatus::LocalStaged => ()
         _ => waiting = true
       }
@@ -6172,7 +6913,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
       let prep_keys : Array[String] = []
       for d in pasted.items {
         if !(d.status is comma_app_state::AttachmentStatus::LocalStaged) {
-          ordered.push((m.attachment_order_of(d.key), d.name, d.key))
+          ordered.push((m.attachment_order_of(d.key), named(d.key, d.name), d.key))
         }
       }
       for a in picked {
@@ -6222,7 +6963,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         m.forget_attachment_order(pk)
       }
       took()
-      write("")
+      if clears_on_send { write("") }
       return
     }
     if model.is_some() && going_ord.length() > 0 {
@@ -6238,12 +6979,12 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         }
       }
       took()
-      write("")
+      if clears_on_send { write("") }
       return
     }
     send(s)
     took()
-    write("")
+    if clears_on_send { write("") }
   }
   let role = comma_ui::with_tracking(comma_tokens::type_small, -0.14 / comma_tokens::type_small.size)
   let shell : view::View = parent.box(fn(_s : view::View) -> Unit { () })
@@ -6321,9 +7062,11 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   })
   ui::field_backdrop(inner, field)
   let toolbar_inset = (composer_toolbar_height - 30.0) / 2.0
+  let lead_with = lead
   inner.show(fn() { !voice_busy() }, fn(lead : view::View) -> Unit {
     let _ = lead.over(view::Live::Is(true), edges=(Some(0.0), None, None, Some(toolbar_inset)))
     // (`bg-quaternary hover:bg-fg-senary`, "Add files and more" with `@`)
+    match lead_with { Some(make) => { make(lead, layer); return } None => () }
     let _ = round_button(lead, ic("PlusIcon"), fn() { msg("ui_ai_add_attachment") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thread, comma_app_state::PickFor::PickAttach))) }, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~, tip=fn() { msg("ui_ai_add_files_and_more") }, keys=["@"])
   })
   grown.push(inner)
@@ -6578,18 +7321,18 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   }
   // (the toolbar's end (ToolbarSendControls.tsx, `gap-md`): no words, the microphone as the primary button; words or
   // files, the voice button `bg-transparent hover:bg-quaternary` beside the send arrow, off while a file failed)
-  let filled = fn() { can_send_text(typed.get()) || has_files() }
+  let filled = fn() { sends_empty || can_send_text(typed.get()) || has_files() }
   let voice_tip = fn() { msg("ui_ai_click_or_hold") + " " + msg("ui_ai_to_dictate") }
   // (Ctrl+D on every platform: the Mac's Control glyph there, its name elsewhere)
   let voice_keys = comma_app_state::accel_caps("Ctrl+D", m.platform)
   let tail = inner.box(fn(x : view::View) -> Unit {
     let _ = x.over(view::Live::Is(true), edges=(None, None, Some(0.0), Some(toolbar_inset))).height(view::Live::Is(Some(30.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
   })
-  tail.show(fn() { !voice_busy() && filled() }, fn(v : view::View) -> Unit {
+  tail.show(fn() { voice && !voice_busy() && filled() }, fn(v : view::View) -> Unit {
     let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice, fn() { comma_ui::alpha(comma_ui::colors().bg_quaternary, 0.0) }, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~, tip=voice_tip, keys=voice_keys)
   })
   tail.switch_by(fn() { if voice_busy() { 0 } else if filled() { 2 } else { 1 } }, fn(v : view::View, k : Int) -> Unit {
-    if k == 1 {
+    if k == 1 && voice {
       let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice, fn() { comma_ui::colors().button_primary_bg }, fn() { comma_ui::colors().button_primary_bg_hover }, fn() { comma_ui::colors().ai_input_panel_icon_fg }, layer~, tip=voice_tip, keys=voice_keys)
     } else if k == 2 {
       // (`bg-ai-input-panel-bg-disabled text-ai-input-panel-icon-disabled` while it cannot go)
@@ -6863,7 +7606,7 @@ fn voice_strip(v : view::View, m : comma_app_state::AppModel, inset : Double, la
         let _ = c.box(fn(sp : view::View) -> Unit {
           let _ = sp.width(view::Live::Is(Some(30.0))).height(view::Live::Is(Some(30.0))).radius(view::Live::Is(15.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().button_primary_bg }))
           let spin = comma_ui::icon_node(sp, ic("LoadingCircleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().ai_input_panel_icon_fg })
-          let _ = spin.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * spin.cycle(comma_tokens::ms_task_status_spin) } }))
+          ui::cycle_spin(spin, comma_tokens::ms_task_status_spin)
         })
       } else {
         let _ = round_button(c, ic("CheckIcon"), fn() { msg("ui_ai_confirm_voice_recording") }, fn() { dictate(comma_app_state::DictationEvent::Stop) }, fn() { comma_ui::colors().button_primary_bg }, fn() { comma_ui::colors().button_primary_bg_hover }, fn() { comma_ui::colors().ai_input_panel_icon_fg }, layer~, tip=fn() { msg("ui_ai_confirm_voice_recording") }, keys=["↩"])
@@ -8106,7 +8849,9 @@ fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Si
         StagedState::StagedFailed => {
           // (aiInputImageAttachmentError: the whole tile is the retry)
           let _ = plain_button(t, fn() { msg("ui_ai_upload_retry_named", args=[("name", f.name)]) }, retry, fn(b : view::View) {
-            let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_2xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_error_primary }))
+            // (held: sunk as a flat Button's face, never a scale)
+            let hd = comma_ui::hand(b)
+            let _ = b.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0))).radius(view::Live::Is(comma_tokens::radius_2xl)).ground(view::Live::By(fn() { comma_ui::colors().bg_error_primary })).inset_shadows(view::Live::By(fn() { hd.sink() }))
             let _ = comma_ui::icon_node(b, ic("ReloadIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().text_error_primary })
             let _ = words_node(b, fn() { msg("ui_ai_upload_retry") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, max_lines=1)
           })
@@ -8122,7 +8867,7 @@ fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Si
               })
             }
             let spin = comma_ui::icon_node(b, ic("LoadingCircleIcon"), comma_ui::tw(5.0), fn() { if here { comma_ui::colors().fg_white } else { comma_ui::colors().ai_input_header_text_secondary } })
-            let _ = spin.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * spin.cycle(comma_tokens::ms_task_status_spin) } }))
+            ui::cycle_spin(spin, comma_tokens::ms_task_status_spin)
             b.show(fn() { f.size > 0L && m.attach_uploaded(f.key) > 0L }, fn(pct_box : view::View) -> Unit {
               let _ = pct_box.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
               let _ = words_node(pct_box, fn() { upload_progress_pct(m.attach_uploaded(f.key), f.size).to_string() + "%" }, comma_tokens::type_mini, fn() { if here { comma_ui::colors().fg_white } else { comma_ui::colors().ai_input_header_text_secondary } }, max_lines=1)
@@ -8382,16 +9127,21 @@ fn left_out_note(parent : view::View, m : comma_app_state::AppModel, thread : St
 }
 
 ///|
-/// The "Back to bottom" pill over a thread's foot (ThreadScrollViewport.tsx, `.comma-chat-new-pill`).
+/// The "Back to bottom" pill over a thread's foot (ThreadScrollViewport.tsx, `.comma-chat-new-pill`), lit under the
+/// pointer and sunk while held.
 pub fn back_to_bottom(parent : view::View, press : () -> Unit) -> view::View {
   plain_button(parent, fn() { msg("chat_back_to_bottom") }, press, fn(b : view::View) {
     // (`.comma-chat-new-pill`: `padding: 6px 12px` inside a 1px border-primary, radius 999px, bg-primary, shadow-md;
     // `0.8125rem` (text-sm) weight 500 in text-secondary: `<span aria-hidden>↓</span> Back to bottom`, one space apart)
     let border = comma_tokens::border_width_default
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg + border, comma_tokens::space_sm + border, comma_tokens::space_lg + border, comma_tokens::space_sm + border)))
-    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (border, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
-    let _ = words_node(b, fn() { "↓" }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
-    let _ = words_node(b, fn() { msg("chat_back_to_bottom") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
+    // (under the pointer `bg-secondary` and text-primary, a secondary-gray Button's hover; held bg-tertiary, sunk as a
+    // flat Button is and its shadow down to `shadow-sm`: never a scale)
+    let hand = comma_ui::hand(b)
+    let ink = fn() { let c = comma_ui::colors(); hand.ink(c.text_secondary, c.text_primary) }
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { hand.neutral(comma_ui::colors().bg_primary) }, edge=fn() { (border, comma_ui::colors().border_primary) }, shadow=fn() { if hand.held_share() < 0.5 { comma_ui::elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) } else { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) } }, insets=fn() { hand.sink() })
+    let _ = words_node(b, fn() { "↓" }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium)
+    let _ = words_node(b, fn() { msg("chat_back_to_bottom") }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium)
   })
 }
 
@@ -9006,11 +9756,15 @@ fn chat_file_card(parent : view::View, name : String, mime : String, size~ : Int
   }
   let _ = parent.box(fn(card : view::View) -> Unit {
     let card_hot = signals::signal(false)
+    // (held: bg-tertiary, `.chat-panel-file-preview-trigger:active`)
+    let card_held = signals::signal(false)
     let hand = comma_ui::eased_by(card, fn() { card_hot.get() || comma_ui::lit(card, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let held = comma_ui::eased_by(card, fn() { card_held.get() }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = card.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(60.0))).width(view::Live::Is(Some(comma_tokens::width_sm))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_md + comma_tokens::space_xxs)))
-    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary_hover, hand.shown(card), c.bg_popup_secondary) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_tertiary, held.shown(card), comma_ui::mix(c.bg_secondary_hover, hand.shown(card), c.bg_popup_secondary)) }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let body = fn(inner : view::View) {
       inner.reacts(fn() { comma_ui::lit(inner, fn() { true }) }, fn(v : Bool) { card_hot.set(v) })
+      inner.reacts(fn() { inner.pressed() }, fn(v : Bool) { card_held.set(v) })
       let _ = inner.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
       let _ = file_type_icon_node(inner, name, mime~, size=comma_tokens::space_3xl)
       let _ = inner.box(fn(w : view::View) -> Unit {
@@ -9226,7 +9980,6 @@ fn message_words(msg_ : comma_app_state::Message) -> String {
 pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread : String, now : () -> comma_app_state::Message) -> Unit {
   let cm = comma_ui::ContextMenu::new()
   let _ = comma_ui::context_menu_on(anchor, cm)
-  let id = now().id
   // (its menu made the first time it opens: by then the frame's layer is known, on every page)
   let made = signals::ref_new(false)
   let _ = anchor.reacts(fn() { cm.is_open() }, fn(on : Bool) -> Unit {
@@ -9244,6 +9997,9 @@ pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread :
                 None => None
               }
             })
+            // (the message its row shows as the menu opens, not as the row was made: Reply only where that one is
+            // committed (replyThread.ts `canReplyTo`: never the reply streaming in, a send not yet taken or failed))
+            let shown = signals::untracked(fn() { now().id })
             comma_ui::copy_menu_entries(fn(what : String) {
               if what == "forward" && share is Some(_) {
                 let title = match comma_app_state::find_task(signals::untracked(fn() { m.tasks.get() }), thread) { Some(t) => t.title; None => "" }
@@ -9255,12 +10011,13 @@ pub fn message_menu(anchor : view::View, m : comma_app_state::AppModel, thread :
                 ui::clipboard_set(message_words(now()))
                 m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
               } else if what == "reply" {
+                // (the message its row shows as it is pressed: a row is taken for another message as the list scrolls)
                 let msg_ = now()
-                m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread, excerpt: cut_words(outline_words(msg_), 139), from: msg_.from, message_id: id }))
+                m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread, excerpt: cut_words(outline_words(msg_), 139), from: msg_.from, message_id: msg_.id }))
               } else if what == "forward" {
-                open_send_to(m, id)
+                open_send_to(m, now().id)
               }
-            }, copy=msg("common_copy"), reply=if thread != "" && id != "" { msg("chat_reply") } else { "" }, forward=if share is Some(_) { msg("chat_forward_share_image") } else if id != "" && thread != "home" && !signals::untracked(fn() { m.is_together(thread) }) { msg("chat_forward_collaboration") } else { "" })
+            }, copy=msg("common_copy"), reply=if thread != "" && m.can_reply_to(thread, shown) { msg("chat_reply") } else { "" }, forward=if share is Some(_) { msg("chat_forward_share_image") } else if shown != "" && thread != "home" && !signals::untracked(fn() { m.is_together(thread) }) { msg("chat_forward_collaboration") } else { "" })
           }, label=msg("chat_copy_message"))
         }
         None => ()
@@ -9609,13 +10366,7 @@ enum SlotLine {
 /// for its first reply (not in a Task together, whose line follows its Worker alone), typing while the reply is written, the step it runs (`tool_label`, with how long past five
 /// seconds), waiting on its Tasks, or working once its reply is out and it goes on; on Home, idle, the Task this chat
 /// made that its Worker runs; in a new Task, before anyone reports, working. `messages` the thread's.
-fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[comma_app_state::Message]) -> SlotLine {
-  let live = chat_live_of(m, thread)
-  let ps = match live { Some(l) => l.status; None => None }
-  let act = match live { Some(l) => l.activity; None => None }
-  let reply = match live { Some(l) => l.reply; None => comma_app_state::ReplyWait::NotAwaited }
-  let now = m.clock.get()
-  // (the newest turn: the person's last message and what came after it)
+fn scan_slot_messages(messages : Array[comma_app_state::Message]) -> (Bool, Bool, Bool) {
   let mut last_mine = -1
   for i, x in messages {
     if mine(x) {
@@ -9624,26 +10375,70 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
   }
   let has_response = last_mine >= 0 && last_mine < messages.length() - 1
   let ended_failed = messages.length() > 0 && turn_failed_of(messages[messages.length() - 1]) is Some(_)
+  let single_non_mine = messages.length() == 1 && !mine(messages[0])
+  (has_response, ended_failed, single_non_mine)
+}
+
+fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[comma_app_state::Message], now_override~ : Int64 = 0L) -> SlotLine {
+  slot_line_scanned(m, thread, scan_slot_messages(messages), fn() { messages }, now_override~)
+}
+
+fn slot_line_scanned(m : comma_app_state::AppModel, thread : String, msg_state : (Bool, Bool, Bool), home_messages : () -> Array[comma_app_state::Message], now_override~ : Int64 = 0L) -> SlotLine {
+  let live = chat_live_of(m, thread)
+  let ps = match live { Some(l) => l.status; None => None }
+  let act = match live { Some(l) => l.activity; None => None }
+  let reply = match live { Some(l) => l.reply; None => comma_app_state::ReplyWait::NotAwaited }
+  let now = if now_override > 0L { now_override } else { m.clock.get() }
+  let (has_response, ended_failed, single_non_mine) = msg_state
   if ended_failed {
     return SlotLine::SlotNone
   }
   // (a send begun here waits on its reply as the core says: `locallyAwaitingReply`, let go as it fails or at 150 s)
   let awaiting = !has_response && reply == comma_app_state::ReplyWait::AwaitedHere
   let (state, loop_wake) = match ps { Some(p) => (p.state, p.loop_wake); None => ("", false) }
-  let router_active = state == "active" && !loop_wake
+  let hide_loop_wake = thread == "home" && loop_wake
+  let router_active = state == "active" && !hide_loop_wake
   let answers_other = router_active && (match ps { Some(p) => p.working.length() > 0; None => false })
   let waiting = router_active && (match ps { Some(p) => p.waiting; None => false })
   let wait_tool = match ps { Some(p) => if router_active { p.wait_tool } else { "" }; None => "" }
   let started = match ps { Some(p) => p.wait_started_ms; None => 0L }
   let seconds = if started > 0L && now > started { (now - started) / 1000L } else { 0L }
-  let live_activity = match act { Some(a) => !answers_other && !waiting && a.status == "running" && state != "stopped" && !loop_wake; None => false }
+  let live_activity = match act { Some(a) => !answers_other && !waiting && a.status == "running" && state != "stopped" && !hide_loop_wake; None => false }
+  let ps_exec_summary : Option[String] = match ps {
+    Some(p) if !answers_other && !waiting && router_active =>
+      if p.tool_goal.trim(" ").to_string() != "" {
+        Some(p.tool_goal)
+      } else {
+        match tool_label(p.tool_name, false, target=p.tool_target) {
+          Some(s) => Some(s)
+          None => tool_label(wait_tool, false)
+        }
+      }
+    _ => None
+  }
   let exec_summary : Option[String] = match act {
     Some(a) if live_activity && a.phase == "execution" && a.public =>
       if a.goal.trim(" ").to_string() != "" { Some(a.goal) } else { tool_label(a.tool, false, target=a.target) }
-    _ => if !answers_other && !waiting && router_active { tool_label(wait_tool, false) } else { None }
+    _ => ps_exec_summary
   }
-  let fallback_key = if waiting { msg("chat_tool_wait") } else if has_response { msg("chat_activity_working") } else { msg("chat_activity_thinking") }
-  let fallback = if waiting { with_elapsed(msg("chat_tool_wait"), seconds, true) } else if has_response { msg("chat_activity_working") } else { msg("chat_activity_thinking") }
+  let task_live_milestone : Option[String] = if thread != "home" {
+    match m.task_detail_of(thread) {
+      Some(d) if d.live_milestone.trim(" ").to_string() != "" => Some(d.live_milestone)
+      _ => None
+    }
+  } else {
+    None
+  }
+  let non_router_active = match ps { Some(p) => p.actor_role != "router"; None => true }
+  let task_milestone_fallback = if non_router_active { task_live_milestone } else { None }
+  let fallback_key = match task_milestone_fallback {
+    Some(lm) => lm
+    None => if waiting { msg("chat_tool_wait") } else if has_response { msg("chat_activity_working") } else { msg("chat_activity_thinking") }
+  }
+  let fallback = match task_milestone_fallback {
+    Some(lm) => lm
+    None => if waiting { with_elapsed(msg("chat_tool_wait"), seconds, true) } else if has_response { msg("chat_activity_working") } else { msg("chat_activity_thinking") }
+  }
   let active_key = match act {
     Some(a) if !has_response && live_activity && a.phase == "messaging" => msg("chat_activity_typing")
     Some(a) =>
@@ -9660,7 +10455,7 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
         Some(s) => if wait_tool != "" { with_elapsed(s, seconds, false) } else { s }
         None => if live_activity && a.public && a.phase == "thinking" && a.summary.trim(" ").to_string() != "" { a.summary } else { fallback }
       }
-    None => match exec_summary { Some(s) => with_elapsed(s, seconds, false); None => fallback }
+    None => match exec_summary { Some(s) => if wait_tool != "" { with_elapsed(s, seconds, false) } else { s }; None => fallback }
   }
   // (a send's own wait ends with the first word of the round: its participant's status or Activity frame; a Task
   // together's line follows its Worker alone, as a Task's participants' statuses take ActivityLine.tsx's line: a line
@@ -9714,7 +10509,7 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
           }
         }
       }
-      for said in messages {
+      for said in home_messages() {
         let agent = said.from != ""
         for p in said.parts {
           match p {
@@ -9733,11 +10528,11 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
         }
       }
     }
-  } else if ps.is_none() && messages.length() == 1 && !mine(messages[0]) {
+  } else if ps.is_none() && single_non_mine {
     // (workerStarting.ts: a Task in progress whose newest message is still its brief, before anyone reports)
     match comma_app_state::find_task(m.tasks.get(), thread) {
       Some(t) if t.state == comma_app_state::TaskState::InProgress => {
-        let w = msg("chat_activity_working")
+        let w = match task_live_milestone { Some(lm) => lm; None => msg("chat_activity_working") }
         return SlotLine::SlotActive(w, "", w)
       }
       _ => ()
@@ -9749,22 +10544,29 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
 // (the line's words changing: the old ones leave `md` up as the new rise `md` from below, both at once (one layer
 // readable through the swap: ai-activity.css `.comma-ai-activity-text-layer`, enter over state-change, exit over
 // reveal-item, on smooth-out); while work runs a band of light sweeps the new ones (shine_band, shine_glyph), on the
-// resident clock; still with motion reduced)
-fn slot_words(parent : view::View, words : () -> String, key : () -> String, working : Bool, scroll : view::Scroll, breath : view::StepCycle) -> Unit {
+// window's 60 Hz steps; still with motion reduced; `held`: what else of its bubble moves by those steps (its ground's
+// breath, its mark), still with the band while the page scrolls)
+fn slot_words(parent : view::View, words : () -> String, key : () -> String, working : Bool, scroll : view::Scroll, held : Array[view::StepCycle]) -> Unit {
   let _ = parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
     let now = signals::signal(signals::untracked(words))
     let was = signals::signal("")
+    let last_key : signals::Ref[String] = signals::ref_new(signals::untracked(key))
     let turn = signals::signal(0)
     let come : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(1.0))
     let gone : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(0.0))
     cell.reacts(words, fn(next : String) -> Unit {
       let cur = signals::untracked(fn() { now.get() })
+      let next_key = signals::untracked(key)
       if next == cur {
         return
       }
-      was.set(cur)
       now.set(next)
+      if next_key == last_key.v {
+        return
+      }
+      last_key.v = next_key
+      was.set(cur)
       gone.v = comma_ui::Eased::new(1.0)
       gone.v.go(cell, 0.0, comma_tokens::ms_reveal_item, comma_tokens::ease_smooth_out)
       come.v = comma_ui::Eased::new(0.0)
@@ -9799,7 +10601,9 @@ fn slot_words(parent : view::View, words : () -> String, key : () -> String, wor
         let resume = fn() {
           paused.v = false
           sweep.resume()
-          breath.resume()
+          for c in held {
+            c.resume()
+          }
         }
         line.owns(fn() { (cancel.v)() })
         line.reacts(key, fn(_) {
@@ -9817,7 +10621,9 @@ fn slot_words(parent : view::View, words : () -> String, key : () -> String, wor
           (cancel.v)()
           paused.v = true
           sweep.pause()
-          breath.pause()
+          for c in held {
+            c.pause()
+          }
           cancel.v = ui::after(line, 120.0, resume)
         }, at_start=false)
       }
@@ -9853,17 +10659,37 @@ fn shine_spread(words : String) -> Double {
   if n.to_double() * 5.0 < 48.0 { n.to_double() * 5.0 * scale } else { 48.0 * scale }
 }
 
-// (a glyph's colour under the band (ai-activity.css `.comma-ai-activity-text-summary[data-shimmer-ready]::after`): the
-// words' colour, under a gradient at 105deg, transparent `spread` out from its middle, then the words' colour 42% in
-// the brand-300 (brand-50 after the middle) at 0.72 of it, brand-300 and brand-50 at 0.44 of that, brand-200 and
-// brand-100 a third of that in; taken where the glyph's middle is, along the gradient's line at the line's middle
-// (its x by sin 105deg))
+// (a glyph under the band (ai-activity.css `.comma-ai-activity-text-summary[data-shimmer-ready]::after`, a gradient
+// masked to the text): the band's colour where the glyph's advance starts and where it ends (shine_band_ink), the renderer's
+// gradient between them, so the light crosses a glyph a pixel at a time and meets its neighbour's at their shared
+// edge. One colour for a whole glyph, taken at its middle, lit a short line (three CJK glyphs under a band no wider
+// than one) a glyph at a time. The glyph's own colour where the band is wholly off it.)
 fn shine_glyph(band : Option[(Double, Double, (Int64, Int64, Int64))], at : view::GlyphAt) -> view::GlyphLook {
-  guard band is Some((middle, spread, (base, left, right))) else { return view::GlyphLook::still() }
+  guard band is Some((middle, spread, inks)) else { return view::GlyphLook::still() }
   if at.line < 0 { return view::GlyphLook::still() }
-  let d = (at.cx - middle) * 0.9659258262890683
-  if d <= -spread || d >= spread {
+  // (along the gradient's line at the line's middle: its x by sin 105deg)
+  let half = if at.w > 0.0 { at.w * 0.5 } else { 0.0 }
+  let d0 = (at.cx - half - middle) * 0.9659258262890683
+  let d1 = (at.cx + half - middle) * 0.9659258262890683
+  if d1 <= -spread || d0 >= spread {
     return view::GlyphLook::still()
+  }
+  let from = shine_band_ink(d0, spread, inks)
+  let to = shine_band_ink(d1, spread, inks)
+  if from == to {
+    view::GlyphLook::of(color=from)
+  } else {
+    view::GlyphLook::of(color=from, color_right=to)
+  }
+}
+
+// (the band's colour `d` from its middle over the words' own (`base`): under a gradient at 105deg, transparent `spread`
+// out from its middle, then the words' colour 42% in the brand-300 (brand-50 after the middle) at 0.72 of it, brand-300
+// and brand-50 at 0.44 of that, brand-200 and brand-100 a third of that in)
+fn shine_band_ink(d : Double, spread : Double, inks : (Int64, Int64, Int64)) -> Int64 {
+  let (base, left, right) = inks
+  if d <= -spread || d >= spread {
+    return base
   }
   let mid = spread * 0.72
   let core = mid * 0.44
@@ -9885,17 +10711,23 @@ fn shine_glyph(band : Option[(Double, Double, (Int64, Int64, Int64))], at : view
     comma_ui::mix(0L, (d - mid) / (spread - mid), right)
   }
   let a = (c & 0xFFL).to_double() / 255.0
-  view::GlyphLook::of(color=comma_ui::mix(c | 0xFFL, a, base))
+  comma_ui::mix(c | 0xFFL, a, base)
 }
 
-// (the Comma mark on its disc, a status line's avatar: `.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark`)
-fn router_disc(parent : view::View) -> Unit {
+// (the Comma mark on its disc, a working line's avatar: `.comma-chat-assistant-source-avatar.comma-chat-assistant-router-mark`,
+// its mark the logo's loop at 68% of the disc (`> .comma-logo-animation`: the static mark's 85% less its 2/20 margin).
+// The loop's cycle.)
+fn router_disc(parent : view::View) -> Array[view::StepCycle] {
+  let cycles : Array[view::StepCycle] = []
   let _ = parent.box(fn(a : view::View) -> Unit {
     let side = comma_tokens::space_3xl
     let _ = a.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-    let _ = comma_ui::product_mark_node(a, side=side * 0.85, ink=fn() { comma_ui::colors().text_primary })
+    for c in comma_logo_loop_node(a, side * 0.68, fn() { comma_ui::colors().text_primary }, true) {
+      cycles.push(c)
+    }
   })
+  cycles
 }
 
 // (a stop's way out in its card (`.comma-chat-notice-card-action`): 28 high, `md + xxs` in, 1px button-secondary-border,
@@ -10289,6 +11121,34 @@ fn stop_card(parent : view::View, label : String, notice : Option[StopNotice]) -
 }
 
 ///|
+/// A generated UI that failed as the chat's notice card (WidgetFailureNotice.tsx, chat-notice.css
+/// `.comma-chat-notice-card`, `.comma-chat-widget-failure`: `md` over it): its items centred, the 20 triangle in
+/// fg-error-primary, one sentence (medium) over what to do (secondary) `xxs` apart, Retry at its end; the frame,
+/// insets and action as `stop_card`'s; read out as an alert.
+pub fn ui_failed_card(parent : view::View, m : comma_app_state::AppModel, c : comma_app_state::Card, load : Bool) -> view::View {
+  let copy = msg(if load { "chat_ui_load_failed" } else { "chat_ui_display_failed" })
+  parent.box(fn(n : view::View) -> Unit {
+    let _ = n
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .min_height(view::Live::Is(Some(44.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .margin(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    .says(view::Live::Is(Some(view::said(view::Role::Alert, label=copy))))
+    comma_ui::face(n, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let _ = comma_ui::icon_node(n, comma_icons::outlined_exclamation_triangle, comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary })
+    let _ = n.box(fn(body : view::View) -> Unit {
+      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(body, fn() { copy }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      let _ = words_node(body, fn() { msg(if load { "chat_ui_load_failed_detail" } else { "chat_ui_display_failed_detail" }) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+    })
+    let _ = notice_action_by(n, fn() { msg("common_retry") }, fn() { m.act(comma_app_state::AppAction::CardSubmit(c)) }, false)
+  })
+}
+
+///|
 /// The reply's status line under `thread`'s newest turn (ActivityLine.tsx ParticipantStatusSlot, chat-task-dock.css
 /// `.comma-chat-activity-slot`): one 40-high line kept for it whether anything shows (so the thread moves nothing as it
 /// comes and goes), what `slot_line` says in it: the work in a bubble (`.comma-chat-thinking-bubble`: 40 high, `10px
@@ -10299,10 +11159,48 @@ fn stop_card(parent : view::View, label : String, notice : Option[StopNotice]) -
 /// 180ms (useThinkingContinuity), so a brief gap between two reports shows nothing new.
 fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : String, messages : () -> Array[comma_app_state::Message], scroll : view::Scroll) -> Unit {
   let in_task = thread != "home"
-  let wanted = parent.memo_by(fn() { slot_line(m, thread, messages()) }, fn(a, b) { a == b })
+  let elapsed_tick : signals::Signal[Int] = signals::signal(0)
+  let tick_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let stop_tick = fn() {
+    (tick_cancel.v)()
+    tick_cancel.v = fn() { () }
+  }
+  parent.owns(stop_tick)
+  let active_wait_started = parent.memo(fn() -> Int64 {
+    match chat_live_of(m, thread) {
+      Some(l) => match l.status {
+        Some(p) if p.state == "active" && !(thread == "home" && p.loop_wake) && p.wait_started_ms > 0L && (p.waiting || p.wait_tool != "") => p.wait_started_ms
+        _ => 0L
+      }
+      None => 0L
+    }
+  })
+  let rec_tick : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  rec_tick.v = fn() {
+    tick_cancel.v = ui::after(parent, 1000.0, fn() {
+      elapsed_tick.set(signals::untracked(fn() { elapsed_tick.get() }) + 1)
+      (rec_tick.v)()
+    })
+  }
+  parent.reacts(active_wait_started, fn(started : Int64) -> Unit {
+    stop_tick()
+    elapsed_tick.set(0)
+    if started > 0L {
+      (rec_tick.v)()
+    }
+  }, at_start=true)
+  let msg_state = parent.memo_by(fn() { scan_slot_messages(messages()) }, fn(a, b) { a == b })
+  let wanted = parent.memo_by(fn() {
+    let _ = m.clock.get()
+    let _ = elapsed_tick.get()
+    let _ = ui::this_window_focused()
+    let effective_now = ui::wall_ms().to_int64()
+    slot_line_scanned(m, thread, msg_state(), messages, now_override=effective_now)
+  }, fn(a, b) { a == b })
   // (what shows: what is wanted, a working line held 180ms past its end)
   let shown : signals::Signal[SlotLine] = signals::signal(signals::untracked(wanted))
   let hold : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  parent.owns(fn() { (hold.v)() })
   parent.reacts(wanted, fn(next : SlotLine) -> Unit {
     (hold.v)()
     hold.v = fn() { () }
@@ -10348,10 +11246,14 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
       let working = kind == 1
       let _ = v.box(fn(row : view::View) -> Unit {
         let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl))).min_width(view::Live::Is(Some(0.0)))
+        // (what moves by the window's steps beside the words' band: held with it while the page scrolls)
+        let held : Array[view::StepCycle] = []
         if in_task && working {
           // (`.comma-chat-activity-row:has(> .comma-chat-activity-avatars)`: into the avatar gutter)
           let _ = row.margin(view::Live::By(fn() { (-chat_gutter(row), 0.0, 0.0, 0.0) }))
-          router_disc(row)
+          for c in router_disc(row) {
+            held.push(c)
+          }
         }
         let bubble_body = fn(b : view::View) {
           let ground = fn() { comma_ui::colors().markdown_bg_message }
@@ -10362,6 +11264,8 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
             let _ = comma_ui::bubble_tail_node(g, comma_ui::BubbleSide::Others, ground)
           })
           let breath = ground_view.cycle_step(3600.0)
+          let moving = held.copy()
+          moving.push(breath)
           if working {
             // The label sets a new intrinsic width at once. Only the background's
             // transform breathes between those layout changes.
@@ -10372,15 +11276,26 @@ fn activity_slot(parent : view::View, m : comma_app_state::AppModel, thread : St
             }))
           }
           if !in_task {
-            let _ = comma_ui::product_mark_node(b, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary })
+            // (`.comma-chat-thinking-logo`: the logo 16 across, its loop running while work does (ActivityLine.tsx
+            // `<CommaLogoAnimation paused={!visible || active.length === 0} />`), at rest while it only waits)
+            for c in comma_logo_loop_node(b, comma_tokens::space_xl, fn() { comma_ui::colors().text_primary }, working) {
+              moving.push(c)
+            }
           }
-          slot_words(b, words, activity_key, working, scroll, breath)
+          slot_words(b, words, activity_key, working, scroll, moving)
         }
         if link == "" {
-          let _ = row.box(fn(b : view::View) -> Unit {
+          let b = row.box(fn(b : view::View) -> Unit {
             let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words())) }))
             bubble_body(b)
           })
+          if in_task && working {
+            match chat_layer() {
+              Some(layer) =>
+                comma_ui::tooltip_node(layer, b, words, side=view::Side::Top, delay=300.0)
+              None => ()
+            }
+          }
         } else {
           let b = plain_button(row, words, fn() { open_task_in(Some(m), link) }, fn(b : view::View) { bubble_body(b) })
           // (its card over it after 300ms (ActivityFocusCard.tsx): the Task's title and its Worker's latest step)

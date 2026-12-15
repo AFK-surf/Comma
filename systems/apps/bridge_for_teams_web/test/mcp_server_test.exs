@@ -319,6 +319,72 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
       assert {:ok, _session} = Sessions.fetch(other.token, touch: false)
     end
 
+    test "an AI colleague's text is written only in a browser; reads and pause stay open",
+         %{user: user, org: org, token: token} do
+      {:ok, project} =
+        BridgeForTeams.Projects.create_project(org.id, %{"name" => "Ops"},
+          creator_user_id: user.id
+        )
+
+      base = "/dashboard/api/v1/orgs/#{org.slug}"
+      swarm = "#{base}/projects/#{project.id}"
+      hire = %{"name" => "Support", "role_template" => "custom", "charter" => "Answer tickets."}
+      change = %{"role_template" => "custom", "charter" => "Answer tickets."}
+      doc = %{"content" => "# Plan", "base_revision" => nil}
+
+      for {method, path, body} <- [
+            {"POST", "#{base}/operators/hire", hire},
+            {"PATCH", "#{swarm}/operator", change},
+            {"PUT", "#{swarm}/operator/docs/memory", doc},
+            {"POST", "/orgs/#{org.slug}/%6Fperators/hire", hire},
+            {"PATCH", "#{swarm}/%6Fperator", change},
+            {"PUT", "#{swarm}/operator/%64ocs/memory", doc}
+          ] do
+        assert %{"status" => 403, "code" => "cli_session_not_allowed"} =
+                 error!(token, "cft_api_call", %{
+                   "method" => method,
+                   "path" => path,
+                   "body" => body
+                 }),
+               "#{method} #{path}"
+      end
+
+      assert %{operator_role_template: nil} = Repo.get!(BridgeForTeams.Schema.Project, project.id)
+
+      assert [_only] = Repo.get_by(BridgeForTeams.Schema.Project, org_id: org.id) |> List.wrap()
+
+      assert %{"members" => [_ | _]} =
+               ok!(token, "cft_api_call", %{
+                 "method" => "GET",
+                 "path" => "#{base}/operators/hire-options"
+               })
+
+      for {method, path, body} <- [
+            {"GET", "#{swarm}/operator", nil},
+            {"POST", "#{swarm}/operator/pause", %{"paused" => true}}
+          ] do
+        args = %{"method" => method, "path" => path}
+        args = if body, do: Map.put(args, "body", body), else: args
+
+        assert %{"status" => 404, "code" => "operator_not_found"} =
+                 error!(token, "cft_api_call", args),
+               "#{method} #{path}"
+      end
+
+      # On an AI colleague they answer.
+      {:ok, _} = BridgeForTeams.Operators.update_operator(org, project, user, change)
+
+      assert %{"operator" => %{"operator" => %{"role_template" => "custom"}}} =
+               ok!(token, "cft_api_call", %{"method" => "GET", "path" => "#{swarm}/operator"})
+
+      assert %{"paused" => false} =
+               ok!(token, "cft_api_call", %{
+                 "method" => "POST",
+                 "path" => "#{swarm}/operator/pause",
+                 "body" => %{"paused" => false}
+               })
+    end
+
     test "paths outside /dashboard/api/v1/ and other methods are refused",
          %{org: org, token: token} do
       for {method, path} <- [

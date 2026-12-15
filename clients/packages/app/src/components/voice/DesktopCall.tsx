@@ -82,11 +82,13 @@ export function useDesktopCallEnabled(): boolean {
   return getNativeBridge().platform === "electron";
 }
 
-/** The call, while one is dialled or up; null otherwise. */
+/** The call, while a non-text-only voice call is dialled or up; null otherwise. */
 export function useDesktopCall(): ActiveCall | null {
   const enabled = useDesktopCallEnabled();
   const { value } = useTopic(enabled ? { topic: "voiceCall" } : null);
-  return value && value.phase !== "idle" ? (value as ActiveCall) : null;
+  return value && value.phase !== "idle" && !value.textOnly
+    ? (value as ActiveCall)
+    : null;
 }
 
 /**
@@ -108,7 +110,7 @@ export function SidebarCallItem() {
   const integration = voice?.integration;
   const ready = (integration?.call_readiness ?? integration?.readiness)?.ready === true;
   if (!enabled || !voiceCall?.available) return null;
-  const active = voiceCall.phase !== "idle";
+  const active = voiceCall.phase !== "idle" && !voiceCall.textOnly;
   // A team workspace has no calls (product decision, zanwei.guo, 2026-12-01): no item to start one; a call started
   // elsewhere keeps its item to bring it forward.
   if (!active && (!workspaceId || !callable || !ready)) return null;
@@ -991,7 +993,7 @@ function HangUpButton() {
       className="comma-call-control"
       data-kind="hang-up"
       data-testid="voice-call-end"
-      onPress={() => void callApi("voiceCall.end", {})}
+      onPress={() => void callApi("voiceCall.end", { textOnly: false })}
     >
       <CallFilledIcon aria-hidden className="comma-call-hang-up-icon size-4" />
     </AriaButton>
@@ -1165,10 +1167,12 @@ export function DesktopCallAudio({
   const m = useCommaMessages();
   const enabled = useDesktopCallEnabled();
   const { value: voiceCall } = useTopic(enabled ? { topic: "voiceCall" } : null);
-  const call = voiceCall && voiceCall.phase !== "idle" ? voiceCall : null;
+  const call =
+    voiceCall && voiceCall.phase !== "idle" && !voiceCall.textOnly ? voiceCall : null;
   const callApi = useCall();
   const coreCall = useRef(callApi);
   coreCall.current = callApi;
+  const stopAudioRef = useRef<() => void>(() => undefined);
   const seenEndId = useRef<number | null>(null);
   const muted = call?.muted ?? false;
   const audio = useCallAudio();
@@ -1212,6 +1216,7 @@ export function DesktopCallAudio({
       current = null;
       callSession.setAudio(null);
     };
+    stopAudioRef.current = stop;
     const unsubscribe = bridge.voiceCall.onAudio((event) => {
       switch (event.kind) {
         case "start": {
@@ -1235,9 +1240,11 @@ export function DesktopCallAudio({
           current = next;
           callSession.setAudio(next);
           void next.start(callSession.devices()).catch(() => {
-            // No microphone (refused or missing): the call cannot be heard, so it ends.
+            // No microphone (refused or missing): the call cannot be heard, so it ends (never a text-only QCC call).
             if (current === next)
-              void coreCall.current("voiceCall.end", {}).catch(() => undefined);
+              void coreCall
+                .current("voiceCall.end", { textOnly: false })
+                .catch(() => undefined);
           });
           return;
         }
@@ -1256,12 +1263,19 @@ export function DesktopCallAudio({
       }
     });
     return () => {
+      stopAudioRef.current = () => undefined;
       unsubscribe();
       stop();
-      // The window is gone: with no surface and no audio left, the call itself ends.
-      void coreCall.current("voiceCall.end", {}).catch(() => undefined);
+      // The window is gone: with no surface and no audio left, the voice call itself ends (never a text-only QCC call).
+      void coreCall
+        .current("voiceCall.end", { textOnly: false })
+        .catch(() => undefined);
     };
   }, [enabled]);
+
+  useEffect(() => {
+    if (!call) stopAudioRef.current();
+  }, [call]);
 
   useEffect(() => {
     audio?.setMuted(muted);

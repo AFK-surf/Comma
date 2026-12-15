@@ -1,0 +1,124 @@
+// (P-92: Quick Chat on the Mac as the native QuickChatHost draws it, over a made-up desktop with a window and a Dock:
+// listening with no words (9980), with words as said (9981), the words open for editing with the tip over them (9982).
+// The effect is drawn without a captured screen, its light and shade alone.)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "view"
+
+let p92_dock : Double = 78.0
+
+// (the panel's frame on a display `w` × `h` whose Dock is `p92_dock` high, as the desktop app puts it)
+fn p92_panel_rect(w : Double, h : Double) -> (Double, Double, Double, Double) {
+  comma_app::quick_chat_words_rect((0.0, 0.0, w, h), (0.0, 25.0, w, h - 25.0 - p92_dock), short=0.0)
+}
+
+fn p92_quick_chat_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[], clock=comma_app_state::fixture_now_ms)
+  m.login.set(comma_app_state::LoginStage::SignedIn)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(
+    [comma_app_state::WorkspaceRef::{ id: "ws_lin", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }],
+    "ws_lin",
+  )))
+  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive)))
+  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetVoiceLevel(sid, 0.5)))
+  if which >= 9981 {
+    m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Remind me to send the quarterly report to Lin before Friday's review meeting.")))
+  }
+  if which == 9982 {
+    m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  }
+  let dark = fn() { comma_ui::is_dark() }
+  let _ = root.fill().ground(view::Live::By(fn() { if dark() { 0x10151FFFL } else { 0xC9D6E8FFL } }))
+  // A window of the app in front, its rows reaching under Quick Chat.
+  let _ = root.box(fn(win : view::View) -> Unit {
+    let _ = win
+    .over(view::Live::Is(true), edges=(Some(180.0), Some(64.0), Some(180.0), Some(p92_dock + 24.0)))
+    .padding(view::Live::Is((32.0, 28.0, 32.0, 28.0)))
+    .gap(view::Live::Is(14.0))
+    .clips(view::Live::Is(true))
+    comma_ui::face(
+      win,
+      fn() { 12.0 },
+      fn() { if dark() { 0x1B1F27FFL } else { 0xFFFFFFFFL } },
+      edge=fn() { (1.0, if dark() { 0xFFFFFF1FL } else { 0x0F172A1FL }) },
+    )
+    let _ = win.box(fn(title : view::View) -> Unit {
+      let _ = title
+      .words(view::Live::Is("Plugins"), look=comma_ui::words_in(comma_tokens::type_regular, weight=comma_tokens::weight_semibold))
+      .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+    })
+    let rows = [
+      ("Calendar", "Read and create events in your calendars."),
+      ("Notes", "Find, read and write notes."),
+      ("Design files", "Create, review and edit design files."),
+      ("Cloud drive", "Find, read and manage files in your drive."),
+      ("Mail", "Email, contacts and calendars through the official connector."),
+      ("Tickets", "Read and update the team's tickets."),
+      ("Spreadsheets", "Read and edit sheets, and build charts from them."),
+      ("Meetings", "Join, record and summarize meetings."),
+      ("Code hosting", "Review pull requests and read repositories."),
+      ("Maps", "Look up places and plan routes."),
+    ]
+    for r in rows {
+      let (name, about) = r
+      let _ = win.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .padding(view::Live::Is((16.0, 12.0, 16.0, 12.0)))
+        .gap(view::Live::Is(4.0))
+        comma_ui::face(
+          row,
+          fn() { 10.0 },
+          fn() { if dark() { 0xFFFFFF0AL } else { 0x0F172A08L } },
+          edge=fn() { (1.0, if dark() { 0xFFFFFF14L } else { 0x0F172A14L }) },
+        )
+        let _ = row.box(fn(n : view::View) -> Unit {
+          let _ = n
+          .words(view::Live::Is(name), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+        })
+        let _ = row.box(fn(a : view::View) -> Unit {
+          let _ = a
+          .words(view::Live::Is(about), look=comma_ui::words_in(comma_tokens::type_small))
+          .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+        })
+      })
+    }
+  })
+  // The Dock.
+  let _ = root.box(fn(dock : view::View) -> Unit {
+    let _ = dock
+    .over(view::Live::Is(true), edges=(Some(w / 2.0 - 230.0), None, Some(w / 2.0 - 230.0), Some(8.0)))
+    .height(view::Live::Is(Some(p92_dock - 14.0)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .gap(view::Live::Is(12.0))
+    comma_ui::face(
+      dock,
+      fn() { 20.0 },
+      fn() { if dark() { 0x2A2F3ACCL } else { 0xF2F5FACCL } },
+      edge=fn() { (1.0, if dark() { 0xFFFFFF24L } else { 0xFFFFFF99L }) },
+    )
+    for tint in [0x4F7BE8FFL, 0x35B37EFFL, 0xF2994AFFL, 0xEB5757FFL, 0x9B6DE0FFL, 0x56CCF2FFL, 0x828A99FFL] {
+      let _ = dock.box(fn(app : view::View) -> Unit {
+        let _ = app.width(view::Live::Is(Some(44.0))).height(view::Live::Is(Some(44.0)))
+        comma_ui::face(app, fn() { 11.0 }, fn() { tint })
+      })
+    }
+  })
+  comma_app::quick_chat_effect_node(root, m, preview_time=Some(1.6), preview_phase=Some("present"))
+  let (px, py, pw, ph) = p92_panel_rect(w, h)
+  let _ = root.box(fn(panel : view::View) -> Unit {
+    let _ = panel
+    .over(view::Live::Is(true), edges=(Some(px), Some(py), None, None))
+    .width(view::Live::Is(Some(pw)))
+    .height(view::Live::Is(Some(ph)))
+    comma_app::quick_chat_panel_node(panel, m, auto_focus=true)
+  })
+}

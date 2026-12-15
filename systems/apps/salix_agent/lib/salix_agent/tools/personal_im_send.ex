@@ -80,11 +80,13 @@ defmodule SalixAgent.Tools.PersonalIMSend do
   def defs do
     [
       {"personal_im.send_message",
-       "Send or reply to a Feishu or Lark text message as the signed-in Workspace owner's own personal account. " <>
+       "Send or reply to a Feishu, Lark, or Slack text message as the signed-in Workspace owner's own personal account. " <>
          "Only available in interactive sole-owner Comma conversations (never in Workers, schedules, loops, colleague task requests, or privacy Groups). " <>
          "By default this shows a confirmation card in the Comma chat for the owner to review and approve before sending; " <>
          "if the target is in the owner's trusted allowlist, it sends directly. " <>
-         "If the account lacks `im_speak` permission, call oauth.request_authorization with capabilities: [\"im_speak\"] first.",
+         "For Slack, use target_type \"chat_id\" with a channel/DM ID (C.../G.../D...) or \"open_id\" with a Slack user ID (U.../W...), and pass a Slack message ts as reply_to_message_id to reply in a thread. " <>
+         "If a Feishu/Lark account lacks `im_speak` permission, call oauth.request_authorization with capabilities: [\"im_speak\"] first; " <>
+         "if a Slack account lacks `chat:write`, call oauth.request_authorization(provider: \"slack\", alias: \"slack\", scopes: [\"chat:write\"], ...) first.",
        schema(), &__MODULE__.send_message/2, @user_interaction_auto_wait_seconds,
        [safety: "write", roles: ["router"], runtimes: [:internal]]}
     ]
@@ -96,7 +98,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
       "additionalProperties" => false,
       "required" => ["provider", "target_type", "target_id", "text"],
       "properties" => %{
-        "provider" => %{"type" => "string", "enum" => ["feishu", "lark"]},
+        "provider" => %{"type" => "string", "enum" => ["feishu", "lark", "slack"]},
         "target_type" => %{"type" => "string", "enum" => ["chat_id", "open_id"]},
         "target_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
         "text" => %{"type" => "string", "minLength" => 1, "maxLength" => 16_000},
@@ -145,6 +147,15 @@ defmodule SalixAgent.Tools.PersonalIMSend do
 
       {:error, {:tool_error, code, message}} ->
         failure(code, message)
+
+      {:error, {:missing_scope, "slack", missing_scopes}} ->
+        missing_str = Enum.join(List.wrap(missing_scopes), ", ")
+
+        failure(
+          "missing_im_speak_scope",
+          "The slack personal account is missing required send scopes (#{missing_str}). " <>
+            "Call oauth.request_authorization(provider: \"slack\", alias: \"slack\", scopes: [\"chat:write\"], reason: \"Send Slack messages as yourself\") first, then retry personal_im.send_message."
+        )
 
       {:error, {:missing_scope, provider, missing_scopes}} ->
         missing_str = Enum.join(List.wrap(missing_scopes), ", ")

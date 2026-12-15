@@ -1388,7 +1388,7 @@ let support_email : String = "support@cue.surf"
 /// The mail Don't see your mailbox? starts in the mail app (HomeCalendarConnectMenu.tsx): to support, with the template's
 /// subject and body (`encodeURIComponent` each).
 pub fn calendar_other_mailto() -> String {
-  "mailto:" + support_email + "?subject=" + uri_component(msg("home_daily_calendar_other_subject")) + "&body=" + uri_component(msg("home_daily_calendar_other_body"))
+  "mailto:" + support_email + "?subject=" + comma_app_state::uri_component(msg("home_daily_calendar_other_subject")) + "&body=" + comma_app_state::uri_component(msg("home_daily_calendar_other_body"))
 }
 
 // Connect calendar for meetings (`.comma-fp-daily-inline-connect`, `fp-daily-connect-calendar`: the calendar glyph in

@@ -2223,20 +2223,6 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert Enum.any?(lines, &(&1 =~ "Promised to send API docs"))
   end
 
-  test "time-gated deferrals (quiet_hours, in_meeting) preserve rechecks while budget deferrals increment" do
-    fresh = %{"record" => %MemberSourceItem{attention: %{}}}
-    prior2 = %{"record" => %MemberSourceItem{attention: %{"rechecks" => 2}}}
-
-    assert ProactiveCheck.next_rechecks(fresh, "quiet_hours") == 0
-    assert ProactiveCheck.next_rechecks(fresh, "in_meeting") == 0
-    assert ProactiveCheck.next_rechecks(prior2, "quiet_hours") == 2
-    assert ProactiveCheck.next_rechecks(prior2, "in_meeting") == 2
-
-    assert ProactiveCheck.next_rechecks(fresh, "notification_budget") == 1
-    assert ProactiveCheck.next_rechecks(prior2, "handoff_budget") == 3
-    assert ProactiveCheck.next_rechecks(prior2, "budgets") == 3
-  end
-
   test "signal decisions cannot bypass started-calendar, routine-calendar-reminder, or named Slack bystander vetoes" do
     now_in_progress = ~U[2026-12-01 08:19:52Z]
 
@@ -2328,29 +2314,27 @@ defmodule CommaWeb.ProactiveCheckTest do
              )
   end
 
-  test "retry and failure attention transitions preserve failure backoff, isolation, and recheck counters" do
-    after_defer = %{"outcome" => "deferred", "rechecks" => 3, "next_at" => 10_000, "at" => 1_000}
+  test "retry and failure attention transitions preserve failure backoff and isolation" do
+    after_defer = %{"outcome" => "deferred", "rechecks" => 4, "next_at" => 10_000, "at" => 1_000}
 
-    # A timeout/failure preserves prior rechecks count.
+    # A timeout/failure counts failures without carrying legacy rechecks counters.
     after_fail = ProactiveCheck.next_failure_attention(after_defer, :model_timed_out, true, 2_000)
     assert after_fail["failures"] == 1
-    assert after_fail["rechecks"] == 3
+    refute Map.has_key?(after_fail, "rechecks")
 
-    # A second failure marks isolated and keeps rechecks.
+    # A second failure marks isolated.
     after_fail2 =
       ProactiveCheck.next_failure_attention(after_fail, :model_timed_out, true, 3_000)
 
     assert after_fail2["failures"] == 2
     assert after_fail2["isolated"] == true
-    assert after_fail2["rechecks"] == 3
 
-    # An :unclear / invalid-decision retry MUST NOT wipe failures, isolated, or rechecks.
+    # An :unclear / invalid-decision retry MUST NOT wipe failures or isolated.
     after_retry = ProactiveCheck.next_retry_attention(after_fail2, 4_000)
     assert after_retry["outcome"] == "retry"
     assert after_retry["attempts"] == 1
     assert after_retry["failures"] == 2
     assert after_retry["isolated"] == true
-    assert after_retry["rechecks"] == 3
   end
 
   test "batch never starves fresh arrivals when an overdue retry is ready" do
@@ -2753,223 +2737,6 @@ defmodule CommaWeb.ProactiveCheckTest do
 
     assert ProactiveCheck.due_wake_for(matter, assessment, check_at_ms, "Asia/Singapore") ==
              DateTime.to_unix(~U[2026-12-13 01:00:00Z], :millisecond)
-  end
-
-  test "prune_budget_deferred skips LLM screening for unchanged deferred items when pool is closed, caps open spaced wakeups to top 2, and preserves reserve graduations" do
-    owner = "u_prune"
-    now = ~U[2026-12-14 07:00:00Z]
-    now_ms = DateTime.to_unix(now, :millisecond)
-    earlier = DateTime.add(now, -20 * 60, :second)
-    earlier_ms = DateTime.to_unix(earlier, :millisecond)
-
-    make_deferred = fn id, idx, opts ->
-      att =
-        %{
-          "outcome" => "deferred",
-          "reason" => Keyword.get(opts, :reason, "notification_budget"),
-          "pool" => Keyword.get(opts, :pool, "ordinary"),
-          "role" => "act",
-          "at" => earlier_ms,
-          "next_at" => now_ms - 1_000,
-          "rechecks" => Keyword.get(opts, :rechecks, 1),
-          "assessment" =>
-            Keyword.get(opts, :assessment, %{
-              "cost" => "reply needed",
-              "reversible" => true,
-              "due" => Keyword.get(opts, :due)
-            })
-        }
-        |> then(fn m ->
-          case Keyword.get(opts, :due_at) do
-            nil -> m
-            due_at -> Map.put(m, "due_at", due_at)
-          end
-        end)
-
-      record = %MemberSourceItem{
-        id: id,
-        source_id: "src-1",
-        toolkit: "gmail",
-        app: "Gmail",
-        title: "Subject #{id}",
-        url: "https://mail.google.com/mail/u/0/#inbox/#{id}",
-        excerpt: "Body #{id}",
-        relationship: "awaiting_your_reply",
-        facts: %{},
-        provider_ids: %{"threadId" => id, "messageId" => "m-#{id}"},
-        first_seen_at: DateTime.add(earlier, idx, :second),
-        changed_at: Keyword.get(opts, :changed_at, earlier),
-        attention: att
-      }
-
-      ProactiveCheck.view(record)
-    end
-
-    {:ok, agent} = Agent.start_link(fn -> [] end)
-
-    redefer_fn = fn record, expected_at, patch ->
-      Agent.update(agent, fn acc -> acc ++ [{record.id, expected_at, patch}] end)
-      :ok
-    end
-
-    # 1) Closed ordinary pool (notified 3 minutes ago; opens in 7 minutes):
-    # unchanged ordinary deferred item is re-deferred directly with 0 rechecks increment;
-    # brand-new item, changed item, due_at wakeup, rechecks-exhausted item, and reserve-graduated item stay kept.
-    closed_conv = %{
-      "metadata" => %{
-        "proactive" => %{owner => %{"notified_at" => [now_ms - 3 * 60_000]}}
-      }
-    }
-
-    brand_new =
-      ProactiveCheck.view(%MemberSourceItem{
-        id: "fresh-1",
-        source_id: "src-1",
-        toolkit: "gmail",
-        app: "Gmail",
-        title: "Fresh mail",
-        url: "https://mail.google.com/mail/u/0/#inbox/fresh-1",
-        excerpt: "New arrival",
-        relationship: "awaiting_your_reply",
-        facts: %{},
-        provider_ids: %{"threadId" => "fresh-1", "messageId" => "m-fresh"},
-        first_seen_at: now,
-        changed_at: now,
-        attention: nil
-      })
-
-    unchanged_ord = make_deferred.("ord-1", 1, [])
-    changed_ord = make_deferred.("ord-changed", 2, changed_at: DateTime.add(earlier, 60, :second))
-    due_woken = make_deferred.("ord-due-wake", 3, due_at: now_ms - 500)
-
-    exhausted =
-      make_deferred.("ord-exhausted", 4, rechecks: Comma.MemberSourceItems.rechecks())
-
-    graduated_to_reserve =
-      make_deferred.("ord-grad", 5,
-        due: DateTime.to_iso8601(DateTime.add(now, 2 * 3600, :second))
-      )
-
-    {kept, deferred?} =
-      ProactiveCheck.prune_budget_deferred(
-        closed_conv,
-        owner,
-        [brand_new, unchanged_ord, changed_ord, due_woken, exhausted, graduated_to_reserve],
-        now_ms,
-        redefer_fn
-      )
-
-    assert deferred? == true
-    kept_ids = Enum.map(kept, & &1["record"].id) |> MapSet.new()
-
-    assert kept_ids ==
-             MapSet.new(["fresh-1", "ord-changed", "ord-due-wake", "ord-exhausted", "ord-grad"])
-
-    assert [{"ord-1", ^earlier_ms, patch}] = Agent.get(agent, & &1)
-    assert patch["reason"] == "notification_budget"
-    assert patch["pool"] == "ordinary"
-    assert patch["at"] == now_ms
-    assert patch["next_at"] == now_ms + 7 * 60_000
-
-    # 2) Open ordinary pool with 5 unchanged deferred items waking together:
-    # top 2 by earliest stored due (then arrival) stay for screening; 3..5 defer +60s with screen_cap.
-    Agent.update(agent, fn _ -> [] end)
-    open_conv = %{"metadata" => %{}}
-
-    due_soon = DateTime.to_iso8601(DateTime.add(now, 24 * 3600, :second))
-    due_later = DateTime.to_iso8601(DateTime.add(now, 48 * 3600, :second))
-
-    five = [
-      make_deferred.("u1", 1, []),
-      make_deferred.("u2", 2, due: due_later),
-      make_deferred.("u3", 3, []),
-      make_deferred.("u4", 4, due: due_soon),
-      make_deferred.("u5", 5, [])
-    ]
-
-    {kept2, deferred2?} =
-      ProactiveCheck.prune_budget_deferred(open_conv, owner, five, now_ms, redefer_fn)
-
-    assert deferred2? == true
-    assert Enum.map(kept2, & &1["record"].id) == ["u4", "u2"]
-
-    pruned_map = Agent.get(agent, & &1) |> Map.new(fn {id, _at, p} -> {id, p} end)
-    assert MapSet.new(Map.keys(pruned_map)) == MapSet.new(["u1", "u3", "u5"])
-
-    for id <- ~w(u1 u3 u5) do
-      assert pruned_map[id]["reason"] == "screen_cap"
-      assert pruned_map[id]["next_at"] == now_ms + 60_000
-    end
-
-    # 3) Bidirectional downgrade (reserve -> ordinary when reversible due passes >2h overdue)
-    # and fail-open when assessment is missing:
-    # reserve pool is closed (4 spends), ordinary pool is open.
-    Agent.update(agent, fn _ -> [] end)
-
-    closed_reserve_conv = %{
-      "metadata" => %{
-        "proactive" => %{
-          owner => %{
-            "reserve_notified_at" => [
-              now_ms - 10_000,
-              now_ms - 20_000,
-              now_ms - 30_000,
-              now_ms - 40_000
-            ]
-          }
-        }
-      }
-    }
-
-    exited_reserve =
-      make_deferred.("res-exited", 1,
-        pool: "reserve",
-        due: DateTime.to_iso8601(DateTime.add(now, -3 * 3600, :second))
-      )
-
-    still_reserve =
-      make_deferred.("res-still", 2,
-        pool: "reserve",
-        due: DateTime.to_iso8601(DateTime.add(now, 3600, :second))
-      )
-
-    missing_assessment =
-      make_deferred.("no-assess", 3,
-        pool: "reserve",
-        assessment: nil
-      )
-
-    {kept3, deferred3?} =
-      ProactiveCheck.prune_budget_deferred(
-        closed_reserve_conv,
-        owner,
-        [exited_reserve, still_reserve, missing_assessment],
-        now_ms,
-        redefer_fn
-      )
-
-    assert deferred3? == true
-
-    assert MapSet.new(Enum.map(kept3, & &1["record"].id)) ==
-             MapSet.new(["res-exited", "no-assess"])
-
-    assert [{"res-still", ^earlier_ms, %{"pool" => "reserve"}}] = Agent.get(agent, & &1)
-
-    # Same exited-reserve item when ordinary IS closed and reserve is open: pruned against ordinary.
-    Agent.update(agent, fn _ -> [] end)
-
-    {kept4, deferred4?} =
-      ProactiveCheck.prune_budget_deferred(
-        closed_conv,
-        owner,
-        [exited_reserve],
-        now_ms,
-        redefer_fn
-      )
-
-    assert deferred4? == true
-    assert kept4 == []
-    assert [{"res-exited", ^earlier_ms, %{"pool" => "ordinary"}}] = Agent.get(agent, & &1)
   end
 
   defp candidate(toolkit, facts) do

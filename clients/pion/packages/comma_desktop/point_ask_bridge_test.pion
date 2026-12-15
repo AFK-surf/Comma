@@ -1,0 +1,213 @@
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "comma_tls"
+import "json"
+import "signals"
+import "ui"
+
+fn pta_connect(path : String, request : String) -> comma_tls::LocalIpcConn {
+  let c = match comma_tls::local_ipc_connect(path,1000) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(c.write_bytes((request + "\n").to_bytes(),1000).is_ok(),"write request")
+  c
+}
+
+fn pta_read(c : comma_tls::LocalIpcConn) -> json::Json {
+  let raw = match c.read(65536,1000) { Ok(b) => b.to_string(); Err(e) => panic(e) }
+  c.close()
+  debug_assert(raw.ends_with("\n"),"JSONL response")
+  json::parse(raw).unwrap_or(json::Json::Null)
+}
+
+fn pta_server(label : String) -> (String,PointServer,String) {
+  let root = "/tmp/pta-" + comma_proc_pid().to_string() + "-" + label
+  debug_assert(fs_mkdir_private(root),"runtime directory")
+  let server = match point_listen(root,"/tmp") { Some(s) => s; None => panic("listen") }
+  let config = json::parse(ls_fs_read_text(server.pairing).unwrap_or("")).unwrap_or(json::Json::Null)
+  let path = config.get_str("socketPath").unwrap_or("")
+  debug_assert(config.get_i64("pid") == Some(comma_proc_pid().to_int64()) && config.get_str("token") == Some(server.token) && server.token.length() == 64,"Swift pairing")
+  debug_assert(comma_point_mode(path.as_cstr(),1) == 384 && comma_point_mode(server.pairing.as_cstr(),0) == 384,"owned socket and file 0600")
+  (root,server,path)
+}
+
+fn pta_close(root : String, server : PointServer, path : String) -> Unit {
+  server.close()
+  debug_assert(!ls_fs_exists(server.pairing) && comma_point_mode(path.as_cstr(),1) < 0,"unpublished")
+  debug_assert(ls_fs_rmdir_empty(root + "/computer-use") && ls_fs_rmdir_empty(root),"no temporary files")
+}
+
+test "point bridge: Swift pairing, authentication, framing, FIFO, expiry and disposal" {
+  if desktop_os() == DesktopOs::Windows { return }
+  let (root,s,path) = pta_server("fifo")
+  let now = signals::ref_new(10L)
+  let seen : Array[PointJob] = []
+  let step = fn() { debug_assert(s.step(fn() { now.v },fn(j) { seen.push(j) }),"listener") }
+  let ask = fn(op : String) { pta_connect(path,"{\"token\":\"" + s.token + "\",\"op\":\"" + op + "\"}") }
+  let invalid = pta_connect(path,"{\"token\":\"" + s.token.slice(0,63) + "!\",\"op\":\"open\"}")
+  step()
+  debug_assert(pta_read(invalid).get_str("error") == Some("unauthorized") && seen.length() == 0,"wrong last byte")
+  let pad = StringBuilder::new()
+  for _ in 0..<65536 { pad.write_string(" ") }
+  let exact = pta_connect(path,pad.to_string().slice(0,65534) + "{}")
+  step()
+  debug_assert(pta_read(exact).get_str("error") == Some("unauthorized"),"exactly 64 KiB reaches auth")
+  let big = pta_connect(path,pad.to_string() + "X")
+  step()
+  match big.read(1,1000) { Ok(b) => debug_assert(b.length() == 0,"oversize closed"); Err(e) => debug_assert(e != "timeout","not left open") }
+  big.close()
+  let first = ask("open"); step()
+  let second = ask("cancel"); step()
+  debug_assert(seen.length() == 1 && seen[0].command.op == "open","one active")
+  seen[0].finish("{\"ok\":true}"); step()
+  debug_assert(pta_read(first).get_bool("ok") == Some(true) && seen.length() == 2 && seen[1].command.op == "cancel","FIFO")
+  let queued = ask("state"); step()
+  now.v = 12010L; step()
+  debug_assert(pta_read(second).get_str("error") == Some("timeout") && pta_read(queued).get_str("error") == Some("timeout"),"queued time counts")
+  debug_assert(seen.length() == 2 && !seen[1].live(10L),"expired queued command never runs")
+  let late = pta_connect(path,"{\"token\":\"" + s.token + "\",\"op\":\"submit\",\"text\":\"why\"}"); step()
+  debug_assert(seen[2].live(now.v,dispatch=true),"dispatch")
+  now.v = 24010L; step()
+  debug_assert(pta_read(late).get_str("error") == Some("timeout_in_flight"),"distinguish irreversible send")
+  let drop = ask("hover"); step()
+  debug_assert(pta_read(drop).get_str("error") == Some("invalid_argument"),"missing point")
+  let gone = ask("state"); step(); gone.close(); step()
+  debug_assert(!seen[3].live(now.v),"disconnected")
+  let pending = ask("open"); step()
+  let waiting = ask("cancel"); step()
+  pta_close(root,s,path)
+  debug_assert(!seen[4].live(now.v) && seen.length() == 5,"stop invalidates active and queued")
+  pending.close(); waiting.close()
+  debug_assert(point_path("/用户/a/../b//./") == "/用户/b","normalized Unicode path")
+  let long = "/用户/" + pad.to_string().slice(0,90) + "x"
+  debug_assert(point_socket(long,"/tmp").starts_with("/tmp/comma-pta/") && point_socket(long,long).starts_with("/tmp/comma-pta-"),"both short paths")
+}
+
+test "point bridge: drive the installed PointAskHost through the socket" {
+  if desktop_os() == DesktopOs::Windows { return }
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },comma_app_state::Platform::MacOS,false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let full = signals::ref_new((0.0,0.0,440.0,360.0))
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { full.v }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+  app.settle(); h.sync_from_core()
+  let (root,server,path) = pta_server("drive")
+  let now = signals::ref_new(100L)
+  h.now_ms = fn() { now.v }
+  let step = fn() { debug_assert(server.step(h.now_ms,fn(job) { h.drive(job) }),"step") }
+  let start = fn(body : String) {
+    let c = pta_connect(path,"{\"token\":\"" + server.token + "\",\"op\":" + body + "}")
+    step()
+    c
+  }
+  let finish = fn(c : comma_tls::LocalIpcConn) { h.sync_from_core(); step(); pta_read(c) }
+  let state = fn(c : comma_tls::LocalIpcConn) {
+    let r = finish(c)
+    debug_assert(r.get_bool("ok") == Some(true),comma_protocol::encode(r))
+    r.get("state").unwrap_or(json::Json::Null)
+  }
+  let emit = fn(raw : String) {
+    let cmd = queue[queue.length()-1]
+    h.accept(PointEv::{gen:cmd.gen,picking:cmd.mode != 0,region:cmd.mode == 3,fill_back:false,fill_msg_id:"",icon_bundle_id:"",raw})
+  }
+  let hit = "{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Sales\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}}"
+  let snap = "{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}},\"siblings\":[]}"
+  debug_assert(state(start("\"state\"")).get_bool("active") == Some(false),"inactive")
+  debug_assert(state(start("\"open\"")).get_str("mode") == Some("picking"),"open")
+  let hover = start("\"hover\",\"x\":85,\"y\":77,\"expectedWindowId\":34")
+  emit(hit)
+  debug_assert(state(hover).get_str("summary") == Some("Sales"),"hover")
+  debug_assert(finish(start("\"select\",\"expectedWindowId\":35")).get_str("error") == Some("target_changed"),"window guard")
+  let select = start("\"select\"")
+  debug_assert(queue[queue.length()-1].x == 85.0 && h.panel == 0,"last hover, no early panel")
+  app.dispatch(.OpenHomeChat)
+  emit(snap)
+  debug_assert(state(select).get_str("mode") == Some("panel"),"capture")
+  let send = start("\"submit\",\"text\":\" why \"")
+  debug_assert(h.request != "" && h.state.untracked().question == "why","real dispatch")
+  debug_assert(app.host.respond("POST","/v1/comma/groups/g_demo/conversations/" + h.home + "/messages",400,"{}"),"same Home")
+  let failed = finish(send)
+  debug_assert(failed.get_str("error") == Some("send_failed") && failed.get("state").unwrap_or(json::Json::Null).get_str("status") == Some("error"),"send failure reflected")
+  debug_assert(state(start("\"cancel\"")).get_bool("active") == Some(false),"cancel")
+  let region = start("\"select_region\",\"x\":60,\"y\":60,\"w\":160,\"h\":40,\"expectedWindowId\":34")
+  debug_assert(queue[queue.length()-1].x == 140.0,"center preflight")
+  emit(hit)
+  debug_assert(queue[queue.length()-1].mode == 3 && queue[queue.length()-1].wid == 34,"native guard")
+  emit("{\"aborted\":true,\"abortReason\":\"target_changed\"}")
+  debug_assert(finish(region).get_str("error") == Some("target_changed") && h.panel == 0,"native changed before capture")
+  let secret = start("\"select\",\"x\":70,\"y\":66")
+  emit("{\"protected\":true}")
+  debug_assert(finish(secret).get_str("error") == Some("protected_target"),"protected takes precedence over missing pid")
+  let aborted = start("\"select_region\",\"x\":60,\"y\":60,\"w\":160,\"h\":40")
+  emit("{\"aborted\":true,\"abortReason\":\"occluded\"}")
+  debug_assert(finish(aborted).get_str("error") == Some("region_aborted"),"aborted capture")
+  let ok = start("\"select_region\",\"x\":60,\"y\":60,\"w\":160,\"h\":40")
+  h.prepare_screenshot = fn(_,_,done) {
+    done(Ok(comma_protocol::LocalFileBlock::{local_file_ref:"fixture",display_name:"Selection.png",media_type:"image/png",size:3L}))
+  }
+  emit("{\"aborted\":false,\"protected\":false,\"screenshot_png_base64\":\"AQID\",\"screen_context\":" + snap + "}")
+  debug_assert(state(ok).get_str("mode") == Some("panel") && h.region_file.is_some(),"prepared region")
+  let before = app.host.sent.length()
+  h.region_preparing = true
+  let held = start("\"submit\",\"text\":\"do not send\"")
+  now.v = 12100L
+  step(); h.sync_from_core()
+  h.region_preparing = false
+  h.sync_from_core()
+  debug_assert(pta_read(held).get_str("error") == Some("timeout") && app.host.sent.length() == before &&
+    h.panel > 0 && !h.state.untracked().awaiting && h.messages == 0,"timeout before dispatch restores panel")
+  let stale = start("\"select\",\"x\":90,\"y\":75")
+  emit(hit)
+  now.v = 24100L
+  step(); emit(snap)
+  debug_assert(pta_read(stale).get_str("error") == Some("timeout") && h.panel == 0 && h.context.is_none(),"expired pick cannot commit")
+  pta_close(root,server,path)
+  h.shutdown()
+  t.dispose()
+}
+
+test "point bridge: worker rotates credentials, interrupts accept and removes both endpoints" (w : World) {
+  if desktop_os() == DesktopOs::Windows { return }
+  let root = "/tmp/pta-" + comma_proc_pid().to_string() + "-worker"
+  debug_assert(fs_mkdir_private(root),"runtime")
+  let path = point_socket(root,"/tmp")
+  let pairing = root + "/computer-use/point-to-ask-bridge.json"
+  let (supervisor,ctx) : (ui::Worker[PointLease,Unit],ui::WorkerCtx[PointLease,Unit]) = ui::Worker::pair()
+  let ep = PointBridge::{supervisor,root,temp:"/tmp",owner:"",current:None}
+  let ready : Channel[Bool] = Channel::new(1)
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit { run_point_bridge(ctx,fn(ok) { debug_assert(ready.send(ok),"ready") }) })
+    let begin = fn() {
+      let (worker,events) : (ui::Worker[Unit,PointJob],ui::WorkerCtx[Unit,PointJob]) = ui::Worker::pair()
+      let stop = comma_tls::Interrupt::new()
+      ep.current = Some((worker,stop))
+      debug_assert(supervisor.send(PointLease::{root,temp:"/tmp",stop,ctx:events}),"activate")
+      debug_assert(ready.recv() == Some(true),"published")
+      json::parse(ls_fs_read_text(pairing).unwrap_or("")).unwrap_or(json::Json::Null).get_str("token").unwrap_or("")
+    }
+    let old = begin()
+    let partial = match comma_tls::local_ipc_connect(path,1000) { Ok(c) => c; Err(e) => panic(e) }
+    ep.stop()
+    let fresh = begin()
+    debug_assert(fresh != old && old.length() == 64 && fresh.length() == 64,"per activation")
+    partial.close()
+    let stale = pta_connect(path,"{\"token\":\"" + old + "\",\"op\":\"open\"}")
+    debug_assert(pta_read(stale).get_str("error") == Some("unauthorized"),"old pairing rejected")
+    ep.stop()
+    supervisor.close()
+  })
+  debug_assert(!ls_fs_exists(pairing) && comma_point_mode(path.as_cstr(),1) < 0,"worker unpublished")
+  debug_assert(ls_fs_rmdir_empty(root + "/computer-use") && ls_fs_rmdir_empty(root),"clean shutdown")
+}

@@ -96,6 +96,8 @@ enum Pending {
   HostRpc(Int, HostRpcReq)
   // A Comma device's Bluetooth setup (device_setup.pion): (generation, request).
   DeviceSetup(Int, DsReq)
+  // Settings › Compute (compute.pion): (generation, request).
+  Compute(Int, ComputeReq)
 }
 
 enum VaultPending {
@@ -157,7 +159,7 @@ enum Timer {
   // A watched pull request's status read again (task_work.pion): (generation, Task).
   PullWatch(Int, String)
   // Session history live SSE stream reconnect (session_history.pion): (lease_gen, history_gen).
-  HistoryReconnect(Int, Int)
+  HistoryReconnect(Int, Int, Bool)
   // Cooperative non-blocking Web Guest PoW batch: (epoch, round, challenge, next_nonce).
   GuestPowStep(Int, Int, comma_protocol::GuestPowChallenge, Int)
   // Subscription OAuth device-code poll (workspace_extra.pion): (extra_epoch, sign_in_gen, attempt_id).
@@ -188,6 +190,8 @@ enum Timer {
   // A Comma device setup's armed timer (setup, timer, generation) and its watch's next read (setup, try).
   DeviceSetup(Int, SetupTimer, Int)
   DeviceSetupWatch(Int, Int)
+  // Settings › Compute's next read while something prepares (compute.pion): (lease_gen, visit).
+  Compute(Int, Int)
 }
 
 enum AttemptKind {
@@ -259,6 +263,9 @@ pub struct ChatState {
   mut reading_activity : Bool
   mut activity_read : Bool
   mut activity_earlier : String
+  mut activity_data_rev : Int
+  mut activity_cache_rev : Int
+  mut activity_cache : Option[(Array[TaskActivityGroup], String)]
   // The messages around a message the transcript did not hold (useReplyHistory.ts `replyHistory`, read by
   // `chat.messageContext`), shown before what it holds; and the request of the read under way (-1 none). Each read is
   // its own, as each of useReplyHistory.ts's has its own AbortSignal: an answer, failure or end of another read
@@ -504,6 +511,8 @@ pub struct Core {
   mut sdev : SettingsDevicesState
   // A Comma device's Bluetooth setup (device_setup.pion).
   mut dsetup : DeviceSetupState
+  // Settings › Compute (compute.pion).
+  mut cstate : ComputeState
   // Follow-up suggestions (suggestions.pion), Home's Routines (recommendations.pion), the devices a new Task can run
   // on (task_places.pion).
   mut sug : SugState
@@ -688,6 +697,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     extra: new_extra_state(),
     treq: new_task_requests(),
     sdev: new_settings_devices(),
+    cstate: new_compute(),
     dsetup: new_device_setup(),
     sug: new_sug_state(),
     obt: new_ob_tasks_state(),
@@ -993,6 +1003,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
       }
     Input::MeshHead(id, status, headers) => self.on_mesh_head(id, status, headers)
     Input::MeshChunk(id, bytes) => self.on_mesh_chunk(id, bytes)
+    Input::MeshWrote(id, n) => self.on_mesh_wrote(id, n)
     Input::MeshCarried(id, r) => self.on_mesh_carried(id, r)
     Input::MeshCarryEnded(id) => self.on_mesh_carry_ended(id)
     Input::IdleRead(id, s) => self.on_idle_read(id, s)
@@ -1001,6 +1012,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::DeviceSetupDone(id, r) => self.on_device_setup_done(id, r)
   }
   self.legacy_settings_settle()
+  self.compute_settle()
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
   // (the shown Task Feed follows the workspace's Tasks)
@@ -1075,6 +1087,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::Meeting(m) => self.on_meeting_cmd(m)
     CoreCmd::VoiceCall(x) => self.on_voice_call_cmd(x)
     CoreCmd::HostRpc(x) => self.on_host_rpc_cmd(x)
+    CoreCmd::Compute(x) => self.on_compute_cmd(x)
     CoreCmd::SendLocalFiles(conv, text, raw_files) => {
       let blocks : Array[comma_protocol::LocalFileBlock] = []
       for f in raw_files.to_array() {
@@ -1128,7 +1141,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::DraftFlush => self.flush_drafts()
     Timer::PaletteSearch(epoch, gen) => self.on_palette_wait(epoch, gen)
     Timer::PullWatch(gen, task) => self.on_pull_watch(gen, task)
-    Timer::HistoryReconnect(gen, hgen) => self.on_history_reconnect(gen, hgen)
+    Timer::HistoryReconnect(gen, hgen, cu) => self.on_history_reconnect(gen, hgen, cu)
     Timer::GuestPowStep(epoch, round, pow, next_nonce) => self.on_guest_pow_step(epoch, round, pow, next_nonce)
     Timer::SignInPoll(epoch, gen, id) => self.on_sign_in_poll(epoch, gen, id)
     Timer::RequestsRetry(gen, prefer, seq) => self.on_requests_retry(gen, prefer, seq)
@@ -1137,6 +1150,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::StepsReconnect(_) | Timer::StepsConnection(_, _) | Timer::StepHold(_) | Timer::StepsFeed(_) => self.on_steps_timer(t)
     Timer::DevicesPoll(gen, visit) => self.on_devices_poll(gen, visit)
     Timer::DevicesExpiry(gen, visit) => self.on_devices_expiry(gen, visit)
+    Timer::Compute(gen, visit) => self.on_compute_timer(gen, visit)
     Timer::Meeting(t) => self.on_meeting_timer(t)
     Timer::VoiceCall(t) => self.on_voice_call_timer(t)
     Timer::Loopback(n) => self.loop_waited(n)
@@ -1217,6 +1231,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Rename(gen, req) => self.on_rename_http(gen, req, r, timed_out)
     Pending::Steps(gen, follow) => self.on_steps_http(gen, follow, r, timed_out)
     Pending::Devs(gen, req) => self.on_devs_http(gen, req, r, timed_out)
+    Pending::Compute(gen, req) => self.on_compute_http(gen, req, r, timed_out)
     Pending::Meeting(gen, req) => self.on_meeting_http(gen, req, r, timed_out)
     Pending::VoiceCall(gen, req) => self.on_voice_call_http(gen, req, r, timed_out)
     Pending::HostRpc(gen, req) => self.on_host_rpc_http(gen, req, r, timed_out)

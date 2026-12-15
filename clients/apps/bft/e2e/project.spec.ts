@@ -305,3 +305,174 @@ test("the sidebar expands the active Agent Swarm's pages and moves in place", as
   await page.keyboard.type("skills");
   await expect(page.getByRole("option", { name: /Skills/ })).toBeVisible();
 });
+
+const operatorOverview = {
+  ...projectOverview,
+  project: {
+    ...projectOverview.project,
+    kind: "operator",
+    operator_role_template: "customer_support",
+  },
+};
+
+const longText = (lines: string[]) => lines.join("\n");
+
+/** An AI colleague at work, with every block of its badge filled. */
+const operatorBadge = {
+  operator: {
+    role_template: "customer_support",
+    charter: longText([
+      "Answer customer tickets in the support channels.",
+      "Never promise a refund above the $500 limit.",
+      "Hand billing disputes to finance.",
+    ]),
+    day1_started: true,
+    status: "active",
+  },
+  lead: { id: "usr_lin", name: "Lin Wu", email: "lin@example.com" },
+  mentor: {
+    person: { id: "usr_zhou", name: "Zhou Yu", email: "zhou@example.com" },
+    workspace: { status: "none", name: null, station_name: null, connected: false },
+  },
+  router_agent_id: "a-1",
+  plan: {
+    status: "ready",
+    content: longText(
+      Array.from(
+        { length: 16 },
+        (_, index) => `${index + 1}. First-month win ${index + 1}`
+      )
+    ),
+    revision: "rev-plan",
+  },
+  report: {
+    status: "ready",
+    content:
+      "## 2026-12-11\n1) Answered 12 tickets\n\n## 2026-12-04\n1) Answered 9 tickets",
+  },
+  brain: {
+    status: "ok",
+    memory: { status: "ready", content: "- Refunds go to finance.", revision: "rev-m" },
+    people: { status: "ready", content: "- Lin Wu: billing", revision: "rev-p" },
+    skills: {
+      status: "ok",
+      items: [{ skill_id: "refunds", name: "Refunds", description: "When asked" }],
+    },
+  },
+  channels: {
+    status: "ok",
+    chat_providers: ["slack"],
+    day1_ready: true,
+    day1_started: true,
+  },
+  listening: {
+    status: "ok",
+    chats: [{ provider: "slack", name: "support", listening: true }],
+    listening_count: 1,
+    total: 1,
+  },
+  plugins: {
+    status: "ok",
+    enabled: [{ plugin_id: "plg-linear", name: "Linear" }],
+    recommended: [
+      { plugin_id: "plg-zendesk", name: "Zendesk", enabled: true, state: "connected" },
+      { plugin_id: "plg-stripe", name: "Stripe", enabled: true, state: "needs_setup" },
+    ],
+  },
+  schedules: {
+    status: "ok",
+    items: [
+      {
+        kind: "beat",
+        id: "sch-1",
+        paused: false,
+        cron: "0 9 * * 1-5",
+        next_fire_at: null,
+      },
+      {
+        kind: "digest",
+        id: "sch-2",
+        paused: false,
+        cron: "0 20 * * 1-5",
+        next_fire_at: null,
+      },
+    ],
+  },
+};
+
+const operatorRoutes = {
+  ...routes,
+  "/orgs/acme/projects/p-1/overview": ok(operatorOverview),
+  "/orgs/acme/projects/p-1/operator": ok({ operator: operatorBadge }),
+  "/orgs/acme/projects/p-1/tasks": ok({
+    project: { id: "p-1", name: "Support Desk", role: "admin" },
+    status: "ok",
+    tasks: [
+      {
+        id: "c-1",
+        title: "Refund above the $500 limit",
+        status: "active",
+        kind: null,
+        scheduled: false,
+        updated_at: null,
+        href: "/orgs/acme/projects/p-1/tasks/c-1",
+      },
+    ],
+    next_cursor: null,
+  }),
+};
+
+test("an AI colleague's overview scrolls to its last section on a laptop screen", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await stubApi(page, operatorRoutes);
+
+  await page.goto("/orgs/acme/projects/p-1");
+
+  const main = page.getByRole("main");
+  const memory = main.getByRole("region", { name: "What it remembers" });
+  const conversations = main.getByRole("region", { name: "Recent conversations" });
+  await expect(memory).toBeVisible();
+  await expect(conversations).toBeAttached();
+
+  // The wheel over the badge scrolls the page down to the Swarm's lists.
+  await page.mouse.move(640, 500);
+  await page.mouse.wheel(0, 4000);
+  await expect(conversations).toBeInViewport({ ratio: 1 });
+  await expect(
+    main.getByRole("heading", { level: 1, name: "Support Desk" })
+  ).toBeInViewport();
+});
+
+test("the overview keeps its websites list when it turns out to be an AI colleague's", async ({
+  page,
+}) => {
+  await stubApi(page, operatorRoutes);
+  let websiteReads = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname.endsWith("/projects/p-1/websites")) {
+      websiteReads += 1;
+    }
+  });
+  // The overview answers only after the websites list is open.
+  const { promise: overviewHeld, resolve: answerOverview } =
+    Promise.withResolvers<void>();
+  await page.route(
+    "**/dashboard/api/v1/orgs/acme/projects/p-1/overview",
+    async (route) => {
+      await overviewHeld;
+      await route.fulfill({ status: 200, json: ok(operatorOverview).body });
+    }
+  );
+
+  await page.goto("/orgs/acme/projects/p-1");
+  await page.getByRole("button", { name: "Show all" }).click();
+  const dialog = page.getByRole("dialog", { name: "Websites" });
+  await expect(dialog).toBeVisible();
+
+  answerOverview();
+  await expect(page.getByRole("region", { name: "AI colleague" })).toBeVisible();
+  await expect(dialog).toBeVisible();
+  expect(websiteReads).toBe(1);
+});

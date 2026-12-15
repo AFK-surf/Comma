@@ -281,31 +281,47 @@ defmodule BridgeForTeams.Salix.Reconciler do
         BridgeForTeams.TeamWorkspaceBindings.reconcile_credit_cap_head(binding_id, id)
 
       %ReconcileOutbox{} = row ->
-        outcome = apply_op(row.op, normalize(row.payload))
-        gen = row_gen(row)
-
-        # A row whose `attempts` or payload `"gen"` changed while it ran was
-        # made due again by a later write (`CxoGlobalRead.enqueue/1`): it
-        # stays pending and runs again.
-        case Repo.transaction(fn ->
-               case from(r in ReconcileOutbox,
-                      where:
-                        r.id == ^row.id and r.status == "pending" and
-                          r.attempts == ^row.attempts and
-                          fragment("COALESCE(?->>'gen', '0') = ?", r.payload, ^gen),
-                      lock: "FOR UPDATE SKIP LOCKED"
-                    )
-                    |> Repo.one() do
-                 %ReconcileOutbox{} = locked -> settle_row_outcome(locked, outcome)
-                 nil -> 0
-               end
-             end) do
-          {:ok, advanced} when is_integer(advanced) -> advanced
-          _ -> 0
-        end
+        if not_yet_due?(row), do: 0, else: apply_row(row)
 
       nil ->
         0
+    end
+  end
+
+  # A later write may have moved the row's `not_before_ms` since it was
+  # selected (`Operators.schedule_onboarding/1`): it waits for that time.
+  defp not_yet_due?(%ReconcileOutbox{payload: payload}) do
+    case normalize(payload)["not_before_ms"] do
+      not_before when is_integer(not_before) ->
+        not_before > SystemsClock.system_time(:millisecond)
+
+      _none ->
+        false
+    end
+  end
+
+  defp apply_row(%ReconcileOutbox{} = row) do
+    outcome = apply_op(row.op, normalize(row.payload))
+    gen = row_gen(row)
+
+    # A row whose `attempts` or payload `"gen"` changed while it ran was
+    # made due again by a later write (`CxoGlobalRead.enqueue/1`): it
+    # stays pending and runs again.
+    case Repo.transaction(fn ->
+           case from(r in ReconcileOutbox,
+                  where:
+                    r.id == ^row.id and r.status == "pending" and
+                      r.attempts == ^row.attempts and
+                      fragment("COALESCE(?->>'gen', '0') = ?", r.payload, ^gen),
+                  lock: "FOR UPDATE SKIP LOCKED"
+                )
+                |> Repo.one() do
+             %ReconcileOutbox{} = locked -> settle_row_outcome(locked, outcome)
+             nil -> 0
+           end
+         end) do
+      {:ok, advanced} when is_integer(advanced) -> advanced
+      _ -> 0
     end
   end
 

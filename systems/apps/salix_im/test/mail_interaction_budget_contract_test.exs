@@ -1,25 +1,21 @@
 defmodule SalixIM.MailInteractionBudgetContractTest do
   @moduledoc """
-  Table-driven budget contract test (T5).
+  Table-driven admission & T/R isolation contract test.
 
   Proves across all configured pools in `MailInteraction.pools/0` that:
-    * `pool_budget/6` (pre-check & race re-read) agrees 100% with `reserve/5`
-      admission across arbitrary present/notify/quiet/TTL command sequences;
+    * consecutive automatic `present` + `notify` deliveries admit without daily
+      caps, spacing windows, or in-flight blocks and write no spend/inflight keys;
     * unknown or spoofed pool names always normalize to `:ordinary`;
-    * `budget_status/4` emits exact backward-compatible `*_budget` keys for
-      every pool without drift;
-    * in-flight reservations block sibling handoffs for 90s, release
-      immediately on terminal decision, and expire cleanly at +90_000ms.
+    * turning the owner's automatic-message switch off (`enabled: false`) still
+      blocks automatic deliveries across all pools.
 
   And for desktop T/R proposals (T7), kept apart in `proactive_tr`
   (`tr_entries/1`), that:
     * a T/R write leaves Home's matters (`mail_interactions`) byte for byte,
       full by count or by bytes;
-    * a delivered T/R proposal (`tr_propose`, `tr_claim`) and the Router's
-      ordinary notifications (`reserve/5` then `notify`) draw on one
-      `:ordinary` notification budget, in-flight reservations included, in any
-      interleaving: never more than its daily cap, and `pool_budget/6` agrees
-      with every admission;
+    * delivered T/R proposals (`tr_propose`, `tr_claim`) and Router notifications
+      interleave without daily caps while still enforcing the owner switch and
+      night quiet (`deliver_before_ms`);
     * one owner keeps at most `tr_max_entries/0` first-round proposals never
       shown (`tr_unseen_first_round?/1`), evicting those without a draft
       first; `proactive_tr` keeps at most 64 proposals and 64 KB, evicting
@@ -100,155 +96,95 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
     }
   end
 
-  test "T5: unknown pool names normalize to :ordinary and budget_status exposes all backward-compatible keys" do
+  test "T5: unknown pool names normalize to :ordinary, all pools admit beyond former caps, and enabled: false blocks every pool" do
     for unknown <- [nil, "", "junk_signal", "bogus_pool", :unknown, 123] do
       assert MailInteraction.normalize_pool(unknown) == :ordinary
     end
 
+    counts = %{
+      ordinary: 15,
+      reserve: 12,
+      code: 15,
+      prep: 12,
+      signal: 12,
+      agent: 125,
+      agent_code: 45
+    }
+
     for pool <- MailInteraction.pools() do
       assert MailInteraction.normalize_pool(pool) == pool
       assert MailInteraction.normalize_pool(Atom.to_string(pool)) == pool
-    end
 
-    status = MailInteraction.budget_status(%{"metadata" => %{}}, @owner, @t0, & &1)
+      total = Map.fetch!(counts, pool)
+      # Reuse 3 thread keys so large pools (agent: 125 > old 120, agent_code: 45 > old 40)
+      # stay within the 128-entry store cap while proving every new observation commits.
+      {conv, _} =
+        Enum.reduce(1..total, {%{"metadata" => %{}}, @t0}, fn i, {acc, t} ->
+          slot = rem(i - 1, 3) + 1
+          base_cmd = present_cmd(pool, slot, t)
+          prev = MailInteraction.entries(acc)[base_cmd["key"]]
+          prev_gen = if(is_map(prev), do: prev["generation"], else: nil)
+          msg_id = "obs-#{pool}-#{i}"
 
-    expected_keys = ~w(
-      automatic_budget notification_budget
-      reserve_budget prep_budget signal_budget agent_budget agent_code_budget
-    )
+          cmd =
+            base_cmd
+            |> Map.put("request_id", "req-#{pool}-#{i}")
+            |> Map.put("message_id", msg_id)
+            |> then(&if(is_integer(prev_gen), do: Map.put(&1, "generation", prev_gen), else: &1))
 
-    assert MapSet.new(Map.keys(status)) == MapSet.new(expected_keys)
+          assert {:ok, acc1} = apply_cmd(acc, cmd, t)
+          presented = MailInteraction.entries(acc1)[cmd["key"]]
+          assert presented["message_id"] == msg_id
+          assert presented["generation"] == (prev_gen || 0) + 1
 
-    for k <- ~w(reserve_budget prep_budget signal_budget agent_budget agent_code_budget) do
-      assert {:open, h} = status[k]["handoff"]
-      assert {:open, n} = status[k]["notification"]
-      assert h > 0 and n > 0
-    end
-  end
-
-  test "T5: pool_budget pre-check matches Actor reserve admission across every pool, spacing, and 90s in-flight TTL" do
-    # Deterministic sequence per pool verifying pre-check == Actor admission, spacing,
-    # in-flight release on quiet, and exact 90_000ms TTL expiry.
-    for pool <- [:ordinary, :reserve, :code, :prep, :signal, :agent, :agent_code] do
-      conv = %{"metadata" => %{}}
-      cmd1 = present_cmd(pool, 1, @t0)
-
-      assert {:open, _} = MailInteraction.pool_budget(conv, @owner, pool, :handoff, @t0)
-
-      assert {:open, _} =
-               MailInteraction.pool_budget(conv, @owner, pool, :notification, @t0,
-                 include_inflight: true
-               )
-
-      {:ok, conv1} = apply_cmd(conv, cmd1, @t0)
-
-      # For spaced pools (:ordinary 30m, :signal 2h), an in-flight handoff immediately closes
-      # sibling handoff notification admission until +90_000ms TTL expires.
-      if pool in [:ordinary, :signal] do
-        cmd2 = present_cmd(pool, 2, @t0 + 1_000)
-
-        assert {:closed, reopen_at} =
-                 MailInteraction.pool_budget(conv1, @owner, pool, :notification, @t0 + 1_000,
-                   include_inflight: true,
-                   exclude_key: cmd2["key"]
-                 )
-
-        assert reopen_at == @t0 + 90_000
-
-        assert {:error, :proactive_notification_budget_exhausted} =
-                 apply_cmd(conv1, cmd2, @t0 + 1_000)
-
-        # Quiet releases the in-flight reservation immediately.
-        {:ok, conv_quiet} =
-          apply_cmd(
-            conv1,
-            %{
-              "action" => "quiet",
-              "key" => cmd1["key"],
-              "generation" => 1,
-              "request_id" => "q-#{pool}-1",
-              "reason" => "already resolved"
-            },
-            @t0 + 2_000
-          )
-
-        assert {:open, _} =
-                 MailInteraction.pool_budget(conv_quiet, @owner, pool, :notification, @t0 + 2_000,
-                   include_inflight: true,
-                   exclude_key: cmd2["key"]
-                 )
-
-        assert {:ok, _} = apply_cmd(conv_quiet, cmd2, @t0 + 2_000)
-
-        # Without quiet, TTL expires cleanly at @t0 + 90_000.
-        assert {:open, _} =
-                 MailInteraction.pool_budget(conv1, @owner, pool, :notification, @t0 + 90_000,
-                   include_inflight: true,
-                   exclude_key: cmd2["key"]
-                 )
-      else
-        # Unspaced pools remain open for a second handoff immediately.
-        cmd2 = present_cmd(pool, 2, @t0 + 1_000)
-
-        assert {:open, _} =
-                 MailInteraction.pool_budget(conv1, @owner, pool, :notification, @t0 + 1_000,
-                   include_inflight: true,
-                   exclude_key: cmd2["key"]
-                 )
-
-        assert {:ok, _} = apply_cmd(conv1, cmd2, @t0 + 1_000)
-      end
-    end
-  end
-
-  test "T5: pool_budget pre-check matches Actor reserve rejection when each isolated pool reaches its exact daily cap" do
-    # Verify exact daily notification cap for isolated unspaced pools (:reserve=4, :code=6, :prep=8)
-    # and spaced pools (:ordinary=8 with 10m spacing, :signal=2 with 2h spacing).
-    scenarios = [
-      {:ordinary, 8, 10 * 60 * 1_000 + 1_000, :proactive_notification_budget_exhausted},
-      {:reserve, 4, 1_000, :proactive_notification_budget_exhausted},
-      {:code, 6, 1_000, :proactive_budget_exhausted},
-      {:prep, 8, 1_000, :proactive_notification_budget_exhausted},
-      {:signal, 2, 2 * 60 * 60 * 1_000 + 1_000, :proactive_notification_budget_exhausted}
-    ]
-
-    for {pool, cap, step_ms, expected_err} <- scenarios do
-      {conv, last_t} =
-        Enum.reduce(1..cap, {%{"metadata" => %{}}, @t0}, fn i, {acc, t} ->
-          cmd = present_cmd(pool, i, t)
-
-          assert {:open, _} =
-                   MailInteraction.pool_budget(acc, @owner, pool, :notification, t,
-                     include_inflight: true
+          assert {:ok, acc2} =
+                   apply_cmd(
+                     acc1,
+                     %{
+                       "action" => "notify",
+                       "key" => cmd["key"],
+                       "generation" => presented["generation"],
+                       "request_id" => "n-#{pool}-#{i}",
+                       "reason" => "deliver"
+                     },
+                     t + 100
                    )
 
-          {:ok, acc1} = apply_cmd(acc, cmd, t)
+          notified = MailInteraction.entries(acc2)[cmd["key"]]
+          assert notified["generation"] == presented["generation"]
+          assert get_in(notified, ["decision", "decision"]) == "notify"
 
-          {:ok, acc2} =
-            apply_cmd(
-              acc1,
-              %{
-                "action" => "notify",
-                "key" => cmd["key"],
-                "generation" => 1,
-                "request_id" => "n-#{pool}-#{i}",
-                "reason" => "deliver"
-              },
-              t + 100
-            )
-
-          {acc2, t + step_ms}
+          {acc2, t + 1_000}
         end)
 
-      overflow_cmd = present_cmd(pool, cap + 1, last_t)
+      assert map_size(MailInteraction.entries(conv)) == 3
+      refute get_in(conv, ["metadata", "proactive", @owner, "notified_at"])
+      refute get_in(conv, ["metadata", "proactive", @owner, "sent_at"])
+      refute get_in(conv, ["metadata", "proactive", @owner, "inflight"])
 
-      assert {:closed, _} =
-               MailInteraction.pool_budget(conv, @owner, pool, :notification, last_t,
-                 include_inflight: true,
-                 exclude_key: overflow_cmd["key"]
+      # Turning off automatic messages blocks both automatic present and pending automatic notify for every pool.
+      fresh_cmd = present_cmd(pool, 99, @t0 + 500_000)
+      assert {:ok, with_open} = apply_cmd(%{"metadata" => %{}}, fresh_cmd, @t0 + 500_000)
+
+      %{} =
+        disabled =
+        MailInteraction.configure(with_open, @owner, false, "disable-#{pool}", "t5")
+
+      assert {:error, :proactive_disabled} =
+               apply_cmd(disabled, present_cmd(pool, 100, @t0 + 500_200), @t0 + 500_200)
+
+      assert {:error, :proactive_disabled} =
+               apply_cmd(
+                 disabled,
+                 %{
+                   "action" => "notify",
+                   "key" => fresh_cmd["key"],
+                   "generation" => 1,
+                   "request_id" => "notify-disabled-#{pool}",
+                   "reason" => "deliver"
+                 },
+                 @t0 + 500_300
                )
-
-      assert {:error, ^expected_err} = apply_cmd(conv, overflow_cmd, last_t)
     end
   end
 
@@ -569,102 +505,45 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
     defp tr_bytes(conv),
       do: conv |> MailInteraction.tr_entries() |> Jason.encode!() |> byte_size()
 
-    test "T7: T/R deliveries and Router notifications never exceed one :ordinary cap together" do
-      # Every interleaving of nine deliveries, 11 minutes apart (past the 10-minute spacing): the ordinary
-      # notification cap is 8, whoever spends it.
-      for pattern <- 0..(2 ** 9 - 1) do
-        kinds =
-          for bit <- 0..8,
-              do: if(Bitwise.band(pattern, Bitwise.bsl(1, bit)) == 0, do: :tr, else: :router)
+    test "T7: T/R deliveries and Router notifications interleave cleanly without a shared daily cap or spacing block" do
+      {conv, admitted} =
+        [:tr, :router, :tr, :router, :tr, :router, :tr, :router, :tr, :router]
+        |> Enum.with_index(1)
+        |> Enum.reduce({%{"metadata" => %{}}, []}, fn {kind, i}, {conv, admitted} ->
+          t = @t0 + i * 1_000
 
-        {_conv, admitted} =
-          kinds
-          |> Enum.with_index(1)
-          |> Enum.reduce({%{"metadata" => %{}}, []}, fn {kind, i}, {conv, admitted} ->
-            t = @t0 + i * 11 * 60_000
+          {:ok, next} =
+            case kind do
+              :tr ->
+                root = "r-#{i}"
 
-            precheck =
-              MailInteraction.pool_budget(conv, @owner, :ordinary, :notification, t,
-                include_inflight: true
-              )
+                with {:ok, observed} <- tr!(conv, "tr_observe", root, t),
+                     do: tr!(observed, "tr_propose", root, t)
 
-            result =
-              case kind do
-                :tr ->
-                  root = "r#{pattern}-#{i}"
+              :router ->
+                cmd = present_cmd(:ordinary, i, t)
 
-                  with {:ok, observed} <- tr!(conv, "tr_observe", root, t),
-                       do: tr!(observed, "tr_propose", root, t)
-
-                :router ->
-                  cmd = present_cmd(:ordinary, i, t)
-
-                  with {:ok, reserved} <- apply_cmd(conv, cmd, t) do
-                    apply_cmd(
-                      reserved,
-                      %{
-                        "action" => "notify",
-                        "key" => cmd["key"],
-                        "generation" => 1,
-                        "request_id" => "n-#{pattern}-#{i}",
-                        "reason" => "deliver"
-                      },
-                      t + 100
-                    )
-                  end
-              end
-
-            case result do
-              {:ok, next} ->
-                assert {:open, _} = precheck, "pattern #{pattern} step #{i}"
-                {next, [kind | admitted]}
-
-              {:error, :proactive_notification_budget_exhausted} ->
-                assert {:closed, _} = precheck, "pattern #{pattern} step #{i}"
-                {conv, admitted}
-
-              {:error, reason} ->
-                flunk("pattern #{pattern} step #{i}: #{inspect(reason)}")
+                with {:ok, reserved} <- apply_cmd(conv, cmd, t) do
+                  apply_cmd(
+                    reserved,
+                    %{
+                      "action" => "notify",
+                      "key" => cmd["key"],
+                      "generation" => 1,
+                      "request_id" => "n-#{i}",
+                      "reason" => "deliver"
+                    },
+                    t + 100
+                  )
+                end
             end
-          end)
 
-        assert length(admitted) == 8, "pattern #{pattern}"
-      end
-    end
+          {next, [kind | admitted]}
+        end)
 
-    test "T7: a Router handoff in flight holds the ordinary budget against a T/R delivery until it settles or expires" do
-      for {settle, after_ms} <- [{:quiet, 2_000}, {:expire, 90_000}] do
-        cmd = present_cmd(:ordinary, 1, @t0)
-        {:ok, inflight} = apply_cmd(%{"metadata" => %{}}, cmd, @t0)
-        {:ok, observed} = tr!(inflight, "tr_observe", "held", @t0 + 1_000)
-
-        assert {:error, :proactive_notification_budget_exhausted} =
-                 tr!(observed, "tr_propose", "held", @t0 + 1_000)
-
-        released =
-          case settle do
-            :quiet ->
-              {:ok, quiet} =
-                apply_cmd(
-                  observed,
-                  %{
-                    "action" => "quiet",
-                    "key" => cmd["key"],
-                    "generation" => 1,
-                    "request_id" => "q-held",
-                    "reason" => "already resolved"
-                  },
-                  @t0 + after_ms
-                )
-
-              quiet
-
-            :expire ->
-              observed
-          end
-
-        assert {:ok, _} = tr!(released, "tr_propose", "held", @t0 + after_ms)
-      end
+      assert length(admitted) == 10
+      assert map_size(MailInteraction.entries(conv)) == 5
+      assert map_size(MailInteraction.tr_entries(conv)) == 5
     end
 
     test "T7: T/R writes leave Home's matters byte for byte, full by count or by bytes" do
@@ -1216,8 +1095,7 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
       settled_ok.(conv)
     end
 
-    test "T7: a delivery carrying a deadline is refused from that instant on, unchanged and uncharged" do
-      budget = &MailInteraction.budget_status(&1, @owner, @t0, fn b -> b end)
+    test "T7: a delivery carrying a deadline is refused from that instant on and unchanged" do
       observed = ok!(tr!(%{"metadata" => %{}}, "tr_observe", "late", @t0))
 
       drafted =
@@ -1236,21 +1114,10 @@ defmodule SalixIM.MailInteractionBudgetContractTest do
 
         assert tr_value(delivered, "late")["tr"]["delivered"] == epoch(delivered, "late"), action
         refute tr_value(conv, "late")["tr"]["delivered"], action
-        assert budget.(delivered) != budget.(conv), action
 
-        # Spent once: the same delivery again is refused and spends nothing.
+        # Delivered once: the same delivery again is refused.
         assert tr!(delivered, action, "late", @t0, extra) == {:error, :tr_already_delivered},
                action
-
-        # Past the 30-minute spacing, one notification of the day is gone.
-        left = fn conv ->
-          {:open, left} =
-            MailInteraction.pool_budget(conv, @owner, :ordinary, :notification, @t0 + 31 * 60_000)
-
-          left
-        end
-
-        assert left.(conv) - left.(delivered) == 1, action
       end
     end
   end

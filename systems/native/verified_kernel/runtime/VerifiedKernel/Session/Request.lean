@@ -10,7 +10,7 @@ open Data
 open RoundQuery (valueOf)
 
 def summary (content : Term) : Term :=
-  .map [(a "role", b "summary"), (a "content", content)]
+  .map [(a "role", b "summary"), (a "content", content), (a "system_part", b "static_prompt")]
 
 def cat (parts : List Term) : KernelM Term := do
   let bytes ← parts.mapM (fun part => do

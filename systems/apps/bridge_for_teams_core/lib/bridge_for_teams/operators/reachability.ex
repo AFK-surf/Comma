@@ -128,12 +128,17 @@ defmodule BridgeForTeams.Operators.Reachability do
   @spec greet(Project.t(), (String.t(), integer(), String.t() -> :ok | {:error, term()})) ::
           :ok | {:error, term()}
   def greet(%Project{operator_greeted_at: %DateTime{} = greeted_at}, create) do
-    day1_at = DateTime.to_unix(greeted_at, :millisecond) + @day1_delay_ms
+    day1_at = day1_at(greeted_at)
 
     with :ok <- create.("day1", day1_at, Operators.day1_prompt()) do
       create.("day1_report", day1_at + @report_after_ms, Operators.day1_report_prompt())
     end
   end
+
+  @doc "When Day 1 runs, in ms."
+  @spec day1_at(DateTime.t()) :: integer()
+  def day1_at(%DateTime{} = greeted_at),
+    do: DateTime.to_unix(greeted_at, :millisecond) + @day1_delay_ms
 
   @doc "When the last of the two occurrences `greet/2` makes is due, in ms."
   @spec last_run_at(DateTime.t()) :: integer()

@@ -1,0 +1,237 @@
+// Settings › Compute on the wire (core compute.ts, comma/schemas.ts `computeProjectionSchema`/`computeWorkloadSchema`):
+//
+// - `GET …/compute?workload_after=…`: the workspace's environments and one page of its workloads (`{can_manage?,
+//   workspace_name?, environments, workloads, next_workload_cursor?}`);
+// - `POST …/compute/workloads` `{environment_id, kind: "shell", request_id, name?}`: a Shell created once per request id;
+//   `GET …/compute/requests/:request_id`: that creation's answer;
+// - `GET …/compute/workloads/:id`: one workload; `PATCH` `{name}` renames it; `POST …/retry` `{generation}`;
+//   `POST …/deletion` `{generation, request_id}` deletes it once per request id.
+//
+// Every change answers `{workload}`. A workload's optional facts are flattened: "" (or 0, -1 where 0 is a value) when
+// the server did not say them.
+
+import "json"
+
+///|
+/// A workload's deletion receipt (`deletion`): its request, phase, the generation it deletes (0 not said), its error.
+#derive(Eq)
+pub struct ComputeDeletionReceipt {
+  pub request_id : String
+  pub phase : String
+  pub generation : Int64
+  pub error : String
+}
+
+///|
+/// What uses a workload (`uses[]`): its kind, id and label ("" none).
+#derive(Eq)
+pub struct ComputeUse {
+  pub kind : String
+  pub id : String
+  pub label : String
+}
+
+///|
+/// One workload (`computeWorkloadSchema`): revision and generation 0 when not said; where it runs (`location.provider`,
+/// `device_id`), what the person may do (`actions`), whether another workload owns it, and its current problem's
+/// code ("" none). (Its runtime policy is not read: no page shows it.)
+#derive(Eq)
+pub struct ComputeWorkload {
+  pub id : String
+  pub environment_id : String
+  pub name : String
+  pub kind : String
+  pub revision : Int64
+  pub generation : Int64
+  pub desired_state : String
+  pub observed_state : String
+  pub phase : String
+  pub deletion : Option[ComputeDeletionReceipt]
+  pub provider : String
+  pub device_id : String
+  pub can_rename : Bool
+  pub can_delete : Bool
+  pub can_retry : Bool
+  pub uses : Array[ComputeUse]
+  pub uses_truncated : Bool
+  pub owned : Bool
+  pub problem : String
+  // (whether it said its actions, uses, owner and problem at all: a list or a kept receipt leaves them out)
+  pub has_actions : Bool
+  pub has_uses : Bool
+  pub has_owner : Bool
+  pub has_problem : Bool
+}
+
+///|
+/// An environment (`environments[]`): its state, whether a Shell can be created in it now, and why not ("" none said).
+#derive(Eq)
+pub struct ComputeEnvironment {
+  pub id : String
+  pub desired_state : String
+  pub observed_state : String
+  pub can_create : Bool
+  pub unavailable_reason : String
+}
+
+///|
+/// One page of a workspace's compute (`computeProjectionSchema`); `can_manage` true unless the server says false.
+#derive(Eq)
+pub struct ComputeProjection {
+  pub can_manage : Bool
+  pub workspace_name : String
+  pub environments : Array[ComputeEnvironment]
+  pub workloads : Array[ComputeWorkload]
+  pub next_cursor : String
+}
+
+pub fn compute_path(ws : String) -> String {
+  "/v1/comma/workspaces/" + enc(ws) + "/compute"
+}
+
+pub fn compute_page_path(ws : String, after : String) -> String {
+  compute_path(ws) + "?workload_after=" + enc(after)
+}
+
+pub fn compute_workload_path(ws : String, id : String) -> String {
+  compute_path(ws) + "/workloads/" + enc(id)
+}
+
+pub fn compute_request_path(ws : String, request_id : String) -> String {
+  compute_path(ws) + "/requests/" + enc(request_id)
+}
+
+fn nn_str(v : json::Json, key : String, path : String) -> Result[String, DecodeError] {
+  Ok(nullish_str(v, key, path)?.unwrap_or(""))
+}
+
+fn decode_deletion(v : json::Json, path : String) -> Result[Option[ComputeDeletionReceipt], DecodeError] {
+  match v.get("deletion") {
+    None | Some(json::Json::Null) => Ok(None)
+    Some(d) => {
+      let p = path + ".deletion"
+      let _ = obj_of(d, p)?
+      // (`.passthrough()`: its generation is read only where it is an integer)
+      Ok(Some(ComputeDeletionReceipt::{ request_id: req_str(d, "request_id", p)?, phase: req_str(d, "phase", p)?, generation: match d.get("generation") { Some(json::Json::Int(n)) => n; _ => 0L }, error: nn_str(d, "error", p)? }))
+    }
+  }
+}
+
+let COMPUTE_PHASES : Array[String] = ["stopped", "draining", "action_required", "ready", "waiting_connection", "allocating", "starting", "unknown", "deleting", "deleted", "cloud_retired"]
+
+// (`z.number().int().positive().optional()`: 0 where not said)
+fn pos_int(v : json::Json, key : String, path : String) -> Result[Int64, DecodeError] {
+  match opt_int(v, key, path)? { Some(n) if n < 1L => Err(DecodeError::new(path + "." + key, "expected a positive integer")); Some(n) => Ok(n); None => Ok(0L) }
+}
+
+///|
+/// One workload as `computeWorkloadSchema` reads it.
+pub fn decode_compute_workload(v : json::Json, path : String) -> Result[ComputeWorkload, DecodeError] {
+  let _ = obj_of(v, path)?
+  let loc = opt_obj(v, "location", path)?
+  let actions = opt_obj(v, "actions", path)?
+  let uses : Array[ComputeUse] = []
+  for i, u in opt_array(v, "uses", path)?.unwrap_or([]) {
+    let p = path + ".uses[" + i.to_string() + "]"
+    let _ = obj_of(u, p)?
+    uses.push(ComputeUse::{ kind: req_str(u, "kind", p)?, id: req_str(u, "id", p)?, label: opt_str(u, "label", p)?.unwrap_or("") })
+  }
+  let problem = match v.get("problem") {
+    None | Some(json::Json::Null) => ""
+    Some(x) => {
+      let _ = obj_of(x, path + ".problem")?
+      let _ = req_bool(x, "retryable", path + ".problem")?
+      // (`.catch("other")`: a code this client does not know is `other`)
+      let code = match x.get("code") { Some(json::Json::Str(s)) => s; _ => "other" }
+      if ["capacity_unavailable", "image_unavailable", "runtime_instance_changed", "host_unreachable"].contains(code) { code } else { "other" }
+    }
+  }
+  let owned = match v.get("owner") {
+    None | Some(json::Json::Null) => false
+    Some(o) => {
+      let p = path + ".owner"
+      let _ = obj_of(o, p)?
+      let _ = (req_str(o, "kind", p)?, req_str(o, "workload_id", p)?, req_str(o, "environment_id", p)?)
+      true
+    }
+  }
+  // (`actions`: `rename` a boolean, `delete` one or null, `retry` optional; only a true allows it)
+  let (can_rename, can_delete, can_retry) = match actions {
+    Some(a) => {
+      let p = path + ".actions"
+      let del = match a.get("delete") { Some(json::Json::Null) => false; _ => req_bool(a, "delete", p)? }
+      (req_bool(a, "rename", p)?, del, opt_bool(a, "retry", p)?.unwrap_or(false))
+    }
+    None => (false, false, false)
+  }
+  let phase = match v.get("phase") {
+    None | Some(json::Json::Null) => ""
+    Some(json::Json::Str(p)) if COMPUTE_PHASES.contains(p) => p
+    _ => return Err(DecodeError::new(path + ".phase", "unknown phase"))
+  }
+  Ok(ComputeWorkload::{
+    id: req_str(v, "id", path)?,
+    environment_id: req_str(v, "environment_id", path)?,
+    name: opt_str(v, "name", path)?.unwrap_or(""),
+    kind: req_str(v, "kind", path)?,
+    revision: pos_int(v, "revision", path)?,
+    generation: pos_int(v, "generation", path)?,
+    desired_state: opt_str(v, "desired_state", path)?.unwrap_or(""),
+    observed_state: req_str(v, "observed_state", path)?,
+    phase,
+    deletion: decode_deletion(v, path)?,
+    provider: match loc { Some(l) => req_str(l, "provider", path + ".location")?; None => "" },
+    device_id: match loc { Some(l) => opt_str(l, "device_id", path + ".location")?.unwrap_or(""); None => "" },
+    can_rename,
+    can_delete,
+    can_retry,
+    uses,
+    uses_truncated: opt_bool(v, "uses_truncated", path)?.unwrap_or(false),
+    owned,
+    problem,
+    has_actions: actions.is_some(),
+    has_uses: match v.get("uses") { None | Some(json::Json::Null) => false; _ => true },
+    has_owner: v.get("owner").is_some(),
+    has_problem: v.get("problem").is_some(),
+  })
+}
+
+///|
+/// A deletion's workload as the device keeps it (compute.ts `#observeDeletion`): its receipt and what names it, read
+/// back by `decode_compute_workload`.
+pub fn encode_compute_receipt(w : ComputeWorkload) -> json::Json {
+  let f = [("id", jstr(w.id)), ("environment_id", jstr(w.environment_id)), ("kind", jstr(w.kind)), ("observed_state", jstr(w.observed_state))]
+  for x in [("name", w.name), ("desired_state", w.desired_state), ("phase", w.phase)] { if x.1 != "" { f.push((x.0, jstr(x.1))) } }
+  for x in [("revision", w.revision), ("generation", w.generation)] { if x.1 > 0L { f.push((x.0, jint(x.1))) } }
+  if w.provider != "" { f.push(("location", jobj([("provider", jstr(w.provider)), ("device_id", jstr(w.device_id))]))) }
+  match w.deletion {
+    Some(d) => {
+      let r = [("request_id", jstr(d.request_id)), ("phase", jstr(d.phase)), ("error", jstr(d.error))]
+      if d.generation > 0L { r.push(("generation", jint(d.generation))) }
+      f.push(("deletion", jobj(r)))
+    }
+    None => ()
+  }
+  jobj(f)
+}
+
+///|
+/// A page of a workspace's compute as `computeProjectionSchema` reads it.
+pub fn decode_compute_projection(v : json::Json, path : String) -> Result[ComputeProjection, DecodeError] {
+  let _ = obj_of(v, path)?
+  let envs : Array[ComputeEnvironment] = []
+  for i, e in req_array(v, "environments", path)? {
+    let p = path + ".environments[" + i.to_string() + "]"
+    let _ = obj_of(e, p)?
+    envs.push(ComputeEnvironment::{ id: req_str(e, "id", p)?, desired_state: req_str(e, "desired_state", p)?, observed_state: req_str(e, "observed_state", p)?, can_create: opt_bool(e, "can_create", p)?.unwrap_or(false), unavailable_reason: nn_str(e, "create_unavailable_reason", p)? })
+  }
+  let rows : Array[ComputeWorkload] = []
+  for i, w in req_array(v, "workloads", path)? { rows.push(decode_compute_workload(w, path + ".workloads[" + i.to_string() + "]")?) }
+  Ok(ComputeProjection::{ can_manage: opt_bool(v, "can_manage", path)?.unwrap_or(true), workspace_name: nn_str(v, "workspace_name", path)?, environments: envs, workloads: rows, next_cursor: nn_str(v, "next_workload_cursor", path)? })
+}
+
+///|
+/// A change's answer, `{workload}`.
+pub fn decode_compute_answer(v : json::Json, path : String) -> Result[ComputeWorkload, DecodeError] {
+  match opt_obj(v, "workload", path)? { Some(w) => decode_compute_workload(w, path + ".workload"); None => Err(DecodeError::new(path + ".workload", "expected object")) }
+}

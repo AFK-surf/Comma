@@ -764,9 +764,11 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
           panel_heading(h, fn() { msg("task_panel_files") })
           return
         }
-        // (`.comma-task-panel-files-toggle`: `rounded-full py-xxs pl-xs pr-xxs`, its 20 chevron up while open)
+        // (`.comma-task-panel-files-toggle`: `rounded-full py-xxs pl-xs pr-xxs`, its 20 chevron up while open;
+        // `[data-hovered]` and `[data-pressed]` bg-quaternary-hover)
         let b = plain_button(h, fn() { msg("task_panel_files") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).margin(view::Live::Is((-comma_tokens::space_xs, -comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+          let _ = b.radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
           panel_heading(b, fn() { msg("task_panel_files") })
           let way = comma_ui::eased_by(b, fn() { open.get() }, comma_tokens::ms_disclosure_turn, comma_tokens::ease_smooth_out)
           let _ = b.box(fn(g : view::View) -> Unit {

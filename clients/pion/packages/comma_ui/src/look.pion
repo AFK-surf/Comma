@@ -201,6 +201,13 @@ pub fn colors() -> comma_tokens::Colors {
 }
 
 ///|
+/// Comma's colours light or dark as `dark` says (the theme sample picked), for a surface that knows which it is
+/// drawn in (the tray menu: `tray_menu_is_dark`).
+pub fn colors_as(dark : Bool) -> comma_tokens::Colors {
+  colors_at(dark)
+}
+
+///|
 /// Comma's dark colours whatever the window is (the theme sample picked): for a part on a ground dark in every theme
 /// (`data-theme="Dark mode"` over a media preview's dark overlay).
 pub fn dark_colors() -> comma_tokens::Colors {
@@ -586,7 +593,7 @@ pub fn eased_by(n : view::View, on : () -> Bool, ms : Double, ease : comma_token
 /// held scale; none while not `on()`.
 pub fn press_scale(v : view::View, to : Double, on~ : () -> Bool = fn() { true }) -> Unit {
   let eased : signals::Ref[Option[Eased]] = signals::ref_new(None)
-  v.reacts(fn() { on() && v.pressed() && !ui::reduced_motion() }, fn(held : Bool) -> Unit {
+  v.reacts(fn() { on() && v.pressed() && ui::pointing() != ui::Pointing::Mouse && !ui::reduced_motion() }, fn(held : Bool) -> Unit {
     match eased.v {
       Some(e) =>
         if held {
@@ -603,6 +610,106 @@ pub fn press_scale(v : view::View, to : Double, on~ : () -> Bool = fn() { true }
         }
     }
   }, at_start=false)
+}
+
+///|
+/// A navigation glyph's press (icon-press-motion.css `.comma-icon-press`): how far its control `v` is pressed, 0 at
+/// rest and 1 held, while `on()`. Going down it travels over press-travel (50ms, an almost even push); let go it
+/// recoils over press-recoil (150ms, slow from its standstill, ~6% past rest before it settles), from wherever the
+/// travel got to (a click is shorter than the travel). Its glyph follows it with `icon_press_shift` and
+/// `icon_press_ink`, the two on one curve so a press reads as one event.
+pub fn icon_press(v : view::View, on~ : () -> Bool = fn() { true }) -> Eased {
+  let e = Eased::new(0.0)
+  v.reacts(fn() { on() && v.pressed() }, fn(held : Bool) -> Unit {
+    if held {
+      e.go(v, 1.0, comma_tokens::ms_press_travel, comma_tokens::ease_press_travel)
+    } else {
+      e.go(v, 0.0, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+    }
+  }, at_start=false)
+  e
+}
+
+///|
+/// How far the glyph of a control pressed `press` far (`icon_press`) is moved along its row, `toward` the way it
+/// points (-1 back: `.comma-icon-press-back`, 1 forward: `.comma-icon-press-forward`), by
+/// `--motion-distance-nav-press-shift`; none with motion reduced, which keeps the colour and drops the travel.
+pub fn icon_press_shift(press : Eased, v : view::View, toward : Double) -> (Double, Double) {
+  if ui::reduced_motion() { (0.0, 0.0) } else { (toward * comma_tokens::motion_distance_nav_press_shift * press.shown(v), 0.0) }
+}
+
+///|
+/// The glyph's ink of a control pressed `press` far (`icon_press`): `rest` going to fg-primary as it is pressed.
+pub fn icon_press_ink(press : Eased, v : view::View, rest : Int64) -> Int64 {
+  mix(colors().fg_primary, press.shown(v), rest)
+}
+
+///|
+/// How far a refresh glyph of a control pressed `press` far (`icon_press`) is turned, in radians
+/// (`.comma-icon-press-refresh` held: `rotate: var(--motion-rotate-refresh-press)`); none with motion reduced, which
+/// keeps the colour and drops the turn.
+pub fn icon_press_turn(press : Eased, v : view::View) -> Double {
+  if ui::reduced_motion() { 0.0 } else { comma_tokens::motion_rotate_refresh_press * 3.141592653589793 / 180.0 * press.shown(v) }
+}
+
+///|
+/// A press target's state under the hand where it draws its own face (a pill, a round tool, a chip) and has no hover of
+/// its own in React but the press scale styles.css gives a finger only (`--button-press-scale`): how lit it is (the
+/// pointer on it, or pressed) and how held (pressed), each moving over the button state's change
+/// (`--button-state-duration` on `--button-state-easing`), at once with motion reduced. Its size never changes.
+pub struct Hand {
+  node : view::View
+  lit_by : Eased
+  held_by : Eased
+}
+
+///|
+/// `v`'s hand while `on()`.
+pub fn hand(v : view::View, on~ : () -> Bool = fn() { true }) -> Hand {
+  Hand::{
+    node: v,
+    lit_by: eased_by(v, fn() { lit(v, on) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing),
+    held_by: eased_by(v, fn() { on() && v.pressed() }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing),
+  }
+}
+
+///|
+/// How lit it is now, 0 to 1.
+pub fn Hand::lit_share(self : Hand) -> Double {
+  self.lit_by.shown(self.node)
+}
+
+///|
+/// How held it is now, 0 to 1.
+pub fn Hand::held_share(self : Hand) -> Double {
+  self.held_by.shown(self.node)
+}
+
+///|
+/// Its ground: `rest`, `lit` under the hand, `held` pressed.
+pub fn Hand::ground(self : Hand, rest : Int64, lit : Int64, held : Int64) -> Int64 {
+  mix(held, self.held_share(), mix(lit, self.lit_share(), rest))
+}
+
+///|
+/// The ground of a neutral face (a secondary-gray Button's: `hover:bg-secondary`; held one step deeper, bg-tertiary)
+/// over `rest`.
+pub fn Hand::neutral(self : Hand, rest : Int64) -> Int64 {
+  let c = colors()
+  self.ground(rest, c.bg_secondary, c.bg_tertiary)
+}
+
+///|
+/// Its words' or glyph's ink: `rest`, `lit` under the hand and pressed.
+pub fn Hand::ink(self : Hand, rest : Int64, lit : Int64) -> Int64 {
+  mix(lit, self.lit_share(), rest)
+}
+
+///|
+/// Its face sunk while held, as a Button's of `surface` is (`.comma-btn-surface-secondary`, or `-primary` for a lit
+/// one, pressed: `surface_insets`).
+pub fn Hand::sink(self : Hand, surface~ : Surface = Surface::Flat) -> Array[paint::InsetShadow] {
+  if self.held_share() < 0.5 { [] } else { surface_insets(surface, true, is_dark()) }
 }
 
 ///|
@@ -729,4 +836,36 @@ pub fn font_family() -> String {
 /// shows it.
 pub fn dark_theme() -> comma_tokens::Theme {
   preset_seed(gray_dark_500_raw)
+}
+
+///|
+/// One number a look only fades by (an opacity, a backdrop's dim and blur; over `motion::NodeWay`): Reduce motion,
+/// which takes away what moves, keeps a fade on its own length (`prefers-reduced-motion`: the transform goes, the
+/// opacity's transition stays), where an `Eased` would be there at once.
+pub struct Fade {
+  inner : motion::NodeWay
+}
+
+///|
+/// At `v`, still.
+pub fn Fade::new(v : Double) -> Fade {
+  Fade::{ inner: motion::NodeWay::new(v) }
+}
+
+///|
+/// Off to `to` over `ms` on `ease`, from where it is at `n`'s cause's moment; as long with motion reduced.
+pub fn Fade::go(self : Fade, n : view::View, to : Double, ms : Double, ease : comma_tokens::Bezier) -> Unit {
+  self.inner.go(n, to, motion::tween_to(duration=ms, ease=curve(ease)), reduced_fade_ms=ms)
+}
+
+///|
+/// At `v` at once, still.
+pub fn Fade::put(self : Fade, v : Double) -> Unit {
+  self.inner.put(v)
+}
+
+///|
+/// Where it is as `n` is drawn.
+pub fn Fade::shown(self : Fade, n : view::View) -> Double {
+  self.inner.shown(n)
 }

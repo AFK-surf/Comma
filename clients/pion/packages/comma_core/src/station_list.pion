@@ -348,6 +348,9 @@ fn Core::station_list_read(self : Core, ws : String, id : Int, mark : RequestMar
       Ok(rows) => {
         l.reading = false
         self.put_station_list(ws, rows)
+        if ws == self.devices.machines_ws {
+          self.devices.stations_live = true
+        }
         l.error = None
         l.loading = false
         self.stations.ver = self.stations.ver + 1
@@ -386,6 +389,7 @@ fn Core::station_list_failed(self : Core, l : StationList, why : String) -> Unit
   } else {
     l.error = Some(why)
     l.loading = false
+    // The hold has an answer, but the restored roster still has no live validation.
     self.stations.ver = self.stations.ver + 1
   }
 }

@@ -33,6 +33,7 @@ defmodule SalixAgent.ImageRefs do
 
   # Anthropic's hard per-image cap is 5MB; use one cap across providers.
   @max_inline_bytes 5 * 1024 * 1024
+  @max_preprime_bytes 512 * 1024
   @max_mcp_inline_image_bytes 7 * 1024 * 1024
 
   # Keep the outbound image set to formats accepted by both OpenAI Responses
@@ -215,7 +216,7 @@ defmodule SalixAgent.ImageRefs do
        )
        when is_binary(device) and device != "" and is_binary(env) and env not in ["", "vfs"] and
               is_binary(path) do
-    materialize_mcp_ref(block, path, ctx, used)
+    materialize_mcp_device_ref(block, device, env, path, ctx, used)
   end
 
   defp resolve_mcp_block(%{"type" => "image"} = block, _ctx, used),
@@ -229,6 +230,34 @@ defmodule SalixAgent.ImageRefs do
       end
 
     {%{"type" => "text", "text" => text}, used}
+  end
+
+  defp materialize_mcp_device_ref(block, device, env, path, ctx, used) do
+    cached =
+      ScreenshotCache.key(ctx, device, env, path)
+      |> ScreenshotCache.fetch(fn -> prepare_image(block, path, ctx) end)
+
+    case cached do
+      {:ok, [%{"type" => "image_url", "image_url" => %{"url" => "data:" <> rest}}]} ->
+        case String.split(rest, ";base64,", parts: 2) do
+          [preview_mime, encoded] ->
+            if used + byte_size(encoded) <= @max_mcp_inline_image_bytes do
+              {%{"type" => "image", "data" => encoded, "mimeType" => preview_mime},
+               used + byte_size(encoded)}
+            else
+              {mcp_image_fallback_block(block, path, :oversized), used}
+            end
+
+          _ ->
+            {mcp_image_fallback_block(block, path, :unavailable), used}
+        end
+
+      {:error, reason} ->
+        {mcp_image_fallback_block(block, path, reason), used}
+
+      _ ->
+        {mcp_image_fallback_block(block, path, :unavailable), used}
+    end
   end
 
   defp materialize_mcp_ref(block, path, ctx, used) do
@@ -282,38 +311,59 @@ defmodule SalixAgent.ImageRefs do
   defp normalize_fallback_reason(:unsupported_model), do: "model_does_not_support_images"
   defp normalize_fallback_reason(_), do: "unavailable"
 
-  defp prepare_image(block, path, ctx) do
-    with {:ok, preview, preview_mime} <- prepare_image_bytes(block, path, ctx) do
-      {:ok,
-       [
-         %{
-           "type" => "image_url",
-           "image_url" => %{
-             "url" => "data:#{preview_mime};base64," <> Base.encode64(preview)
-           }
-         }
-       ]}
+  @doc false
+  def prime_device_screenshot(
+        ctx,
+        %{device_id: device, environment_id: env},
+        %{"file_ref" => %{"path" => path}} = block,
+        body
+      )
+      when is_binary(device) and device != "" and is_binary(env) and env not in ["", "vfs"] and
+             is_binary(path) and is_binary(body) and byte_size(body) <= @max_preprime_bytes do
+    with true <- MediaResolver.supports_images?(ctx_agent_id(ctx), ctx),
+         key when not is_nil(key) <- ScreenshotCache.key(ctx, device, env, path),
+         {:ok, preview, preview_mime} <- prepare_image_bytes_from_body(block, path, body) do
+      ScreenshotCache.put(key, {:ok, encode_image_blocks(preview, preview_mime)})
+    else
+      _ -> :ok
     end
   end
 
+  def prime_device_screenshot(_ctx, _target, _block, _body), do: :ok
+
+  defp prepare_image(block, path, ctx) do
+    with {:ok, preview, preview_mime} <- prepare_image_bytes(block, path, ctx) do
+      {:ok, encode_image_blocks(preview, preview_mime)}
+    end
+  end
+
+  defp encode_image_blocks(preview, preview_mime) do
+    [
+      %{
+        "type" => "image_url",
+        "image_url" => %{
+          "url" => "data:#{preview_mime};base64," <> Base.encode64(preview)
+        }
+      }
+    ]
+  end
+
   defp prepare_image_bytes(block, path, ctx) do
-    with {:ok, mime} <- native_image_mime(block, path) do
+    with {:ok, _mime} <- native_image_mime(block, path) do
       case read_body(ctx, path, block) do
-        {:ok, body} when byte_size(body) <= @max_inline_bytes ->
-          if animated_gif?(mime, body) do
-            {:error, :animated_gif}
-          else
-            SalixMedia.ImageInput.prepare(body, mime)
-          end
+        {:ok, body} -> prepare_image_bytes_from_body(block, path, body)
+        {:error, :too_large} -> {:error, :oversized}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  end
 
-        {:ok, _body} ->
-          {:error, :oversized}
-
-        {:error, :too_large} ->
-          {:error, :oversized}
-
-        {:error, reason} ->
-          {:error, reason}
+  defp prepare_image_bytes_from_body(block, path, body) when is_binary(body) do
+    with {:ok, mime} <- native_image_mime(block, path) do
+      cond do
+        byte_size(body) > @max_inline_bytes -> {:error, :oversized}
+        animated_gif?(mime, body) -> {:error, :animated_gif}
+        true -> SalixMedia.ImageInput.prepare(body, mime)
       end
     end
   end

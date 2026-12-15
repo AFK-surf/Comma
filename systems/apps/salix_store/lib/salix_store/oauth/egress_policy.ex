@@ -1,65 +1,154 @@
 defmodule SalixStore.OAuth.EgressPolicy do
   @moduledoc """
-  Single source of truth for Feishu / Lark `<provider>-member` outbound egress
-  policy shared by `SalixAgent.Tools.HttpRequest`, `SalixAgent.OAuthCredentials`,
-  and `SalixWeb.OAuthEgressProxy`.
+  Single source of truth for Feishu / Lark `<provider>-member` and Slack `xoxp-`
+  outbound egress policy shared by `SalixAgent.Tools.HttpRequest`,
+  `SalixAgent.OAuthCredentials`, and `SalixWeb.OAuthEgressProxy`.
 
   Enforces:
-    * IM send scope classification (`im:message`, `im:message.send_as_user`);
+    * IM send scope classification (`im:message`, `im:message.send_as_user` for
+      Feishu/Lark; `chat:write` for Slack);
     * Fixed-point percent-decoding (up to 5 rounds), control-character rejection,
       case folding, slash collapsing, and dot-segment resolution;
-    * Proxy path allowlist (`/open-apis/...` only);
+    * Proxy path allowlist (`/open-apis/...` for Feishu/Lark, `/api/...` for
+      Slack);
     * Hard fail-closed blocking of non-`GET`/`HEAD` requests to Feishu / Lark
-      IM send, reply, forward, and batch-send endpoints;
-    * Official upstream API host binding (`open.feishu.cn` / `open.larksuite.com`)
-      with test-only `:oauth_endpoint_overrides` `"api_url"` support.
+      IM send, reply, forward, and batch-send endpoints, and ALL HTTP methods
+      (including `GET`/`HEAD`) to Slack `/api/chat.*` (except read-only
+      `GET`/`HEAD /api/chat.getPermalink`) and `/api/files.completeUploadExternal`;
+    * Official upstream API host binding (`open.feishu.cn` / `open.larksuite.com`
+      / `slack.com`) with test-only `:oauth_endpoint_overrides` `"api_url"`
+      support.
   """
 
   alias SalixStore.OAuth.Adapter
 
   @member_im_send_scopes ["im:message", "im:message.send_as_user"]
+  @slack_im_send_scopes ~w(
+    chat:write
+    chat:write.public
+    chat:write.customize
+    chat:write:user
+    files:write
+    files:write:user
+    channels:write
+    groups:write
+    im:write
+    mpim:write
+    reactions:write
+    pins:write
+    bookmarks:write
+    reminders:write
+    users.profile:write
+    canvases:write
+    usergroups:write
+    calls:write
+    remote_files:write
+    dnd:write
+    stars:write
+    post
+    client
+  )
+  @slack_readonly_rpcs MapSet.new(~w(
+    auth.test
+    api.test
+    auth.teams.list
+    conversations.list
+    conversations.info
+    conversations.history
+    conversations.replies
+    conversations.members
+    users.conversations
+    users.list
+    users.info
+    users.lookupbyemail
+    users.getpresence
+    users.identity
+    users.profile.get
+    search.messages
+    search.files
+    search.all
+    files.list
+    files.info
+    files.remote.list
+    files.remote.info
+    team.info
+    team.profile.get
+    emoji.list
+    reactions.get
+    reactions.list
+    pins.list
+    bookmarks.list
+    reminders.list
+    reminders.info
+    usergroups.list
+    usergroups.users.list
+    dnd.info
+    dnd.teaminfo
+    stars.list
+  ))
   @default_upstream_base_urls %{
     "feishu" => "https://open.feishu.cn",
-    "lark" => "https://open.larksuite.com"
+    "lark" => "https://open.larksuite.com",
+    "slack" => "https://slack.com"
   }
   @control_char_regex ~r/[\x00-\x1F\x7F]/
   @max_decode_rounds 5
 
-  @doc "Scopes that grant IM send capability on a `<provider>-member` connection."
+  @doc "Scopes that grant IM send/write capability on a personal IM connection."
   @spec member_im_send_scopes(String.t()) :: [String.t()]
   def member_im_send_scopes(provider) when provider in ["feishu", "lark"],
     do: @member_im_send_scopes
 
+  def member_im_send_scopes("slack"), do: @slack_im_send_scopes
+
   def member_im_send_scopes(_provider), do: []
 
   @doc """
-  True when `conn` holds any IM send scope for `provider`.
-  Accepts `conn["scopes"]` as a list of strings or a whitespace-separated string.
+  Normalizes OAuth scopes from a connection map (via `conn["scopes"]`) or raw
+  list/string value into a flat list of scope strings (supporting list,
+  whitespace-separated, and comma-separated formats).
+  """
+  @spec normalized_scopes(map() | list() | String.t() | term()) :: [String.t()]
+  def normalized_scopes(%{"scopes" => scopes}), do: normalized_scopes(scopes)
+
+  def normalized_scopes(list) when is_list(list) do
+    Enum.flat_map(list, fn
+      s when is_binary(s) -> String.split(s, ~r/[\s,]+/, trim: true)
+      _ -> []
+    end)
+  end
+
+  def normalized_scopes(str) when is_binary(str) do
+    String.split(str, ~r/[\s,]+/, trim: true)
+  end
+
+  def normalized_scopes(_other), do: []
+
+  @doc """
+  True when `conn` holds any IM send/write scope for `provider`.
+  Accepts `conn["scopes"]` as a list of strings, a whitespace-separated string,
+  or a comma-separated string.
   """
   @spec has_member_im_send_scope?(String.t(), map() | term()) :: boolean()
   def has_member_im_send_scope?(provider, conn)
-      when provider in ["feishu", "lark"] and is_map(conn) do
+      when provider in ["feishu", "lark", "slack"] and is_map(conn) do
     im_scopes = member_im_send_scopes(provider)
+    scopes = normalized_scopes(conn)
 
-    scopes =
-      case conn["scopes"] do
-        list when is_list(list) ->
-          Enum.flat_map(list, fn
-            s when is_binary(s) -> String.split(s, ~r/\s+/, trim: true)
-            _ -> []
-          end)
-
-        str when is_binary(str) ->
-          String.split(str, ~r/\s+/, trim: true)
-
-        _ ->
-          []
-      end
-
-    Enum.any?(scopes, &(&1 in im_scopes))
+    Enum.any?(scopes, fn scope ->
+      scope in im_scopes or
+        (provider == "slack" and slack_write_scope?(scope))
+    end)
   end
 
   def has_member_im_send_scope?(_provider, _conn), do: false
+
+  defp slack_write_scope?(scope) when is_binary(scope) do
+    lower = String.downcase(String.trim(scope))
+    String.ends_with?(lower, ":write") or String.contains?(lower, ":write.")
+  end
+
+  defp slack_write_scope?(_scope), do: false
 
   @doc """
   Fixed-point percent-decodes `path` (up to #{@max_decode_rounds} rounds),
@@ -99,7 +188,8 @@ defmodule SalixStore.OAuth.EgressPolicy do
   def decode_and_normalize_path(_path), do: :invalid
 
   @doc """
-  True when `path` is valid and normalizes under `/open-apis/` for `feishu` or `lark`.
+  True when `path` is valid and normalizes under `/open-apis/` for `feishu`/`lark`
+  or `/api/` for `slack`.
   """
   @spec allowed_proxy_path?(String.t(), term()) :: boolean()
   def allowed_proxy_path?(provider, path)
@@ -110,15 +200,26 @@ defmodule SalixStore.OAuth.EgressPolicy do
     end
   end
 
+  def allowed_proxy_path?("slack", path) when is_binary(path) do
+    case decode_and_normalize_path(path) do
+      {:ok, normalized} -> String.starts_with?(normalized, "/api/")
+      :invalid -> false
+    end
+  end
+
   def allowed_proxy_path?(_provider, _path), do: false
 
   @doc """
-  True when a `<provider>-member` request to `(method, path)` must be blocked
-  because it targets Feishu/Lark IM send, reply, forward, or batch-send
-  endpoints with a non-`GET`/`HEAD` method.
+  True when a personal IM request to `(method, path)` must be blocked because
+  it targets IM write endpoints:
+    * For `feishu`/`lark`: non-`GET`/`HEAD` requests to IM send, reply,
+      forward, or batch-send endpoints.
+    * For `slack`: ALL HTTP methods (Slack Web API accepts `GET` parameters for
+      message writes) to `/api/chat.*` — except read-only `GET`/`HEAD
+      /api/chat.getPermalink` — and `/api/files.completeUploadExternal`.
 
   Fails closed (`true`) when `path` fails percent-decoding or contains control
-  characters.
+  characters or `;`, `?`, `#`.
   """
   @spec blocked_member_im_path?(String.t(), term(), term()) :: boolean()
   def blocked_member_im_path?(provider, method, path) when provider in ["feishu", "lark"] do
@@ -147,6 +248,47 @@ defmodule SalixStore.OAuth.EgressPolicy do
         false
     end
   end
+
+  def blocked_member_im_path?("slack", method, path) when is_binary(path) do
+    http_method = method |> to_string() |> String.trim() |> String.upcase()
+
+    if http_method not in ["GET", "HEAD", "POST"] do
+      true
+    else
+      case decode_and_normalize_path(path) do
+        {:ok, normalized} ->
+          cond do
+            String.contains?(normalized, [";", "?", "#"]) ->
+              true
+
+            not String.starts_with?(normalized, "/api/") ->
+              true
+
+            true ->
+              rpc = binary_part(normalized, 5, byte_size(normalized) - 5)
+
+              cond do
+                rpc == "" or String.contains?(rpc, "/") ->
+                  true
+
+                rpc == "chat.getpermalink" ->
+                  http_method not in ["GET", "HEAD"]
+
+                MapSet.member?(@slack_readonly_rpcs, rpc) ->
+                  false
+
+                true ->
+                  true
+              end
+          end
+
+        :invalid ->
+          true
+      end
+    end
+  end
+
+  def blocked_member_im_path?("slack", _method, _path), do: true
 
   def blocked_member_im_path?(_provider, _method, _path), do: false
 
@@ -217,7 +359,9 @@ defmodule SalixStore.OAuth.EgressPolicy do
   """
   @spec sanitize_forward_path(String.t(), term()) :: {:ok, String.t()} | {:error, :invalid_path}
   def sanitize_forward_path(provider, raw_path)
-      when provider in ["feishu", "lark"] and is_binary(raw_path) do
+      when provider in ["feishu", "lark", "slack"] and is_binary(raw_path) do
+    required_prefix = if provider == "slack", do: "/api/", else: "/open-apis/"
+
     cond do
       not allowed_proxy_path?(provider, raw_path) ->
         {:error, :invalid_path}
@@ -238,7 +382,7 @@ defmodule SalixStore.OAuth.EgressPolicy do
         if Enum.any?(segments, &(&1 in [".", ".."])) do
           {:error, :invalid_path}
         else
-          if String.starts_with?(String.downcase(collapsed), "/open-apis/") do
+          if String.starts_with?(String.downcase(collapsed), required_prefix) do
             {:ok, collapsed}
           else
             {:error, :invalid_path}
@@ -251,12 +395,12 @@ defmodule SalixStore.OAuth.EgressPolicy do
 
   @doc """
   Official upstream API origin for `provider` (`"feishu"` -> `"https://open.feishu.cn"`,
-  `"lark"` -> `"https://open.larksuite.com"`), honoring only test/config
-  `SalixStore.OAuth.Adapter.endpoint(provider, "api_url", default)` normalized
-  to its `scheme://host[:port]` origin.
+  `"lark"` -> `"https://open.larksuite.com"`, `"slack"` -> `"https://slack.com"`),
+  honoring only test/config `SalixStore.OAuth.Adapter.endpoint(provider, "api_url", default)`
+  normalized to its `scheme://host[:port]` origin.
   """
   @spec upstream_base_url(String.t()) :: String.t() | nil
-  def upstream_base_url(provider) when provider in ["feishu", "lark"] do
+  def upstream_base_url(provider) when provider in ["feishu", "lark", "slack"] do
     default = Map.fetch!(@default_upstream_base_urls, provider)
 
     case Adapter.endpoint(provider, "api_url", default) do

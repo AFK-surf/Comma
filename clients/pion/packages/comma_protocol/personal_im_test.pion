@@ -75,7 +75,8 @@ test "decode_agent_request: a personal IM send, its digest checked here" {
   }
   // (`executing` is only a personal IM send's; a provider, a target type or an outcome it does not name fails it)
   debug_assert(decode_agent_request(pim_json("{\"id\":\"rq_2\",\"type\":\"location\",\"status\":\"executing\",\"location\":{\"reason\":\"r\"}}")) is None, "no executing location")
-  debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec.replace("\"lark\"", "\"slack\"")))) is None, "a provider not named")
+  debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec.replace("\"lark\"", "\"slack\"")))) is Some(_), "slack provider decoded")
+  debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec.replace("\"lark\"", "\"discord\"")))) is None, "a provider not named")
   debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec.replace("\"open_id\"", "\"email\"")))) is None, "a target type not named")
   debug_assert(decode_agent_request(pim_json(pim_request("pending", pim_good_spec).replace("\"outcome\":null", "\"outcome\":\"created\""))) is None, "an outcome not named")
 }

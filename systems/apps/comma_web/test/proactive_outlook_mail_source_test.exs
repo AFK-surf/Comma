@@ -283,4 +283,19 @@ defmodule CommaWeb.ProactiveOutlookMailSourceTest do
                "me@example.com"
              )
   end
+
+  test "accepts outlook.cloud.microsoft webLinks consistently with the Outlook member source" do
+    cloud_msg =
+      message("AAMk-cloud", "Status update")
+      |> Map.put("webLink", "https://outlook.cloud.microsoft/mail/id/AAMk-cloud")
+
+    assert {:ok, normalized} =
+             ProactiveOutlookMailSource.normalize(
+               cloud_msg,
+               %{"value" => [cloud_msg]},
+               "me@example.com"
+             )
+
+    assert normalized["url"] == "https://outlook.cloud.microsoft/mail/id/AAMk-cloud"
+  end
 end

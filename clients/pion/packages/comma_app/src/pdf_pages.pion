@@ -111,6 +111,33 @@ pub fn pdf_page_at(tops : Array[Double], y : Double) -> Int {
 }
 
 ///|
+/// How much more a later page must show to be the one read before an earlier one (`shownTolerance`).
+let pdf_shown_tolerance : Double = 1.0e-6
+
+///|
+/// The page being read in a view from `y` to `bottom` down the column of pages at `tops` (`sizes` in points, `s` px a
+/// point): the one that fills most of the view, the earlier on a tie. A page's shown part is its height less what the
+/// view cuts off, so whole pages of one height tie exactly at any offset (`mostShown`).
+pub fn pdf_page_read(tops : Array[Double], sizes : Array[(Double, Double)], s : Double, y : Double, bottom : Double) -> Int {
+  let top = pdf_page_at(tops, y)
+  let mut best = top
+  let mut most = 0.0
+  let mut p = top
+  while p < tops.length() && p < sizes.length() && tops[p] < bottom {
+    let h = sizes[p].1 * s
+    let above = if y > tops[p] { y - tops[p] } else { 0.0 }
+    let below = if tops[p] + h > bottom { tops[p] + h - bottom } else { 0.0 }
+    let shown = h - above - below
+    if shown > most + pdf_shown_tolerance {
+      most = shown
+      best = p
+    }
+    p = p + 1
+  }
+  best
+}
+
+///|
 /// The pages made: `first` to `last`, and `around` each side of each of `kept`, in order (`mountedIndices`).
 pub fn pdf_mounted(count : Int, first : Int, last : Int, kept : Array[Int]) -> Array[Int] {
   let on : Array[Bool] = Array::make(if count > 0 { count } else { 0 }, false)
@@ -467,20 +494,7 @@ pub fn pdf_reader_node(parent : view::View, doc : PdfDoc, ask? : (PdfAsk) -> Uni
             return
           }
           let bottom = y + vh
-          let top = pdf_page_at(tops, y)
-          let mut best = top
-          let mut most = 0.0
-          let mut p = top
-          while p < count && tops[p] < bottom {
-            let h = sizes[p].1 * s
-            let a = if bottom < tops[p] + h { bottom } else { tops[p] + h }
-            let b = if y > tops[p] { y } else { tops[p] }
-            if a - b > most {
-              most = a - b
-              best = p
-            }
-            p = p + 1
-          }
+          let mut best = pdf_page_read(tops, sizes, s, y, bottom)
           match chosen.v {
             Some(c) =>
               if tops[c] >= y - 1.0 && tops[c] + sizes[c].1 * s <= bottom + 1.0 {

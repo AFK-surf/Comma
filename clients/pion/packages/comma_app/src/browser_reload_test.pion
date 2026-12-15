@@ -1,0 +1,130 @@
+// The sidebar browser's reload: a pointer's press turns its glyph through the whole travel and back however short the
+// click, the stop X its load brings waits till the glyph is at rest and never turns; with motion reduced nothing turns
+// and the X comes at once. The reload goes at the press either way.
+
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (a glyph's drawing told apart by the picture it is drawn from)
+fn brt_print(d : view::Drawn) -> String {
+  match d.image {
+    Some(k) => k.0
+    None => ""
+  }
+}
+
+fn brt_case(loading : signals::Signal[Bool], reloads : signals::Ref[Int]) -> ui::Tester {
+  ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(page : view::View) -> Unit {
+        let _ = page.grow(view::Live::Is(1.0)).padding(view::Live::Is((40.0, 40.0, 40.0, 40.0))).gap(view::Live::Is(40.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = browser_reload_button(page, fn() { loading.get() }, fn() {
+          reloads.v = reloads.v + 1
+          // (the page starts loading as the reload goes)
+          comma_ui::cause(fn() { loading.set(true) })
+        }, fn() { comma_ui::cause(fn() { loading.set(false) }) })
+        // (the two glyphs on their own, to know them by)
+        let _ = page.box(fn(r : view::View) -> Unit { let _ = comma_ui::icon_node(r, ic("ReloadIcon"), comma_tokens::space_2xl, fn() { 0xFF0000FFL }) })
+        let _ = page.box(fn(x : view::View) -> Unit { let _ = comma_ui::icon_node(x, ic("XIcon"), comma_tokens::space_2xl, fn() { 0xFF0000FFL }) })
+      })
+    },
+    w=400.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+}
+
+// (the reference glyphs' prints: reload's, then the X's)
+fn brt_refs(t : ui::Tester) -> (String, String) {
+  let refs = []
+  for d in t.drawn() {
+    if d.tint == 0xFF0000FFL && d.image is Some(_) {
+      refs.push(d)
+    }
+  }
+  debug_assert(refs.length() >= 2, "both reference glyphs drawn")
+  let a = refs[0]
+  let b = refs[refs.length() - 1]
+  if a.x + a.y < b.x + b.y { (brt_print(a), brt_print(b)) } else { (brt_print(b), brt_print(a)) }
+}
+
+// (what the button's glyph is drawn as now: its print and its turn)
+fn brt_glyph(t : ui::Tester, rect : (Double, Double, Double, Double)) -> Array[(String, Double)] {
+  let (x, y, w, h) = rect
+  let out = []
+  for d in t.drawn() {
+    if d.tint != 0xFF0000FFL && d.image is Some(_) && d.x >= x - 1.0 && d.y >= y - 1.0 && d.x + d.w <= x + w + 1.0 && d.y + d.h <= y + h + 1.0 {
+      out.push((brt_print(d), d.turn))
+    }
+  }
+  out
+}
+
+test "Browser reload: a quick click turns the glyph whole and back, the stop X waits for it and never turns; the reload goes at once" {
+  let loading = signals::signal(false)
+  let reloads = signals::ref_new(0)
+  let t = brt_case(loading, reloads)
+  t.run_shown(100.0)
+  let (reload_print, x_print) = brt_refs(t)
+  debug_assert(reload_print != x_print, "the two glyphs tell apart")
+  let rect = t.get(view::Role::Button, label=msg("mini_app_reload")).rect
+  let (x, y, w, h) = rect
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(200.0)
+  // (a click far shorter than the travel)
+  t.press_at(x + w / 2.0, y + h / 2.0)
+  t.run_shown(16.0)
+  t.release(x + w / 2.0, y + h / 2.0)
+  debug_assert(reloads.v == 1, "the reload goes at the press: \{reloads.v}")
+  let full = comma_tokens::motion_rotate_refresh_press * 3.141592653589793 / 180.0
+  let mut most = 0.0
+  let mut x_seen_at = -1
+  for i in 0..<30 {
+    t.run_shown(16.0)
+    for g in brt_glyph(t, rect) {
+      if g.0 == x_print {
+        debug_assert(g.1 == 0.0, "frame \{i}: the X never turns: \{g.1}")
+        if x_seen_at < 0 {
+          x_seen_at = i
+        }
+      } else if g.0 == reload_print {
+        if g.1 > most {
+          most = g.1
+        }
+      }
+    }
+  }
+  // (its peak sampled a frame from the travel's end: within a tenth of the whole turn, where a cut travel stops near a fifth)
+  debug_assert(most > full * 0.9, "the turn travels whole: \{most} of \{full}")
+  // (travel 50 ms and recoil 150 ms, 16 ms a frame: the X no sooner than frame 9)
+  debug_assert(x_seen_at >= 9, "the X waits for the glyph back at rest: frame \{x_seen_at}")
+  let end = brt_glyph(t, rect)
+  debug_assert(end.length() == 1 && end[0].0 == x_print && end[0].1 == 0.0, "then the X, still")
+  t.dispose()
+}
+
+test "Browser reload with motion reduced: nothing turns and the X comes at once" {
+  let loading = signals::signal(false)
+  let reloads = signals::ref_new(0)
+  let t = brt_case(loading, reloads)
+  t.set_reduce_motion(true)
+  t.run_shown(100.0)
+  let (_, x_print) = brt_refs(t)
+  let rect = t.get(view::Role::Button, label=msg("mini_app_reload")).rect
+  let (x, y, w, h) = rect
+  t.press_at(x + w / 2.0, y + h / 2.0)
+  t.run_shown(16.0)
+  for g in brt_glyph(t, rect) {
+    debug_assert(g.1 == 0.0, "held, nothing turns: \{g.1}")
+  }
+  t.release(x + w / 2.0, y + h / 2.0)
+  debug_assert(reloads.v == 1, "the reload goes at the press")
+  t.run_shown(16.0)
+  let end = brt_glyph(t, rect)
+  debug_assert(end.length() == 1 && end[0].0 == x_print && end[0].1 == 0.0, "the X at once, still")
+  t.dispose()
+}

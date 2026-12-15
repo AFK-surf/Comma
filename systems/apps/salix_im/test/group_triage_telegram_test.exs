@@ -452,11 +452,6 @@ defmodule SalixIM.GroupTriageTelegramTest do
     refute_received :handed_off
   end
 
-  defmodule LeadVoice do
-    @moduledoc false
-    def triage_voice(_group_id), do: {:ok, :lead}
-  end
-
   defmodule OperatorVoice do
     @moduledoc false
     def triage_voice(_group_id), do: {:ok, :operator}
@@ -482,11 +477,9 @@ defmodule SalixIM.GroupTriageTelegramTest do
 
     decide(%{"kind" => "wake"})
 
-    for {voice, v} <- Enum.with_index([LeadVoice, OperatorVoice]) do
-      :ok = GroupTriage.Telegram.observe_telegram(connect, message(100 + v))
-      assert [{id, "applied"}] = run(voice_port: voice, router_handoff: handoff)
-      assert ["applied", "silence", "audience_unknown", nil] = batch_row(id)
-    end
+    :ok = GroupTriage.Telegram.observe_telegram(connect, message(100))
+    assert [{id, "applied"}] = run(voice_port: OperatorVoice, router_handoff: handoff)
+    assert ["applied", "silence", "audience_unknown", nil] = batch_row(id)
 
     assert flush_evaluated() == []
     refute_received {:handoff, _, _, _}

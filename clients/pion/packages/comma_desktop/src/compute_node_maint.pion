@@ -1,0 +1,948 @@
+// Host maintenance carried out, as host-maintenance.ts (`LocalHostMaintenance`) does: Main saves the confirmed request
+// and its frozen release (`comma.json`, a forced reset's `comma.force.json`) before anything runs, stages its bundle
+// (compute_node_prep.pion) and asks the native owner from that bundle's helper; only the owner's receipt says how it
+// went. A failure keeps trying (1 s doubling to 30 s) within its 45-minute window; a refusal or an unreadable answer
+// pauses it until Continue; a destructive request runs only on the person's confirmation or the owner's acceptance of
+// it. A new request stops the owner's running executor and names it; Force recovery's verified completion keeps what
+// it superseded from showing again. It runs on the compute node's thread one call at a time (the page holds its
+// maintenance buttons meanwhile); a reset and a success are told through `on_reset` and `on_settled`. A data reset
+// captures the local disposal under way as it is asked, and marks it superseded once the reset completed. Setup may
+// continue a confirmed reinstall keeping data, or ask one, only while its session is still the one it began under.
+
+import "json"
+
+let maint_window_ms : Int64 = 2700000L
+
+// (a request as Main saved it: the parsed record, the release it froze, and the version it was written in)
+struct MIntent {
+  mut i : MaintenanceIntent
+  mut artifact : HostArtifact
+  version : Int64
+}
+
+fn maint_parse(text : String, forced : Bool) -> Result[MIntent, String] {
+  let i = parse_maintenance_intent(text, forced)?
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return Err("The saved maintenance request is unreadable.") }
+  let a = match v.get("artifact") { Some(a) => a; None => return Err("The saved maintenance request is unreadable.") }
+  Ok(MIntent::{
+    i, version: v.get_i64("version").unwrap_or(1L),
+    artifact: HostArtifact::{ release_id: a.get_str("release_id").unwrap_or(""), path: a.get_str("path").unwrap_or(""), sha256: a.get_str("sha256").unwrap_or(""), size: a.get_i64("size").unwrap_or(0L) },
+  })
+}
+
+fn maint_json(x : MIntent) -> String {
+  let i = x.i
+  let a = x.artifact
+  let pairs : Array[(String, json::Json)] = [
+    ("version", json::Json::Int(2L)), ("requestId", json::Json::Str(i.request_id)), ("action", json::Json::Str(i.action)),
+    ("dataPolicy", json::Json::Str(i.data_policy)), ("targetApp", json::Json::Str(i.target_app)),
+    ("artifact", obj([("release_id", json::Json::Str(a.release_id)), ("path", json::Json::Str(a.path)), ("sha256", json::Json::Str(a.sha256)), ("size", json::Json::Int(a.size))])),
+  ]
+  for kv in [("sourceApp", i.source_app), ("targetReleaseId", i.target_release_id), ("supersedesRequestId", i.supersedes_request_id), ("failureCode", i.failure_code), ("disposalRequestId", i.disposal_request_id)] {
+    if kv.1 != "" { pairs.push((kv.0, json::Json::Str(kv.1))) }
+  }
+  for kv in [("nativeConfirmed", i.native_confirmed), ("force", i.force), ("ownerBusy", i.owner_busy)] {
+    if kv.1 { pairs.push((kv.0, json::Json::Bool(true))) }
+  }
+  if i.deadline_at > 0L { pairs.push(("deadlineAt", json::Json::Int(i.deadline_at))) }
+  match json::stringify(obj(pairs)) { Ok(t) => t; Err(_) => "" }
+}
+
+fn maint_same(a : Option[MIntent], b : Option[MIntent]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x.i.request_id == y.i.request_id && x.i.action == y.i.action && x.i.data_policy == y.i.data_policy && x.i.force == y.i.force
+    _ => false
+  }
+}
+
+// (the request id of a request as the page shows it, "id\noutcome")
+fn maint_request_of(shown : String) -> String {
+  let parts = shown.split("\n")
+  if parts.length() > 0 { parts[0] } else { "" }
+}
+
+fn maint_id(x : Option[MIntent]) -> String { match x { Some(m) => m.i.request_id; None => "" } }
+
+fn maint_done(r : Option[MaintenanceReceipt]) -> Bool { match r { Some(x) => maintenance_settled(x); None => false } }
+
+fn receipt_of(r : MaintenanceRead) -> Option[MaintenanceReceipt] {
+  match r { MaintenanceRead::Receipt(x) => Some(x); _ => None }
+}
+
+fn owner_idle(r : MaintenanceRead) -> Bool {
+  match r { MaintenanceRead::Absent => true; MaintenanceRead::Receipt(x) => maintenance_settled(x); _ => false }
+}
+
+fn pauses(code : String) -> Bool { code == "maintenance_rejected" || code == "outcome_unknown" }
+
+// (host-maintenance.ts `receiptUnavailable`: a read that failed, or found no reader once a bundle was staged)
+fn receipt_unavailable(x : MIntent, r : MaintenanceRead) -> Bool {
+  match r { MaintenanceRead::Unreadable(missing) => !missing || x.i.source_app != ""; _ => false }
+}
+
+// (`requiresNativeConfirmation`: an old destructive request continues without the person only when the owner holds
+// that very request)
+fn needs_confirmation(x : MIntent, r : MaintenanceRead) -> Bool {
+  destructive(x.i) && !x.i.native_confirmed && (match r {
+    MaintenanceRead::Receipt(c) => c.action != x.i.action || c.data_policy != x.i.data_policy || c.target_app != x.i.target_app
+    _ => true
+  })
+}
+
+///|
+/// The Host's maintenance (host-maintenance.ts `LocalHostMaintenance`) with its records in `dir`, staged by `prep`.
+pub struct HostMaint {
+  ports : ComputeHostPorts
+  prep : HostPrep
+  dir : String
+  records : HostMaintenanceRecords
+  // (the last execution's failure of a request: its id, words, and whether it paused it)
+  mut fail_id : String
+  mut fail_msg : String
+  mut fail_paused : Bool
+  // (the request a failure keeps trying, when next, and how far it has backed off)
+  mut retry : Option[MIntent]
+  mut retry_at : Int64
+  mut backoff : Int
+  mut executing : Bool
+  // (the request whose success was last told, and the request this process runs now)
+  mut settled_id : String
+  mut running : Option[MIntent]
+  pub mut on_reset : () -> Result[Unit, String]
+  // (the long part of a run (its staging and the owner's `host-maintain`) is said by a number of its own while it goes
+  // (0: none), so a confirmed request can take over exactly it; whether it was taken over; and the request it ended)
+  mut gen : Int
+  pub mut busy : (Int) -> Unit
+  pub mut taken_over : (Int) -> Bool
+  pub mut aborted : String
+  pub mut on_settled : (comma_app::HostMaintenanceState) -> Unit
+  // (the local disposals a data reset supersedes; whether the last state said blocks an automatic update; and, while
+  // setup runs a request, whether its session is still the one it began under)
+  pub mut local : Option[LocalOperator]
+  mut blocked : Bool
+  mut fence : () -> Bool
+}
+
+let maint_session_changed : String = "Compute node session changed."
+
+///|
+/// The maintenance whose records are in `dir`, its bundles staged by `prep`.
+pub fn HostMaint::new(ports : ComputeHostPorts, prep : HostPrep, dir : String) -> HostMaint {
+  HostMaint::{
+    ports, prep, dir, records: HostMaintenanceRecords::new(ports, dir, prep.lifecycle, host_lifecycle_of(prep.retained_app()), published_host.release_id),
+    fail_id: "", fail_msg: "", fail_paused: false, retry: None, retry_at: 0L, backoff: 0, executing: false, settled_id: "",
+    running: None, on_reset: fn() { Ok(()) }, on_settled: fn(_s) { () }, gen: 0, busy: fn(_g) { () }, taken_over: fn(_g) { false },
+    aborted: "", local: None, blocked: false, fence: fn() { true },
+  }
+}
+
+fn HostMaint::now(self : HostMaint) -> Int64 { (self.ports.now)() }
+
+fn HostMaint::read_intent(self : HostMaint, name : String, forced : Bool) -> Result[Option[MIntent], String] {
+  match (self.ports.read)(self.dir + "/" + name) {
+    Err(true) => Ok(None)
+    Err(false) => Err("The saved maintenance request is unreadable.")
+    Ok(t) => match maint_parse(t, forced) { Ok(x) => Ok(Some(x)); Err(e) => Err(e) }
+  }
+}
+
+fn HostMaint::superseded(self : HostMaint) -> (String, Array[String]) {
+  match self.records.completed_force() { Some(c) => c; None => ("", []) }
+}
+
+// (`intent`: an unfinished forced reset first, else the confirmed request unless a completed forced reset superseded it)
+fn HostMaint::intent(self : HostMaint) -> Result[Option[MIntent], String] {
+  let forced = self.read_intent("comma.force.json", true)?
+  let (done, gone) = self.superseded()
+  match forced { Some(f) if f.i.request_id != done => return Ok(Some(f)); _ => () }
+  match self.read_intent("comma.json", false)? {
+    Some(r) if !gone.contains(r.i.request_id) => Ok(Some(r))
+    _ => Ok(None)
+  }
+}
+
+fn HostMaint::save(self : HostMaint, x : MIntent) -> Result[Unit, String] {
+  if x.version > 2L { return Err("A newer Comma owns this maintenance request.") }
+  if !(self.ports.write)(self.dir + "/" + (if x.i.force { "comma.force.json" } else { "comma.json" }), maint_json(x)) {
+    return Err("The maintenance request cannot be saved.")
+  }
+  Ok(())
+}
+
+// (`stagedHelper`: the helper of the request's own bundle, or the retained one it moved to; "" none)
+fn HostMaint::staged_helper(self : HostMaint, x : MIntent) -> String {
+  if x.i.target_app != self.prep.app { return "" }
+  if x.i.source_app == self.prep.retained_app() { return host_lifecycle_of(x.i.source_app) }
+  let frozen = self.prep.frozen_helper(x.i.request_id)
+  if x.i.source_app != "" && host_lifecycle_of(x.i.source_app) == frozen { frozen } else { "" }
+}
+
+// (`readReceipt`: `id` ("" the newest) read with the request's helper, the retained one, then the installed one)
+fn HostMaint::read(self : HostMaint, x : Option[MIntent], id : String) -> MaintenanceRead {
+  let installed = self.prep.lifecycle
+  let readers : Array[String] = []
+  match x { Some(m) => { let s = self.staged_helper(m); if s != "" { readers.push(s) } }; None => () }
+  for r in [host_lifecycle_of(self.prep.retained_app()), installed] {
+    if !readers.contains(r) { readers.push(r) }
+  }
+  let ask = match json::stringify(obj(if id == "" { [] } else { [("requestId", json::Json::Str(id))] })) { Ok(t) => t; Err(_) => return MaintenanceRead::Unreadable(false) }
+  let i = match x { Some(m) => Some(m.i); None => None }
+  for reader in readers {
+    if reader == installed {
+      match (self.ports.run)(reader, ["version", "--json"], "", 5000) {
+        Ok(t) => match json::parse(t) { Ok(v) => if helper_contract_failure(v) != "" { return MaintenanceRead::Unreadable(false) }; Err(_) => return MaintenanceRead::Unreadable(false) }
+        Err(e) => if e.reason == "missing" { continue } else { return MaintenanceRead::Unreadable(false) }
+      }
+    }
+    match (self.ports.run)(reader, ["maintenance-status", "--service-type", "auto"], ask, 5000) {
+      Ok(out) => return self.records.read_answer(i, id, out)
+      Err(e) => if e.reason == "missing" { continue } else { return MaintenanceRead::Unreadable(false) }
+    }
+  }
+  MaintenanceRead::Unreadable(true)
+}
+
+fn HostMaint::exact(self : HostMaint, x : Option[MIntent]) -> MaintenanceRead { self.read(x, maint_id(x)) }
+
+// (`obsolete`: the owner superseded it, or it never reached the owner and its predecessor ended)
+fn HostMaint::obsolete(self : HostMaint, x : MIntent, r : MaintenanceRead) -> Bool {
+  match r {
+    MaintenanceRead::Receipt(c) => c.outcome == "superseded"
+    MaintenanceRead::Absent if !x.i.force && x.i.supersedes_request_id != "" => {
+      let p = self.read(Some(x), x.i.supersedes_request_id)
+      match p { MaintenanceRead::Absent => true; MaintenanceRead::Receipt(c) => maintenance_settled(c); _ => false }
+    }
+    _ => false
+  }
+}
+
+// (the cross-process maintenance lock held through `f`; refused while another holds it)
+fn HostMaint::exclusive(self : HostMaint, f : () -> Result[comma_app::HostMaintenanceState, String]) -> Result[comma_app::HostMaintenanceState, String] {
+  if self.executing { return Err("Local maintenance is already running.") }
+  let _ = self.prep.mkdir(self.dir)
+  let h = match (self.prep.fs.lock)(self.dir + "/comma.sqlite") {
+    Ok(Some(h)) => h
+    Ok(None) => return Err("Local maintenance is already running.")
+    Err(e) => return Err(e)
+  }
+  self.executing = true
+  let r = f()
+  self.executing = false
+  (self.prep.fs.unlock)(h)
+  r
+}
+
+///|
+/// The Host's maintenance state (`state`): the installation and Main's request projected from its receipt (the owner's
+/// newest once obsolete); with `housekeeping`, an idle owner's leftovers go and a paused retry stops.
+pub fn HostMaint::state(self : HostMaint, housekeeping~ : Bool = true) -> comma_app::HostMaintenanceState {
+  let mut unreadable = false
+  let intent = match self.intent() { Ok(x) => x; Err(_) => { unreadable = true; None } }
+  let (installation, release) = if !(self.prep.fs.exists)(self.prep.app) {
+    ("not_installed", "")
+  } else {
+    match (self.ports.run)(self.prep.lifecycle, ["version", "--json"], "", 5000) {
+      Ok(t) => match json::parse(t) { Ok(v) => match v.get_str("release_id") { Some(r) => ("installed", r); None => ("unreadable", "") }; Err(_) => ("unreadable", "") }
+      Err(e) => (if e.reason == "missing" { "not_installed" } else { "unreadable" }, "")
+    }
+  }
+  let exact = self.exact(intent)
+  let obsolete = match intent { Some(x) => self.obsolete(x, exact); None => false }
+  let owner = match intent {
+    None => Some(exact)
+    Some(_) => if obsolete || maint_done(receipt_of(exact)) { Some(self.read(intent, "")) } else { None }
+  }
+  let local = if obsolete { None } else { intent }
+  let projected = if obsolete { owner } else { Some(exact) }
+  let receipt = match projected { Some(MaintenanceRead::Receipt(r)) if r.outcome != "superseded" => Some(r); _ => None }
+  let now = self.now()
+  let mut op : Option[comma_app::ComputeOperation] = None
+  let mut force = false
+  match local {
+    Some(l) => {
+      let failed = self.fail_id == l.i.request_id
+      let expired = l.i.deadline_at > 0L && now >= l.i.deadline_at
+      let code = if l.i.failure_code != "" { l.i.failure_code } else if !l.i.owner_busy && !expired && receipt_unavailable(l, exact) { "outcome_unknown" } else { "" }
+      let confirm = needs_confirmation(l, exact)
+      let paused = expired || pauses(code) || (failed && self.fail_paused) || confirm
+      if housekeeping && !unreadable && receipt.is_none() && (expired || pauses(l.i.failure_code)) {
+        self.stop_retry(l.i.request_id)
+      }
+      op = match receipt {
+        // (a failure after the owner's word (its disposal's marker not written) is said on it)
+        Some(r) if !confirm => Some({ ..project_maintenance(r, l.i.request_id == r.request_id), problem: if failed && r.failure_message == "" { self.fail_msg } else { clip(r.failure_message, 2000) } })
+        _ => Some(comma_app::ComputeOperation::{
+          request_id: l.i.request_id, action: l.i.action, data_policy: l.i.data_policy, phase: if paused { "failed" } else { "preparing" },
+          outcome: if paused { "failed" } else { "pending" }, failed_phase: if paused { "preparing" } else { "" },
+          failure_code: if confirm { "confirmation_required" } else { code }, can_resume: !confirm, problem: if failed { self.fail_msg } else { "" },
+        })
+      }
+      force = l.i.native_confirmed && !l.i.force && destructive(l.i) && receipt.is_none() && pauses(l.i.failure_code)
+    }
+    None => op = match receipt { Some(r) => Some(project_maintenance(r, false)); None => None }
+  }
+  if housekeeping && !self.executing && !unreadable {
+    if obsolete { self.stop_retry(maint_id(intent)) }
+    match owner { Some(o) if obsolete || owner_idle(o) => self.tidy(intent, installation == "installed"); _ => () }
+  }
+  // (`running && !receipt`: the request this process runs is said by its preparation's phase)
+  let running = self.running.is_some() && receipt.is_none()
+  // (an unreadable record, or an owner not known idle, holds the automatic update back)
+  self.blocked = unreadable || (match owner { Some(o) => !owner_idle(o); None => true })
+  comma_app::HostMaintenanceState::{
+    installation, installed_release_id: release, selected_release_id: published_host.release_id,
+    update_available: installation == "installed" && release != published_host.release_id, operation: op,
+    record_unreadable: unreadable, force_recovery_recommended: force, preparation_phase: if running { self.prep.phase() } else { "" },
+  }
+}
+
+///|
+/// Whether an automatic update may start now (`canAutoUpdate`): nothing runs, and the state last said left the owner
+/// idle and the records readable.
+pub fn HostMaint::can_auto_update(self : HostMaint) -> Bool { !self.executing && !self.blocked }
+
+///|
+/// What the page shows while this process runs a request and it prepares (`running && !receipt`): that request as
+/// preparing, with the preparation's phase, on the state last said; None while none runs.
+pub fn HostMaint::progress(self : HostMaint, base : comma_app::HostMaintenanceState) -> Option[comma_app::HostMaintenanceState] {
+  match self.running {
+    Some(x) => Some({ ..base, preparation_phase: self.prep.phase(), operation: Some(comma_app::ComputeOperation::{
+      request_id: x.i.request_id, action: x.i.action, data_policy: x.i.data_policy, phase: "preparing", outcome: "pending",
+      failed_phase: "", failure_code: "", can_resume: true, problem: "",
+    }) })
+    None => None
+  }
+}
+
+// (`tidy`: an idle owner's leftovers go, rechecked under the maintenance lock so a request another process saved since
+// is never written over nor its bundle removed; skipped while another holds the lock)
+fn HostMaint::tidy(self : HostMaint, read : Option[MIntent], installed : Bool) -> Unit {
+  if self.prep.leftovers("", installed).length() == 0 { return }
+  let h = match (self.prep.fs.lock)(self.dir + "/comma.sqlite") { Ok(Some(h)) => h; _ => return }
+  match self.intent() {
+    Ok(intent) if maint_same(intent, read) => {
+      let exact = self.exact(intent)
+      let obsolete = match intent { Some(x) => self.obsolete(x, exact); None => false }
+      if intent.is_none() || obsolete || maint_done(receipt_of(exact)) {
+        let owner = if intent.is_some() { self.read(intent, "") } else { exact }
+        if intent.is_some() || owner_idle(owner) { let _ = self.settle(maint_id(intent), installed, obsolete || !owner_idle(owner), None) }
+      }
+    }
+    _ => ()
+  }
+  (self.prep.fs.unlock)(h)
+}
+
+// (`settle`: a settled request's helper kept outside its bundle, then its bundle (`request_only`) or every leftover and,
+// with `prepared`, the download cache removed; nothing written for a record a data reset removed. A record that cannot
+// be written stops it before anything is removed, and is said)
+fn HostMaint::settle(self : HostMaint, id : String, prepared : Bool, request_only : Bool, staged : Option[MIntent]) -> Result[Unit, String] {
+  let intent = self.intent()?
+  if intent.is_some() && maint_id(intent) != id { return Ok(()) }
+  let source = match intent { Some(x) => Some(x); None => staged }
+  match source {
+    Some(s) => {
+      let helper = self.staged_helper(s)
+      if helper != "" && s.i.source_app != self.prep.retained_app() && (self.prep.fs.exists)(helper) {
+        if !self.prep.retain_helper(helper) { return Ok(()) }
+        match intent {
+          Some(x) => {
+            x.i = { ..x.i, source_app: self.prep.retained_app() }
+            self.save(x)?
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  if request_only && id != "" {
+    self.prep.cleanup_request(id)
+  } else if !request_only {
+    self.prep.cleanup_maintenance("", prepared)
+  }
+  Ok(())
+}
+
+fn HostMaint::stop_retry(self : HostMaint, id : String) -> Unit {
+  if id != "" && id != maint_id(self.retry) { return }
+  self.retry = None
+  self.retry_at = 0L
+}
+
+fn HostMaint::within_window(self : HostMaint, x : MIntent) -> Bool {
+  x.i.deadline_at > 0L && self.now() < x.i.deadline_at && !(self.fail_id == x.i.request_id && self.fail_paused)
+}
+
+// (`pauseWindow`: the saved request's window closed now, with why; a restart never re-arms one paused by itself)
+// (a pause that cannot be written is said: the request would otherwise go on as if it were not paused)
+fn HostMaint::pause_window(self : HostMaint, x : MIntent, code : String) -> Result[Unit, String] {
+  match self.intent()? {
+    Some(saved) if maint_same(Some(saved), Some(x)) => {
+      saved.i = { ..saved.i, deadline_at: self.now(), failure_code: code, owner_busy: x.i.owner_busy }
+      self.save(saved)?
+      x.i = { ..x.i, deadline_at: saved.i.deadline_at }
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+fn HostMaint::pause_for_confirmation(self : HostMaint, x : MIntent, r : MaintenanceRead) -> Result[Bool, String] {
+  if !needs_confirmation(x, r) { return Ok(false) }
+  self.stop_retry(x.i.request_id)
+  if x.i.deadline_at == 0L || self.now() < x.i.deadline_at { self.pause_window(x, "")? }
+  Ok(true)
+}
+
+fn HostMaint::pause_unreadable(self : HostMaint, x : MIntent, r : MaintenanceRead) -> Result[Bool, String] {
+  if x.i.force || x.i.owner_busy || !receipt_unavailable(x, r) { return Ok(false) }
+  self.stop_retry(x.i.request_id)
+  self.fail_id = x.i.request_id
+  self.fail_msg = "The maintenance result could not be confirmed."
+  self.fail_paused = true
+  self.pause_window(x, "outcome_unknown")?
+  Ok(true)
+}
+
+///|
+/// When a failed request is tried again (0: none).
+pub fn HostMaint::due_at(self : HostMaint) -> Int64 { self.retry_at }
+
+///|
+/// Tries the failed request again once its time has come (the retry timer's `continuePending`).
+pub fn HostMaint::wake(self : HostMaint) -> Unit {
+  if self.retry_at == 0L || self.now() < self.retry_at { return }
+  let x = self.retry
+  self.stop_retry(maint_id(x))
+  let _ = self.continue_pending(expected=x)
+}
+
+///|
+/// Continues Main's own request (`continuePending`) within its window, unless ended, paused or unconfirmed.
+pub fn HostMaint::continue_pending(self : HostMaint, expected~ : Option[MIntent] = None) -> Bool {
+  let observed = match expected { Some(x) => x; None => match self.intent() { Ok(Some(x)) => x; _ => return false } }
+  let mut ran = false
+  let r = self.exclusive(fn() {
+    let intent = match self.intent() { Ok(Some(x)) if maint_same(Some(x), Some(observed)) => x; _ => return Err("") }
+    let r = self.exact(Some(intent))
+    match r {
+      MaintenanceRead::Receipt(c) if intent.i.force && c.outcome == "succeeded" => { ran = true; return self.finish(intent, c) }
+      // (a regular data reset that succeeded: only its disposal's marker, if it could not be written, is written now)
+      // (the failure said on it goes once written; either change is said, as a run would be)
+      MaintenanceRead::Receipt(c) if c.outcome == "succeeded" && resets(intent, c) && intent.i.disposal_request_id != "" =>
+        return match self.local {
+          Some(l) => {
+            let was = self.fail_id == intent.i.request_id
+            let r = l.supersede_after_host_reset(intent.i.disposal_request_id, intent.i.request_id)
+            if r is Ok(_) && was {
+              self.fail_id = ""
+              self.fail_msg = ""
+            }
+            ran = (r is Ok(_)) == was
+            match r { Ok(_) => Err(""); Err(e) => Err(e) }
+          }
+          None => Err("")
+        }
+      _ => ()
+    }
+    if !self.within_window(intent) { return Err("") }
+    if self.obsolete(intent, r) {
+      self.stop_retry(intent.i.request_id)
+      return Err("")
+    }
+    if maint_done(receipt_of(r)) || self.pause_for_confirmation(intent, r)? || ((r is MaintenanceRead::Busy) && !intent.i.force) || self.pause_unreadable(intent, r)? {
+      return Err("")
+    }
+    ran = true
+    self.execute(intent, false, None)
+  })
+  // (a continuation that failed is said on the request's state (its problem), never dropped)
+  match r {
+    Err(e) if e != "" => {
+      self.fail_id = observed.i.request_id
+      self.fail_msg = clip(e, 2000)
+    }
+    _ => ()
+  }
+  ran
+}
+
+///|
+/// A request the person confirmed on the page (`maintain`): `force` only for a reset reinstall; a destructive one
+/// carries the page's confirmation. `accepted` runs once it is taken.
+pub fn HostMaint::maintain(self : HostMaint, action : String, policy : String, force~ : Bool = false, accepted~ : () -> Unit = fn() { () }, expect? : String) -> Result[comma_app::HostMaintenanceState, String] {
+  if !["update", "reinstall", "uninstall"].contains(action) || !["preserve", "reset"].contains(policy) || (force && (action != "reinstall" || policy != "reset")) {
+    return Err("The maintenance request is not valid.")
+  }
+  self.begin(action, policy, force, policy == "reset" || action == "uninstall", false, accepted, expect, false)
+}
+
+///|
+/// The automatic update (`automaticUpdate`): only while the owner is idle and the last request succeeded.
+pub fn HostMaint::automatic_update(self : HostMaint) -> Result[comma_app::HostMaintenanceState, String] {
+  self.begin("update", "preserve", false, false, true, fn() { () }, None, false)
+}
+
+///|
+/// Setup's Host before a first claim (`prepareForSetup`): this owner's confirmed reinstall keeping data continues
+/// (explicitly, at once; else within its window); with none, or one that ended, an explicit setup asks one (a
+/// reinstall keeping data asks the person nothing: electron-main.module.ts `confirmHostMaintenance`). Another
+/// request, one the owner holds, or one needing confirmation is left as it is (None). `current` holds while the
+/// setup's session is the one it began under: once it does not, nothing more is saved or asked.
+pub fn HostMaint::prepare_for_setup(self : HostMaint, explicit : Bool, current : () -> Bool) -> Result[Option[comma_app::HostMaintenanceState], String] {
+  if self.executing { return Ok(Some(self.state())) }
+  let observed = self.intent()?
+  let mut confirm = false
+  self.fence = current
+  let r = self.exclusive(fn() {
+    let intent = self.intent()?
+    if !maint_same(intent, observed) { return Err("") }
+    let x = match intent { Some(x) => x; None => { confirm = true; return Err("") } }
+    let read = self.exact(Some(x))
+    if self.obsolete(x, read) {
+      self.stop_retry(x.i.request_id)
+      confirm = true
+      return Err("")
+    }
+    if maint_done(receipt_of(read)) {
+      confirm = true
+      return Err("")
+    }
+    if self.pause_for_confirmation(x, read)? || (read is MaintenanceRead::Busy) || x.i.action != "reinstall" || x.i.data_policy != "preserve" {
+      return Err("")
+    }
+    if !current() { return Err(maint_session_changed) }
+    if explicit { return self.restart(x) }
+    if !self.within_window(x) || self.pause_unreadable(x, read)? { return Err("") }
+    self.execute(x, false, None)
+  })
+  let r = match r {
+    Ok(st) => Ok(Some(st))
+    Err(e) if e != "" => Err(e)
+    _ if !confirm || !explicit => Ok(None)
+    _ => if !current() { Err(maint_session_changed) } else { match self.begin("reinstall", "preserve", false, false, false, fn() { () }, None, true) { Ok(st) => Ok(Some(st)); Err(e) => Err(e) } }
+  }
+  self.fence = fn() { true }
+  r
+}
+
+// (an unreadable record moved aside, only for a confirmed request and when it is a file: then it is no request)
+fn HostMaint::read_confirmed(self : HostMaint, name : String, forced : Bool, confirmed : Bool) -> Result[Option[MIntent], String] {
+  match self.read_intent(name, forced) {
+    Ok(x) => Ok(x)
+    Err(e) => {
+      let path = self.dir + "/" + name
+      // (only a regular file is moved aside: never a link or a folder)
+      if !confirmed || self.prep.is_link(path) || !self.prep.ok("/bin/test", ["-f", path]) || !self.prep.ok("/bin/chmod", ["600", path]) { return Err(e) }
+      if !(self.prep.fs.rename)(path, self.dir + "/" + (if forced { "comma.force.unreadable.json" } else { "comma.unreadable.json" })) {
+        return Err(e)
+      }
+      Ok(None)
+    }
+  }
+}
+
+// (`activeReceipt`: the owner's unsettled request for this app, confirmed by an exact read)
+fn HostMaint::active(self : HostMaint, r : MaintenanceRead, reader : Option[MIntent]) -> Option[MaintenanceReceipt] {
+  match r {
+    MaintenanceRead::Receipt(c) if !maintenance_settled(c) && c.target_app == self.prep.app =>
+      match self.read(reader, c.request_id) {
+        MaintenanceRead::Receipt(e) if !maintenance_settled(e) && e.target_app == self.prep.app => Some(e)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+// (`beginConfirmed`: the same request kept when it failed retryably, else a new one superseding the owner's, run)
+fn HostMaint::begin(self : HostMaint, action : String, policy : String, force : Bool, confirmed : Bool, automatic : Bool, accepted : () -> Unit, expect : Option[String], setup : Bool) -> Result[comma_app::HostMaintenanceState, String] {
+  self.exclusive(fn() {
+    if !(self.fence)() { return Err(maint_session_changed) }
+    // (the request the person confirmed on, as the page showed it ("id\noutcome", "" none), checked again under the
+    // lock against what is there now: a request saved since by another process, one that since succeeded, or none
+    // where one was shown refuses it; only the run a confirmed take-over ended may differ, while it did not succeed)
+    match expect {
+      Some(e) => {
+        let now = match self.state(housekeeping=false).operation { Some(o) => o.request_id + "\n" + o.outcome; None => "" }
+        let ended = self.aborted != "" && maint_request_of(e) == self.aborted && maint_request_of(now) == self.aborted && !now.ends_with("\nsucceeded")
+        if now != e && !ended { return Err("The maintenance request shown is no longer this computer's.") }
+      }
+      None => ()
+    }
+    let saved_force = self.read_confirmed("comma.force.json", true, confirmed)?
+    let saved_regular = self.read_confirmed("comma.json", false, confirmed)?
+    let (done, gone) = self.superseded()
+    let forced = match saved_force { Some(f) if f.i.request_id != done => Some(f); _ => None }
+    let regular = match saved_regular { Some(r) if !gone.contains(r.i.request_id) => Some(r); _ => None }
+    let previous = match forced { Some(f) => Some(f); None => regular }
+    // (rechecked under the lock: a request saved since the one the person confirmed on (another process's) is never
+    // written over)
+    let exact = self.exact(previous)
+    let obsolete = match previous { Some(p) => self.obsolete(p, exact); None => false }
+    let receipt = receipt_of(exact)
+    let owner = match previous {
+      None => Some(exact)
+      Some(_) => if obsolete || (exact is MaintenanceRead::Absent) || maint_done(receipt) { Some(self.read(previous, "")) } else { None }
+    }
+    if automatic && (match owner { Some(o) => !owner_idle(o); None => true } || (previous.is_some() && !obsolete && (match receipt { Some(c) => c.outcome != "succeeded"; None => true }))) {
+      return Ok(self.state(housekeeping=false))
+    }
+    // (setup takes up its own unfinished request, and leaves another kind of one as it is)
+    match previous {
+      Some(p) if !obsolete && !maint_done(receipt) && (setup || (match receipt { Some(c) => c.outcome == "failed" && c.retryable && p.artifact.release_id == published_host.release_id; None => false })) =>
+        if p.i.action == action && p.i.data_policy == policy && p.i.force == force {
+          if confirmed { p.i = { ..p.i, native_confirmed: true } }
+          accepted()
+          return self.restart(p)
+        } else if setup {
+          return Ok(self.state())
+        }
+      _ => ()
+    }
+    // (the last regular data reset, done by the owner, whose disposal's marker is still to be written: written now,
+    // before its record is replaced; while it cannot be, nothing new is asked and its record stays)
+    // (a marker already there needs nothing; the owner's word on the reset as read above when it is the request just
+    // read, and one that cannot be read keeps the record rather than lose the marker owed)
+    match (regular, self.local) {
+      (Some(p), Some(l)) if !p.i.force && p.i.disposal_request_id != "" =>
+        if l.superseded(p.i.disposal_request_id)? == "" {
+          match (if maint_id(previous) == p.i.request_id { exact } else { self.read(Some(p), p.i.request_id) }) {
+            MaintenanceRead::Receipt(c) if c.outcome == "succeeded" && resets(p, c) => l.supersede_after_host_reset(p.i.disposal_request_id, p.i.request_id)?
+            MaintenanceRead::Receipt(_) | MaintenanceRead::Absent => ()
+            _ => return Err("The last data reset's result cannot be read: its record is kept.")
+          }
+        }
+      _ => ()
+    }
+    let x = MIntent::{
+      version: 2L, artifact: published_host,
+      i: MaintenanceIntent::{
+        request_id: (self.ports.new_id)(), action, data_policy: policy, target_app: self.prep.app, release_id: published_host.release_id,
+        source_app: "", target_release_id: "", supersedes_request_id: "", native_confirmed: confirmed, force, failure_code: "",
+        owner_busy: false, disposal_request_id: "", deadline_at: self.now() + maint_window_ms,
+      },
+    }
+    if !uuid_ok(x.i.request_id) { return Err("A maintenance request id cannot be made.") }
+    // (a data reset ends the local disposal under way: it is named first, a pointer that cannot be read refusing it
+    // before anything is stopped or saved)
+    if policy == "reset" {
+      match self.local {
+        Some(l) => { let d = l.current_disposal_request()?; if d != "" { x.i = { ..x.i, disposal_request_id: d } } }
+        None => ()
+      }
+    }
+    let known = match owner { Some(o) => o; None => exact }
+    if force {
+      let sup = if maint_id(regular) != "" { maint_id(regular) } else if maint_id(forced) != "" { maint_id(forced) } else { match receipt_of(known) { Some(c) => c.request_id; None => "" } }
+      x.i = { ..x.i, supersedes_request_id: sup }
+    } else {
+      match self.active(known, previous) {
+        Some(a) => {
+          x.i = { ..x.i, supersedes_request_id: a.request_id }
+          self.stop_executor(a.request_id, maint_id(previous) == a.request_id && (match previous { Some(p) => p.i.source_app == self.prep.retained_app(); None => false }))?
+        }
+        None => ()
+      }
+    }
+    if !(self.fence)() { return Err(maint_session_changed) }
+    self.save(x)?
+    if !force && saved_force.is_some() { let _ = (self.ports.remove)(self.dir + "/comma.force.json") }
+    self.stop_retry("")
+    self.backoff = 0
+    accepted()
+    self.execute(x, false, previous)
+  })
+}
+
+///|
+/// Continues exactly the request the page showed (`resume`), unless superseded or needing confirmation again.
+pub fn HostMaint::resume(self : HostMaint, request_id : String) -> Result[comma_app::HostMaintenanceState, String] {
+  self.exclusive(fn() {
+    let x = match self.intent() { Ok(Some(x)) if x.i.request_id == request_id => x; _ => return Err("The original maintenance confirmation is unavailable.") }
+    let r = self.exact(Some(x))
+    if self.obsolete(x, r) {
+      self.stop_retry(request_id)
+      return Ok(self.state())
+    }
+    if self.pause_for_confirmation(x, r)? { return Ok(self.state()) }
+    self.restart(x)
+  })
+}
+
+fn HostMaint::restart(self : HostMaint, x : MIntent) -> Result[comma_app::HostMaintenanceState, String] {
+  if !(self.fence)() { return Err(maint_session_changed) }
+  x.i = { ..x.i, deadline_at: self.now() + maint_window_ms, failure_code: "", owner_busy: false }
+  if self.fail_id == x.i.request_id { self.fail_id = "" }
+  self.save(x)?
+  self.stop_retry(x.i.request_id)
+  self.backoff = 0
+  self.execute(x, true, None)
+}
+
+// (`localFailure`: why the request stands where it does when the owner holds no receipt of it)
+fn local_failure(x : MIntent, r : MaintenanceRead, e : Option[ComputeCommandError], dispatched : Bool) -> String {
+  match e {
+    Some(_) if !dispatched => return "prepare_failed"
+    Some(c) if c.code == "maintenance_rejected" && (r is MaintenanceRead::Absent) => return "maintenance_rejected"
+    _ => ()
+  }
+  if receipt_unavailable(x, r) || (dispatched && (match e { Some(c) => c.reason == "command_failed"; None => false })) { "outcome_unknown" } else { "" }
+}
+
+// (`execute`: the request's bundle staged and the owner asked from its helper, then its receipt read back)
+fn HostMaint::execute(self : HostMaint, x : MIntent, explicit : Bool, previous : Option[MIntent]) -> Result[comma_app::HostMaintenanceState, String] {
+  let before = self.exact(Some(x))
+  if self.obsolete(x, before) || maint_done(receipt_of(before)) {
+    self.stop_retry(x.i.request_id)
+    match before {
+      MaintenanceRead::Receipt(c) if x.i.force && c.outcome == "succeeded" => return self.finish(x, c)
+      _ => return Ok(self.state())
+    }
+  }
+  if self.pause_for_confirmation(x, before)? || ((before is MaintenanceRead::Busy) && !x.i.force) {
+    return Ok(self.state())
+  }
+  let (_, gone) = self.superseded()
+  if x.i.force && (before is MaintenanceRead::Absent) {
+    // (an older Main can replace its record before the owner first takes this one)
+    match self.read_intent("comma.json", false) {
+      Ok(Some(r)) if !gone.contains(r.i.request_id) => x.i = { ..x.i, supersedes_request_id: r.i.request_id }
+      _ => ()
+    }
+  }
+  if x.i.action == "uninstall" && x.artifact.release_id != published_host.release_id {
+    x.artifact = published_host
+    self.save(x)?
+  }
+  if self.fail_id == x.i.request_id { self.fail_id = "" }
+  let mut dispatched = false
+  let consume = fn(staged : HostBundle) -> Result[Unit, ComputeCommandError] {
+    if !(self.fence)() { return Err(compute_failure(maint_session_changed)) }
+    // (an uninstall installs nothing: any helper the owner accepts may carry it)
+    if x.i.action != "uninstall" && ((x.i.source_app != "" && x.i.source_app != staged.source_app) || (x.i.force && x.i.target_release_id != "" && x.i.target_release_id != staged.target_release_id)) {
+      return Err(compute_failure("The confirmed maintenance artifact changed."))
+    }
+    x.i = { ..x.i, source_app: staged.source_app, target_release_id: staged.target_release_id }
+    match self.save(x) { Err(e) => return Err(compute_failure(e)); Ok(_) => () }
+    let helper = self.staged_helper(x)
+    if helper == "" { return Err(compute_failure("The confirmed maintenance helper path is invalid.")) }
+    if !(self.prep.fs.exists)(helper) {
+      return Err(compute_failure("The maintenance helper is not there.", reason="missing"))
+    }
+    if destructive(x.i) && !x.i.native_confirmed {
+      let now = self.exact(Some(x))
+      match self.pause_for_confirmation(x, now) {
+        Ok(paused) => if paused || maint_done(receipt_of(now)) { return Ok(()) }
+        Err(e) => return Err(compute_failure(e))
+      }
+    }
+    if !(self.fence)() { return Err(compute_failure(maint_session_changed)) }
+    dispatched = true
+    let pairs : Array[(String, json::Json)] = [
+      ("version", json::Json::Int(1L)), ("requestId", json::Json::Str(x.i.request_id)), ("action", json::Json::Str(x.i.action)),
+      ("dataPolicy", json::Json::Str(x.i.data_policy)), ("targetApp", json::Json::Str(x.i.target_app)),
+    ]
+    if x.i.supersedes_request_id != "" {
+      pairs.push(("supersedesRequestId", json::Json::Str(x.i.supersedes_request_id)))
+    }
+    if x.i.action != "uninstall" {
+      pairs.push(("sourceApp", json::Json::Str(x.i.source_app)))
+      pairs.push(("targetReleaseId", json::Json::Str(x.i.target_release_id)))
+    }
+    pairs.push(("confirmSharedHost", json::Json::Bool(true)))
+    for kv in [("force", x.i.force), ("continue", explicit), ("confirmDataDeletion", x.i.data_policy == "reset")] {
+      if kv.1 { pairs.push((kv.0, json::Json::Bool(true))) }
+    }
+    let ask = match json::stringify(obj(pairs)) { Ok(t) => t; Err(_) => return Err(compute_failure("The maintenance request cannot be written.")) }
+    let _ = (self.ports.run)(helper, ["host-maintain", "--service-type", "auto"], ask, 900000)?
+    Ok(())
+  }
+  self.running = Some(x)
+  self.gen = self.gen + 1
+  let g = self.gen
+  (self.busy)(g)
+  let staged = if x.i.action == "uninstall" { self.prep.stage_uninstall(x.artifact, consume) } else { Ok(None) }
+  let error = match staged {
+    Ok(Some(_)) => None
+    Ok(None) => match self.prep.stage_maintenance(x.i.request_id, x.artifact, consume) { Ok(_) => None; Err(e) => Some(e) }
+    Err(e) => Some(e)
+  }
+  (self.busy)(0)
+  self.running = None
+  // (taken over: the request it ended is the one a confirmed take-over may name)
+  self.aborted = if (self.taken_over)(g) { x.i.request_id } else { "" }
+  let read = self.exact(Some(x))
+  let receipt = receipt_of(read)
+  let obsolete = self.obsolete(x, read)
+  let busy = match error { Some(e) => e.reason == "command_failed" && e.code == "owner_busy"; None => false }
+  let code = if receipt.is_some() || busy { "" } else { local_failure(x, read, error, dispatched) }
+  let paused = pauses(code)
+  match (receipt, error) {
+    (None, Some(e)) => {
+      self.fail_id = x.i.request_id
+      self.fail_msg = clip(if e.message == "" { "Host maintenance failed." } else { e.message }, 2000)
+      self.fail_paused = paused
+    }
+    _ => ()
+  }
+  if !obsolete && (x.i.failure_code != code || x.i.owner_busy != busy || paused) {
+    x.i = { ..x.i, owner_busy: busy }
+    if paused {
+      self.pause_window(x, code)?
+    } else {
+      x.i = { ..x.i, failure_code: code }
+      self.save(x)?
+    }
+  }
+  let succeeded = match receipt { Some(c) => c.outcome == "succeeded"; None => false }
+  // (a cleanup that cannot write keeps the request's bundle; a regular success it settles is still told, once, before its
+  // failure is said (host-maintenance.ts: the settle's own failure never takes the success from its owner))
+  let mut unclean : Option[String] = None
+  if obsolete || (maint_done(receipt) && !(x.i.force && succeeded)) {
+    let owner = self.read(Some(x), "")
+    match self.settle(x.i.request_id, true, obsolete || !owner_idle(owner), Some(x)) { Err(e) => unclean = Some(e); Ok(_) => () }
+  }
+  match (receipt, previous) {
+    (Some(_), Some(p)) if !obsolete && p.i.request_id != x.i.request_id => {
+      let prior = self.read(Some(x), p.i.request_id)
+      if self.obsolete(p, prior) || maint_done(receipt_of(prior)) { self.prep.cleanup_request(p.i.request_id) }
+    }
+    _ => ()
+  }
+  match receipt {
+    Some(c) if c.outcome == "succeeded" => {
+      let done = self.finish(x, c)
+      return match (done, unclean) { (Ok(_), Some(e)) => Err(e); (d, _) => d }
+    }
+    _ => ()
+  }
+  match unclean { Some(e) => return Err(e); None => () }
+  self.stop_retry(x.i.request_id)
+  if !paused && !obsolete && !maint_done(receipt) && self.within_window(x) {
+    let step = if self.backoff > 5 { 5 } else { self.backoff }
+    let wait = 1000L * (1L << step)
+    self.backoff = self.backoff + 1
+    self.retry = Some(x)
+    self.retry_at = self.now() + (if wait > 30000L { 30000L } else { wait })
+  }
+  Ok(self.state())
+}
+
+// (`finish`: a success reached. A data reset of this very request is told first; a forced reset's completion is then
+// verified and recorded (`comma.force-completed.json`) before its record goes, and only once all of it held is the
+// success told: a forced reset that cannot be told or recorded stays to be finished again)
+fn HostMaint::finish(self : HostMaint, x : MIntent, r : MaintenanceReceipt) -> Result[comma_app::HostMaintenanceState, String] {
+  self.stop_retry(x.i.request_id)
+  let mut told : Result[Unit, String] = Ok(())
+  let mut marker : Result[Unit, String] = Ok(())
+  if resets(x, r) {
+    // (the disposal it captured is marked superseded first. A forced reset stops at a marker that cannot be written, to
+    // be finished again; a regular one, done by the owner, is still told, its record kept so the marker is written
+    // later (`continue_pending`), and then says what failed)
+    match self.local {
+      Some(l) if x.i.disposal_request_id != "" => marker = l.supersede_after_host_reset(x.i.disposal_request_id, x.i.request_id)
+      _ => ()
+    }
+    match marker {
+      Err(e) if x.i.force => return Err(e)
+      // (said on the request's state, which the owner's success would otherwise hide)
+      Err(e) => {
+        self.fail_id = x.i.request_id
+        self.fail_msg = clip(e, 2000)
+        self.fail_paused = false
+      }
+      _ => ()
+    }
+    // (a forced reset waits on every account's mark; a regular one finishes, then says what failed)
+    told = (self.on_reset)()
+    match told { Err(e) if x.i.force => return Err(e); _ => () }
+  }
+  if x.i.force {
+    let owner = self.read(Some(x), "")
+    self.settle(x.i.request_id, true, !owner_idle(owner), Some(x))?
+    if r.force { let _ = self.records.finish(x.i, r)? }
+  }
+  let current = self.state(housekeeping=false)
+  let st = if x.i.force { { ..current, operation: Some(project_maintenance(r, false)) } } else { current }
+  match st.operation {
+    Some(o) if o.request_id == x.i.request_id && x.i.request_id != self.settled_id => {
+      self.settled_id = x.i.request_id
+      (self.on_settled)(st)
+    }
+    _ => ()
+  }
+  match (marker, told) { (Err(e), _) | (_, Err(e)) => Err(e); _ => Ok(st) }
+}
+
+// (whether a receipt is the very data reset a request asked: what tells its reset)
+fn resets(x : MIntent, r : MaintenanceReceipt) -> Bool {
+  r.data_policy == "reset" && x.i.data_policy == "reset" && r.action == x.i.action && r.request_id == x.i.request_id && (!x.i.force || r.force)
+}
+
+// (the processes whose executable is exactly `exe`, this one never among them; a listing that fails is said)
+fn HostMaint::find(self : HostMaint, exe : String) -> Result[Array[Int], String] {
+  let out : Array[Int] = []
+  let me = comma_proc_pid()
+  let t = match (self.ports.run)("/bin/ps", ["-axww", "-o", "pid=,comm="], "", 5000) { Ok(t) => t; Err(e) => return Err("The processes cannot be listed: " + e.message) }
+  for line in t.split("\n") {
+    let s = line.trim().to_string()
+    let mut cut = 0
+    while cut < s.length() && s.code_unit_at(cut) != 0x20 { cut = cut + 1 }
+    let pid = prep_count(s.slice(0, cut).to_string())
+    if pid > 0L && pid < 2147483647L && cut < s.length() && s.slice(cut + 1, s.length()).to_string() == exe && pid.to_int() != me {
+      out.push(pid.to_int())
+    }
+  }
+  Ok(out)
+}
+
+// (whether `pid` is still there: `ps -p` lists it, or exits 1 when it is gone (ESRCH); any other failure is said)
+fn HostMaint::alive(self : HostMaint, pid : Int) -> Result[Bool, String] {
+  match (self.ports.run)("/bin/ps", ["-p", pid.to_string(), "-o", "pid="], "", 2000) {
+    Ok(t) => Ok(t.trim().to_string() != "")
+    Err(e) if e.reason == "command_failed" && e.message.contains("(1)") => Ok(false)
+    Err(e) => Err("The process cannot be checked: " + e.message)
+  }
+}
+
+// (the ones of `pids` still there after waiting up to `ms`, 100 ms at a time)
+fn HostMaint::survivors(self : HostMaint, pids : Array[Int], ms : Int) -> Result[Array[Int], String] {
+  let mut left = pids
+  let mut waited = 0
+  while true {
+    let next : Array[Int] = []
+    for p in left {
+      if self.alive(p)? { next.push(p) }
+    }
+    left = next
+    if left.length() == 0 || waited >= ms { return Ok(left) }
+    (self.prep.fs.pause)(100)
+    waited = waited + 100
+  }
+  Ok(left)
+}
+
+// (`stopExecutor`: request `id`'s executor (and, `retained`, the retained helper's) asked to end, then killed; a signal
+// that fails on a process still there is said, never taken for its end)
+fn HostMaint::stop_executor(self : HostMaint, id : String, retained : Bool) -> Result[Unit, String] {
+  if !maintenance_id_ok(id) { return Ok(()) }
+  let pids = self.find(self.prep.frozen_helper(id))?
+  if retained {
+    for p in self.find(host_lifecycle_of(self.prep.retained_app()))? { pids.push(p) }
+  }
+  let send = fn(sig : String, ps : Array[Int]) -> Result[Unit, String] {
+    for p in ps {
+      if p > 0 && (self.ports.run)("/bin/kill", ["-s", sig, p.to_string()], "", 2000) is Err(_) && self.alive(p)? {
+        return Err("The previous maintenance process cannot be signalled.")
+      }
+    }
+    Ok(())
+  }
+  send("TERM", pids)?
+  let left = self.survivors(pids, 3000)?
+  send("KILL", left)?
+  if self.survivors(left, 2000)?.length() > 0 { return Err("The previous maintenance process did not stop.") }
+  Ok(())
+}

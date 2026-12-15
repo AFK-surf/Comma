@@ -97,8 +97,10 @@ let tooltip_ids : signals::Ref[Int] = signals::ref_new(0)
 /// `max-w-[min(320px,…)]`, its words `text-xs font-medium text-tooltip-text`; entering over tooltip-enter on
 /// surface-smooth-out from `--motion-scale-tooltip-enter`, leaving over tooltip-exit on sharp-in; `shortcut` the keys
 /// that do what its anchor does, as keycaps after its words; `supporting` optional secondary copy below; auto-flips and
-/// shifts to stay inside the window; hides immediately on press, Escape, or pointer leave.
-pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Top, delay~ : Double = 300.0, shown~ : () -> Bool = fn() { false }, shortcut~ : Array[String] = [], shortcut_by? : () -> Array[String], supporting~ : () -> String = fn() { "" }, disabled~ : () -> Bool = fn() { false }) -> Unit {
+/// shifts to stay inside the window; hides immediately on press, Escape, or pointer leave. `beside`: the part of its
+/// anchor the bubble goes beside where that is not all of it (Tooltip.tsx `triggerRef`: a rail item's icon slot, the
+/// row round it still what the pointer rests on).
+pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Top, delay~ : Double = 300.0, shown~ : () -> Bool = fn() { false }, shortcut~ : Array[String] = [], shortcut_by? : () -> Array[String], supporting~ : () -> String = fn() { "" }, disabled~ : () -> Bool = fn() { false }, beside? : view::View) -> Unit {
   let open : signals::Signal[Bool] = signals::signal(false)
   let instant : signals::Signal[Bool] = signals::signal(false)
   let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
@@ -134,7 +136,8 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
       })
       h.show(fn() { open.get() }, leave=comma_tokens::ms_tooltip_exit, fn(t : view::View) -> Unit {
         let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
-        let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=comma_tokens::space_sm, padding=comma_tokens::space_md)
+        let at = match beside { Some(b) => b; None => anchor }
+        let _ = t.beside(at.id(), side=side, along=view::Along::Middle, offset=comma_tokens::space_sm, padding=comma_tokens::space_md)
         let keys = match shortcut_by { Some(f) => f(); None => shortcut }
         tooltip_bubble(t, e, label, shortcut=keys, supporting=supporting, instant_open=fn() { instant.get() && open.get() }, instant_close=fn() { instant.get() && !open.get() })
       })
@@ -231,11 +234,16 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
 ///|
 /// Comma's tooltip by the pointer on `anchor`, in `layer` (RightSidebar.tsx RightSidebarResizeHandle's): shown as the
 /// pointer rests on it 300 ms (`resizeTooltipShowDelay`), 14 (`resizeTooltipPointerOffset`) left of it, its
-/// middle level with it, right of it where it has not the room; gone at a press or as the pointer leaves.
-pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String) -> Unit {
+/// middle level with it, right of it where it has not the room; gone at a press or as the pointer leaves. `side`: the
+/// side of the pointer it goes on (SidebarPanel.tsx SidebarEdgeToggle's: `Right`, `edgeTooltipPointerOffset` the same
+/// 14); `shortcut_by`: the keys that do what its anchor does, as keycaps after its words, read as it opens;
+/// `press_hides`: a press hides it till the pointer has left and come again (SidebarEdgeToggle's `onPointerDown`: its
+/// timer starts only as the pointer enters), where without it the tip comes back as the press is let go.
+pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String, side~ : view::Side = view::Side::Left, shortcut_by? : () -> Array[String], press_hides~ : Bool = false) -> Unit {
   let open : signals::Signal[Bool] = signals::signal(false)
   let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
   let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
+  let pressed_away : signals::Ref[Bool] = signals::ref_new(false)
   let ensure_holder = fn() {
     if holder_mounted.v {
       return
@@ -245,15 +253,22 @@ pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String
       let h = layer.holder(anchor)
       h.show(fn() { open.get() }, fn(t : view::View) -> Unit {
         let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
-        let _ = t.beside(anchor.id(), side=view::Side::Left, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
-        tooltip_bubble(t, e, label)
+        let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
+        let keys = match shortcut_by { Some(f) => f(); None => [] }
+        tooltip_bubble(t, e, label, shortcut=keys)
       })
     })
   }
-  anchor.reacts(fn() { ui::pointing() == ui::Pointing::Mouse && anchor.pointed() && !anchor.pressed() }, fn(over : Bool) -> Unit {
+  anchor.reacts(fn() { (ui::pointing() == ui::Pointing::Mouse && anchor.pointed(), anchor.pressed()) }, fn(w : (Bool, Bool)) -> Unit {
+    let (on, down) = w
     (pending.v)()
     pending.v = fn() { () }
-    if over {
+    if !on && !down {
+      pressed_away.v = false
+    } else if down && press_hides {
+      pressed_away.v = true
+    }
+    if on && !down && !pressed_away.v {
       pending.v = anchor.at_moment(anchor.cause_at() + 300.0, fn() {
         ensure_holder()
         cause(fn() { open.set(true) })

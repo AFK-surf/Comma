@@ -186,6 +186,7 @@ defmodule SalixAgent.Tools do
     device.list
     device.get
     device.screens
+    device.find_files
     agent.list
     agent.get
     agent.models
@@ -399,42 +400,35 @@ defmodule SalixAgent.Tools do
     calls = if Map.get(ctx, :calls_prepared) == true, do: calls, else: prepare_calls(calls, ctx)
     SalixAgent.EventArchive.Emit.tool_calls(ctx, calls)
 
-    # Per-turn caps (2 image / 1 video / 5 js — SalixMedia.Caps): calls beyond
-    # the cap within ONE batch are rejected without executing.
-    prepared = enforce_caps(calls)
-    executable = executable_calls(prepared)
     started_at = SystemsClock.system_time(:millisecond)
     observability_context = SystemsObservability.Context.capture()
 
-    executed =
-      Enum.map(executable, fn call ->
-        prepare_tool_dependency(call, ctx, observability_context)
-      end)
-      |> Enum.map(fn
-        {_call, _call_ctx, {:ok, job}} ->
-          case DependencyJob.yield(job, job.timeout_ms + 1_000) do
-            {:ok, result} ->
-              result
+    calls
+    |> Enum.map(fn call ->
+      prepare_tool_dependency(call, ctx, observability_context)
+    end)
+    |> Enum.map(fn
+      {call, _call_ctx, {:ok, job}} ->
+        case DependencyJob.yield(job, job.timeout_ms + 1_000) do
+          {:ok, result} ->
+            result
 
-            {:exit, reason} ->
-              {:tool_crashed, reason}
+          {:exit, reason} ->
+            crashed_result(call, reason, started_at)
 
-            nil ->
-              # Defensive outer bound: the owner timer should normally win,
-              # but a missing timer message must not retain admission forever.
-              :ok = DependencyJob.cancel(job)
-              {:tool_crashed, {:dependency_timeout, :tool}}
-          end
+          nil ->
+            # Defensive outer bound: the owner timer should normally win,
+            # but a missing timer message must not retain admission forever.
+            :ok = DependencyJob.cancel(job)
+            crashed_result(call, {:dependency_timeout, :tool}, started_at)
+        end
 
-        {_call, _call_ctx, {:inline, result}} ->
-          result
+      {_call, _call_ctx, {:inline, result}} ->
+        result
 
-        {_call, _call_ctx, {:error, result}} ->
-          result
-      end)
-
-    prepared
-    |> merge_prepared_results(executed, started_at)
+      {_call, _call_ctx, {:error, result}} ->
+        result
+    end)
     |> collect_tool_observations(ctx, async: false)
     |> archive_results(ctx)
   end
@@ -460,8 +454,6 @@ defmodule SalixAgent.Tools do
     session_id = required_session_id!(ctx)
     calls = if Map.get(ctx, :calls_prepared) == true, do: calls, else: prepare_calls(calls, ctx)
     SalixAgent.EventArchive.Emit.tool_calls(ctx, calls)
-    prepared = enforce_caps(calls)
-    calls = executable_calls(prepared)
     started_at = SystemsClock.system_time(:millisecond)
     observability_context = SystemsObservability.Context.capture()
 
@@ -526,11 +518,10 @@ defmodule SalixAgent.Tools do
       end)
 
     pending = Enum.reverse(pending)
-    results = merge_batch_auto_wait(results)
 
     results =
-      prepared
-      |> merge_prepared_results(results, started_at)
+      results
+      |> merge_batch_auto_wait()
       |> collect_tool_observations(ctx, async: false)
       |> archive_results(ctx)
 
@@ -1004,60 +995,6 @@ defmodule SalixAgent.Tools do
 
   defp positive_timeout_ms(_timeout), do: nil
 
-  # Walk the batch counting capped tool names; calls over the cap become error
-  # results in their original position, so every tool call has one result and
-  # persisted tool_result order still matches the model's tool call order.
-  defp enforce_caps(calls) do
-    # Caps.check/2 is pure (the caller maintains the counts map); count by the
-    # queried name — count_for tolerates alias keys.
-    {prepared, _counts} =
-      Enum.reduce(calls, {[], %{}}, fn call, {prepared, counts} ->
-        name = to_string(call[:name] || call["name"] || "")
-
-        case SalixMedia.Caps.check(counts, name) do
-          :ok ->
-            {[{:run, call} | prepared], Map.update(counts, name, 1, &(&1 + 1))}
-
-          {:error, :cap_exceeded} ->
-            CommaLog.log("tool_capped", %{
-              tool: name,
-              tool_call_id: tool_call_id(call)
-            })
-
-            {[
-               {:capped, error_result(call, "per-turn cap exceeded for #{name}", "capped")}
-               | prepared
-             ], counts}
-        end
-      end)
-
-    Enum.reverse(prepared)
-  end
-
-  defp executable_calls(prepared) do
-    prepared
-    |> Enum.flat_map(fn
-      {:run, call} -> [call]
-      {:capped, _result} -> []
-    end)
-  end
-
-  defp merge_prepared_results(prepared, executed, batch_started_at) do
-    {results, []} =
-      Enum.map_reduce(prepared, executed, fn
-        {:run, call}, [{:tool_crashed, reason} | rest] ->
-          {crashed_result(call, reason, batch_started_at), rest}
-
-        {:run, _call}, [result | rest] ->
-          {result, rest}
-
-        {:capped, result}, rest ->
-          {result, rest}
-      end)
-
-    results
-  end
-
   defp run_one(call, ctx) do
     name = call[:name] || call["name"]
     id = call[:id] || call["id"]
@@ -1088,11 +1025,11 @@ defmodule SalixAgent.Tools do
             ctx = Map.put(ctx, :tool_call_id, to_string(id || ""))
 
             try do
-              SalixAgent.MeetingSummaryScope.authorize_tool!(name, ctx)
               SalixAgent.ProactiveHandoffGuard.commit_before_terminal_reply!(name, args, ctx)
 
               outcome = fun.(args, ctx)
               SalixAgent.Tools.Memory.authorize_events!(outcome_events(outcome), ctx)
+              SalixAgent.TriageWriteGuard.authorize_events!(outcome_events(outcome), ctx)
 
               case outcome do
                 {:tool_failure, diagnostic, error_class, visibility, public_summary, events}

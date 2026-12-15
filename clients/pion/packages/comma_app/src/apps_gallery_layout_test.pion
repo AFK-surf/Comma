@@ -110,10 +110,8 @@ test "P-59 apps: the empty state's words wrap balanced (`text-balance`), its lin
   for d in t.drawn() {
     if d.words == words && d.alpha > 0.5 {
       seen = true
-      // (laid as drawn, in its box: lines shorter than a greedy wrap's at that width)
-      let (laid, _) = ui::host_words_measure(words, d.words_look, d.w, 1.0)
-      let (plain, _) = ui::host_words_measure(words, { ..d.words_look, balance: false }, d.w, 1.0)
-      debug_assert(d.words_look.balance && laid < plain - 4.0, "laid balanced in \{d.w}: \{laid} (greedy \{plain})")
+      // (its box hugs the balanced lines' widest (Invar `1798431`), narrower than a greedy wrap's in the same width)
+      debug_assert(d.words_look.balance && (d.w - balanced).abs() <= 1.0 && d.w < greedy - 4.0, "laid balanced: \{d.w} (balanced \{balanced}, greedy \{greedy})")
     }
   }
   debug_assert(seen, "the empty state's words drawn")

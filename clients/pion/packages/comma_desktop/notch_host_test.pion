@@ -432,6 +432,151 @@ test "P1 #1 regression: Quick Chat provisional row replaces in place and disappe
   debug_assert(svc.current_tasks().length() == 0, "Notch has 0 rows after task finishes")
 }
 
+test "P-105 #7410: a bound Quick Chat row takes its task's progress, never a workspace name alone, and leaves no zombie" {
+  let tracker = QuickChatNotchTracker::new()
+  debug_assert(tracker.on_send("req-7", "Plan the launch", "ws-1", "grp-1", 100.0, []), "provisional row")
+  debug_assert(tracker.rows[0].item.progress_text.is_none(), "nothing to shimmer before a task")
+  // 1. Bound with no renderer row to stand in for it: the Notch shows the row's own progress.
+  let reading = nh_task("task-7", 120.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"))
+  debug_assert(tracker.reconcile_tasks([reading]), "bound")
+  let svc = NotchService::new(true, binary_path="/app/NotchHost", presentation=NotchPresentation::{ visible: true, side_width: 156 })
+  let _ = svc.set_main_tasks(tracker.rows)
+  let shown = svc.current_tasks()
+  debug_assert(shown.length() == 1 && shown[0].id == "qc:req-7", "one row, Main's id")
+  debug_assert(shown[0].subtitle == "Reading the brief" && shown[0].progress_text == Some("Reading the brief"), "progress filled: \{shown[0].subtitle}")
+  debug_assert(shown[0].title == "Task task-7" && shown[0].updated_at == 120.0, "the task's title and time")
+  let drafting = nh_task("task-7", 130.0, subtitle="Drafting the plan", progress_text=Some("Drafting the plan"))
+  debug_assert(tracker.reconcile_tasks([drafting]), "a new step is a change")
+  debug_assert(tracker.rows[0].item.progress_text == Some("Drafting the plan"), "follows the next step")
+  debug_assert(!tracker.reconcile_tasks([drafting]), "the same step is no change")
+  // 2. Only the workspace's name to say: a subtitle, never progress to shimmer.
+  let named = nh_task("task-7", 140.0, subtitle="Acme", progress_text=None)
+  debug_assert(tracker.reconcile_tasks([named]), "progress gone")
+  debug_assert(tracker.rows[0].item.subtitle == "Acme" && tracker.rows[0].item.progress_text.is_none(), "workspace name alone")
+  // 3. The task finishes: the row goes with it.
+  debug_assert(tracker.reconcile_tasks([]) && tracker.rows.length() == 0, "no zombie row")
+  let _ = svc.set_main_tasks(tracker.rows)
+  debug_assert(svc.current_tasks().length() == 0, "Notch empty")
+}
+
+test "P-105 #7410: a task binds the oldest unbound row of its own workspace, never another workspace's" {
+  let tracker = QuickChatNotchTracker::new()
+  debug_assert(tracker.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A in ws-1")
+  debug_assert(tracker.on_send("req-b", "Draft the memo", "ws-2", "grp-2", 110.0, []), "B in ws-2")
+  let task_a = nh_task("task-a", 120.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"), workspace_id="ws-1")
+  debug_assert(tracker.reconcile_tasks([task_a]), "bound")
+  let a = tracker.rows[0]; let b = tracker.rows[1]
+  debug_assert(a.item.id == "qc:req-a" && a.stands_for == Some("task-a") && a.item.progress_text == Some("Reading the brief"), "A takes its task")
+  debug_assert(b.item.id == "qc:req-b" && b.stands_for.is_none() && b.item.workspace_id == "ws-2" && b.item.progress_text.is_none() && b.item.title == "Draft the memo", "B untouched")
+  debug_assert(tracker.reconcile_tasks([]), "A's task finished")
+  debug_assert(tracker.rows.length() == 1 && tracker.rows[0].item.id == "qc:req-b", "only A gone")
+}
+
+test "P-105 #7410: a row's send seen later keeps its own view of the Tasks before it; a row takes only its own message's Task" {
+  // 1. A sent, then B sent once A's Task is in the core but not yet seen here: A still takes it, and leaves with it.
+  let tracker = QuickChatNotchTracker::new()
+  debug_assert(tracker.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
+  debug_assert(tracker.on_send("req-b", "Draft the memo", "ws-2", "grp-2", 110.0, ["task-a"]), "B")
+  let task_a = nh_task("task-a", 120.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"))
+  debug_assert(tracker.reconcile_tasks([task_a]), "bound")
+  debug_assert(tracker.rows[0].stands_for == Some("task-a") && tracker.rows[0].item.progress_text == Some("Reading the brief"), "A takes its Task")
+  debug_assert(tracker.reconcile_tasks([]) && tracker.rows.length() == 1 && tracker.rows[0].item.id == "qc:req-b", "A leaves with it, no zombie")
+  // 2. A then B in one workspace; B's Task (asked by B's message) comes first, A's never: B takes it, A untouched.
+  let two = QuickChatNotchTracker::new()
+  debug_assert(two.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
+  debug_assert(two.on_send("req-b", "Draft the memo", "ws-1", "grp-1", 110.0, []), "B")
+  debug_assert(two.waiting_messages() == ["req-a", "req-b"], "both wait for their messages")
+  let task_b = nh_task("task-b", 130.0, subtitle="Drafting", progress_text=Some("Drafting"))
+  let parents : Map[String, String] = Map::new(); parents.set("task-b", "msg-b")
+  let ids : Map[String, String] = Map::new(); ids.set("req-a", "msg-a"); ids.set("req-b", "msg-b")
+  debug_assert(two.reconcile_tasks([task_b], parent_by_task=parents, message_ids=ids), "bound")
+  debug_assert(two.waiting_messages().length() == 0, "messages known")
+  let a = two.rows[0]; let b = two.rows[1]
+  debug_assert(b.item.id == "qc:req-b" && b.stands_for == Some("task-b") && b.item.title == "Task task-b" && b.item.progress_text == Some("Drafting"), "B takes B's Task")
+  debug_assert(a.item.id == "qc:req-a" && a.stands_for.is_none() && a.item.title == "Plan the launch" && a.item.progress_text.is_none(), "A untouched")
+  // (a Task asked by no message known to a row is never a row's that waits for its own)
+  let stray = nh_task("task-x", 140.0, subtitle="Elsewhere", progress_text=Some("Elsewhere"))
+  debug_assert(!two.reconcile_tasks([task_b, stray], parent_by_task=parents), "A takes no stray Task")
+  debug_assert(two.reconcile_tasks([], parent_by_task=parents), "B's Task finished")
+  debug_assert(two.rows.length() == 1 && two.rows[0].item.id == "qc:req-a", "only B gone")
+}
+
+test "P-105 #7410 R4: a Task done before its row's message is known takes the row away; a Task asked by no message never takes a row that waits" {
+  // 1. The Task (asked by msg-a) finished before the send's receipt came: the row leaves at once, no zombie.
+  let done = QuickChatNotchTracker::new()
+  debug_assert(done.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
+  let finished = [NotchAgentTask::{ id: "task-a", parent: "msg-a", running: false, updated_at: 120.0 }]
+  debug_assert(!done.reconcile_tasks([], agent_tasks=finished, allow_heuristic=false), "no receipt yet: the row waits")
+  debug_assert(done.rows.length() == 1, "still there")
+  let ids : Map[String, String] = Map::new(); ids.set("req-a", "msg-a")
+  debug_assert(done.reconcile_tasks([], message_ids=ids, agent_tasks=finished, allow_heuristic=false), "receipt came")
+  debug_assert(done.rows.length() == 0, "the row left with its finished Task")
+  // 2. While A waits for its receipt, a Task asked by no message shows in its workspace: never A's.
+  let wait = QuickChatNotchTracker::new()
+  debug_assert(wait.on_send("req-a", "Plan the launch", "ws-1", "grp-1", 100.0, []), "A")
+  let stray = nh_task("task-x", 110.0, subtitle="Elsewhere", progress_text=Some("Elsewhere"))
+  debug_assert(!wait.reconcile_tasks([stray], allow_heuristic=false), "no guess")
+  debug_assert(wait.rows[0].stands_for.is_none(), "A does not take X")
+  let task_a = nh_task("task-a", 130.0, subtitle="Reading the brief", progress_text=Some("Reading the brief"))
+  let asked = [NotchAgentTask::{ id: "task-a", parent: "msg-a", running: true, updated_at: 130.0 }]
+  debug_assert(wait.reconcile_tasks([stray, task_a], message_ids=ids, agent_tasks=asked, allow_heuristic=false), "receipt and Task")
+  debug_assert(wait.rows[0].stands_for == Some("task-a") && wait.rows[0].item.progress_text == Some("Reading the brief"), "A takes its own Task")
+  let ended = [NotchAgentTask::{ id: "task-a", parent: "msg-a", running: false, updated_at: 140.0 }]
+  debug_assert(wait.reconcile_tasks([stray], agent_tasks=ended, allow_heuristic=false) && wait.rows.length() == 0, "and leaves with it")
+}
+
+test "P-105 #7410 R4: the Notch binds a Quick Chat row as the send's receipt comes, its Task already in the core" {
+  let task = "{\"group_id\":\"g_demo\",\"id\":\"t-qc\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Plan the launch\",\"parent_message_id\":\"m_qc_a\",\"updated_at\":1719999990}"
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 9L), fn(_s) { () }, more_tasks=[task])
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatSend(_, _, _) => app.host.cmd(c)
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  app.settle(); b.sync()
+  let nh = NotchHost::new(None, supported=true)
+  let t = ui::Tester::tree(fn(r : view::View) { notch_follow(nh, b, None, r) })
+  t.frame(ms=16.0)
+  let row = fn() -> Option[MainNotchTaskItem] {
+    for r in nh.service.main_tasks { if r.item.id == "qc:qc_req_a" { return Some(r) } }
+    None
+  }
+  let cur = b.model.quick_chat.state.untracked()
+  b.model.quick_chat.state.set(comma_app_state::QuickChatState::{ ..cur, text: "Plan the launch", workspace_id: "ws_demo", active_request_id: "qc_req_a" })
+  t.frame(ms=16.0)
+  match row() {
+    Some(r) => debug_assert(r.stands_for.is_none(), "waiting for its message")
+    None => debug_assert(false, "the row shows")
+  }
+  ports.dispatch(comma_core::CoreCmd::QuickChatSend("ws_demo", "qc_req_a", "Plan the launch"))
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => debug_assert(app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_qc_other\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_a\"}"), "receipt")
+    None => debug_assert(false, "the send went out")
+  }
+  debug_assert(app.host.core.quick_chat_message_id("qc_req_a") == Some("m_qc_a"), "message known")
+  let _ = app.signals.apply(app.host.core)
+  t.frame(ms=16.0)
+  match row() {
+    Some(r) => debug_assert(r.stands_for == Some("t-qc") && r.item.title == "Plan the launch", "bound by the receipt alone")
+    None => debug_assert(false, "the row is there")
+  }
+  t.dispose()
+}
+
 test "P1 #2 regression: AirDrop transfer projection, accept/decline forwarding, and notchSideWidth persistence" {
   // 1. AirDrop transfer encoding & accept/decline action forwarding.
   let (wk, ctx) : (ui::Worker[NotchWorkerCmd, NotchWorkerEv], ui::WorkerCtx[NotchWorkerCmd, NotchWorkerEv]) = ui::Worker::pair()

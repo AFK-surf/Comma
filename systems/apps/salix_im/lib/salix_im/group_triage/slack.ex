@@ -16,7 +16,7 @@ defmodule SalixIM.GroupTriage.Slack do
     (`already_handled`) unless people ask about its progress or for help;
     then the batch is evaluated with the session's state — for ordinary
     `:triage`, only in a chat without outside members; for an AI colleague
-    (`:lead`/`:operator`), whenever every sender in the batch — human senders
+    (`:operator`), whenever every sender in the batch — human senders
     and, for root channel messages only, workspace bots/apps verified live via
     `SalixIM.OperatorAudience.classify_slack_app_sender/3` — proves
     `:internal_only` (internal evaluation and Router-handoff input only, never

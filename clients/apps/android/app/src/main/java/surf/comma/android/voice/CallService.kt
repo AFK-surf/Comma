@@ -25,6 +25,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import surf.comma.android.AppVersion
 import surf.comma.android.BuildConfig
 import surf.comma.android.auth.AuthGraph
 import surf.comma.android.platform.logging.AppLog
@@ -157,7 +158,7 @@ class CallService : Service() {
                     }
                 } }
             }, onFailure = { fail(id, "playback_failure") })
-            session = VoiceSession(auth.voiceCredentials, player, BuildConfig.VERSION_NAME, scope = work)
+            session = VoiceSession(auth.voiceCredentials, player, AppVersion.of(this).name, scope = work)
             recorder = CallRecorder(session) { fail(id, "recording_failure") }
             wakeLock = getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "comma:voice-call").apply {

@@ -86,7 +86,7 @@ final class FakeSpeaker: VoicePlaybackSink, @unchecked Sendable {
     private var chunks: [Data] = []
     private var pendingMarks: [@Sendable () -> Void] = []
     private var clears = 0
-    var rejects = false
+    private var stopped = false
     var metrics: VoicePlaybackMetrics?
     var playbackMetrics: VoicePlaybackMetrics? { lock.withLock { metrics } }
 
@@ -94,11 +94,20 @@ final class FakeSpeaker: VoicePlaybackSink, @unchecked Sendable {
     var clearCount: Int { lock.withLock { clears } }
     var markCount: Int { lock.withLock { pendingMarks.count } }
 
+    func stop() { lock.withLock { stopped = true } }
+
     func play(_ pcm: Data) throws {
-        if rejects { throw CommaError.transport }
-        lock.withLock { chunks.append(pcm) }
+        try lock.withLock {
+            guard !stopped else { throw CommaError.transport }
+            chunks.append(pcm)
+        }
     }
-    func mark(_ onPlayed: @escaping @Sendable () -> Void) throws { lock.withLock { pendingMarks.append(onPlayed) } }
+    func mark(_ onPlayed: @escaping @Sendable () -> Void) throws {
+        try lock.withLock {
+            guard !stopped else { throw CommaError.transport }
+            pendingMarks.append(onPlayed)
+        }
+    }
     func clear() { lock.withLock { clears += 1; pendingMarks.removeAll() } }
 
     /// Plays everything queued, reaching every mark in order.

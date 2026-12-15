@@ -20,6 +20,7 @@ import {
   DynamicUiLinkContext,
   DynamicUiLinkMenuContext,
 } from "../DynamicUiWidget";
+import { ThreadFileSourceContext } from "../../thread/threadContexts";
 import { messageMarkdownElements } from "../../thread/inline/MessageInlineElements";
 import { AssistantResponseRow } from "../../thread/rows/assistant/AssistantResponseRow";
 import { MarkdownStream } from "@comma/ui/components/markdown-stream";
@@ -1075,4 +1076,44 @@ it("tells card templates the viewer's time zone", async () => {
   await waitFor(() => expect(container.querySelector("iframe")).not.toBeNull());
   const { initial } = await connect(container.querySelector("iframe")!);
   expect(initial.timeZone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+});
+
+it("reports a dynamicUi topic error as a load failure with Retry instead of hanging on summary", async () => {
+  let fail = true;
+  widgetValue = () =>
+    fail ? new Error("unknown topic") : { status: "ready", ui: widgetUi };
+  const { container } = render(
+    <DynamicUiWidget part={part} live groupId="group" workspaceId="workspace" />
+  );
+
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Couldn’t load this widget");
+  expect(screen.getByText(part.summary)).toBeTruthy();
+
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(container.querySelector("iframe")).not.toBeNull());
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("falls back to the thread file source conversationId when part.conversationId is empty", async () => {
+  const { container } = render(
+    <ThreadFileSourceContext.Provider
+      value={{ groupId: "group", conversationId: "thread-conv" }}
+    >
+      <DynamicUiWidget
+        part={{ ...part, conversationId: "" }}
+        live
+        groupId="group"
+        workspaceId="workspace"
+      />
+    </ThreadFileSourceContext.Provider>
+  );
+  await waitFor(() => expect(container.querySelector("iframe")).not.toBeNull());
+  expect(widgetReads[0]).toMatchObject({
+    topic: "dynamicUi",
+    group: "group",
+    conversation: "thread-conv",
+    message: part.messageId,
+  });
 });

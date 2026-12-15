@@ -718,10 +718,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
             getNativeBridge()
               .proactivity.setPaused({ paused })
               .then(() => undefined),
-          onUnmuteApp: (bundleId) =>
-            getNativeBridge()
-              .proactivity.unmuteApp({ bundleId })
-              .then(() => undefined),
           onRequestAccessibility: () => {
             void getNativeBridge().proactivity.openAccessibilityPermission({});
           },
@@ -3048,6 +3044,33 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                   },
                 ],
               },
+              // Quick Control Computer runs beside Quick Chat's helper, on macOS.
+              ...(appPreferences?.quickChatSupported && !quickChatOnWindows
+                ? [
+                    {
+                      id: "debug.quick-control-computer",
+                      title: m.settings_debug_quick_control_computer_title(),
+                      items: [
+                        {
+                          id: "debug.quick-control-computer.enabled",
+                          title: m.settings_debug_quick_control_computer(),
+                          description:
+                            m.settings_debug_quick_control_computer_description(),
+                          control: {
+                            type: "toggle" as const,
+                            checked:
+                              clientSettings.settings.quickControlComputerEnabled,
+                            disabled: clientSettingsPending,
+                            onChange: (event: { target: { checked: boolean } }) =>
+                              void clientSettings.update({
+                                quickControlComputerEnabled: event.target.checked,
+                              }),
+                          },
+                        },
+                      ],
+                    },
+                  ]
+                : []),
               {
                 id: "debug.personal-meeting-bot",
                 title: m.settings_debug_personal_meeting_bot_title(),

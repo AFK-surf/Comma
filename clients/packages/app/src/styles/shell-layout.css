@@ -338,10 +338,6 @@ body[data-comma-window-role="browser-inspection-composer"] #root {
   background: var(--color-bg-primary);
 }
 
-.comma-appearance-option:active {
-  transform: scale(0.99);
-}
-
 .comma-appearance-option:focus-within {
   box-shadow: var(--shadow-focus-brand-shadow-xs);
 }

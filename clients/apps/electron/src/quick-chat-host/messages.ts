@@ -13,6 +13,17 @@ export interface QuickChatStrings {
   speechUnavailable: string;
   sendFailed: string;
   resume: string;
+  /** Quick CUA's words (macOS). */
+  cua?: QuickCuaStrings;
+}
+
+/** Quick CUA's interface text: its label over the words, what it shows while it listens and works, and stop. */
+export interface QuickCuaStrings {
+  label: string;
+  listening: string;
+  working: string;
+  stop: string;
+  stopped: string;
 }
 
 /** Main → helper. */
@@ -32,4 +43,35 @@ export type HostCommand =
   | { type: "transcript"; clipId: string; text?: string | null }
   /** A ticket for live dictation (`dictationTicket`), or none (no `url`) when there is no live dictation. */
   | { type: "dictationTicket"; requestId: string; url?: string; ticket?: string }
-  | { type: "listen" };
+  | { type: "listen" }
+  /** Quick CUA (macOS): listen for work on this Mac. Its requests name `epoch`, this listening's number. */
+  | { type: "listenCua"; epoch: number }
+  /** Quick CUA was turned off: its overlay goes. */
+  | { type: "cuaClose" }
+  /**
+   * Quick CUA's run for its listening `epoch`: the Router's steps, oldest first, the requests still running, and the
+   * title of the Task the newest of them runs as, once the Router named one (never the person's own words).
+   */
+  | {
+      type: "cuaStatus";
+      steps: QuickCuaStep[];
+      running: number;
+      epoch: number;
+      taskTitle?: string;
+    };
+
+/** What Quick CUA tells the helper. */
+export type QuickCuaCommand = Extract<
+  HostCommand,
+  { type: "result" | "cuaStatus" | "cuaClose" }
+>;
+
+/**
+ * One step of a Quick CUA run, as its bubble shows it: the Router working on it, an earlier step, the result, a
+ * failure, or the run stopped; with the Task it belongs to, when known.
+ */
+export interface QuickCuaStep {
+  text: string;
+  state: "working" | "past" | "done" | "failed" | "stopped";
+  taskId?: string;
+}

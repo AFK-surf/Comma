@@ -182,9 +182,12 @@ test("a fresh guest copies only the image Go versions shared storage lacks", () 
       }
       const env = join(root, `${name}.env`);
       writeFileSync(env, "");
+      mkdirSync(join(root, name, "home"), { recursive: true });
       execFileSync("bash", [selector, shared], {
         env: {
           ...process.env,
+          // A fresh home: the selector links caches under $HOME.
+          HOME: join(root, name, "home"),
           RUNNER_OS: "macOS",
           RUNNER_NAME: "pvg 1",
           RUNNER_TOOL_CACHE: tools,
@@ -290,9 +293,12 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
     ) => {
       const temp = join(root, host.name, "temp");
       mkdirSync(temp, { recursive: true });
+      mkdirSync(join(root, host.name, "home"), { recursive: true });
       writeFileSync(join(temp, "env"), "");
       const env = {
         ...process.env,
+        // A fresh home: the selector links caches under $HOME.
+        HOME: join(root, host.name, "home"),
         RUNNER_OS: "macOS",
         RUNNER_NAME: `${host.name} 1`,
         RUNNER_TEMP: temp,

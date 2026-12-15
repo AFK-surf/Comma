@@ -164,6 +164,7 @@ export function withEarlier(
   return {
     key: `${earlier}:${activity?.key ?? ""}`,
     groups: activity?.groups ?? [],
+    ...(activity?.liveMilestone ? { liveMilestone: activity.liveMilestone } : {}),
     earlier,
   };
 }
@@ -238,10 +239,19 @@ function readActivity(
     }
   }
   if (!any) return undefined;
+  if (nextRun < runs.length) {
+    awaiting = [];
+  }
   const kept = groups.filter(
     (group) => group.entries.length > 0 || group.request?.kind === "brief"
   );
-  return { key: JSON.stringify(kept), groups: kept };
+  const liveMilestone = awaiting.at(-1)?.entry.title;
+  const baseKey = JSON.stringify(kept);
+  return {
+    key: liveMilestone ? `${liveMilestone}\0${baseKey}` : baseKey,
+    groups: kept,
+    ...(liveMilestone ? { liveMilestone } : {}),
+  };
 }
 
 function requestOf(message: TaskActivityMessage): ChatTaskActivityGroup["request"] {

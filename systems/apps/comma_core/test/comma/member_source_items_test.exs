@@ -60,7 +60,6 @@ defmodule Comma.MemberSourceItemsTest do
 
     [item] = MemberSourceItems.pending(profile.id, 24)
     clock = SystemsClock.system_time(:millisecond)
-    cap = MemberSourceItems.rechecks()
 
     waits? = fn attention ->
       :ok = MemberSourceItems.settle([item], attention)
@@ -69,16 +68,39 @@ defmodule Comma.MemberSourceItemsTest do
 
     # Not before its time.
     refute waits?.(%{"outcome" => "deferred", "next_at" => clock + 60_000, "rechecks" => 1})
+    assert MemberSourceItems.next_wakeup_at(profile.id, clock) == clock + 60_000
     assert waits?.(%{"outcome" => "deferred", "next_at" => clock, "rechecks" => 1})
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
 
-    # After the budget rechecks it stays in the owner's next actions.
-    refute waits?.(%{"outcome" => "deferred", "next_at" => clock, "rechecks" => cap})
+    # Legacy budget-deferred rows within 24h of changed_at still wake at next_at without a recheck cap.
+    Repo.update_all(from(i in MemberSourceItem, where: i.id == ^item.id),
+      set: [changed_at: DateTime.from_unix!(clock, :millisecond)]
+    )
+
+    refute waits?.(%{
+             "outcome" => "deferred",
+             "reason" => "notification_budget",
+             "next_at" => clock + 60_000,
+             "rechecks" => 4
+           })
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, clock) == clock + 60_000
+
+    assert waits?.(%{
+             "outcome" => "deferred",
+             "reason" => "notification_budget",
+             "next_at" => clock,
+             "rechecks" => 4
+           })
+
+    assert MemberSourceItems.ready_followup_pending?(profile.id)
+    assert [%MemberSourceItem{id: id}] = MemberSourceItems.pending(profile.id, 24)
+    assert id == item.id
 
     # Its own due time still wakes it, also when the judgment kept it quiet.
     assert waits?.(%{
              "outcome" => "deferred",
-             "next_at" => clock,
-             "rechecks" => cap,
+             "next_at" => clock + 60_000,
              "due_at" => clock
            })
 
@@ -1041,7 +1063,6 @@ defmodule Comma.MemberSourceItemsTest do
     start = ~U[2026-11-20 02:00:00.000000Z]
     at = DateTime.add(start, 50 * 3_600)
     clock = SystemsClock.system_time(:millisecond)
-    cap = MemberSourceItems.rechecks()
     recent = DateTime.add(at, -3_600)
     stale = DateTime.add(at, -49 * 3_600)
 
@@ -1051,15 +1072,19 @@ defmodule Comma.MemberSourceItemsTest do
       # Off-window retries whose recovery window has closed.
       {"retry-exhausted", %{"outcome" => "retry", "attempts" => 0, "failures" => 3}, recent},
       {"retry-stale", %{"outcome" => "retry", "attempts" => 0, "failures" => 1}, stale},
-      # A deferred matter after its last recheck, with no due time.
-      {"deferred-spent", %{"outcome" => "deferred", "next_at" => clock, "rechecks" => cap},
-       recent},
+      # A legacy budget-deferred matter with rechecks=4 and next_at still wakes and stays protected.
+      {"deferred-legacy-rechecks",
+       %{
+         "outcome" => "deferred",
+         "reason" => "notification_budget",
+         "next_at" => clock,
+         "rechecks" => 4
+       }, recent},
       # Items a later check can still wake.
       {"retry-live", %{"outcome" => "retry", "attempts" => 0, "failures" => 1}, recent},
       {"quiet-due", %{"outcome" => "quiet", "due_at" => clock + 3_600_000}, recent},
       {"deferred-due",
-       %{"outcome" => "deferred", "next_at" => clock, "rechecks" => cap, "due_at" => clock},
-       recent}
+       %{"outcome" => "deferred", "next_at" => clock, "rechecks" => 4, "due_at" => clock}, recent}
     ])
 
     {:ok, %{new: 1}} = collect(profile, "ca-gh", "github", [run("new")], nil, at)
@@ -1067,7 +1092,7 @@ defmodule Comma.MemberSourceItemsTest do
     assert source_count(profile, "ca-gh") == 400
 
     assert kept_special_keys(profile, "ca-gh") ==
-             ~w(deferred-due new quiet-due retry-live)
+             ~w(deferred-due deferred-legacy-rechecks new quiet-due retry-live)
 
     # A non-truncated mailbox read reflects the live inbox, so an off-window
     # mail retry has no recovery window to keep. A truncated read keeps it.
@@ -1881,17 +1906,15 @@ defmodule Comma.MemberSourceItemsTest do
     assert closed.corrected_at != nil
   end
 
-  test "redefer_if_unchanged/3 and clear_due_by_url/3 atomically preserve unrelated keys and never resurrect resolved rows" do
+  test "clear_due_by_url/3 atomically resolves deferred rows while preserving prep_* metadata" do
     SystemsClock.manual()
     on_exit(fn -> SystemsClock.reset() end)
 
     {profile, _workspace} = profile_fixture!()
     t0 = SystemsClock.utc_now()
-    t0_ms = DateTime.to_unix(t0, :millisecond)
 
     source_id = "src-atomic"
     url_a = "https://mail.google.com/mail/u/0/#inbox/atomic-a"
-    url_b = "https://mail.google.com/mail/u/0/#inbox/atomic-b"
 
     {:ok, _} =
       collect(
@@ -1912,96 +1935,32 @@ defmodule Comma.MemberSourceItemsTest do
         profile,
         source_id,
         "gmail",
-        [
-          mail("atomic-a", "Matter A") |> Map.put("url", url_a),
-          mail("atomic-b", "Matter B") |> Map.put("url", url_b)
-        ],
+        [mail("atomic-a", "Matter A") |> Map.put("url", url_a)],
         %{},
         t1
       )
 
-    rows =
-      MemberSourceItems.pending(profile.id, 10)
-      |> Map.new(&{&1.item_key, &1})
-
-    row_a = rows["atomic-a"]
-    row_b = rows["atomic-b"]
+    [row_a] = MemberSourceItems.pending(profile.id, 10)
 
     :ok =
       MemberSourceItems.settle([row_a], %{
         "outcome" => "deferred",
-        "reason" => "notification_budget",
+        "reason" => "quiet_hours",
         "pool" => "ordinary",
         "at" => t1_ms,
         "next_at" => t1_ms + 60_000,
         "due_at" => t1_ms + 3_600_000,
-        "rechecks" => 1,
         "assessment" => %{"role" => "act", "cost" => "slip"}
       })
 
     :ok = MemberSourceItems.merge_attention(row_a, %{"prep_start_ms" => t1_ms + 1_800_000})
 
-    :ok =
-      MemberSourceItems.settle([row_b], %{
-        "outcome" => "deferred",
-        "reason" => "notification_budget",
-        "pool" => "ordinary",
-        "at" => t1_ms,
-        "next_at" => t1_ms + 60_000,
-        "rechecks" => 1
-      })
-
-    stale_a = Repo.get!(MemberSourceItem, row_a.id)
-    stale_b = Repo.get!(MemberSourceItem, row_b.id)
-
-    # Atomic redefer preserves prep_start_ms, due_at, rechecks, and assessment.
-    :ok =
-      MemberSourceItems.redefer_if_unchanged(stale_a, t1_ms, %{
-        "at" => t1_ms + 120_000,
-        "reason" => "screen_cap",
-        "pool" => "ordinary",
-        "next_at" => t1_ms + 180_000
-      })
-
-    after_redefer = Repo.get!(MemberSourceItem, row_a.id)
-    assert after_redefer.attention["outcome"] == "deferred"
-    assert after_redefer.attention["reason"] == "screen_cap"
-    assert after_redefer.attention["next_at"] == t1_ms + 180_000
-    assert after_redefer.attention["prep_start_ms"] == t1_ms + 1_800_000
-    assert after_redefer.attention["due_at"] == t1_ms + 3_600_000
-    assert after_redefer.attention["rechecks"] == 1
-    assert after_redefer.attention["assessment"] == %{"role" => "act", "cost" => "slip"}
-
-    # Stale expected_at is ignored without overwriting newer scheduling state.
-    :ok =
-      MemberSourceItems.redefer_if_unchanged(stale_a, t0_ms, %{
-        "at" => t1_ms + 240_000,
-        "reason" => "notification_budget",
-        "next_at" => t1_ms + 300_000
-      })
-
-    assert Repo.get!(MemberSourceItem, row_a.id).attention["next_at"] == t1_ms + 180_000
-
-    # Concurrent clear_due_by_url atomically resolves row_a while keeping prep_start_ms,
-    # and a late redefer_if_unchanged from a stale snapshot cannot resurrect row_b.
     assert 1 == MemberSourceItems.clear_due_by_url(profile.id, url_a, DateTime.add(t1, 180))
     resolved_a = Repo.get!(MemberSourceItem, row_a.id)
     assert resolved_a.attention["outcome"] == "resolved"
     refute Map.has_key?(resolved_a.attention, "due_at")
     refute Map.has_key?(resolved_a.attention, "next_at")
     assert resolved_a.attention["prep_start_ms"] == t1_ms + 1_800_000
-
-    assert 1 == MemberSourceItems.clear_due_by_url(profile.id, url_b, DateTime.add(t1, 180))
-
-    :ok =
-      MemberSourceItems.redefer_if_unchanged(stale_b, t1_ms, %{
-        "at" => t1_ms + 200_000,
-        "reason" => "notification_budget",
-        "pool" => "ordinary",
-        "next_at" => t1_ms + 260_000
-      })
-
-    assert Repo.get!(MemberSourceItem, row_b.id).attention["outcome"] == "resolved"
   end
 
   test "ready_followup_pending?/1 includes unscreened items and due deferred wakeups while excluding retry items" do
@@ -2068,5 +2027,1525 @@ defmodule Comma.MemberSourceItemsTest do
 
     SystemsClock.advance(60_000)
     assert MemberSourceItems.ready_followup_pending?(profile.id)
+  end
+
+  test "settle_if_pending/2 updates pending items while preserving prep_* and never overwrites terminal outcomes" do
+    {profile, _workspace} = profile_fixture!()
+    t0 = SystemsClock.utc_now()
+    t0_ms = DateTime.to_unix(t0, :millisecond)
+    source_id = "src-settle-if-pending"
+
+    {:ok, _} = collect(profile, source_id, "gmail", [mail("base-sip", "Base")], %{}, t0)
+
+    {:ok, _} =
+      collect(
+        profile,
+        source_id,
+        "gmail",
+        [mail("sip-1", "Alert 1"), mail("sip-2", "Alert 2")],
+        %{},
+        DateTime.add(t0, 60)
+      )
+
+    [item1, item2] =
+      from(i in items(profile.id),
+        where: i.item_key in ["sip-1", "sip-2"],
+        order_by: [asc: i.item_key]
+      )
+      |> Repo.all()
+
+    :ok = MemberSourceItems.merge_attention(item1, %{"prep_start_ms" => t0_ms + 1_800_000})
+
+    assert 1 ==
+             MemberSourceItems.settle_if_pending([item1], %{
+               "outcome" => "deferred",
+               "at" => t0_ms + 1_000,
+               "reason" => "quiet_hours",
+               "next_at" => t0_ms + 60_000
+             })
+
+    deferred = Repo.get!(MemberSourceItem, item1.id)
+    assert deferred.attention["outcome"] == "deferred"
+    assert deferred.attention["prep_start_ms"] == t0_ms + 1_800_000
+
+    # A second deferral updates an existing deferred item.
+    assert 1 ==
+             MemberSourceItems.settle_if_pending([item1], %{
+               "outcome" => "deferred",
+               "at" => t0_ms + 2_000,
+               "reason" => "in_meeting",
+               "next_at" => t0_ms + 120_000
+             })
+
+    assert Repo.get!(MemberSourceItem, item1.id).attention["next_at"] == t0_ms + 120_000
+
+    # Terminal outcomes are never overwritten back to deferred.
+    for terminal <- ~w(routed routed_earlier resolved dismissed duplicate off) do
+      :ok = MemberSourceItems.settle([item2], %{"outcome" => terminal, "at" => t0_ms + 3_000})
+
+      assert 0 ==
+               MemberSourceItems.settle_if_pending([item2], %{
+                 "outcome" => "deferred",
+                 "at" => t0_ms + 4_000,
+                 "reason" => "quiet_hours"
+               })
+
+      assert Repo.get!(MemberSourceItem, item2.id).attention["outcome"] == terminal
+    end
+
+    # Fingerprint mismatch also refuses stale settlement (0 rows updated).
+    stale_item1 = %{item1 | fingerprint: "stale-fingerprint"}
+
+    assert 0 ==
+             MemberSourceItems.settle_if_pending([stale_item1], %{
+               "outcome" => "deferred",
+               "at" => t0_ms + 5_000,
+               "next_at" => t0_ms + 999_000
+             })
+
+    assert Repo.get!(MemberSourceItem, item1.id).attention["next_at"] == t0_ms + 120_000
+
+    # Concurrent clear_due_by_url marks item1 resolved; a late settle_if_pending updates 0 rows.
+    :ok =
+      MemberSourceItems.settle([item1], %{
+        "outcome" => "quiet",
+        "at" => t0_ms + 5_500,
+        "due_at" => t0_ms + 3_600_000
+      })
+
+    assert 1 ==
+             MemberSourceItems.clear_due_by_url(
+               profile.id,
+               item1.url,
+               DateTime.from_unix!(t0_ms + 6_000, :millisecond)
+             )
+
+    assert 0 ==
+             MemberSourceItems.settle_if_pending([item1], %{
+               "outcome" => "retry",
+               "at" => t0_ms + 7_000,
+               "attempts" => 1
+             })
+
+    assert Repo.get!(MemberSourceItem, item1.id).attention["outcome"] == "resolved"
+  end
+
+  test "stale (>24h) legacy budget-deferred rows expire for in-current wakeup, off-window wakeup, and retention while preserving fresh, non-budget, and due_at rows" do
+    {profile, _workspace} = profile_fixture!()
+    hour_s = 3_600
+    hour_ms = hour_s * 1_000
+    now_dt = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now_dt, :millisecond)
+    t0 = DateTime.add(now_dt, -25 * hour_s, :second)
+
+    slack = fn key, text ->
+      mail(key, text)
+      |> Map.put("toolkit", "slack")
+      |> Map.put("app", "Slack")
+      |> Map.put("url", "https://acme.slack.com/archives/C1/p" <> key)
+    end
+
+    assert {:ok, _} = record(profile, %{"ca-s" => []}, ["ca-s"], t0)
+
+    legacy_reasons = ~w(
+      notification_budget
+      handoff_budget
+      budgets
+      prep_budget
+      screen_cap
+      daily_cap
+      spacing
+    )
+
+    stale_legacy_items =
+      for r <- legacy_reasons, do: slack.("stale-#{r}", "Old #{r} message")
+
+    stale_with_due = slack.("stale-legacy-due", "Old budget row with real deadline")
+    stale_quiet_hours = slack.("stale-quiet-hours", "Quiet hours deferral")
+    stale_in_meeting = slack.("stale-in-meeting", "Meeting deferral")
+    stale_waiting = slack.("stale-waiting", "Waiting item")
+    stale_off_window = slack.("stale-off-window", "Off-window legacy row")
+    fresh_legacy = slack.("fresh-legacy", "Fresh budget row")
+
+    all_stale =
+      stale_legacy_items ++
+        [stale_with_due, stale_quiet_hours, stale_in_meeting, stale_waiting, stale_off_window]
+
+    assert {:ok, _} = record(profile, %{"ca-s" => all_stale}, ["ca-s"], t0)
+
+    # Record fresh_legacy 2 hours after t0 (23h before now_dt) while stale items remain 25h old.
+    # Freeze collected_at at t_fresh so stale_off_window still satisfies
+    # `changed_at >= collected_at - 24h` yet violates `changed_at >= now - 24h`.
+    t_fresh = DateTime.add(t0, 2 * hour_s, :second)
+
+    kept_current =
+      stale_legacy_items ++
+        [stale_with_due, stale_quiet_hours, stale_in_meeting, stale_waiting, fresh_legacy]
+
+    assert {:ok, _} = record(profile, %{"ca-s" => kept_current}, ["ca-s"], t_fresh)
+
+    future_next = now_ms + 60_000
+
+    by_key = fn key ->
+      Repo.one!(from(i in items(profile.id), where: i.item_key == ^key))
+    end
+
+    for r <- legacy_reasons do
+      :ok =
+        MemberSourceItems.settle([by_key.("stale-#{r}")], %{
+          "outcome" => "deferred",
+          "reason" => r,
+          "pool" => "ordinary",
+          "next_at" => future_next
+        })
+    end
+
+    :ok =
+      MemberSourceItems.settle([by_key.("stale-off-window")], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "next_at" => now_ms - 1_000
+      })
+
+    # Stale legacy budget rows (both in-current future next_at and off-window past next_at)
+    # neither appear as pending nor schedule a wakeup (even after crossing future_next).
+    :ok = MemberSourceItems.settle([by_key.("fresh-legacy")], %{"outcome" => "quiet"})
+    :ok = MemberSourceItems.settle([by_key.("stale-legacy-due")], %{"outcome" => "quiet"})
+    :ok = MemberSourceItems.settle([by_key.("stale-quiet-hours")], %{"outcome" => "quiet"})
+    :ok = MemberSourceItems.settle([by_key.("stale-in-meeting")], %{"outcome" => "quiet"})
+    :ok = MemberSourceItems.settle([by_key.("stale-waiting")], %{"outcome" => "quiet"})
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms) == nil
+    assert MemberSourceItems.pending(profile.id, 50) == []
+
+    # Fresh legacy row (23h old, next_at in 60s -> 23h01m old at wakeup) DOES schedule wakeup.
+    :ok =
+      MemberSourceItems.settle([by_key.("fresh-legacy")], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "next_at" => future_next
+      })
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms) == future_next
+
+    # Fresh legacy row whose future next_at lands at >24h after changed_at (e.g. +2h -> 25h old)
+    # does NOT schedule a doomed wakeup.
+    :ok =
+      MemberSourceItems.settle([by_key.("fresh-legacy")], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "next_at" => now_ms + 2 * hour_ms
+      })
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms) == nil
+
+    # Set due next_at on every row: stale legacy budget rows (without due_at) stay excluded,
+    # while fresh legacy, stale legacy with due_at, non-budget deferrals, and waiting rows wake.
+    due_now = now_ms - 1_000
+
+    for r <- legacy_reasons do
+      :ok =
+        MemberSourceItems.settle([by_key.("stale-#{r}")], %{
+          "outcome" => "deferred",
+          "reason" => r,
+          "pool" => "ordinary",
+          "next_at" => due_now
+        })
+    end
+
+    :ok =
+      MemberSourceItems.settle([by_key.("fresh-legacy")], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "next_at" => due_now
+      })
+
+    :ok =
+      MemberSourceItems.settle([by_key.("stale-legacy-due")], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "next_at" => due_now,
+        "due_at" => due_now
+      })
+
+    :ok =
+      MemberSourceItems.settle([by_key.("stale-quiet-hours")], %{
+        "outcome" => "deferred",
+        "reason" => "quiet_hours",
+        "pool" => "ordinary",
+        "next_at" => due_now
+      })
+
+    :ok =
+      MemberSourceItems.settle([by_key.("stale-in-meeting")], %{
+        "outcome" => "deferred",
+        "reason" => "in_meeting",
+        "pool" => "ordinary",
+        "next_at" => due_now
+      })
+
+    :ok =
+      MemberSourceItems.settle([by_key.("stale-waiting")], %{
+        "outcome" => "waiting",
+        "next_at" => due_now
+      })
+
+    pending_keys =
+      profile.id
+      |> MemberSourceItems.pending(50)
+      |> Enum.map(& &1.item_key)
+      |> Enum.sort()
+
+    assert pending_keys == [
+             "fresh-legacy",
+             "stale-in-meeting",
+             "stale-legacy-due",
+             "stale-quiet-hours",
+             "stale-waiting"
+           ]
+
+    # A new content change on a stale legacy row resets attention & changed_at, making it pending again.
+    updated_item = slack.("stale-notification_budget", "Brand new reply on old thread")
+    t_upd = SystemsClock.utc_now()
+
+    assert {:ok, %{changed: 1}} =
+             record(
+               profile,
+               %{"ca-s" => [updated_item | kept_current -- [hd(stale_legacy_items)]]},
+               ["ca-s"],
+               t_upd
+             )
+
+    pending_after_change =
+      profile.id
+      |> MemberSourceItems.pending(50)
+      |> Enum.map(& &1.item_key)
+
+    assert "stale-notification_budget" in pending_after_change
+
+    # Retention ordering: under the 400-item per-source cap, stale legacy budget rows (no due_at)
+    # no longer hold priority 2 and are evicted ahead of 402 newer unjudged rows, while stale-legacy-due stays.
+    {cap_profile, _} = profile_fixture!()
+    cap_t0 = DateTime.add(t_upd, -30 * hour_s, :second)
+    assert {:ok, _} = record(cap_profile, %{"ca-cap" => []}, ["ca-cap"], cap_t0)
+    old_budget = mail("cap-old-budget", "Old budget item")
+    old_budget_due = mail("cap-old-budget-due", "Old budget item with due")
+
+    assert {:ok, _} =
+             record(cap_profile, %{"ca-cap" => [old_budget, old_budget_due]}, ["ca-cap"], cap_t0)
+
+    [r1, r2] =
+      Enum.map(["cap-old-budget", "cap-old-budget-due"], fn k ->
+        Repo.one!(from(i in items(cap_profile.id), where: i.item_key == ^k))
+      end)
+
+    :ok =
+      MemberSourceItems.settle([r1], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "next_at" => DateTime.to_unix(t_upd, :millisecond) + 60_000
+      })
+
+    :ok =
+      MemberSourceItems.settle([r2], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "next_at" => DateTime.to_unix(t_upd, :millisecond) + 60_000,
+        "due_at" => DateTime.to_unix(t_upd, :millisecond) + 60_000
+      })
+
+    fillers = for idx <- 1..402, do: mail("cap-fill-#{idx}", "Filler #{idx}")
+
+    assert {:ok, _} =
+             record(
+               cap_profile,
+               %{"ca-cap" => Enum.take(fillers, 200)},
+               ["ca-cap"],
+               DateTime.add(t_upd, 1, :second)
+             )
+
+    assert {:ok, _} =
+             record(
+               cap_profile,
+               %{"ca-cap" => Enum.drop(fillers, 200)},
+               ["ca-cap"],
+               DateTime.add(t_upd, 2, :second)
+             )
+
+    remaining = Repo.all(from(i in items(cap_profile.id), select: i.item_key))
+    refute "cap-old-budget" in remaining
+    assert "cap-old-budget-due" in remaining
+
+    # Within history tier 0, a stale (>24h) legacy budget row still returned on the current page
+    # whose last_seen_at fell within the 6h touch throttle stays ahead of newer off-page quiet
+    # history across two consecutive scrapes so it is not evicted and re-inserted as fresh.
+    {page_profile, _} = profile_fixture!()
+    page_now = DateTime.add(t_upd, 10, :second)
+    page_old_changed = DateTime.add(page_now, -25 * hour_s, :second)
+    assert {:ok, _} = record(page_profile, %{"ca-p" => []}, ["ca-p"], page_old_changed)
+
+    in_page_old = mail("in-page-old-budget", "Still on page old budget")
+    assert {:ok, _} = record(page_profile, %{"ca-p" => [in_page_old]}, ["ca-p"], page_old_changed)
+
+    in_page_row =
+      Repo.one!(from(i in items(page_profile.id), where: i.item_key == "in-page-old-budget"))
+
+    :ok =
+      MemberSourceItems.settle([in_page_row], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "next_at" => DateTime.to_unix(page_now, :millisecond) + 60_000
+      })
+
+    # Seed 399 off-page quiet history rows with last_seen_at 30m ago, while in_page_old was
+    # last seen 1h ago (inside the 6h touch throttle so unchanged recording does not bump it).
+    quiet_t = DateTime.add(page_now, -1_800, :second)
+    quiet_items = for idx <- 1..399, do: mail("quiet-hist-#{idx}", "Quiet #{idx}")
+    assert {:ok, _} = record(page_profile, %{"ca-p" => quiet_items}, ["ca-p"], quiet_t)
+
+    quiet_rows =
+      Repo.all(from(i in items(page_profile.id), where: like(i.item_key, "quiet-hist-%")))
+
+    :ok = MemberSourceItems.settle(quiet_rows, %{"outcome" => "quiet"})
+
+    Repo.update_all(from(i in MemberSourceItem, where: i.id == ^in_page_row.id),
+      set: [last_seen_at: DateTime.add(page_now, -3_600, :second)]
+    )
+
+    new_arrival = mail("page-new-arrival", "Brand new item")
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             record(page_profile, %{"ca-p" => [in_page_old, new_arrival]}, ["ca-p"], page_now)
+
+    kept_keys_1 = Repo.all(from(i in items(page_profile.id), select: i.item_key))
+    assert "in-page-old-budget" in kept_keys_1
+    assert length(kept_keys_1) == 400
+
+    assert {:ok, %{new: 0, changed: 0}} =
+             record(
+               page_profile,
+               %{"ca-p" => [in_page_old, new_arrival]},
+               ["ca-p"],
+               DateTime.add(page_now, 60, :second)
+             )
+
+    refute "in-page-old-budget" in Enum.map(
+             MemberSourceItems.pending(page_profile.id, 50),
+             & &1.item_key
+           )
+  end
+
+  test "lane_baselines timestamps suppress historical expanded mail items across truncation and reset on re-baseline" do
+    {profile, _} = profile_fixture!()
+    t0 = ~U[2026-12-15 08:00:00.000000Z]
+    t1 = ~U[2026-12-15 09:00:00.000000Z]
+    t2 = ~U[2026-12-15 09:15:00.000000Z]
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(
+      sources: [
+        %{"connectionId" => "ca-out", "enabled" => true},
+        %{"connectionId" => "ca-slack", "enabled" => true}
+      ]
+    )
+    |> Repo.update!()
+
+    out_item = fn key, rel, ts, opts ->
+      %{
+        "item_key" => key,
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "url" => "https://outlook.office.com/mail/#{key}",
+        "title" => "Subject #{key}",
+        "excerpt" => "Body #{key}",
+        "relationship" => rel,
+        "facts" => if(ts, do: %{"messageTimestamp" => ts}, else: %{}),
+        "provider_ids" => %{
+          "messageId" => Keyword.get(opts, :msg_id, key),
+          "threadId" => Keyword.get(opts, :thread_id, "t-#{key}")
+        }
+      }
+    end
+
+    rec = fn items, lanes, at ->
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-out" => %{
+              "toolkit" => "outlook",
+              "app" => "Outlook",
+              "items" => items,
+              "lanes" => lanes
+            }
+          }
+        },
+        ["ca-out", "ca-slack"],
+        at
+      )
+    end
+
+    # Baseline both sources before expanded lanes are enabled.
+    assert {:ok, %{new: 0, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "ca-out" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "items" => [
+                       out_item.(
+                         "in-1",
+                         "your_recent_inbox_and_upcoming_events",
+                         "2026-12-15T07:00:00Z",
+                         []
+                       )
+                     ]
+                   },
+                   "ca-slack" => %{
+                     "toolkit" => "slack",
+                     "app" => "Slack",
+                     "items" => []
+                   }
+                 }
+               },
+               ["ca-out", "ca-slack"],
+               t0
+             )
+
+    # First run with expanded lane enabled: existing folder item (even timestamped at t1) is baselined.
+    old_seen = out_item.("f-old-1", "in_your_mail_folder", "2026-12-15T09:00:00Z", [])
+    unreported = out_item.("r-unrep", "replied_in_your_thread", "2026-12-15T09:00:00Z", [])
+    assert {:ok, %{new: 0, changed: 0}} = rec.([old_seen, unreported], ["outlook_folders"], t1)
+    refute MemberSourceItems.pending?(profile.id)
+
+    state =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    assert Map.has_key?(state.lane_baselines, "outlook_folders")
+    refute Map.has_key?(state.lane_baselines, "outlook_sent_replies")
+
+    # Second run: a previously truncated older item (< t1) and an undated item remain baselined,
+    # while a genuinely new item (>= t1) becomes pending.
+    old_late = out_item.("f-old-2", "in_your_mail_folder", "2026-12-15T08:30:00Z", [])
+    undated = out_item.("f-nodate", "in_your_mail_folder", nil, [])
+    fresh = out_item.("f-new", "in_your_mail_folder", "2026-12-15T09:05:00Z", [])
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             rec.([old_seen, old_late, undated, fresh], ["outlook_folders"], t2)
+
+    assert Enum.map(MemberSourceItems.pending(profile.id, 10), & &1.item_key) == ["f-new"]
+
+    # Slack replied_in_your_thread is unaffected by mail lane_baselines.
+    slack_reply = %{
+      "item_key" => "sl-1",
+      "toolkit" => "slack",
+      "app" => "Slack",
+      "url" => "https://team.slack.com/archives/C1/p1",
+      "title" => "Reply",
+      "excerpt" => "Reply",
+      "relationship" => "replied_in_your_thread",
+      "facts" => %{"ts" => "1797325500.000100"},
+      "provider_ids" => %{}
+    }
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "ca-slack" => %{
+                     "toolkit" => "slack",
+                     "app" => "Slack",
+                     "items" => [slack_reply]
+                   }
+                 }
+               },
+               ["ca-out", "ca-slack"],
+               t2
+             )
+
+    # Re-baseline after >5 days resets lane_baselines and baselines everything cleanly.
+    t_gap = DateTime.add(t2, 6 * 86_400, :second)
+    assert {:ok, %{new: 0, changed: 0}} = rec.([], ["outlook_sent_replies"], t_gap)
+
+    state_gap =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    assert Map.keys(state_gap.lane_baselines) == ["outlook_sent_replies"]
+  end
+
+  test "pool-level mail identity dedup suppresses moves while preserving junk upgrades, unjudged moves, and relationship-only rebases" do
+    {profile, _} = profile_fixture!()
+    t0 = ~U[2026-12-15 08:00:00.000000Z]
+    t1 = ~U[2026-12-15 08:15:00.000000Z]
+    t2 = ~U[2026-12-15 08:30:00.000000Z]
+    t3 = ~U[2026-12-15 08:45:00.000000Z]
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(
+      sources: [
+        %{"connectionId" => "ca-out", "enabled" => true},
+        %{"connectionId" => "ca-gm", "enabled" => true}
+      ]
+    )
+    |> Repo.update!()
+
+    rec = fn sid, tk, items, lanes, at ->
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{sid => %{"toolkit" => tk, "app" => tk, "items" => items, "lanes" => lanes}}
+        },
+        ["ca-out", "ca-gm"],
+        at
+      )
+    end
+
+    assert {:ok, _} = rec.("ca-out", "outlook", [], ~w(outlook_folders outlook_sent_replies), t0)
+    assert {:ok, _} = rec.("ca-gm", "gmail", [], ~w(gmail_sent_replies), t0)
+
+    inbox_msg = %{
+      "item_key" => "out-inbox-1",
+      "toolkit" => "outlook",
+      "url" => "https://outlook.office.com/mail/1",
+      "title" => "Ticket",
+      "excerpt" => "Reply",
+      "relationship" => "your_recent_inbox_and_upcoming_events",
+      "facts" => %{"messageTimestamp" => "2026-12-15T08:05:00Z"},
+      "provider_ids" => %{"messageId" => "m1", "threadId" => "conv-1"}
+    }
+
+    junk_msg = %{
+      "item_key" => "out-junk-1",
+      "toolkit" => "outlook",
+      "url" => "https://outlook.office.com/mail/j1",
+      "title" => "Bug",
+      "excerpt" => "Crash",
+      "relationship" => "in_your_junk_folder",
+      "facts" => %{"messageTimestamp" => "2026-12-15T08:06:00Z"},
+      "provider_ids" => %{"messageId" => "mj1", "threadId" => "conv-j"}
+    }
+
+    unjudged_msg = %{
+      "item_key" => "out-unj-1",
+      "toolkit" => "outlook",
+      "url" => "https://outlook.office.com/mail/u1",
+      "title" => "Pending",
+      "excerpt" => "Hi",
+      "relationship" => "your_recent_inbox_and_upcoming_events",
+      "facts" => %{"messageTimestamp" => "2026-12-15T08:07:00Z"},
+      "provider_ids" => %{"messageId" => "mu1", "threadId" => "conv-u"}
+    }
+
+    assert {:ok, %{new: 3, changed: 0}} =
+             rec.("ca-out", "outlook", [inbox_msg, junk_msg, unjudged_msg], [], t1)
+
+    row_in = Repo.one!(from(i in items(profile.id), where: i.item_key == "out-inbox-1"))
+    row_junk = Repo.one!(from(i in items(profile.id), where: i.item_key == "out-junk-1"))
+
+    :ok =
+      MemberSourceItems.settle([row_in], %{
+        "outcome" => "resolved",
+        "due_at" => DateTime.to_unix(t3, :millisecond) + 60_000,
+        "next_at" => DateTime.to_unix(t3, :millisecond) + 60_000
+      })
+
+    :ok = MemberSourceItems.settle([row_junk], %{"outcome" => "quiet"})
+
+    # Move all three to new URLs/IDs with same (threadId, messageTimestamp) (incl. timezone offset).
+    moved_in = %{
+      inbox_msg
+      | "item_key" => "out-news-1",
+        "url" => "https://outlook.office.com/mail/1-moved",
+        "relationship" => "in_your_mail_folder",
+        "facts" => %{"messageTimestamp" => "2026-12-15T16:05:00+08:00"},
+        "provider_ids" => %{"messageId" => "m1-moved", "threadId" => "conv-1"}
+    }
+
+    promoted_junk = %{
+      junk_msg
+      | "item_key" => "out-news-j1",
+        "url" => "https://outlook.office.com/mail/j1-moved",
+        "relationship" => "in_your_mail_folder",
+        "provider_ids" => %{"messageId" => "mj1-moved", "threadId" => "conv-j"}
+    }
+
+    moved_unjudged = %{
+      unjudged_msg
+      | "item_key" => "out-news-u1",
+        "url" => "https://outlook.office.com/mail/u1-moved",
+        "relationship" => "in_your_mail_folder",
+        "provider_ids" => %{"messageId" => "mu1-moved", "threadId" => "conv-u"}
+    }
+
+    # moved_in relocates in place (same id, resolved outcome without due_at/next_at);
+    # promoted_junk (trust upgrade) and moved_unjudged (still pending) stay pending.
+    assert {:ok, %{new: 2, changed: 0}} =
+             rec.("ca-out", "outlook", [moved_in, promoted_junk, moved_unjudged], [], t2)
+
+    assert is_nil(Repo.get_by(MemberSourceItem, profile_id: profile.id, item_key: "out-inbox-1"))
+    moved_row = Repo.one!(from(i in items(profile.id), where: i.item_key == "out-news-1"))
+    assert moved_row.id == row_in.id
+    assert moved_row.attention == %{"outcome" => "resolved"}
+    assert moved_row.provider_ids["_prior_urls"] == [inbox_msg["url"]]
+
+    assert Enum.sort(Enum.map(MemberSourceItems.pending(profile.id, 10), & &1.item_key)) ==
+             ["out-news-j1", "out-news-u1"]
+
+    # Relationship-only transition between trusted mail relations rebases in place without clearing attention.
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "out-news-j1")],
+        %{"outcome" => "quiet"}
+      )
+
+    rel_changed = %{promoted_junk | "relationship" => "replied_in_your_thread"}
+    assert {:ok, %{new: 0, changed: 0}} = rec.("ca-out", "outlook", [rel_changed], [], t3)
+    rebased_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "out-news-j1")
+    assert rebased_row.relationship == "replied_in_your_thread"
+    assert rebased_row.attention == %{"outcome" => "quiet"}
+
+    # Gmail relabel (#inbox -> #all) deduplicates by provider_ids.messageId.
+    gm_in = %{
+      "item_key" => "gm-in-1",
+      "toolkit" => "gmail",
+      "url" => "https://mail.google.com/mail/?authuser=me#inbox/gm1",
+      "title" => "Hello",
+      "excerpt" => "Hi",
+      "relationship" => "awaiting_your_reply",
+      "facts" => %{"messageTimestamp" => "2026-12-15T08:10:00Z"},
+      "provider_ids" => %{"messageId" => "gm1", "threadId" => "gt1"}
+    }
+
+    assert {:ok, %{new: 1, changed: 0}} = rec.("ca-gm", "gmail", [gm_in], [], t1)
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "gm-in-1")],
+        %{"outcome" => "dismissed"}
+      )
+
+    gm_all = %{
+      gm_in
+      | "item_key" => "gm-all-1",
+        "url" => "https://mail.google.com/mail/?authuser=me#all/gm1",
+        "relationship" => "replied_in_your_thread"
+    }
+
+    gm_old = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "gm-in-1")
+
+    assert {:ok, %{new: 0, changed: 0}} = rec.("ca-gm", "gmail", [gm_all], [], t2)
+    assert is_nil(Repo.get_by(MemberSourceItem, profile_id: profile.id, item_key: "gm-in-1"))
+    gm_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "gm-all-1")
+    assert gm_row.id == gm_old.id
+    assert gm_row.attention == %{"outcome" => "dismissed"}
+    assert gm_row.provider_ids["_prior_urls"] == [gm_in["url"]]
+  end
+
+  test "move migration preserves retry and scheduled wakeups, bypasses lane_baselines for confirmed moves, rejects collisions, and stamps collected_at" do
+    {profile, _} = profile_fixture!()
+    t0 = ~U[2026-12-15 08:00:00.000000Z]
+    t1 = ~U[2026-12-15 09:00:00.000000Z]
+    t2 = ~U[2026-12-15 10:00:05.000000Z]
+    read_t2_ms = DateTime.to_unix(~U[2026-12-15 10:00:00.000000Z], :millisecond)
+    t3 = ~U[2026-12-15 10:15:00.000000Z]
+    clock_ms = SystemsClock.system_time(:millisecond)
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "ca-out", "enabled" => true}])
+    |> Repo.update!()
+
+    rec = fn items, lanes, at, collected_ms ->
+      source =
+        %{
+          "toolkit" => "outlook",
+          "app" => "Outlook",
+          "items" => items,
+          "lanes" => lanes
+        }
+        |> then(&if(collected_ms, do: Map.put(&1, "collected_at", collected_ms), else: &1))
+
+      MemberSourceItems.record(profile.id, %{collected: %{"ca-out" => source}}, ["ca-out"], at)
+    end
+
+    make = fn key, rel, ts, opts ->
+      %{
+        "item_key" => key,
+        "toolkit" => "outlook",
+        "url" => "https://outlook.office.com/mail/#{key}",
+        "title" => Keyword.get(opts, :title, "Title #{key}"),
+        "excerpt" => "Excerpt",
+        "context" => %{"text" => Keyword.get(opts, :body, "Body #{key}")},
+        "relationship" => rel,
+        "facts" => %{"messageTimestamp" => ts, "sender" => Keyword.get(opts, :sender, "a@x.test")},
+        "provider_ids" => %{
+          "messageId" => Keyword.get(opts, :msg_id, key),
+          "threadId" => Keyword.get(opts, :thread, "th-#{key}")
+        }
+      }
+    end
+
+    assert {:ok, _} = rec.([], [], t0, nil)
+
+    # Seed pre-lane-stamp items: deferred (next_at only), deferred (due_at), retry, junk, unjudged, and resolved collision A.
+    def_next =
+      make.("dn-1", "your_recent_inbox_and_upcoming_events", "2026-12-15T08:10:00Z",
+        title: "DN",
+        body: "DN body"
+      )
+
+    def_due =
+      make.("dd-1", "your_recent_inbox_and_upcoming_events", "2026-12-15T08:11:00Z",
+        title: "DD",
+        body: "DD body"
+      )
+
+    ret =
+      make.("rt-1", "your_recent_inbox_and_upcoming_events", "2026-12-15T08:12:00Z",
+        title: "RT",
+        body: "RT body"
+      )
+
+    junk =
+      make.("jk-1", "in_your_junk_folder", "2026-12-15T08:13:00Z", title: "JK", body: "JK body")
+
+    unj =
+      make.("uj-1", "your_recent_inbox_and_upcoming_events", "2026-12-15T08:14:00Z",
+        title: "UJ",
+        body: "UJ body"
+      )
+
+    col_a =
+      make.("ca-1", "your_recent_inbox_and_upcoming_events", "2026-12-15T08:20:00Z",
+        thread: "th-col",
+        title: "Same",
+        body: "First message"
+      )
+
+    assert {:ok, %{new: 6}} = rec.([def_next, def_due, ret, junk, unj, col_a], [], t1, nil)
+
+    next_at = clock_ms + 300_000
+    due_at = clock_ms + 600_000
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dn-1")],
+        %{"outcome" => "deferred", "next_at" => next_at}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dd-1")],
+        %{"outcome" => "deferred", "due_at" => due_at, "next_at" => due_at}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "rt-1")],
+        %{"outcome" => "retry", "attempts" => 1}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "jk-1")],
+        %{"outcome" => "quiet"}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "ca-1")],
+        %{"outcome" => "resolved"}
+      )
+
+    # Stamp outlook_folders using read-start 10:00:00Z while write time is 10:00:05Z.
+    assert {:ok, %{new: 0}} =
+             rec.([def_next, def_due, ret, junk, unj, col_a], ["outlook_folders"], t2, read_t2_ms)
+
+    # Stale read predating read_t2_ms is discarded without replacing current_keys.
+    assert {:ok, %{new: 0}} = rec.([], ["outlook_folders"], t2, read_t2_ms - 5_000)
+
+    state =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    assert length(state.current_keys) == 6
+    assert state.lane_baselines["outlook_folders"] == "2026-12-15T10:00:00.000Z"
+
+    # Move all 5 pre-stamp items into outlook_folders + arrive 10:00:02Z (between read_t2 and t2) + same-thread same-ts distinct body col_b.
+    moved = [
+      %{
+        def_next
+        | "item_key" => "dn-2",
+          "url" => "https://outlook.office.com/mail/dn-2",
+          "relationship" => "in_your_mail_folder",
+          "provider_ids" => %{"messageId" => "dn-2", "threadId" => "th-dn-1"}
+      },
+      %{
+        def_due
+        | "item_key" => "dd-2",
+          "url" => "https://outlook.office.com/mail/dd-2",
+          "relationship" => "in_your_mail_folder",
+          "provider_ids" => %{"messageId" => "dd-2", "threadId" => "th-dd-1"}
+      },
+      %{
+        ret
+        | "item_key" => "rt-2",
+          "url" => "https://outlook.office.com/mail/rt-2",
+          "relationship" => "in_your_mail_folder",
+          "provider_ids" => %{"messageId" => "rt-2", "threadId" => "th-rt-1"}
+      },
+      %{
+        junk
+        | "item_key" => "jk-2",
+          "url" => "https://outlook.office.com/mail/jk-2",
+          "relationship" => "in_your_mail_folder",
+          "provider_ids" => %{"messageId" => "jk-2", "threadId" => "th-jk-1"}
+      },
+      %{
+        unj
+        | "item_key" => "uj-2",
+          "url" => "https://outlook.office.com/mail/uj-2",
+          "relationship" => "in_your_mail_folder",
+          "provider_ids" => %{"messageId" => "uj-2", "threadId" => "th-uj-1"}
+      },
+      make.("mid-gap", "in_your_mail_folder", "2026-12-15T10:00:02Z",
+        title: "Gap",
+        body: "Arrived mid-read"
+      ),
+      make.("cb-1", "your_recent_inbox_and_upcoming_events", "2026-12-15T08:20:00Z",
+        thread: "th-col",
+        title: "Same",
+        body: "Second message"
+      )
+    ]
+
+    dn_old_id = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dn-1").id
+    dd_old_id = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dd-1").id
+    jk_snap = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "jk-1")
+    uj_snap = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "uj-1")
+    ca_old_id = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "ca-1").id
+
+    # rt-2, jk-2, uj-2, mid-gap, and cb-1 count as new (5); dn-2 & dd-2 relocate scheduled in place
+    # without inflating new; cb-1 does NOT inherit resolved from col_a (distinct body, even inside Inbox).
+    assert {:ok, %{new: 5, changed: 0}} =
+             rec.(moved, ["outlook_folders"], t3, DateTime.to_unix(t3, :millisecond))
+
+    assert is_nil(Repo.get_by(MemberSourceItem, profile_id: profile.id, item_key: "dn-1"))
+    dn_new = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dn-2")
+    assert dn_new.id == dn_old_id
+    assert dn_new.baseline == false
+    assert dn_new.attention == %{"outcome" => "deferred", "next_at" => next_at}
+    assert dn_new.first_seen_at == t1
+    assert dn_new.changed_at == t1
+    assert dn_new.provider_ids["_prior_urls"] == [def_next["url"]]
+
+    assert is_nil(Repo.get_by(MemberSourceItem, profile_id: profile.id, item_key: "dd-1"))
+    dd_new = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dd-2")
+    assert dd_new.id == dd_old_id
+    assert dd_new.baseline == false
+    assert dd_new.attention["due_at"] == due_at
+
+    # Late junk-era settle on pre-upgrade snapshot is rejected (trust_upgrade clears _prior_fps & _prior_urls).
+    :ok = MemberSourceItems.settle([jk_snap], %{"outcome" => "quiet"})
+    jk_new = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "jk-2")
+    assert is_nil(jk_new.attention)
+    refute Map.has_key?(jk_new.provider_ids, "_prior_urls")
+    refute Map.has_key?(jk_new.provider_ids, "_prior_fps")
+
+    rt_new = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "rt-2")
+    assert rt_new.baseline == false
+    assert rt_new.attention == %{"outcome" => "retry", "attempts" => 1}
+
+    cb_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "cb-1")
+    assert is_nil(cb_row.attention)
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, clock_ms) == next_at
+
+    assert Enum.sort(Enum.map(MemberSourceItems.pending(profile.id, 20), & &1.item_key)) ==
+             ["cb-1", "jk-2", "mid-gap", "rt-2", "uj-2"]
+
+    # Late settlement on pre-move unjudged snapshot lands on the relocated row via _prior_fps.
+    :ok = MemberSourceItems.settle([uj_snap], %{"outcome" => "routed"})
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "uj-2").attention[
+             "outcome"
+           ] == "routed"
+
+    # Closing via the OLD URL resolves the relocated dd-2 row and clears its due_at.
+    assert MemberSourceItems.clear_due_by_url(profile.id, def_due["url"], t3) == 1
+    dd_closed = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "dd-2")
+    assert dd_closed.attention["outcome"] == "resolved"
+    refute Map.has_key?(dd_closed.attention, "due_at")
+
+    assert Enum.sort(MemberSourceItems.url_aliases(profile.id, def_due["url"])) ==
+             Enum.sort([def_due["url"], dd_new.url])
+
+    # 3-hop terminal move (ca-1 -> ca-2 -> ca-3) stays one row without false ambiguity.
+    ca2 = %{
+      col_a
+      | "item_key" => "ca-2",
+        "url" => "https://outlook.office.com/mail/ca-2",
+        "provider_ids" => %{"messageId" => "ca-2", "threadId" => "th-col"}
+    }
+
+    ca3 = %{
+      col_a
+      | "item_key" => "ca-3",
+        "url" => "https://outlook.office.com/mail/ca-3",
+        "provider_ids" => %{"messageId" => "ca-3", "threadId" => "th-col"}
+    }
+
+    t4 = ~U[2026-12-15 10:20:00.000000Z]
+    t5 = ~U[2026-12-15 10:25:00.000000Z]
+
+    assert {:ok, %{new: 0}} =
+             rec.(moved ++ [ca2], ["outlook_folders"], t4, DateTime.to_unix(t4, :millisecond))
+
+    assert {:ok, %{new: 0}} =
+             rec.(moved ++ [ca3], ["outlook_folders"], t5, DateTime.to_unix(t5, :millisecond))
+
+    ca3_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "ca-3")
+    assert ca3_row.id == ca_old_id
+    assert ca3_row.attention == %{"outcome" => "resolved"}
+    assert is_nil(Repo.get_by(MemberSourceItem, profile_id: profile.id, item_key: "ca-2"))
+
+    # Same-snapshot concurrent Outlook message with identical (thread, ts, sender, title, body) is NOT suppressed,
+    # and an expired legacy budget deferral does NOT revive when moved.
+    t6 = ~U[2026-12-15 10:30:00.000000Z]
+
+    leg1 =
+      make.("leg-1", "your_recent_inbox_and_upcoming_events", "2026-12-13T08:00:00Z",
+        title: "Leg",
+        body: "Leg body"
+      )
+
+    assert {:ok, %{new: 1}} =
+             rec.(
+               moved ++ [ca3, leg1],
+               ["outlook_folders"],
+               t6,
+               DateTime.to_unix(t6, :millisecond)
+             )
+
+    from(i in MemberSourceItem, where: i.profile_id == ^profile.id and i.item_key == "leg-1")
+    |> Repo.update_all(
+      set: [
+        changed_at: ~U[2026-12-13 08:00:00.000000Z],
+        attention: %{
+          "outcome" => "deferred",
+          "reason" => "notification_budget",
+          "next_at" => next_at
+        }
+      ]
+    )
+
+    t7 = ~U[2026-12-15 10:35:00.000000Z]
+
+    leg2 = %{
+      leg1
+      | "item_key" => "leg-2",
+        "url" => "https://outlook.office.com/mail/leg-2",
+        "relationship" => "in_your_mail_folder",
+        "provider_ids" => %{"messageId" => "leg-2", "threadId" => "th-leg-1"}
+    }
+
+    ca_dup = %{
+      ca3
+      | "item_key" => "ca-dup",
+        "url" => "https://outlook.office.com/mail/ca-dup",
+        "provider_ids" => %{"messageId" => "ca-dup", "threadId" => "th-col"}
+    }
+
+    assert {:ok, %{new: 1}} =
+             rec.(
+               moved ++ [ca3, ca_dup, leg2],
+               ["outlook_folders"],
+               t7,
+               DateTime.to_unix(t7, :millisecond)
+             )
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "ca-dup").baseline ==
+             false
+
+    leg2_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "leg-2")
+    assert leg2_row.baseline == true
+    refute Map.has_key?(leg2_row.attention, "next_at")
+    assert is_nil(Repo.get_by(MemberSourceItem, profile_id: profile.id, item_key: "leg-1"))
+  end
+
+  test "answered_threads closes due wakeups and survives degradation, A->B->A preserves one active obligation, and stale failures do not mask newer successes" do
+    {profile, _} = profile_fixture!()
+    t0 = ~U[2026-12-15 08:00:00.000000Z]
+    t1 = ~U[2026-12-15 09:00:00.000000Z]
+    t2 = ~U[2026-12-15 12:00:00.000000Z]
+    t3 = ~U[2026-12-15 12:15:00.000000Z]
+    t4 = ~U[2026-12-15 12:30:00.000000Z]
+    clock_ms = SystemsClock.system_time(:millisecond)
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "ca-out", "enabled" => true}])
+    |> Repo.update!()
+
+    make = fn key, thread, ts, title ->
+      %{
+        "item_key" => key,
+        "toolkit" => "outlook",
+        "url" => "https://outlook.office.com/mail/#{key}",
+        "title" => title,
+        "excerpt" => title,
+        "context" => %{"text" => title},
+        "relationship" => "your_recent_inbox_and_upcoming_events",
+        "facts" => %{"messageTimestamp" => ts, "sender" => "s@x.test"},
+        "provider_ids" => %{"messageId" => key, "threadId" => thread}
+      }
+    end
+
+    rec = fn items, at, answered, opts ->
+      source = %{
+        "toolkit" => "outlook",
+        "app" => "Outlook",
+        "items" => items,
+        "bound" => %{"truncated" => Keyword.get(opts, :truncated, false)},
+        "answered_threads" => answered,
+        "collected_at" => DateTime.to_unix(at, :millisecond)
+      }
+
+      MemberSourceItems.record(profile.id, %{collected: %{"ca-out" => source}}, ["ca-out"], at)
+    end
+
+    assert {:ok, _} = rec.([], t0, %{}, [])
+
+    item_c = make.("c-1", "th-replied", "2026-12-15T08:30:00Z", "Report due Friday")
+    item_c_next = make.("c-next", "th-replied", "2026-12-15T08:30:10Z", "Quick ping")
+    item_c_wait = make.("c-wait", "th-replied", "2026-12-15T08:30:12Z", "Waiting bare")
+    item_c_quiet = make.("c-quiet", "th-replied", "2026-12-15T08:30:14Z", "Quiet bare")
+    item_c_retry = make.("c-retry", "th-replied", "2026-12-15T08:30:16Z", "Retry with stale due")
+    item_c_routed = make.("c-routed", "th-replied", "2026-12-15T08:30:20Z", "Already routed")
+    item_keep = make.("k-1", "th-other", "2026-12-15T08:31:00Z", "Unanswered obligation")
+
+    assert {:ok, %{new: 7}} =
+             rec.(
+               [
+                 item_c,
+                 item_c_next,
+                 item_c_wait,
+                 item_c_quiet,
+                 item_c_retry,
+                 item_c_routed,
+                 item_keep
+               ],
+               t1,
+               %{},
+               []
+             )
+
+    due_soon = clock_ms + 120_000
+    due_later = clock_ms + 300_000
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-1")],
+        %{
+          "role" => "act",
+          "outcome" => "deferred",
+          "due_at" => due_soon,
+          "next_at" => due_soon - 30_000,
+          "prep_deferred_until" => due_soon - 30_000,
+          "assessment" => %{"link" => "named"}
+        }
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-next")],
+        %{"outcome" => "deferred", "next_at" => due_soon - 60_000}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-wait")],
+        %{"outcome" => "waiting", "role" => "waiting", "at" => clock_ms}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-quiet")],
+        %{"role" => "act", "outcome" => "quiet", "assessment" => %{"link" => "named"}}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-retry")],
+        %{"outcome" => "retry", "due_at" => due_soon}
+      )
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-routed")],
+        %{"role" => "act", "outcome" => "routed", "assessment" => %{"link" => "named"}}
+      )
+
+    c_next_snap = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-next")
+
+    :ok =
+      MemberSourceItems.settle(
+        [Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "k-1")],
+        %{
+          "role" => "act",
+          "outcome" => "deferred",
+          "due_at" => due_later,
+          "assessment" => %{"link" => "named"}
+        }
+      )
+
+    # User replies on th-replied at 12:00Z while k-1 moves k-1 -> k-2 (and source is truncated).
+    k1_id = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "k-1").id
+    k1_snap = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "k-1")
+
+    item_k2 = %{
+      item_keep
+      | "item_key" => "k-2",
+        "url" => "https://outlook.office.com/mail/k-2",
+        "relationship" => "in_your_mail_folder",
+        "provider_ids" => %{"messageId" => "k-2", "threadId" => "th-other"}
+    }
+
+    sent_us = DateTime.to_unix(t2, :microsecond)
+    assert {:ok, %{new: 0}} = rec.([item_k2], t2, %{"th-replied" => sent_us}, truncated: true)
+
+    # Per DOMAIN_CONCEPTS.md:3823, independent due_at reminders survive reply (only next_at/prep_deferred_until drop).
+    c_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-1")
+    assert c_row.attention["outcome"] == "deferred"
+    assert c_row.attention["due_at"] == due_soon
+    refute Map.has_key?(c_row.attention, "next_at")
+    refute Map.has_key?(c_row.attention, "prep_deferred_until")
+    assert MemberSourceItems.next_wakeup_at(profile.id, clock_ms) == due_soon
+
+    # Without due_at (including bare waiting/quiet with no schedule keys), answered items settle
+    # as resolved/replied and retry strips any stale due_at immediately; unconditional settle(routed) cannot overwrite.
+    for key <- ~w(c-wait c-quiet c-retry) do
+      row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: key)
+      assert row.attention["outcome"] == "resolved"
+      assert row.attention["reason"] == "replied"
+      refute Map.has_key?(row.attention, "due_at")
+    end
+
+    cn_row = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-next")
+    assert cn_row.attention["outcome"] == "resolved"
+    assert cn_row.attention["reason"] == "replied"
+    refute Map.has_key?(cn_row.attention, "next_at")
+    :ok = MemberSourceItems.settle([c_next_snap], %{"outcome" => "routed"})
+    cn_after = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-next")
+    assert cn_after.attention["outcome"] == "resolved"
+    assert cn_after.attention["reason"] == "replied"
+
+    :ok =
+      MemberSourceItems.settle([c_next_snap], %{"outcome" => "resolved", "reason" => "manual"})
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-next").attention[
+             "reason"
+           ] == "manual"
+
+    # Routed delivery history stays intact.
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-routed").attention[
+             "outcome"
+           ] == "routed"
+
+    # Relocated k-2 stays a single active_obligation row alongside due-preserving c-1 (not duplicated k-1 + k-2).
+    assert Enum.sort(Enum.map(MemberSourceItems.active_obligations(profile.id), & &1.item_key)) ==
+             ["c-1", "k-2"]
+
+    # Degraded poll (no answered_threads) returns old unseen c-0 AND already-routed c-routed:
+    # both are excluded from current_keys / current/1 (so Routine cannot re-surface them),
+    # while a strictly newer reply c-2 enters normally. Meanwhile k-2 moves back to k-1 (A->B->A).
+    old_unseen = make.("c-0", "th-replied", "2026-12-15T08:00:00Z", "Old inbox")
+    newer_reply = make.("c-2", "th-replied", "2026-12-15T12:10:00Z", "New follow-up")
+    c_prev_fp = c_row.fingerprint
+
+    item_c_drift = %{
+      item_c
+      | "facts" => %{"messageTimestamp" => "2026-12-15T08:30:00.000Z", "sender" => "s@x.test"},
+        "context" => %{"text" => "Report due Friday (refreshed excerpt)"}
+    }
+
+    assert {:ok, %{new: 1, changed: 0}} =
+             rec.(
+               [old_unseen, item_c_drift, item_c_routed, newer_reply, item_keep],
+               t3,
+               %{},
+               []
+             )
+
+    c_after_drift = Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-1")
+    assert c_after_drift.fingerprint != c_prev_fp
+    assert c_after_drift.attention["outcome"] == "deferred"
+    assert c_after_drift.attention["due_at"] == due_soon
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-0").attention[
+             "outcome"
+           ] == "resolved"
+
+    assert is_nil(
+             Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "c-2").attention
+           )
+
+    state_t3 =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    refute "c-routed" in state_t3.current_keys
+    refute "c-0" in state_t3.current_keys
+    assert "c-2" in state_t3.current_keys
+    [%{items: current_items}] = MemberSourceItems.current(profile.id)
+    assert Enum.sort(Enum.map(current_items, & &1.item_key)) == ["c-2", "k-1"]
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "k-1").id == k1_id
+
+    assert Enum.sort(Enum.map(MemberSourceItems.active_obligations(profile.id), & &1.item_key)) ==
+             ["c-1", "k-1"]
+
+    # Clear c-1 and k-1 (via intermediate k-2 URL), then verify late settle_if_pending_ids on k1_snap is rejected.
+    assert MemberSourceItems.clear_due_by_url(profile.id, item_c["url"], t3) == 1
+    assert MemberSourceItems.clear_due_by_url(profile.id, item_k2["url"], t3) == 1
+    assert [] = MemberSourceItems.settle_if_pending_ids([k1_snap], %{"outcome" => "deferred"})
+    assert is_nil(MemberSourceItems.next_wakeup_at(profile.id, clock_ms))
+
+    # Stale failure predating t3 is ignored without masking the current pool.
+    stale_ms = DateTime.to_unix(t2, :millisecond)
+
+    assert {:ok, %{new: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{},
+                 failed: %{"ca-out" => %{"appId" => "outlook", "class" => "timeout"}},
+                 collected_at_ms: stale_ms
+               },
+               ["ca-out"],
+               t4
+             )
+
+    state =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    assert is_nil(state.failure)
+    assert state.attempted_at == t3
+    assert [%{collected: true}] = MemberSourceItems.current(profile.id)
+
+    # Newer failure at t4 is recorded and blocks a late success from between t3 and t4.
+    assert {:ok, %{new: 0}} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{},
+                 failed: %{"ca-out" => %{"appId" => "outlook", "class" => "timeout"}},
+                 collected_at_ms: DateTime.to_unix(t4, :millisecond)
+               },
+               ["ca-out"],
+               t4
+             )
+
+    assert {:ok, %{new: 0}} =
+             rec.([], ~U[2026-12-15 12:20:00.000000Z], %{}, [])
+
+    state_after =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    assert state_after.failure["class"] == "timeout"
+
+    # answeredThreads 200-entry cap prioritizes threads present in the current read.
+    t5 = ~U[2026-12-15 12:40:00.000000Z]
+    base_us = DateTime.to_unix(t0, :microsecond)
+
+    bulk_answered =
+      Map.new(1..201, fn n -> {"th-bulk-#{n}", base_us + n * 1_000_000} end)
+      |> Map.put("th-active-old", base_us - 1_000_000)
+
+    active_old_item = make.("ao-1", "th-active-old", "2026-12-14T00:00:00Z", "Active old")
+    assert {:ok, _} = rec.([active_old_item], t5, bulk_answered, [])
+
+    state_t5 =
+      Repo.get_by!(Comma.Data.MemberSourceState, profile_id: profile.id, source_id: "ca-out")
+
+    kept_answered = state_t5.bound["answeredThreads"]
+    assert map_size(kept_answered) == 200
+
+    hash_of = fn tid -> :crypto.hash(:sha256, tid) |> Base.url_encode64(padding: false) end
+    assert Map.has_key?(kept_answered, hash_of.("th-active-old"))
+    refute Map.has_key?(kept_answered, hash_of.("th-bulk-1"))
+    refute "ao-1" in state_t5.current_keys
+
+    # Cross-source alias isolation: when two sources share a URL, omitted source_id refuses diffusion.
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(
+      sources: [
+        %{"connectionId" => "ca-out", "enabled" => true},
+        %{"connectionId" => "ca-out-2", "enabled" => true}
+      ]
+    )
+    |> Repo.update!()
+
+    shared_url = "https://outlook.office.com/mail/shared-alias"
+
+    for {sid, cur_key, cur_url} <- [
+          {"ca-out", "s1-cur", "https://outlook.office.com/mail/s1-cur"},
+          {"ca-out-2", "s2-cur", "https://outlook.office.com/mail/s2-cur"}
+        ] do
+      Repo.insert!(%MemberSourceItem{
+        id: SystemsRuntime.Proc.uuid(),
+        profile_id: profile.id,
+        source_id: sid,
+        item_key: cur_key,
+        toolkit: "outlook",
+        url: cur_url,
+        app: "Outlook",
+        title: cur_key,
+        excerpt: cur_key,
+        prompt_context: "",
+        relationship: "in_your_mail_folder",
+        facts: %{},
+        provider_ids: %{"_prior_urls" => [shared_url]},
+        fingerprint: "v3:#{cur_key}",
+        baseline: false,
+        attention: %{"outcome" => "deferred", "due_at" => due_later},
+        first_seen_at: t5,
+        last_seen_at: t5,
+        changed_at: t5
+      })
+    end
+
+    assert MemberSourceItems.url_aliases(profile.id, shared_url) == [shared_url]
+
+    assert Enum.sort(MemberSourceItems.url_aliases(profile.id, shared_url, "ca-out")) ==
+             Enum.sort([shared_url, "https://outlook.office.com/mail/s1-cur"])
+
+    assert MemberSourceItems.clear_due_by_url(profile.id, shared_url, t5) == 0
+
+    assert MemberSourceItems.clear_due_by_url(profile.id, shared_url, t5, source_id: "ca-out") ==
+             1
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "s1-cur").attention[
+             "outcome"
+           ] == "resolved"
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "s2-cur").attention[
+             "outcome"
+           ] == "deferred"
+
+    # Ambiguity is detected BEFORE filtering attention IS NOT NULL (and blocks cross-source exact-URL clearing too).
+    Repo.insert!(%MemberSourceItem{
+      id: SystemsRuntime.Proc.uuid(),
+      profile_id: profile.id,
+      source_id: "ca-out",
+      item_key: "s1-exact-nil",
+      toolkit: "outlook",
+      url: "https://outlook.office.com/mail/s2-cur",
+      app: "Outlook",
+      title: "nil-att peer",
+      excerpt: "nil-att peer",
+      prompt_context: "",
+      relationship: "in_your_mail_folder",
+      facts: %{},
+      provider_ids: %{},
+      fingerprint: "v3:s1-exact-nil",
+      baseline: false,
+      attention: nil,
+      first_seen_at: t5,
+      last_seen_at: t5,
+      changed_at: t5
+    })
+
+    assert MemberSourceItems.clear_due_by_url(
+             profile.id,
+             "https://outlook.office.com/mail/s2-cur",
+             t5
+           ) == 0
+
+    assert Repo.get_by!(MemberSourceItem, profile_id: profile.id, item_key: "s2-cur").attention[
+             "outcome"
+           ] == "deferred"
+
+    {:ok, :ok} =
+      Comma.OpenThreads.upsert_assigned(profile.id, %{
+        source_id: "ca-out-2",
+        toolkit: "outlook",
+        thread_key: "outlook:th-s2-exact",
+        summary: "Peer exact thread",
+        url: "https://outlook.office.com/mail/s2-cur",
+        due_on: ~D[2026-12-24],
+        evidence_at: t5
+      })
+
+    assert {:ok, 0} =
+             Comma.OpenThreads.resolve_by_url(
+               profile.id,
+               "https://outlook.office.com/mail/s2-cur",
+               now: t5
+             )
+
+    assert [%{status: "open", source_id: "ca-out-2"}] = Comma.OpenThreads.list(profile.id, t5)
+
+    # unique_url_by_message_id scopes strictly to (profile_id, source_id, "gmail") and fails closed on duplicates.
+    gmail_url = "https://mail.google.com/mail/?authuser=me%40example.com#all/gm-u1"
+
+    for {sid, key, toolkit, url} <- [
+          {"ca-gm-1", "gm-k1", "gmail", gmail_url},
+          {"ca-gm-2", "gm-k2", "gmail", "https://mail.google.com/mail/#all/gm-u1-other"},
+          {"ca-gm-1", "ol-k1", "outlook", "https://outlook.office.com/mail/gm-u1"}
+        ] do
+      Repo.insert!(%MemberSourceItem{
+        id: SystemsRuntime.Proc.uuid(),
+        profile_id: profile.id,
+        source_id: sid,
+        item_key: key,
+        toolkit: toolkit,
+        url: url,
+        app: "Mail",
+        title: key,
+        excerpt: key,
+        prompt_context: "",
+        relationship: "replied_in_your_thread",
+        facts: %{},
+        provider_ids: %{"messageId" => "gm-u1"},
+        fingerprint: "v3:#{key}",
+        baseline: false,
+        first_seen_at: t5,
+        last_seen_at: t5,
+        changed_at: t5
+      })
+    end
+
+    assert MemberSourceItems.unique_url_by_message_id(profile.id, "ca-gm-1", "gm-u1") ==
+             gmail_url
+
+    assert MemberSourceItems.unique_url_by_message_id(profile.id, "ca-gm-1", "missing") == nil
+    assert MemberSourceItems.unique_url_by_message_id(profile.id, nil, "gm-u1") == nil
+
+    Repo.insert!(%MemberSourceItem{
+      id: SystemsRuntime.Proc.uuid(),
+      profile_id: profile.id,
+      source_id: "ca-gm-1",
+      item_key: "gm-k1-dup",
+      toolkit: "gmail",
+      url: "https://mail.google.com/mail/?authuser=me%40example.com#inbox/gm-u1",
+      app: "Gmail",
+      title: "dup",
+      excerpt: "dup",
+      prompt_context: "",
+      relationship: "awaiting_your_reply",
+      facts: %{},
+      provider_ids: %{"messageId" => "gm-u1"},
+      fingerprint: "v3:gm-k1-dup",
+      baseline: false,
+      first_seen_at: t5,
+      last_seen_at: t5,
+      changed_at: t5
+    })
+
+    assert MemberSourceItems.unique_url_by_message_id(profile.id, "ca-gm-1", "gm-u1") == nil
   end
 end

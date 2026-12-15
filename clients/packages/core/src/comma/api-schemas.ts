@@ -531,6 +531,17 @@ export const commaWorkerSessionSchema = lazySchema(() =>
 );
 export type CommaWorkerSession = z.output<typeof commaWorkerSessionSchema>;
 
+const optionalBoundedPublicProseSchema = () =>
+  z
+    .string()
+    .refine(
+      (value) =>
+        value.trim() !== "" &&
+        Array.from(value).length <= PUBLIC_ACTIVITY_PROSE_MAX_CODEPOINTS
+    )
+    .optional()
+    .catch(undefined);
+
 export const commaTaskParticipantStatusesSchema = lazySchema(() =>
   z
     .object({
@@ -552,6 +563,11 @@ export const commaTaskParticipantStatusesSchema = lazySchema(() =>
             updated_at: z.number(),
             issue: z.string().optional(),
             issue_detail: participantIssueDetailSchema,
+            wait_tool: z.string().min(1).max(256).optional().catch(undefined),
+            wait_started_at: z.number().int().positive().optional().catch(undefined),
+            tool_name: optionalBoundedPublicProseSchema(),
+            tool_goal: optionalBoundedPublicProseSchema(),
+            tool_target: optionalBoundedPublicProseSchema(),
           })
         )
         .max(2),

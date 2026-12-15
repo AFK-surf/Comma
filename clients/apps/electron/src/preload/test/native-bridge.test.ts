@@ -1145,8 +1145,6 @@ function sampleCommandInput(id: string) {
       return { windowId: "win_main" };
     case "windows.focusScreen":
       return { name: "comma-screen:test" };
-    case "proactivity.unmuteApp":
-      return { bundleId: "com.tinyspeck.slackmacgap" };
     case "proactivity.openAccessibilityPermission":
     case "proactivity.pickAuthorizedDocFolder":
     case "proactivity.pickExcludedApp":

@@ -11,10 +11,16 @@
 //            {"type":"transcript","clipId","text"?}       the server's words for a transcribe
 //            {"type":"dictationTicket","requestId","url"?,"ticket"?}  live dictation's socket, if any
 //            {"type":"listen"}                            the menu-bar row or the global shortcut: as a double tap
+//            {"type":"listenCua","epoch"}                 Quick CUA's menu-bar row or shortcut: listen for work on this Mac
+//            {"type":"cuaStatus","steps","running","epoch"}  the Router's steps for Quick CUA's listening, and requests still running
+//            {"type":"cuaClose"}                          Quick CUA was turned off: its overlay goes
 //   stdout → {"type":"ready"}
 //            {"type":"submit","requestId","text","draft","audio"?}
 //            {"type":"transcribe","clipId","audio"}       audio between two pauses, without live dictation
 //            {"type":"dictationTicket","requestId"}       asks for live dictation's socket
+//            {"type":"cuaSubmit","requestId","text","epoch"}  Quick CUA's words up to a pause; answered by result
+//            {"type":"cuaStop","epoch"} / {"type":"cuaDismiss","epoch"}  Quick CUA's stop button or Esc / its listening closed
+//            {"type":"cuaOpenTask","taskId"}              a step's bubble was clicked: its Task opens
 // stdin EOF quits.
 //
 // `--preview [text]` plays one Quick Chat with `text` typed in place of speech,
@@ -45,10 +51,60 @@ let controller = QuickChatController(
     if let previewText { return PreviewTranscript(text: previewText) }
     return LiveDictation(draft: draft, ticket: tickets.ticket, transcribe: transcripts.transcribe)
 }
+// Quick Control Computer (QuickCuaController): its own overlay, with the same live dictation. The person's pointer
+// stays theirs and shows throughout.
+let cua = QuickCuaController(emit: write, makeSource: { draft in
+    // Quick CUA cuts at a shorter pause and keeps the live provider's words.
+    // It stays open in silence: silence never goes to the clip transcriber, which may write words for it.
+    LiveDictation(
+        draft: draft, ticket: tickets.ticket, transcribe: transcripts.transcribe,
+        pauseLength: 0.30, fast: true, requireSpeechForClips: true
+    )
+})
+// The computer-use daemon's own pointer on the person's screens, by daemon process: Comma's steps aside meanwhile. The
+// daemon posts at once, so an inactive helper hears it too; asked once now, one already on screen says so again.
+for (name, shows) in [
+    (QuickCuaController.agentPointerShown, true), (QuickCuaController.agentPointerHidden, false),
+] {
+    DistributedNotificationCenter.default().addObserver(forName: name, object: nil, queue: .main) { note in
+        guard let pid = note.userInfo?["pid"] as? Int, let daemon = Int32(exactly: pid) else { return }
+        MainActor.assumeIsolated { cua.agentPointer(pid: daemon, shows: shows) }
+    }
+}
+DistributedNotificationCenter.default().postNotificationName(
+    QuickCuaController.agentPointerQuery, object: nil, userInfo: nil, deliverImmediately: true
+)
 let monitor = ModifierTapMonitor()
 controller.onTapModifier = { monitor.modifier = $0 }
 monitor.onTap = { controller.resume() }
-monitor.onDoubleTap = { controller.summon() }
+monitor.onDoubleTap = {
+    cua.close()
+    controller.summon()
+}
+
+/// Main's commands: Quick CUA's go to its overlay, and one opens over the other only after the other closed.
+@MainActor
+func handle(_ command: HostCommand) {
+    switch command {
+    case let .configure(strings, _):
+        cua.configure(strings)
+        controller.handle(command)
+    case .listen:
+        cua.close()
+        controller.handle(command)
+    case let .listenCua(epoch):
+        controller.cancel()
+        cua.summon(epoch: epoch)
+    case let .cuaStatus(status, epoch):
+        cua.receive(status, epoch: epoch)
+    case .cuaClose:
+        cua.close()
+    case let .result(requestId, ok, message):
+        if !cua.result(requestId: requestId, ok: ok, message: message) { controller.handle(command) }
+    default:
+        controller.handle(command)
+    }
+}
 monitor.start()
 
 if previewText != nil {
@@ -65,7 +121,7 @@ if previewText != nil {
             guard let data = line.data(using: .utf8) else { continue }
             do {
                 let command = try JSONDecoder().decode(HostCommand.self, from: data)
-                Task { @MainActor in controller.handle(command) }
+                Task { @MainActor in handle(command) }
             } catch {
                 FileHandle.standardError.write(Data("QuickChatHost ignored a command: \(error)\n".utf8))
             }
@@ -83,6 +139,7 @@ NSApplication.shared.run()
 final class PreviewTranscript: TranscriptSource {
     var onText: ((String) -> Void)?
     var onLevel: ((CGFloat) -> Void)?
+    var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
     private(set) var text = ""
     let draft = ""

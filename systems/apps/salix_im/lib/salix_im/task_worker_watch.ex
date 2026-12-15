@@ -158,6 +158,7 @@ defmodule SalixIM.TaskWorkerWatch do
             # (`SalixIM.ChildTaskReport`): its silent Router is told nothing.
             report_to_parent?: false,
             task_request?: false,
+            quick_cua?: false,
             run_started_at: nil,
             qq_card?: false,
             # The Router session, subscribed only while `review` is pending.
@@ -319,6 +320,7 @@ defmodule SalixIM.TaskWorkerWatch do
             | worker_agent_id: worker_agent_id,
               report_to_parent?: report_to_parent?,
               task_request?: Conversations.task_request_task?(conversation),
+              quick_cua?: Conversations.quick_cua_task?(conversation),
               run_started_at: conversation["run_started_at"],
               # A Collaborative Task's Router, the silent Router of a child
               # Task that reports to its parent Task, and the Router of a
@@ -422,7 +424,13 @@ defmodule SalixIM.TaskWorkerWatch do
       _ = SessionActivity.unsubscribe(agent_id, session_id)
     end)
 
-    %{end_review(state) | workers: %{}, run_started_at: nil, task_request?: false}
+    %{
+      end_review(state)
+      | workers: %{},
+        run_started_at: nil,
+        task_request?: false,
+        quick_cua?: false
+    }
   end
 
   # -- activity ----------------------------------------------------------------
@@ -545,7 +553,7 @@ defmodule SalixIM.TaskWorkerWatch do
     worker = Map.fetch!(state.workers, ref)
     cancel_worker_stop(worker)
     token = Proc.make_ref()
-    delay = remaining_grace(activity, state.run_started_at)
+    delay = if state.quick_cua?, do: 0, else: remaining_grace(activity, state.run_started_at)
 
     timer =
       SystemsClock.send_after(
@@ -617,7 +625,8 @@ defmodule SalixIM.TaskWorkerWatch do
         primary?: worker.primary?,
         loop_router_agent_id: if(loop_runs?, do: state.delegator_agent_id),
         quiet_seq: get_in(conversation, ["metadata", @quiet_key, worker.participant_id]),
-        task_request?: state.task_request?
+        task_request?: state.task_request?,
+        quick_cua?: state.quick_cua?
       }
 
       {effective_kind, effective_issue} =
@@ -631,7 +640,8 @@ defmodule SalixIM.TaskWorkerWatch do
       conv_tail = conversation["message_tail_seq"]
       msg_tail = tail_of(messages)
 
-      if Conversations.task_request_task?(conversation) and is_integer(conv_tail) and
+      if (Conversations.task_request_task?(conversation) or
+            Conversations.quick_cua_task?(conversation)) and is_integer(conv_tail) and
            msg_tail > conv_tail do
         retry_later(state, ref, version, kind, issue)
       else
@@ -969,7 +979,8 @@ defmodule SalixIM.TaskWorkerWatch do
             worker_participant_id: primary.participant_id,
             worker_agent_id: primary.agent_id,
             primary?: true,
-            task_request?: state.task_request?
+            task_request?: state.task_request?,
+            quick_cua?: state.quick_cua?
           }
 
           case decide(messages, ids, :stopped, nil, nil) do
@@ -1093,20 +1104,20 @@ defmodule SalixIM.TaskWorkerWatch do
     # A Task made from a Task Request takes the Worker's report that it
     # stopped without a result (`SalixAgent.WorkerTaskFailureReport`) for what
     # it says: no result. Other Tasks keep their existing review/Router handling.
-    task_request? = Map.get(ids, :task_request?, false)
+    failure_aware? = Map.get(ids, :task_request?, false) or Map.get(ids, :quick_cua?, false)
 
     seq = fn m -> if is_integer(m["seq"]), do: m["seq"], else: 0 end
 
     # The latest such report: what the Worker wrote before it (progress on
     # the way to a result it never reached) is no result either.
     failure_seq =
-      if task_request?,
+      if failure_aware?,
         do: messages |> Enum.filter(&failure_report?/1) |> Enum.map(seq) |> Enum.max(fn -> 0 end),
         else: 0
 
     replied? = fn m ->
       by_worker?.(m) and not SalixIM.ConversationMilestone.only_milestones?(m["content"]) and
-        not (task_request? and (failure_report?(m) or seq.(m) <= failure_seq))
+        not (failure_aware? and (failure_report?(m) or seq.(m) <= failure_seq))
     end
 
     watch_type = fn m -> get_in(m, ["metadata", "message_type"]) end
@@ -1264,7 +1275,8 @@ defmodule SalixIM.TaskWorkerWatch do
         SalixIM.Conversations.cross_swarm_ask_task?(conversation) or
         SalixIM.Conversations.cxo_dreaming_task?(conversation) or
         SalixIM.Conversations.group_triage_task?(conversation) or
-        SalixIM.Conversations.task_request_task?(conversation)
+        SalixIM.Conversations.task_request_task?(conversation) or
+        SalixIM.Conversations.quick_cua_task?(conversation)
 
   @doc false
   # Recurring Tasks stay active between runs, and legacy Workflow and Triage
@@ -1693,9 +1705,11 @@ defmodule SalixIM.TaskWorkerWatch do
            SalixIM.ChildTaskReport.notify_parent_stopped(conversation, reason, epoch),
          :ok <- SalixIM.CrossSwarmAskTask.stopped(conversation, reason),
          :ok <- SalixIM.GroupTriageTask.stopped(conversation, reason),
+         qcc_failed when qcc_failed in [:ok, :unchanged] <-
+           SalixIM.QuickCuaTask.stopped(state.owner, conversation, reason, tail_seq),
          failed when failed in [:ok, :unchanged] <-
            TaskRequestTask.stopped(state.owner, conversation, reason, tail_seq, opts) do
-      if reported == :ok or failed == :ok, do: :ok, else: :none
+      if reported == :ok or qcc_failed == :ok or failed == :ok, do: :ok, else: :none
     else
       _error -> :error
     end

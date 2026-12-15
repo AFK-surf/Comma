@@ -2163,6 +2163,122 @@ defmodule SalixAgent.InternalSessionPGStoreTest do
            end)
   end
 
+  test "PGCodec.state recovers clear_floor/clear_seq from legacy clear PG context and keeps it across afresh handover roundtrip",
+       %{agent: agent} do
+    origin = %{
+      "provider" => "internal",
+      "source_actor_type" => "user",
+      "conversation_kind" => "user_chat",
+      "conversation_id" => "cnv1_alice",
+      "source_message_id" => "m1"
+    }
+
+    # Legacy PG context payload omitting "clear_floor" and "clear_seq", while in a `mode: "clear"` generation
+    # with id != seq (compacted_through=4, compacted_seq=10).
+    legacy_context =
+      PGCodec.encode(%{
+        "summary_sequence" => 1,
+        "compacted_through" => 4,
+        "handover" => %{"generation" => 1, "reason" => "manual", "mode" => "clear"}
+      })
+
+    row = %{
+      "agent_id" => agent,
+      "session_id" => @session,
+      "name" => "Default",
+      "hidden" => false,
+      "created_at" => ~U[2026-12-01 00:00:00Z],
+      "last_activity_at" => ~U[2026-12-01 00:00:10Z],
+      "storage_revision" => 1,
+      "runtime_epoch" => 1,
+      "last_seq" => 11,
+      "compacted_seq" => 10,
+      "archived_through" => 0,
+      "queue_ack_id" => 0,
+      "next_queue_id" => 1,
+      "next_message_id" => 6,
+      "control_payload" => PGCodec.encode(%{"last_ack_message_id" => 4})
+    }
+
+    records = [
+      %{
+        "seq" => 2,
+        "kind" => "message",
+        "payload" =>
+          PGCodec.encode(%{
+            id: 1,
+            role: "user",
+            content: "PRE_CLEAR_USER",
+            trusted_origin: origin
+          })
+      },
+      %{
+        "seq" => 10,
+        "kind" => "message",
+        "payload" =>
+          PGCodec.encode(%{
+            id: 4,
+            role: "assistant",
+            content: "PRE_CLEAR_ASSISTANT"
+          })
+      },
+      %{
+        "seq" => 11,
+        "kind" => "message",
+        "payload" =>
+          PGCodec.encode(%{
+            id: 5,
+            role: "user",
+            source_message_id: "m5",
+            content: "POST_CLEAR_USER",
+            trusted_origin: Map.put(origin, "source_message_id", "m5")
+          })
+      }
+    ]
+
+    assert {:ok, restored} = PGCodec.state(row, legacy_context, [], [], records, [])
+    assert InternalSession.get(restored, :clear_floor) == 4
+    assert InternalSession.get(restored, :clear_seq) == 10
+
+    assert [%{"id" => 5, "content" => "POST_CLEAR_USER", "recent_messages" => []}] =
+             InternalSession.query(restored, :miniskill_inputs)
+
+    # Now apply a subsequent `afresh` handover at message 5 (seq 11) and verify PG encode/decode roundtrip preserves 4/10.
+    after_afresh =
+      InternalSession.apply_events(restored, [
+        %{
+          "type" => "handover",
+          "summary_sequence" => 2,
+          "compacted_through" => 5,
+          "compacted_seq" => 11,
+          "handover" => %{"generation" => 2, "reason" => "cold_cache", "mode" => "afresh"}
+        }
+      ])
+
+    assert InternalSession.get(after_afresh, :compacted_through) == 5
+    assert InternalSession.get(after_afresh, :compacted_seq) == 11
+    assert InternalSession.get(after_afresh, :clear_floor) == 4
+    assert InternalSession.get(after_afresh, :clear_seq) == 10
+
+    exported = InternalSession.export(after_afresh)
+
+    roundtrip_context =
+      PGCodec.encode(%{
+        "summary_sequence" => exported.summary_sequence,
+        "compacted_through" => exported.compacted_through,
+        "handover" => exported.handover,
+        "clear_floor" => exported.clear_floor,
+        "clear_seq" => exported.clear_seq
+      })
+
+    roundtrip_row = %{row | "compacted_seq" => 11}
+    assert {:ok, reloaded} = PGCodec.state(roundtrip_row, roundtrip_context, [], [], records, [])
+    assert InternalSession.get(reloaded, :compacted_through) == 5
+    assert InternalSession.get(reloaded, :compacted_seq) == 11
+    assert InternalSession.get(reloaded, :clear_floor) == 4
+    assert InternalSession.get(reloaded, :clear_seq) == 10
+  end
+
   defp input(agent, session, epoch, entry) do
     resident =
       case PG.read(agent, session) do

@@ -1,0 +1,35 @@
+// A mark seated in a hole of what it sits on (an Inbox badge in its avatar, an avatar's status dot, a rail's unread
+// dot, faces stacked one over another): what is behind shows round it, as React's CSS cuts a hole (`mask-image`) or
+// paints a ring the colour of the page (`ring-2 ring-primary`). Here the hole is a solid disc of that colour laid
+// under the mark, and the mark's own colour a disc over it: never a ring flush with the mark's ground. Two edges
+// antialiased at one radius each cover about half of their edge pixel, and a quarter of what is under both shows
+// through: a dark seam round the mark wherever it sits on something dark.
+
+import "comma_tokens"
+import "view"
+
+///|
+/// In `d` (the mark's box, laid out as it was, with no ground or ring of its own), before what it holds: the hole, a
+/// disc `hole` wider than `d` all round in `behind`, and over it `d`'s own disc in `fill` (None: no disc of its own, what
+/// it holds draws it). What `d` holds after this is drawn over both.
+pub fn seat_node(d : view::View, hole : Double, behind : () -> Int64, fill? : () -> Int64) -> Unit {
+  let _ = d.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .over(view::Live::Is(true), edges=(Some(-hole), Some(-hole), Some(-hole), Some(-hole)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(behind))
+  })
+  match fill {
+    Some(f) => {
+      let _ = d.box(fn(o : view::View) -> Unit {
+        let _ = o
+        .over(view::Live::Is(true))
+        .radius(view::Live::Is(comma_tokens::radius_full))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(f))
+      })
+    }
+    None => ()
+  }
+}

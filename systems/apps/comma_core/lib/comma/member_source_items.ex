@@ -36,15 +36,28 @@ defmodule Comma.MemberSourceItems do
   # bounded recovery horizon after leaving the latest page, while non-truncated
   # mailbox reads still withdraw archived or replied mail immediately.
   @off_window_deferred_s 24 * 60 * 60
+  # Pre-#7733 deferred rows stamped with retired pool/budget reasons stay
+  # eligible only within 24 hours of their last content change (including while
+  # still inside `current_keys`), so rollout cannot resurrect days-old backlog.
+  @legacy_budget_deferred_max_age_s 24 * 60 * 60
+  @legacy_budget_defer_reasons ~w(
+    notification_budget
+    handoff_budget
+    budgets
+    prep_budget
+    screen_cap
+    daily_cap
+    spacing
+  )
   @off_window_due_overdue_ms 24 * 60 * 60 * 1_000
   @wakeup_horizon_ms 24 * 60 * 60 * 1_000
   @prep_min_lead_ms 5 * 60 * 1_000
   @due_wakeup_reserve 4
-  # A matter that waits for a closed budget is judged again at its `next_at`,
-  # at most this many times. Its own due time (`due_at`) wakes it apart from
-  # that bound: each judgment sets the next one, at most twice per due time.
-  @rechecks 4
   @per_source_limit 400
+  @max_answered_threads 200
+  @max_prior_urls 8
+  @max_prior_fps 4
+  @terminal_outcomes ~w(routed routed_earlier resolved dismissed duplicate off)
   # A still-present item refreshes its last-seen time a few times a day, not on
   # every collection, so retention does not rewrite every row on every check.
   @touch_after_s 6 * 60 * 60
@@ -76,10 +89,20 @@ defmodule Comma.MemberSourceItems do
     edited_by_you
     in_your_junk_folder
   )
+  @known_expanded_lanes MapSet.new(~w(
+    outlook_folders
+    outlook_sent_replies
+    gmail_sent_replies
+  ))
+  @trusted_mail_rebasable_relations ~w(
+    awaiting_your_reply
+    in_your_mail_folder
+    replied_in_your_thread
+    your_recent_inbox_and_upcoming_events
+  )
 
   def retention_days, do: @retention_days
   def judge_attempts, do: @judge_attempts
-  def rechecks, do: @rechecks
 
   @doc """
   Records one collection and deletes the items and states of sources the
@@ -119,38 +142,111 @@ defmodule Comma.MemberSourceItems do
         |> Repo.all()
         |> Map.new(&{&1.source_id, &1})
 
+      batch_collected_at = collection[:collected_at_ms]
+
       counts =
         Enum.reduce(collected, %{new: 0, changed: 0}, fn {source_id, source}, counts ->
           state = states[source_id]
           baseline = baseline?(state, now)
-          truncated? = get_in(source, ["bound", "truncated"]) == true
-          items = source["items"] || []
-          recorded = record_source(profile_id, source_id, items, baseline, truncated?, now)
-          keys = source["items"] |> List.wrap() |> Enum.map(& &1["item_key"]) |> Enum.uniq()
+          {read_at_ms, read_at} = parse_read_at(source["collected_at"] || batch_collected_at, now)
 
-          put_state(state, profile_id, source_id, now, %{
-            toolkit: source["toolkit"],
-            app: source["app"] || "",
-            subject: source["subject"],
-            bound: source["bound"],
-            failure: source["warning"],
-            current_keys: keys,
-            collected_at: now,
-            baseline_at: if(baseline, do: now, else: state.baseline_at)
-          })
+          if stale_read?(state, read_at_ms) do
+            counts
+          else
+            truncated? = get_in(source, ["bound", "truncated"]) == true
+            items = source["items"] || []
+            reported_lanes = normalize_reported_lanes(source["lanes"])
 
-          if baseline,
-            do: counts,
-            else: %{new: counts.new + recorded.new, changed: counts.changed + recorded.changed}
+            prev_lane_baselines =
+              if baseline or is_nil(state),
+                do: %{},
+                else: parse_lane_baselines(state.lane_baselines)
+
+            next_lane_baselines =
+              merge_lane_baselines(prev_lane_baselines, reported_lanes, read_at)
+
+            prev_answered =
+              if baseline or is_nil(state),
+                do: %{},
+                else: parse_answered_threads(state.bound)
+
+            active_thread_hashes =
+              items
+              |> List.wrap()
+              |> Enum.flat_map(fn item ->
+                case get_in(item, ["provider_ids", "threadId"]) do
+                  tid when is_binary(tid) and tid != "" -> [thread_hash(tid)]
+                  _ -> []
+                end
+              end)
+              |> MapSet.new()
+
+            merged_answered =
+              merge_answered_threads(
+                prev_answered,
+                source["answered_threads"],
+                active_thread_hashes
+              )
+
+            recorded =
+              record_source(
+                profile_id,
+                source_id,
+                items,
+                baseline,
+                prev_lane_baselines,
+                merged_answered,
+                truncated?,
+                now
+              )
+
+            keys = recorded.keys
+
+            next_bound =
+              build_next_bound(
+                source["bound"],
+                state && state.bound,
+                read_at_ms,
+                merged_answered
+              )
+
+            put_state(state, profile_id, source_id, now, %{
+              toolkit: source["toolkit"],
+              app: source["app"] || "",
+              subject: source["subject"],
+              bound: next_bound,
+              failure: source["warning"],
+              current_keys: keys,
+              lane_baselines: next_lane_baselines,
+              collected_at: now,
+              baseline_at: if(baseline, do: now, else: state.baseline_at)
+            })
+
+            if baseline,
+              do: counts,
+              else: %{new: counts.new + recorded.new, changed: counts.changed + recorded.changed}
+          end
         end)
 
       for {source_id, failure} <- failed do
         state = states[source_id]
 
-        put_state(state, profile_id, source_id, now, %{
-          toolkit: (state && state.toolkit) || failure["toolkit"] || failure["appId"] || "",
-          failure: failure
-        })
+        raw_ms =
+          (is_map(failure) and failure["collected_at"]) || batch_collected_at
+
+        {read_at_ms, _read_at} = parse_read_at(raw_ms, now)
+
+        if not stale_read?(state, read_at_ms) do
+          next_bound = put_attempted_watermark(state && state.bound, read_at_ms)
+
+          attrs = %{
+            toolkit: (state && state.toolkit) || failure["toolkit"] || failure["appId"] || "",
+            failure: failure
+          }
+
+          attrs = if is_nil(next_bound), do: attrs, else: Map.put(attrs, :bound, next_bound)
+          put_state(state, profile_id, source_id, now, attrs)
+        end
       end
 
       counts
@@ -160,6 +256,21 @@ defmodule Comma.MemberSourceItems do
   @doc "The IDs of the sources that the profile enables for collection."
   def enabled_source_ids(%RecommendationProfile{sources: sources}),
     do: for(%{"enabled" => true, "connectionId" => id} <- sources || [], is_binary(id), do: id)
+
+  @doc "Latest read-start watermark (Unix ms) recorded per source for `profile_id`."
+  def read_watermarks(profile_id) when is_binary(profile_id) do
+    from(s in MemberSourceState,
+      where: s.profile_id == ^profile_id,
+      select: {s.source_id, s.bound}
+    )
+    |> Repo.all()
+    |> Enum.reduce(%{}, fn {source_id, bound}, acc ->
+      case bound_watermark_ms(bound) do
+        ms when is_integer(ms) -> Map.put(acc, source_id, ms)
+        nil -> acc
+      end
+    end)
+  end
 
   @doc "Whether the profile currently stores any pooled items, source states, or open threads."
   def has_pooled_data?(profile_id) when is_binary(profile_id) do
@@ -370,17 +481,41 @@ defmodule Comma.MemberSourceItems do
   reads it for a matter the check handed over before a Routine snapshot names it.
   """
   def find(workspace_id, user_id, source_id, url) do
-    from(i in MemberSourceItem,
-      join: p in RecommendationProfile,
-      on: p.id == i.profile_id,
-      where:
-        p.workspace_id == ^workspace_id and p.user_id == ^user_id and
-          i.source_id == ^source_id and i.url == ^url,
-      order_by: [desc: i.changed_at],
-      limit: 1
-    )
-    |> Repo.one()
+    rows =
+      from(i in MemberSourceItem,
+        join: p in RecommendationProfile,
+        on: p.id == i.profile_id,
+        where:
+          p.workspace_id == ^workspace_id and p.user_id == ^user_id and
+            i.source_id == ^source_id and
+            (i.url == ^url or
+               fragment(
+                 "coalesce(?->'_prior_urls', '[]'::jsonb) @> jsonb_build_array(?::text)",
+                 i.provider_ids,
+                 ^url
+               )),
+        order_by: [desc: fragment("? = ?", i.url, ^url), desc: i.changed_at],
+        limit: 2
+      )
+      |> Repo.all()
+
+    case rows do
+      [single] -> single
+      [first, _second] -> if first.url == url, do: first, else: nil
+      [] -> nil
+    end
   end
+
+  @doc "Returns the item's current URL and any bounded prior URLs recorded on in-place relocation."
+  def item_urls(%MemberSourceItem{url: url, provider_ids: pids}) do
+    prior = if is_map(pids), do: List.wrap(pids["_prior_urls"]), else: []
+
+    [url | prior]
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.uniq()
+  end
+
+  def item_urls(_other), do: []
 
   @doc "Whether every enabled source was attempted within `max_age_s` seconds."
   def fresh?(profile_id, enabled_source_ids, max_age_s, now \\ SystemsClock.utc_now()) do
@@ -460,35 +595,171 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc """
+  Returns the unique pooled Gmail URL for `(profile_id, source_id, message_id)`,
+  or `nil` when absent or ambiguous across multiple rows.
+  """
+  def unique_url_by_message_id(profile_id, source_id, message_id)
+      when is_binary(profile_id) and profile_id != "" and
+             is_binary(source_id) and source_id != "" and
+             is_binary(message_id) and message_id != "" do
+    query =
+      from(i in MemberSourceItem,
+        where:
+          i.profile_id == ^profile_id and i.source_id == ^source_id and i.toolkit == "gmail" and
+            fragment("?->>'messageId' = ?", i.provider_ids, ^message_id),
+        select: i.url,
+        limit: 2
+      )
+
+    case Repo.all(query) do
+      [url] when is_binary(url) and url != "" -> url
+      _ -> nil
+    end
+  end
+
+  def unique_url_by_message_id(_profile_id, _source_id, _message_id), do: nil
+
+  @doc false
+  def url_match_identities(profile_id, source_id, url)
+      when is_binary(profile_id) and profile_id != "" and
+             is_binary(source_id) and source_id != "" and
+             is_binary(url) and url != "" do
+    from(i in MemberSourceItem,
+      where:
+        i.profile_id == ^profile_id and i.source_id == ^source_id and
+          (i.url == ^url or
+             fragment(
+               "coalesce(?->'_prior_urls', '[]'::jsonb) @> jsonb_build_array(?::text)",
+               i.provider_ids,
+               ^url
+             )),
+      select: {i.toolkit, i.url, fragment("?->>'messageId'", i.provider_ids)}
+    )
+    |> Repo.all()
+  end
+
+  def url_match_identities(_profile_id, _source_id, _url), do: []
+
+  @doc """
   Marks any pooled items matching `url` as resolved and clears their `due_at`
   and `next_at` wakeups so closed obligations stop re-waking.
   """
-  def clear_due_by_url(profile_id, url, now \\ SystemsClock.utc_now())
+  def clear_due_by_url(profile_id, url, now \\ SystemsClock.utc_now(), opts \\ [])
 
-  def clear_due_by_url(profile_id, url, %DateTime{} = now)
-      when is_binary(profile_id) and is_binary(url) and url != "" do
+  def clear_due_by_url(profile_id, url, %DateTime{} = now, opts)
+      when is_binary(profile_id) and is_binary(url) and url != "" and is_list(opts) do
     now_ms = DateTime.to_unix(now, :millisecond)
+    source_id = Keyword.get(opts, :source_id)
+    scoped? = is_binary(source_id) and source_id != ""
 
-    {count, _} =
+    matches_query =
       from(i in MemberSourceItem,
-        where: i.profile_id == ^profile_id and i.url == ^url and not is_nil(i.attention),
-        update: [
-          set: [
-            attention:
-              fragment(
-                "(? - 'due_at' - 'next_at') || ?::jsonb",
-                i.attention,
-                ^%{"outcome" => "resolved", "at" => now_ms}
-              )
-          ]
-        ]
+        where:
+          i.profile_id == ^profile_id and
+            (i.url == ^url or
+               fragment(
+                 "coalesce(?->'_prior_urls', '[]'::jsonb) @> jsonb_build_array(?::text)",
+                 i.provider_ids,
+                 ^url
+               )),
+        select: {i.id, i.source_id, not is_nil(i.attention)}
       )
-      |> Repo.update_all([])
 
-    count
+    matches_query =
+      if scoped?,
+        do: from(i in matches_query, where: i.source_id == ^source_id),
+        else: matches_query
+
+    matches = Repo.all(matches_query)
+    distinct_sources = matches |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
+
+    target_ids =
+      if not scoped? and length(distinct_sources) > 1 do
+        []
+      else
+        for {id, _sid, true} <- matches, do: id
+      end
+
+    case target_ids do
+      [] ->
+        0
+
+      ids ->
+        {count, _} =
+          from(i in MemberSourceItem,
+            where: i.id in ^ids and not is_nil(i.attention),
+            update: [
+              set: [
+                attention:
+                  fragment(
+                    "(? - 'due_at' - 'next_at') || ?::jsonb",
+                    i.attention,
+                    ^%{"outcome" => "resolved", "at" => now_ms}
+                  )
+              ]
+            ]
+          )
+          |> Repo.update_all([])
+
+        count
+    end
   end
 
-  def clear_due_by_url(_profile_id, _url, _now), do: 0
+  def clear_due_by_url(_profile_id, _url, _now, _opts), do: 0
+
+  @doc "Returns `url` together with any current or prior URLs recorded on the same relocated item (refusing cross-source alias diffusion when `source_id` is omitted)."
+  def url_aliases(profile_id, url, source_id \\ nil)
+
+  def url_aliases(profile_id, url, source_id)
+      when is_binary(profile_id) and is_binary(url) and url != "" do
+    case url_alias_scope(profile_id, url, source_id) do
+      {:ok, urls, _matched_source_id} -> urls
+      :ambiguous -> [url]
+    end
+  end
+
+  def url_aliases(_profile_id, url, _source_id) when is_binary(url) and url != "", do: [url]
+  def url_aliases(_profile_id, _url, _source_id), do: []
+
+  @doc false
+  def url_alias_scope(profile_id, url, source_id \\ nil)
+      when is_binary(profile_id) and is_binary(url) and url != "" do
+    scoped? = is_binary(source_id) and source_id != ""
+
+    query =
+      from(i in MemberSourceItem,
+        where:
+          i.profile_id == ^profile_id and
+            (i.url == ^url or
+               fragment(
+                 "coalesce(?->'_prior_urls', '[]'::jsonb) @> jsonb_build_array(?::text)",
+                 i.provider_ids,
+                 ^url
+               )),
+        select: {i.source_id, i.url, fragment("?->'_prior_urls'", i.provider_ids)}
+      )
+
+    query =
+      if scoped?,
+        do: from(i in query, where: i.source_id == ^source_id),
+        else: query
+
+    rows = Repo.all(query)
+    distinct_sources = rows |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+    if not scoped? and length(distinct_sources) > 1 do
+      :ambiguous
+    else
+      urls =
+        rows
+        |> Enum.flat_map(fn {_sid, row_url, prior} -> [row_url | List.wrap(prior)] end)
+        |> Enum.filter(&(is_binary(&1) and &1 != ""))
+        |> then(&([url | &1] |> Enum.uniq() |> Enum.take(16)))
+
+      matched_source_id = if length(distinct_sources) == 1, do: hd(distinct_sources), else: nil
+      {:ok, urls, matched_source_id}
+    end
+  end
 
   @doc "Records the provider trigger that signals changes of one source."
   def put_trigger(%MemberSourceState{id: id}, trigger_id) when is_binary(trigger_id) do
@@ -547,14 +818,27 @@ defmodule Comma.MemberSourceItems do
 
   def trigger_referenced?(_workspace_id, _trigger_id), do: false
 
-  defp record_source(profile_id, source_id, items, baseline, truncated?, now) do
+  defp record_source(
+         profile_id,
+         source_id,
+         items,
+         baseline,
+         prev_lane_baselines,
+         merged_answered,
+         truncated?,
+         now
+       ) do
     items = items |> Enum.map(&bounded/1) |> Enum.uniq_by(& &1.item_key)
     keys = Enum.map(items, & &1.item_key)
+    keys_set = MapSet.new(keys)
+    now_ms = DateTime.to_unix(now, :millisecond)
 
     existing =
       from(i in MemberSourceItem,
         where: i.profile_id == ^profile_id and i.source_id == ^source_id and i.item_key in ^keys,
-        select: {i.item_key, {i.id, i.fingerprint, i.quote, i.facts}}
+        select:
+          {i.item_key,
+           {i.id, i.fingerprint, i.quote, i.facts, i.relationship, i.provider_ids, i.attention}}
       )
       |> Repo.all()
       |> Map.new()
@@ -563,48 +847,111 @@ defmodule Comma.MemberSourceItems do
 
     {rebased, current_version} =
       Enum.split_with(known, fn item ->
-        not String.starts_with?(elem(existing[item.item_key], 1), @fingerprint_version)
+        {_id, old_fp, _quote, old_facts, old_rel, old_pids, old_att} = existing[item.item_key]
+
+        not String.starts_with?(old_fp, @fingerprint_version) or
+          relationship_only_change?(item, old_fp, old_rel) or
+          answered_due_drift?(
+            item,
+            baseline,
+            old_fp,
+            old_facts,
+            old_rel,
+            old_pids,
+            old_att,
+            merged_answered
+          )
       end)
 
     {changed, unchanged} =
       Enum.split_with(current_version, &(elem(existing[&1.item_key], 1) != &1.fingerprint))
 
-    Repo.insert_all(
-      MemberSourceItem,
-      Enum.map(fresh, fn item ->
-        Map.merge(item, %{
-          id: SystemsRuntime.Proc.uuid(),
-          profile_id: profile_id,
-          source_id: source_id,
-          baseline: baseline,
-          first_seen_at: now,
-          last_seen_at: now,
-          changed_at: now
-        })
-      end)
-    )
+    legacy_budget_cutoff = DateTime.add(now, -@legacy_budget_deferred_max_age_s, :second)
 
-    # One-time version rebase: refresh stored content and fingerprint without
-    # disturbing `baseline`, `attention` or `changed_at`, so deploy does not
-    # re-queue previously baselined or settled items in bulk.
+    fresh_key_counts =
+      if baseline,
+        do: %{},
+        else:
+          fresh
+          |> Enum.map(&mail_identity_of/1)
+          |> Enum.reject(&is_nil/1)
+          |> Enum.frequencies()
+
+    locked_priors =
+      if baseline,
+        do: %{},
+        else: lock_matching_mail_priors(profile_id, source_id, fresh, fresh_key_counts)
+
+    {fresh_rows, relocations, new_count} =
+      Enum.reduce(fresh, {[], [], 0}, fn item, {rows, relocs, count} ->
+        case fresh_action(
+               item,
+               baseline,
+               prev_lane_baselines,
+               merged_answered,
+               locked_priors,
+               fresh_key_counts,
+               keys_set,
+               legacy_budget_cutoff,
+               now,
+               now_ms
+             ) do
+          {:insert, item_baseline, attention, count_as_new?} ->
+            row =
+              Map.merge(item, %{
+                id: SystemsRuntime.Proc.uuid(),
+                profile_id: profile_id,
+                source_id: source_id,
+                baseline: item_baseline,
+                attention: attention,
+                first_seen_at: now,
+                last_seen_at: now,
+                changed_at: now
+              })
+
+            {[row | rows], relocs, count + if(count_as_new?, do: 1, else: 0)}
+
+          {:relocate, prior_id, updates, count_as_new?} ->
+            {rows, [{prior_id, updates} | relocs], count + if(count_as_new?, do: 1, else: 0)}
+        end
+      end)
+
+    fresh_rows = Enum.reverse(fresh_rows)
+    if fresh_rows != [], do: Repo.insert_all(MemberSourceItem, fresh_rows)
+
+    for {prior_id, updates} <- Enum.reverse(relocations) do
+      from(i in MemberSourceItem, where: i.id == ^prior_id)
+      |> Repo.update_all(set: updates)
+    end
+
+    # One-time version rebase (and trusted mail relationship-only refresh):
+    # refresh stored content and fingerprint without disturbing `baseline`,
+    # `attention` or `changed_at`, so deploy or SentItems pagination does not
+    # re-queue previously baselined or settled items.
     for item <- rebased do
-      {id, _fingerprint, _quoted, _facts} = existing[item.item_key]
+      {id, _fingerprint, _quoted, _facts, _rel, old_pids, _old_att} = existing[item.item_key]
+
+      kept_pids =
+        merge_preserved_provider_ids(item.provider_ids, old_pids, ~w(_prior_urls _prior_fps))
 
       from(i in MemberSourceItem, where: i.id == ^id)
       |> Repo.update_all(
-        set: Enum.to_list(Map.take(item, [:quote | @content])) ++ [last_seen_at: now]
+        set:
+          Enum.to_list(Map.take(%{item | provider_ids: kept_pids}, [:quote | @content])) ++
+            [last_seen_at: now]
       )
     end
 
     # Changed source text is new evidence: the item returns to every consumer,
     # unless this recording is a baseline.
     for item <- changed do
-      {id, _fingerprint, _quoted, _facts} = existing[item.item_key]
+      {id, _fingerprint, _quoted, _facts, _rel, old_pids, _old_att} = existing[item.item_key]
+      kept_pids = merge_preserved_provider_ids(item.provider_ids, old_pids, ~w(_prior_urls))
 
       from(i in MemberSourceItem, where: i.id == ^id)
       |> Repo.update_all(
         set:
-          Enum.to_list(Map.take(item, [:quote | @content])) ++
+          Enum.to_list(Map.take(%{item | provider_ids: kept_pids}, [:quote | @content])) ++
             [baseline: baseline, attention: nil, changed_at: now, last_seen_at: now]
       )
     end
@@ -614,7 +961,7 @@ defmodule Comma.MemberSourceItems do
     # so rollout or attendee refreshes do not re-screen settled rows. Refresh
     # changed quote/facts in place while keeping version, outcomes, and queue order.
     for item <- unchanged,
-        {id, _fingerprint, quote, facts} = existing[item.item_key],
+        {id, _fingerprint, quote, facts, _rel, _old_pids, _old_att} = existing[item.item_key],
         updates =
           if(quote != item.quote, do: [quote: item.quote], else: []) ++
             if(facts != item.facts, do: [facts: item.facts], else: []),
@@ -622,6 +969,8 @@ defmodule Comma.MemberSourceItems do
       from(i in MemberSourceItem, where: i.id == ^id)
       |> Repo.update_all(set: updates)
     end
+
+    close_answered_threads(profile_id, source_id, merged_answered, now_ms)
 
     stale = DateTime.add(now, -@touch_after_s, :second)
     unchanged_ids = Enum.map(unchanged, &elem(existing[&1.item_key], 0))
@@ -633,7 +982,8 @@ defmodule Comma.MemberSourceItems do
 
     # The cap keeps first what can still wait for a consumer (`pending_items/1`):
     # a retry still in this page or in its recovery window, a deferred or
-    # waiting matter that a recheck or its due time can wake, and a quiet
+    # waiting matter that a recheck or its due time can wake (excluding expired
+    # legacy budget deferrals without a `due_at`), and a quiet
     # matter with a due time. Unjudged arrivals come next, then settled history.
     keep =
       from(i in MemberSourceItem,
@@ -650,8 +1000,12 @@ defmodule Comma.MemberSourceItems do
                       OR (coalesce((?->>'failures')::int, 0) < ?
                         AND ? >= ?
                         AND (? NOT IN ('gmail', 'outlook') OR ?))))
-                  OR (coalesce(?->>'outcome', '') IN ('deferred', 'waiting')
-                    AND (coalesce((?->>'rechecks')::int, 0) < ? OR ?->>'due_at' IS NOT NULL))
+                  OR (coalesce(?->>'outcome', '') = 'waiting'
+                    AND (?->>'next_at' IS NOT NULL OR ?->>'due_at' IS NOT NULL))
+                  OR (coalesce(?->>'outcome', '') = 'deferred'
+                    AND (?->>'due_at' IS NOT NULL
+                      OR (?->>'next_at' IS NOT NULL
+                        AND NOT (coalesce(?->>'reason', '') = ANY(?) AND ? < ?))))
                   OR (coalesce(?->>'outcome', '') = 'quiet' AND ?->>'due_at' IS NOT NULL)
                 ) THEN 2
                 WHEN NOT ? AND (? IS NULL OR ?->>'outcome' IS NULL) THEN 1
@@ -672,14 +1026,21 @@ defmodule Comma.MemberSourceItems do
               ^truncated?,
               i.attention,
               i.attention,
-              ^@rechecks,
               i.attention,
+              i.attention,
+              i.attention,
+              i.attention,
+              i.attention,
+              type(^@legacy_budget_defer_reasons, {:array, :string}),
+              i.changed_at,
+              ^legacy_budget_cutoff,
               i.attention,
               i.attention,
               i.baseline,
               i.attention,
               i.attention
             ),
+          desc: fragment("? = ANY(?)", i.item_key, type(^keys, {:array, :string})),
           desc: i.last_seen_at,
           desc: i.id
         ],
@@ -694,8 +1055,660 @@ defmodule Comma.MemberSourceItems do
     )
     |> Repo.delete_all()
 
-    %{new: length(fresh), changed: length(changed)}
+    visible_keys =
+      items
+      |> Enum.reject(&item_answered?(&1, merged_answered))
+      |> Enum.map(& &1.item_key)
+
+    changed_count = Enum.count(changed, &(not item_answered?(&1, merged_answered)))
+    %{new: new_count, changed: changed_count, keys: visible_keys}
   end
+
+  defp item_lane("outlook", "in_your_mail_folder"), do: "outlook_folders"
+  defp item_lane("outlook", "replied_in_your_thread"), do: "outlook_sent_replies"
+  defp item_lane("gmail", "replied_in_your_thread"), do: "gmail_sent_replies"
+  defp item_lane(_toolkit, _relationship), do: nil
+
+  defp normalize_reported_lanes(lanes) do
+    lanes
+    |> List.wrap()
+    |> Enum.filter(&MapSet.member?(@known_expanded_lanes, &1))
+    |> Enum.uniq()
+  end
+
+  defp parse_lane_baselines(map) when is_map(map) do
+    Enum.reduce(map, %{}, fn {lane, value}, acc ->
+      with true <- MapSet.member?(@known_expanded_lanes, lane),
+           {:ok, dt} <- parse_utc_datetime(value) do
+        Map.put(acc, lane, dt)
+      else
+        _ -> acc
+      end
+    end)
+  end
+
+  defp parse_lane_baselines(_other), do: %{}
+
+  defp merge_lane_baselines(prev_baselines, reported_lanes, now) do
+    base = Map.new(prev_baselines, fn {lane, dt} -> {lane, DateTime.to_iso8601(dt)} end)
+    now_iso = DateTime.to_iso8601(now)
+
+    Enum.reduce(reported_lanes, base, fn lane, acc ->
+      Map.put_new(acc, lane, now_iso)
+    end)
+  end
+
+  defp parse_read_at(ms, now) when is_integer(ms) do
+    dt = DateTime.from_unix!(ms, :millisecond)
+    read_at = if DateTime.compare(dt, now) == :gt, do: now, else: dt
+    {DateTime.to_unix(read_at, :millisecond), read_at}
+  end
+
+  defp parse_read_at(_other, now), do: {nil, now}
+
+  defp stale_read?(%MemberSourceState{bound: bound}, ms) when is_integer(ms) do
+    case bound_watermark_ms(bound) do
+      prev_ms when is_integer(prev_ms) -> ms < prev_ms
+      nil -> false
+    end
+  end
+
+  defp stale_read?(_state, _ms), do: false
+
+  defp bound_watermark_ms(%{} = bound) do
+    [bound["collectedAt"], bound["attemptedReadAt"]]
+    |> Enum.filter(&is_integer/1)
+    |> case do
+      [] -> nil
+      list -> Enum.max(list)
+    end
+  end
+
+  defp bound_watermark_ms(_other), do: nil
+
+  defp build_next_bound(incoming_bound, prev_bound, read_at_ms, merged_answered) do
+    prev = if is_map(prev_bound), do: prev_bound, else: %{}
+    prev_collected = if is_integer(prev["collectedAt"]), do: prev["collectedAt"]
+    prev_attempted = if is_integer(prev["attemptedReadAt"]), do: prev["attemptedReadAt"]
+    collected = read_at_ms || prev_collected
+
+    has_meta? =
+      is_integer(collected) or is_integer(prev_attempted) or map_size(merged_answered) > 0
+
+    if is_nil(incoming_bound) and not has_meta? do
+      nil
+    else
+      base = if is_map(incoming_bound), do: incoming_bound, else: %{}
+
+      base
+      |> then(&if(is_integer(collected), do: Map.put(&1, "collectedAt", collected), else: &1))
+      |> then(
+        &if(is_integer(prev_attempted),
+          do: Map.put(&1, "attemptedReadAt", prev_attempted),
+          else: &1
+        )
+      )
+      |> then(
+        &if(map_size(merged_answered) > 0,
+          do: Map.put(&1, "answeredThreads", merged_answered),
+          else: Map.delete(&1, "answeredThreads")
+        )
+      )
+    end
+  end
+
+  defp put_attempted_watermark(prev_bound, read_at_ms) when is_integer(read_at_ms) do
+    prev = if is_map(prev_bound), do: prev_bound, else: %{}
+    prev_attempted = if is_integer(prev["attemptedReadAt"]), do: prev["attemptedReadAt"]
+    next_attempted = if prev_attempted, do: max(prev_attempted, read_at_ms), else: read_at_ms
+    Map.put(prev, "attemptedReadAt", next_attempted)
+  end
+
+  defp put_attempted_watermark(_prev_bound, _read_at_ms), do: nil
+
+  defp parse_answered_threads(%{"answeredThreads" => %{} = map}) do
+    Enum.reduce(map, %{}, fn
+      {k, v}, acc when is_binary(k) and k != "" and is_integer(v) -> Map.put(acc, k, v)
+      _, acc -> acc
+    end)
+  end
+
+  defp parse_answered_threads(_bound), do: %{}
+
+  defp merge_answered_threads(prev, incoming, active_hashes) when is_map(incoming) do
+    hashed =
+      Enum.reduce(incoming, %{}, fn
+        {tid, us}, acc when is_binary(tid) and tid != "" and is_integer(us) ->
+          Map.update(acc, thread_hash(tid), us, &max(&1, us))
+
+        _, acc ->
+          acc
+      end)
+
+    Map.merge(prev, hashed, fn _k, a, b -> max(a, b) end)
+    |> Enum.sort_by(fn {k, us} ->
+      {if(MapSet.member?(active_hashes, k), do: 0, else: 1), -us, k}
+    end)
+    |> Enum.take(@max_answered_threads)
+    |> Map.new()
+  end
+
+  defp merge_answered_threads(prev, _incoming, _active_hashes), do: prev
+
+  defp thread_hash(thread_id),
+    do: :crypto.hash(:sha256, thread_id) |> Base.url_encode64(padding: false)
+
+  defp item_answered?(item, merged_answered) when map_size(merged_answered) == 0 do
+    _ = item
+    false
+  end
+
+  defp item_answered?(item, merged_answered) do
+    pids = if is_map(item.provider_ids), do: item.provider_ids, else: %{}
+    facts = if is_map(item.facts), do: item.facts, else: %{}
+
+    with true <- item.toolkit in ~w(gmail outlook),
+         tid when is_binary(tid) and tid != "" <- pids["threadId"],
+         {:ok, sent_us} <- Map.fetch(merged_answered, thread_hash(tid)),
+         {:ok, dt} <- parse_utc_datetime(facts["messageTimestamp"]) do
+      DateTime.to_unix(dt, :microsecond) <= sent_us
+    else
+      _ -> false
+    end
+  end
+
+  defp close_answered_threads(_profile_id, _source_id, merged_answered, _now_ms)
+       when map_size(merged_answered) == 0,
+       do: :ok
+
+  defp close_answered_threads(profile_id, source_id, merged_answered, now_ms) do
+    candidate_ids =
+      from(i in MemberSourceItem,
+        where:
+          i.profile_id == ^profile_id and i.source_id == ^source_id and
+            i.toolkit in ["gmail", "outlook"] and
+            fragment("?->>'threadId' IS NOT NULL", i.provider_ids) and
+            (is_nil(i.attention) or
+               fragment("?->>'outcome' IS NULL", i.attention) or
+               fragment("?->>'outcome' != ALL(?)", i.attention, ^@terminal_outcomes) or
+               fragment(
+                 "?->>'due_at' IS NOT NULL OR ?->>'next_at' IS NOT NULL OR ?->>'prep_deferred_until' IS NOT NULL",
+                 i.attention,
+                 i.attention,
+                 i.attention
+               )),
+        select: {
+          i.id,
+          fragment("?->>'threadId'", i.provider_ids),
+          fragment("?->>'messageTimestamp'", i.facts)
+        }
+      )
+      |> Repo.all()
+      |> Enum.flat_map(fn {id, tid, ts} ->
+        with true <- is_binary(tid) and tid != "",
+             {:ok, sent_us} <- Map.fetch(merged_answered, thread_hash(tid)),
+             {:ok, dt} <- parse_utc_datetime(ts),
+             true <- DateTime.to_unix(dt, :microsecond) <= sent_us do
+          [id]
+        else
+          _ -> []
+        end
+      end)
+
+    if candidate_ids != [] do
+      from(i in MemberSourceItem,
+        where: i.id in ^candidate_ids,
+        order_by: [asc: i.id],
+        lock: "FOR UPDATE"
+      )
+      |> Repo.all()
+      |> Enum.each(fn row ->
+        att = if is_map(row.attention), do: row.attention, else: %{}
+        outcome = att["outcome"]
+
+        cond do
+          outcome in @terminal_outcomes ->
+            if Enum.any?(~w(due_at next_at prep_deferred_until), &Map.has_key?(att, &1)) do
+              from(i in MemberSourceItem, where: i.id == ^row.id)
+              |> Repo.update_all(set: [attention: strip_schedule(att)])
+            end
+
+          outcome in ~w(deferred waiting quiet) and is_integer(att["due_at"]) ->
+            # Keep independent `due_at` deadline reminders per DOMAIN_CONCEPTS.md:3823;
+            # only withdraw ordinary `next_at` / `prep_deferred_until` deferrals.
+            if Enum.any?(~w(next_at prep_deferred_until), &Map.has_key?(att, &1)) do
+              next_att = Map.drop(att, ~w(next_at prep_deferred_until))
+
+              from(i in MemberSourceItem, where: i.id == ^row.id)
+              |> Repo.update_all(set: [attention: next_att])
+            end
+
+          true ->
+            next_att =
+              att
+              |> Map.drop(~w(due_at next_at prep_deferred_until))
+              |> Map.merge(%{"outcome" => "resolved", "reason" => "replied", "at" => now_ms})
+
+            from(i in MemberSourceItem, where: i.id == ^row.id)
+            |> Repo.update_all(set: [attention: next_att])
+        end
+      end)
+    end
+
+    :ok
+  end
+
+  defp fresh_action(
+         _item,
+         true,
+         _prev_lane_baselines,
+         _merged_answered,
+         _locked_priors,
+         _fresh_key_counts,
+         _keys_set,
+         _legacy_budget_cutoff,
+         _now,
+         _now_ms
+       ),
+       do: {:insert, true, nil, false}
+
+  defp fresh_action(
+         item,
+         false,
+         prev_lane_baselines,
+         merged_answered,
+         locked_priors,
+         fresh_key_counts,
+         keys_set,
+         legacy_budget_cutoff,
+         now,
+         now_ms
+       ) do
+    answered? = item_answered?(item, merged_answered)
+    id_key = mail_identity_of(item)
+
+    prior =
+      case id_key do
+        nil ->
+          nil
+
+        key ->
+          if Map.get(fresh_key_counts, key, 0) > 1 do
+            nil
+          else
+            case Map.get(locked_priors, key) do
+              %MemberSourceItem{} = row ->
+                if mail_identity_of(row) == key, do: row, else: nil
+
+              _ ->
+                nil
+            end
+          end
+      end
+
+    case prior do
+      nil ->
+        insert_fresh(item, prev_lane_baselines, answered?, now_ms)
+
+      %MemberSourceItem{} = prior ->
+        trust_upgrade? =
+          prior.relationship == "in_your_junk_folder" and
+            item.relationship != "in_your_junk_folder"
+
+        in_current? = MapSet.member?(keys_set, prior.item_key)
+
+        cond do
+          in_current? and trust_upgrade? ->
+            {:insert, false, nil, not answered?}
+
+          in_current? and item.toolkit == "outlook" ->
+            # Distinct Outlook item_keys present in the same snapshot are two
+            # concurrent messages, not a moved copy.
+            insert_fresh(item, prev_lane_baselines, answered?, now_ms)
+
+          in_current? ->
+            {:insert, true, nil, false}
+
+          true ->
+            # Confirmed move (`prior.item_key` left `current_keys`): relocate the
+            # locked row in place so one email stays one row across Notebook,
+            # `clear_due_by_url`, Routine dismissals, settlements, and A->B->A
+            # round-trips.
+            next_urls =
+              if trust_upgrade?,
+                do: [],
+                else:
+                  merge_prior_list(
+                    prior.provider_ids,
+                    "_prior_urls",
+                    prior.url,
+                    item.url,
+                    @max_prior_urls
+                  )
+
+            next_fps =
+              if trust_upgrade?,
+                do: [],
+                else:
+                  merge_prior_list(
+                    prior.provider_ids,
+                    "_prior_fps",
+                    prior.fingerprint,
+                    item.fingerprint,
+                    @max_prior_fps
+                  )
+
+            next_pids =
+              (item.provider_ids || %{})
+              |> maybe_put_list("_prior_urls", next_urls)
+              |> maybe_put_list("_prior_fps", next_fps)
+
+            base_updates =
+              Enum.to_list(Map.take(%{item | provider_ids: next_pids}, [:quote | @content])) ++
+                [item_key: item.item_key, last_seen_at: now]
+
+            status = attention_status(prior.attention, prior.changed_at, legacy_budget_cutoff)
+
+            cond do
+              trust_upgrade? ->
+                {:relocate, prior.id,
+                 base_updates ++ [baseline: false, attention: nil, changed_at: now],
+                 not answered?}
+
+              not prior.baseline and status in [:unjudged, :retry] ->
+                {:relocate, prior.id, base_updates, not answered?}
+
+              not prior.baseline and status in [:scheduled, :quiet_due] ->
+                {:relocate, prior.id, base_updates, false}
+
+              status == :expired_legacy ->
+                {:relocate, prior.id,
+                 base_updates ++ [baseline: true, attention: strip_schedule(prior.attention)],
+                 false}
+
+              true ->
+                {:relocate, prior.id,
+                 base_updates ++ [attention: strip_schedule(prior.attention)], false}
+            end
+        end
+    end
+  end
+
+  defp insert_fresh(_item, _prev_lane_baselines, true, now_ms) do
+    {:insert, true, %{"outcome" => "resolved", "reason" => "replied", "at" => now_ms}, false}
+  end
+
+  defp insert_fresh(item, prev_lane_baselines, false, _now_ms) do
+    bl = lane_baselined?(item, prev_lane_baselines)
+    {:insert, bl, nil, not bl}
+  end
+
+  defp merge_prior_list(old_pids, key, old_val, new_val, limit) do
+    prev = if is_map(old_pids), do: List.wrap(old_pids[key]), else: []
+
+    [old_val | prev]
+    |> Enum.filter(&(is_binary(&1) and &1 != "" and &1 != new_val))
+    |> Enum.uniq()
+    |> Enum.take(limit)
+  end
+
+  defp maybe_put_list(map, _key, []), do: map
+  defp maybe_put_list(map, key, list), do: Map.put(map, key, list)
+
+  defp merge_preserved_provider_ids(new_pids, old_pids, keys) do
+    base = if is_map(new_pids), do: new_pids, else: %{}
+    kept = if is_map(old_pids), do: Map.take(old_pids, keys), else: %{}
+    Map.merge(base, kept)
+  end
+
+  defp lock_matching_mail_priors(profile_id, source_id, fresh, fresh_key_counts) do
+    mail_toolkits =
+      fresh
+      |> Enum.map(& &1.toolkit)
+      |> Enum.filter(&(&1 in ~w(gmail outlook)))
+      |> Enum.uniq()
+
+    wanted_keys =
+      fresh_key_counts
+      |> Enum.filter(fn {_k, count} -> count == 1 end)
+      |> MapSet.new(&elem(&1, 0))
+
+    if mail_toolkits == [] or MapSet.size(wanted_keys) == 0 do
+      %{}
+    else
+      key_to_id =
+        from(i in MemberSourceItem,
+          where:
+            i.profile_id == ^profile_id and i.source_id == ^source_id and
+              i.toolkit in ^mail_toolkits,
+          select: {
+            i.id,
+            i.toolkit,
+            i.title,
+            fragment("?->>'messageId'", i.provider_ids),
+            fragment("?->>'threadId'", i.provider_ids),
+            fragment("?->>'messageTimestamp'", i.facts),
+            fragment("?->>'sender'", i.facts),
+            fragment("?->>'text'", i.context)
+          }
+        )
+        |> Repo.all()
+        |> Enum.reduce(%{}, fn {id, toolkit, title, msg_id, thread_id, ts, sender, ctx_text},
+                               acc ->
+          case mail_identity_key(toolkit, msg_id, thread_id, ts, sender, title, ctx_text) do
+            nil ->
+              acc
+
+            id_key ->
+              if MapSet.member?(wanted_keys, id_key) do
+                case Map.get(acc, id_key) do
+                  nil -> Map.put(acc, id_key, id)
+                  _existing -> Map.put(acc, id_key, :ambiguous)
+                end
+              else
+                acc
+              end
+          end
+        end)
+
+      ids =
+        key_to_id
+        |> Map.values()
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq()
+
+      if ids == [] do
+        %{}
+      else
+        locked_by_id =
+          from(i in MemberSourceItem,
+            where: i.id in ^ids,
+            order_by: [asc: i.id],
+            lock: "FOR UPDATE"
+          )
+          |> Repo.all()
+          |> Map.new(&{&1.id, &1})
+
+        Enum.reduce(key_to_id, %{}, fn
+          {id_key, id}, acc when is_binary(id) ->
+            case Map.get(locked_by_id, id) do
+              %MemberSourceItem{} = row -> Map.put(acc, id_key, row)
+              nil -> acc
+            end
+
+          _, acc ->
+            acc
+        end)
+      end
+    end
+  end
+
+  defp lane_baselined?(item, prev_lane_baselines) do
+    case item_lane(item.toolkit, item.relationship) do
+      nil ->
+        false
+
+      lane ->
+        case Map.fetch(prev_lane_baselines, lane) do
+          {:ok, since_dt} -> not item_occurred_at_or_after?(item, since_dt)
+          :error -> true
+        end
+    end
+  end
+
+  defp item_occurred_at_or_after?(item, since_dt) do
+    raw =
+      case item.facts do
+        %{} = facts -> facts["messageTimestamp"] || facts["occurredAt"]
+        _ -> nil
+      end
+
+    case parse_utc_datetime(raw) do
+      {:ok, dt} -> DateTime.compare(dt, since_dt) != :lt
+      :error -> false
+    end
+  end
+
+  defp mail_identity_of(item) do
+    pids = if is_map(item.provider_ids), do: item.provider_ids, else: %{}
+    facts = if is_map(item.facts), do: item.facts, else: %{}
+    ctx = if is_map(item.context), do: item.context, else: %{}
+
+    mail_identity_key(
+      item.toolkit,
+      pids["messageId"],
+      pids["threadId"],
+      facts["messageTimestamp"],
+      facts["sender"],
+      item.title,
+      ctx["text"]
+    )
+  end
+
+  defp mail_identity_key("gmail", msg_id, _thread_id, _ts, _sender, _title, _ctx_text)
+       when is_binary(msg_id) and msg_id != "",
+       do: {"gmail", msg_id}
+
+  defp mail_identity_key("outlook", _msg_id, thread_id, ts, sender, title, ctx_text)
+       when is_binary(thread_id) and thread_id != "" do
+    norm_sender = norm_identity_text(sender)
+    norm_title = norm_identity_text(title)
+    norm_ctx = norm_identity_text(if is_binary(ctx_text), do: String.slice(ctx_text, 0, 160))
+
+    with true <- norm_sender != "" or norm_title != "" or norm_ctx != "",
+         {:ok, dt} <- parse_utc_datetime(ts) do
+      {"outlook", thread_id, DateTime.to_unix(dt, :microsecond), norm_sender, norm_title,
+       norm_ctx}
+    else
+      _ -> nil
+    end
+  end
+
+  defp mail_identity_key(_toolkit, _msg_id, _thread_id, _ts, _sender, _title, _ctx_text), do: nil
+
+  defp norm_identity_text(value) when is_binary(value),
+    do: value |> String.trim() |> String.downcase()
+
+  defp norm_identity_text(_value), do: ""
+
+  defp attention_status(%{"outcome" => "retry"} = att, _changed_at, _cutoff) do
+    attempts = att["attempts"] || 0
+    if is_integer(attempts) and attempts < @judge_attempts, do: :retry, else: :terminal
+  end
+
+  defp attention_status(%{"outcome" => "deferred"} = att, changed_at, legacy_budget_cutoff) do
+    cond do
+      is_integer(att["due_at"]) ->
+        :scheduled
+
+      is_integer(att["next_at"]) ->
+        expired_legacy? =
+          att["reason"] in @legacy_budget_defer_reasons and
+            match?(%DateTime{}, changed_at) and
+            DateTime.compare(changed_at, legacy_budget_cutoff) == :lt
+
+        if expired_legacy?, do: :expired_legacy, else: :scheduled
+
+      true ->
+        :terminal
+    end
+  end
+
+  defp attention_status(%{"outcome" => "waiting"} = att, _changed_at, _cutoff) do
+    if is_integer(att["next_at"]) or is_integer(att["due_at"]), do: :scheduled, else: :terminal
+  end
+
+  defp attention_status(%{"outcome" => "quiet"} = att, _changed_at, _cutoff) do
+    if is_integer(att["due_at"]), do: :quiet_due, else: :terminal
+  end
+
+  defp attention_status(%{"outcome" => outcome}, _changed_at, _cutoff)
+       when is_binary(outcome) and outcome != "",
+       do: :terminal
+
+  defp attention_status(_attention, _changed_at, _cutoff), do: :unjudged
+
+  defp strip_schedule(%{} = attention) do
+    cleaned = Map.drop(attention, ~w(due_at next_at prep_deferred_until))
+    if map_size(cleaned) == 0, do: nil, else: cleaned
+  end
+
+  defp strip_schedule(_attention), do: nil
+
+  defp answered_due_drift?(
+         item,
+         false,
+         old_fp,
+         old_facts,
+         old_rel,
+         old_pids,
+         %{"outcome" => outcome, "due_at" => due_at},
+         merged_answered
+       )
+       when outcome in ~w(deferred waiting quiet) and is_integer(due_at) do
+    old_fp != item.fingerprint and
+      not (old_rel == "in_your_junk_folder" and item.relationship != "in_your_junk_folder") and
+      item_answered?(item, merged_answered) and
+      same_mail_message_timestamp?(item, old_facts, old_pids)
+  end
+
+  defp answered_due_drift?(_, _, _, _, _, _, _, _), do: false
+
+  defp same_mail_message_timestamp?(item, old_facts, old_pids) do
+    new_pids = if is_map(item.provider_ids), do: item.provider_ids, else: %{}
+    old_pids = if is_map(old_pids), do: old_pids, else: %{}
+    new_facts = if is_map(item.facts), do: item.facts, else: %{}
+    old_facts = if is_map(old_facts), do: old_facts, else: %{}
+
+    with msg_id when is_binary(msg_id) and msg_id != "" <- new_pids["messageId"],
+         ^msg_id <- old_pids["messageId"],
+         tid when is_binary(tid) and tid != "" <- new_pids["threadId"],
+         ^tid <- old_pids["threadId"],
+         {:ok, new_dt} <- parse_utc_datetime(new_facts["messageTimestamp"]),
+         {:ok, old_dt} <- parse_utc_datetime(old_facts["messageTimestamp"]) do
+      DateTime.compare(new_dt, old_dt) == :eq
+    else
+      _ -> false
+    end
+  end
+
+  defp relationship_only_change?(item, old_fp, old_rel) do
+    item.toolkit in ~w(gmail outlook) and
+      old_rel != item.relationship and
+      old_fp != item.fingerprint and
+      old_rel in @trusted_mail_rebasable_relations and
+      item.relationship in @trusted_mail_rebasable_relations and
+      compute_fingerprint(%{item | relationship: old_rel}) == old_fp
+  end
+
+  defp parse_utc_datetime(value) when is_binary(value) and value != "" do
+    case DateTime.from_iso8601(value) do
+      {:ok, dt, _offset} -> {:ok, DateTime.shift_zone!(dt, "Etc/UTC")}
+      _ -> :error
+    end
+  end
+
+  defp parse_utc_datetime(_value), do: :error
 
   # The pool stores excerpts. Collection normalizes items; these limits keep
   # every stored item bounded even if a source returns more.
@@ -722,12 +1735,15 @@ defmodule Comma.MemberSourceItems do
     # The quote is display text outside the version; prep-only attendee facts
     # and Slack display channel names are excluded from the version so adding
     # or refreshing them does not force re-screening of settled rows.
+    Map.put(content, :fingerprint, compute_fingerprint(content))
+  end
+
+  defp compute_fingerprint(content) do
     fp_content = fingerprint_content(content)
     version = Enum.map(@content -- [:fingerprint], &[&1, fp_content[&1]])
     digest = :crypto.hash(:sha256, Jason.encode!(version)) |> Base.encode16(case: :lower)
     # Keep within RecommendationContract's 64-character `sourceVersion` cap.
-    fingerprint = @fingerprint_version <> binary_part(digest, 0, 61)
-    Map.put(content, :fingerprint, fingerprint)
+    @fingerprint_version <> binary_part(digest, 0, 61)
   end
 
   defp fingerprint_content(%{toolkit: toolkit} = content)
@@ -858,13 +1874,16 @@ defmodule Comma.MemberSourceItems do
 
   # An arrived or changed item without an outcome waits for consumers while
   # its source's latest successful collection still returns it and no later
-  # attempt failed as a whole. A retryable, budget-deferred, or due-woken item
+  # attempt failed as a whole. A retryable, deferred, or due-woken item
   # from a rolling-window source or a truncated read keeps a bounded recovery
   # window after its key leaves the latest page; mail the member answered in a
   # non-truncated mailbox read stops waiting at once.
   defp pending_items(profile_id) do
     now = SystemsClock.system_time(:millisecond)
     due_overdue_floor = now - @off_window_due_overdue_ms
+
+    legacy_budget_cutoff =
+      DateTime.from_unix!(now - @legacy_budget_deferred_max_age_s * 1_000, :millisecond)
 
     from(i in MemberSourceItem,
       join: s in MemberSourceState,
@@ -878,9 +1897,15 @@ defmodule Comma.MemberSourceItems do
                fragment("?->>'outcome' IS NULL", i.attention) or
                (fragment("?->>'outcome'", i.attention) == "retry" and
                   fragment("coalesce((?->>'attempts')::int, 0)", i.attention) < ^@judge_attempts) or
-               (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting"] and
+               (fragment("?->>'outcome'", i.attention) == "waiting" and
+                  fragment("(?->>'next_at')::bigint", i.attention) <= ^now) or
+               (fragment("?->>'outcome'", i.attention) == "deferred" and
                   fragment("(?->>'next_at')::bigint", i.attention) <= ^now and
-                  fragment("coalesce((?->>'rechecks')::int, 0)", i.attention) < ^@rechecks) or
+                  not (fragment(
+                         "coalesce(?->>'reason', '') = ANY(?)",
+                         i.attention,
+                         type(^@legacy_budget_defer_reasons, {:array, :string})
+                       ) and i.changed_at < ^legacy_budget_cutoff)) or
                (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
                   fragment("(?->>'due_at')::bigint", i.attention) <= ^now)) and
               fragment("? = ANY(?)", i.item_key, s.current_keys)) or
@@ -901,19 +1926,24 @@ defmodule Comma.MemberSourceItems do
                     )) or
                    (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting"] and
                       fragment("(?->>'next_at')::bigint", i.attention) <= ^now and
-                      fragment("coalesce((?->>'rechecks')::int, 0)", i.attention) < ^@rechecks and
                       fragment(
                         "? >= ? - make_interval(secs => ?)",
                         i.changed_at,
                         s.collected_at,
                         ^@off_window_deferred_s
-                      )))))
+                      ) and
+                      not (fragment("?->>'outcome'", i.attention) == "deferred" and
+                             fragment(
+                               "coalesce(?->>'reason', '') = ANY(?)",
+                               i.attention,
+                               type(^@legacy_budget_defer_reasons, {:array, :string})
+                             ) and i.changed_at < ^legacy_budget_cutoff)))))
     )
   end
 
   @doc """
   Earliest upcoming wakeup time (Unix ms) in `(now_ms, now_ms + 24h]` for
-  `profile_id` across budget-deferred `next_at`, item `due_at`, and deferred
+  `profile_id` across deferred `next_at`, item `due_at`, and deferred
   `meeting_prep` (`prep_deferred_until` while still >= 5 minutes before meeting
   start), or `nil` when nothing needs a timed wakeup.
   """
@@ -1004,14 +2034,19 @@ defmodule Comma.MemberSourceItems do
     next_at =
       case att["next_at"] do
         at when is_integer(at) and at > now_ms and at <= horizon_ms ->
-          rechecks = if is_integer(att["rechecks"]), do: att["rechecks"], else: 0
+          age_at_ms = at - DateTime.to_unix(row.changed_at, :millisecond)
+
+          stale_legacy_budget? =
+            outcome == "deferred" and
+              att["reason"] in @legacy_budget_defer_reasons and
+              age_at_ms > @legacy_budget_deferred_max_age_s * 1_000
 
           within_off_window? =
             rolling_eligible? and
-              at - DateTime.to_unix(row.changed_at, :millisecond) <=
-                @off_window_deferred_s * 1_000
+              age_at_ms <= @off_window_deferred_s * 1_000
 
-          if not row.baseline and outcome in ["deferred", "waiting"] and rechecks < @rechecks and
+          if not row.baseline and not stale_legacy_budget? and
+               outcome in ["deferred", "waiting"] and
                (row.in_current or within_off_window?),
              do: [at],
              else: []
@@ -1073,8 +2108,8 @@ defmodule Comma.MemberSourceItems do
   @doc """
   Whether the profile has any non-retry pending item ready to process now:
   either an unscreened current item or a due `deferred`/`waiting`/`quiet`
-  wakeup (`next_at <= now` within `@rechecks`, or `due_at <= now`). Excludes
-  `retry` items so failed screenings obey their backoff instead of spinning.
+  wakeup (`next_at <= now` or `due_at <= now`). Excludes `retry` items so
+  failed screenings obey their backoff instead of spinning.
   """
   def ready_followup_pending?(profile_id) when is_binary(profile_id) do
     from(i in pending_items(profile_id),
@@ -1239,12 +2274,42 @@ defmodule Comma.MemberSourceItems do
   Records one consumer outcome for items it judged, atomically preserving any
   existing `prep_*` meeting-prep fields in SQL so primary settlement and
   meeting-prep updates cannot overwrite each other. An item that collection
-  changed in the meantime keeps no outcome and is judged again.
+  changed in the meantime keeps no outcome and is judged again; an in-place
+  same-mail relocation retains its prior fingerprint so in-flight settlements
+  still land on the relocated row.
   """
   def settle(items, attention) when is_list(items) and is_map(attention) do
+    incoming_outcome = attention["outcome"]
+
     Enum.each(items, fn %MemberSourceItem{id: id, fingerprint: fingerprint} ->
-      from(i in MemberSourceItem,
-        where: i.id == ^id and i.fingerprint == ^fingerprint,
+      query =
+        from(i in MemberSourceItem,
+          where:
+            i.id == ^id and
+              (i.fingerprint == ^fingerprint or
+                 fragment(
+                   "coalesce(?->'_prior_fps', '[]'::jsonb) @> jsonb_build_array(?::text)",
+                   i.provider_ids,
+                   ^fingerprint
+                 ))
+        )
+
+      query =
+        if incoming_outcome == "resolved" do
+          query
+        else
+          from(i in query,
+            where:
+              is_nil(i.attention) or
+                not fragment(
+                  "coalesce(?->>'outcome', '') = 'resolved' AND coalesce(?->>'reason', '') = 'replied'",
+                  i.attention,
+                  i.attention
+                )
+          )
+        end
+
+      from(i in query,
         update: [
           set: [
             attention:
@@ -1264,33 +2329,57 @@ defmodule Comma.MemberSourceItems do
   end
 
   @doc """
-  Atomically patches a deferred item's scheduling fields (`at`, `reason`, `pool`,
-  `next_at`) only while its `fingerprint` matches, `attention->>'outcome'` is
-  still `"deferred"`, and `(attention->>'at')::bigint` matches `expected_at`.
-  Preserves all unrelated keys (`prep_*`, `assessment`, `due_at`, `rechecks`)
-  and never resurrects an item concurrently marked `resolved`.
+  Records a non-terminal consumer outcome only while each item's `fingerprint`
+  still matches and its stored `attention->>'outcome'` is not already a
+  terminal outcome (`routed`, `routed_earlier`, `resolved`, `dismissed`,
+  `duplicate`, `off`). Atomically preserves existing `prep_*` fields and
+  returns the total number of rows updated so concurrent deferrals or late
+  settlements never overwrite an already delivered or resolved item.
   """
-  def redefer_if_unchanged(
-        %MemberSourceItem{id: id, fingerprint: fingerprint},
-        expected_at,
-        patch
-      )
-      when is_integer(expected_at) and is_map(patch) do
-    from(i in MemberSourceItem,
-      where:
-        i.id == ^id and
-          i.fingerprint == ^fingerprint and
-          fragment("?->>'outcome'", i.attention) == "deferred" and
-          fragment("(?->>'at')::bigint", i.attention) == ^expected_at,
-      update: [
-        set: [
-          attention: fragment("? || ?::jsonb", i.attention, ^patch)
-        ]
-      ]
-    )
-    |> Repo.update_all([])
+  def settle_if_pending(items, attention) when is_list(items) and is_map(attention) do
+    items |> settle_if_pending_ids(attention) |> length()
+  end
 
-    :ok
+  @doc """
+  Like `settle_if_pending/2`, returning the list of `MemberSourceItem` IDs
+  that actually transitioned so callers handling grouped matters can tell
+  whether the primary item itself settled.
+  """
+  def settle_if_pending_ids(items, attention) when is_list(items) and is_map(attention) do
+    items
+    |> Enum.reduce([], fn %MemberSourceItem{id: id, fingerprint: fingerprint}, acc ->
+      {count, _} =
+        from(i in MemberSourceItem,
+          where:
+            i.id == ^id and
+              (i.fingerprint == ^fingerprint or
+                 fragment(
+                   "coalesce(?->'_prior_fps', '[]'::jsonb) @> jsonb_build_array(?::text)",
+                   i.provider_ids,
+                   ^fingerprint
+                 )) and
+              (is_nil(i.attention) or
+                 fragment("?->>'outcome' IS NULL", i.attention) or
+                 fragment("?->>'outcome' != ALL(?)", i.attention, ^@terminal_outcomes)),
+          update: [
+            set: [
+              attention:
+                fragment(
+                  "jsonb_strip_nulls(jsonb_build_object('prep_start_ms', ?->'prep_start_ms', 'prep_checked_at', ?->'prep_checked_at', 'prep_deferred_start_ms', ?->'prep_deferred_start_ms', 'prep_deferred_until', ?->'prep_deferred_until')) || ?::jsonb",
+                  i.attention,
+                  i.attention,
+                  i.attention,
+                  i.attention,
+                  ^attention
+                )
+            ]
+          ]
+        )
+        |> Repo.update_all([])
+
+      if count > 0, do: [id | acc], else: acc
+    end)
+    |> Enum.reverse()
   end
 
   @doc """
@@ -1301,7 +2390,14 @@ defmodule Comma.MemberSourceItems do
   def merge_attention(%MemberSourceItem{id: id, fingerprint: fingerprint}, patch)
       when is_map(patch) do
     from(i in MemberSourceItem,
-      where: i.id == ^id and i.fingerprint == ^fingerprint,
+      where:
+        i.id == ^id and
+          (i.fingerprint == ^fingerprint or
+             fragment(
+               "coalesce(?->'_prior_fps', '[]'::jsonb) @> jsonb_build_array(?::text)",
+               i.provider_ids,
+               ^fingerprint
+             )),
       update: [
         set: [
           attention: fragment("coalesce(?, '{}'::jsonb) || ?::jsonb", i.attention, ^patch)

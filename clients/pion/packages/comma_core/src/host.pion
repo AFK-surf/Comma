@@ -178,9 +178,9 @@ pub enum Effect {
   // only when the store wrote it on the device (a store kept only in memory where a disk was asked for answers false).
   StoreKeep(Int, ImmArray[StoreOp])
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_call.pion):
-  // (conn_id, call_gen, sessions_url, api_key, first_frame_json)
+  // (conn_id, call_gen, sessions_url, api_key, first_frame_json, text_only: no audio, the host keeps it alive)
   // `call_gen` identifies one logical call (unchanged across `session.resume`, bumped on every new call).
-  VoiceCallOpen(Int, Int, String, String, String)
+  VoiceCallOpen(Int, Int, String, String, String, Bool)
   // (conn_id, json_text)
   VoiceCallSend(Int, String)
   // Ends the call's socket and desktop audio devices (`graceful = true` drains queued `session.end` + Close(1000) first).
@@ -199,6 +199,9 @@ pub enum Effect {
   MeshDuplex(Int, MeshAskRequest, Int)
   MeshWrite(Int, Bytes)
   MeshDuplexClose(Int)
+  // A stream read no further once so much of its body (bytes) was said and not taken up, and so much taken up.
+  MeshPace(Int, Int)
+  MeshReadAck(Int, Int)
   MeshCancel(Int)
   // The account changed: every station link let go (the endpoint, this device's, stays).
   MeshReset
@@ -256,6 +259,8 @@ pub enum Input {
   // A station's event stream opened (status, headers), and each piece of its body, before its `MeshDone`.
   MeshHead(Int, Int, Array[(String, String)])
   MeshChunk(Int, Bytes)
+  // A two-way stream's writes done: how much of what was written on it they carried.
+  MeshWrote(Int, Int)
   // A `MeshCarry`'s socket: registered (Ok), failed before it was (Err: why, never the ticket or the URL), or closed
   // after it was (`MeshCarryEnded`).
   MeshCarried(Int, Result[Unit, String])
@@ -551,8 +556,14 @@ pub enum CoreCmd {
   // current), the device, the screen (`app`, `display`, `android:…`, `simulator:…`) and the view's headers; then what
   // is written on it, its writing side finished, and its close.
   OpenScreenView(String, String, String, String, ImmArray[(String, String)])
+  // One debug action on a device's screen (screen_debug.pion, `screen-debug.ts`): its key, the workspace ("" the
+  // current), the device, the screen (`android:…`, `simulator:…`), the action and its query (the screen's `instance`
+  // first); its body written as a view's is, then its writing side finished.
+  OpenScreenDebug(String, String, String, String, String, ImmArray[(String, String)])
   DuplexWrite(String, ImmBytes)
   DuplexCloseWrite(String)
+  // So much of a paced stream's body (bytes) taken up by its reader: it reads on.
+  DuplexAckRead(String, Int)
   DuplexClose(String)
   // View (key) is of a Task's sandbox (task): its screen asked of it first and each minute while it is open.
   KeepSandboxScreen(String, String)
@@ -619,6 +630,8 @@ pub enum CoreCmd {
   VoiceCall(VoiceCallCmd)
   // --- Desktop Local Station / Connector / Local File Snapshots (local_station.pion) ---
   HostRpc(HostRpcCmd)
+  // --- Settings › Compute (compute.pion) ---
+  Compute(ComputeCmd)
   // Send a chat message carrying registered `local_file` snapshot blocks: (conv, text, [(ref, name, media_type, size)]).
   SendLocalFiles(String, String, ImmArray[(String, String, String, Int64)])
   // --- Location sharing (P1-267) ---

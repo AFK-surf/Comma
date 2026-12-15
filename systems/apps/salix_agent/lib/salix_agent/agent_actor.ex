@@ -123,21 +123,30 @@ defmodule SalixAgent.AgentActor do
   # (`SalixAgent.ExternalTurnSources`). Without such inputs the canonical
   # activity stays as the owner or storage answers it.
   defp external_turn_sources(canonical, agent_id, session_id, activity) do
-    case SalixAgent.ExternalTurnSources.list(agent_id, session_id) do
-      [] ->
+    case SalixAgent.ExternalTurnSources.snapshot(agent_id, session_id) do
+      {[], _origins, _truncated?} ->
         canonical
 
-      sources ->
+      {sources, loop_origins, truncated?} ->
         status =
           if activity["phase"] == "messaging",
             do: "is composing a message...",
             else: "is thinking..."
 
-        Map.merge(canonical, %{
+        canonical
+        |> Map.merge(%{
           "state" => "active",
           "status" => status,
           "_active_source_message_ids" => sources
         })
+        |> then(fn map ->
+          if loop_origins == %{},
+            do: map,
+            else: Map.put(map, "_active_loop_origins", loop_origins)
+        end)
+        |> then(fn map ->
+          if truncated?, do: Map.put(map, "_active_sources_truncated", true), else: map
+        end)
     end
   end
 

@@ -773,15 +773,17 @@ fn compare_card(parent : view::View, m : comma_app_state::AppModel, st : Compare
     let _ = card.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).presses(view::Live::Is(true)).on_press(open).cursor(view::Live::By(fn() { comma_ui::interactive_cursor() }))
     comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
     let hand = comma_ui::eased_by(card, fn() { comma_ui::lit(card, fn() { true }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
+    let held = comma_ui::eased_by(card, fn() { card.pressed() }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = card.box(fn(head : view::View) -> Unit {
-      // (`.chat-panel-preview-card-header`: `min-h-[60px]`, `gap-lg`, `py-[md+xxs] px-lg`; bg-secondary under the pointer)
+      // (`.chat-panel-preview-card-header`: `min-h-[60px]`, `gap-lg`, `py-[md+xxs] px-lg`; bg-secondary under the pointer,
+      // bg-tertiary while the card is held)
       let _ = head
       .row(view::Live::Is(true))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .gap(view::Live::Is(comma_tokens::space_lg))
       .min_height(view::Live::Is(Some(60.0)))
       .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_lg, comma_tokens::space_md + comma_tokens::space_xxs)))
-      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(card)) }))
+      .ground(view::Live::By(fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_tertiary, held.shown(card), comma_ui::alpha(c.bg_secondary, hand.shown(card))) }))
       let _ = head.box(fn(d : view::View) -> Unit {
         let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
         let _ = words_node(d, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().markdown_text_primary }, max_lines=1)

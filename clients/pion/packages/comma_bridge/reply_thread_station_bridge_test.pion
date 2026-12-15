@@ -1,0 +1,175 @@
+// A reply thread in a Task its station hosts, through the whole chain: the station's own entries over the mesh
+// (comma_core's FakeHost), the core's reading of who answers whom (station_chat.pion), the bridge, the pages in a
+// window (the harness of open_at_newest_bridge_test.pion). What a message answers may be on a page not read yet: the
+// thread opens on what is known, has the page before read, and is the whole thread once it comes.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "ui"
+import "view"
+
+let rts_conv : String = "station:mac-1:7"
+
+// (a station's entry: message `n` by a person or an agent, written at `t<n>`, with whatever else it says)
+fn rts_entry(n : Int, by : String, more : String) -> String {
+  "{\"n\":\{n},\"kind\":\"message\",\"authorKind\":\"\{by}\",\"author\":\"\{if by == "agent" { "a" } else { "p@example.com" }}\",\"ts\":\"t\{n}\",\"at\":\{1720000000 + n},\"text\":\"Station message \{n} here\"\{if more == "" { "" } else { "," + more }}}"
+}
+
+// (the station's requests about the chat not answered yet, answered: its summary, its latest page `latest`, and, where
+// `older` is given, the page before the first held. How many pages before were asked, answered or not)
+struct Rts {
+  o : Oan
+  // (the requests looked at already: one answered is the host's no more, one kept waiting is)
+  known : Map[Int, Bool]
+  mut olders : Int
+  // (the pages before asked and not answered yet; the endpoints opened)
+  waits : Array[Int]
+  mut opened : Int
+}
+
+fn Rts::answer(self : Rts, latest : String, older : Option[String]) -> Unit {
+  let h = self.o.host
+  for a in h.mesh_asks.copy() {
+    let (id, req) = a
+    if self.known.contains(id) {
+      continue
+    }
+    self.known.set(id, true)
+    if req.path == "/threads/7" {
+      h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], "{\"id\":7,\"last\":150}".to_bytes()))
+    } else if req.path.starts_with("/threads/7/entries?before=") {
+      self.olders += 1
+      self.waits.push(id)
+    } else if req.path.starts_with("/threads/7/entries?limit=") {
+      h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], ("{\"last\":150,\"entries\":[" + latest + "]}").to_bytes()))
+    } else if req.path.starts_with("/threads/7/entries?after=") {
+      h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], "{\"last\":150,\"entries\":[]}".to_bytes()))
+    }
+  }
+  match older {
+    Some(page) => {
+      for id in self.waits {
+        h.mesh_done(id, comma_core::MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + page + "]}").to_bytes()))
+      }
+      self.waits.clear()
+    }
+    None => ()
+  }
+}
+
+fn Rts::asks(self : Rts) -> String {
+  let out : Array[String] = []
+  for a in self.o.host.mesh_asks {
+    out.push(a.1.method + " " + a.1.path)
+  }
+  out.join("\n") + "\n-- " + oan_waiting(self.o)
+}
+
+// (signed in on a host that reaches stations, the Task its station `mac-1` hosts open on its latest page)
+fn rts_opened(latest : String) -> Rts {
+  let o = oan_signed_in()
+  o.host.core.set_station_mesh(true)
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[]}")
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/station-tasks", 200, "{\"tasks\":[{\"station_id\":\"mac-1\",\"device_id\":\"dev_mac_1\",\"thread\":\"7\",\"task\":null,\"title\":\"Local build\",\"status\":\"active\",\"created_by\":\"u_oan\",\"created_at\":100,\"last_activity_at\":500,\"runtime\":\"claude\",\"model\":\"sonnet\",\"labels\":[],\"url\":null,\"rev\":3}]}")
+  o.settle()
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some(rts_conv))))
+  let r = Rts::{ o, known: Map::new(), olders: 0, waits: [], opened: 0 }
+  for _ in 0..<60 {
+    o.settle()
+    let _ = o.host.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_oan\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}")
+    while r.opened < o.host.mesh_opens.length() {
+      o.host.mesh_opened(o.host.mesh_opens[r.opened].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+      r.opened += 1
+    }
+    for s in o.host.waiting() {
+      if s.req.method == "POST" && s.req.path.contains("/station-credential") {
+        o.host.answer_id(s.id, 200, [], "{\"credential\":\"cred_1\",\"expires_at\":9999999999}".to_bytes())
+      }
+    }
+    r.answer(latest, None)
+  }
+  debug_assert(r.olders == 0, "the chat at its foot reads no page before by itself:\n" + r.asks())
+  r
+}
+
+// (whether `words` is drawn in the reply thread's layer)
+fn rts_gathered(o : Oan, words : String) -> Bool {
+  let (lx, ly, lw, lh) = o.t.get(view::Role::ScrollArea, label=comma_app::msg("chat_reply_thread")).rect
+  for d in o.t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(words) && d.x >= lx && d.x < lx + lw && d.y >= ly && d.y < ly + lh {
+      return true
+    }
+  }
+  false
+}
+
+fn rts_pages(from : Int, to : Int, more : (Int) -> (String, String)) -> String {
+  let out : Array[String] = []
+  for n in from..<to {
+    let (by, extra) = more(n)
+    out.push(rts_entry(n, by, extra))
+  }
+  out.join(",")
+}
+
+test "reply thread station e2e: opened on an agent's post whose thread reaches a page not read yet, the page come says its root anew: the thread stays up, whole, and is answered in it" {
+  // (held from 101 on: the agent's 110 answers 60, not held; its 120 answers 110)
+  let latest = rts_pages(101, 151, fn(n : Int) -> (String, String) {
+    if n == 110 { ("agent", "\"answers\":60") } else if n == 120 { ("agent", "\"answers\":110") } else { ("person", "") }
+  })
+  let r = rts_opened(latest)
+  let o = r.o
+  debug_assert(o.b.model.can_reply_to(rts_conv, rts_conv + ":110"), "the station's message held:\n" + r.asks())
+  o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: rts_conv, message_id: rts_conv + ":110", from: "a", excerpt: "Station message 110" }))
+  for _ in 0..<40 {
+    o.settle()
+    r.answer(latest, None)
+  }
+  debug_assert(o.b.model.reply_thread_root(rts_conv) == Some(rts_conv + ":60"), "the thread of the one it answers, as far as is known: " + o.b.model.reply_thread_root(rts_conv).unwrap_or("<none>"))
+  debug_assert(r.olders == 1, "its root not held: the page before asked of the station, once: \{r.olders}\n" + r.asks())
+  debug_assert(rts_gathered(o, "Station message 110 here") && rts_gathered(o, "Station message 120 here"), "the thread up on what is held")
+  // (the page before: 60 quotes 55, so the thread is 55's)
+  let older = rts_pages(51, 101, fn(n : Int) -> (String, String) {
+    if n == 60 { ("person", "\"quotes\":[{\"ts\":\"t55\",\"text\":\"Station message\"}]") } else { ("person", "") }
+  })
+  r.answer(latest, Some(older))
+  o.settle()
+  debug_assert(o.b.model.reply_thread_root(rts_conv) == Some(rts_conv + ":55"), "its root as the chat says it now: " + o.b.model.reply_thread_root(rts_conv).unwrap_or("<none>"))
+  debug_assert(o.t.all(view::Role::ScrollArea, label=comma_app::msg("chat_reply_thread")).length() == 1, "the same layer, not one going and one coming")
+  for _ in 0..<60 {
+    o.settle()
+    r.answer(latest, None)
+  }
+  debug_assert(r.olders == 1, "its root held: no page more: \{r.olders}\n" + r.asks())
+  debug_assert(rts_gathered(o, "Station message 55 here") && rts_gathered(o, "Station message 60 here") && rts_gathered(o, "Station message 110 here") && rts_gathered(o, "Station message 120 here"), "the whole thread gathered: its root, the one answered, the reply chosen and what answers it")
+  debug_assert(o.b.model.take_reply_to(rts_conv) == Some(rts_conv + ":110"), "the first send answers the message picked")
+  debug_assert(o.b.model.take_reply_to(rts_conv) == Some(rts_conv + ":120"), "a later one the thread's newest message, in the thread as it is now")
+  o.t.dispose()
+}
+
+test "reply thread station e2e: opened on a person's message quoting one on a page not read yet, the page before is read and the thread is the quoted message's" {
+  // (held from 101 on: 110 quotes the message written at t60, not held)
+  let latest = rts_pages(101, 151, fn(n : Int) -> (String, String) {
+    if n == 110 { ("person", "\"quotes\":[{\"ts\":\"t60\",\"text\":\"Station message\"}]") } else { ("person", "") }
+  })
+  let r = rts_opened(latest)
+  let o = r.o
+  o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: rts_conv, message_id: rts_conv + ":110", from: "p", excerpt: "Station message 110" }))
+  for _ in 0..<40 {
+    o.settle()
+    r.answer(latest, None)
+  }
+  debug_assert(r.olders == 1, "the message it quotes not held: the page before asked of the station: \{r.olders}\n" + r.asks())
+  debug_assert(rts_gathered(o, "Station message 110 here"), "the thread up on what is held")
+  r.answer(latest, Some(rts_pages(51, 101, fn(_n : Int) -> (String, String) { ("person", "") })))
+  for _ in 0..<60 {
+    o.settle()
+    r.answer(latest, None)
+  }
+  debug_assert(o.b.model.reply_thread_root(rts_conv) == Some(rts_conv + ":60"), "the thread of the message quoted, once held: " + o.b.model.reply_thread_root(rts_conv).unwrap_or("<none>"))
+  debug_assert(r.olders == 1, "its root held: no page more: \{r.olders}")
+  debug_assert(rts_gathered(o, "Station message 60 here") && rts_gathered(o, "Station message 110 here"), "the message quoted and the one quoting it gathered")
+  debug_assert(o.b.model.take_reply_to(rts_conv) == Some(rts_conv + ":110"), "a send answers the message picked, never a name not held")
+  o.t.dispose()
+}

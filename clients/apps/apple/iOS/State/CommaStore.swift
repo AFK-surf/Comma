@@ -17,7 +17,7 @@ enum InboxDeepLink: Equatable, Sendable {
 @MainActor @Observable
 final class CommaStore {
     /// The core said what the session is: the shell or the login can show.
-    var initialized = false
+    var initialized = false { didSet { signalReadiness() } }
     /// The signed-in session, or the kept account's while the core checks it (shown offline too).
     var session: CommaSession?
     /// The sign-in under way, as the core keeps it (any screen continues it).
@@ -64,6 +64,9 @@ final class CommaStore {
     let toasts = ToastCenter()
     /// The Task shown in the bottom sheet. Opening another Task replaces it; the router chat is untouched.
     private(set) var task: ConversationPane?
+    /// A Task shown over a voice call. It is the open Task's own pane when both show the same Task, so they share one
+    /// conversation and one draft; the store suspends, resumes and clears it with the others.
+    private(set) var callTask: ConversationPane?
     /// Advances on every request to show a Task, including the one already open, so the sheet expands.
     private(set) var taskRevealRequest = 0
     var loading = false
@@ -110,7 +113,8 @@ final class CommaStore {
     /// Advances with each change of the account shown, so work for the one before writes nothing.
     @ObservationIgnored var boundary = 0
     @ObservationIgnored var lifecycle: SessionSnapshot?
-    @ObservationIgnored var resolving: Task<Void, Never>?
+    @ObservationIgnored var resolving: Task<Void, Never>? { didSet { signalReadiness() } }
+    @ObservationIgnored private var readinessWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     @ObservationIgnored var taskList: Task<Void, Never>?
     @ObservationIgnored var pinWatch: Task<Void, Never>?
     @ObservationIgnored var orderWatch: Task<Void, Never>?
@@ -201,6 +205,29 @@ final class CommaStore {
         Task { for await _ in recovery {} }
     }
 
+    private func signalReadiness() {
+        for waiter in readinessWaiters.values { waiter.yield(()) }
+    }
+
+    /// One timeout per shortcut. A new Workspace selection can replace the task we were waiting for.
+    func waitUntilReady(timeout: Duration) async -> Bool {
+        func ready() -> Bool { initialized && (session == nil || resolving == nil) }
+        if ready() { return true }
+        let id = UUID()
+        let (changes, waiter) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        readinessWaiters[id] = waiter
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            waiter.finish()
+        }
+        defer {
+            timer.cancel()
+            readinessWaiters.removeValue(forKey: id)
+        }
+        for await _ in changes where ready() { return true }
+        return false
+    }
+
     // MARK: Conversations
 
     /// Opens a Task in its own pane. The router chat keeps its transcript and draft.
@@ -214,7 +241,13 @@ final class CommaStore {
         router.setObscured("task", true)
         taskRevealRequest += 1
         if task?.taskID == id, task?.workspace.groupID == workspace.groupID, task?.closed == false { return }
-        task?.close()
+        if task !== callTask { task?.close() }
+        // The core keeps one view of a conversation per Group and Task, whichever Workspace shows it: the call's pane
+        // of this Task is the one the app shows too, never a second view that closing either would take from both.
+        if let shared = callTask, shared.taskID == id, shared.workspace.groupID == workspace.groupID, !shared.closed {
+            task = shared
+            return
+        }
         let pane = ConversationPane(kind: .task(id), workspace: workspace, conversationID: id, store: self)
         task = pane
         pane.open()
@@ -248,7 +281,7 @@ final class CommaStore {
     }
 
     func closeTask() {
-        task?.close()
+        if task !== callTask { task?.close() }
         task = nil
         router.setObscured("task", false)
     }
@@ -283,7 +316,32 @@ final class CommaStore {
 
     // MARK: Pane support
 
-    var panes: [ConversationPane] { [router.pane, task].compactMap { $0 } }
+    var panes: [ConversationPane] { [router.pane, task, callTask === task ? nil : callTask].compactMap { $0 } }
+
+    /// The pane for Task `id` of `workspace` to show over a call: the open Task's own when it is that Task, otherwise
+    /// one of its own, open until `returnCallTask`.
+    func borrowCallTask(id: String, workspace: Workspace) -> ConversationPane {
+        func matches(_ pane: ConversationPane?) -> Bool {
+            guard let pane else { return false }
+            // One view per Group and Task in the core, as in `openTask`.
+            return pane.taskID == id && pane.workspace.groupID == workspace.groupID && !pane.closed
+        }
+        if matches(callTask), let callTask { return callTask }
+        // A pane the call had of its own for another Task is not left open behind the one it shows now.
+        if let old = callTask, old !== task { old.close() }
+        if matches(task), let task { callTask = task; return task }
+        let pane = ConversationPane(kind: .task(id), workspace: workspace, conversationID: id, store: self)
+        callTask = pane
+        pane.open()
+        return pane
+    }
+
+    /// The call no longer shows `pane`; it closes unless the app's open Task is the same pane.
+    func returnCallTask(_ pane: ConversationPane) {
+        guard pane === callTask else { return }
+        callTask = nil
+        if pane !== task { pane.close() }
+    }
 
     /// The app went to the background: the conversations let their streams go (the core keeps what it read).
     func suspend() {
@@ -320,7 +378,7 @@ final class CommaStore {
         orderWatch?.cancel(); orderWatch = nil
         profileWatch?.cancel(); profileWatch = nil
         for pane in panes { pane.close() }
-        router.reset(); task = nil
+        router.reset(); task = nil; callTask = nil
         closeMiniApps()
         miniAppTarget = nil
         workspaces = []; workspace = nil; tasks = []; tasksLoaded = false; taskListFailed = false; productFailed = false

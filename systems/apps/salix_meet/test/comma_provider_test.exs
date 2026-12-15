@@ -291,24 +291,25 @@ defmodule SalixMeet.CommaProviderTest do
     assert {:ok, %{"state" => %{"status" => "failed"}}, _} = Store.get(meeting_id)
   end
 
-  test "the Router names one of a message's two links; any other link is refused",
+  test "the Router joins an explicit valid meet_url even if absent from message text, and requires disambiguation when omitted",
        %{source: source} do
     first = "https://meet.google.com/abc-defg-hij"
     second = "https://meet.google.com/xyz-abcd-efg"
+    explicit = "https://meet.google.com/aaa-bbbb-ccc"
     source = %{source | "text" => "#{first} or #{second}"}
 
     assert {:error, :ambiguous_meet_urls} = CommaProvider.join_from_router(source, %{})
 
-    assert {:error, :meet_url_not_in_current_source} =
+    assert {:error, :invalid_meet_url} =
              CommaProvider.join_from_router(source, %{
-               "meet_url" => "https://meet.google.com/aaa-bbbb-ccc"
+               "meet_url" => "https://evil-meet.google.com/aaa-bbbb-ccc"
              })
 
     assert RuntimeDriver.calls() == []
     assert Chat.posts() == []
 
-    assert {:ok, _} = CommaProvider.join_from_router(source, %{"meet_url" => second})
-    assert [%{"state" => %{"meet_url" => ^second}}] = RuntimeDriver.calls()
+    assert {:ok, _} = CommaProvider.join_from_router(source, %{"meet_url" => explicit})
+    assert [%{"state" => %{"meet_url" => ^explicit}}] = RuntimeDriver.calls()
   end
 
   test "without a meeting runtime the Router gets the reason and nothing joins",
@@ -403,7 +404,7 @@ defmodule SalixMeet.CommaProviderTest do
        %{source: source} do
     lookalike = %{source | "text" => "evil-meet.google.com/abc-defg-hij"}
 
-    assert {:error, :meet_url_not_in_current_source} =
+    assert {:error, :missing_meet_url} =
              CommaProvider.join_from_router(lookalike, %{})
 
     bare = %{source | "text" => "meet.google.com/bar-elin-kxy"}
@@ -527,10 +528,13 @@ defmodule SalixMeet.CommaProviderTest do
       {:ok, %{"enabled" => false}}
     )
 
-    assert {:error, :personal_meeting_bot_disabled} = CommaProvider.join_from_router(tg_source, %{})
+    assert {:error, :personal_meeting_bot_disabled} =
+             CommaProvider.join_from_router(tg_source, %{})
 
     SystemsRuntime.put_env(:salix_meet, :comma_test_personal_settings, :none)
-    assert {:error, :personal_meeting_not_supported} = CommaProvider.join_from_router(tg_source, %{})
+
+    assert {:error, :personal_meeting_not_supported} =
+             CommaProvider.join_from_router(tg_source, %{})
 
     SystemsRuntime.put_env(:salix_meet, :comma_test_personal_settings, {:error, :unavailable})
 
@@ -612,8 +616,10 @@ defmodule SalixMeet.CommaProviderTest do
 
     # waiting_room join_phase is projected as status = "waiting_room".
     runtime_status(active_id, %{"status" => "waiting_room"}, "wr-1")
+
     assert {:ok, %{"meetings" => listed}} =
              SalixMeet.list_recent_group_meetings(group_id, limit: 5)
+
     assert Enum.any?(listed, &(&1["meeting_id"] == active_id and &1["status"] == "waiting_room"))
 
     # A second different meeting hits the concurrency cap while the first is in waiting_room.

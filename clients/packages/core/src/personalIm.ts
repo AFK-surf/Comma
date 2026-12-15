@@ -37,7 +37,7 @@ const auditsPath = (group: string, limit?: number) => {
   return base;
 };
 
-const providerSchema = lazySchema(() => z.enum(["feishu", "lark"]));
+const providerSchema = lazySchema(() => z.enum(["feishu", "lark", "slack"]));
 const targetTypeSchema = lazySchema(() => z.enum(["chat_id", "open_id"]));
 const localeSchema = lazySchema(() => z.enum(["zh_Hans", "en"]));
 
@@ -221,8 +221,12 @@ export function registerPersonalIm(ctx: Ctx): void {
           targetType?: unknown;
           targetId?: unknown;
         };
-        if (body.provider !== "feishu" && body.provider !== "lark") {
-          throw CoreError.invalid("provider must be feishu or lark");
+        if (
+          body.provider !== "feishu" &&
+          body.provider !== "lark" &&
+          body.provider !== "slack"
+        ) {
+          throw CoreError.invalid("provider must be feishu, lark, or slack");
         }
         if (body.targetType !== "chat_id" && body.targetType !== "open_id") {
           throw CoreError.invalid("targetType must be chat_id or open_id");

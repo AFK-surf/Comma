@@ -13,16 +13,12 @@ export const menuItemClasses = {
   root: "w-full outline-none",
   gutter: menuItemGutterClasses,
   content:
-    "flex min-w-0 scale-100 select-none transition-[scale,background-color,color] duration-[var(--motion-duration-feedback-out)] ease-[var(--motion-easing-smooth-out)] motion-reduce:transition-none",
+    "flex min-w-0 select-none transition-[background-color,color] duration-[var(--motion-duration-feedback-out)] ease-[var(--motion-easing-smooth-out)] motion-reduce:transition-none",
   row: `items-center gap-lg ${menuItemRowChromeClasses} py-sm font-medium`,
   sidebar:
     "text-sidebar-text-secondary duration-[var(--motion-duration-menu-exit)] ease-[var(--motion-easing-surface-smooth-out)]",
   tile: "min-h-[var(--spacing-7xl)] flex-col items-center justify-center rounded-sm bg-fg-button-secondary px-md py-sm text-sm font-medium text-primary shadow-xs ring-1 ring-primary ring-inset",
   interactive: "cursor-pointer",
-  pressed:
-    "scale-[var(--motion-scale-pressed)] duration-[var(--motion-duration-feedback-in)] motion-reduce:scale-100",
-  tilePressed:
-    "scale-[var(--motion-scale-tactile-pressed)] duration-[var(--motion-duration-feedback-in)] motion-reduce:scale-100",
   active: "bg-quaternary",
   activeSidebar: "bg-quaternary text-sidebar-text-highlight",
   activeDestructive: "bg-menu-hover-error",

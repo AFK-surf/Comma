@@ -32,12 +32,24 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
     def call(conn, _opts) do
       {:ok, raw, conn} = read_body(conn, length: 1_000_000)
 
+      parsed_body =
+        cond do
+          raw == "" ->
+            nil
+
+          match?({:ok, _}, Jason.decode(raw)) ->
+            Jason.decode!(raw)
+
+          true ->
+            URI.decode_query(raw)
+        end
+
       Agent.update(__MODULE__, fn state ->
         req = %{
           method: conn.method,
           path: conn.request_path,
           query: URI.decode_query(conn.query_string),
-          body: if(raw == "", do: nil, else: Jason.decode!(raw)),
+          body: parsed_body,
           authorization: conn |> get_req_header("authorization") |> List.first()
         }
 
@@ -90,12 +102,14 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
 
     prev_feishu = SystemsRuntime.get_env(:salix_im, :feishu_api_base_url)
     prev_lark = SystemsRuntime.get_env(:salix_im, :lark_api_base_url)
+    prev_slack = SystemsRuntime.get_env(:salix_im, :slack_api_base_url)
     prev_bridge = SystemsRuntime.get_env(:comma_core, :cft_bridge_mod)
     prev_port = SystemsRuntime.get_env(:salix_agent, :personal_im_send_mod)
     prev_enabled = SystemsRuntime.get_env(:salix_agent, :personal_im_send_enabled)
 
     SystemsRuntime.put_env(:salix_im, :feishu_api_base_url, base_url <> "/open-apis")
     SystemsRuntime.put_env(:salix_im, :lark_api_base_url, base_url <> "/open-apis")
+    SystemsRuntime.put_env(:salix_im, :slack_api_base_url, base_url <> "/api")
     SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, FakeCftBridge)
     SystemsRuntime.put_env(:salix_agent, :personal_im_send_mod, CommaWeb.PersonalIMSendAdapter)
     SystemsRuntime.put_env(:salix_agent, :personal_im_send_enabled, true)
@@ -111,6 +125,10 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
       if prev_lark,
         do: SystemsRuntime.put_env(:salix_im, :lark_api_base_url, prev_lark),
         else: SystemsRuntime.delete_env(:salix_im, :lark_api_base_url)
+
+      if prev_slack,
+        do: SystemsRuntime.put_env(:salix_im, :slack_api_base_url, prev_slack),
+        else: SystemsRuntime.delete_env(:salix_im, :slack_api_base_url)
 
       if prev_bridge,
         do: SystemsRuntime.put_env(:comma_core, :cft_bridge_mod, prev_bridge),
@@ -590,6 +608,556 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
                    again: true
                  )
       end
+    end
+  end
+
+  describe "Phase 3C: Slack personal_im.send_message end-to-end symmetry" do
+    defp setup_slack_owner_workspace!(opts) do
+      kind = Keyword.get(opts, :kind, "standard")
+      org_id = Keyword.get(opts, :org_id)
+      alias_name = Keyword.get(opts, :alias, "slack")
+      scopes = Keyword.get(opts, :scopes, ["channels:read", "chat:write", "users:read"])
+      comma_member_opt = Keyword.get(opts, :comma_member, false)
+      has_owner_opt? = Keyword.has_key?(opts, :owner)
+      owner_opt = Keyword.get(opts, :owner)
+
+      {:ok, user} = Accounts.create_user(%{"email" => "#{unique("lin")}@example.com"})
+      {:ok, session} = Accounts.create_session(user["id"])
+
+      tenant_id = SalixAgent.TestSupport.new_tenant_id()
+      group_id = Ids.new_group_id(tenant_id)
+
+      router =
+        SalixAgent.TestSupport.create_control_agent_in_group!(tenant_id, group_id, %{
+          "role" => "router"
+        })
+
+      {:ok, group} =
+        Salix.Control.Groups.update(group_id, %{"router_agent_id" => router["agent_id"]})
+
+      {:ok, router_conv_id} = SalixIM.ConversationIds.group_router(group)
+
+      session_id = Ids.new_session_id()
+      ws_id = unique("ws")
+
+      {:ok, ws} =
+        %Workspace{}
+        |> Workspace.changeset(%{
+          id: ws_id,
+          owner_user_id: user["id"],
+          salix_tenant_id: tenant_id,
+          salix_group_id: group_id,
+          group_generation: "gen1",
+          salix_router_agent_id: router["agent_id"],
+          billing_owner_id: user["id"],
+          kind: kind,
+          org_id: org_id,
+          name: "Lin Slack Workspace",
+          status: "active"
+        })
+        |> Repo.insert()
+
+      {:ok, _m} =
+        %WorkspaceMembership{}
+        |> WorkspaceMembership.changeset(%{
+          workspace_id: ws.id,
+          user_id: user["id"],
+          role: "owner",
+          status: "active"
+        })
+        |> Repo.insert()
+
+      {:ok, conv} =
+        SalixIM.ConversationServer.create_group_conversation_with_id(group_id, router_conv_id, %{
+          "kind" => "user_chat",
+          "title" => "Home"
+        })
+
+      conv_id = conv["conversation_id"]
+      owner_principal = "comma_user|" <> user["id"]
+      conn_id = "conn-" <> unique("slack")
+
+      owner_value = if has_owner_opt?, do: owner_opt, else: owner_principal
+
+      record =
+        %{
+          "connection_id" => conn_id,
+          "tenant" => tenant_id,
+          "provider" => "slack",
+          "owner" => owner_value,
+          "access_token" => "xoxp-lin-personal-token",
+          "slack_user_token" => "xoxp-lin-personal-token",
+          "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+          "provider_account_id" => "U0TEST123",
+          "provider_account_name" => "Lin",
+          "scopes" => scopes,
+          "status" => "active"
+        }
+        |> then(fn r ->
+          case comma_member_opt do
+            true ->
+              Map.put(r, "comma_member", %{"user_id" => user["id"], "workspace_id" => ws.id})
+
+            %{} = member ->
+              Map.put(r, "comma_member", member)
+
+            _ ->
+              r
+          end
+        end)
+
+      :ok = SalixStore.OAuth.put(conn_id, record)
+      {:ok, _b, _prev} = OAuthBindings.put(tenant_id, group_id, "slack", alias_name, conn_id)
+
+      origin = %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "conversation_kind" => "user_chat",
+        "conversation_id" => conv_id,
+        "source_message_id" => "msg_1",
+        "owner_comma_interaction_v1" => true,
+        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => user["id"]}
+      }
+
+      ctx = %{
+        agent_id: router["agent_id"],
+        session_id: session_id,
+        role: "router",
+        tool_call_id: "tc_" <> unique("call"),
+        acting: {:person, origin, nil},
+        trusted_origins: [origin]
+      }
+
+      %{
+        user: user,
+        session: session,
+        ws: ws,
+        tenant_id: tenant_id,
+        group_id: group_id,
+        conv_id: conv_id,
+        ctx: ctx
+      }
+    end
+
+    test "Slack channel confirmation card, thread reply verification, DM open, allowlist, 3A attribution, and immutable audit" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+
+      assert PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: env.tenant_id,
+               group_id: env.group_id
+             })
+
+      # Enable 3A attribution suffix
+      {:ok, _} =
+        PersonalIM.update_settings(env.user, env.session, env.group_id, %{
+          "attribution_suffix_enabled" => true,
+          "attribution_locale" => "en"
+        })
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0TEST123", "name" => "engineering", "is_im" => false}
+      })
+
+      FakeOpenApi.route("GET", "/api/conversations.replies", %{
+        "ok" => true,
+        "messages" => [%{"ts" => "1734160000.000100", "text" => "root"}]
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0TEST123",
+        "ts" => "1734160000.000200"
+      })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0TEST123",
+            "reply_to_message_id" => "1734160000.000100",
+            "reply_in_thread" => true,
+            "text" => "Deploying Phase 3C now."
+          },
+          env.ctx
+        )
+
+      created = Jason.decode!(raw_json)
+      assert created["status"] == "running"
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      # Approve card and trust target
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{
+            "approved" => true,
+            "trust_target" => true,
+            "content_sha256" => digest
+          }
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "sent"
+      assert resp["personal_im_send"]["message_id"] == "1734160000.000200"
+      assert resp["personal_im_send"]["target_label"] == "#engineering"
+      assert resp["personal_im_send"]["target_label_verified"] == true
+
+      post_req =
+        FakeOpenApi.requests()
+        |> Enum.find(&(&1.path == "/api/chat.postMessage"))
+
+      assert post_req.authorization == "Bearer xoxp-lin-personal-token"
+      assert post_req.body["channel"] == "C0TEST123"
+      assert post_req.body["thread_ts"] == "1734160000.000100"
+      assert post_req.body["text"] == "Deploying Phase 3C now.\n\nSent via Comma"
+
+      # Second send to allowlisted channel sends immediately without confirmation card
+      raw_direct =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0TEST123",
+            "text" => "Follow-up update."
+          },
+          Map.put(env.ctx, :tool_call_id, "tc_" <> unique("call"))
+        )
+
+      direct = Jason.decode!(raw_direct)
+      assert direct["status"] == "sent"
+      assert direct["approval_mode"] == "allowlist"
+      assert direct["provider"] == "slack"
+
+      # DM send via open_id opens channel with conversations.open
+      FakeOpenApi.route("POST", "/api/users.info", %{
+        "ok" => true,
+        "user" => %{"id" => "U0PEER999", "profile" => %{"display_name" => "Alex"}}
+      })
+
+      FakeOpenApi.route("POST", "/api/conversations.open", %{
+        "ok" => true,
+        "channel" => %{"id" => "D0DM999"}
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "D0DM999",
+        "ts" => "1734160000.000300"
+      })
+
+      {:ok, _} =
+        PersonalIM.add_trusted_target(env.ws.id, %{
+          "provider" => "slack",
+          "target_type" => "open_id",
+          "target_id" => "U0PEER999",
+          "label" => "Alex"
+        })
+
+      raw_dm =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "open_id",
+            "target_id" => "U0PEER999",
+            "text" => "Quick ping"
+          },
+          Map.put(env.ctx, :tool_call_id, "tc_" <> unique("call"))
+        )
+
+      dm = Jason.decode!(raw_dm)
+      assert dm["status"] == "sent"
+      assert dm["message_id"] == "1734160000.000300"
+
+      assert Enum.any?(FakeOpenApi.requests(), fn r ->
+               r.path == "/api/conversations.open" and r.body["users"] == "U0PEER999"
+             end)
+
+      # Immutable audit rows recorded for Slack
+      {:ok, audits} = PersonalIM.list_send_audits(env.user, env.session, env.group_id)
+      assert length(audits) == 3
+      assert Enum.all?(audits, &(&1["provider"] == "slack" and &1["status"] == "sent"))
+
+      # Replying to an in-thread child message ts resolves canonical parent thread_ts
+      FakeOpenApi.route("GET", "/api/conversations.replies", %{
+        "ok" => true,
+        "messages" => [
+          %{
+            "ts" => "1734160000.000150",
+            "thread_ts" => "1734160000.000100",
+            "text" => "child reply"
+          }
+        ]
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0TEST123",
+        "ts" => "1734160000.000400"
+      })
+
+      raw_child_reply =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0TEST123",
+            "reply_to_message_id" => "1734160000.000150",
+            "reply_in_thread" => true,
+            "text" => "Replying to child message."
+          },
+          Map.put(env.ctx, :tool_call_id, "tc_" <> unique("call"))
+        )
+
+      child_reply = Jason.decode!(raw_child_reply)
+      assert child_reply["status"] == "sent"
+      assert child_reply["message_id"] == "1734160000.000400"
+
+      last_post =
+        FakeOpenApi.requests()
+        |> Enum.filter(&(&1.path == "/api/chat.postMessage"))
+        |> List.last()
+
+      assert last_post.body["thread_ts"] == "1734160000.000100"
+    end
+
+    test "Slack Team Workspace ignores Feishu/Lark 4A directory email match, but fails closed when org disables im_speak" do
+      org_id = unique("org")
+      env = setup_slack_owner_workspace!(kind: "team", org_id: org_id, alias: "slack-member")
+
+      # Org enforces require_directory_email_match (Feishu/Lark only) -> Slack still allowed
+      :persistent_term.put({FakeCftBridge, :policies}, %{
+        org_id => %{
+          require_directory_email_match: true,
+          personal_im_attribution_suffix: true,
+          disabled_personal_im_capabilities: []
+        }
+      })
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0TEAM1", "name" => "team", "is_im" => false}
+      })
+
+      assert PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: env.tenant_id,
+               group_id: env.group_id
+             })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0TEAM1",
+            "text" => "Team Slack check"
+          },
+          env.ctx
+        )
+
+      assert Jason.decode!(raw_json)["status"] == "running"
+
+      # Org disables im_speak -> Slack personal_im.send_message fails closed
+      :persistent_term.put({FakeCftBridge, :policies}, %{
+        org_id => %{
+          require_directory_email_match: false,
+          personal_im_attribution_suffix: false,
+          disabled_personal_im_capabilities: ["im_speak"]
+        }
+      })
+
+      refute PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: env.tenant_id,
+               group_id: env.group_id
+             })
+
+      assert {:tool_failure, _body, "capability_disabled_by_org_policy", "user_reportable", _msg,
+              []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0TEAM1",
+                   "text" => "Should be blocked"
+                 },
+                 Map.put(env.ctx, :tool_call_id, "tc_" <> unique("call"))
+               )
+    end
+
+    test "Slack account with only non-chat write scopes (reactions:write) is rejected by prepare_send with missing_im_speak_scope" do
+      env =
+        setup_slack_owner_workspace!(
+          alias: "slack",
+          scopes: ["channels:read", "reactions:write"]
+        )
+
+      assert {:tool_failure, _body, "missing_im_speak_scope", "user_reportable", msg, []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0TEST123",
+                   "text" => "Missing chat:write"
+                 },
+                 env.ctx
+               )
+
+      assert msg =~ "chat:write"
+      assert msg =~ ~s(alias: "slack")
+    end
+
+    test "Plugins-UI Slack managed_oauth connection (owner: nil, comma_member set) discloses, verifies reply, and sends end-to-end" do
+      env = setup_slack_owner_workspace!(alias: "slack", owner: nil, comma_member: true)
+
+      assert PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: env.tenant_id,
+               group_id: env.group_id
+             })
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0STILL1", "name" => "still-fail", "is_im" => false}
+      })
+
+      FakeOpenApi.route("GET", "/api/conversations.replies", %{
+        "ok" => true,
+        "messages" => [%{"ts" => "1734160100.000100", "text" => "root"}]
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0STILL1",
+        "ts" => "1734160100.000200"
+      })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0STILL1",
+            "reply_to_message_id" => "1734160100.000100",
+            "reply_in_thread" => true,
+            "text" => "Use comma style."
+          },
+          env.ctx
+        )
+
+      created = Jason.decode!(raw_json)
+      assert created["status"] == "running"
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{
+            "approved" => true,
+            "trust_target" => false,
+            "content_sha256" => digest
+          }
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "sent"
+      assert resp["personal_im_send"]["message_id"] == "1734160100.000200"
+      assert resp["personal_im_send"]["target_label"] == "#still-fail"
+      assert resp["personal_im_send"]["target_label_verified"] == true
+
+      post_req =
+        FakeOpenApi.requests()
+        |> Enum.find(&(&1.path == "/api/chat.postMessage"))
+
+      assert post_req.authorization == "Bearer xoxp-lin-personal-token"
+      assert post_req.body["channel"] == "C0STILL1"
+      assert post_req.body["thread_ts"] == "1734160100.000100"
+      assert post_req.body["text"] == "Use comma style."
+    end
+
+    test "Slack connections without owner fail closed unless comma_member matches the sole-owner Workspace (and conflicting owner fails)" do
+      # 1. Shared / unowned Slack connection (owner: nil, comma_member: nil)
+      unowned = setup_slack_owner_workspace!(alias: "slack", owner: nil, comma_member: false)
+
+      refute PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: unowned.tenant_id,
+               group_id: unowned.group_id
+             })
+
+      assert {:tool_failure, _body, "member_account_not_connected", "user_reportable", _msg, []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0STILL1",
+                   "text" => "Should fail"
+                 },
+                 unowned.ctx
+               )
+
+      # 2. Wrong workspace in comma_member
+      wrong_ws =
+        setup_slack_owner_workspace!(
+          alias: "slack",
+          owner: nil,
+          comma_member: %{"user_id" => "usr_someone_else", "workspace_id" => "ws_other"}
+        )
+
+      refute PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: wrong_ws.tenant_id,
+               group_id: wrong_ws.group_id
+             })
+
+      # 3. Conflicting explicit owner even when comma_member matches
+      conflicting =
+        setup_slack_owner_workspace!(
+          alias: "slack",
+          owner: "comma_user|usr_other_owner",
+          comma_member: true
+        )
+
+      refute PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: conflicting.tenant_id,
+               group_id: conflicting.group_id
+             })
+
+      # 4. Multi-member Workspace fails closed even with matching comma_member
+      shared_ws = setup_slack_owner_workspace!(alias: "slack", owner: nil, comma_member: true)
+      {:ok, colleague} = Accounts.create_user(%{"email" => "#{unique("alex")}@example.com"})
+
+      {:ok, _} =
+        %WorkspaceMembership{}
+        |> WorkspaceMembership.changeset(%{
+          workspace_id: shared_ws.ws.id,
+          user_id: colleague["id"],
+          role: "member",
+          status: "active"
+        })
+        |> Repo.insert()
+
+      refute PersonalIMSend.disclosed?(%{
+               role: "router",
+               tenant_id: shared_ws.tenant_id,
+               group_id: shared_ws.group_id
+             })
     end
   end
 end

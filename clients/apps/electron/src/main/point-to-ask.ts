@@ -24,6 +24,80 @@ export type PointToAskProvider = {
   dictationTicket(_input?: void): Promise<{ ticket: string; url: string } | null>;
   transcribeDictation(input: { audio: Uint8Array }): Promise<{ transcript: string }>;
 };
+export type PointToAskBridgeState = {
+  active: boolean;
+  enabled: boolean;
+  mode?: PointToAskView["mode"] | undefined;
+  appName?: string | undefined;
+  bundleId?: string | undefined;
+  summary?: string | undefined;
+  bounds?: ScreenBounds | undefined;
+  protectedTarget?: boolean | undefined;
+  editableTarget?: PointToAskView["editableTarget"] | undefined;
+  status?: PointToAskView["status"] | undefined;
+  messagesCount: number;
+  found?: boolean | undefined;
+  regionNotice?: PointToAskView["regionNotice"] | undefined;
+};
+export type PointToAskDriveCommand =
+  | { op: "state" }
+  | { op: "open" }
+  | { op: "hover"; x: number; y: number; expectedWindowId?: number | undefined }
+  | {
+      op: "select";
+      x?: number | undefined;
+      y?: number | undefined;
+      expectedWindowId?: number | undefined;
+    }
+  | {
+      op: "select_region";
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      expectedWindowId?: number | undefined;
+    }
+  | { op: "submit"; text: string }
+  | { op: "cancel" };
+export type PointToAskDriveOptions = {
+  signal?: AbortSignal | undefined;
+  onDispatched?: (() => void) | undefined;
+};
+export type PointToAskDriveResult =
+  | { ok: true; state: PointToAskBridgeState }
+  | {
+      ok: false;
+      error: string;
+      message: string;
+      state?: PointToAskBridgeState | undefined;
+    };
+type PointToAskSessionHandle = {
+  snapshot(): PointToAskBridgeState;
+  hoverImmediate(
+    x: number,
+    y: number,
+    expectedWindowId?: number,
+    options?: PointToAskDriveOptions
+  ): Promise<PointToAskDriveResult>;
+  selectAt(
+    x?: number,
+    y?: number,
+    expectedWindowId?: number,
+    options?: PointToAskDriveOptions
+  ): Promise<PointToAskDriveResult>;
+  selectRegion(
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    expectedWindowId?: number,
+    options?: PointToAskDriveOptions
+  ): Promise<PointToAskDriveResult>;
+  submit(
+    text: string,
+    options?: PointToAskDriveOptions
+  ): Promise<PointToAskDriveResult>;
+};
 type Home = Pick<
   NonNullable<ChatViewValue["state"]>,
   "messages" | "assistantDraft" | "activity"
@@ -33,6 +107,9 @@ export type PointToAskWindow = {
   originX: number;
   originY: number;
   cursor?: { x: number; y: number } | undefined;
+  moveToPoint?:
+    | ((x: number, y: number) => { originX: number; originY: number })
+    | undefined;
   anchor(target: ScreenBounds): { x: number; y: number };
   setInteractive(value: boolean): void;
   paint(height: number, target?: ScreenBounds): void;
@@ -138,6 +215,7 @@ export class PointToAskController implements PointToAskProvider {
   #blank = false;
   #close: (() => void) | undefined;
   #action: ((a: PointToAskAction) => Promise<void>) | undefined;
+  #session: PointToAskSessionHandle | undefined;
   constructor(private readonly deps: PointToAskDeps) {
     this.#shortcut =
       deps.initialShortcut === undefined
@@ -245,6 +323,182 @@ export class PointToAskController implements PointToAskProvider {
   cancel() {
     this.#close?.();
   }
+  #inactiveState(): PointToAskBridgeState {
+    return { active: false, enabled: this.#enabled, messagesCount: 0 };
+  }
+  #checkOpenPreconditions(): PointToAskDriveResult | undefined {
+    if (!this.#enabled) {
+      return {
+        ok: false,
+        error: "point_to_ask_disabled",
+        message: "Point to Ask is disabled.",
+        state: this.#inactiveState(),
+      };
+    }
+    if (!this.deps.currentScope()) {
+      return {
+        ok: false,
+        error: "no_workspace",
+        message: "No active workspace is available for Point to Ask.",
+        state: this.#inactiveState(),
+      };
+    }
+    if (!this.#pointer) {
+      return {
+        ok: false,
+        error: "pointer_unavailable",
+        message: "Screen pointer is unavailable.",
+        state: this.#inactiveState(),
+      };
+    }
+    return undefined;
+  }
+  #ensurePickingSession():
+    | { ok: true; session: PointToAskSessionHandle }
+    | { ok: false; result: PointToAskDriveResult } {
+    if (this.#session && this.#session.snapshot().mode === "picking") {
+      return { ok: true, session: this.#session };
+    }
+    const preconditionError = this.#checkOpenPreconditions();
+    if (preconditionError) return { ok: false, result: preconditionError };
+    this.startPicking();
+    if (!this.#session) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          error: "unavailable",
+          message: "Could not open Point to Ask overlay.",
+          state: this.#inactiveState(),
+        },
+      };
+    }
+    return { ok: true, session: this.#session };
+  }
+  async drive(
+    command: PointToAskDriveCommand,
+    options?: PointToAskDriveOptions
+  ): Promise<PointToAskDriveResult> {
+    if (options?.signal?.aborted) {
+      return {
+        ok: false,
+        error: "cancelled",
+        message: "Point to Ask request was cancelled.",
+        state: this.#session ? this.#session.snapshot() : this.#inactiveState(),
+      };
+    }
+    switch (command.op) {
+      case "state":
+        return {
+          ok: true,
+          state: this.#session ? this.#session.snapshot() : this.#inactiveState(),
+        };
+      case "cancel":
+        this.cancel();
+        return { ok: true, state: this.#inactiveState() };
+      case "open": {
+        const preconditionError = this.#checkOpenPreconditions();
+        if (preconditionError) return preconditionError;
+        this.startPicking();
+        if (!this.#session) {
+          return {
+            ok: false,
+            error: "unavailable",
+            message: "Could not open Point to Ask overlay.",
+            state: this.#inactiveState(),
+          };
+        }
+        return { ok: true, state: this.#session.snapshot() };
+      }
+      case "hover": {
+        if (!Number.isFinite(command.x) || !Number.isFinite(command.y)) {
+          return {
+            ok: false,
+            error: "invalid_argument",
+            message: "hover requires finite x and y coordinates.",
+            state: this.#session ? this.#session.snapshot() : this.#inactiveState(),
+          };
+        }
+        const ensured = this.#ensurePickingSession();
+        if (!ensured.ok) return ensured.result;
+        return ensured.session.hoverImmediate(
+          command.x,
+          command.y,
+          command.expectedWindowId,
+          options
+        );
+      }
+      case "select": {
+        const hasX = command.x !== undefined;
+        const hasY = command.y !== undefined;
+        if (
+          hasX !== hasY ||
+          (hasX && (!Number.isFinite(command.x) || !Number.isFinite(command.y)))
+        ) {
+          return {
+            ok: false,
+            error: "invalid_argument",
+            message: "select requires finite x and y coordinates when provided.",
+            state: this.#session ? this.#session.snapshot() : this.#inactiveState(),
+          };
+        }
+        const ensured = this.#ensurePickingSession();
+        if (!ensured.ok) return ensured.result;
+        return ensured.session.selectAt(
+          command.x,
+          command.y,
+          command.expectedWindowId,
+          options
+        );
+      }
+      case "select_region": {
+        if (
+          !Number.isFinite(command.x) ||
+          !Number.isFinite(command.y) ||
+          !Number.isFinite(command.w) ||
+          !Number.isFinite(command.h) ||
+          command.w <= 0 ||
+          command.h <= 0
+        ) {
+          return {
+            ok: false,
+            error: "invalid_argument",
+            message: "select_region requires finite x, y and positive w, h.",
+            state: this.#session ? this.#session.snapshot() : this.#inactiveState(),
+          };
+        }
+        const ensured = this.#ensurePickingSession();
+        if (!ensured.ok) return ensured.result;
+        return ensured.session.selectRegion(
+          command.x,
+          command.y,
+          command.w,
+          command.h,
+          command.expectedWindowId,
+          options
+        );
+      }
+      case "submit": {
+        if (typeof command.text !== "string" || !command.text.trim()) {
+          return {
+            ok: false,
+            error: "invalid_argument",
+            message: "submit requires non-empty text.",
+            state: this.#session ? this.#session.snapshot() : this.#inactiveState(),
+          };
+        }
+        if (!this.#session) {
+          return {
+            ok: false,
+            error: "not_in_panel",
+            message: "Point to Ask is not active; select a target first.",
+            state: this.#inactiveState(),
+          };
+        }
+        return this.#session.submit(command.text, options);
+      }
+    }
+  }
   startPicking() {
     if (!this.#enabled) return;
     this.cancel();
@@ -259,7 +513,7 @@ export class PointToAskController implements PointToAskProvider {
     let cancelAutoClose: (() => void) | undefined;
     const close = () => {
       if (!current()) return;
-      this.#close = this.#action = undefined;
+      this.#close = this.#action = this.#session = undefined;
       cancelHover?.();
       cancelAutoClose?.();
       cancelAutoClose = undefined;
@@ -299,6 +553,7 @@ export class PointToAskController implements PointToAskProvider {
     let noticeUntil = -Infinity;
     let cachedIcon: string | undefined;
     let hit: ScreenPointerHit | undefined;
+    let lastHoverPoint: { x: number; y: number } | undefined;
     let fillTarget: { pid: number; windowId: number; bounds: ScreenBounds } | undefined;
     let filling = false;
     let context: ScreenContext | undefined;
@@ -412,9 +667,10 @@ export class PointToAskController implements PointToAskProvider {
         file = await d.prepareScreenshotRef(workspace, snap.screenshotPngBase64, check);
       check();
     };
-    const dispatch = async (req: Send) => {
+    const dispatch = async (req: Send, options?: PointToAskDriveOptions) => {
       try {
         check();
+        options?.onDispatched?.();
         const reply = await d.sendMessage(Object.freeze(req));
         if (!current()) return;
         if (reply.workspace_id !== workspace || !reply.message_id) return openMain();
@@ -427,6 +683,677 @@ export class PointToAskController implements PointToAskProvider {
           publish();
         }
       }
+    };
+    const syncDisplayForPoint = (x: number, y: number) => {
+      const nextOrigin = win.moveToPoint?.(x, y);
+      if (
+        nextOrigin &&
+        (nextOrigin.originX !== view.originX || nextOrigin.originY !== view.originY)
+      ) {
+        view.originX = nextOrigin.originX;
+        view.originY = nextOrigin.originY;
+      }
+    };
+    const snapshot = (): PointToAskBridgeState => ({
+      active: current(),
+      enabled: this.#enabled,
+      mode: view.mode,
+      appName: view.appName,
+      bundleId: view.bundleId,
+      summary: view.summary,
+      bounds: view.bounds ? { ...view.bounds } : undefined,
+      protectedTarget: view.protectedTarget,
+      editableTarget: view.editableTarget ? { ...view.editableTarget } : undefined,
+      status: view.status,
+      messagesCount: view.messages.length,
+      ...(hit ? { found: hit.found } : {}),
+      ...(view.regionNotice ? { regionNotice: view.regionNotice } : {}),
+    });
+    const performHover = async (
+      x: number,
+      y: number,
+      options?: PointToAskDriveOptions
+    ): Promise<
+      | { kind: "hit"; hit: ScreenPointerHit }
+      | { kind: "unchanged"; hit: ScreenPointerHit }
+      | { kind: "none" }
+      | { kind: "cancelled" }
+      | { kind: "superseded" }
+      | { kind: "closed" }
+    > => {
+      if (options?.signal?.aborted) return { kind: "cancelled" };
+      const id = ++hoverId;
+      let failed = false;
+      const next = await pointer.hitTestAsync(x, y, view.bundleId ?? "").catch(() => {
+        failed = true;
+        if (id === hoverId) close();
+        return null;
+      });
+      if (!current()) return { kind: "closed" };
+      if (options?.signal?.aborted) return { kind: "cancelled" };
+      if (failed || id !== hoverId) return { kind: "superseded" };
+      // Native ScreenPointer returns null when hovering the same AX leaf (unchanged target).
+      if (next === null) {
+        if (hit) {
+          lastHoverPoint = { x, y };
+          return { kind: "unchanged", hit };
+        }
+        return { kind: "none" };
+      }
+      hit = next;
+      lastHoverPoint = { x, y };
+      view.bounds = hit.bounds;
+      view.appName = hit.appName ?? "";
+      cachedIcon =
+        hit.bundleId !== view.bundleId ? hit.appIcon : (hit.appIcon ?? cachedIcon);
+      view.bundleId = hit.bundleId;
+      view.appIcon = hit.appIcon;
+      view.summary = hit.windowOnly ? "" : (hit.summary ?? "");
+      view.protectedTarget = hit.protected;
+      view.editableTarget = undefined;
+      if (d.clock.now() >= noticeUntil) view.regionNotice = undefined;
+      publish();
+      return { kind: "hit", hit };
+    };
+    const performSelect = async (
+      x: number,
+      y: number,
+      options?: PointToAskDriveOptions
+    ): Promise<"ok" | "cancelled" | "closed"> => {
+      if (!hit?.found || hit.protected || !hit.bounds) return "closed";
+      const { pid, windowId: wid, windowOnly } = hit;
+      if (!pid || !wid) return "closed";
+      const { x: bx, y: by, w, h } = hit.bounds;
+      cancelHover?.();
+      ++hoverId;
+      noticeUntil = -Infinity;
+      view.regionNotice = undefined;
+      view.fillBack = undefined;
+      view.editableTarget = undefined;
+      fillTarget = undefined;
+
+      // When driven with a cancellation signal, complete snapshotAsync before committing
+      // panel mode or calling prepareScreenshotRef so cancellation never mutates UI or uploads.
+      if (options?.signal) {
+        if (options.signal.aborted) return "cancelled";
+        const snap = await pointer
+          .snapshotAsync(x, y, pid, wid, bx, by, w, h, windowOnly)
+          .catch(() => undefined);
+        if (!current()) return "closed";
+        if (options.signal.aborted) return "cancelled";
+        const parsed = screenContextSchema.safeParse(snap?.screenContext);
+        if (
+          !snap ||
+          snap.aborted ||
+          snap.stale ||
+          snap.protected ||
+          snap.windowOnly !== windowOnly ||
+          !parsed.success ||
+          Buffer.byteLength(JSON.stringify(parsed.data)) > 16384
+        ) {
+          close();
+          return "closed";
+        }
+        context = parsed.data;
+        if (!snap.windowOnly && !snap.protected && snap.editable) {
+          fillTarget = {
+            pid,
+            windowId: wid,
+            bounds: { x: bx, y: by, w, h },
+          };
+          view.editableTarget = { mode: snap.hasSelection ? "replace" : "insert" };
+        } else {
+          fillTarget = undefined;
+          view.editableTarget = undefined;
+        }
+        if (options.signal.aborted) return "cancelled";
+        const onAbort = () => {
+          if (current()) close();
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        let abortedDuringPrepare = false;
+        try {
+          view.mode = "panel";
+          view.anchor = win.anchor(hit.bounds);
+          publish();
+          win.setInteractive(false);
+          const checkWithSignal = () => {
+            check();
+            if (options.signal?.aborted) throw new Error("Selection cancelled");
+          };
+          prepared = Promise.all([
+            !snap.protected && snap.screenshotPngBase64
+              ? d
+                  .prepareScreenshotRef(
+                    workspace,
+                    snap.screenshotPngBase64,
+                    checkWithSignal
+                  )
+                  .then((r) => {
+                    checkWithSignal();
+                    file = r;
+                  })
+              : Promise.resolve(),
+            subscribe(),
+          ]).catch(() => {
+            if (options.signal?.aborted) {
+              abortedDuringPrepare = true;
+            }
+            close();
+          });
+          await prepared;
+        } finally {
+          options.signal.removeEventListener("abort", onAbort);
+        }
+        if (abortedDuringPrepare || options.signal.aborted) {
+          if (current()) close();
+          return "cancelled";
+        }
+        return current() ? "ok" : "closed";
+      }
+
+      view.mode = "panel";
+      view.anchor = win.anchor(hit.bounds);
+      publish();
+      win.setInteractive(false);
+      prepared = Promise.all([
+        capture(x, y, pid, wid, bx, by, w, h, windowOnly),
+        subscribe(),
+      ]).catch(close);
+      await prepared;
+      return current() ? "ok" : "closed";
+    };
+    const performSelectRegion = async (
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      expectedWindowId?: number,
+      options?: PointToAskDriveOptions
+    ): Promise<"ok" | "aborted" | "target_changed" | "cancelled" | "closed"> => {
+      if (options?.signal?.aborted) return "cancelled";
+      selectingRegion = true;
+      cancelHover?.();
+      ++hoverId;
+      noticeUntil = -Infinity;
+      view.regionNotice = undefined;
+      const prevBundleId = view.bundleId;
+      const snap = await (
+        expectedWindowId !== undefined
+          ? pointer.snapshotRegionAsync(x, y, w, h, expectedWindowId)
+          : pointer.snapshotRegionAsync(x, y, w, h)
+      ).catch(() => undefined);
+      selectingRegion = false;
+      if (!current() || view.mode !== "picking") return "closed";
+      if (options?.signal?.aborted) return "cancelled";
+      if (
+        snap?.abortReason === "target_changed" ||
+        (expectedWindowId !== undefined &&
+          snap?.windowId !== undefined &&
+          snap.windowId !== expectedWindowId)
+      ) {
+        return "target_changed";
+      }
+      const parsed = screenContextSchema.safeParse(snap?.screenContext);
+      const b = parsed.success ? parsed.data.target?.bounds : undefined;
+      const png = snap?.screenshotPngBase64;
+      if (
+        !snap ||
+        snap.aborted ||
+        snap.stale ||
+        snap.protected ||
+        !png ||
+        !parsed.success ||
+        !b ||
+        Buffer.byteLength(JSON.stringify(parsed.data)) > 16384
+      ) {
+        const reason =
+          snap?.abortReason ??
+          (!snap
+            ? "ipc_error"
+            : snap.stale
+              ? "stale"
+              : snap.protected
+                ? "protected"
+                : !png
+                  ? "no_screenshot"
+                  : "invalid_context");
+        d.logger?.warn("point-to-ask.selectRegion.aborted", {
+          reason,
+          bundleId: prevBundleId,
+        });
+        hit = view.bounds = view.bundleId = view.appIcon = cachedIcon = undefined;
+        view.appName = view.summary = "";
+        view.protectedTarget = snap?.protected ?? false;
+        view.regionNotice = mapRegionNotice(snap);
+        noticeUntil = d.clock.now() + 3000;
+        publish();
+        return "aborted";
+      }
+      if (options?.signal?.aborted) return "cancelled";
+      const onAbort = () => {
+        if (current()) close();
+      };
+      options?.signal?.addEventListener("abort", onAbort, { once: true });
+      let abortedDuringPrepare = false;
+      try {
+        context = parsed.data;
+        fillTarget = undefined;
+        cachedIcon =
+          snap.appIcon ??
+          (view.bundleId === context.app.bundle_id ? cachedIcon : undefined);
+        Object.assign(view, {
+          appIcon: cachedIcon,
+          bounds: b,
+          appName: context.app.name,
+          bundleId: context.app.bundle_id,
+          summary: `${Math.round(b.w)} × ${Math.round(b.h)}`,
+          protectedTarget: false,
+          editableTarget: undefined,
+          fillBack: undefined,
+          mode: "panel",
+          status: "ready",
+          anchor: win.anchor(b),
+        });
+        publish();
+        win.setInteractive(false);
+        const checkWithSignal = () => {
+          check();
+          if (options?.signal?.aborted) throw new Error("Selection cancelled");
+        };
+        prepared = Promise.all([
+          d.prepareScreenshotRef(workspace, png, checkWithSignal).then((r) => {
+            checkWithSignal();
+            file = r;
+          }),
+          subscribe(),
+        ]).catch(() => {
+          if (options?.signal?.aborted) {
+            abortedDuringPrepare = true;
+          }
+          close();
+        });
+        await prepared;
+      } finally {
+        options?.signal?.removeEventListener("abort", onAbort);
+      }
+      if (abortedDuringPrepare || options?.signal?.aborted) {
+        if (current()) close();
+        return "cancelled";
+      }
+      return current() ? "ok" : "closed";
+    };
+    const performSubmit = async (
+      rawText: string,
+      options?: PointToAskDriveOptions
+    ): Promise<"ok" | "cancelled" | "closed"> => {
+      const trimmed = rawText.trim();
+      if (
+        !prepared ||
+        !trimmed ||
+        (view.status !== "ready" && view.status !== "answered")
+      )
+        return "closed";
+      if (options?.signal?.aborted) return "cancelled";
+      const prevStatus = view.status;
+      const prevMessages = view.messages;
+      const hadAnchor = view.anchor;
+      if (view.anchor) {
+        view.anchor = undefined;
+        win.setInteractive(true);
+      }
+      cancelAutoClose?.();
+      cancelAutoClose = undefined;
+      view.fillBack = undefined;
+      const id = crypto.randomUUID();
+      view.messages = [...view.messages, { role: "user", text: trimmed, id }];
+      pending = undefined;
+      view.status = "sending";
+      view.draftText = "";
+      view.activitySummary = undefined;
+      publish();
+      await prepared;
+      if (!current() || !context || d.currentScope() !== workspace) {
+        close();
+        return "closed";
+      }
+      if (options?.signal?.aborted) {
+        view.messages = prevMessages;
+        view.status = prevStatus;
+        if (hadAnchor) {
+          view.anchor = hadAnchor;
+          win.setInteractive(false);
+        }
+        publish();
+        return "cancelled";
+      }
+      request = {
+        workspace,
+        client_request_id: id,
+        text: trimmed,
+        screen_context: context,
+        ...(latest
+          ? { reply_to_message_id: latest }
+          : file
+            ? { local_files: [file] }
+            : {}),
+      };
+      await dispatch(request, options);
+      return current() ? "ok" : "closed";
+    };
+    this.#session = {
+      snapshot,
+      hoverImmediate: async (x, y, expectedWindowId, options) => {
+        if (options?.signal?.aborted) {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask request was cancelled.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (!current() || view.mode !== "picking" || selectingRegion) {
+          return {
+            ok: false,
+            error: "not_picking",
+            message: "Point to Ask is not in picking mode.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        syncDisplayForPoint(x, y);
+        cancelHover?.();
+        cancelHover = undefined;
+        lastHover = d.clock.now();
+        const result = await performHover(x, y, options);
+        if (result.kind === "closed" || !current()) {
+          return {
+            ok: false,
+            error: "session_closed",
+            message: "Point to Ask session closed while hovering.",
+            state: this.#inactiveState(),
+          };
+        }
+        if (result.kind === "cancelled" || options?.signal?.aborted) {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask request was cancelled.",
+            state: snapshot(),
+          };
+        }
+        if (result.kind === "superseded") {
+          return {
+            ok: false,
+            error: "hover_superseded",
+            message: "Hover was superseded by a newer request.",
+            state: snapshot(),
+          };
+        }
+        if (result.kind === "unchanged") {
+          // Ensure any updated display origin is published even when AX leaf did not change.
+          publish();
+        }
+        if (
+          expectedWindowId !== undefined &&
+          (!hit?.found || hit.windowId !== expectedWindowId)
+        ) {
+          return {
+            ok: false,
+            error: "target_changed",
+            message:
+              "Target window is occluded or no longer matches the snapshot window.",
+            state: snapshot(),
+          };
+        }
+        return { ok: true, state: snapshot() };
+      },
+      selectAt: async (x, y, expectedWindowId, options) => {
+        if (options?.signal?.aborted) {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask request was cancelled.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (!current() || view.mode !== "picking" || selectingRegion) {
+          return {
+            ok: false,
+            error: "not_picking",
+            message: "Point to Ask is not in picking mode.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        let targetX = x;
+        let targetY = y;
+        if (targetX !== undefined && targetY !== undefined) {
+          syncDisplayForPoint(targetX, targetY);
+          cancelHover?.();
+          cancelHover = undefined;
+          lastHover = d.clock.now();
+          const result = await performHover(targetX, targetY, options);
+          if (result.kind === "closed" || !current()) {
+            return {
+              ok: false,
+              error: "session_closed",
+              message: "Point to Ask session closed while resolving target.",
+              state: this.#inactiveState(),
+            };
+          }
+          if (result.kind === "cancelled" || options?.signal?.aborted) {
+            return {
+              ok: false,
+              error: "cancelled",
+              message: "Point to Ask request was cancelled.",
+              state: snapshot(),
+            };
+          }
+          if (result.kind === "superseded") {
+            return {
+              ok: false,
+              error: "hover_superseded",
+              message: "Select was superseded by a newer hover.",
+              state: snapshot(),
+            };
+          }
+        }
+        // Check protected before pid/windowId because native ScreenPointer omits pid/windowId on protected targets.
+        if (hit?.protected) {
+          return {
+            ok: false,
+            error: "protected_target",
+            message: "The target is protected and cannot be selected.",
+            state: snapshot(),
+          };
+        }
+        if (!hit?.found || !hit.bounds || !hit.pid || !hit.windowId) {
+          return {
+            ok: false,
+            error: "no_target",
+            message: "No selectable UI target at the given coordinates.",
+            state: snapshot(),
+          };
+        }
+        if (expectedWindowId !== undefined && hit.windowId !== expectedWindowId) {
+          return {
+            ok: false,
+            error: "target_changed",
+            message:
+              "Target window is occluded or no longer matches the snapshot window.",
+            state: snapshot(),
+          };
+        }
+        const selectX = targetX ?? lastHoverPoint?.x ?? hit.bounds.x + hit.bounds.w / 2;
+        const selectY = targetY ?? lastHoverPoint?.y ?? hit.bounds.y + hit.bounds.h / 2;
+        syncDisplayForPoint(selectX, selectY);
+        const selectOutcome = await performSelect(selectX, selectY, options);
+        if (selectOutcome === "cancelled") {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask select was cancelled.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (selectOutcome === "closed" || !current()) {
+          return {
+            ok: false,
+            error: "capture_failed",
+            message: "Failed to capture the selected target.",
+            state: this.#inactiveState(),
+          };
+        }
+        return { ok: true, state: snapshot() };
+      },
+      selectRegion: async (x, y, w, h, expectedWindowId, options) => {
+        if (options?.signal?.aborted) {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask request was cancelled.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (!current() || view.mode !== "picking" || selectingRegion) {
+          return {
+            ok: false,
+            error: "not_picking",
+            message: "Point to Ask is not in picking mode.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        const centerX = x + w / 2;
+        const centerY = y + h / 2;
+        syncDisplayForPoint(centerX, centerY);
+        if (expectedWindowId !== undefined) {
+          const checkHit = await performHover(centerX, centerY, options);
+          if (checkHit.kind === "closed" || !current()) {
+            return {
+              ok: false,
+              error: "session_closed",
+              message: "Point to Ask session closed while verifying region target.",
+              state: this.#inactiveState(),
+            };
+          }
+          if (checkHit.kind === "cancelled" || options?.signal?.aborted) {
+            return {
+              ok: false,
+              error: "cancelled",
+              message: "Point to Ask request was cancelled.",
+              state: snapshot(),
+            };
+          }
+          if (
+            checkHit.kind === "superseded" ||
+            !hit?.found ||
+            hit.protected ||
+            hit.windowId !== expectedWindowId
+          ) {
+            return {
+              ok: false,
+              error: "target_changed",
+              message:
+                "Target window is occluded or no longer matches the snapshot window.",
+              state: snapshot(),
+            };
+          }
+        }
+        const outcome = await performSelectRegion(
+          x,
+          y,
+          w,
+          h,
+          expectedWindowId,
+          options
+        );
+        if (outcome === "cancelled") {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask region selection was cancelled.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (outcome === "target_changed") {
+          return {
+            ok: false,
+            error: "target_changed",
+            message:
+              "Target window is occluded or no longer matches the snapshot window.",
+            state: snapshot(),
+          };
+        }
+        if (outcome === "aborted") {
+          return {
+            ok: false,
+            error: "region_aborted",
+            message: `Region selection aborted (${view.regionNotice ?? "capture_failed"}).`,
+            state: snapshot(),
+          };
+        }
+        if (outcome === "closed" || !current()) {
+          return {
+            ok: false,
+            error: "capture_failed",
+            message: "Point to Ask session closed during region capture.",
+            state: this.#inactiveState(),
+          };
+        }
+        return { ok: true, state: snapshot() };
+      },
+      submit: async (rawText, options) => {
+        if (options?.signal?.aborted) {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask request was cancelled.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (!current() || view.mode !== "panel") {
+          return {
+            ok: false,
+            error: "not_in_panel",
+            message: "Point to Ask is not in panel mode; select a target first.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (!prepared || (view.status !== "ready" && view.status !== "answered")) {
+          return {
+            ok: false,
+            error: "not_ready",
+            message: `Point to Ask panel is not ready (status: ${view.status}).`,
+            state: snapshot(),
+          };
+        }
+        const outcome = await performSubmit(rawText, options);
+        if (outcome === "cancelled") {
+          return {
+            ok: false,
+            error: "cancelled",
+            message: "Point to Ask submit was cancelled before dispatch.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
+        if (outcome === "closed" || !current()) {
+          return {
+            ok: false,
+            error: "session_closed",
+            message: "Point to Ask session closed while submitting.",
+            state: this.#inactiveState(),
+          };
+        }
+        const nextState = snapshot();
+        if (nextState.status === "error") {
+          return {
+            ok: false,
+            error: "send_failed",
+            message: "Failed to send Point to Ask question.",
+            state: nextState,
+          };
+        }
+        return { ok: true, state: nextState };
+      },
     };
     this.#action = async (a) => {
       switch (a.action) {
@@ -455,25 +1382,8 @@ export class PointToAskController implements PointToAskProvider {
             return;
           }
           lastHover = d.clock.now();
-          const id = ++hoverId;
-          const next = await pointer
-            .hitTestAsync(a.x, a.y, view.bundleId ?? "")
-            .catch(() => {
-              if (id === hoverId) close();
-            });
-          if (!current() || id !== hoverId || !next) return;
-          hit = next;
-          view.bounds = hit.bounds;
-          view.appName = hit.appName ?? "";
-          cachedIcon =
-            hit.bundleId !== view.bundleId ? hit.appIcon : (hit.appIcon ?? cachedIcon);
-          view.bundleId = hit.bundleId;
-          view.appIcon = hit.appIcon;
-          view.summary = hit.windowOnly ? "" : (hit.summary ?? "");
-          view.protectedTarget = hit.protected;
-          view.editableTarget = undefined;
-          if (d.clock.now() >= noticeUntil) view.regionNotice = undefined;
-          return publish();
+          await performHover(a.x, a.y);
+          return;
         }
         case "select": {
           if (
@@ -484,140 +1394,17 @@ export class PointToAskController implements PointToAskProvider {
             !hit.bounds
           )
             return;
-          const { pid, windowId: wid, windowOnly } = hit;
-          if (!pid || !wid) return;
-          const { x, y, w, h } = hit.bounds;
-          cancelHover?.();
-          ++hoverId;
-          noticeUntil = -Infinity;
-          view.regionNotice = undefined;
-          view.fillBack = undefined;
-          view.editableTarget = undefined;
-          fillTarget = undefined;
-          view.mode = "panel";
-          view.anchor = win.anchor(hit.bounds);
-          publish();
-          win.setInteractive(false);
-          prepared = Promise.all([
-            capture(a.x, a.y, pid, wid, x, y, w, h, windowOnly),
-            subscribe(),
-          ]).catch(close);
-          await prepared;
+          await performSelect(a.x, a.y);
           return;
         }
         case "selectRegion": {
           if (view.mode !== "picking" || selectingRegion) return;
-          selectingRegion = true;
-          cancelHover?.();
-          ++hoverId;
-          noticeUntil = -Infinity;
-          view.regionNotice = undefined;
-          const prevBundleId = view.bundleId;
-          const snap = await pointer
-            .snapshotRegionAsync(a.x, a.y, a.w, a.h)
-            .catch(() => undefined);
-          selectingRegion = false;
-          if (!current() || view.mode !== "picking") return;
-          const parsed = screenContextSchema.safeParse(snap?.screenContext);
-          const b = parsed.success ? parsed.data.target?.bounds : undefined;
-          const png = snap?.screenshotPngBase64;
-          if (
-            !snap ||
-            snap.aborted ||
-            snap.stale ||
-            snap.protected ||
-            !png ||
-            !parsed.success ||
-            !b ||
-            Buffer.byteLength(JSON.stringify(parsed.data)) > 16384
-          ) {
-            const reason =
-              snap?.abortReason ??
-              (!snap
-                ? "ipc_error"
-                : snap.stale
-                  ? "stale"
-                  : snap.protected
-                    ? "protected"
-                    : !png
-                      ? "no_screenshot"
-                      : "invalid_context");
-            d.logger?.warn("point-to-ask.selectRegion.aborted", {
-              reason,
-              bundleId: prevBundleId,
-            });
-            hit = view.bounds = view.bundleId = view.appIcon = cachedIcon = undefined;
-            view.appName = view.summary = "";
-            view.protectedTarget = snap?.protected ?? false;
-            view.regionNotice = mapRegionNotice(snap);
-            noticeUntil = d.clock.now() + 3000;
-            return publish();
-          }
-          context = parsed.data;
-          fillTarget = undefined;
-          cachedIcon =
-            snap.appIcon ??
-            (view.bundleId === context.app.bundle_id ? cachedIcon : undefined);
-          Object.assign(view, {
-            appIcon: cachedIcon,
-            bounds: b,
-            appName: context.app.name,
-            bundleId: context.app.bundle_id,
-            summary: `${Math.round(b.w)} × ${Math.round(b.h)}`,
-            protectedTarget: false,
-            editableTarget: undefined,
-            fillBack: undefined,
-            mode: "panel",
-            status: "ready",
-            anchor: win.anchor(b),
-          });
-          publish();
-          win.setInteractive(false);
-          prepared = Promise.all([
-            d.prepareScreenshotRef(workspace, png, check).then((r) => {
-              check();
-              file = r;
-            }),
-            subscribe(),
-          ]).catch(close);
-          await prepared;
+          await performSelectRegion(a.x, a.y, a.w, a.h);
           return;
         }
         case "submit": {
-          if (
-            !prepared ||
-            !a.text.trim() ||
-            (view.status !== "ready" && view.status !== "answered")
-          )
-            return;
-          if (view.anchor) {
-            view.anchor = undefined;
-            win.setInteractive(true);
-          }
-          cancelAutoClose?.();
-          cancelAutoClose = undefined;
-          view.fillBack = undefined;
-          const id = crypto.randomUUID();
-          view.messages = [...view.messages, { role: "user", text: a.text.trim(), id }];
-          pending = undefined;
-          view.status = "sending";
-          view.draftText = "";
-          view.activitySummary = undefined;
-          publish();
-          await prepared;
-          if (!current() || !context || d.currentScope() !== workspace) return close();
-          request = {
-            workspace,
-            client_request_id: id,
-            text: a.text.trim(),
-            screen_context: context,
-            ...(latest
-              ? { reply_to_message_id: latest }
-              : file
-                ? { local_files: [file] }
-                : {}),
-          };
-          return dispatch(request);
+          await performSubmit(a.text);
+          return;
         }
         case "retry":
           if (request && view.status === "error") {

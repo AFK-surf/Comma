@@ -259,15 +259,14 @@ pub fn avatar_node(
             let _ = d
             .width(view::Live::Is(Some(dot)))
             .height(view::Live::Is(Some(dot)))
-            .radius(view::Live::Is(dot / 2.0))
-            .ground(view::Live::By(fn() {
+            // (`ring-2 ring-primary`: the hole round it, under it (seat_node))
+            seat_node(d, 2.0, fn() { colors().bg_primary }, fill=fn() {
               let c = colors()
               match online() {
                 Some(true) => c.fg_success_primary
                 _ => c.fg_quaternary
               }
-            }))
-            .ring(view::Live::By(fn() { (2.0, 0.0, colors().bg_primary) }))
+            })
           })
         })
       None => ()

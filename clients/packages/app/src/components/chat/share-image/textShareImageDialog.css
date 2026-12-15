@@ -313,11 +313,6 @@
     color var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
 }
 
-.comma-text-share-press:active:not(:disabled) {
-  transform: scale(var(--motion-scale-tactile-pressed));
-  transition-duration: var(--motion-duration-press-travel);
-}
-
 @keyframes comma-text-share-fade-in {
   from {
     opacity: 0;

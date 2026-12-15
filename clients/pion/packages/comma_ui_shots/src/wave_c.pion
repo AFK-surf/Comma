@@ -1,0 +1,67 @@
+// (Wave C-UI at 3x, light and dark: the New task window's refusal banner with its 24 close (P-102,
+// NewStationTaskDialog.tsx `error`), and the narrow Task Feed's column tabs with their sliding pill (P-107,
+// TaskFeedView.tsx `TaskFeedNarrowTabs`), settled on a later column and on its way there. Made-up words.)
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "view"
+
+fn wave_c_feed_entry(id : String, title : String, state : comma_app_state::TaskState, back_min : Int64) -> comma_app_state::FeedEntry {
+  comma_app_state::FeedEntry::{
+    id: "e-" + id, conversation: id, group: "g-1", title, state, origin: "", is_loop: false, loop_kind: "",
+    task_updated_ms: comma_app_state::fixture_now_ms - back_min * 60000L, occurred_ms: comma_app_state::fixture_now_ms - back_min * 60000L,
+    review_version: 0L, trigger_text: "", outcome_text: "Drafted the summary and attached the checklist.", outcome_message_id: "m-" + id,
+    milestones: [], milestone_count: 0, media: [], files: [], pull: None,
+  }
+}
+
+fn wave_c_new_task_page(root : view::View) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskType("Audit the release checklist and flag anything still open"))
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskSubmit)
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskFailed(key, "This workspace has used this month's included Tasks. Add credits in Settings › Usage & billing to start another one."))
+  comma_app::app_root(root, m)
+}
+
+fn wave_c_feed_page(root : view::View) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, entries: [
+    wave_c_feed_entry("a", "Release notes for 2.4", comma_app_state::TaskState::NeedsReview, 12L),
+    wave_c_feed_entry("b", "Onboarding email copy", comma_app_state::TaskState::NeedsReview, 40L),
+    wave_c_feed_entry("c", "Flaky checkout test", comma_app_state::TaskState::InProgress, 5L),
+    wave_c_feed_entry("d", "Quarterly metrics deck", comma_app_state::TaskState::Done, 90L),
+  ], loaded: true }))))
+  comma_app::app_root(root, m)
+}
+
+fn wave_c_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  let done = comma_app::msg("task_feed_column_" + comma_app_state::task_order_bucket(comma_app_state::TaskState::Done))
+  let scenes : Array[(String, (view::View) -> Unit, Double, Double, String, Double)] = [
+    ("97-wave-c-p102-new-task-refused", wave_c_new_task_page, 1000.0, 700.0, "", 1500.0),
+    ("97-wave-c-p107-feed-narrow", wave_c_feed_page, 700.0, 520.0, "", 1500.0),
+    ("97-wave-c-p107-feed-narrow-gliding", wave_c_feed_page, 700.0, 520.0, "wait 1200\ntap " + done, 80.0),
+    ("97-wave-c-p107-feed-narrow-done", wave_c_feed_page, 700.0, 520.0, "wait 1200\ntap " + done + "\nwait 600", 0.0),
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    for s in scenes {
+      let (name, page, w, h, script, at) = s
+      if !wanted("\{name}-\{mode}") {
+        continue
+      }
+      comma_ui::set_dark(Some(dark))
+      let path = "\{dir}/\{name}-\{mode}.png"
+      let ok = film::picture(page, path=path, w=w, h=h, scale=3.0, dark=dark, script=script, at=at, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

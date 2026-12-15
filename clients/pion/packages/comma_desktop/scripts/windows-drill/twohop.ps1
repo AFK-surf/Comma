@@ -66,6 +66,10 @@ param(
   # (realhop after a release: the packages that went out, "<bridge version>,<bridge sha256>,<follow-up version>,<follow-up
   # sha256>": hop 1 must bring exactly the bridge, hop 2 exactly the follow-up; any other newer package is a failure)
   [string]$RealExpect = "",
+  # (realhop run on its own after a publish: hop 2 may also bring a follow-up strictly newer than -RealExpect's when the
+  # public follow-up feed, read at that moment, holds exactly that Full package and SHA-256 (a publish while the drill
+  # ran). Never given by hand: a run by hand keeps hop 2 exactly -RealExpect's)
+  [switch]$AllowVerifiedFeedAdvance,
   # (twohoplent: the API's name on loopback too, the drill's server answering it as the API answers the made-up account,
   # and the accounts the Workspace lent the Electron app's station seeded where that station keeps them: once the
   # transition build has taken over and connected this computer, its station must find them for that Workspace
@@ -91,6 +95,9 @@ if ($RestMinutes -lt 0) {
 if ($Real -and ($RealCapMinutes -lt 5 -or $RealCapMinutes -gt 45)) {
   throw "realhop -RealCapMinutes must be between 5 and 45 (got $RealCapMinutes)"
 }
+if ($AllowVerifiedFeedAdvance -and -not $Real) {
+  throw "-AllowVerifiedFeedAdvance is for realhop only"
+}
 if ($Real -and $Hop1Override) {
   throw "realhop cannot use -Hop1Override (realhop must use the released app's real public address)"
 }
@@ -107,6 +114,18 @@ if ($Real) {
 }
 # (realhop: a wait of $Seconds, ended by the drill's limit if that comes first)
 function Real-Until([int]$Seconds) { $d = (Get-Date).AddSeconds($Seconds); if ($d -gt $RealDeadline) { $RealDeadline } else { $d } }
+# (realhop: the whole-request limit in seconds for one read, connect to last byte, given to Real-Get as curl's --max-time:
+# what is left to the drill's limit, 1 to 300, never past the limit; 0 once less than a second is left, and the read is
+# not made)
+function Real-ReadCap() { $left = [int][math]::Floor(($RealDeadline - (Get-Date)).TotalSeconds); if ($left -lt 1) { 0 } else { [math]::Min(300, $left) } }
+# (realhop: one public GET into $Out, ended after $Cap seconds whatever the pace: curl's --max-time bounds the whole
+# transfer, while Invoke-WebRequest's -OperationTimeoutSeconds bounds only each pause between reads; throws on any failure)
+function Real-Get([string]$Url, [string]$Out, [int]$Cap) {
+  if ($Cap -lt 1) { throw "not read, the drill's limit has passed" }
+  $curl = $(if ($IsWindows) { Join-Path $env:SystemRoot "System32\curl.exe" } else { "curl" })
+  $err = & $curl -fsSL --proto "=https,http" --connect-timeout ([math]::Min(20, $Cap)) --max-time $Cap -H "Cache-Control: no-cache" -o $Out $Url 2>&1
+  if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $Out -Force -ErrorAction SilentlyContinue; throw "GET $Url failed (curl $LASTEXITCODE): $err" }
+}
 
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 $Work = (Resolve-Path $Work).Path
@@ -681,6 +700,24 @@ function Read-Package([string]$Dir, [string]$Label) {
   [ordered]@{ dir = $rel; version = "$($a.Version)"; file = "$($a.FileName)"; sha256 = $sha; feed_sha256 = "$($a.SHA256)"; size = [long]$a.Size; sums_ok = $sumsOk; build = $build; exes = $exes }
 }
 function Pion-Number([string]$V) { if ($V -cmatch $script:PionVersionRegex) { [int]$Matches[1] } else { -1 } }
+# realhop T7: the follow-up the bridge made ready against the one expected: { ok; note }. The expected version and
+# SHA-256 pass; with $AllowAdvance, also a strictly newer Pion version whose Full asset with that SHA-256 is in $LiveFeed
+# (the public follow-up feed read now; $null when it could not be read), or, when the feed no longer (or not yet) names
+# it, whose published per-version package hashes to it ($PublishedSha; "" when not read). Anything else fails.
+function Test-RealHop2([string]$GotV, [string]$GotSha, [string]$WantV, [string]$WantSha, [bool]$AllowAdvance, $LiveFeed, [string]$PublishedSha = "") {
+  if ($GotV -ceq $WantV) {
+    if ($GotSha -ieq $WantSha) { return [pscustomobject]@{ ok = $true; note = "exactly $WantV" } }
+    return [pscustomobject]@{ ok = $false; note = "$GotV with SHA-256 $GotSha, expected $WantSha" }
+  }
+  if (-not $AllowAdvance) { return [pscustomobject]@{ ok = $false; note = "got $GotV, expected exactly $WantV" } }
+  if ((Pion-Number $GotV) -le (Pion-Number $WantV)) { return [pscustomobject]@{ ok = $false; note = "got $GotV, not newer than $WantV" } }
+  if ($GotSha -notmatch '^[0-9A-Fa-f]{64}$') { return [pscustomobject]@{ ok = $false; note = "got $GotV with no SHA-256 ('$GotSha')" } }
+  $assets = @(if ($null -ne $LiveFeed -and $LiveFeed.PSObject.Properties["Assets"]) { $LiveFeed.Assets })
+  $hit = @($assets | Where-Object { $_ -and $_.PSObject.Properties["Type"] -and $_.PSObject.Properties["Version"] -and $_.PSObject.Properties["SHA256"] -and "$($_.Type)" -ceq "Full" -and "$($_.Version)" -ceq $GotV -and "$($_.SHA256)" -ieq $GotSha })
+  if ($hit.Count) { return [pscustomobject]@{ ok = $true; note = "follow-up advanced mid-drill from $WantV to $GotV (verified on live feed, sha256=$GotSha)" } }
+  if ($PublishedSha -match '^[0-9A-Fa-f]{64}$' -and $PublishedSha -ieq $GotSha) { return [pscustomobject]@{ ok = $true; note = "follow-up advanced mid-drill from $WantV to $GotV (verified against immutable published nupkg, sha256=$GotSha)" } }
+  [pscustomobject]@{ ok = $false; note = "got $GotV with SHA-256 $GotSha; neither the live follow-up feed ($(if ($null -eq $LiveFeed) { 'unread' } else { 'no such Full asset' })) nor its published package ($(if ($PublishedSha) { "SHA-256 $PublishedSha" } else { 'unread' })) holds it" }
+}
 
 $script:Stopped = $false
 $script:Watch = $null
@@ -1242,7 +1279,27 @@ try {
       $FixPkg = [pscustomobject]@{ version = $(if ($lj) { "$($lj.version)" } else { "" }); file = $(if ($lj) { "$($lj.file)" } else { "" }) }
       $Hops.hop2.version = $FixPkg.version
       $Summary["real_hop2"] = [ordered]@{ ledger = $lj; ready_after_s = [int]((Get-Date) - $Hop1At).TotalSeconds }
-      Verdict "T7" "realhop: the bridge downloads exactly the follow-up $($Expect.v2) (SHA-256 $($Expect.s2)) from its own address and its ledger says ready within $RealWaitSeconds s" ($lj -and "$($lj.state)" -ceq "ready" -and $FixPkg.version -ceq $Expect.v2 -and "$($lj.sha256)" -ieq $Expect.s2) $(if ($lj) { $lj | ConvertTo-Json -Compress } else { "no ledger" })
+      $ready = [bool]($lj -and "$($lj.state)" -ceq "ready")
+      $gotSha2 = $(if ($lj -and $lj.PSObject.Properties["sha256"]) { "$($lj.sha256)" } else { "" })
+      $live = $null
+      if ($ready -and $AllowVerifiedFeedAdvance -and (Pion-Number $FixPkg.version) -gt (Pion-Number $Expect.v2)) {
+        $feedTmp = Join-Path $Work "live-follow-up-feed.json"
+        try { Real-Get "$Base/comma/pion/staging-inherit/win-x64/releases.staging.json" $feedTmp (Real-ReadCap); $live = Get-Content -Raw -LiteralPath $feedTmp | ConvertFrom-Json } catch { $live = $null; Say "the live follow-up feed: $($_.Exception.Message)" } finally { Remove-Item -LiteralPath $feedTmp -Force -ErrorAction SilentlyContinue }
+      }
+      $m2 = Test-RealHop2 $FixPkg.version $gotSha2 $Expect.v2 $Expect.s2 ([bool]$AllowVerifiedFeedAdvance) $live
+      # (the feed is a pointer that a later publish moves on, and an edge may still serve an older one: the version's
+      # own package, never rewritten once published, settles it)
+      if (-not $m2.ok -and $ready -and $AllowVerifiedFeedAdvance -and (Pion-Number $FixPkg.version) -gt (Pion-Number $Expect.v2) -and $gotSha2 -match '^[0-9A-Fa-f]{64}$') {
+        $pubSha = ""
+        $tmp = Join-Path $Work "published-$($FixPkg.version).nupkg"
+        try {
+          Real-Get "$Base/comma/pion/staging-inherit/win-x64/surf.comma.desktop.staging-$($FixPkg.version)-staging-full.nupkg" $tmp (Real-ReadCap)
+          $pubSha = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+        } catch { Say "the published package of $($FixPkg.version): $($_.Exception.Message)" } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        $m2 = Test-RealHop2 $FixPkg.version $gotSha2 $Expect.v2 $Expect.s2 ([bool]$AllowVerifiedFeedAdvance) $live $pubSha
+      }
+      $Summary["real_hop2"]["match"] = $m2.note
+      Verdict "T7" "realhop: the bridge downloads the follow-up $($Expect.v2) (SHA-256 $($Expect.s2))$(if ($AllowVerifiedFeedAdvance) { ', or a newer one the live feed holds as is,' }) from its own address and its ledger says ready within $RealWaitSeconds s" ($ready -and $m2.ok) "$($m2.note); $(if ($lj) { $lj | ConvertTo-Json -Compress } else { 'no ledger' })"
       if (-not ($lj -and "$($lj.state)" -ceq "ready")) { throw "realhop: hop 2 never got ready" }
     } else {
     $got2 = Wait-Log ([regex]::Escape("https GET $Prefix/comma/pion/staging-inherit/win-x64/$($FixPkg.file) 200")) 5

@@ -32,12 +32,15 @@ pub struct RailItem {
   filled : Option[comma_icons::Icon]
   on_hover : Option[(Bool) -> Unit]
   on_node : Option[(view::View) -> Unit]
+  // Told the item's node and its icon slot once both are made (what its tooltip goes beside: SidebarChrome.tsx
+  // SidebarItemTooltip's `triggerRef`).
+  on_icon : Option[(view::View, view::View) -> Unit]
 }
 
 ///|
 /// A rail item: `icon` at rest, `filled` while selected (AppIcon `filled`; `icon` where none).
 pub fn rail_item(label : String, icon : comma_icons::Icon, badge~ : Bool = false, filled? : comma_icons::Icon) -> RailItem {
-  RailItem::{ label: fn() { label }, icon, badge: fn() { badge }, filled, on_hover: None, on_node: None }
+  RailItem::{ label: fn() { label }, icon, badge: fn() { badge }, filled, on_hover: None, on_node: None, on_icon: None }
 }
 
 ///|
@@ -49,8 +52,9 @@ pub fn rail_item_by(
   filled? : comma_icons::Icon,
   on_hover? : (Bool) -> Unit,
   on_node? : (view::View) -> Unit,
+  on_icon? : (view::View, view::View) -> Unit,
 ) -> RailItem {
-  RailItem::{ label, icon, badge, filled, on_hover, on_node }
+  RailItem::{ label, icon, badge, filled, on_hover, on_node, on_icon }
 }
 
 // (one item: `rounded-lg py-sm pl-xs pr-md` column, its icon slot `rounded-sm px-sm py-xs text-sidebar-icon-primary`
@@ -74,7 +78,7 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
       Some(tell) => v.reacts(fn() { v.pointed_in() }, tell, at_start=false)
       None => ()
     }
-    let _ = v.box(fn(slot_host : view::View) -> Unit {
+    let icon_slot = v.box(fn(slot_host : view::View) -> Unit {
       // (window-chrome.css:96-116: when translucent, cut a 1.5px clear circular gap around the 7.2px unread pip at
       // `(w - 7.6, 5.6)` with radius `3.6 + 1.5 = 5.1` through both the slot fill and glyph, leaving the pip intact;
       // switch_by ensures descendant icon/fill instances rebuild cleanly when the cutout toggles on/off)
@@ -112,12 +116,15 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
         .over(view::Live::Is(true), edges=(None, Some(tw(0.5)), Some(tw(1.0)), None))
         .width(view::Live::Is(Some(7.2)))
         .height(view::Live::Is(Some(7.2)))
-        .radius(view::Live::Is(3.6))
         .points(view::Live::Is(false))
-        .ground(view::Live::By(fn() { colors().bg_brand_solid }))
-        .ring(view::Live::By(fn() { if window_translucency_translucent_now() { (0.0, 0.0, 0L) } else { (1.5, 0.0, colors().bg_window) } }))
+        // (the hole round it in the window's colour, none where the window is see-through (seat_node))
+        seat_node(b, 1.5, fn() { if window_translucency_translucent_now() { 0L } else { colors().bg_window } }, fill=fn() { colors().bg_brand_solid })
       })
     })
+    match item.on_icon {
+      Some(tell) => tell(v, icon_slot)
+      None => ()
+    }
     let _ = v.box(fn(w : view::View) -> Unit {
       let _ = w
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -184,15 +191,18 @@ pub fn left_rail_of(
 /// opacity-80`. Over Windows' acrylic the window bar draws them one step stronger (window-chrome.css: `sidebar-icon-*`
 /// as `sidebar-text-secondary`, disabled `fg-quaternary`). `danger` (its `tone="danger"`, the window's close button):
 /// `bg-error-solid` under the pointer, its glyph `fg-white`, as Windows' own close button.
-pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false) -> view::View {
-  shell_icon_button_node_toggle(parent, icon, icon, fn() { false }, label, press, disabled=disabled, danger=danger)
+/// `press_toward`: its glyph says what it does as it is pressed (icon-press-motion.css `.comma-icon-press`, the window
+/// bar's history: -1 back, 1 forward; 0 none), moved that way and lit to fg-primary (`icon_press`), in place of any
+/// press scale.
+pub fn shell_icon_button_node(parent : view::View, icon : comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, press_toward~ : Double = 0.0) -> view::View {
+  shell_icon_button_node_toggle(parent, icon, icon, fn() { false }, label, press, disabled=disabled, danger=danger, press_toward=press_toward)
 }
 
 ///|
 /// Like `shell_icon_button_node` swapping between `icon_off` and `icon_on` as `active` changes, keeping the button
 /// node and its keyboard focus alive when the glyph swaps (e.g. ChatSidebarToggle outlined ↔ filled); `on_ink` the
 /// ink of `icon_on` where it has its own (a copied check's `text-fg-success-primary`).
-pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, on_ink~ : Option[() -> Int64] = None) -> view::View {
+pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons::Icon, icon_on : comma_icons::Icon, active : () -> Bool, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, danger~ : Bool = false, on_ink~ : Option[() -> Int64] = None, press_toward~ : Double = 0.0) -> view::View {
   let out : Array[view::View] = []
   let _ = parent.box(fn(wrap : view::View) -> Unit {
     let _ = wrap.shrink(view::Live::Is(0.0))
@@ -208,9 +218,13 @@ pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons
       .ground(view::Live::By(fn() { alpha(if danger { colors().bg_error_solid } else { colors().sidebar_bg_item }, hand.shown(v)) }))
       .alpha(view::Live::By(fn() { if disabled() { 0.8 } else { 1.0 } }))
       .cursor(view::Live::By(fn() { interactive_cursor(disabled~) }))
-      press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
+      // (a glyph that says what its press does takes no press scale: `.comma-icon-press`)
+      let travel = if press_toward != 0.0 { Some(icon_press(v, on=fn() { !disabled() })) } else { None }
+      if travel is None {
+        press_scale(v, comma_tokens::motion_scale_action_pressed, on=fn() { !disabled() })
+      }
       v.switch_by(active, fn(slot : view::View, is_on : Bool) -> Unit {
-        let _ = icon_node(slot, if is_on { icon_on } else { icon_off }, tw(5.0), fn() {
+        let glyph = icon_node(slot, if is_on { icon_on } else { icon_off }, tw(5.0), fn() {
           match on_ink {
             Some(f) if is_on => return f()
             _ => ()
@@ -218,8 +232,21 @@ pub fn shell_icon_button_node_toggle(parent : view::View, icon_off : comma_icons
           let c = colors()
           let acrylic = window_acrylic_active()
           let rest = if acrylic { c.sidebar_text_secondary } else { c.sidebar_icon_primary }
-          if disabled() { if acrylic { c.fg_quaternary } else { c.sidebar_icon_disabled } } else if danger { mix(c.fg_white, hand.shown(v), rest) } else { rest }
+          if disabled() {
+            if acrylic { c.fg_quaternary } else { c.sidebar_icon_disabled }
+          } else if danger {
+            mix(c.fg_white, hand.shown(v), rest)
+          } else {
+            match travel {
+              Some(p) => icon_press_ink(p, v, rest)
+              None => rest
+            }
+          }
         })
+        match travel {
+          Some(p) => { let _ = glyph.offset(view::Live::By(fn() { icon_press_shift(p, v, press_toward) })) }
+          None => ()
+        }
       })
       ring_node(v, ink=focus_ink_gray())
     })
@@ -282,8 +309,9 @@ pub fn window_bar_node(
         let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
         let back_label = said(comma_i18n::require_key("shell_back"))
         let fwd_label = said(comma_i18n::require_key("shell_forward"))
-        let back_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_left, back_label, back, disabled=fn() { !can_back() })
-        let fwd_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fwd_label, forward, disabled=fn() { !can_forward() })
+        // (WindowBar.tsx: `comma-icon-press` with `comma-icon-press-back` and `comma-icon-press-forward`)
+        let back_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_left, back_label, back, disabled=fn() { !can_back() }, press_toward=-1.0)
+        let fwd_btn = shell_icon_button_node(h, comma_icons::outlined_arrow_right, fwd_label, forward, disabled=fn() { !can_forward() }, press_toward=1.0)
         match layer {
           Some(l) => {
             tooltip_node(l, back_btn, back_label, side=view::Side::Bottom, shortcut=back_shortcut, shortcut_by?=back_shortcut_by, disabled=fn() { !can_back() })
@@ -894,16 +922,11 @@ pub fn markdown_block_node(parent : view::View, source : String, loc~ : comma_i1
 
 ///|
 /// `icon` turning as a running Task's status glyph does (styles.css `.comma-task-status-spin`: a whole turn each
-/// `--motion-duration-task-status-spin`, in `steps(var(--comma-task-status-spin-steps))`, 144 of them); still where
-/// motion is reduced.
+/// `--motion-duration-task-status-spin`); still where motion is reduced. Turned smoothly, not in the CSS's 144
+/// steps: `ui::cycle_spin` hands the mark to the system compositor where it can (Apple), so a page whose only
+/// motion is its spinners draws no frames of its own.
 pub fn task_status_spin(icon : view::View) -> Unit {
-  let _ = icon.turn(view::Live::By(fn() {
-    if ui::reduced_motion() {
-      0.0
-    } else {
-      2.0 * 3.141592653589793 * (icon.cycle(comma_tokens::ms_task_status_spin) * 144.0).floor() / 144.0
-    }
-  }))
+  ui::cycle_spin(icon, comma_tokens::ms_task_status_spin)
 }
 
 ///|

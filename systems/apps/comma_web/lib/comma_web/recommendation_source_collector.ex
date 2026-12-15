@@ -21,7 +21,9 @@ defmodule CommaWeb.RecommendationSourceCollector do
 
     with {:ok, collection} <- collect_selected(selected, workspace, now, opts) do
       {:ok,
-       Map.put(collection, :duration_ms, SystemsClock.monotonic_time(:millisecond) - started)}
+       collection
+       |> Map.put(:duration_ms, SystemsClock.monotonic_time(:millisecond) - started)
+       |> Map.put(:collected_at_ms, DateTime.to_unix(now, :millisecond))}
     end
   end
 
@@ -146,33 +148,171 @@ defmodule CommaWeb.RecommendationSourceCollector do
   def member_fact(source, data, subject, now) do
     {warnings, data} = Map.pop(data, :source_warnings, [])
     {source_truncated?, data} = Map.pop(data, :source_truncated, false)
+    {source_lanes, data} = Map.pop(data, :source_lanes, [])
+    {answered_threads, data} = Map.pop(data, :source_answered_threads, %{})
     {data, contexts} = CommaWeb.RecommendationSourceContext.separate(data)
     {data, quotes} = CommaWeb.RecommendationSourceQuote.separate(data)
     {data, bodies} = separate_message_bodies(data)
-    {data, identities} = separate_identities(data)
-    {bounded, bound} = bound_data_with_counts(data, @max_member_data_bytes, drop_partial: true)
-    bounded = bounded |> restore_identities(identities) |> restore_message_bodies(bodies)
+    {bounded, bound} = separate_and_bound_member_data(data, @max_member_data_bytes)
+    bounded = restore_message_bodies(bounded, bodies)
     bound = if source_truncated?, do: Map.put(bound, "truncated", true), else: bound
 
     # A record the bound cuts is not read; the run reports the source as partial.
     warnings =
       if bound["dropped"] > 0, do: warnings ++ [:member_source_truncated], else: warnings
 
-    {:ok,
-     %{
-       "appId" => source["appId"],
-       "appName" => source["appName"],
-       "collectedAt" => DateTime.to_unix(now, :millisecond),
-       "data" => bounded,
-       "bound" => bound,
-       "sourceId" => source["connectionId"],
-       "toolkit" => source["appId"],
-       "toolSlug" => "member." <> source["appId"],
-       "contexts" => CommaWeb.RecommendationSourceContext.retain(contexts, bounded),
-       "quotes" => CommaWeb.RecommendationSourceQuote.retain(quotes, bounded),
-       "memberSubject" => subject
-     }, warnings}
+    fact = %{
+      "appId" => source["appId"],
+      "appName" => source["appName"],
+      "collectedAt" => DateTime.to_unix(now, :millisecond),
+      "data" => bounded,
+      "bound" => bound,
+      "sourceId" => source["connectionId"],
+      "toolkit" => source["appId"],
+      "toolSlug" => "member." <> source["appId"],
+      "contexts" => CommaWeb.RecommendationSourceContext.retain(contexts, bounded),
+      "quotes" => CommaWeb.RecommendationSourceQuote.retain(quotes, bounded),
+      "memberSubject" => subject
+    }
+
+    fact =
+      if is_list(source_lanes) and source_lanes != [],
+        do: Map.put(fact, "lanes", source_lanes),
+        else: fact
+
+    fact =
+      if is_map(answered_threads) and map_size(answered_threads) > 0,
+        do: Map.put(fact, "answeredThreads", answered_threads),
+        else: fact
+
+    {:ok, fact, warnings}
   end
+
+  # Two-phase identity separation and bounding for expanded mail lanes (tagged
+  # with transient `"memberLane"`): tokenize and bind primary records first so
+  # primary `~N` tokens, byte length, `truncated`, `dropped`, and warnings are
+  # identical whether expanded records are present or not. Expanded records
+  # continue numbering after primary, fit strictly into remaining bytes, and
+  # only supersede older/junk primary messages on the same thread once kept.
+  defp separate_and_bound_member_data(%{"messages" => messages} = data, max_bytes)
+       when is_list(messages) do
+    if Enum.any?(messages, &(is_map(&1) and Map.has_key?(&1, "memberLane"))) do
+      {extra, primary} =
+        Enum.split_with(messages, &(is_map(&1) and Map.has_key?(&1, "memberLane")))
+
+      clean_extra = Enum.map(extra, &Map.delete(&1, "memberLane"))
+
+      {primary_tok, {primary_ids, count}} =
+        separate_identities(Map.put(data, "messages", primary), {%{}, 0})
+
+      {bounded_primary, bound} =
+        bound_data_with_counts(primary_tok, max_bytes, drop_partial: true)
+
+      {extra_tok, {all_ids, _count}} = separate_identities(clean_extra, {primary_ids, count})
+
+      if bound["truncated"] == true do
+        {restore_identities(bounded_primary, primary_ids),
+         bound |> Map.put("extraKept", 0) |> Map.put("extraDropped", length(clean_extra))}
+      else
+        existing = bounded_primary["messages"] || []
+        remaining = max(max_bytes - bound["originalBytes"], 0)
+
+        {kept_rev, _rem, _count} =
+          Enum.reduce_while(extra_tok, {[], remaining, length(existing)}, fn rec, {acc, rem, n} ->
+            encoded = Jason.encode!(rec)
+            cost = byte_size(encoded) + if(n == 0, do: 0, else: 1)
+
+            if cost <= rem do
+              {:cont, {[Jason.decode!(encoded) | acc], rem - cost, n + 1}}
+            else
+              {:halt, {acc, rem, n}}
+            end
+          end)
+
+        kept_extra = Enum.reverse(kept_rev)
+        dropped_extra = length(extra_tok) - length(kept_extra)
+        restored_primary = restore_identities(bounded_primary, primary_ids)
+        restored_extra = restore_identities(kept_extra, all_ids)
+
+        merged_messages =
+          if restored_extra == [] do
+            restored_primary["messages"] || []
+          else
+            kept_by_thread = latest_thread_timestamps(restored_extra)
+
+            surviving_primary =
+              (restored_primary["messages"] || [])
+              |> Enum.reject(&superseded_by_extra?(&1, kept_by_thread))
+
+            {non_junk, junk} =
+              Enum.split_with(surviving_primary, &(&1["memberRelation"] != "in_your_junk_folder"))
+
+            non_junk ++ restored_extra ++ junk
+          end
+
+        updated_bound =
+          bound
+          |> Map.put("extraKept", length(kept_extra))
+          |> Map.put("extraDropped", dropped_extra)
+
+        {Map.put(restored_primary, "messages", merged_messages), updated_bound}
+      end
+    else
+      {tokenized, identities} = separate_identities(data)
+      {bounded, bound} = bound_data_with_counts(tokenized, max_bytes, drop_partial: true)
+      {restore_identities(bounded, identities), bound}
+    end
+  end
+
+  defp separate_and_bound_member_data(data, max_bytes) do
+    {tokenized, identities} = separate_identities(data)
+    {bounded, bound} = bound_data_with_counts(tokenized, max_bytes, drop_partial: true)
+    {restore_identities(bounded, identities), bound}
+  end
+
+  defp latest_thread_timestamps(messages) do
+    Enum.reduce(messages, %{}, fn m, acc ->
+      subj = if is_binary(m["subject"]), do: String.trim(m["subject"]), else: ""
+
+      case {m["threadId"], parse_message_ts_us(m["messageTimestamp"]),
+            subj not in ["", "[truncated]"]} do
+        {tid, {:ok, us}, true} when is_binary(tid) and tid != "" ->
+          Map.update(acc, tid, us, &max(&1, us))
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  defp superseded_by_extra?(%{"threadId" => tid} = m, kept_by_thread)
+       when is_binary(tid) and tid != "" do
+    case Map.fetch(kept_by_thread, tid) do
+      :error ->
+        false
+
+      {:ok, extra_us} ->
+        if m["memberRelation"] == "in_your_junk_folder" do
+          true
+        else
+          case parse_message_ts_us(m["messageTimestamp"]) do
+            {:ok, primary_us} -> primary_us < extra_us
+            :error -> false
+          end
+        end
+    end
+  end
+
+  defp superseded_by_extra?(_m, _kept_by_thread), do: false
+
+  defp parse_message_ts_us(value) when is_binary(value) and value != "" do
+    case DateTime.from_iso8601(value) do
+      {:ok, dt, _offset} -> {:ok, DateTime.to_unix(dt, :microsecond)}
+      _ -> :error
+    end
+  end
+
+  defp parse_message_ts_us(_value), do: :error
 
   defp read_member(workspace, user_id, %{"kind" => "composio"} = source, now, deadline),
     do:

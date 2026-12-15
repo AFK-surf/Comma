@@ -1,0 +1,76 @@
+// Quick Control Computer's capsule (`QuickCuaViewsTests.swift`): its band of light sweeps the words glyph by glyph, left
+// to right, and stands still with Reduce Motion.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+fn qcu_tester(o : comma_app_state::QuickCuaOverlay) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let s = signals::signal(o)
+  let (w, h) = quick_cua_size()
+  let none = comma_app_state::QuickCuaUi::{ stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () } }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.over(view::Live::Is(true))
+    quick_cua_node(root, fn() { s.get() }, none)
+  }, w~, h~, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(800.0)
+  t
+}
+
+// (each glyph drawn: its x and its ink's alpha)
+fn qcu_glyphs(t : ui::Tester) -> Array[(Double, Int64)] {
+  let out : Array[(Double, Int64)] = []
+  for g in t.drawn_glyphs() {
+    out.push((g.0, g.2 & 0xFFL))
+  }
+  out
+}
+
+test "quick cua (R2 P2): the band of light crosses the title glyph by glyph, left to right; with Reduce Motion it is still" {
+  let t = qcu_tester(comma_app_state::QuickCuaOverlay::{
+    ..comma_app_state::quick_cua_closed,
+    phase: comma_app_state::QuickCuaPhase::CuaRunning,
+    title: "Dinner reservation",
+  })
+  // (over one sweep, every 100 ms: where the brightest glyph is, while some glyphs are lit and others rest)
+  let lit_at : Array[Double] = []
+  for _i in 0..<20 {
+    t.run_shown(100.0)
+    let gs = qcu_glyphs(t)
+    debug_assert(gs.length() >= 15, "the title's glyphs: " + gs.length().to_string())
+    let mut hi = 0
+    let mut lo = 0
+    for j, g in gs {
+      if g.1 > gs[hi].1 { hi = j }
+      if g.1 < gs[lo].1 { lo = j }
+    }
+    // (a band, not the whole line at once: lit glyphs beside resting ones in one frame)
+    if gs[hi].1 - gs[lo].1 > 40L {
+      lit_at.push(gs[hi].0)
+    }
+  }
+  debug_assert(lit_at.length() >= 4, "lit while it sweeps: " + lit_at.length().to_string() + " frames")
+  let mut rises = 0
+  for j in 1..<lit_at.length() {
+    if lit_at[j] > lit_at[j - 1] { rises += 1 }
+  }
+  debug_assert(lit_at[lit_at.length() - 1] - lit_at[0] > 60.0 || rises >= lit_at.length() / 2, "it moves to the right: " + rises.to_string())
+  // Reduce Motion: every glyph at full strength, the same frame after frame.
+  ui::set_reduced_motion(Some(true))
+  t.run_shown(300.0)
+  let still = qcu_glyphs(t)
+  t.run_shown(700.0)
+  let later = qcu_glyphs(t)
+  for g in still {
+    debug_assert(g.1 == still[0].1, "one strength: " + g.1.to_string() + " vs " + still[0].1.to_string())
+  }
+  debug_assert(still == later, "still")
+  ui::set_reduced_motion(None)
+  t.dispose()
+}

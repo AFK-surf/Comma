@@ -1,0 +1,73 @@
+// A screen put into a message (screenShare.ts, draftSelections.ts `composeMessageWithSelections`, `pictureName`): its
+// link as encodeURIComponent writes it, its line labelled with its name and the time on this machine's clock, its
+// picture's file names; the line folded after the notes, once a screen.
+
+// 2026-12-07T01:46:05Z
+let ss_at : Int64 = 1796607965000L
+
+fn ss_note(key : String, note : String, device : String, screen : String, name~ : String = "", at_ms~ : Int64 = ss_at) -> DraftScreenNote {
+  DraftScreenNote::{ thread: "c-1", key, note, device, screen, name, at_ms }
+}
+
+test "screen share: the link escaped as encodeURIComponent escapes, the line's label cleaned, the picture named by the time" {
+  set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(uri_component("aZ09-_.!~*'()") == "aZ09-_.!~*'()", "kept as they are")
+  debug_assert(uri_component("dev 1:/%?#&=+[]") == "dev%201%3A%2F%25%3F%23%26%3D%2B%5B%5D", "escaped: \{uri_component("dev 1:/%?#&=+[]")}")
+  debug_assert(uri_component("屏幕") == "%E5%B1%8F%E5%B9%95", "UTF-8, each byte: \{uri_component("屏幕")}")
+  debug_assert(screen_link_of("dev_1", "display") == "comma:screen/dev_1/display", "the display")
+  debug_assert(screen_link_of("dev 1", "android:emu-5554") == "comma:screen/dev%201/android%3Aemu-5554", "a device's screen")
+  debug_assert(shared_screen_line("dev_1", "display", "Desktop", ss_at) == "[Desktop · 01:46:05](comma:screen/dev_1/display)", "named: \{shared_screen_line("dev_1", "display", "Desktop", ss_at)}")
+  debug_assert(shared_screen_line("dev_1", "display", " \t", ss_at) == "[01:46:05](comma:screen/dev_1/display)", "no name: the time alone")
+  let odd = shared_screen_line("dev_1", "simulator:A1", " iPhone [17]\nPro ", ss_at)
+  debug_assert(odd == "[iPhone  17  Pro · 01:46:05](comma:screen/dev_1/simulator%3AA1)", "brackets and breaks made spaces: \{odd}")
+  // (00:05:09 UTC: each part two digits)
+  debug_assert(shared_screen_line("d", "display", "", 1796601909000L) == "[00:05:09](comma:screen/d/display)", "padded")
+  debug_assert(shared_screen_file_name(ss_at, false) == "screen-014605.png" && shared_screen_file_name(ss_at, true) == "screen-014605-marked.png", "its file: \{shared_screen_file_name(ss_at, true)}")
+  // (Shanghai, eight hours ahead: the time on this machine's clock)
+  set_local_offset(fn(_ms : Int64) { 480 })
+  debug_assert(shared_screen_line("dev_1", "display", "Desktop", ss_at) == "[Desktop · 09:46:05](comma:screen/dev_1/display)" && shared_screen_file_name(1796601909000L, false) == "screen-080509.png", "local time")
+  set_local_offset(fn(_ms : Int64) { 0 })
+}
+
+// (a string of these UTF-8 bytes)
+fn ss_utf8(bytes : Array[Int]) -> String {
+  let b = Bytes::new(bytes.length())
+  for i, x in bytes {
+    b[i] = x.to_byte()
+  }
+  b.to_string()
+}
+
+test "screen share: Unicode's spaces trimmed as JS's trim() trims them, none inside" {
+  set_local_offset(fn(_ms : Int64) { 0 })
+  // (U+3000 and NBSP)
+  let wide = ss_utf8([0xE3, 0x80, 0x80, 0xC2, 0xA0])
+  debug_assert(shared_screen_line("dev_1", "display", wide, ss_at) == "[01:46:05](comma:screen/dev_1/display)", "spaces alone: the time alone, no ·: \{shared_screen_line("dev_1", "display", wide, ss_at)}")
+  debug_assert(shared_screen_line("dev_1", "display", wide + "Mac" + ss_utf8([0xC2, 0xA0]) + "mini" + wide, ss_at) == "[Mac" + ss_utf8([0xC2, 0xA0]) + "mini · 01:46:05](comma:screen/dev_1/display)", "trimmed at its ends, kept inside")
+  // (U+2003, U+2028, U+FEFF, and a tab)
+  debug_assert(js_trim(ss_utf8([0xE2, 0x80, 0x83, 0x09, 0xEF, 0xBB, 0xBF]) + "屏幕" + ss_utf8([0xE2, 0x80, 0xA8])) == "屏幕", "the other spaces JS takes")
+  debug_assert(js_trim(wide) == "" && js_trim("") == "" && js_trim("a") == "a", "nothing left; nothing; a letter")
+  let a = ss_note("a", wide + "why red" + wide, "dev_1", "display", name="Desktop")
+  debug_assert(compose_with_screen_notes(wide + "hi" + wide, [a]) == "hi\n\nwhy red\n\n[Desktop · 01:46:05](comma:screen/dev_1/display)", "the words and the note trimmed too")
+  debug_assert(compose_with_screen_notes(wide, [ss_note("b", wide, "dev_1", "display")]) == "[01:46:05](comma:screen/dev_1/display)", "spaces alone in both: the line alone")
+}
+
+test "screen share: one line a screen after the notes, in the order first staged; the pictures named as the notes are numbered" {
+  set_local_offset(fn(_ms : Int64) { 0 })
+  let desk = "[Desktop · 01:46:05](comma:screen/dev_1/display)"
+  let phone = "[iPhone 17 · 01:47:05](comma:screen/dev_1/simulator%3AA1)"
+  let a = ss_note("a", "", "dev_1", "display", name="Desktop")
+  debug_assert(compose_with_screen_notes("", [a]) == desk, "one, no words, no note: the line alone")
+  debug_assert(compose_with_screen_notes(" hi ", [a]) == "hi\n\n" + desk, "the words, then the line")
+  let a2 = ss_note("a", "why red", "dev_1", "display", name="Desktop")
+  debug_assert(compose_with_screen_notes("hi", [a2]) == "hi\n\nwhy red\n\n" + desk, "the words, the note, the line")
+  // (the same screen twice: its line once, as it was first staged)
+  let b = ss_note("b", "look here", "dev_1", "display", name="Desktop", at_ms=ss_at + 60000L)
+  debug_assert(compose_with_screen_notes("", [a2, b]) == "1. why red\n2. look here\n\n" + desk, "one screen, one line")
+  let c = ss_note("c", "", "dev_1", "simulator:A1", name="iPhone 17", at_ms=ss_at + 60000L)
+  debug_assert(compose_with_screen_notes("hi", [a2, c, b]) == "hi\n\n1. why red\n2. \n3. look here\n\n" + desk + "\n" + phone, "two screens, two lines: \{compose_with_screen_notes("hi", [a2, c, b])}")
+  // (a note of no screen named: no line)
+  debug_assert(compose_with_screen_notes("hi", [ss_note("d", "why", "", "display")]) == "hi\n\nwhy", "no device, no line")
+  debug_assert(screen_picture_names([a]) == [("a", "screen.png")], "the only one")
+  debug_assert(screen_picture_names([a2, c, b]) == [("a", "screen-1.png"), ("c", "screen-2.png"), ("b", "screen-3.png")], "numbered")
+}

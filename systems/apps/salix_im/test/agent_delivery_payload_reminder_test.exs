@@ -37,6 +37,38 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
     refute routed["content"] =~ "metadata-spoof"
   end
 
+  # `SalixAgent.TriageWriteGuard` reads it from the sealed origin.
+  test "a group triage source keeps whether its batch holds an app's message, either way" do
+    group_id = Ids.new_group_id(Ids.new_tenant_id())
+    router_id = Ids.new_agent_id(group_id)
+    group = %{"group_id" => group_id, "router_agent_id" => router_id}
+
+    router = %{
+      "agent_id" => router_id,
+      "role" => "router",
+      "router_session_id" => Ids.new_session_id()
+    }
+
+    for contains_app <- [true, false] do
+      metadata = %{
+        "provider" => "slack",
+        "connect_id" => "sl1",
+        "channel_id" => "C1",
+        "thread_ts" => "10.000",
+        "user_id" => "U1",
+        "event_id" => "triage:bat_1",
+        "triage_contains_app" => contains_app
+      }
+
+      assert {:ok, routed} =
+               AgentDeliveryPayload.provider_router_delivery(group, router, "Hi", metadata,
+                 source_message_id: "im_provider:slack:sl1:triage:bat_1"
+               )
+
+      assert routed["trusted_origin"]["provider_context"]["triage_contains_app"] == contains_app
+    end
+  end
+
   test "a Slack source tells the Router to leave a thread it is told to stop following" do
     group_id = Ids.new_group_id(Ids.new_tenant_id())
     router_id = Ids.new_agent_id(group_id)

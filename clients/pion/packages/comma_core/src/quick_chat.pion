@@ -46,6 +46,22 @@ pub fn Core::quick_chat_send_status(self : Core, crid : String) -> Option[QuickC
 }
 
 ///|
+/// The message the Quick Chat send `crid` became, once the server took it; kept after the send's status is
+/// forgotten, until sign-out.
+pub fn Core::quick_chat_message_id(self : Core, crid : String) -> Option[String] {
+  for e in self.live.qc_message_ids {
+    if e.0 == crid { return Some(e.1) }
+  }
+  None
+}
+
+fn Core::note_quick_chat_message(self : Core, crid : String, msg_id : String) -> Unit {
+  if msg_id == "" || self.quick_chat_message_id(crid) is Some(_) { return }
+  self.live.qc_message_ids.push((crid, msg_id))
+  if self.live.qc_message_ids.length() > 64 { let _ = self.live.qc_message_ids.remove(0) }
+}
+
+///|
 /// Number of currently retained Quick Chat send status entries in `Core` (for leak/eviction diagnostics).
 pub fn Core::quick_chat_send_count(self : Core) -> Int {
   self.live.qc_sends.length()
@@ -485,6 +501,7 @@ fn Core::on_quick_chat_send(
                 None => ()
               }
               self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSent(ws_id, group_id, conv, msg_id))
+              self.note_quick_chat_message(crid, msg_id)
               self.bump_qc()
             }
             _ => {

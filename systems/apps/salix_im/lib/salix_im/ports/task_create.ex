@@ -70,6 +70,7 @@ defmodule SalixIM.Ports.TaskCreate do
   `tenant_id` and `group_id`.
   """
   @callback default_task_model(scope :: map()) :: {:ok, map() | nil} | {:error, term()}
+  @callback voice_cua_task_model(scope :: map()) :: {:ok, map() | nil} | {:error, term()}
   @doc """
   The platform route table (`SalixAgent.PlatformModels.routing/0`), or nil:
   it chooses the model of a Task that runs Comma's built-in model.
@@ -82,6 +83,7 @@ defmodule SalixIM.Ports.TaskCreate do
                       external_choice_messages: 3,
                       task_worker: 1,
                       default_task_model: 1,
+                      voice_cua_task_model: 1,
                       platform_routing: 0,
                       select_model: 3,
                       task_status_changed: 1
@@ -148,6 +150,16 @@ defmodule SalixIM.Ports.TaskCreate do
     if SystemsRuntime.Proc.ensure_loaded?(impl) and
          function_exported?(impl, :default_task_model, 1),
        do: impl.default_task_model(scope),
+       else: {:ok, nil}
+  end
+
+  @spec voice_cua_task_model(map()) :: {:ok, map() | nil} | {:error, term()}
+  def voice_cua_task_model(scope) when is_map(scope) do
+    impl = impl()
+
+    if SystemsRuntime.Proc.ensure_loaded?(impl) and
+         function_exported?(impl, :voice_cua_task_model, 1),
+       do: impl.voice_cua_task_model(scope),
        else: {:ok, nil}
   end
 

@@ -1,0 +1,385 @@
+// The screen a Worker drives through computer use, live in a small card over the chat (WorkerComputerUseScreen.tsx
+// `FocusComputerUseScreen`, ScreenStreamWindow.tsx, styles/remote-screen.css `.comma-remote-screen`): only while the
+// Debug switch is on and the open chat's Worker works with a session open (comma_app_state's `computer_use.pion`).
+// The card rests in the route's top end corner, `xl` in, `--container-xs` wide at its picture's shape, and drags
+// anywhere inside the route (kept inside it as the window or the panels change); its name sits on the picture, its
+// actions (the app or the whole display, open in the side panel, fill the route, close) show under the pointer. Small,
+// it only shows (`ScreenPort.look`: a view of its own, never the sidebar's; nothing of the person's input reaches it);
+// filling the route it may be driven once the person asks for Control, and watches again as it leaves it. Closed, it
+// stays closed for that session and comes back with the next; while the open Chat Sidebar has that app's tab there is
+// no card. Its view goes with it.
+//
+// Deviations (Invar has no window of its own for one view, nor a deck of cards here: one session, one card): filling
+// the screen fills the route; there is one card, no deck; a drag rubber-bands past the edges and settles back inside
+// on a spring, with no throw; the card arrives on its spring out of its corner and leaves at once; its name and
+// buttons are solid popup-primary, not glass (Comma's desktop surfaces are solid); a refusal of Control is said on its
+// name, not in a hint over the picture.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (`width: min(var(--container-xs), 100vw - 2 * spacing-xl)`: Tailwind's `--container-xs`, 20rem)
+let cu_card_width : Double = 320.0
+
+
+// (`aspect-ratio: clamp(3 / 4, var(--comma-remote-screen-ratio), 21 / 9)`, 16 / 10 until the picture says)
+fn cu_ratio(r : Double) -> Double {
+  let x = if r > 0.0 { r } else { 16.0 / 10.0 }
+  if x < 3.0 / 4.0 { 3.0 / 4.0 } else if x > 21.0 / 9.0 { 21.0 / 9.0 } else { x }
+}
+
+// (past an edge the held card follows less the further it goes: screenDeck.ts `rubberBand`, RUBBER 0.55)
+fn cu_rubber(value : Double, min : Double, max : Double, dimension : Double) -> Double {
+  let band = fn(over : Double) { over * dimension * 0.55 / (dimension + 0.55 * over.abs()) }
+  if value < min { min + band(value - min) } else if value > max { max + band(value - max) } else { value }
+}
+
+///|
+/// The card's room from its resting corner (ScreenStreamWindow.tsx `dragRoom`): the offsets that keep a card of
+/// `cw` × `ch` `md` inside an area of `aw` × `ah` when it rests `xl` in from its top end corner.
+pub fn computer_use_drag_room(aw : Double, ah : Double, cw : Double, ch : Double) -> (Double, Double, Double, Double) {
+  let md = comma_tokens::space_md
+  let xl = comma_tokens::space_xl
+  let min_x = md - (aw - xl - cw)
+  let max_y = ah - md - ch - xl
+  (if min_x < 0.0 { min_x } else { 0.0 }, xl - md, md - xl, if max_y > md - xl { max_y } else { md - xl })
+}
+
+///|
+/// The computer-use card over the route in `f`'s layer (made once, with the status bars): it follows the open chat's
+/// Worker's history (`AppAction::FollowComputerUse`) and shows the session's card while there is one to show.
+pub fn computer_use_screen(f : Frame) -> Unit {
+  let m = f.model
+  let _ = f.layer.node().box(fn(area : view::View) -> Unit {
+    // (the route outlet's rectangle, as the floating Router's: under the window bar, short of the Chat Sidebar)
+    let _ = area
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .padding(view::Live::By(fn() {
+      let right = router_corner_right(m)
+      let (w, _h) = m.window.get()
+      let left = w - right - m.route_width()
+      (if left < 0.0 { 0.0 } else { left }, comma_app_state::window_bar_height, right, comma_tokens::space_xs)
+    }))
+    let _ = area.box(fn(room : view::View) -> Unit {
+      let _ = room.fill().points(view::Live::Is(false))
+      // (the history to read follows the chat, its Worker and the switch; a card closed stays closed for its session
+      // in this chat only)
+      let closed : signals::Signal[String] = signals::signal("")
+      room.reacts(fn() { m.computer_use_history() }, fn(h : Option[(String, String)]) {
+        let conv = match h { Some((c, _)) => c; None => "" }
+        if !closed.untracked().starts_with(conv + "\n") {
+          closed.set("")
+        }
+        m.act(comma_app_state::AppAction::FollowComputerUse)
+      })
+      let session = room.memo_by(fn() { m.computer_use_session() }, fn(a, b) { a == b })
+      let shown = room.memo_by(fn() {
+        match session() {
+          Some(s) if !router_covered(m) => {
+            let key = (match m.computer_use_history() { Some((c, _)) => c; None => "" }) + "\n" + s.key()
+            // (a leased device's card stays though the side panel shows it: WorkerComputerUseScreen.tsx)
+            if closed.get() == key || (s.screen == "" && m.screen_in_sidebar(s.device, s.apps)) { "" } else { key }
+          }
+          _ => ""
+        }
+      }, fn(a, b) { a == b })
+      room.switch_by(shown, fn(slot : view::View, key : String) -> Unit {
+        match signals::untracked(session) {
+          Some(s) if key != "" => computer_use_card(slot, f, s, fn() { comma_ui::cause(fn() { closed.set(key) }) })
+          _ => ()
+        }
+      })
+    })
+  })
+}
+
+// The card (`.comma-remote-screen`): rounded 2xl on bg-secondary inside a 0.5px ring (fg-primary 11%; dark white
+// 14%), lifted on its two shadows; hidden and pressed by nothing until its picture first plays or it says why none
+// will (`data-pending`), then kept though it connects again. A computer's card shows the app's windows or, toggled,
+// its whole display (`ScreenStreamTargetAction`); a leased device's shows only once its station lists it, by its
+// listed name. Filling the route it may be driven, as the card asks (Control), and is let go of as it leaves it.
+fn computer_use_card(slot : view::View, f : Frame, s : comma_app_state::ComputerUseSession, close : () -> Unit) -> Unit {
+  let m = f.model
+  let port = match screen_port.v { Some(p) => p; None => return }
+  let full = signals::signal(false)
+  // (Control as the person asks it, apart from what the computer said back: `look.control`)
+  let want = signals::signal(false)
+  let target = signals::signal("app")
+  let dragging = signals::signal(false)
+  let drag : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+  // (where it was let go of, and its way from there to where it rests: 1 there)
+  let settle : signals::Ref[comma_ui::Eased] = signals::ref_new(comma_ui::Eased::new(1.0))
+  let settle_from : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  // (held: where the pointer took it, from its place)
+  let grab : signals::Ref[(Double, Double)] = signals::ref_new((0.0, 0.0))
+  let arrive = comma_ui::Eased::new(0.0)
+  let _ = slot.fill().points(view::Live::Is(false))
+  let _ = slot.box(fn(card : view::View) -> Unit {
+    // (the host's look of what it shows now, made anew as the target changes; `got` counts them, so what the card
+    // reads of it is followed)
+    let looked : signals::Ref[Option[ScreenLook]] = signals::ref_new(None)
+    let got = signals::signal(0)
+    let look = fn() { let _ = got.get(); looked.v }
+    let now = fn() { match look() { Some(l) => (l.now)(); None => ScreenNow::ScreenConnecting } }
+    let listed = fn() { match look() { Some(l) => (l.listed)(); None => None } }
+    let gone = fn() { match look() { Some(l) => (l.gone)(); None => false } }
+    // (shown once it first plays or fails, and a device once listed: kept from then, as `ready`; a device not listed, or
+    // no longer as the instance it showed, has no card while its look tries it anew)
+    let seen = signals::signal(false)
+    let named = signals::signal("")
+    card.reacts(fn() { (now(), gone(), listed()) }, fn(k : (ScreenNow, Bool, Option[String])) {
+      match k.2 { Some(t) if t != "" => named.set(t); _ => () }
+      if k.1 {
+        seen.set(false)
+        comma_ui::cause(fn() { arrive.go(card, 0.0, 1.0, comma_tokens::ease_smooth_out) })
+      } else if k.0 != ScreenNow::ScreenConnecting && !seen.untracked() {
+        seen.set(true)
+        comma_ui::cause(fn() { arrive.spring(card, 1.0, 385.5, 0.94) })
+      }
+    })
+    let ready = fn() { seen.get() }
+    let size = fn() {
+      // (the route outlet's room, as the floating Router's: followed as the window and the panels move)
+      let (aw, _ah) = router_room(m)
+      let w = if cu_card_width < aw - 2.0 * comma_tokens::space_xl { cu_card_width } else { aw - 2.0 * comma_tokens::space_xl }
+      let r = match look() { Some(l) => (l.ratio)(); None => 0.0 }
+      (w, w / cu_ratio(r))
+    }
+    // (its offset from its resting corner: under the pointer while held, else on its way and kept inside the room as
+    // the window or the panels change it)
+    let place = fn() {
+      let (dx, dy) = drag.get()
+      let (fx, fy) = settle_from.v
+      let t = settle.v.shown(card)
+      // (its target kept inside the room as the window or the panels change it; on its way there from where it was let
+      // go, past the edge, it is not: the settle is seen)
+      let (tx, ty) = if dragging.get() {
+        (dx, dy)
+      } else {
+        let (aw, ah) = router_room(m)
+        let (cw, ch) = size()
+        let (min_x, max_x, min_y, max_y) = computer_use_drag_room(aw, ah, cw, ch)
+        (if dx < min_x { min_x } else if dx > max_x { max_x } else { dx }, if dy < min_y { min_y } else if dy > max_y { max_y } else { dy })
+      }
+      (tx + (fx - tx) * (1.0 - t), ty + (fy - ty) * (1.0 - t))
+    }
+    let corner = fn() { if full.get() { 0.0 } else { comma_tokens::radius_2xl } }
+    let _ = card
+    .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), None))
+    .width(view::Live::By(fn() { Some(if full.get() { router_room(m).0 } else { size().0 }) }))
+    .height(view::Live::By(fn() { Some(if full.get() { router_room(m).1 } else { size().1 }) }))
+    .offset(view::Live::By(fn() { if full.get() { (0.0, 0.0) } else { let (x, y) = place(); (x - comma_tokens::space_xl, y + comma_tokens::space_xl) } }))
+    .presses(view::Live::By(ready))
+    .alpha(view::Live::By(fn() { if ready() { comma_ui::ground_share(arrive.shown(card)) } else { 0.0 } }))
+    // (held, it lifts a little: `.comma-remote-screen[data-dragging]`'s 1.018)
+    .scale(view::Live::By(fn() { if full.get() || ui::reduced_motion() { 1.0 } else { (0.86 + 0.14 * arrive.shown(card)) * (if dragging.get() { 1.018 } else { 1.0 }) } }), about=view::Pivot::At(1.0, 0.0))
+    .cursor(view::Live::By(fn() { if full.get() { None } else if dragging.get() { Some(view::Cursor::Grabbing) } else { Some(view::Cursor::Grab) } }))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=cu_title(s, target.get(), named.get()))) }))
+    comma_ui::face(card, corner, fn() { comma_ui::colors().bg_secondary }, shadow=fn() {
+      // (`0 20px 44px -12px rgb(16 24 40 / 0.22), 0 4px 14px -2px rgb(16 24 40 / 0.08)`; dark `0 24px 52px -12px
+      // rgb(0 0 0 / 0.62), 0 6px 18px -4px rgb(0 0 0 / 0.36)`)
+      if full.get() {
+        []
+      } else if comma_ui::is_dark() {
+        [comma_tokens::ShadowLayer::{ x: 0.0, y: 24.0, blur: 52.0, spread: -12.0, color: 0x0000009EL }, comma_tokens::ShadowLayer::{ x: 0.0, y: 6.0, blur: 18.0, spread: -4.0, color: 0x0000005CL }]
+      } else {
+        [comma_tokens::ShadowLayer::{ x: 0.0, y: 20.0, blur: 44.0, spread: -12.0, color: 0x10182838L }, comma_tokens::ShadowLayer::{ x: 0.0, y: 4.0, blur: 14.0, spread: -2.0, color: 0x10182814L }]
+      }
+    })
+    // (`.comma-remote-screen-stage`: the picture fitted whole on bg-secondary, over the card's ground and its shadows'
+    // boxes, under its name and actions, clipped to its corner on a box of its own; it takes the person's presses only
+    // while the card fills the route, and is made anew, a view of its own, as the target changes)
+    card.switch_by(fn() { target.get() }, fn(stage : view::View, t : String) -> Unit {
+      let _ = stage.over(view::Live::Is(true)).presses(view::Live::By(fn() { full.get() })).radius(view::Live::By(corner)).clips(view::Live::Is(true))
+      looked.v = (port.look)(stage, s.device, if s.screen != "" { s.screen } else { t }, if s.screen == "" && t == "app" { s.apps } else { [] })
+      got.set(got.untracked() + 1)
+    })
+    // (its ring over the picture: 0.5px fg-primary 11%, dark white 14%)
+    let _ = card.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::By(corner))
+      .edge(view::Live::By(fn() { (if full.get() { 0.0 } else { comma_tokens::border_width_0_5 }, if comma_ui::is_dark() { comma_ui::alpha(comma_tokens::palette_base_white, 0.14) } else { comma_ui::alpha(comma_ui::colors().fg_primary, 0.11) }) }))
+    })
+    // (held, it stays under the pointer where it was taken, rubber-banding past the room; let go, it settles inside
+    // on a spring (0.4 s, damping 1))
+    let _ = card.on_drag(fn(d : view::Drag) {
+      if full.untracked() {
+        return
+      }
+      let (aw, ah) = signals::untracked(fn() { router_room(m) })
+      let (cw, ch) = signals::untracked(size)
+      let (min_x, max_x, min_y, max_y) = computer_use_drag_room(aw, ah, cw, ch)
+      match d.kind {
+        view::DragIs::Down => {
+          let (x, y) = signals::untracked(place)
+          settle.v = comma_ui::Eased::new(1.0)
+          settle_from.v = (x, y)
+          grab.v = (d.wx - x, d.wy - y)
+          drag.set((x, y))
+          dragging.set(true)
+        }
+        view::DragIs::Moved =>
+          if dragging.untracked() {
+            drag.set((cu_rubber(d.wx - grab.v.0, min_x, max_x, aw), cu_rubber(d.wy - grab.v.1, min_y, max_y, ah)))
+          }
+        view::DragIs::Up | view::DragIs::Off => {
+          let (x, y) = drag.untracked()
+          let cx = if x < min_x { min_x } else if x > max_x { max_x } else { x }
+          let cy = if y < min_y { min_y } else if y > max_y { max_y } else { y }
+          settle_from.v = (x, y)
+          let e = comma_ui::Eased::new(0.0)
+          settle.v = e
+          comma_ui::cause(fn() {
+            dragging.set(false)
+            drag.set((cx, cy))
+            e.spring(card, 1.0, 246.7, 1.0)
+          })
+        }
+      }
+    })
+    // (`.comma-remote-screen-failure`: why none will play, over the stage)
+    card.show(fn() { match now() { ScreenNow::ScreenFailed(_) => true; _ => false } }, fn(v : view::View) -> Unit {
+      let _ = v.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+      let _ = words_node(v, fn() { msg("remote_screen_failed") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+    })
+    // (what it says on its name: why the computer would not be driven while that stands, else its name)
+    let refusal = fn() { match look() { Some(l) => (l.refused)(); None => "" } }
+    cu_name(card, fn() { let r = refusal(); if r != "" { screen_control_refusal(r) } else { cu_title(s, target.get(), named.get()) } }, now)
+    let can = fn() { match look() { Some(l) => (l.can)(); None => false } }
+    // (refused, failed, gone, or no longer to be driven (a station from before): the person's ask let go with it)
+    card.reacts(fn() { refusal() != "" || !can() || (match now() { ScreenNow::ScreenFailed(_) => true; _ => false }) }, fn(r : Bool) { if r { want.set(false) } }, at_start=false)
+    let acts = CuActs::{
+      full,
+      target,
+      want,
+      can,
+      // (Watch or Control asked of the open view, as the person asks it; leaving the route's whole, or showing another
+      // thing, it watches again at once)
+      choose: fn(on : Bool) {
+        let took = match signals::untracked(look) { Some(l) => (l.choose)(on); None => false }
+        want.set(on && took)
+      },
+    }
+    cu_actions(card, f, s, acts, close)
+  })
+}
+
+// (the card's state its actions read and change)
+struct CuActs {
+  full : signals::Signal[Bool]
+  target : signals::Signal[String]
+  want : signals::Signal[Bool]
+  can : () -> Bool
+  choose : (Bool) -> Unit
+}
+
+// (the card's name: a device by the name its station lists, else its id; a computer's display "Desktop", the apps the
+// Worker named, else "App")
+fn cu_title(s : comma_app_state::ComputerUseSession, target : String, named : String) -> String {
+  if s.screen != "" { if named != "" { named } else { screen_device_name(s.screen) } } else if target == "display" { msg("remote_screen_desktop") } else if s.apps.length() > 0 { s.apps.join(", ") } else { msg("remote_screen_app") }
+}
+
+// (`.comma-remote-screen-name`: md from the bottom start, 24 high, `pl-md pr-lg gap-sm`, a full capsule on
+// popup-primary inside the ring with shadow-sm; its dot sm across (fg-quaternary, success-solid with a 2px 24% halo
+// live, error-solid failed), its name `text-xs font-medium` on one line)
+fn cu_name(card : view::View, title : () -> String, now : () -> ScreenNow) -> Unit {
+  let _ = card.box(fn(pill : view::View) -> Unit {
+    let _ = pill
+    .over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), None, None, Some(comma_tokens::space_md)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_sm))
+    .height(view::Live::Is(Some(comma_tokens::space_3xl)))
+    .padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_lg, 0.0)))
+    .points(view::Live::Is(false))
+    comma_ui::face(pill, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_popup_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
+    let _ = pill.box(fn(dot : view::View) -> Unit {
+      let side = comma_tokens::space_sm
+      let _ = dot.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0))
+      comma_ui::face(dot, fn() { comma_tokens::radius_full }, fn() {
+        let c = comma_ui::colors()
+        match now() { ScreenNow::ScreenLive => c.bg_success_solid; ScreenNow::ScreenFailed(_) => c.bg_error_solid; _ => c.fg_quaternary }
+      }, shadow=fn() {
+        match now() {
+          ScreenNow::ScreenLive => [comma_tokens::ShadowLayer::{ x: 0.0, y: 0.0, blur: 0.0, spread: 2.0, color: comma_ui::alpha(comma_ui::colors().bg_success_solid, 0.24) }]
+          _ => []
+        }
+      })
+    })
+    let _ = words_node(pill, title, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+  })
+}
+
+// (`.comma-remote-screen-actions`: md from the top end, `gap-xs`, shown under the pointer (opacity and 0.96 → 1 from
+// the top end over state-change); each `.comma-remote-screen-action` a 24 round button, its icon xl, popup-primary
+// inside the ring with shadow-sm, brand-solid with a white icon while pressed; its name its tooltip)
+fn cu_actions(card : view::View, f : Frame, s : comma_app_state::ComputerUseSession, a : CuActs, close : () -> Unit) -> Unit {
+  let m = f.model
+  let full = a.full
+  let _ = card.box(fn(bar : view::View) -> Unit {
+    let on = comma_ui::Eased::new(0.0)
+    bar.reacts(fn() { card.pointed_in() || card.focus_within() || ui::pointing() == ui::Pointing::Finger }, fn(h : Bool) {
+      comma_ui::cause(fn() { on.go(bar, if h { 1.0 } else { 0.0 }, comma_tokens::ms_state_change, comma_tokens::ease_surface_smooth_out) })
+    })
+    let _ = bar
+    .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_md), None))
+    .row(view::Live::Is(true))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .alpha(view::Live::By(fn() { on.shown(bar) }))
+    .scale(view::Live::By(fn() { 0.96 + 0.04 * on.shown(bar) }), about=view::Pivot::At(1.0, 0.0))
+    .presses(view::Live::By(fn() { on.shown(bar) > 0.5 }))
+    // (a computer's: its whole display instead of the app, and back; a device has but one screen)
+    if s.screen == "" {
+      cu_action(bar, f, ic("MacbookIcon"), fn() { msg("remote_screen_desktop") }, fn() { a.target.get() == "display" }, fn() {
+        if a.want.untracked() {
+          (a.choose)(false)
+        }
+        comma_ui::cause(fn() { a.target.set(if a.target.untracked() == "display" { "app" } else { "display" }) })
+      })
+    }
+    // (filling the route: Control, the person's say; else an app's session opens its app in the side panel, a
+    // device's card has no side panel to go to)
+    bar.show(fn() { full.get() }, fn(g : view::View) -> Unit {
+      cu_action(g, f, ic("Cursor1Icon"), fn() { msg("remote_screen_control") }, fn() { a.want.get() }, fn() { (a.choose)(!a.want.untracked()) }, disabled=fn() { !a.want.get() && !(a.can)() })
+    })
+    if s.screen == "" {
+      bar.show(fn() { !full.get() }, fn(g : view::View) -> Unit {
+        cu_action(g, f, ic("PanelRightIcon"), fn() { msg("remote_screen_expand") }, fn() { false }, fn() {
+          m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreenApps(s.device, s.apps)))
+        })
+      })
+    }
+    cu_action(bar, f, comma_icons::filled_expand_simple, fn() { msg(if full.get() { "remote_screen_exit_fullscreen" } else { "remote_screen_fullscreen" }) }, fn() { full.get() }, fn() {
+      let leaving = full.untracked()
+      if leaving && a.want.untracked() {
+        (a.choose)(false)
+      }
+      comma_ui::cause(fn() { full.set(!leaving) })
+    })
+    bar.show(fn() { !full.get() }, fn(g : view::View) -> Unit {
+      cu_action(g, f, ic("XIcon"), fn() { msg("remote_screen_close") }, fn() { false }, close)
+    })
+  })
+}
+
+fn cu_action(parent : view::View, f : Frame, icon : comma_icons::Icon, label : () -> String, pressed : () -> Bool, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> Unit {
+  let side = comma_tokens::space_3xl
+  let b = plain_button(parent, label, press, fn(b : view::View) {
+    let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=pressed())) }))
+    // (held: sunk as a flat Button's face, never a scale)
+    let hd = comma_ui::hand(b, on=fn() { !disabled() })
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() {
+      let c = comma_ui::colors()
+      if pressed() { c.bg_brand_solid } else if b.pointed() && ui::pointing() == ui::Pointing::Mouse { c.bg_popup_secondary } else { c.bg_popup_primary }
+    }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, insets=fn() { hd.sink() })
+    // (`:disabled`: fg-disabled)
+    let _ = comma_ui::icon_node(b, icon, comma_tokens::space_xl, fn() { if pressed() { comma_ui::colors().text_white } else if disabled() { comma_ui::colors().fg_disabled } else { comma_ui::colors().text_primary } })
+  }, disabled~, hover_ground=false)
+  comma_ui::tooltip_node(f.layer, b, label, side=view::Side::Bottom)
+}

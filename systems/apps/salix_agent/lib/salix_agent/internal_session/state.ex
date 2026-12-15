@@ -126,7 +126,11 @@ defmodule SalixAgent.InternalSession.State do
             handover: nil,
             # The Session's own cold-cache handover choice: true or false wins
             # over the Group default; nil follows it.
-            handover_cold_cache: nil
+            handover_cold_cache: nil,
+            # Monotonic message-id and event-seq watermarks raised only by
+            # `clear` handovers; preserved across subsequent non-clear handovers.
+            clear_floor: 0,
+            clear_seq: 0
 
   @type status :: :idle | :active
   @type activity_status :: :paused | :thinking | :execution | :messaging | :waiting | :failed

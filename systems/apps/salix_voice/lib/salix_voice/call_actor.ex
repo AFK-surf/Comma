@@ -88,11 +88,22 @@ defmodule SalixVoice.CallActor do
   @max_held_speech 8
   # Finished requests a resumed socket gets again (`replay_delegations/1`).
   @replayed_finished 8
+  # Newest `call.file` cards a resumed socket gets again.
+  @replayed_files 8
+  @different_device "The live call is not running on that computer (e.g. mobile or another computer). " <>
+                      "Copy the file with env.copy and send it to the Home conversation with internal.send_message."
   # The most bytes of transcript a call archives.
   @max_archive_bytes 200_000
   # Delegation summaries and Task fields the client gets.
   @max_summary_bytes 280
   @max_task_field_bytes 256
+  @device_id_regex ~r/\A[A-Za-z0-9._:-]{1,128}\z/
+  @mode_rate_window_ms 10_000
+  @mode_rate_limit 20
+  @cmd_rate_window_ms 10_000
+  @cmd_rate_limit 10
+  @max_inflight_commands 8
+  @max_finished_local_delegations 32
 
   @thinking_progress "The assistant is still working on it."
   @apology "Sorry, this is taking a little longer. The assistant is still working on it."
@@ -165,6 +176,17 @@ defmodule SalixVoice.CallActor do
       voice: nil,
       input: [],
       router_call?: false,
+      cua_mode?: false,
+      cua_device_id: nil,
+      local_device_id: args[:local_device_id],
+      file_seq: 0,
+      files: [],
+      cua_cmd_seq: 0,
+      cua_mode_seq: 0,
+      pending_cua_mode_sync?: false,
+      admitted_delegation?: false,
+      cua_mode_times: [],
+      cua_cmd_times: [],
       identity: nil,
       call_state: nil,
       speaking_until: nil,
@@ -173,7 +195,9 @@ defmodule SalixVoice.CallActor do
       held_speech: [],
       client_underruns: 0,
       profile_task: nil,
-      model_closed?: false,
+      # Quick Control Computer's text-only channel: no voice model, no speech, no call ending in Home.
+      text_only?: args[:text_only?] == true,
+      model_closed?: args[:text_only?] == true,
       model_closed_mono: nil,
       model_transport_lost?: false,
       model_usage: %{},
@@ -229,6 +253,9 @@ defmodule SalixVoice.CallActor do
     group_id = state.group_id
     connect_id = state.connect_id
     one_to_one? = one_to_one?(state)
+
+    # Quick Control Computer's channel is the Router's whatever the Group's phone-call setting says.
+    text_only? = state.text_only?
     deadline_ms = SystemsClock.monotonic_time(:millisecond) + state.timers.profile_ms
     # A short profile budget keeps most of it for the reads.
     persona_deadline_ms =
@@ -240,7 +267,7 @@ defmodule SalixVoice.CallActor do
       prefs = preferences.voice_preferences(group_id, connect_id)
       SystemsRuntime.Proc.send(actor, {:call_preferences, prefs})
 
-      if prefs["router_calls"] != false and one_to_one? do
+      if (text_only? or prefs["router_calls"] != false) and one_to_one? do
         {:persona,
          persona.resolve(group_id,
            deadline_ms: persona_deadline_ms,
@@ -263,6 +290,8 @@ defmodule SalixVoice.CallActor do
   end
 
   def handle_continue({:end, reason}, state), do: state |> end_call(reason) |> noreply()
+
+  defp start_model(%{text_only?: true} = state), do: state
 
   defp start_model(%{phase: :live, model_pid: nil} = state) do
     opts = %{
@@ -457,7 +486,8 @@ defmodule SalixVoice.CallActor do
             state
             | socket: socket,
               socket_ref: SystemsRuntime.Proc.monitor(socket),
-              reconnecting?: false
+              reconnecting?: false,
+              local_device_id: opts[:local_device_id] || state.local_device_id
           }
           |> cancel(:reconnect)
           |> maybe_greet()
@@ -467,7 +497,9 @@ defmodule SalixVoice.CallActor do
         state =
           state
           |> release_held_speech()
+          |> replay_cua_mode()
           |> replay_delegations()
+          |> replay_files()
           |> Map.put(:call_state, nil)
           |> refresh_call_state()
 
@@ -482,7 +514,8 @@ defmodule SalixVoice.CallActor do
       request["group_id"] != state.group_id or request["connect_id"] != state.connect_id ->
         {:reply, {:error, :forbidden}, state}
 
-      state.phase != :live or state.model_pid == nil ->
+      state.phase != :live or
+          (not state.text_only? and state.model_pid == nil and state.profile_task == nil) ->
         {:reply, {:error, :voice_call_ended}, state}
 
       true ->
@@ -496,6 +529,27 @@ defmodule SalixVoice.CallActor do
 
   def handle_call({:voice_provider, _op, _request}, _from, state),
     do: {:reply, {:error, {:bad_request, "request must be a map"}}, state}
+
+  @impl true
+  def handle_cast({:voice_provider_notify, op, request}, state)
+      when op in [:note, :complete, :fail, :cancelled] and is_map(request) do
+    cond do
+      request["group_id"] != state.group_id or request["connect_id"] != state.connect_id ->
+        {:noreply, state}
+
+      state.phase != :live or
+          (not state.text_only? and state.model_pid == nil and state.profile_task == nil) ->
+        {:noreply, state}
+
+      true ->
+        case provider_op(op, request, state) do
+          {:ok, _reply, next_state} -> {:noreply, next_state}
+          {:error, _reason} -> {:noreply, state}
+        end
+    end
+  end
+
+  def handle_cast({:voice_provider_notify, _op, _request}, state), do: {:noreply, state}
 
   # A `voice.say` that names a Worker Task for a pending request confirms the
   # Task started: the request is handed to the Task (`progress`) and no
@@ -521,6 +575,34 @@ defmodule SalixVoice.CallActor do
     end
   end
 
+  # Zero upload: only the desktop client on the computer that holds the file
+  # shows it; any other caller is told to send it to the Home conversation.
+  defp provider_op(:present_file, request, state) do
+    cond do
+      state.carrier != :websocket or state.caller["kind"] != "api_key" or
+        not is_binary(request["caller_user_id"]) or
+          request["caller_user_id"] != caller_user_id(state) ->
+        {:error, :voice_device_access_denied}
+
+      is_binary(state.local_device_id) and state.local_device_id == request["device_id"] and
+          is_binary(request["path"]) ->
+        seq = state.file_seq + 1
+
+        file = %{id: "vf_#{seq}", device_id: request["device_id"], path: request["path"]}
+        file = Map.put(file, :label, request["label"])
+
+        to_socket(state, {:voice_call, :file, file})
+        reply = %{"ok" => true, "presented" => "desktop_card", "delivery_id" => file.id}
+
+        {:ok, reply,
+         %{state | file_seq: seq, files: Enum.take([file | state.files], @replayed_files)}}
+
+      true ->
+        {:ok, %{"ok" => false, "presented" => "different_device", "message" => @different_device},
+         state}
+    end
+  end
+
   defp provider_op(:note, request, state) do
     with {:ok, text} <- required_text(request["text"]),
          {:ok, delegation_id} <- resolve_delegation(state, request) do
@@ -536,6 +618,74 @@ defmodule SalixVoice.CallActor do
     end
   end
 
+  # Direct QCC Task completion (`SalixIM.QuickCuaTask`): always settles the delegation as done,
+  # never calling `hand_off` even if it arrives before `{:quick_cua_dispatched, ...}`.
+  # When `delegation_id` is explicitly named, settles only that exact delegation.
+  defp provider_op(:complete, request, state) do
+    with {:ok, text} <- required_text(request["text"]),
+         {:ok, delegation_id, exact?} <- resolve_direct_terminal(state, request) do
+      task = task_fields(request)
+
+      state =
+        case {exact?, state.delegations[delegation_id], task} do
+          {false, %{status: :task}, %{task_id: task_id}} ->
+            finish_task(state, task_id, text)
+
+          _ ->
+            state |> put_task(delegation_id, task) |> answer_delegation(delegation_id, text)
+        end
+
+      {:ok, %{"delivered" => true, "delegation_id" => delegation_id}, state}
+    end
+  end
+
+  defp provider_op(:fail, request, state) do
+    with {:ok, text} <- required_text(request["text"]),
+         {:ok, delegation_id, exact?} <- resolve_direct_terminal(state, request) do
+      task = task_fields(request)
+
+      state =
+        case {exact?, state.delegations[delegation_id], task} do
+          {false, %{status: :task}, %{task_id: task_id}} ->
+            fail_task(state, task_id, text)
+
+          _ ->
+            state |> put_task(delegation_id, task) |> fail_delegation(delegation_id, text)
+        end
+
+      {:ok, %{"delivered" => true, "delegation_id" => delegation_id}, state}
+    end
+  end
+
+  # Direct QCC Task cancelled server-side (e.g. from the Task page): marks that exact local
+  # delegation cancelled/done and frees its 8-command slot, idempotent with `call.task_cancelled`.
+  defp provider_op(:cancelled, request, state) do
+    with {:ok, delegation_id, true} <- resolve_direct_terminal(state, request) do
+      state =
+        case state.delegations do
+          %{^delegation_id => %{local?: true, status: status}} when status in [:pending, :task] ->
+            state
+            |> put_in([Access.key!(:delegations), delegation_id, :cancelled?], true)
+            |> finish_delegation(delegation_id, :done, "cancelled")
+            |> delegation_update(delegation_id, "done", nil)
+            |> prune_finished_local_delegations(delegation_id)
+
+          _ ->
+            state
+        end
+
+      {:ok, %{"delivered" => true, "delegation_id" => delegation_id}, state}
+    else
+      {:ok, nil, _} -> {:ok, %{"delivered" => true, "delegation_id" => nil}, state}
+      {:ok, _id, false} -> {:ok, %{"delivered" => true, "delegation_id" => nil}, state}
+      {:error, _} = error -> error
+    end
+  end
+
+  # A text-only channel is the person's, kept open until their client ends it.
+  defp provider_op(:hang_up, _request, %{text_only?: true}),
+    do: {:error, {:bad_request, "text-only channel cannot be ended with voice.hang_up"}}
+
   defp provider_op(:hang_up, request, state) do
     with {:ok, text} <- optional_text(request["text"]),
          {:ok, delegation_id} <- resolve_delegation(state, request) do
@@ -545,10 +695,10 @@ defmodule SalixVoice.CallActor do
 
         text ->
           chunks = Speech.chunks(text)
-          Enum.each(chunks, &append(state, :commentary, delegation_id, &1))
 
           state =
-            state
+            chunks
+            |> Enum.reduce(state, &say_for_caller(&2, :commentary, delegation_id, &1))
             |> answer_delegation(delegation_id, text)
             |> start_closing(:agent_hangup, state.timers.hangup_max_ms)
 
@@ -583,6 +733,35 @@ defmodule SalixVoice.CallActor do
   # belongs to no request. An explicit delegation must belong to this call.
   # Without a Task or delegation, the oldest unanswered delegation is used,
   # else none (general session context).
+  # Direct-Task terminal notifications (`:complete`, `:fail`, `:cancelled`):
+  # When `delegation_id` is explicitly given, resolves ONLY that exact delegation
+  # (ignoring already-done delegations or mismatched bound `task_id`).
+  defp resolve_direct_terminal(state, request) do
+    id = request["delegation_id"]
+    id = if is_binary(id) and id != "", do: id
+    task_id = task_field(request["task_id"])
+
+    if id != nil do
+      case state.delegations[id] do
+        nil ->
+          {:error, {:bad_request, "unknown delegation_id"}}
+
+        %{status: :done} ->
+          {:ok, nil, true}
+
+        %{task_id: bound} when is_binary(bound) and is_binary(task_id) and bound != task_id ->
+          {:ok, nil, true}
+
+        _active ->
+          {:ok, id, true}
+      end
+    else
+      with {:ok, resolved} <- resolve_delegation(state, request) do
+        {:ok, resolved, false}
+      end
+    end
+  end
+
   defp resolve_delegation(state, request) do
     id = request["delegation_id"]
     id = if is_binary(id) and id != "", do: id
@@ -594,8 +773,16 @@ defmodule SalixVoice.CallActor do
           (not implicit? or task_id == nil) ->
         {:error, {:bad_request, "unknown delegation_id"}}
 
+      # The Router's implicit word for a client command already pruned (over) reaches no other delegation.
+      implicit? and pruned_command?(state, id) ->
+        {:ok, nil}
+
       id != nil and match?(%{status: :pending}, state.delegations[id]) ->
         {:ok, id}
+
+      # A command the client cancelled: the Router's late word for it reaches no other delegation of its Task.
+      id != nil and match?(%{cancelled?: true}, state.delegations[id]) ->
+        {:ok, nil}
 
       task_id != nil ->
         {:ok, task_delegation(state, task_id)}
@@ -607,6 +794,18 @@ defmodule SalixVoice.CallActor do
         {:ok, oldest_pending(state)}
     end
   end
+
+  defp pruned_command?(state, "cmd_" <> n = id) do
+    case Integer.parse(n) do
+      {seq, ""} ->
+        seq >= 1 and seq <= state.cua_cmd_seq and not Map.has_key?(state.delegations, id)
+
+      _ ->
+        false
+    end
+  end
+
+  defp pruned_command?(_state, _id), do: false
 
   defp task_delegation(state, task_id) do
     state.delegations
@@ -633,6 +832,10 @@ defmodule SalixVoice.CallActor do
   # -- Carrier and model messages ---------------------------------------------
 
   @impl GenServer
+  # A text-only channel's silence keepalive (older clients) goes nowhere.
+  def handle_info({:voice_carrier, :audio, _audio}, %{text_only?: true} = state),
+    do: noreply(state)
+
   def handle_info({:voice_carrier, :audio, audio}, state) when is_binary(audio) do
     cond do
       state.phase != :live -> {:noreply, state}
@@ -687,6 +890,134 @@ defmodule SalixVoice.CallActor do
 
   def handle_info({:voice_carrier, :disconnected, _socket}, state), do: noreply(state)
 
+  def handle_info(
+        {:voice_carrier, :call_mode, %{mode: mode} = info, socket},
+        %{phase: :live, carrier: :websocket, socket: socket, closing: nil} = state
+      )
+      when mode in [:cua, :voice] and SystemsRuntime.Proc.is_process(socket) do
+    cua_mode? = mode == :cua
+
+    case parse_cua_device_id(info) do
+      :invalid ->
+        noreply(state)
+
+      parsed ->
+        device_id =
+          case {cua_mode?, parsed} do
+            {true, {:ok, id}} -> id
+            _ -> nil
+          end
+
+        cond do
+          state.cua_mode? == cua_mode? and state.cua_device_id == device_id ->
+            noreply(state)
+
+          true ->
+            case rate_limit_take(state.cua_mode_times, @mode_rate_window_ms, @mode_rate_limit) do
+              :limited ->
+                noreply(state)
+
+              {:ok, times} ->
+                seq = state.cua_mode_seq + 1
+                started? = is_integer(state.model_started_mono)
+
+                state = %{
+                  state
+                  | cua_mode?: cua_mode?,
+                    cua_device_id: device_id,
+                    cua_mode_seq: seq,
+                    cua_mode_times: times,
+                    pending_cua_mode_sync?: if(started?, do: false, else: cua_mode?)
+                }
+
+                to_socket(state, {:voice_call, :call_mode, mode, device_id})
+                if started?, do: append(state, :instructions, nil, cua_mode_instructions(mode))
+                noreply(state)
+            end
+        end
+    end
+  end
+
+  def handle_info({:voice_carrier, :call_mode, _info, _socket}, state), do: noreply(state)
+
+  def handle_info(
+        {:voice_carrier, :call_command, %{text: text} = info, socket},
+        %{phase: :live, carrier: :websocket, socket: socket, closing: nil} = state
+      )
+      when (state.router_call? or is_map(state.identity)) and is_binary(text) and text != "" and
+             SystemsRuntime.Proc.is_process(socket) do
+    with parsed when parsed != :invalid <- parse_cua_device_id(info),
+         true <- inflight_local_commands(state) < @max_inflight_commands,
+         {:ok, times} <-
+           rate_limit_take(state.cua_cmd_times, @cmd_rate_window_ms, @cmd_rate_limit) do
+      seq = state.cua_cmd_seq + 1
+      id = "cmd_#{seq}"
+
+      device_id =
+        case parsed do
+          {:ok, explicit} -> explicit
+          :omitted -> state.cua_device_id
+        end
+
+      delegation = %{
+        offset_ms: nil,
+        created_mono: now(),
+        status: :pending,
+        working: true,
+        local?: true,
+        model_delegation_id: nil,
+        cua_mode?: true,
+        cua_device_id: device_id,
+        client_request_id: info[:client_request_id],
+        timers: delegation_timers(state, id)
+      }
+
+      state =
+        %{
+          state
+          | cua_cmd_seq: seq,
+            cua_cmd_times: times,
+            admitted_delegation?: true,
+            delegations: Map.put(state.delegations, id, delegation)
+        }
+        # A client that names its request shows the Router's words for it, never the person's own back.
+        |> delegation_update(id, "started", if(info[:client_request_id], do: nil, else: text))
+        |> refresh_call_state()
+        |> dispatch_call_command(id, text, device_id, info[:active_app])
+
+      noreply(state)
+    else
+      _ -> noreply(state)
+    end
+  end
+
+  def handle_info({:voice_carrier, :call_command, _info, _socket}, state), do: noreply(state)
+
+  # The client cancelled Task `task_id` that its command `delegation_id` runs: that command is done, freeing its
+  # place among the call's commands. Any other delegation, of the same Task or not, goes on; a delegation already
+  # over, of another Task, or not a client command is nothing. A late `voice.say` for it finds it done.
+  def handle_info(
+        {:voice_carrier, :task_cancelled, %{delegation_id: id, task_id: task_id}, socket},
+        %{phase: :live, carrier: :websocket, socket: socket, closing: nil} = state
+      )
+      when is_binary(id) and is_binary(task_id) and task_id != "" do
+    case state.delegations do
+      %{^id => %{local?: true, status: status, task_id: ^task_id}}
+      when status in [:pending, :task] ->
+        state
+        |> put_in([Access.key!(:delegations), id, :cancelled?], true)
+        |> finish_delegation(id, :done, "cancelled")
+        |> delegation_update(id, "done", nil)
+        |> prune_finished_local_delegations(id)
+        |> noreply()
+
+      _ ->
+        noreply(state)
+    end
+  end
+
+  def handle_info({:voice_carrier, :task_cancelled, _info, _socket}, state), do: noreply(state)
+
   def handle_info({:voice_carrier, _kind, _value}, state), do: {:noreply, state}
 
   def handle_info({:voice_model, ref, event}, %{model_ref: ref} = state),
@@ -698,6 +1029,11 @@ defmodule SalixVoice.CallActor do
 
   def handle_info({:delegation_enqueued, id, result}, state),
     do: state |> delegation_enqueued(id, result) |> noreply()
+
+  def handle_info({:quick_cua_dispatched, id, text, result, reply_to, ack_ref}, state) do
+    send(reply_to, {:qcc_dispatch_ack, ack_ref})
+    state |> quick_cua_dispatched(id, text, result) |> noreply()
+  end
 
   def handle_info({:progress, id, stage}, state), do: state |> progress(id, stage) |> noreply()
 
@@ -914,6 +1250,8 @@ defmodule SalixVoice.CallActor do
   # https://developers.openai.com/api/docs/guides/live-conversations#greet-before-the-caller-speaks
   # The Router is not woken at the start: it hears each request as a
   # delegation, and the call's end.
+  defp maybe_greet(%{text_only?: true} = state), do: state
+
   defp maybe_greet(%{phase: :live, closing: nil, greeted: false} = state)
        when is_integer(state.model_started_mono) and SystemsRuntime.Proc.is_process(state.socket) do
     append(state, :commentary, nil, state.greeting)
@@ -924,11 +1262,23 @@ defmodule SalixVoice.CallActor do
 
   defp model_event(state, {:started, session_id}) do
     # The GPT-Live session id is what the provider needs to look into a call.
+    first_start? = is_nil(state.model_started_mono)
+
     unless state.model_started_mono,
       do: Logger.info("voice model started call=#{state.call_id} session=#{inspect(session_id)}")
 
     state = %{state | model_started_mono: state.model_started_mono || now()}
     state = state |> cancel(:model_start) |> maybe_greet()
+
+    state =
+      if first_start? and state.pending_cua_mode_sync? do
+        if state.cua_mode?, do: append(state, :instructions, nil, cua_mode_instructions(:cua))
+        %{state | pending_cua_mode_sync?: false}
+      else
+        state
+      end
+
+    state = release_held_speech(state)
 
     Enum.each(:queue.to_list(state.prebuffer), &state.model_mod.send_audio(state.model_pid, &1))
     %{state | prebuffer: :queue.new(), prebuffer_bytes: 0}
@@ -965,18 +1315,10 @@ defmodule SalixVoice.CallActor do
         offset_ms: offset_ms,
         created_mono: now(),
         status: :pending,
-        timers: [
-          SystemsClock.send_after(
-            SystemsRuntime.Proc.self(),
-            {:progress, id, :thinking},
-            state.timers.progress_thinking_ms
-          ),
-          SystemsClock.send_after(
-            SystemsRuntime.Proc.self(),
-            {:progress, id, :apology},
-            state.timers.progress_apology_ms
-          )
-        ]
+        model_delegation_id: id,
+        cua_mode?: state.cua_mode?,
+        cua_device_id: state.cua_device_id,
+        timers: delegation_timers(state, id)
       }
 
       SystemsClock.send_after(
@@ -985,7 +1327,11 @@ defmodule SalixVoice.CallActor do
         state.timers.delegation_settle_ms
       )
 
-      %{state | delegations: Map.put(state.delegations, id, delegation)}
+      %{
+        state
+        | admitted_delegation?: true,
+          delegations: Map.put(state.delegations, id, delegation)
+      }
       |> delegation_update(id, "started", nil)
       |> refresh_call_state()
     end
@@ -1067,7 +1413,6 @@ defmodule SalixVoice.CallActor do
         state = %{state | ledger: ledger}
         recent = ledger |> Transcript.recent_turns() |> without_request(caller_text)
         enqueue_delegation(state, id, caller_text, recent)
-        state
 
       _ ->
         state
@@ -1088,23 +1433,222 @@ defmodule SalixVoice.CallActor do
     end
   end
 
+  defp dispatch_call_command(state, id, text, device_id, active_app) do
+    ingress = SystemsRuntime.get_env(:salix_voice, :ingress_mod, SalixIM.ProviderConnects)
+    router_agent_id = get_in(state.identity || %{}, [:agent_id])
+    caller_id = caller_user_id(state)
+
+    if state.text_only? and is_binary(device_id) and device_id != "" and
+         is_binary(router_agent_id) and router_agent_id != "" and
+         is_binary(caller_id) and caller_id != "" and
+         Code.ensure_loaded?(ingress) and
+         function_exported?(ingress, :dispatch_quick_cua_task, 3) do
+      enqueue_direct_qcc_task(
+        state,
+        ingress,
+        router_agent_id,
+        caller_id,
+        id,
+        text,
+        device_id,
+        active_app
+      )
+    else
+      enqueue_delegation(state, id, text, Transcript.recent_turns(state.ledger))
+    end
+  end
+
+  defp enqueue_direct_qcc_task(
+         state,
+         ingress,
+         router_agent_id,
+         caller_id,
+         id,
+         text,
+         device_id,
+         active_app
+       ) do
+    parent = SystemsRuntime.Proc.self()
+    group_id = state.group_id
+
+    attrs = %{
+      "device_id" => device_id,
+      "call_id" => state.call_id,
+      "connect_id" => state.connect_id,
+      "delegation_id" => id,
+      "text" => text,
+      "active_app" => active_app,
+      "caller_user_id" => caller_id,
+      "display_name" => state.display_name
+    }
+
+    started =
+      try do
+        SystemsRuntime.TaskSupervisor.start_child(SalixVoice.TaskSupervisor, fn ->
+          result =
+            try do
+              ingress.dispatch_quick_cua_task(group_id, router_agent_id, attrs)
+            catch
+              kind, reason -> {:error, {kind, reason}}
+            end
+
+          # Monitor + ack handshake: no artificial timeout false-kills; cancel orphan Task
+          # ONLY when confirmed that CallActor exited before receiving the reply.
+          mon = SystemsRuntime.Proc.monitor(parent)
+          ack_ref = SystemsRuntime.Proc.make_ref()
+          send(parent, {:quick_cua_dispatched, id, text, result, self(), ack_ref})
+
+          handoff =
+            receive do
+              {:qcc_dispatch_ack, ^ack_ref} ->
+                Process.demonitor(mon, [:flush])
+                :ok
+
+              {:DOWN, ^mon, :process, ^parent, _reason} ->
+                :parent_down
+            end
+
+          if handoff == :parent_down do
+            case result do
+              {:ok, %{"task_id" => task_id}} when is_binary(task_id) and task_id != "" ->
+                cancel_orphan_quick_cua_task(group_id, task_id)
+
+              _ ->
+                :ok
+            end
+          end
+        end)
+      catch
+        :exit, _reason -> {:error, :task_start_failed}
+      end
+
+    case started do
+      {:ok, _pid} -> state
+      _other -> enqueue_delegation(state, id, text, [])
+    end
+  end
+
+  defp quick_cua_dispatched(state, id, _text, {:ok, %{"task_id" => task_id} = created})
+       when is_binary(task_id) and task_id != "" do
+    case state.delegations do
+      %{^id => %{status: :pending} = delegation}
+      when state.phase == :live and state.closing == nil ->
+        if delegation[:cancelled?] == true do
+          cancel_orphan_quick_cua_task(state.group_id, task_id)
+          state
+        else
+          task =
+            %{task_id: task_id}
+            |> then(fn map ->
+              case task_field(created["task_title"]) do
+                nil -> map
+                title -> Map.put(map, :task_title, title)
+              end
+            end)
+
+          existing_summary =
+            case delegation[:last_update] do
+              %{status: "progress", summary: summary} -> summary
+              _ -> nil
+            end
+
+          hand_off(state, id, task, existing_summary)
+        end
+
+      %{^id => %{status: :done} = delegation} ->
+        # Worker settled (`:complete` or `:fail`) before dispatch returned: keep it settled
+        # and do not cancel it; only a cancelled command cancels its orphan Task.
+        if delegation[:cancelled?] == true do
+          cancel_orphan_quick_cua_task(state.group_id, task_id)
+        end
+
+        state
+
+      _ ->
+        # Call ended, closing, or command was pruned while dispatch was in flight: cancel orphan Task.
+        cancel_orphan_quick_cua_task(state.group_id, task_id)
+        state
+    end
+  end
+
+  defp quick_cua_dispatched(state, id, text, {:fallback, reason}) do
+    Logger.warning(
+      "quick cua direct dispatch fell back to router call=#{state.call_id} id=#{id} reason=#{inspect(reason)}"
+    )
+
+    case state.delegations do
+      %{^id => %{status: :pending} = delegation}
+      when state.phase == :live and state.closing == nil ->
+        if delegation[:cancelled?] == true,
+          do: state,
+          else: enqueue_delegation(state, id, text, [])
+
+      _ ->
+        state
+    end
+  end
+
+  defp quick_cua_dispatched(state, id, _text, result) do
+    Logger.warning(
+      "quick cua direct dispatch indeterminate/failed call=#{state.call_id} id=#{id} reason=#{inspect(result)}"
+    )
+
+    case state.delegations do
+      %{^id => %{status: :pending} = delegation}
+      when state.phase == :live and state.closing == nil ->
+        if delegation[:cancelled?] == true,
+          do: state,
+          else: fail_delegation(state, id, "Couldn't finish.")
+
+      _ ->
+        state
+    end
+  end
+
+  defp cancel_orphan_quick_cua_task(group_id, task_id) do
+    ingress = SystemsRuntime.get_env(:salix_voice, :ingress_mod, SalixIM.ProviderConnects)
+
+    if Code.ensure_loaded?(ingress) and function_exported?(ingress, :cancel_quick_cua_task, 2) do
+      _ =
+        try do
+          SystemsRuntime.TaskSupervisor.start_child(SalixVoice.TaskSupervisor, fn ->
+            try do
+              ingress.cancel_quick_cua_task(group_id, task_id)
+            catch
+              _, _ -> :ok
+            end
+          end)
+        catch
+          :exit, _ -> :ok
+        end
+    end
+
+    :ok
+  end
+
   defp enqueue_delegation(state, id, caller_text, recent) do
     parent = SystemsRuntime.Proc.self()
 
-    enqueue_router_input(
-      state,
-      delegation_content(state, id, caller_text, recent),
-      delegation_metadata(state, id),
-      source_message_id(state, id),
-      [trusted_source_text: caller_text],
-      &send(parent, {:delegation_enqueued, id, &1})
-    )
+    pid =
+      enqueue_router_input(
+        state,
+        delegation_content(state, id, caller_text, recent),
+        delegation_metadata(state, id),
+        source_message_id(state, id),
+        [trusted_source_text: caller_text],
+        &send(parent, {:delegation_enqueued, id, &1})
+      )
+
+    if is_nil(pid), do: delegation_enqueued(state, id, {:error, :task_start_failed}), else: state
   end
 
-  # Sent only for a call that was greeted. The actor may stop before the task
+  # Sent only for a call that was greeted or admitted a delegation. The actor may stop before the task
   # finishes, so the task logs its own failure. A Router call's transcript is
   # archived first, so the input can name the file.
-  defp enqueue_call_ended(%{greeted: true} = state, pending) do
+  # A text-only channel is no phone call: Home never hears it ended.
+  defp enqueue_call_ended(%{text_only?: true}, _pending), do: nil
+
+  defp enqueue_call_ended(state, pending) when state.greeted or state.admitted_delegation? do
     call_id = state.call_id
     archive = archive_plan(state)
 
@@ -1231,9 +1775,36 @@ defmodule SalixVoice.CallActor do
     do: "im_provider:voice:#{state.connect_id}:#{state.call_id}:#{delegation_id}"
 
   defp delegation_metadata(state, id) do
+    {cua_mode?, device_id} = delegation_cua(state, id)
+
+    cua_meta =
+      if cua_mode? do
+        base = %{"voice_cua_mode" => true}
+
+        if is_binary(device_id) and device_id != "",
+          do: Map.put(base, "voice_cua_device_id", device_id),
+          else: base
+      else
+        %{}
+      end
+
     state
     |> call_metadata()
     |> Map.merge(%{"message_id" => id, "event_type" => "voice.delegation", "event_id" => id})
+    |> Map.merge(cua_meta)
+    |> Map.merge(if(id = state.local_device_id, do: %{"voice_local_device_id" => id}, else: %{}))
+  end
+
+  defp caller_user_id(state) do
+    origin = %{"provider" => "voice", "provider_context" => call_metadata(state)}
+    SalixStore.VoiceDevicePolicy.caller_user_id(%{trusted_origins: [origin]})
+  end
+
+  defp delegation_cua(state, id) do
+    case state.delegations[id] do
+      %{cua_mode?: cua_mode?, cua_device_id: device_id} -> {cua_mode? == true, device_id}
+      _ -> {false, nil}
+    end
   end
 
   defp call_metadata(state) do
@@ -1244,9 +1815,12 @@ defmodule SalixVoice.CallActor do
       "chat_type" => "private",
       "from_user_id" => state.caller["value"],
       "from_username" => state.display_name || state.caller["value"],
+      "voice_carrier" => Atom.to_string(state.carrier),
+      "voice_caller_kind" => state.caller["kind"],
       "source_sent_at_ms" => SystemsClock.system_time(:millisecond),
       "source_actor_type" => "provider_user"
     }
+    |> Map.merge(if(state.text_only?, do: %{"voice_text_only" => true}, else: %{}))
     |> Map.merge(caller_authority(state))
   end
 
@@ -1264,6 +1838,30 @@ defmodule SalixVoice.CallActor do
   end
 
   defp caller_authority(_state), do: %{}
+
+  defp delegation_content(%{text_only?: true} = state, id, caller_text, _recent) do
+    target =
+      case delegation_cua(state, id) do
+        {_cua?, device_id} when is_binary(device_id) and device_id != "" ->
+          " Target device_id=#{device_id} directly without listing devices first."
+
+        _ ->
+          ""
+      end
+
+    Enum.join(
+      [
+        "Quick Control Computer request from the person's desktop. This is a text-only control " <>
+          "channel, not a voice call: nothing you send is spoken, and there is no call to end.#{target}",
+        "The person asked: \"#{caller_text}\"",
+        "Answer with im_api.voice.say (call_id #{state.call_id}, delegation_id #{id}) in one short line. " <>
+          "Use im_api.voice.note for short progress shown on screen. Never call im_api.voice.hang_up. " <>
+          "For work that takes more than a few seconds, start a Task and confirm it at once with " <>
+          "im_api.voice.say and its task_id and a short task_title."
+      ],
+      "\n"
+    )
+  end
 
   defp delegation_content(state, id, caller_text, recent) do
     caller_line =
@@ -1289,6 +1887,25 @@ defmodule SalixVoice.CallActor do
           ]
       end
 
+    cua_lines =
+      case delegation_cua(state, id) do
+        {true, device_id} ->
+          target =
+            if is_binary(device_id) and device_id != "",
+              do: " Target device_id=#{device_id} directly without listing devices first.",
+              else: ""
+
+          [
+            "Visual CUA fast-lane mode is active.#{target} " <>
+              "Show concise text progress on screen via im_api.voice.note instead of narrating steps with im_api.voice.say. " <>
+              "Call im_api.voice.say only to confirm a Task you start, at once and with its task_id and a short task_title; " <>
+              "when user confirmation is needed; or for a brief final result, with the Task's task_id."
+          ]
+
+        _ ->
+          []
+      end
+
     Enum.join(
       [
         "Live voice call (#{carrier_label(state.carrier)}). The caller is on the line now, " <>
@@ -1296,6 +1913,7 @@ defmodule SalixVoice.CallActor do
       ] ++
         [caller_line] ++
         recent_lines ++
+        cua_lines ++
         [
           "Answer with im_api.voice.say (call_id #{state.call_id}, delegation_id #{id}) in " <>
             "short spoken sentences. Use im_api.voice.note for quiet progress and " <>
@@ -1418,6 +2036,7 @@ defmodule SalixVoice.CallActor do
         )
         |> finish_delegation(id, :done, "failed")
         |> delegation_update(id, "failed", nil)
+        |> prune_finished_local_delegations(id)
 
       _ ->
         state
@@ -1426,22 +2045,31 @@ defmodule SalixVoice.CallActor do
 
   defp progress(state, id, stage) do
     case state.delegations do
-      %{^id => %{status: :pending}} when state.phase == :live ->
+      %{^id => %{status: :pending} = delegation} when state.phase == :live ->
+        cua? = delegation[:cua_mode?] == true
+
         state =
           case stage do
             :thinking ->
               append(state, :thinking, id, @thinking_progress)
               state
 
-            # An apology for a wait would be stale after a resume.
-            :apology when state.reconnecting? ->
+            # An apology for a wait would be stale after a resume, and CUA mode stays quiet.
+            :apology when state.reconnecting? or cua? ->
               state
 
             :apology ->
               say_for_caller(state, :commentary, id, @apology)
           end
 
-        delegation_update(state, id, "progress", nil)
+        # CUA mode keeps the Router's latest words; the words a command started with are the person's, not progress.
+        summary_text =
+          case delegation[:last_update] do
+            %{status: status, summary: summary} when cua? and status != "started" -> summary
+            _ -> nil
+          end
+
+        delegation_update(state, id, "progress", summary_text)
 
       _ ->
         state
@@ -1456,6 +2084,7 @@ defmodule SalixVoice.CallActor do
         state
         |> finish_delegation(id, :done, "answered")
         |> delegation_update(id, "done", text)
+        |> prune_finished_local_delegations(id)
 
       _ ->
         state
@@ -1479,6 +2108,30 @@ defmodule SalixVoice.CallActor do
     end)
     |> Enum.sort_by(fn {_id, delegation} -> delegation.created_mono end)
     |> Enum.reduce(state, fn {id, _delegation}, state -> answer_delegation(state, id, text) end)
+  end
+
+  defp fail_delegation(state, nil, _text), do: state
+
+  defp fail_delegation(state, id, text) do
+    case state.delegations do
+      %{^id => %{status: status}} when status in [:pending, :task] ->
+        state
+        |> finish_delegation(id, :done, "failed")
+        |> delegation_update(id, "failed", text)
+        |> prune_finished_local_delegations(id)
+
+      _ ->
+        state
+    end
+  end
+
+  defp fail_task(state, task_id, text) do
+    state.delegations
+    |> Enum.filter(fn {_id, delegation} ->
+      delegation.status == :task and delegation[:task_id] == task_id
+    end)
+    |> Enum.sort_by(fn {_id, delegation} -> delegation.created_mono end)
+    |> Enum.reduce(state, fn {id, _delegation}, state -> fail_delegation(state, id, text) end)
   end
 
   defp finish_delegation(state, id, status, outcome) do
@@ -1538,8 +2191,10 @@ defmodule SalixVoice.CallActor do
         |> delegation_update(id, "progress", text)
         |> refresh_call_state()
 
-      %{^id => %{status: :task}} ->
-        delegation_update(state, id, "progress", text)
+      %{^id => %{status: :task} = delegation} ->
+        if match?(%{status: "progress", summary: ^text}, delegation[:last_update]),
+          do: state,
+          else: delegation_update(state, id, "progress", text)
 
       _ ->
         state
@@ -1557,7 +2212,9 @@ defmodule SalixVoice.CallActor do
           status: status,
           summary: summary(text),
           task_id: delegation[:task_id],
-          task_title: delegation[:task_title]
+          task_title: delegation[:task_title],
+          # The client's id for a `call.command`, on every update of its delegation.
+          client_request_id: delegation[:client_request_id]
         }
 
         to_socket(state, {:voice_call, :delegation, update})
@@ -1570,9 +2227,88 @@ defmodule SalixVoice.CallActor do
     end
   end
 
+  defp delegation_timers(state, id) do
+    [
+      SystemsClock.send_after(
+        SystemsRuntime.Proc.self(),
+        {:progress, id, :thinking},
+        state.timers.progress_thinking_ms
+      ),
+      SystemsClock.send_after(
+        SystemsRuntime.Proc.self(),
+        {:progress, id, :apology},
+        state.timers.progress_apology_ms
+      )
+    ]
+  end
+
+  defp parse_cua_device_id(info) when is_map(info) do
+    case Map.get(info, :device_id) do
+      nil ->
+        :omitted
+
+      id when is_binary(id) ->
+        if Regex.match?(@device_id_regex, id), do: {:ok, id}, else: :invalid
+
+      _ ->
+        :invalid
+    end
+  end
+
+  defp rate_limit_take(times, window_ms, limit) do
+    now_ms = SystemsClock.monotonic_time(:millisecond)
+    recent = Enum.filter(times, &(now_ms - &1 < window_ms))
+    if length(recent) >= limit, do: :limited, else: {:ok, [now_ms | recent]}
+  end
+
+  defp inflight_local_commands(state) do
+    Enum.count(state.delegations, fn {_id, d} ->
+      d[:local?] == true and d.status in [:pending, :task]
+    end)
+  end
+
+  defp prune_finished_local_delegations(state, keep_id) do
+    finished =
+      state.delegations
+      |> Enum.filter(fn {id, d} -> id != keep_id and d[:local?] == true and d.status == :done end)
+      |> Enum.sort_by(fn {_id, d} -> d[:updated_mono] || d.created_mono end, :desc)
+
+    limit =
+      if get_in(state.delegations, [keep_id, :local?]) == true,
+        do: @max_finished_local_delegations - 1,
+        else: @max_finished_local_delegations
+
+    case Enum.drop(finished, max(limit, 0)) do
+      [] -> state
+      stale -> %{state | delegations: Map.drop(state.delegations, Enum.map(stale, &elem(&1, 0)))}
+    end
+  end
+
+  defp replay_cua_mode(state) do
+    mode = if state.cua_mode?, do: :cua, else: :voice
+    to_socket(state, {:voice_call, :call_mode, mode, state.cua_device_id})
+    state
+  end
+
+  defp cua_mode_instructions(:cua) do
+    "Visual CUA mode is now active. Skip small talk, delegate computer or file requests immediately, " <>
+      "and keep speech minimal because step progress is shown as text on screen."
+  end
+
+  defp cua_mode_instructions(:voice),
+    do: "Visual CUA mode ended. Resume normal conversational voice pacing."
+
   # After a resume the client gets the latest update of each open request and
   # of the newest `@replayed_finished` finished ones, whenever the old socket
   # stopped receiving. The client merges updates by delegation ID.
+  defp replay_files(state) do
+    for %{device_id: id} = file <- Enum.reverse(state.files),
+        id == state.local_device_id,
+        do: to_socket(state, {:voice_call, :file, file})
+
+    state
+  end
+
   defp replay_delegations(state) do
     {open, finished} =
       state.delegations
@@ -1861,6 +2597,12 @@ defmodule SalixVoice.CallActor do
 
     admission = Map.get(state, :billing_admission) || %{}
 
+    # A text-only channel uses no voice model and no voice carrier time.
+    {model_seconds, carrier_seconds} =
+      if Map.get(state, :text_only?) == true,
+        do: {0, 0},
+        else: {model_seconds, carrier_seconds}
+
     %{
       source_key: "voice:#{state.carrier}:#{state.carrier_call_id}",
       call_id: state.call_id,
@@ -1955,19 +2697,26 @@ defmodule SalixVoice.CallActor do
   defp reply(%{phase: :finalized} = state, reply), do: {:stop, :normal, reply, state}
   defp reply(state, reply), do: {:reply, reply, state}
 
-  defp append(%{model_pid: pid} = state, kind, delegation_id, text)
-       when SystemsRuntime.Proc.is_process(pid) do
-    state.model_mod.append(pid, kind, delegation_id, text)
+  defp append(%{model_pid: pid, model_started_mono: mono} = state, kind, delegation_id, text)
+       when is_integer(mono) and SystemsRuntime.Proc.is_process(pid) do
+    state.model_mod.append(pid, kind, model_delegation_id(state, delegation_id), text)
   catch
     _, _ -> :ok
   end
 
   defp append(_state, _kind, _delegation_id, _text), do: :ok
 
-  # Speech for the caller. While a lost WebSocket may come back, the model
-  # would speak to nobody: the newest `@max_held_speech` are held and spoken
-  # once the socket resumes.
-  defp say_for_caller(%{reconnecting?: true} = state, kind, delegation_id, text) do
+  defp model_delegation_id(_state, nil), do: nil
+  defp model_delegation_id(state, id), do: get_in(state.delegations, [id, :model_delegation_id])
+
+  # Speech for the caller. While a lost WebSocket may come back or before the
+  # model reports `:started`, the newest `@max_held_speech` are held and spoken
+  # once both ends are ready.
+  # A text-only channel speaks nothing: its words show as delegation updates only.
+  defp say_for_caller(%{text_only?: true} = state, _kind, _delegation_id, _text), do: state
+
+  defp say_for_caller(state, kind, delegation_id, text)
+       when state.reconnecting? or is_nil(state.model_started_mono) do
     held = Enum.take([{kind, delegation_id, text} | state.held_speech], @max_held_speech)
     %{state | held_speech: held}
   end
@@ -1977,13 +2726,16 @@ defmodule SalixVoice.CallActor do
     state
   end
 
-  defp release_held_speech(state) do
+  defp release_held_speech(%{model_started_mono: mono, reconnecting?: false} = state)
+       when is_integer(mono) do
     state.held_speech
     |> Enum.reverse()
     |> Enum.each(fn {kind, delegation_id, text} -> append(state, kind, delegation_id, text) end)
 
     %{state | held_speech: []}
   end
+
+  defp release_held_speech(state), do: state
 
   defp to_socket(%{socket: socket}, message) when SystemsRuntime.Proc.is_process(socket),
     do: SystemsRuntime.Proc.send(socket, message)
@@ -2022,6 +2774,7 @@ defmodule SalixVoice.CallActor do
       max_duration_s: div(state.max_call_ms, 1000),
       agent_name: agent_name,
       router_call: if(agent_name, do: state.identity != nil),
+      text_only?: state.text_only?,
       resume_token: if(state.carrier == :websocket, do: state.resume_token)
     }
   end

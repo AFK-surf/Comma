@@ -805,7 +805,7 @@ export function TaskWorkspace({
                 className={cx(
                   selectionBarButtonClasses,
                   "px-md disabled:cursor-default disabled:opacity-50",
-                  "aria-disabled:cursor-default aria-disabled:opacity-50 aria-disabled:hover:bg-button-secondary-bg aria-disabled:active:scale-100"
+                  "aria-disabled:cursor-default aria-disabled:opacity-50 aria-disabled:hover:bg-button-secondary-bg"
                 )}
                 data-testid="tasks-archive-selected"
                 disabled={archivingChecked}

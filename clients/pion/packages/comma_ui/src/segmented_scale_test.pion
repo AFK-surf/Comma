@@ -1,0 +1,133 @@
+// P-106 (#7356): a segmented control's sliding pill inside something drawn smaller (a dialog's 0.99 entrance scale)
+// sits on its segment's own layout bounds, the same as at scale 1, and does not move as the scale settles to 1.
+
+import "signals"
+import "ui"
+import "view"
+
+// (a two-segment group in a box drawn at `scale`; its track's handle)
+fn seg_scaled_tree(scale : signals::Signal[Double]) -> (ui::Tester, SegmentedTrack) {
+  ui::set_motion_chosen(Some(false))
+  let chosen = signals::signal(1)
+  let seg_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+    let _ = root.box(fn(b : view::View) -> Unit {
+      let _ = b.row(view::Live::Is(true)).scale(view::Live::By(fn() { scale.get() }), about=view::Pivot::At(0.5, 0.5))
+      seg_ref.v = Some(segmented_button_group_node(b, ["A", "B"], chosen, label="Short"))
+    })
+  }, w=240.0, h=100.0)
+  t.run_for(100.0)
+  match seg_ref.v {
+    Some(s) => (t, s)
+    None => abort("no track")
+  }
+}
+
+fn seg_near(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Bool {
+  (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01 && (a.3 - b.3).abs() < 0.01
+}
+
+fn seg_show(r : (Double, Double, Double, Double)) -> String {
+  "(\{r.0}, \{r.1}, \{r.2}, \{r.3})"
+}
+
+test "P-106 segmented indicator: under a 0.99 ancestor scale the pill keeps its segment's layout bounds; settling to 1 moves it nowhere" {
+  let one = signals::signal(1.0)
+  let (t1, s1) = seg_scaled_tree(one)
+  let want = s1.indicator_view().placed_now()
+  debug_assert(want.2 > 10.0 && want.3 > 10.0, "measured at scale 1: \{seg_show(want)}")
+  t1.dispose()
+  for k in [0.99, 0.9, 0.5] {
+    let s = signals::signal(k)
+    let (t, seg) = seg_scaled_tree(s)
+    let got = seg.indicator_view().placed_now()
+    debug_assert(seg_near(got, want), "scale \{k}: pill \{seg_show(got)} on its segment's layout bounds \{seg_show(want)}")
+    // (the entrance scale settling to 1, frame by frame: the pill's place and size never change)
+    let mut v = k
+    while v < 1.0 {
+      v = if v + 0.0025 > 1.0 { 1.0 } else { v + 0.0025 }
+      s.set(v)
+      t.frame(ms=16.0)
+      let now = seg.indicator_view().placed_now()
+      debug_assert(seg_near(now, want), "scale \{v}: pill \{seg_show(now)} still \{seg_show(want)}")
+    }
+    t.dispose()
+  }
+  ui::set_motion_chosen(None)
+}
+
+// (a track of fixed-width segments, one per key in `keys`, the pill on `chosen`)
+fn seg_keyed_tree(keys : signals::Signal[Array[String]], chosen : signals::Signal[String]) -> (ui::Tester, SegmentedTrack) {
+  let seg_ref : signals::Ref[Option[SegmentedTrack]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+    let _ = root.box(fn(track : view::View) -> Unit {
+      let _ = track.row(view::Live::Is(true)).gap(view::Live::Is(4.0))
+      let seg = segmented_indicator_node(track, fn() { chosen.get() }, fn() { 8.0 }, fn() { 0xFFFFFFFFL })
+      seg_ref.v = Some(seg)
+      track.each(fn() { keys.get() }, fn(k : String) { k }, fn(cell : view::View, item : signals::Signal[String]) -> Unit {
+        let k = signals::untracked(fn() { item.get() })
+        let b = cell.box(fn(b : view::View) -> Unit {
+          let _ = b.width(view::Live::Is(Some(40.0 + 10.0 * k.length().to_double()))).height(view::Live::Is(Some(28.0)))
+        })
+        seg.register(k, b)
+      })
+    })
+  }, w=400.0, h=100.0)
+  match seg_ref.v {
+    Some(s) => (t, s)
+    None => abort("no track")
+  }
+}
+
+// (where segment `k` is laid out in its track, as the pill should be)
+fn seg_item_of(seg : SegmentedTrack, k : String) -> (Double, Double, Double, Double) {
+  for e in seg.items {
+    if e.0 == k && e.1.alive() {
+      let (tx, ty, _, _) = seg.indicator_view().placed_window_base_now()
+      let (ox, oy, _, _) = seg.indicator_view().placed_now()
+      let (ix, iy, iw, ih) = e.1.placed_window_base_now()
+      // (the pill's own place is its offset from the track's corner: the track's corner is the pill's place less it)
+      return (ix - (tx - ox), iy - (ty - oy), iw, ih)
+    }
+  }
+  (-1.0, -1.0, -1.0, -1.0)
+}
+
+test "P-106 segmented indicator: on its segment by the frame after it is first laid out; with motion reduced, on the first frame after a choice" {
+  ui::set_motion_chosen(Some(true))
+  let keys = signals::signal(["a", "bb", "ccc"])
+  let chosen = signals::signal("bb")
+  let (t, seg) = seg_keyed_tree(keys, chosen)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(seg.is_ready() && seg_near(seg.indicator_view().placed_now(), seg_item_of(seg, "bb")), "first frames: \{seg_show(seg.indicator_view().placed_now())} on \{seg_show(seg_item_of(seg, "bb"))}")
+  chosen.set("ccc")
+  t.frame(ms=16.0)
+  debug_assert(seg_near(seg.indicator_view().placed_now(), seg_item_of(seg, "ccc")), "reduced motion, one frame: \{seg_show(seg.indicator_view().placed_now())} on \{seg_show(seg_item_of(seg, "ccc"))}")
+  t.dispose()
+  ui::set_motion_chosen(None)
+}
+
+test "P-106 segmented indicator: a segment that goes and comes back again and again leaves no handles behind; the pill lands on it each time" {
+  ui::set_motion_chosen(Some(true))
+  let keys = signals::signal(["a", "bb", "ccc"])
+  let chosen = signals::signal("ccc")
+  let (t, seg) = seg_keyed_tree(keys, chosen)
+  t.run_for(100.0)
+  for i in 0..<6 {
+    // (the chosen one gone: the choice back to the first left)
+    keys.set(["a", "bb"])
+    chosen.set("a")
+    t.run_for(50.0)
+    debug_assert(seg_near(seg.indicator_view().placed_now(), seg_item_of(seg, "a")), "round \{i}: on a")
+    keys.set(["a", "bb", "ccc"])
+    chosen.set("ccc")
+    t.run_for(50.0)
+    debug_assert(seg.tracked() <= 3, "round \{i}: \{seg.tracked()} handles for 3 segments")
+    debug_assert(seg_near(seg.indicator_view().placed_now(), seg_item_of(seg, "ccc")), "round \{i}: back on ccc \{seg_show(seg.indicator_view().placed_now())} vs \{seg_show(seg_item_of(seg, "ccc"))}")
+  }
+  t.dispose()
+  ui::set_motion_chosen(None)
+}

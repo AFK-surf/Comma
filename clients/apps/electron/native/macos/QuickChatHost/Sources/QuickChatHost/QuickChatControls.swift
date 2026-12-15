@@ -200,7 +200,7 @@ private final class IconButton: NSView {
         face.backgroundColor = background.cgColor
         icon.backgroundColor = glyph.cgColor
         face.opacity = isEnabled ? 1 : 0.35
-        face.setAffineTransform(pressed ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity)
+        face.setAffineTransform(.identity)
         CATransaction.commit()
     }
 }

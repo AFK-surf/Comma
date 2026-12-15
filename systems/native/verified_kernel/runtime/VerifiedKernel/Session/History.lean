@@ -53,19 +53,50 @@ def historyCompaction (state event : Term) (provider : Bool) : KernelM Term := d
   let timed ← if provider then write compacted [("last_activity_at", metadataSeconds ((← Data.event event "created_at").default (← field state "last_activity_at")))] else pure compacted
   recomputeContext (← pruneCompactResults (← pruneResultRefs timed))
 
+/-- Whether a handover preamble requests a `clear` boundary. -/
+def isClearPreamble (preamble : Term) : Bool :=
+  preamble.isMap &&
+    (preamble.get (b "mode") == b "clear" || preamble.get (a "mode") == b "clear")
+
+/-- Monotonic clear watermark update: advances only on `clear` handovers when the
+candidate coordinate is an integer; non-clear handovers keep `current` (defaulting `nil` to `0`). -/
+def nextClearWatermark (current candidate : Term) (isClear : Bool) : Term :=
+  let base := current.default (i 0)
+  if isClear && candidate.isInteger then
+    let floor := if base.isInteger then integerValue base else 0
+    i (max floor (integerValue candidate))
+  else
+    base
+
 /-- A `handover` event starts a new context generation of the same Session without any model
 call. It moves the watermark, as a compaction does, and freezes the preamble metadata in
 `handover`. It carries no conversation text: the summary, its view label, and any provider
-compaction are cleared. A stale or repeated event (its generation not above the current one)
-changes nothing. -/
+compaction are cleared. A stale, repeated, non-integer, or regressing event changes nothing. -/
 def historyHandover (state event : Term) : KernelM Term := do
   let generation ← Data.event event "summary_sequence"
   if !generation.isInteger then return state
   if ← atMost generation ((← field state "summary_sequence").default (i 0)) then return state
-  let through := (← Data.event event "compacted_through").default (← field state "compacted_through")
+  let prevThrough := (← field state "compacted_through").default (i 0)
+  let rawThrough ← Data.event event "compacted_through"
+  let rawSeq ← Data.event event "compacted_seq"
+  if !rawThrough.isInteger || !rawSeq.isInteger then return state
+  if !prevThrough.isInteger || !(integerValue rawThrough > integerValue prevThrough) then return state
+  let foundThrough ← enumFind ((← field state "messages").default (list [])) (fun message => do
+    let id ← access message (a "id")
+    return id.isInteger && integerValue id == integerValue rawThrough)
+  if foundThrough == nil then return state
+  let prevSeq := (← field state "compacted_seq").default (i 0)
+  let expectedSeq ← compactedSequence state rawThrough nil
+  if !expectedSeq.isInteger || integerValue rawSeq != integerValue expectedSeq then return state
+  if prevSeq.isInteger && integerValue rawSeq < integerValue prevSeq then return state
   let preamble ← Data.event event "handover"
-  let handed ← write state [("summary_sequence", generation), ("compacted_through", through),
-    ("compacted_seq", ← compactedSequence state through (← Data.event event "compacted_seq")),
+  let clear := isClearPreamble preamble
+  let curClearFloor := (← field state "clear_floor").default (i 0)
+  let curClearSeq := (← field state "clear_seq").default (i 0)
+  let clearFloor := nextClearWatermark curClearFloor rawThrough clear
+  let clearSeq := nextClearWatermark curClearSeq rawSeq clear
+  let handed ← write state [("summary_sequence", generation), ("compacted_through", rawThrough),
+    ("compacted_seq", rawSeq), ("clear_floor", clearFloor), ("clear_seq", clearSeq),
     ("summary", nil), ("provider_compaction", nil), ("compaction_failure", nil),
     ("handover", if preamble.isMap then preamble else empty)]
   recomputeContext (← pruneCompactResults (← pruneResultRefs handed))

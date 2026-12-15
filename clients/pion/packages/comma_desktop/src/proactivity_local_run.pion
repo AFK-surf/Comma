@@ -1,5 +1,10 @@
 // REQ-GOV-05: the station owns local CLI preferences and confirmations.
-// 1:1 port of `clients/apps/electron/src/main/proactivity/local-run.ts`.
+// 1:1 port of `clients/apps/electron/src/main/proactivity/local-run.ts`, and its binding in the host
+// (`tr-orchestrator.ts`' local run, `electron-main.module.ts`' scope and station): the station's calls on their own
+// worker (`local_cli_worker_run`), the scope, the launch through the Apply, and the state told to the preview's window.
+
+import "comma_app"
+import "ui"
 
 pub let LOCAL_CLI_CONFIRMATION_MS : Int64 = 900000L
 pub let LOCAL_RUN_QUEUE_LIMIT : Int = 8
@@ -55,6 +60,7 @@ pub struct LocalCliStationError {
   state : Option[LocalCliStationState]
 }
 
+#derive(Eq)
 pub struct LocalRunScope {
   user_id : String
   user_display : String
@@ -622,4 +628,303 @@ pub fn LocalRunDomain::run_on_this_mac(
   } else {
     confirm()
   }
+}
+
+// --- The local run in the host ---------------------------------------------------------------------------------------
+
+///|
+/// The station's proactive-cli calls, one at a time off the render thread: (id, the generation it was asked under,
+/// its monotonic deadline, method, path, body, whether it goes even once its scope moved on: a revoke).
+pub enum LocalCliCmd {
+  Ask(Int, Int, Int64, String, String, Option[String], Bool)
+}
+
+///|
+/// This computer's name (`hostname()`, said once as the worker starts), and a call's status and body (or why none).
+pub enum LocalCliEv {
+  Named(String)
+  Answered(Int, Result[(Int, String), String])
+}
+
+struct LocalCliWait {
+  id : Int
+  can : () -> Bool
+  k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit
+}
+
+// (an Apply of a Task run here: its mail key, draft rev and auth epoch, and who is told)
+struct LocalLaunchWait {
+  req_id : Int
+  k : (LocalRunAnswer) -> Unit
+}
+
+///|
+/// One call: not sent once its deadline passed (`station_unavailable`) or once the host no longer wants it (`aborted`:
+/// the host ended, the scope moved on, or its `canSend` fell), checked right before the connection and again before
+/// the request is written. A revoke the person made still goes to its own scope after a switch (only the host's end
+/// or its deadline stop it); its answer is shown nowhere then.
+/// `now_ms` stands for the monotonic clock where given (tests).
+pub fn local_cli_step(admin : LocalStationAdmin, live : Mutex[ProactivityLiveGate], cmd : LocalCliCmd, emit : (LocalCliEv) -> Unit, now_ms~ : Int64 = -1L) -> Unit {
+  let mono = fn() -> Int64 { if now_ms >= 0L { now_ms } else { clock_monotonic_us() / 1000L } }
+  match cmd {
+    LocalCliCmd::Ask(id, gen, due, method, path, body, must_deliver) => {
+      let gate = fn() -> Result[Unit, String] {
+        if mono() >= due {
+          return Err(LOCAL_STATION_UNAVAILABLE)
+        }
+        if live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.closed || (!must_deliver && (g.cli_gen != gen || g.cli_vetoed.contains(id))) }) {
+          return Err("aborted")
+        }
+        Ok(())
+      }
+      let left = (due - mono()).to_int()
+      emit(LocalCliEv::Answered(id, if left <= 0 { Err(LOCAL_STATION_UNAVAILABLE) } else {
+        admin.request_raw(method, path, body~, timeout_ms=left, headers=[("x-comma-open-runtimes", "1")], gate~)
+      }))
+    }
+  }
+}
+
+///|
+pub fn local_cli_worker_run(w : World, ctx : ui::WorkerCtx[LocalCliCmd, LocalCliEv], live : Mutex[ProactivityLiveGate], station_data : String) -> Unit {
+  let name = match proc_exec_capture(w, ["/bin/hostname"]) { Ok(t) => t.trim(" \t\r\n").to_string(); Err(_) => "" }
+  ctx.emit(LocalCliEv::Named(if name.length() > 256 { name.slice(0, 256).to_string() } else { name }))
+  let admin = LocalStationAdmin::new(station_data)
+  ctx.run_loop(fn(cmd : LocalCliCmd, emit : (LocalCliEv) -> Unit) { local_cli_step(admin, live, cmd, emit) })
+}
+
+// A station call handed to the worker: refused at once without one, when its `canSend` already fell, or when the
+// worker takes no more; `drain_local_cli` asks `canSend` again each frame until it is answered.
+fn ProactivityHost::cli_ask(
+  self : ProactivityHost,
+  call : (String, String, Option[String]),
+  can : () -> Bool,
+  k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit,
+  must_deliver~ : Bool = false,
+) -> Unit {
+  let w = match self.cli_worker { Some(w) => w; None => return k(local_cli_answer(Err(LOCAL_STATION_UNAVAILABLE))) }
+  if !can() { return k(local_cli_answer(Err("aborted"))) }
+  self.cli_seq += 1
+  let id = self.cli_seq
+  let gen = self.live.with_lock(fn(g : ProactivityLiveGate) -> Int { g.cli_gen })
+  let (method, path, body) = call
+  self.cli_waits.push(LocalCliWait::{ id, can, k })
+  if !w.send(LocalCliCmd::Ask(id, gen, (self.now_ms)() + LOCAL_STATION_TIMEOUT_MS.to_int64(), method, path, body, must_deliver)) {
+    let _ = self.cli_waits.pop()
+    k(local_cli_answer(Err(LOCAL_STATION_UNAVAILABLE)))
+  }
+}
+
+fn ProactivityHost::drain_local_cli(self : ProactivityHost) -> Unit {
+  if self.cli_worker is Some(w) {
+    let _ = w.drain(fn(ev : LocalCliEv) {
+      match ev {
+        LocalCliEv::Named(n) => { self.device_name = n; self.sync_run_scope() }
+        LocalCliEv::Answered(id, raw) => {
+          for i in 0..<self.cli_waits.length() {
+            if self.cli_waits[i].id == id {
+              let wait = self.cli_waits.remove(i)
+              self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { for j in 0..<g.cli_vetoed.length() { if g.cli_vetoed[j] == id { let _ = g.cli_vetoed.remove(j); break } } })
+              (wait.k)(local_cli_answer(raw))
+              break
+            }
+          }
+        }
+      }
+    })
+  }
+  self.sync_cli_vetoes()
+}
+
+// (the calls whose `canSend` fell, told to the worker before it sends them)
+fn ProactivityHost::sync_cli_vetoes(self : ProactivityHost) -> Unit {
+  let fallen : Array[Int] = []
+  for wait in self.cli_waits { if !(wait.can)() { fallen.push(wait.id) } }
+  if fallen.length() > 0 {
+    self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { for id in fallen { if !g.cli_vetoed.contains(id) { g.cli_vetoed.push(id) } } })
+  }
+}
+
+// Every call still waiting let go (`aborted`), and what the worker still holds of them never sent: the scope moved on,
+// or the host ends. Gives the calls let go, to be told once the new scope stands.
+fn ProactivityHost::detach_local_cli(self : ProactivityHost) -> Array[LocalCliWait] {
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.cli_gen += 1; g.cli_vetoed.clear() })
+  let out = self.cli_waits.copy()
+  self.cli_waits.clear()
+  out
+}
+
+fn ProactivityHost::end_local_cli(self : ProactivityHost) -> Unit {
+  for wait in self.detach_local_cli() { (wait.k)(local_cli_answer(Err("aborted"))) }
+  self.end_launches()
+}
+
+///|
+/// The signed-in account's id and name and the workspace's name (`localRunNames`), as `proactivity_follow` reads them.
+pub fn ProactivityHost::set_run_identity(self : ProactivityHost, user_id : String, user_display : String, workspace_name : String) -> Unit {
+  self.run_identity = (user_id, user_display, workspace_name)
+  self.sync_run_scope()
+}
+
+// (`#localRunScope`: only while suggestions are on for a signed-in account in a workspace where this computer is a
+// device)
+fn ProactivityHost::sync_run_scope(self : ProactivityHost) -> Unit {
+  let c = self.service.cfg
+  let (user_id, user_display, workspace_name) = self.run_identity
+  let next = if c.proactivity_enabled && c.session_id != "" && user_id != "" && c.workspace_id != "" && c.device_id != "" {
+    Some(LocalRunScope::{ user_id, user_display, workspace_id: c.workspace_id, workspace_name, device_id: c.device_id, device_name: self.device_name })
+  } else {
+    None
+  }
+  if next == self.run_scope { return }
+  let key = fn(s : Option[LocalRunScope]) -> String { match s { Some(x) => local_run_key_of(local_run_who_of(x)); None => "" } }
+  let moved = key(next) != key(self.run_scope)
+  let stale = if moved { self.detach_local_cli() } else { [] }
+  self.run_scope = next
+  self.local_run.scope_changed()
+  for wait in stale { (wait.k)(local_cli_answer(Err("aborted"))) }
+  if moved { self.reset_local_choice() }
+}
+
+///|
+/// The preview's tool, folder and target back to the defaults of the local run it shows now: the remembered tool and
+/// folder, else the cloud sandbox with no folder; the local panel closed. As a scope or draft changes, as the first
+/// tools are read, and when the tool picked is no longer offered.
+pub fn ProactivityHost::reset_local_choice(self : ProactivityHost) -> Unit {
+  // (a folder picked for the choice before this one is never told to it)
+  self.local_choice_gen += 1
+  let m = self.preview_window_model
+  let lr = m.local_run.untracked()
+  match lr.remembered_runtime {
+    Some(r) => { m.selected_target.set(comma_app::ProactiveTaskTarget::Station(r)); m.picked_runtime.set(r); m.picked_dir.set(lr.remembered_dir) }
+    None => {
+      m.selected_target.set(comma_app::ProactiveTaskTarget::Sandbox)
+      m.picked_runtime.set(if lr.runtimes.length() > 0 { lr.runtimes[0].runtime } else { "" })
+      m.picked_dir.set("")
+    }
+  }
+  m.set_local_panel_open(false)
+  m.local_error.set("")
+}
+
+///|
+/// The next Apply's request: its own id, its place here if any, and what it is asked under.
+/// It is kept out by its id until its answer comes (`apply_reqs`).
+pub fn ProactivityHost::apply_call(self : ProactivityHost, station : Option[ApplyStationTarget], mail_key : String, draft_rev : Option[Int], from_row : Bool) -> ApplyCall {
+  self.sync_live()
+  self.apply_seq += 1
+  self.apply_reqs.set(self.apply_seq, (mail_key, draft_rev, self.service.governance.auth_epoch, from_row, self.preview_action_gen))
+  ApplyCall::{ req_id: self.apply_seq, station, live: Some(self.live_stamp(false)) }
+}
+
+// One Apply of a draft at a time, from its row or its preview (`#inFlight`, shared with the row's): Some(the flight's
+// key) taken, None when one is already out.
+fn ProactivityHost::take_apply_flight(self : ProactivityHost, mail_key : String, draft_rev : Int) -> Option[String] {
+  let flight = mail_key + "#" + draft_rev.to_string()
+  if self.service.in_flight_applies.contains(flight) { return None }
+  self.service.in_flight_applies.push(flight)
+  Some(flight)
+}
+
+fn ProactivityHost::drop_apply_flight(self : ProactivityHost, flight : String) -> Unit {
+  for i in 0..<self.service.in_flight_applies.length() {
+    if self.service.in_flight_applies[i] == flight { let _ = self.service.in_flight_applies.remove(i); break }
+  }
+}
+
+///|
+/// The preview's draft applied as a Task: `station` places it on this computer. Answers at once without sending when
+/// another Apply of it is out (`in_flight`) or no worker takes it; else its answer comes back by its request id.
+pub fn ProactivityHost::send_preview_apply(self : ProactivityHost, d : LocalRunDraft, station : Option[ApplyStationTarget]) -> Result[Int, String] {
+  let w = match self.api_worker { Some(w) => w; None => return Err("unavailable") }
+  let flight = match self.take_apply_flight(d.mail_key, d.draft_rev) { Some(f) => f; None => return Err("in_flight") }
+  let call = self.apply_call(station, d.mail_key, Some(d.draft_rev), false)
+  if !w.send(ProactivityApiCmd::ApplyTask(d.workspace_id, d.mail_key, ProposalLane::LaneR, Some(d.draft_id), Some(d.draft_rev), d.intent_epoch, self.service.governance.auth_epoch, false, call)) {
+    self.apply_reqs.remove(call.req_id)
+    self.drop_apply_flight(flight)
+    return Err("unavailable")
+  }
+  Ok(call.req_id)
+}
+
+// `#launchHere`: the draft applied as a Task on this computer through the Apply's `station` target; the server's own
+// refusal says its code, anything else `outcome_unknown` (the station may already be starting it).
+fn ProactivityHost::launch_here(self : ProactivityHost, l : LocalRunLaunch, k : (LocalRunAnswer) -> Unit) -> Unit {
+  let c = self.service.cfg
+  if l.draft.workspace_id != c.workspace_id { return k(local_run_failed("stale_workspace")) }
+  if l.device_id != c.device_id { return k(local_run_failed("device_mismatch")) }
+  let target = ApplyStationTarget::{ device_id: l.device_id, runtime: l.runtime, target_dir: l.target_dir, action_generation: l.action_generation }
+  match self.send_preview_apply(l.draft, Some(target)) {
+    Ok(req_id) => self.launch_waits.push(LocalLaunchWait::{ req_id, k })
+    Err(code) => k(local_run_failed(code))
+  }
+}
+
+fn ProactivityHost::launch_answered(self : ProactivityHost, req_id : Int, res : ApplyTaskResult) -> Unit {
+  for i in 0..<self.launch_waits.length() {
+    if self.launch_waits[i].req_id == req_id {
+      let wait = self.launch_waits.remove(i)
+      return (wait.k)(match res {
+        ApplyTaskResult::Created(_, _, _, _) | ApplyTaskResult::AlreadyAccepted409(_, _, _) => LocalRunAnswer::{ ok: true, error_code: None }
+        ApplyTaskResult::Failed(code, _, no_effect) => local_run_failed(if no_effect { code } else { "outcome_unknown" })
+      })
+    }
+  }
+}
+
+fn ProactivityHost::end_launches(self : ProactivityHost) -> Unit {
+  let waits = self.launch_waits.copy()
+  self.launch_waits.clear()
+  for wait in waits { (wait.k)(local_run_failed("outcome_unknown")) }
+}
+
+///|
+/// The local run's state told to the preview's window (`useLocalRun`'s `offered` and the remembered choice), and the
+/// tools read again for each draft the preview opens.
+pub fn ProactivityHost::sync_local_run_to_window(self : ProactivityHost, st : ProactiveLocalRunState) -> Unit {
+  let runtimes : Array[comma_app::ProactiveLocalRuntimeOption] = []
+  let offered : Array[String] = []
+  for p in st.preferences {
+    if p.enabled && p.available && !offered.contains(p.runtime) {
+      offered.push(p.runtime)
+      runtimes.push(comma_app::ProactiveLocalRuntimeOption::{
+        runtime: p.runtime,
+        account_source: match p.account_source {
+          Some(LocalCliAccountSource::Workspace) => Some(comma_app::ProactiveLocalAccountSource::Workspace)
+          Some(LocalCliAccountSource::LocalCli) => Some(comma_app::ProactiveLocalAccountSource::LocalCli)
+          Some(LocalCliAccountSource::LocalModel) => Some(comma_app::ProactiveLocalAccountSource::LocalModel)
+          Some(LocalCliAccountSource::Mixed) => Some(comma_app::ProactiveLocalAccountSource::Mixed)
+          None => None
+        },
+      })
+    }
+  }
+  let remembered = match st.choice { Some(c) if offered.contains(c.runtime) => Some(c); _ => None }
+  let first = self.preview_window_model.local_run.untracked().runtimes.length() == 0 && runtimes.length() > 0
+  let names = match st.run_scope { Some(v) => (v.run_scope.user_display, v.run_scope.workspace_name, v.run_scope.device_name); None => ("", "", "") }
+  self.preview_window_model.local_run.set(comma_app::ProactivePreviewLocalRunModel::{
+    user_display: names.0,
+    workspace_name: names.1,
+    device_name: names.2,
+    runtimes,
+    remembered_runtime: match remembered { Some(c) => Some(c.runtime); None => None },
+    remembered_dir: match remembered { Some(c) => c.target_dir; None => "" },
+  })
+  let m = self.preview_window_model
+  let gone = match m.selected_target.untracked() { comma_app::ProactiveTaskTarget::Station(r) => !offered.contains(r); _ => false }
+  if first || gone {
+    self.reset_local_choice()
+  } else if !offered.contains(m.picked_runtime.untracked()) {
+    // (the panel's tool no longer offered: the first one that is)
+    m.picked_runtime.set(if offered.length() > 0 { offered[0] } else { "" })
+  }
+}
+
+// (`draftKey`'s effect: this computer's tools read again once for each draft the preview shows)
+fn ProactivityHost::read_local_run_for(self : ProactivityHost, draft_id : String, draft_rev : Int) -> Unit {
+  let key = draft_id + "#" + draft_rev.to_string()
+  if key == self.local_read_key { return }
+  self.local_read_key = key
+  self.reset_local_choice()
+  if self.local_origin() is Some(o) { self.local_run.refresh_local_run(o) }
 }

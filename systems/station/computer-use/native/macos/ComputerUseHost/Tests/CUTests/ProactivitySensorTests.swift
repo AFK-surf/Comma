@@ -1411,16 +1411,19 @@ private struct FakePasteTarget: ProactivityPasteTarget {
         )) as? [String: Any])
         #expect(restoreJson["changeCount"] as? Int == 9)
 
-        // Pasteboard payload includes both fileURL and PNG bytes for private clipshots, fileOnly otherwise.
+        // Pasteboard payload includes both fileURL and PNG bytes for private clipshots, fileOnly for readable files outside,
+        // and nil for invalid/deleted clipshots or missing files (so copyFile never clears the existing clipboard).
         #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: saved, inDir: clipDir.path) == .fileAndPNG(
             url: URL(fileURLWithPath: saved), png: payload
         ))
         #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: outside.path, inDir: clipDir.path) == .fileOnly(
             url: URL(fileURLWithPath: outside.path)
         ))
-        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: nonPng, inDir: clipDir.path) == .fileOnly(
-            url: URL(fileURLWithPath: nonPng)
-        ))
+        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: nonPng, inDir: clipDir.path) == nil)
+        let missingOutside = outside.deletingLastPathComponent().appendingPathComponent("missing.pdf").path
+        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: missingOutside, inDir: clipDir.path) == nil)
+        try FileManager.default.removeItem(atPath: saved)
+        #expect(ProactivityClipboardScreenshot.pasteboardPayload(atPath: saved, inDir: clipDir.path) == nil)
     }
 
     @Test func windowFallbackAndAXAttemptBitPoliciesHandleAbsentAndTransientErrors() {

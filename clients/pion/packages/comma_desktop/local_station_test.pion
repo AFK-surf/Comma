@@ -584,7 +584,8 @@ test "connector_runtime writes bundled Windows cua-driver.exe into electron.comp
   let bundled = "C:\\Comma\\resources\\native\\win32\\x64\\cua-driver.exe"
   let found = resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == bundled })
   debug_assert(found == bundled, "discovers bundled Windows cua-driver.exe: " + found)
-  debug_assert(resolve_bundled_computer_use_helper("/App/Contents/Resources", DesktopOs::MacOS, fn(_p : String) { true }) == "", "non-Windows returns empty")
+  debug_assert(resolve_bundled_computer_use_helper("/App/Contents/Resources", DesktopOs::MacOS, fn(_p : String) { true }) == "", "non-bundle macOS path returns empty")
+  debug_assert(resolve_bundled_computer_use_helper("/opt/comma/resources", DesktopOs::Linux, fn(_p : String) { true }) == "", "Linux returns empty")
   // (an inheriting build: the Electron app's place, never this package's own)
   let old = "C:\\Comma\\resources\\native\\win32\\x64\\native\\windows\\cua-driver.exe"
   debug_assert(resolve_bundled_computer_use_helper("C:\\Comma\\resources", DesktopOs::Windows, fn(p : String) { p == old }, inherit=true) == old, "inheriting: the Electron app's place")
@@ -637,6 +638,137 @@ test "connector_runtime writes bundled Windows cua-driver.exe into electron.comp
       }
     Err(e) => debug_assert(false, "apply_token failed: " + e)
   }
+
+  // End-to-end via StationWorkerState::new -> apply_token: packed bundle, dev .app/binary overrides, and macOS 13 gate.
+  let base = "/tmp/comma-cu-sw-" + comma_net::os_random_i64().abs().to_string()
+  let fake_res = base + "/Comma.app/Contents/Resources"
+  let fake_app = fake_res + "/native/darwin/arm64/CommaComputerUseHelper.app"
+  let fake_bin_dir = fake_app + "/Contents/MacOS"
+  let _ = fs_mkdir_private(fake_bin_dir)
+  debug_assert(fs_write_atomic(fake_bin_dir + "/CommaComputerUseDaemon", "#!/bin/sh\n", mode_0600=false), "create fake bundled daemon")
+  let dev_dir = base + "/dev/CommaComputerUseHelper.app"
+  let _ = fs_mkdir_private(dev_dir + "/Contents/MacOS")
+  let dev_bin_real = dev_dir + "/Contents/MacOS/CommaComputerUseDaemon"
+  debug_assert(fs_write_atomic(dev_bin_real, "#!/bin/sh\n", mode_0600=false), "create fake dev daemon")
+
+  let sw_packed = StationWorkerState::new(base + "/exe", base + "/d1", base, DesktopOs::MacOS, resources=fake_res, computer_use_env=dev_dir, darwin_major=Some(23))
+  debug_assert(sw_packed.connector.computer_use_helper_app == fake_app, "packed macOS uses bundle and ignores env_override")
+  debug_assert(sw_packed.connector.admit_workspace("ws_mac", 1000L).is_ok(), "admit packed")
+  match sw_packed.connector.apply_token("ws_mac", tok, 1000L) {
+    Ok(p) => debug_assert(ls_fs_read_text(p).unwrap_or("").contains("\"computer_use_helper_app\":\"" + fake_app + "\""), "packed config writes bundle .app")
+    Err(e) => debug_assert(false, "packed apply_token: " + e)
+  }
+
+  let sw_dev_app = StationWorkerState::new(base + "/exe", base + "/d2", base, DesktopOs::MacOS, resources="", computer_use_env=dev_dir, darwin_major=Some(23))
+  debug_assert(sw_dev_app.connector.computer_use_helper_app == dev_dir, "dev macOS env_override .app works even with non-empty app_dir")
+  let sw_dev_bin = StationWorkerState::new(base + "/exe", base + "/d3", base, DesktopOs::MacOS, resources="", computer_use_env=dev_bin_real, darwin_major=Some(23))
+  debug_assert(sw_dev_bin.connector.computer_use_helper_app == dev_dir, "dev macOS env_override inner binary strips to .app")
+  let sw_mac13 = StationWorkerState::new(base + "/exe", base + "/d4", base, DesktopOs::MacOS, resources=fake_res, darwin_major=Some(22))
+  debug_assert(sw_mac13.connector.computer_use_helper_app == "", "macOS 13 StationWorkerState rejects ComputerUseDaemon")
+}
+
+test "connector_runtime writes bundled macOS CommaComputerUseHelper.app into electron.computer_use_helper_app" {
+  let res = "/Applications/Comma.app/Contents/Resources"
+  let expected_app = res + "/native/darwin/arm64/CommaComputerUseHelper.app"
+  let bundled_bin = expected_app + "/Contents/MacOS/CommaComputerUseDaemon"
+  let found = resolve_bundled_computer_use_helper(res, DesktopOs::MacOS, fn(p : String) { p == bundled_bin })
+  debug_assert(found == expected_app, "discovers bundled macOS .app path: " + found)
+  // Dev build env_override supports both .app bundle directory (requiring real binary inside) and inner daemon binary.
+  let dev_app = "/Users/lin/build/CommaComputerUseHelper.app"
+  let dev_bin = dev_app + "/Contents/MacOS/CommaComputerUseDaemon"
+  debug_assert(
+    resolve_bundled_computer_use_helper("", DesktopOs::MacOS, fn(p : String) { p == dev_app }, env_override=dev_app) == "",
+    "empty .app dir without inner binary is rejected",
+  )
+  debug_assert(
+    resolve_bundled_computer_use_helper("", DesktopOs::MacOS, fn(p : String) { p == dev_bin }, env_override=dev_app) == dev_app,
+    "dev env_override pointing to .app directory resolves when binary exists",
+  )
+  debug_assert(
+    resolve_bundled_computer_use_helper("", DesktopOs::MacOS, fn(p : String) { p == dev_bin }, env_override=dev_bin) == dev_app,
+    "dev env_override pointing to inner binary strips to .app",
+  )
+  // macOS 13 (Darwin 22) is gated out; macOS 14 (Darwin 23) passes.
+  debug_assert(
+    resolve_bundled_computer_use_helper(res, DesktopOs::MacOS, fn(p : String) { p == bundled_bin }, darwin_major=Some(22)) == "",
+    "macOS 13 rejects ComputerUseDaemon",
+  )
+  debug_assert(
+    resolve_bundled_computer_use_helper(res, DesktopOs::MacOS, fn(p : String) { p == bundled_bin }, darwin_major=Some(23)) == expected_app,
+    "macOS 14 accepts ComputerUseDaemon",
+  )
+  let tok = comma_protocol::ConnectorToken::{
+    token: "ct_mac_1",
+    server: "wss://salix.example/ws",
+    connect_url: None,
+    alias: Some("mac-box"),
+    name: Some("Mac Box"),
+    device_id: Some("dev_mac_1"),
+    access_scope: None,
+    expires_at: None,
+    station_device_cutover: false,
+    env: [].to_imm(),
+  }
+  let cfg_str = build_instance_config_json(
+    "ws_mac",
+    tok,
+    "",
+    "/tmp/data/connectors/ws_mac",
+    "/tmp/data/local-file-index",
+    res,
+    "/Users/lin",
+    None,
+    mesh=true,
+    synch_data_dir="",
+    computer_use_helper_app=found,
+  )
+  match json::parse(cfg_str) {
+    Ok(v) =>
+      match v.get("electron") {
+        Some(el) => debug_assert(el.get_str("computer_use_helper_app") == Some(expected_app), "electron.computer_use_helper_app matches macOS .app bundle")
+        None => debug_assert(false, "missing electron section")
+      }
+    Err(_) => debug_assert(false, "invalid instance config JSON")
+  }
+  let tmp = "/tmp/comma-cu-mac-cfg-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let rt = WorkspaceConnectorRuntime::new(tmp, tmp + "/station", res, tmp, computer_use_helper_app=found)
+  debug_assert(rt.admit_workspace("ws_mac", 1000L).is_ok(), "admit ws_mac")
+  match rt.apply_token("ws_mac", tok, 1000L) {
+    Ok(cfg_path) =>
+      match ls_fs_read_text(cfg_path) {
+        Some(text) => debug_assert(text.contains("\"computer_use_helper_app\":\"" + expected_app + "\""), "persisted macOS ws config includes .app path")
+        None => debug_assert(false, "could not read persisted macOS ws config")
+      }
+    Err(e) => debug_assert(false, "apply_token failed: " + e)
+  }
+
+  // End-to-end via StationWorkerState::new -> apply_token: packed bundle, dev .app/binary overrides, and macOS 13 gate.
+  let base = "/tmp/comma-cu-sw-" + comma_net::os_random_i64().abs().to_string()
+  let fake_res = base + "/Comma.app/Contents/Resources"
+  let fake_app = fake_res + "/native/darwin/arm64/CommaComputerUseHelper.app"
+  let fake_bin_dir = fake_app + "/Contents/MacOS"
+  let _ = fs_mkdir_private(fake_bin_dir)
+  debug_assert(fs_write_atomic(fake_bin_dir + "/CommaComputerUseDaemon", "#!/bin/sh\n", mode_0600=false), "create fake bundled daemon")
+  let dev_dir = base + "/dev/CommaComputerUseHelper.app"
+  let _ = fs_mkdir_private(dev_dir + "/Contents/MacOS")
+  let dev_bin_real = dev_dir + "/Contents/MacOS/CommaComputerUseDaemon"
+  debug_assert(fs_write_atomic(dev_bin_real, "#!/bin/sh\n", mode_0600=false), "create fake dev daemon")
+
+  let sw_packed = StationWorkerState::new(base + "/exe", base + "/d1", base, DesktopOs::MacOS, resources=fake_res, computer_use_env=dev_dir, darwin_major=Some(23))
+  debug_assert(sw_packed.connector.computer_use_helper_app == fake_app, "packed macOS uses bundle and ignores env_override")
+  debug_assert(sw_packed.connector.admit_workspace("ws_mac", 1000L).is_ok(), "admit packed")
+  match sw_packed.connector.apply_token("ws_mac", tok, 1000L) {
+    Ok(p) => debug_assert(ls_fs_read_text(p).unwrap_or("").contains("\"computer_use_helper_app\":\"" + fake_app + "\""), "packed config writes bundle .app")
+    Err(e) => debug_assert(false, "packed apply_token: " + e)
+  }
+
+  let sw_dev_app = StationWorkerState::new(base + "/exe", base + "/d2", base, DesktopOs::MacOS, resources="", computer_use_env=dev_dir, darwin_major=Some(23))
+  debug_assert(sw_dev_app.connector.computer_use_helper_app == dev_dir, "dev macOS env_override .app works even with non-empty app_dir")
+  let sw_dev_bin = StationWorkerState::new(base + "/exe", base + "/d3", base, DesktopOs::MacOS, resources="", computer_use_env=dev_bin_real, darwin_major=Some(23))
+  debug_assert(sw_dev_bin.connector.computer_use_helper_app == dev_dir, "dev macOS env_override inner binary strips to .app")
+  let sw_mac13 = StationWorkerState::new(base + "/exe", base + "/d4", base, DesktopOs::MacOS, resources=fake_res, darwin_major=Some(22))
+  debug_assert(sw_mac13.connector.computer_use_helper_app == "", "macOS 13 StationWorkerState rejects ComputerUseDaemon")
 }
 
 test "connector credential: what the server's mint answer carries in its env never reaches the connection's commands" {
@@ -879,10 +1011,16 @@ test "connector W22: while not connected, each tick follows the system's proxy i
   // (direct when written; the user turns a proxy on: the next tick writes it, the credential kept, nothing minted)
   let tmp = "/tmp/comma-follow-" + comma_net::os_random_i64().abs().to_string()
   let st = proxy_slot(tmp, "ws_f", "wss://api.example.invalid", system, "")
+  let bridge_root = fn() {
+    let text = ls_fs_read_text(connector_instance_config_path(tmp + "/station", "ws_f")).unwrap_or("")
+    json::parse(text).unwrap_or(json::Json::Null).get("electron").unwrap_or(json::Json::Null).get_str("runtime_root")
+  }
+  debug_assert(bridge_root() == Some(tmp), "Computer Use finds the desktop pairing directory")
   debug_assert(written_proxy(tmp, "ws_f") == ("", "tok_follow"), "written direct")
   answer[0] = Some("http://proxy.corp:3128")
   station_step_at(2000L, "", st, StationCmd::Tick, emit, proxy=system)
   debug_assert(written_proxy(tmp, "ws_f") == ("http://proxy.corp:3128", "tok_follow"), "direct -> proxy, same credential: \{written_proxy(tmp, "ws_f").0}")
+  debug_assert(bridge_root() == Some(tmp), "rewriting preserves the Computer Use runtime")
   // (and off again: the next tick writes it direct)
   answer[0] = None
   station_step_at(4000L, "", st, StationCmd::Tick, emit, proxy=system)
@@ -1239,4 +1377,95 @@ test "an Agent's commands that cannot be written publish no connection" {
   debug_assert(asked, "admitted again: a credential asked for")
   station_step_at(1600L, "", st, StationCmd::TokenCreated("ws_f", Ok(comma_protocol::ConnectorToken::{ ..tok, token: "tok_f2" })), emit)
   debug_assert(ls_fs_exists(connector_instance_config_path(tmp + "/station", "ws_f")) && ls_fs_exists(state + "/bin/synch"), "published once it can be")
+}
+
+// (a refused call's code, and whether it carried the state: `-` none)
+fn lcli_code(r : Result[LocalCliStationState, LocalCliStationError]) -> String {
+  match r {
+    Ok(_) => "ok"
+    Err(e) => e.code + (if e.state.is_some() { "|state" } else { "|-" })
+  }
+}
+
+test "proactive-cli (#7611): each call as proactiveLocalCli() sends it, its answer read as localCliStateAnswer, and nothing sent once let go" {
+  let tmp = "/tmp/comma-lcli-test-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(tmp + "/run")
+  let addr = test_ipc_addr(tmp, "admin")
+  debug_assert(fs_write_atomic(tmp + "/local-admin.token", "tok_lcli\n", mode_0600=true) && fs_write_atomic(tmp + "/run/local-admin.address", addr + "\n", mode_0600=true), "station files")
+  let listener = match comma_tls::local_ipc_listen(addr) {
+    Ok(l) => l
+    Err(e) => { debug_assert(false, "listen failed: " + e); return }
+  }
+  let admin = LocalStationAdmin::new(tmp, timeout_ms=1500)
+  let live = proactivity_live_gate()
+  let who = LocalCliWho::{ user_id: "u-lin", workspace_id: "ws 1", device_id: "dev-1" }
+  let state = "{\"preferences\":[{\"runtime\":\"codex\",\"enabled\":true,\"updated_at_ms\":5},{\"runtime\":\"claude\",\"enabled\":false,\"available\":false,\"account_source\":\"local_cli\",\"updated_at_ms\":6}],\"choice\":{\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\"},\"revision\":3}"
+  let http = fn(status : String, body : String) {
+    "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " + body.to_bytes().length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  }
+  // (one call through the worker's step: its answer as the host reads it, and what the station was sent)
+  let ask = fn(id : Int, gen : Int, due_in : Int64, call : (String, String, Option[String]), resp : Option[String]) -> (Result[LocalCliStationState, LocalCliStationError], String) {
+    let cap = match resp { Some(r) => Some(serve_and_capture(listener, r)); None => None }
+    let got : Array[Result[LocalCliStationState, LocalCliStationError]] = []
+    let (m, p, b) = call
+    local_cli_step(admin, live, LocalCliCmd::Ask(id, gen, 1000L + due_in, m, p, b, false), fn(ev : LocalCliEv) {
+      if ev is LocalCliEv::Answered(_, raw) { got.push(local_cli_answer(raw)) }
+    }, now_ms=1000L)
+    (got[0], match cap { Some(c) => read_and_free_capture(c); None => "" })
+  }
+  let (r1, q1) = ask(1, 0, 1500L, local_cli_state_call(who), Some(http("200 OK", "{\"state\":" + state + "}")))
+  debug_assert(q1.contains("GET /local/proactive-cli/preferences?user_id=u-lin&workspace_id=ws%201&device_id=dev-1 HTTP/1.1") && q1.contains("x-comma-open-runtimes: 1\r\n") && q1.contains("Authorization: Bearer tok_lcli"), "state asked: " + q1)
+  match r1 {
+    Ok(st) => {
+      let choice = match st.choice { Some(c) => c.runtime + "@" + c.target_dir; None => "" }
+      debug_assert(st.revision == 3 && st.preferences.length() == 2 && choice == "codex@/Users/lin/code", "the state read")
+      debug_assert(st.preferences[0].available && st.preferences[0].account_source is None, "an older station's answer: available, on no account named")
+      debug_assert(!st.preferences[1].available && st.preferences[1].account_source == Some(LocalCliAccountSource::LocalCli), "said as given")
+    }
+    Err(e) => debug_assert(false, "state failed: " + e.code)
+  }
+  // (a refusal: its code at most 64 characters, the state it carries)
+  let lb = StringBuilder::new()
+  lb.write_string("target_dir_missing_")
+  for _ in 0..<80 { lb.write_string("x") }
+  let long = lb.to_string()
+  let set = LocalCliSetChoiceInput::{ who, runtime: "codex", target_dir: "/Users/lin/code", revision: 3 }
+  let (r2, q2) = ask(2, 0, 1500L, local_cli_set_choice_call(set), Some(http("409 Conflict", "{\"error\":\"" + long + "\",\"state\":" + state + "}")))
+  debug_assert(q2.contains("PUT /local/proactive-cli/choice HTTP/1.1") && q2.contains("\"user_id\":\"u-lin\",\"workspace_id\":\"ws 1\",\"device_id\":\"dev-1\",\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\",\"revision\":3"), "choice sent: " + q2)
+  match r2 {
+    Err(e) => {
+      let rev = match e.state { Some(st) => st.revision; None => -1 }
+      debug_assert(e.code == long.slice(0, 64).to_string() && e.code.length() == 64 && rev == 3, "refused with its code and state")
+    }
+    Ok(_) => debug_assert(false, "a 409 is a refusal")
+  }
+  // (a revoke carries no revision; a confirmation its binding, `remembered` only when it is)
+  let (m3, p3, b3) = local_cli_set_preference_call(LocalCliSetPrefInput::{ who, runtime: "codex", enabled: false, revision: Some(3) })
+  debug_assert(m3 == "PUT" && p3 == "/local/proactive-cli/preferences" && b3 == Some("{\"user_id\":\"u-lin\",\"workspace_id\":\"ws 1\",\"device_id\":\"dev-1\",\"runtime\":\"codex\",\"enabled\":false}"), "revoke body")
+  let conf = LocalCliConfirmationInput::{ action_generation: "lcg_1", expires_at_ms: 1797280900000L, who, runtime: "codex", target_dir: "/Users/lin/code", remembered: false }
+  let (_, p4, b4) = local_cli_confirmation_call(conf)
+  debug_assert(p4 == "/local/proactive-cli/confirmations" && b4 == Some("{\"action_generation\":\"lcg_1\",\"expires_at_ms\":1797280900000,\"binding\":{\"user_id\":\"u-lin\",\"workspace_id\":\"ws 1\",\"device_id\":\"dev-1\",\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\"}}"), "confirmation body")
+  let (_, _, b4r) = local_cli_confirmation_call(LocalCliConfirmationInput::{ ..conf, remembered: true })
+  debug_assert(b4r.unwrap_or("").contains("\"remembered\":true"), "remembered")
+  let (m5, _, _) = local_cli_clear_choice_call(who)
+  debug_assert(m5 == "DELETE", "clear")
+  // (an answer not whole, or none readable: `station_unavailable`)
+  let bad = "{\"state\":{\"preferences\":[{\"runtime\":\"Codex\",\"enabled\":true,\"updated_at_ms\":5}],\"choice\":null,\"revision\":3}}"
+  let (r5, _) = ask(5, 0, 1500L, local_cli_state_call(who), Some(http("200 OK", bad)))
+  debug_assert(lcli_code(r5) == "station_unavailable|-", "a runtime outside [a-z0-9_-]")
+  let (r6, _) = ask(6, 0, 1500L, local_cli_state_call(who), Some(http("500 Internal Server Error", "oops")))
+  debug_assert(lcli_code(r6) == "station_unavailable|-", "not JSON")
+  // (let go before it went: another generation, its canSend fallen, the host ended, or past its deadline)
+  let (r7, _) = ask(7, 1, 1500L, local_cli_state_call(who), None)
+  debug_assert(lcli_code(r7) == "aborted|-", "another generation: not sent")
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.cli_vetoed.push(8) })
+  let (r8, _) = ask(8, 0, 1500L, local_cli_state_call(who), None)
+  debug_assert(lcli_code(r8) == "aborted|-", "canSend fallen: not sent")
+  let (r9, _) = ask(9, 0, -1L, local_cli_state_call(who), None)
+  debug_assert(lcli_code(r9) == "station_unavailable|-", "past its deadline: not sent")
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.closed = true })
+  let (r10, _) = ask(10, 0, 1500L, local_cli_state_call(who), None)
+  debug_assert(lcli_code(r10) == "aborted|-", "the host ended: not sent")
+  listener.close()
 }

@@ -144,6 +144,45 @@ defmodule SalixWeb.CloudVMActivityTest do
     assert {:ok, %{"active_operation_count" => 1}} = Compute.group_workload(group)
   end
 
+  test "finish_result strips inline_image_base64 and image_base64 before persisting lifecycle activity",
+       %{group_id: group_id} do
+    assert {:ok, op_id} =
+             SalixWeb.GroupStationLifecycle.begin_operation(group_id, "computer_use",
+               operation_id: "cu-sanitize-op",
+               mutating?: true
+             )
+
+    assert is_binary(op_id) and op_id != ""
+
+    sentinel_inline = "SENTINEL_INLINE_SCREENSHOT_BASE64_DO_NOT_PERSIST"
+    sentinel_read = "SENTINEL_READ_IMAGE_BASE64_DO_NOT_PERSIST"
+
+    payload =
+      {:ok,
+       %{
+         "ok" => true,
+         "image_path" => "capture-1.jpg",
+         "inline_image_base64" => sentinel_inline,
+         "image_base64" => sentinel_read,
+         "nested" => %{"inline_image_base64" => sentinel_inline}
+       }}
+
+    # Caller still receives the unmodified RPC result (for ScreenshotCache pre-priming).
+    assert ^payload = SalixWeb.EnvDispatch.finish_result(group_id, op_id, payload)
+
+    assert {:ok, %{"last_operation_result" => last_op} = record} =
+             Compute.group_workload(group_id)
+
+    assert is_map(last_op) and map_size(last_op) > 0
+    last_op_serialized = inspect(last_op)
+    refute last_op_serialized =~ sentinel_inline
+    refute last_op_serialized =~ sentinel_read
+    refute last_op_serialized =~ "inline_image_base64"
+    refute last_op_serialized =~ "image_base64"
+    refute inspect(record) =~ sentinel_inline
+    refute inspect(record) =~ sentinel_read
+  end
+
   defp concurrent(count, fun) when is_integer(count),
     do: concurrent(Enum.to_list(1..count), fun)
 

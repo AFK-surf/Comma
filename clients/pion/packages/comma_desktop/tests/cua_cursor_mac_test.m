@@ -1,0 +1,73 @@
+// Build under ARC and MRC. Keep the panel off the workstation's screen.
+#import <Cocoa/Cocoa.h>
+#include <unistd.h>
+
+#include <assert.h>
+
+@interface CommaOffscreenPanel : NSPanel
+@end
+static BOOL visible;
+@implementation CommaOffscreenPanel
+- (void)orderFrontRegardless { visible = YES; }
+- (void)orderOut:(id)sender { (void)sender; visible = NO; }
+- (BOOL)isVisible { return visible; }
+@end
+
+#define NSPanel CommaOffscreenPanel
+#import "../native/cua_cursor_mac.m"
+#undef NSPanel
+
+static void notify(NSString *name, NSNumber *pid) {
+    [observer changed:[NSNotification notificationWithName:name object:nil userInfo:@{@"pid":pid}]];
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        comma_cua_cursor_start();
+        comma_cua_cursor_start();
+        makePanel();
+        assert(!panel.opaque && panel.ignoresMouseEvents && !panel.hidesOnDeactivate);
+        assert(panel.level == NSPopUpMenuWindowLevel + 1);
+        CGSize screen = CGSizeMake(1200,800);
+        CGPoint center = CGPointMake(600,400);
+        assert(edge(center,screen).y < 0 && edge(CGPointMake(1190,400),screen).x > 1200);
+        animate(YES,NO,center,screen);
+        assert([tip animationForKey:@"fly"].duration == .56 && [ring animationForKey:@"ripple"]);
+        animate(NO,NO,center,screen);
+        assert([tip animationForKey:@"fly"].duration == .32);
+        animate(YES,YES,center,screen);
+        assert(![tip animationForKey:@"fly"] && ![ring animationForKey:@"ripple"]);
+        assert([tip animationForKey:@"fade"].duration == .16);
+        comma_cua_cursor_show();
+        assert(visible);
+        notify(active,@(INT32_MAX));
+        notify(active,@(0));
+        notify(active,@(4294967297LL));
+        assert(!watches.count && visible);
+        NSNumber *own = @(getpid()), *parent = @(getppid());
+        notify(active,own);
+        notify(active,own);
+        notify(active,parent);
+        assert(!visible && watches.count == 2);
+        notify(idle,parent);
+        assert(!visible && watches.count == 1);
+        notify(idle,own);
+        assert(visible && ![tip animationForKey:@"fly"]);
+        comma_cua_cursor_close(1);
+        assert(leaving);
+        notify(active,own);
+        assert(!leaving && !visible);
+        notify(idle,own);
+        assert(!visible);
+        comma_cua_cursor_show();
+        comma_cua_cursor_close(0);
+        assert(!visible);
+        comma_cua_cursor_shutdown();
+        comma_cua_cursor_shutdown();
+        assert(!panel && !tip && !ring && !observer && !watches);
+        [CATransaction flush];
+    }
+    puts("PASS Quick CUA cursor");
+    return 0;
+}

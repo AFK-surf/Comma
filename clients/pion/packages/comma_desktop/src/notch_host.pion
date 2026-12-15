@@ -1673,16 +1673,23 @@ pub fn NotchHost::dispose(self : NotchHost) -> Unit {
 /// real Task finishes and leaves `in_progress`, preventing zombie rows from lingering in the Notch.
 pub struct QuickChatNotchTracker {
   pub rows : Array[MainNotchTaskItem]
-  seen_ids : Map[String, Bool]
+  // (each row's own: its request, the message it became once known, the Tasks there before it was sent)
+  facts : Array[QuickChatRowFacts]
   bound_live : Map[String, Bool]
   mut last_req : String
+}
+
+struct QuickChatRowFacts {
+  req_id : String
+  mut message_id : Option[String]
+  seen_before : Map[String, Bool]
 }
 
 ///|
 pub fn QuickChatNotchTracker::new() -> QuickChatNotchTracker {
   QuickChatNotchTracker::{
     rows: [],
-    seen_ids: Map::new(),
+    facts: [],
     bound_live: Map::new(),
     last_req: "",
   }
@@ -1703,9 +1710,9 @@ pub fn QuickChatNotchTracker::on_send(
     return false
   }
   self.last_req = req_id
-  self.seen_ids.clear()
+  let seen_before : Map[String, Bool] = Map::new()
   for id in current_task_ids {
-    self.seen_ids.set(id, true)
+    seen_before.set(id, true)
   }
   let safe_ws = if ws_id != "" { ws_id } else { "default" }
   let safe_grp = if group_id != "" { group_id } else { "quick-chat" }
@@ -1724,19 +1731,47 @@ pub fn QuickChatNotchTracker::on_send(
     },
     stands_for: None,
   })
+  self.facts.push(QuickChatRowFacts::{ req_id, message_id: None, seen_before })
   while self.rows.length() > NOTCH_TASK_LIST_LENGTH {
     let _ = self.rows.remove(0)
+    let _ = self.facts.remove(0)
   }
   true
 }
 
 ///|
-/// Reconciles Quick Chat provisional rows against the latest in-progress `tasks`:
-/// binds unbound rows to newly-arrived tasks via `stands_for`, and drops any bound row
-/// whose real task has since finished and left `tasks`. Returns `true` if `rows` changed.
+/// The requests of the rows whose message is not known yet (`Core::quick_chat_message_id` tells it).
+pub fn QuickChatNotchTracker::waiting_messages(self : QuickChatNotchTracker) -> Array[String] {
+  let out : Array[String] = []
+  for f in self.facts {
+    if f.message_id is None { out.push(f.req_id) }
+  }
+  out
+}
+
+///|
+/// An agent Task asked by a message, in any state (`quick-chat.ts` #followTasks reads the whole Task list).
+pub struct NotchAgentTask {
+  pub id : String
+  pub parent : String
+  pub running : Bool
+  pub updated_at : Double
+}
+
+///|
+/// Reconciles Quick Chat provisional rows against the latest in-progress `tasks`, and drops any bound row whose real
+/// task has since finished. A row whose send became message `m` (`message_ids`, by request) takes the oldest Task
+/// asked by `m` (`agent_tasks`, else `tasks` by `parent_by_task`), and no other; one already finished takes the row
+/// away with it (`quick-chat.ts` #followTasks). Only with `allow_heuristic` (the default, never the app's) does a row
+/// with no message known take a Task with no asking message, of its own workspace, not there as it was sent.
+/// Returns `true` if `rows` changed.
 pub fn QuickChatNotchTracker::reconcile_tasks(
   self : QuickChatNotchTracker,
   tasks : Array[comma_core::NotchTaskItem],
+  parent_by_task~ : Map[String, String] = Map::new(),
+  message_ids~ : Map[String, String] = Map::new(),
+  agent_tasks~ : Array[NotchAgentTask] = [],
+  allow_heuristic~ : Bool = true,
 ) -> Bool {
   if self.rows.length() == 0 {
     return false
@@ -1745,50 +1780,111 @@ pub fn QuickChatNotchTracker::reconcile_tasks(
   for t in tasks {
     live_ids.set(t.id, true)
   }
-  let mut changed = false
-  for t in tasks {
-    if !self.seen_ids.contains(t.id) {
-      self.seen_ids.set(t.id, true)
-      let mut idx = self.rows.length() - 1
-      while idx >= 0 {
-        if self.rows[idx].stands_for.is_none() {
-          self.rows[idx] = MainNotchTaskItem::{ ..self.rows[idx], stands_for: Some(t.id) }
-          self.bound_live.set(t.id, true)
-          changed = true
-          break
-        }
-        idx = idx - 1
+  let asked : Array[NotchAgentTask] = agent_tasks.copy()
+  if asked.length() == 0 {
+    for t in tasks {
+      match parent_by_task.get(t.id) {
+        Some(p) => asked.push(NotchAgentTask::{ id: t.id, parent: p, running: true, updated_at: t.updated_at })
+        None => ()
       }
     }
   }
-  let kept : Array[MainNotchTaskItem] = []
+  let ended : Map[String, Bool] = Map::new()
+  let has_parent : Map[String, Bool] = Map::new()
+  for a in asked {
+    has_parent.set(a.id, true)
+    if !a.running { ended.set(a.id, true) }
+  }
+  let taken : Map[String, Bool] = Map::new()
   for r in self.rows {
+    match r.stands_for { Some(sf) => taken.set(sf, true); None => () }
+  }
+  let mut changed = false
+  for idx in 0..<self.rows.length() {
+    let f = self.facts[idx]
+    if f.message_id is None { f.message_id = message_ids.get(f.req_id) }
+    if self.rows[idx].stands_for is Some(_) { continue }
+    let mut pick : Option[(String, Double)] = None
+    match f.message_id {
+      Some(m) => {
+        for a in asked {
+          if a.parent != m || taken.contains(a.id) { continue }
+          match pick { Some(b) if b.1 <= a.updated_at => (); _ => pick = Some((a.id, a.updated_at)) }
+        }
+      }
+      None if allow_heuristic => {
+        for t in tasks {
+          if taken.contains(t.id) || has_parent.contains(t.id) || parent_by_task.contains(t.id) { continue }
+          if f.seen_before.contains(t.id) || t.workspace_id != self.rows[idx].item.workspace_id { continue }
+          match pick { Some(b) if b.1 <= t.updated_at => (); _ => pick = Some((t.id, t.updated_at)) }
+        }
+      }
+      None => ()
+    }
+    match pick {
+      Some((id, _)) => {
+        self.rows[idx] = MainNotchTaskItem::{ ..self.rows[idx], stands_for: Some(id) }
+        taken.set(id, true)
+        if !ended.contains(id) { self.bound_live.set(id, true) }
+        changed = true
+      }
+      None => ()
+    }
+  }
+  let kept : Array[MainNotchTaskItem] = []
+  let kept_facts : Array[QuickChatRowFacts] = []
+  for i, r in self.rows {
     match r.stands_for {
       Some(sf) =>
-        if live_ids.contains(sf) {
+        if ended.contains(sf) {
+          // Its Task finished, before or after the row took it: the row goes with it, no zombie.
+          self.bound_live.remove(sf)
+          changed = true
+        } else if live_ids.contains(sf) {
           self.bound_live.set(sf, true)
-          kept.push(r)
-        } else if self.bound_live.contains(sf) {
+          // The bound row takes its task's substantive progress as it comes (`quick-chat.ts` #7410): its subtitle and
+          // shimmer text, never a workspace name alone as progress; Main's own id kept.
+          let row = quick_chat_row_follows(r, tasks, sf)
+          if row != r {
+            changed = true
+          }
+          kept.push(row); kept_facts.push(self.facts[i])
+        } else if self.bound_live.contains(sf) && agent_tasks.length() == 0 {
           // Real task was live and has now finished: remove provisional row so no zombie remains.
           self.bound_live.remove(sf)
           changed = true
         } else {
-          kept.push(r)
+          kept.push(r); kept_facts.push(self.facts[i])
         }
-      None => kept.push(r)
+      None => { kept.push(r); kept_facts.push(self.facts[i]) }
     }
   }
-  if kept.length() != self.rows.length() {
+  if changed {
     self.rows.clear()
     self.rows.extend(kept)
+    self.facts.clear()
+    self.facts.extend(kept_facts)
   }
   changed
+}
+
+fn quick_chat_row_follows(r : MainNotchTaskItem, tasks : Array[comma_core::NotchTaskItem], id : String) -> MainNotchTaskItem {
+  for t in tasks {
+    if t.id == id {
+      let at = if t.updated_at > r.item.updated_at { t.updated_at } else { r.item.updated_at }
+      return MainNotchTaskItem::{ ..r, item: comma_core::NotchTaskItem::{ ..r.item,
+        conversation_id: t.conversation_id, group_id: t.group_id, workspace_id: t.workspace_id, title: t.title,
+        subtitle: t.subtitle, progress_text: if t.subtitle == "" { None } else { t.progress_text },
+        status: comma_core::NotchTaskStatus::InProgress, updated_at: at } }
+    }
+  }
+  r
 }
 
 ///|
 pub fn QuickChatNotchTracker::clear(self : QuickChatNotchTracker) -> Unit {
   self.rows.clear()
-  self.seen_ids.clear()
+  self.facts.clear()
   self.bound_live.clear()
   self.last_req = ""
 }
@@ -1978,6 +2074,8 @@ pub fn notch_follow(
     let _ = bridge.ports.signals.tasks.get()
     let _ = bridge.ports.signals.workspaces.get()
     let _ = m.tasks.get()
+    // (a Quick Chat send taken by the server: the message its row waits for)
+    let _ = bridge.ports.signals.quick_chat_version.get()
     let live_steps = m.more.task_steps.get()
     (m.route.get() == comma_app_state::Route::Login, comma_app::locale(), bridge.ports.signals.chats_version.get(), live_steps)
   }, fn(x : (Bool, comma_i18n::Locale, Int, Array[(String, String)])) {
@@ -1996,7 +2094,23 @@ pub fn notch_follow(
     let tasks = bridge.ports.core.notch_tasks(fn(ws : String, text : String) {
       comma_app::msg("workspace_labeled", args=[("workspace", ws), ("text", text)])
     }, extra_steps=step_map)
-    if qc_tracker.reconcile_tasks(tasks) {
+    // (every agent Task asked by a message, running or not, and the messages the rows' sends became: a row takes its
+    // own message's Task only, as `quick-chat.ts` #followTasks does)
+    let agent_tasks : Array[NotchAgentTask] = []
+    for t in bridge.ports.core.tasks_in(None) {
+      match t.parent_message_id {
+        Some(pm) if pm != "" && t.kind == "agent_task" => {
+          let running = comma_protocol::bucket_eq(comma_protocol::task_status_bucket(t.status, t.loop_state), comma_protocol::TaskBucket::InProgress)
+          agent_tasks.push(NotchAgentTask::{ id: t.id, parent: pm, running, updated_at: t.updated_at.unwrap_or(0.0) })
+        }
+        _ => ()
+      }
+    }
+    let message_ids : Map[String, String] = Map::new()
+    for req in qc_tracker.waiting_messages() {
+      match bridge.ports.core.quick_chat_message_id(req) { Some(mid) => message_ids.set(req, mid); None => () }
+    }
+    if qc_tracker.reconcile_tasks(tasks, message_ids~, agent_tasks~, allow_heuristic=false) {
       nh.set_main_tasks(qc_tracker.rows)
     }
     let labels = NotchLabels::{

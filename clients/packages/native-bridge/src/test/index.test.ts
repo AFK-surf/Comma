@@ -1137,7 +1137,7 @@ describe("native bridge contracts", () => {
           permission: "proactivity.read",
           sessionAdmission: "local_only",
           sessionAdmissionRationale:
-            "Reads this device's sensor status, mutes and daily counters; no Session state or screen text.",
+            "Reads this device's sensor status and daily counters; no Session state or screen text.",
         },
         id: "proactivity.state",
         subscribe: {

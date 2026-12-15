@@ -1,0 +1,372 @@
+// Unit tests for Pion `CallDeliveryPresenter` (1:1 with Electron `call-delivery-presenter.test.ts`).
+
+test "call_delivery: filename sanitization strips traversal, bidi overrides, control chars, and empty names" {
+  debug_assert(sanitize_call_delivery_file_name("../../etc/passwd") == "passwd", "strip unix traversal")
+  debug_assert(sanitize_call_delivery_file_name("a\\b\\ev\u{202e}il.pdf") == "evil.pdf", "strip windows sep and bidi")
+  debug_assert(sanitize_call_delivery_file_name("al\u{061c}m\u{0085}.pdf") == "alm.pdf", "strip U+061C and C1 control")
+  debug_assert(sanitize_call_delivery_file_name("foo\u{0000}\u{001f}bar.txt") == "foobar.txt", "strip control chars")
+  debug_assert(sanitize_call_delivery_file_name("   ...   ") == "file", "empty falls back to file")
+}
+
+test "call_delivery: binary streaming write preserves NUL and non-UTF8 bytes and quarantine timestamp is hex" (w : World) {
+  debug_assert(call_delivery_quarantine_value(1734249600000L) == "0083;675e8c80;Comma;", "quarantine timestamp must be lowercase hex")
+  let dir = proc_exec_capture(w, ["/usr/bin/mktemp", "-d", "/tmp/comma-cd-bin-test.XXXXXX"]).unwrap_or("").trim()
+  debug_assert(dir.length() > 0, "mktemp dir")
+  let path = dir + "/sample.bin"
+  let fd = comma_call_delivery_open_exclusive(path.as_cstr())
+  let _ = path.length()
+  debug_assert(fd >= 0, "open exclusive O_NOFOLLOW")
+  let c1 = Bytes::new(4)
+  c1[0] = (0).to_byte(); c1[1] = (0x89).to_byte(); c1[2] = (0x50).to_byte(); c1[3] = (0x4e).to_byte()
+  let c2 = Bytes::new(5)
+  c2[0] = (0x47).to_byte(); c2[1] = (0xff).to_byte(); c2[2] = (0).to_byte(); c2[3] = (0x0d).to_byte(); c2[4] = (0x0a).to_byte()
+  debug_assert(call_delivery_write_chunk(fd, c1) && call_delivery_write_chunk(fd, c2), "write binary chunks")
+  comma_call_delivery_close(fd)
+  let got = fs_read_bytes(w, path).unwrap_or(Bytes::new(0))
+  debug_assert(got.length() == 9 && got[0].to_int() == 0 && got[1].to_int() == 0x89 && got[5].to_int() == 0xff && got[6].to_int() == 0 && got[8].to_int() == 0x0a, "exact binary bytes preserved")
+  // BB-2 & Sec: incomplete stream (ok=false) or quarantine failure deletes partial file and returns false.
+  debug_assert(!call_delivery_finish_file(w, path, false, fn(_p) { true }) && !fs_exists(w, path), "incomplete stream removes file")
+  let qpath = dir + "/qfail.bin"
+  let qfd = comma_call_delivery_open_exclusive(qpath.as_cstr()); let _ = qpath.length(); debug_assert(qfd >= 0, "open qfail"); debug_assert(call_delivery_write_chunk(qfd, c1), "write qfail"); comma_call_delivery_close(qfd)
+  debug_assert(!call_delivery_finish_file(w, qpath, true, fn(_p) { false }) && !fs_exists(w, qpath), "quarantine failure is fail-closed and removes file")
+  let _ = proc_exec_capture(w, ["/bin/rm", "-rf", "--", dir])
+}
+
+test "call_delivery: 25MiB cap, dedupe, lock veto, hang-up abort vs shown retention, drag_completed hide, late cleanup, idle host quit" {
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let starts : Array[(Int, String, String, comma_tls::Interrupt)] = []
+  let copied : Array[String] = []
+  let cleaned : Array[String] = []
+  let cd = CallDeliveryPresenter::new(
+    presenter,
+    "/tmp/cd-test",
+    on_start_download=Some(fn(gen, d, _dir, name, intr) { starts.push((gen, d.message_id, name, intr)) }),
+    on_copy_file=Some(fn(p) { copied.push(p) }),
+    on_cleanup=Some(fn(p) { cleaned.push(p) }),
+  )
+  let mk = fn(mid : String, cid : String, name : String, sz : Int64) {
+    comma_core::CallFileDelivery::{ group_id: "g1", conversation_id: "c1", message_id: mid, voice_call_id: cid, attachment_index: 0, file_name: name, mime_type: "application/pdf", size_bytes: sz }
+  }
+
+  // Idle O(1): zero downloads, zero host spawns.
+  cd.on_deliveries([mk("m_idle", "vc_1", "a.pdf", 10L)])
+  debug_assert(starts.length() == 0 && !presenter.is_host_running(), "idle early exit")
+
+  // Active call: rejects mismatched call_id and > 25 MiB.
+  cd.on_voice_call(Some("vc_1"))
+  cd.on_deliveries([
+    mk("m_wrong", "vc_other", "a.pdf", 10L),
+    mk("m_big", "vc_1", "huge.bin", CALL_DELIVERY_MAX_BYTES + 1L),
+    mk("m_1", "vc_1", "../\u{202e}doc.pdf", 128L),
+    mk("m_1", "vc_1", "doc.pdf", 128L), // duplicate message_id
+  ])
+  debug_assert(starts.length() == 1 && starts[0].1 == "m_1" && starts[0].2 == "doc.pdf", "only valid deduplicated delivery starts")
+
+  // Download completes -> presented via FileCardPresenter with WindowCorner + CopyOrDrag + 45s.
+  cd.on_downloaded(starts[0].0, "m_1", "/tmp/cd-test/doc.pdf", "doc.pdf", false)
+  debug_assert(presenter.active_owner() == Some(FileCardOwner::Explicit), "explicit slot active")
+  debug_assert(presenter.active_card_id() == Some("call:m_1"), "card id matches")
+  debug_assert(presenter.is_host_running(), "host spawned lazily")
+
+  // Start second download then hang up: in-flight aborted, already-shown card stays, late completion cleans up file!
+  cd.on_deliveries([mk("m_2", "vc_1", "b.pdf", 64L)])
+  debug_assert(starts.length() == 2, "second download started")
+  let intr2 = starts[1].3
+  cd.on_voice_call(None)
+  debug_assert(intr2.fired(), "hang-up aborts in-flight download")
+  debug_assert(presenter.active_card_id() == Some("call:m_1"), "hang-up keeps already-shown card")
+  cd.on_downloaded(starts[1].0, "m_2", "/tmp/cd-test/b.pdf", "b.pdf", false)
+  debug_assert(cleaned.length() == 1 && cleaned[0] == "/tmp/cd-test/b.pdf", "late download cleaned up")
+
+  // drag_completed hides card & quits idle host WITHOUT deleting cached file.
+  presenter.on_stdout_line(presenter.host_state.current_generation(), "{\"type\":\"action\",\"cardId\":\"exp:1\",\"action\":\"drag_completed\"}")
+  debug_assert(presenter.active_owner().is_none() && !presenter.is_host_running(), "drag_completed hides card and quits idle host")
+  debug_assert(cleaned.length() == 1, "drag_completed must not delete cached file")
+
+  // Copy action copies file (no Cmd+V), hides card, and quits idle host.
+  cd.on_voice_call(Some("vc_2"))
+  cd.on_deliveries([mk("m_3", "vc_2", "c.pdf", 16L)])
+  cd.on_downloaded(starts[2].0, "m_3", "/tmp/cd-test/c.pdf", "c.pdf", false)
+  presenter.on_stdout_line(presenter.host_state.current_generation(), "{\"type\":\"action\",\"cardId\":\"exp:2\",\"action\":\"copy\"}")
+  debug_assert(copied.length() == 1 && copied[0] == "/tmp/cd-test/c.pdf", "copy callback fired")
+  debug_assert(presenter.active_owner().is_none() && !presenter.is_host_running(), "idle host quit after copy")
+
+  // BB-4: Lock screen increments call_gen so unlock cannot show stale generation; late download is cleaned up.
+  cd.on_deliveries([mk("m_4", "vc_2", "d.pdf", 16L)])
+  let gen_before_lock = starts[3].0
+  cd.on_lock_screen(true)
+  cd.on_lock_screen(false)
+  cd.on_downloaded(gen_before_lock, "m_4", "/tmp/cd-test/d.pdf", "d.pdf", false)
+  debug_assert(presenter.active_owner().is_none() && cleaned.length() == 2 && cleaned[1] == "/tmp/cd-test/d.pdf", "stale gen after lock/unlock rejected and cleaned")
+
+  // SCB: bounded queue caps concurrent in-flight at 4 and pumps the 5th delivery once a slot frees (never drops!).
+  let before_cap = starts.length()
+  for i in 0..<(CALL_DELIVERY_MAX_IN_FLIGHT + 1) {
+    cd.on_deliveries([mk("m_cap_" + i.to_string(), "vc_2", "f" + i.to_string() + ".pdf", 16L)])
+  }
+  debug_assert(starts.length() - before_cap == CALL_DELIVERY_MAX_IN_FLIGHT, "in-flight concurrency capped at 4")
+  // Complete first 4 -> 5th is pumped automatically and presented!
+  for i in 0..<CALL_DELIVERY_MAX_IN_FLIGHT {
+    let st = starts[before_cap + i]
+    cd.on_downloaded(st.0, st.1, "/tmp/cd-test/" + st.2, st.2, false)
+  }
+  debug_assert(starts.length() - before_cap == CALL_DELIVERY_MAX_IN_FLIGHT + 1 && starts[before_cap + CALL_DELIVERY_MAX_IN_FLIGHT].1 == "m_cap_4", "5th queued delivery pumped")
+  let st5 = starts[before_cap + CALL_DELIVERY_MAX_IN_FLIGHT]
+  cd.on_downloaded(st5.0, st5.1, "/tmp/cd-test/" + st5.2, st5.2, false)
+  debug_assert(presenter.active_card_id() == Some("call:m_cap_4"), "5th delivery presented")
+
+  // Hang-up clears unstarted queue so queued deliveries never start.
+  let before_qclear = starts.length()
+  for i in 0..<(CALL_DELIVERY_MAX_IN_FLIGHT + 1) {
+    cd.on_deliveries([mk("m_qc_" + i.to_string(), "vc_2", "q" + i.to_string() + ".pdf", 16L)])
+  }
+  debug_assert(starts.length() - before_qclear == CALL_DELIVERY_MAX_IN_FLIGHT, "4 started, 1 queued")
+  cd.on_voice_call(None)
+  for i in 0..<CALL_DELIVERY_MAX_IN_FLIGHT {
+    let st = starts[before_qclear + i]
+    cd.on_downloaded(st.0, st.1, "/tmp/cd-test/" + st.2, st.2, false)
+  }
+  debug_assert(starts.length() - before_qclear == CALL_DELIVERY_MAX_IN_FLIGHT, "queued 5th cleared on hang-up and never started")
+  cd.dispose()
+}
+
+test "call_delivery: poll drains late worker Downloaded after hang-up and discards locked-screen deliveries without backfill on unlock (BB-2 & BB-4)" {
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let cleaned : Array[String] = []
+  let (worker, ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-poll", worker=Some(worker), on_cleanup=Some(fn(p) { cleaned.push(p) }))
+
+  // Build a real connected Core via comma_core::FakeHost (signed in, ws_1, Home r_1 resolved, voice call Connected with call_id = vc_live).
+  let h = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Dev, 1L))
+  h.start()
+  h.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = h.respond("GET", "/v1/comma/me", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Main\"}}")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Main\",\"status\":\"ready\"}]}"), "workspaces")
+  h.cmd(comma_core::CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"kind\":\"user_chat\",\"title\":\"Home\",\"status\":\"open\"}"), "home ready")
+  let home_ev = "/v1/comma/groups/g_1/conversations/r_1/events"
+  debug_assert(h.stream_accept(home_ev, 200, ""), "home stream open")
+  h.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws_1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"key_id\":\"k1\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}"), "voice key")
+  let voice_cid = h.voice_opens[0].0
+  h.voice_open(voice_cid)
+  h.voice_msg(voice_cid, "{\"type\":\"session.started\",\"call_id\":\"vc_live\",\"resume_token\":\"rt_1\"}")
+  let core = h.core
+  debug_assert(core.voice_call().call_id == Some("vc_live"), "real Core connected with vc_live")
+
+  // 1. BB-2: Screen is locked -> message arrives on real Home stream -> poll drains & discards it -> unlock -> poll does NOT backfill!
+  cd.poll(core, fn() { true })
+  debug_assert(cd.locked && cd.active_call_id == Some("vc_live"), "poll synced connected call and lock state")
+  debug_assert(h.stream_push(home_ev, "data: {\"type\":\"snapshot\",\"messages\":[{\"message_id\":\"m_locked_msg\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"agt_1\",\"seq\":1,\"content\":[{\"type\":\"file\",\"file_name\":\"secret.pdf\",\"mime_type\":\"application/pdf\",\"size\":12,\"blob_ref\":{\"uuid\":\"u1\",\"hash\":\"h1\",\"size\":12}}],\"metadata\":{\"voice_call_id\":\"vc_live\"}}]}\n\n"), "snapshot pushed")
+  cd.poll(core, fn() { true })
+  debug_assert(cd.pending_worker == 0 && !presenter.is_host_running(), "locked poll discarded delivery without downloading")
+  cd.poll(core, fn() { false })
+  debug_assert(cd.pending_worker == 0 && !presenter.is_host_running() && core.take_call_file_deliveries().length() == 0, "unlock does not backfill locked-period delivery")
+
+  // 2. BB-4: Same-frame lock + Downloaded on connected Core: on_lock_screen runs BEFORE drain so host is never spawned and file is cleaned!
+  cd.on_deliveries([comma_core::CallFileDelivery::{ group_id: "g_1", conversation_id: "r_1", message_id: "m_sf", voice_call_id: "vc_live", attachment_index: 0, file_name: "sf.pdf", mime_type: "application/pdf", size_bytes: 12L }])
+  ctx.emit(CallDeliveryEv::Downloaded(cd.call_gen, "m_sf", "/tmp/cd-poll/sf.pdf", "sf.pdf", false))
+  cd.poll(core, fn() { true })
+  debug_assert(!presenter.is_host_running() && presenter.active_owner().is_none() && cleaned.length() == 1 && cleaned[0] == "/tmp/cd-poll/sf.pdf" && cd.pending_worker == 0, "same-frame lock prevents flash and cleans file")
+
+  // 3. BB-4: Hang-up with queued Downloaded -> next poll drains & cleans up without short-circuiting!
+  cd.poll(core, fn() { false })
+  cd.on_deliveries([comma_core::CallFileDelivery::{ group_id: "g_1", conversation_id: "r_1", message_id: "m_late", voice_call_id: "vc_live", attachment_index: 0, file_name: "late.pdf", mime_type: "application/pdf", size_bytes: 12L }])
+  let old_gen = cd.call_gen
+  h.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp))
+  ctx.emit(CallDeliveryEv::Downloaded(old_gen, "m_late", "/tmp/cd-poll/late.pdf", "late.pdf", false))
+  cd.poll(core, fn() { false })
+  debug_assert(cleaned.length() == 2 && cleaned[1] == "/tmp/cd-poll/late.pdf" && cd.pending_worker == 0, "poll drained late Downloaded after hang-up and cleaned up")
+
+  // 4. Unqueued delivery (no worker & no callback) must NOT leak pending_worker or in_flight.
+  let cd_noworker = CallDeliveryPresenter::new(presenter, "/tmp/cd-noworker")
+  cd_noworker.on_voice_call(Some("vc_nw"))
+  cd_noworker.on_deliveries([comma_core::CallFileDelivery::{ group_id: "g1", conversation_id: "c1", message_id: "m_nw", voice_call_id: "vc_nw", attachment_index: 0, file_name: "nw.pdf", mime_type: "application/pdf", size_bytes: 12L }])
+  debug_assert(cd_noworker.pending_worker == 0 && cd_noworker.in_flight.length() == 0, "unqueued delivery does not leak pending_worker/in_flight")
+  cd_noworker.dispose()
+  cd.dispose()
+}
+
+test "call_delivery: zero-upload call.file direct present, >25MB zip allowed, strict $HOME/sensitive/device/lock checks" {
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let cleaned : Array[String] = []
+  let (worker, ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  let home = "/Users/lin"
+  let rp = fn(p : String) -> Option[String] {
+    if p == home { Some("/Users/lin") }
+    else if p == "/Users/lin/Desktop/escape.link" { Some("/etc/passwd") }
+    else if p == "/Users/lin/Desktop/Zip archive.zip" { Some("/Users/lin/Desktop/Zip archive.zip") }
+    else if p == "/Users/lin/Desktop/shot.png" { Some("/Users/lin/Desktop/shot.png") }
+    else if p == "/Users/lin/Desktop/huge.png" { Some("/Users/lin/Desktop/huge.png") }
+    else if p == "/Users/lin/Desktop/invoice\u{202e}gnp.exe" { Some("/Users/lin/Desktop/invoice\u{202e}gnp.exe") }
+    else if p == "/Users/lin2/sneaky.txt" { Some("/Users/lin2/sneaky.txt") }
+    else if p == "/Users/lin/.ssh/id_rsa" { Some("/Users/lin/.ssh/id_rsa") }
+    else if p == "/Users/lin/.config/gh/hosts.yml" { Some("/Users/lin/.config/gh/hosts.yml") }
+    else if p == "/Users/lin/Library/Keychains/login.keychain-db" { Some("/Users/lin/Library/Keychains/login.keychain-db") }
+    else if p == "/Users/lin/.Docker/Config.json" { Some("/Users/lin/.Docker/Config.json") }
+    else if p == "/Users/lin/.git-credentials" { Some("/Users/lin/.git-credentials") }
+    else if p == "/Users/lin/.config/gcloud/credentials.db" { Some("/Users/lin/.config/gcloud/credentials.db") }
+    else if p == "/Users/lin/.ZSH_HISTORY" { Some("/Users/lin/.ZSH_HISTORY") }
+    else if p == "/Users/lin/.bash_history" { Some("/Users/lin/.bash_history") }
+    else if p == "/Users/lin/.python_history" { Some("/Users/lin/.python_history") }
+    else { None }
+  }
+  let st = fn(p : String) -> Option[HotFileStat] {
+    if p == "/Users/lin/Desktop/Zip archive.zip" { Some(HotFileStat::{ inode_key: "1:1", mtime_ms: 1L, size_bytes: 352_321_536L }) }
+    else if p == "/Users/lin/Desktop/shot.png" { Some(HotFileStat::{ inode_key: "1:2", mtime_ms: 1L, size_bytes: 1024L }) }
+    else if p == "/Users/lin/Desktop/huge.png" { Some(HotFileStat::{ inode_key: "1:3", mtime_ms: 1L, size_bytes: CALL_DELIVERY_MAX_BYTES + 1L }) }
+    else { Some(HotFileStat::{ inode_key: "1:9", mtime_ms: 1L, size_bytes: 16L }) }
+  }
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-loc", worker=Some(worker), on_cleanup=Some(fn(p) { cleaned.push(p) }), home_dir=fn() { home }, realpath_fn=rp, stat_fn=st)
+  let thumb_paths : Array[String] = []
+  let handle_cmd = fn(cmd : CallDeliveryCmd) {
+    match cmd {
+      CallDeliveryCmd::ValidateLocal(g, cid, fid, raw, lbl) => match validate_local_call_file(raw, fn() { home }, rp, st) {
+        Some((real_path, name, sz)) => cd.on_local_ready(g, cid, fid, real_path, name, lbl, sz)
+        None => ()
+      }
+      CallDeliveryCmd::LocalThumbnail(_, p) => thumb_paths.push(p)
+      _ => ()
+    }
+  }
+  let pump = fn(n : Int) {
+    for _ in 0..<n {
+      if ctx.recv() is Some(cmd) { handle_cmd(cmd) }
+    }
+  }
+  cd.on_voice_call(Some("vc_loc"))
+
+  // Device mismatch, symlink escape, sibling prefix, and sensitive credential paths (incl. docker/git/gcloud/shell histories) are rejected.
+  let vf = fn(id : String, dev : String, path : String, label : Option[String]) { comma_protocol::VoiceFile::{ id, device_id: dev, path, label } }
+  cd.on_local_files("vc_loc", Some("dev_mac"), [
+    vf("f_other", "dev_other", "/Users/lin/Desktop/Zip archive.zip", None),
+    vf("f_esc", "dev_mac", "/Users/lin/Desktop/escape.link", None),
+    vf("f_sib", "dev_mac", "/Users/lin2/sneaky.txt", None),
+    vf("f_ssh", "dev_mac", "~/.ssh/id_rsa", None),
+    vf("f_gh", "dev_mac", "~/.config/gh/hosts.yml", None),
+    vf("f_kc", "dev_mac", "~/Library/Keychains/login.keychain-db", None),
+    vf("f_docker", "dev_mac", "~/.Docker/Config.json", None),
+    vf("f_gitcred", "dev_mac", "~/.git-credentials", None),
+    vf("f_gcloud", "dev_mac", "~/.config/gcloud/credentials.db", None),
+    vf("f_zsh", "dev_mac", "~/.ZSH_HISTORY", None),
+    vf("f_bash", "dev_mac", "~/.bash_history", None),
+    vf("f_py", "dev_mac", "~/.python_history", None),
+  ])
+  pump(11)
+  debug_assert(presenter.active_card_id().is_none() && cleaned.length() == 0, "blocked unsafe local files")
+
+  // 336 MB ~/Desktop/Zip archive.zip presents directly via worker ValidateLocal -> LocalReady without quarantine or cleanup.
+  cd.on_local_files("vc_loc", Some("dev_mac"), [vf("f_zip", "dev_mac", "~/Desktop/Zip archive.zip", Some("Desktop archive"))])
+  debug_assert(presenter.active_card_id().is_none(), "ValidateLocal runs on worker, not synchronously on UI thread")
+  pump(1)
+  debug_assert(presenter.active_card_id() == Some("local:vc_loc:f_zip") && cleaned.length() == 0, "336MB zip presented directly")
+
+  // BIDI & control-char display cleaning keeps real filePath intact and strips spoofed extensions/labels.
+  debug_assert(sanitize_call_delivery_display("invoice\u{202e}gnp.exe", "file") == "invoicegnp.exe", "strip BIDI from display name")
+  debug_assert(sanitize_call_delivery_display("a\u{061c}\u{0085}b", "file") == "ab", "strip U+061C and C1 from display")
+  debug_assert(sanitize_call_delivery_display("\u{202e}\u{0007}  ", "Sent during call") == "Sent during call", "empty sanitized label falls back")
+  cd.on_local_files("vc_loc", Some("dev_mac"), [vf("f_bidi", "dev_mac", "~/Desktop/invoice\u{202e}gnp.exe", Some("\u{202e}\u{0007}"))])
+  pump(1)
+  debug_assert(presenter.active_card_id() == Some("local:vc_loc:f_bidi"), "bidi file presented with sanitized display")
+  debug_assert(cd.active_card == Some(("local:vc_loc:f_bidi", "/Users/lin/Desktop/invoice\u{202e}gnp.exe")), "real filePath preserved untouched")
+
+  // >25MB image skips LocalThumbnail; <=25MB image dispatches LocalThumbnail.
+  cd.on_local_files("vc_loc", Some("dev_mac"), [vf("f_big_png", "dev_mac", "~/Desktop/huge.png", None)])
+  pump(1)
+  debug_assert(presenter.active_card_id() == Some("local:vc_loc:f_big_png"), ">25MB image presented")
+  cd.on_local_files("vc_loc", Some("dev_mac"), [vf("f_small_png", "dev_mac", "~/Desktop/shot.png", None)])
+  pump(1)
+  debug_assert(presenter.active_card_id() == Some("local:vc_loc:f_small_png"), "<=25MB image presented")
+
+  // Lock screen suppresses and does not backfill on unlock.
+  cd.on_lock_screen(true)
+  cd.on_local_files("vc_loc", Some("dev_mac"), [vf("f_locked", "dev_mac", "~/Desktop/shot.png", None)])
+  cd.on_lock_screen(false)
+  cd.on_local_files("vc_loc", Some("dev_mac"), [vf("f_locked", "dev_mac", "~/Desktop/shot.png", None)])
+  debug_assert(presenter.active_card_id().is_none(), "locked-period call.file not backfilled")
+
+  // Stale-generation LocalReady arriving after hang-up, lock screen, or account switch is silently discarded without cleanup.
+  let gen_before_hang = cd.call_gen
+  cd.on_voice_call(None)
+  cd.on_local_ready(gen_before_hang, "vc_loc", "f_late_hang", "/Users/lin/Desktop/shot.png", "shot.png", "", 1024L)
+  debug_assert(presenter.active_card_id().is_none() && cleaned.length() == 0, "stale LocalReady after hang-up discarded")
+
+  cd.on_voice_call(Some("vc_loc2"))
+  let gen_before_lock = cd.call_gen
+  cd.on_lock_screen(true)
+  cd.on_lock_screen(false)
+  cd.on_local_ready(gen_before_lock, "vc_loc2", "f_late_lock", "/Users/lin/Desktop/shot.png", "shot.png", "", 1024L)
+  debug_assert(presenter.active_card_id().is_none() && cleaned.length() == 0, "stale LocalReady after lock/unlock discarded")
+
+  let gen_before_acct = cd.call_gen
+  cd.on_account_changed("acct_2")
+  cd.on_local_ready(gen_before_acct, "vc_loc2", "f_late_acct", "/Users/lin/Desktop/shot.png", "shot.png", "", 1024L)
+  debug_assert(presenter.active_card_id().is_none() && cleaned.length() == 0, "stale LocalReady after account switch discarded")
+
+  cd.dispose()
+  while ctx.recv() is Some(cmd) { handle_cmd(cmd) }
+  debug_assert(thumb_paths.length() == 1 && thumb_paths[0] == "/Users/lin/Desktop/shot.png", "only <=25MB image queues thumbnail")
+}
+
+test "call_delivery: poll lock+late-deviceId never backfills local call.file, and mixed LocalReady+Downloaded preserves pending_worker" {
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let (worker, ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  let cd = CallDeliveryPresenter::new(presenter, "/tmp/cd-mix", worker=Some(worker))
+
+  let h = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Dev, 2L))
+  h.start()
+  h.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_2\",\"expires_in\":600}")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_2\",\"token\":\"tok\",\"user\":{\"id\":\"u_2\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/me", 200, "{\"id\":\"u_2\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Main\"}}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Main\",\"status\":\"ready\"}]}")
+  h.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws_1")))
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"key_id\":\"k2\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}")
+  let voice_cid = h.voice_opens[0].0
+  h.voice_open(voice_cid)
+  h.voice_msg(voice_cid, "{\"type\":\"session.started\",\"call_id\":\"vc_mix\",\"resume_token\":\"rt_2\"}")
+  let core = h.core
+
+  // Case 1: locked + local_device None -> vf_1 arrives -> unlock + local_device ready -> 0 cards; new vf_2 -> ValidateLocal -> LocalReady -> shown.
+  h.voice_msg(voice_cid, "{\"type\":\"call.file\",\"id\":\"vf_1\",\"device_id\":\"dev_mac\",\"path\":\"~/Desktop/one.txt\"}")
+  cd.poll(core, fn() { true }, local_device=fn(_ws) { None })
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { Some("dev_mac") })
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { Some("dev_mac") })
+  debug_assert(presenter.active_card_id().is_none(), "locked+no-device vf_1 never backfilled")
+
+  h.voice_msg(voice_cid, "{\"type\":\"call.file\",\"id\":\"vf_2\",\"device_id\":\"dev_mac\",\"path\":\"~/Desktop/two.txt\"}")
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { Some("dev_mac") })
+  match ctx.recv() {
+    Some(CallDeliveryCmd::ValidateLocal(g, cid, fid, _, _)) => {
+      debug_assert(cid == "vc_mix" && fid == "vf_2", "only vf_2 dispatched to worker")
+      ctx.emit(CallDeliveryEv::LocalReady(g, cid, fid, "/Users/lin/Desktop/two.txt", "two.txt", "Ready", 12L))
+    }
+    _ => panic("expected ValidateLocal for vf_2")
+  }
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { Some("dev_mac") })
+  debug_assert(presenter.active_card_id() == Some("local:vc_mix:vf_2") && cd.pending_worker == 0, "vf_2 presented via poll LocalReady with pending_worker=0")
+
+  // Case 2: unlocked + local_device None -> vf_pre arrives -> lock -> unlock + local_device ready -> 0 new ValidateLocal.
+  h.voice_msg(voice_cid, "{\"type\":\"call.file\",\"id\":\"vf_pre\",\"device_id\":\"dev_mac\",\"path\":\"~/Desktop/pre.txt\"}")
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { None })
+  cd.poll(core, fn() { true }, local_device=fn(_ws) { None })
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { Some("dev_mac") })
+  debug_assert(presenter.active_card_id().is_none(), "pre-lock vf_pre suppressed on lock and not backfilled")
+
+  // Case 3: mixed cloud Download + LocalReady through poll() keeps pending_worker exact (1 -> 0).
+  cd.on_deliveries([comma_core::CallFileDelivery::{ group_id: "g_1", conversation_id: "r_1", message_id: "m_mix", voice_call_id: "vc_mix", attachment_index: 0, file_name: "cloud.pdf", mime_type: "application/pdf", size_bytes: 16L }])
+  let dl_gen = cd.call_gen
+  debug_assert(cd.pending_worker == 1, "cloud download increments pending_worker")
+  match ctx.recv() { Some(CallDeliveryCmd::Download(_, mid, _, _, _, _, _)) => debug_assert(mid == "m_mix", "download queued"); _ => panic("expected Download") }
+  ctx.emit(CallDeliveryEv::LocalReady(dl_gen, "vc_mix", "vf_3", "/Users/lin/Desktop/three.txt", "three.txt", "", 8L))
+  ctx.emit(CallDeliveryEv::Downloaded(dl_gen, "m_mix", "/tmp/cd-mix/cloud.pdf", "cloud.pdf", false))
+  cd.poll(core, fn() { false }, local_device=fn(_ws) { Some("dev_mac") })
+  debug_assert(cd.pending_worker == 0 && presenter.active_card_id() == Some("call:m_mix"), "mixed LocalReady+Downloaded settles pending_worker=0 and presents cards")
+  cd.dispose()
+}

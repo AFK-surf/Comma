@@ -139,53 +139,70 @@ export function ProjectOverviewPage({
           project={project}
         />
       ) : null}
-      {isOperator ? (
-        <OperatorBadge
-          admin={admin}
-          canTriage={canTriage}
-          org={org}
-          project={project}
-        />
-      ) : null}
-      {overview.state === "error" ? (
-        <div className="bft-panel bft-panel-fill">
-          <ErrorState onRetry={onRetry} />
-        </div>
-      ) : (
-        <div className="bft-overview-grid">
-          <div className="bft-overview-main">
-            <Metrics
-              data={data}
-              usageHref={href("/usage")}
-              coverageHref={
-                data?.project.role === "admin" && data.project.status !== "archived"
-                  ? orgHref(
-                      org,
-                      `/group-coverage?project=${encodeURIComponent(project)}`
-                    )
-                  : undefined
-              }
-            />
-            <AgentsPanel agents={data?.agents} href={href} onRetry={onRetry} />
-            <ConversationsPanel
-              conversations={data?.recent_conversations}
-              href={href}
-            />
+      {/*
+        One scroll area in every state, so the lists below keep their state
+        (and their reads) when the overview turns out to be an AI colleague's.
+        Its badge is taller than a screen: the badge and the lists then scroll
+        as one page. Otherwise the lists fill the screen as before.
+      */}
+      <ScrollArea
+        className={
+          isOperator ? "bft-panel-scroll bft-operator-scroll" : "bft-panel-scroll"
+        }
+        contentClassName={isOperator ? "bft-operator-page" : "bft-overview-fill"}
+        edgeEffect="none"
+        orientation="vertical"
+        scrollbarVisibility="hover"
+        viewportClassName="bft-scroll-viewport"
+      >
+        {isOperator ? (
+          <OperatorBadge
+            admin={admin}
+            canTriage={canTriage}
+            org={org}
+            project={project}
+          />
+        ) : null}
+        {overview.state === "error" ? (
+          <div className="bft-panel bft-panel-fill">
+            <ErrorState onRetry={onRetry} />
           </div>
-          <ScrollArea
-            className="bft-overview-rail"
-            contentClassName="bft-overview-rail-content"
-            edgeEffect="none"
-            orientation="vertical"
-            scrollbarVisibility="hover"
-            viewportClassName="bft-scroll-viewport"
-          >
-            <DetailsPanel data={data} />
-            <AppsPanel href={href} providers={data?.connected_providers} />
-            <WebsitesPanel org={org} project={project} />
-          </ScrollArea>
-        </div>
-      )}
+        ) : (
+          <div className="bft-overview-grid">
+            <div className="bft-overview-main">
+              <Metrics
+                data={data}
+                usageHref={href("/usage")}
+                coverageHref={
+                  data?.project.role === "admin" && data.project.status !== "archived"
+                    ? orgHref(
+                        org,
+                        `/group-coverage?project=${encodeURIComponent(project)}`
+                      )
+                    : undefined
+                }
+              />
+              <AgentsPanel agents={data?.agents} href={href} onRetry={onRetry} />
+              <ConversationsPanel
+                conversations={data?.recent_conversations}
+                href={href}
+              />
+            </div>
+            <ScrollArea
+              className="bft-overview-rail"
+              contentClassName="bft-overview-rail-content"
+              edgeEffect="none"
+              orientation="vertical"
+              scrollbarVisibility="hover"
+              viewportClassName="bft-scroll-viewport"
+            >
+              <DetailsPanel data={data} />
+              <AppsPanel href={href} providers={data?.connected_providers} />
+              <WebsitesPanel org={org} project={project} />
+            </ScrollArea>
+          </div>
+        )}
+      </ScrollArea>
     </div>
   );
 }

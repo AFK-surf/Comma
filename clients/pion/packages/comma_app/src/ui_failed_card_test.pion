@@ -1,0 +1,49 @@
+// A message's generated UI that failed (DynamicUiWidget.tsx `WidgetFailureNotice`, test/DynamicUiWidget.test.tsx, #7796):
+// the notice with Retry under its plain-text summary instead of the summary alone as if it were still coming; Retry
+// reads it again; a display failure says so in its own words.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn uf_task(kind : String) -> (comma_app_state::AppModel, ui::Tester) {
+  let msg_ = comma_app_state::Message::{ id: "m-ui", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [
+    comma_app_state::Part::Markdown("**Trains**\n\n3 trains to Shanghai"),
+    comma_app_state::Part::Card(comma_app_state::Card::UiFailed("ui:m-ui:2", kind)),
+  ] }
+  b4_task([msg_])
+}
+
+test "generated UI: a load failure shows its notice with Retry under its summary, never the summary alone; Retry reads it again" {
+  let (m, t) = uf_task("load")
+  let fx = effects_of(m)
+  let alert = t.all(view::Role::Alert, label=msg("chat_ui_load_failed"))
+  debug_assert(alert.length() == 1, "the load failure's notice: \{alert.length()}")
+  debug_assert(ux_word_rect(t, msg("chat_ui_load_failed_detail")) is Some(_), "what to do, under it")
+  debug_assert(ux_word_rect(t, "3 trains to Shanghai") is Some(_), "its summary still shown")
+  let retry = t.all(view::Role::Button, label=msg("common_retry"))
+  debug_assert(retry.length() == 1, "Retry on it")
+  let (x, y, w, h) = retry[0].rect
+  t.tap(x + w * 0.5, y + h * 0.5)
+  t.run_for(100.0)
+  debug_assert(fx.contains(comma_app_state::Effect::RetryUi("ui:m-ui:2")), "read again")
+  // (each press reads it again: its card is never answered)
+  t.tap(x + w * 0.5, y + h * 0.5)
+  t.run_for(100.0)
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::RetryUi("ui:m-ui:2") {
+      n += 1
+    }
+  }
+  debug_assert(n == 2, "read again on each press: \{n}")
+  t.dispose()
+}
+
+test "generated UI: a display failure says it could not be shown, the answer above unaffected" {
+  let (_m, t) = uf_task("display")
+  debug_assert(t.all(view::Role::Alert, label=msg("chat_ui_display_failed")).length() == 1, "the display failure's notice")
+  debug_assert(ux_word_rect(t, msg("chat_ui_display_failed_detail")) is Some(_), "the answer above unaffected")
+  debug_assert(t.all(view::Role::Alert, label=msg("chat_ui_load_failed")).length() == 0, "not a load failure")
+  t.dispose()
+}

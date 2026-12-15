@@ -1915,6 +1915,152 @@ void comma_test_tls_listener_close(int32_t lh_id) {
     if (lh) pion_tls_listener_close(lh);
 }
 
+/* --- TLS inside TLS (an HTTPS proxy's CONNECT tunnel): a loopback TCP pair and the pump between it and the proxy --- */
+
+#ifdef _WIN32
+typedef SOCKET comma_lp_sock;
+typedef int comma_lp_len;
+#define COMMA_LP_BAD INVALID_SOCKET
+#define comma_lp_close closesocket
+#define COMMA_LP_NOSIG 0
+#else
+typedef int comma_lp_sock;
+typedef socklen_t comma_lp_len;
+#define COMMA_LP_BAD (-1)
+#define comma_lp_close close
+#ifdef MSG_NOSIGNAL
+#define COMMA_LP_NOSIG MSG_NOSIGNAL
+#else
+#define COMMA_LP_NOSIG 0
+#endif
+#endif
+
+/* Two connected TCP sockets on 127.0.0.1, out[0] the one that connected and out[1] the one accepted: the listener
+ * (port 0) takes only the connection from out[0]'s own port (another process's is closed) and is closed at once.
+ * 0, or -1 with nothing left open. */
+int32_t comma_sock_loop_pair(int32_t *out) {
+#ifdef _WIN32
+    if (!InitOnceExecuteOnce(&comma_wsa_once, comma_wsa_start, NULL, NULL)) return -1;
+#endif
+    struct sockaddr_in la, ca, pa;
+    memset(&la, 0, sizeof la);
+    la.sin_family = AF_INET;
+    la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    comma_lp_len n = sizeof la;
+    comma_lp_sock l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP), c = COMMA_LP_BAD, a = COMMA_LP_BAD;
+    if (l == COMMA_LP_BAD) return -1;
+    if (bind(l, (struct sockaddr *)&la, sizeof la) != 0 || listen(l, 4) != 0 || getsockname(l, (struct sockaddr *)&la, &n) != 0) goto fail;
+    c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    n = sizeof ca;
+    if (c == COMMA_LP_BAD || connect(c, (struct sockaddr *)&la, sizeof la) != 0 || getsockname(c, (struct sockaddr *)&ca, &n) != 0) goto fail;
+    for (int i = 0; i < 8 && a == COMMA_LP_BAD; i++) {
+        n = sizeof pa;
+        comma_lp_sock x = accept(l, (struct sockaddr *)&pa, &n);
+        if (x == COMMA_LP_BAD) goto fail;
+        if (pa.sin_family == AF_INET && pa.sin_addr.s_addr == ca.sin_addr.s_addr && pa.sin_port == ca.sin_port) a = x;
+        else comma_lp_close(x);
+    }
+    if (a == COMMA_LP_BAD) goto fail;
+    comma_lp_close(l);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    setsockopt(a, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    out[0] = (int32_t)c;
+    out[1] = (int32_t)a;
+    return 0;
+fail:
+    if (c != COMMA_LP_BAD) comma_lp_close(c);
+    comma_lp_close(l);
+    return -1;
+}
+
+#ifdef _WIN32
+static int comma_lp_blocked(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+static void comma_lp_nonblock(int32_t fd) { comma_set_nonblock((SOCKET)fd, 1); }
+/* (`fd` readable or writable, or `ms` gone) */
+static void comma_lp_wait(int32_t fd, int32_t ms, int eof) {
+    fd_set r, w;
+    FD_ZERO(&r);
+    FD_ZERO(&w);
+    FD_SET((SOCKET)fd, &r);
+    FD_SET((SOCKET)fd, &w);
+    struct timeval tv = {0, ms * 1000};
+    select(0, eof ? NULL : &r, &w, NULL, &tv);
+}
+#else
+static int comma_lp_blocked(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+static void comma_lp_nonblock(int32_t fd) { comma_set_nonblock_fd(fd, 1); }
+static void comma_lp_wait(int32_t fd, int32_t ms, int eof) {
+    struct pollfd p = {fd, eof ? POLLOUT : POLLIN | POLLOUT, 0};
+    (void)poll(&p, 1, ms);
+}
+#endif
+
+/* Carries bytes both ways, on the calling thread, between the TLS connection `h` (std/tls's) and the socket `fd`
+ * (made non-blocking), until either ends or fails; then shuts `fd` down, so its peer reads the end. `fd` never holds
+ * it up: what `h` gave waits in `to_far` (and `h` is not read meanwhile) while `fd`'s bytes keep going to `h`, so
+ * both ways move whatever one side's reader does. A write to `fd` with no progress for 10 s, or to `h` (timed out
+ * by std/tls, or cut by the caller's interrupt shutting `h`'s socket down), ends it. Both stay the caller's to close. */
+int32_t comma_tls_pump(int32_t h, int32_t fd) {
+    void *c = comma_tls_conn_get(h);
+    uint8_t to_far[16384], buf[16384];
+    char err[128];
+    int32_t off = 0, len = 0, eof = 0;
+    uint64_t due = 0;
+    if (!c) goto done;
+    comma_lp_nonblock(fd);
+    for (;;) {
+        int moved = 0;
+        if (off < len) {
+            int r = send((comma_lp_sock)fd, (const char *)to_far + off, (int)(len - off), COMMA_LP_NOSIG);
+            if (r > 0) {
+                off += r;
+                moved = 1;
+                due = comma_now_ms() + 10000;
+            } else if (!comma_lp_blocked() || comma_now_ms() >= due) {
+                goto done;
+            }
+        }
+        /* (what the near end wrote, a bounded share a turn) */
+        for (int i = 0; !eof && i < 16; i++) {
+            int r = recv((comma_lp_sock)fd, (char *)buf, (int)sizeof buf, 0);
+            if (r < 0 && comma_lp_blocked()) break;
+            /* A half-close ends input. Flush the pending record under the same write deadline. */
+            if (r == 0) { eof = 1; break; }
+            if (r < 0 || pion_tls_write_ex(c, buf, r, 10000, err, (int32_t)sizeof err) != r) goto done;
+            moved = 1;
+        }
+        if (off >= len) {
+            if (eof) goto done;
+            /* (a 10 ms deadline, so std/tls's buffered records come first and the near end is not kept waiting) */
+            int32_t n = pion_tls_read_ex(c, to_far, (int32_t)sizeof to_far, 10, err, (int32_t)sizeof err);
+            if (n > 0) {
+                off = 0;
+                len = n;
+                due = comma_now_ms() + 10000;
+            } else if (n != -2) {
+                goto done;
+            }
+        } else if (!moved) {
+            comma_lp_wait(fd, 10, eof);
+        }
+    }
+done:
+    comma_sock_shutdown(fd);
+    return 0;
+}
+
+/* A read of the TLS connection `h` within `timeout_ms`: > 0 bytes, 0 the end, -2 nothing in time, -1 an error. */
+int32_t comma_mactls_read_timeout(int32_t h, uint8_t *buf, int32_t cap, int32_t timeout_ms) {
+    void *c = comma_tls_conn_get(h);
+    char err[128];
+    if (!c || !buf || cap <= 0) return -1;
+    int32_t n = pion_tls_read_ex(c, buf, cap, timeout_ms, err, (int32_t)sizeof err);
+    return n == -3 ? -2 : n;
+}
+
 /* --- Cross-platform local IPC (POSIX Unix Domain Socket / Windows Named Pipe) for LocalStationAdmin --- */
 
 #define COMMA_LOCAL_IPC_MAX 64
@@ -2474,6 +2620,36 @@ void comma_local_ipc_listener_close(int32_t lh) {
     free(l);
 }
 #endif
+
+int32_t comma_local_ipc_listener_fd(int32_t h) {
+#ifdef _WIN32
+    (void)h;
+    return -1;
+#else
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return -1;
+    comma_tls_slot_lock();
+    comma_local_ipc_listener_t *l = comma_local_ipc_listeners[h];
+    int fd = l ? l->fd : -1;
+    comma_tls_slot_unlock();
+    return fd;
+#endif
+}
+
+/* Full peer close, not a request-side shutdown(SHUT_WR). The Unix
+ * request server may still need to answer a half-closed stream. */
+int32_t comma_local_ipc_hung_up(int32_t h) {
+#ifdef _WIN32
+    (void)h;
+    return 0;
+#else
+    if (h <= 0 || h > COMMA_LOCAL_IPC_MAX) return 1;
+    comma_tls_slot_lock();
+    comma_local_ipc_conn_t *c = comma_local_ipc_conns[h];
+    struct pollfd p = { .fd = c ? c->fd : -1, .events = 0 };
+    comma_tls_slot_unlock();
+    return p.fd < 0 || (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)));
+#endif
+}
 
 /* Cross-platform background one-shot loopback server helper for unit/E2E tests. */
 typedef struct {

@@ -167,10 +167,11 @@ defmodule Comma.Workspaces do
   def team_group?(_group_id), do: false
 
   @doc """
-  Returns `{:ok, owner_user_id}` when `group_id` is a Comma Workspace whose
-  owner is its sole active member, or `:none` otherwise.
+  Returns `{:ok, %{user_id: owner_user_id, workspace_id: workspace_id}}` when
+  `group_id` is a Comma Workspace whose owner is its sole active member, or
+  `:none` otherwise.
   """
-  def sole_owner_user_id(group_id) when is_binary(group_id) and group_id != "" do
+  def sole_owner_identity(group_id) when is_binary(group_id) and group_id != "" do
     case Repo.one(
            from(workspace in Workspace,
              where: workspace.salix_group_id == ^group_id,
@@ -187,14 +188,27 @@ defmodule Comma.Workspaces do
             )
           )
 
-        if other_member?, do: :none, else: {:ok, owner_user_id}
+        if other_member?,
+          do: :none,
+          else: {:ok, %{user_id: owner_user_id, workspace_id: workspace_id}}
 
       _ ->
         :none
     end
   end
 
-  def sole_owner_user_id(_group_id), do: :none
+  def sole_owner_identity(_group_id), do: :none
+
+  @doc """
+  Returns `{:ok, owner_user_id}` when `group_id` is a Comma Workspace whose
+  owner is its sole active member, or `:none` otherwise.
+  """
+  def sole_owner_user_id(group_id) do
+    case sole_owner_identity(group_id) do
+      {:ok, %{user_id: owner_user_id}} -> {:ok, owner_user_id}
+      :none -> :none
+    end
+  end
 
   @doc """
   Requeues at most 100 failed Workspace provisions after rollout. Each retry

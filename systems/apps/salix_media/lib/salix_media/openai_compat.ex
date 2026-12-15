@@ -3,7 +3,7 @@ defmodule SalixMedia.OpenAICompat do
   Shared OpenAI-compatible request shaping used by media and LLM clients.
   """
 
-  @max_completion_token_prefixes ~w(gpt-5 o1 o3 o4)
+  @max_completion_token_prefixes ~w(gpt-5 gpt-6 o1 o3 o4)
 
   @doc """
   Put the correct chat-completions token cap parameter for `model`.

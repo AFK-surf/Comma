@@ -1,3 +1,5 @@
+@testable import CUBackground
+import CUShared
 import Darwin
 import XCTest
 @testable import CommaComputerUseDaemon
@@ -5,6 +7,47 @@ import XCTest
 /// A connector that cannot reach its daemon starts another one on the same socket path. The replaced daemon must see
 /// that and end, and must not remove the socket of the daemon that replaced it.
 final class SocketOwnershipTests: XCTestCase {
+    func testFailedScreenshotRestartsOnlyAfterAFreshGrant() async throws {
+        let directory = "/tmp/cu-perm-\(getpid())-\(#line)"
+        let path = "\(directory)/cu.sock"
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        for grant: Bool? in [false, nil, true] {
+            let server = CommaComputerUseSocketServer(socketPath: path, authToken: "test")
+            server.freshPermission = { pane in
+                XCTAssertEqual(pane, .screenRecording)
+                XCTAssertFalse(Thread.isMainThread)
+                return grant
+            }
+            server.onRequest = { _ in
+                do {
+                    _ = try BackgroundWindowCapture.captureWindowScreenshot(
+                        windowID: 1, capture: { _ in nil }, preflight: { false }
+                    )
+                    return .success()
+                } catch let error as ComputerUseError {
+                    return .fromDaemonResponse(error.daemonResponse)
+                } catch {
+                    return .failure("unexpected error \(error)")
+                }
+            }
+            try server.start()
+            defer { server.stop() }
+            let line = #"{"action":{"get_app_state":{}},"auth_token":"test"}"# + "\n"
+            let json = try await Task.detached { try Self.sendLine(line, to: path) }.value
+            let packet = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            let response = try XCTUnwrap(packet["response"] as? [String: Any])
+            XCTAssertEqual(response["ok"] as? Bool, false)
+            let error = try XCTUnwrap(response["error"] as? String)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: path), grant != true)
+            if grant == true {
+                XCTAssertTrue(error.contains("restart"))
+            } else {
+                XCTAssertTrue(error.contains("screenRecordingPermissionRequired"))
+                XCTAssertTrue(error.contains("System Settings"))
+            }
+        }
+    }
+
     func testAReplacedDaemonLearnsItLostItsSocketAndLeavesTheNewOne() throws {
         let directory = "/tmp/cu-own-\(getpid())-\(#line)"
         defer { try? FileManager.default.removeItem(atPath: directory) }

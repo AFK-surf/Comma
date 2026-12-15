@@ -38,7 +38,9 @@ def pendingStep (r : Bool) (p : List Term) (m : Term) : List Term :=
   else p
 
 /-- The history after its leading context run, which the loop of `syntheticRuntime` reads. -/
-def loopPart (xs : List Term) : List Term := xs.drop (xs.takeWhile leadingRole).length
+def loopPart (xs : List Term) (sys : Bool := false) : List Term :=
+  (if sys then (xs.takeWhile leadingRole).filter (fun m => !systemMessage m) else []) ++
+    xs.drop (xs.takeWhile leadingRole).length
 
 theorem branch_inert {m : Term} {x : Bool}
     (h : (member (openaiRole m) ["system", "summary", "runtime"] && x) = true) : Inert m := by
@@ -124,10 +126,10 @@ theorem takeWhile_append_of_false {α : Type} {p : α → Bool} {xs ys : List α
 theorem takeWhile_length_le {α : Type} (p : α → Bool) (xs : List α) : (xs.takeWhile p).length ≤ xs.length :=
   (List.takeWhile_sublist p).length_le
 
-theorem loopPart_append {xs ys : List Term} (stop : ∃ x ∈ xs, leadingRole x = false) :
-    loopPart (xs ++ ys) = loopPart xs ++ ys := by
+theorem loopPart_append {xs ys : List Term} {sys : Bool} (stop : ∃ x ∈ xs, leadingRole x = false) :
+    loopPart (xs ++ ys) sys = loopPart xs sys ++ ys := by
   unfold loopPart
-  rw [takeWhile_append_of_false stop, List.drop_append_of_le_length (takeWhile_length_le _ _)]
+  rw [takeWhile_append_of_false stop, List.drop_append_of_le_length (takeWhile_length_le _ _), List.append_assoc]
 
 /-! ### One step -/
 
@@ -312,9 +314,10 @@ theorem synLoop_user {r : Bool} {f : Term → SynState → KernelM (ForInStep Sy
     · exact (synLoop step yields rest).turn ((step _ _ _ _ _ hx).user branch turn)
     · exact synLoop_user step yields ⟨m, tail, branch, turn⟩ rest
 
-theorem mem_loopPart {m : Term} {xs : List Term} (member : m ∈ xs) (stop : leadingRole m = false) :
-    m ∈ loopPart xs := by
+theorem mem_loopPart {m : Term} {xs : List Term} {sys : Bool} (member : m ∈ xs) (stop : leadingRole m = false) :
+    m ∈ loopPart xs sys := by
   unfold loopPart
+  apply List.mem_append_right
   induction xs with
   | nil => simp at member
   | cons x xs ih =>
@@ -328,7 +331,8 @@ theorem mem_loopPart {m : Term} {xs : List Term} (member : m ∈ xs) (stop : lea
 def TurnRole (m : Term) : Prop := openaiRole m = b "user" ∨ openaiRole m = b "tool"
 
 theorem TurnRole.leading {m : Term} (h : TurnRole m) : leadingRole m = false := by
-  unfold leadingRole; rcases h with h | h <;> rw [h] <;> rfl
+  unfold leadingRole
+  rcases h with h | h <;> rw [h] <;> rfl
 
 theorem TurnRole.branch {m : Term} (r : Bool) (h : TurnRole m) : runtimeBranch r m = false := by
   unfold runtimeBranch; rcases h with h | h <;> rw [h] <;> rfl
@@ -337,7 +341,9 @@ theorem TurnRole.turn {m : Term} (h : TurnRole m) (j : List Term) : conversation
   unfold conversationTurn; rcases h with h | h <;> simp [h] <;> rfl
 
 /-- The initial loop state of `syntheticRuntime xs`. -/
-def synInit (xs : List Term) : SynState := ((xs.takeWhile leadingRole).reverse, [], [], ∅, false, false)
+def synInit (xs : List Term) (sys : Bool := false) : SynState :=
+  ((if sys then (xs.takeWhile leadingRole).filter systemMessage else xs.takeWhile leadingRole).reverse,
+    [], [], ∅, false, false)
 
 /-- The `syntheticRuntime` loop body, abstracted: its step guarantees, and that a loop run
 whose turn flag is set is a run of `syntheticRuntime`. -/
@@ -345,18 +351,18 @@ structure SynModel (r sys : Bool) (f : Term → SynState → KernelM (ForInStep 
   step : ∀ x b b' j k, f x b j = .ok (.yield b', k) → SynStep r x b b'
   yields : Yields f
   back : ∀ {xs : List Term} {j : List Term} {s : SynState} {j₁ : List Term},
-    ForIn.forIn (loopPart xs) (synInit xs) f j = .ok (s, j₁) → s.2.2.2.2.1 = true →
+    ForIn.forIn (loopPart xs sys) (synInit xs sys) f j = .ok (s, j₁) → s.2.2.2.2.1 = true →
     syntheticRuntime xs r sys j = .ok ((s.2.1 ++ s.1).reverse, j₁)
 
 /-- A run of `syntheticRuntime` is its loop followed by the result. -/
 theorem synModel_run {r sys : Bool} {xs : List Term} {j v k : List Term}
     (h : syntheticRuntime xs r sys j = .ok (v, k)) :
-    ∃ f, SynModel r sys f ∧ ∃ s j₁, ForIn.forIn (loopPart xs) (synInit xs) f j = .ok (s, j₁) ∧
+    ∃ f, SynModel r sys f ∧ ∃ s j₁, ForIn.forIn (loopPart xs sys) (synInit xs sys) f j = .ok (s, j₁) ∧
       (s.2.2.2.2.1 = true → v = (s.2.1 ++ s.1).reverse) := by
   unfold syntheticRuntime at h
   simp only [Session.bind_ok_iff] at h
   obtain ⟨s, j₁, hloop, h⟩ := h
-  change (ForIn.forIn (m := KernelM) (loopPart xs) (synInit xs) _ : KernelM SynState) j = _ at hloop
+  change (ForIn.forIn (m := KernelM) (loopPart xs sys) (synInit xs sys) _ : KernelM SynState) j = _ at hloop
   refine ⟨_, ⟨?step, ?yields, ?back⟩, s, j₁, hloop, fun turn => ?_⟩
   case back =>
     intro xs j s j₁ hloop turn
@@ -410,14 +416,14 @@ theorem SynModel.keep {r sys : Bool} {f : Term → SynState → KernelM (ForInSt
 `syntheticRuntime` of every extension of that history. The history keeps its turn, and every
 added message is an added input, a synthetic call, or a message of the history. -/
 theorem syntheticRuntime_append {H E : List Term} {r sys : Bool} {v : List Term} {j k : List Term}
-    (turn : ∃ m ∈ H, TurnRole m) (closed : (loopPart H).foldl (pendingStep r) [] = [])
+    (turn : ∃ m ∈ H, TurnRole m) (closed : (loopPart H sys).foldl (pendingStep r) [] = [])
     (h : syntheticRuntime (H ++ E) r sys j = .ok (v, k)) :
     ∃ vH T jH, syntheticRuntime H r sys j = .ok (vH, jH) ∧ v = vH ++ T ∧ (∃ m ∈ vH, TurnRole m) ∧
       (∀ y ∈ T, y ∈ vH ∨ y ∈ E ∨ Synthetic y) ∧ (∀ y ∈ vH, y ∈ H ∨ Synthetic y) := by
   obtain ⟨m, member, role⟩ := turn
   have stop : ∃ x ∈ H, leadingRole x = false := ⟨m, member, role.leading⟩
   obtain ⟨f, model, s, j₁, hloop, result⟩ := synModel_run h
-  have init : synInit (H ++ E) = synInit H := by unfold synInit; rw [takeWhile_append_of_false stop]
+  have init : synInit (H ++ E) sys = synInit H sys := by unfold synInit; rw [takeWhile_append_of_false stop]
   rw [loopPart_append stop, init] at hloop
   obtain ⟨sH, jH, hH, hE⟩ := forIn_append_ok model.yields hloop
   have factsH := model.loop hH
@@ -447,9 +453,39 @@ theorem syntheticRuntime_append {H E : List Term} {r sys : Bool} {v : List Term}
     · left
       unfold synInit at hy
       simp only [List.append_nil, List.mem_reverse] at hy
-      exact (List.takeWhile_sublist _).subset hy
-    · exact Or.inl ((List.drop_sublist _ _).subset hy)
+      cases sys
+      · exact (List.takeWhile_sublist _).subset hy
+      · exact (List.takeWhile_sublist _).subset (List.mem_filter.mp hy).1
+    · left
+      unfold loopPart at hy
+      rcases List.mem_append.mp hy with hy | hy
+      · cases sys
+        · simp at hy
+        · exact (List.takeWhile_sublist _).subset (List.mem_filter.mp hy).1
+      · exact (List.drop_sublist _ _).subset hy
     · exact Or.inr hy
+
+private theorem mem_takeWhile_prop {α : Type} {p : α → Bool} : ∀ {xs : List α} {x : α},
+    x ∈ xs.takeWhile p → p x = true
+  | [], _, h => by simp at h
+  | y :: ys, x, h => by
+    by_cases hy : p y = true
+    · simp only [List.takeWhile_cons, hy, ↓reduceIte, List.mem_cons] at h
+      rcases h with rfl | h
+      · exact hy
+      · exact mem_takeWhile_prop h
+    · simp [List.takeWhile_cons, hy] at h
+
+private theorem foldl_openStep_inert {xs : List Term} (hinert : ∀ x ∈ xs, Inert x) (st : List Term) :
+    xs.foldl openStep st = st := by
+  induction xs generalizing st with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons, openStep_inert (hinert x (List.mem_cons_self ..))]
+    exact ih (fun y hy => hinert y (List.mem_cons_of_mem _ hy)) st
+
+private theorem leadingRole_inert {m : Term} (h : leadingRole m = true) : Inert m :=
+  branch_inert (x := true) (by simpa [leadingRole] using h)
 
 /-- The loop keeps the waiting calls of its input: its output and queue wait for the calls that
 the processed messages leave waiting. -/
@@ -480,10 +516,20 @@ theorem syntheticRuntime_matched {H v : List Term} {r sys : Bool} {j k : List Te
   rw [List.reverse_append, e]
   unfold synInit loopPart
   simp only [List.reverse_reverse, List.reverse_nil, List.append_nil]
+  have hleadInert : ∀ x ∈ H.takeWhile leadingRole, Inert x := fun x hx =>
+    leadingRole_inert (mem_takeWhile_prop hx)
   have split : H.takeWhile leadingRole ++ H.drop (H.takeWhile leadingRole).length = H := by
     conv => rhs; rw [← List.take_append_drop (H.takeWhile leadingRole).length H]
     rw [← List.prefix_iff_eq_take.mp (List.takeWhile_prefix leadingRole)]
-  rw [split]
-  exact matched
+  have hdrop : (H.drop (H.takeWhile leadingRole).length).foldl openStep [] = [] := by
+    have hm := matched
+    rw [← split, List.foldl_append, foldl_openStep_inert hleadInert] at hm
+    exact hm
+  cases sys
+  · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append, List.foldl_append,
+      foldl_openStep_inert hleadInert, hdrop]
+  · simp only [↓reduceIte, List.foldl_append]
+    rw [foldl_openStep_inert (fun x hx => hleadInert x (List.mem_filter.mp hx).1),
+        foldl_openStep_inert (fun x hx => hleadInert x (List.mem_filter.mp hx).1), hdrop]
 
 end VerifiedKernel.ProviderLoop

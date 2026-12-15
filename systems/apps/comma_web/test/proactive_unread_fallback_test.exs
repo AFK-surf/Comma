@@ -1057,19 +1057,11 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
 
     snap_seq2 = bounds2["tail_seq"]
 
-    # Owner speaks after snapshot -> atomic gate rejects BEFORE charging budget.
+    # Owner speaks after snapshot -> atomic gate rejects direct_home without mutating entries.
     assert {:ok, _} =
              RouterConversationInput.append_user_message(group, %{
                "content" => "PR #7660 我已经自己合了"
              })
-
-    {:ok, before_state} = Proactive.state(%{}, c.ctx)
-    before_res_handoff = before_state["reserve_budget"]["handoff"]["remaining"]
-    before_res_notif = before_state["reserve_budget"]["notification"]["remaining"]
-    before_ord_handoff = before_state["automatic_budget"]["remaining"]
-    assert is_integer(before_res_handoff) and before_res_handoff >= 1
-    assert is_integer(before_res_notif) and before_res_notif >= 1
-    assert is_integer(before_ord_handoff) and before_ord_handoff >= 1
 
     key_blocked = MailInteraction.key("slack", "gate-blocked-1")
 
@@ -1097,13 +1089,11 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                }
              })
 
-    {:ok, after_state} = Proactive.state(%{}, c.ctx)
-    assert after_state["reserve_budget"]["handoff"]["remaining"] == before_res_handoff
-    assert after_state["reserve_budget"]["notification"]["remaining"] == before_res_notif
-    assert after_state["automatic_budget"]["remaining"] == before_ord_handoff
+    {:ok, conv_after_blocked} = Conversations.get_group_conversation_record(group, c.home)
+    refute Map.has_key?(MailInteraction.entries(conv_after_blocked), key_blocked)
 
     # Even if hot messages are archived (clearing payload in PG), the missing seq range
-    # after snap_seq2 MUST fail closed with zero budget spend rather than passing on [].
+    # after snap_seq2 MUST fail closed rather than passing on [].
     assert {:ok, archive} = ConversationServer.archive_messages(group, c.home)
     assert is_integer(archive.first_seq) and is_integer(archive.last_seq)
     assert archive.last_seq >= snap_seq2 + 1
@@ -1134,10 +1124,8 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                }
              })
 
-    {:ok, after_archive_state} = Proactive.state(%{}, c.ctx)
-    assert after_archive_state["reserve_budget"]["handoff"]["remaining"] == before_res_handoff
-    assert after_archive_state["reserve_budget"]["notification"]["remaining"] == before_res_notif
-    assert after_archive_state["automatic_budget"]["remaining"] == before_ord_handoff
+    {:ok, conv_after_archived} = Conversations.get_group_conversation_record(group, c.home)
+    refute Map.has_key?(MailInteraction.entries(conv_after_archived), key_archived)
   end
 
   test "pure close choice and dismiss skip fold a proactive question card without waking the Router, while other text or normal choice still wakes it",
@@ -1511,14 +1499,10 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
     refute sent3 =~ "Notebook.md"
   end
 
-  test "direct_home pre-reserve content & clean-state guards reject at zero budget cost and renotify is idempotent",
+  test "direct_home pre-reserve content & clean-state guards reject without mutating entries and renotify is idempotent",
        c do
     group = c.workspace["default_group_id"]
     router = c.workspace["router_agent_id"]
-
-    {:ok, before_state} = Proactive.state(%{}, c.ctx)
-    before_res_handoff = before_state["reserve_budget"]["handoff"]["remaining"]
-    before_res_notif = before_state["reserve_budget"]["notification"]["remaining"]
 
     # 1) Invalid agent text marker (standalone {comma:task/...}) rejects BEFORE reserve.
     key_bad = MailInteraction.key("slack", "bad-marker-1")
@@ -1542,9 +1526,6 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                }
              })
 
-    {:ok, after_bad_state} = Proactive.state(%{}, c.ctx)
-    assert after_bad_state["reserve_budget"]["handoff"]["remaining"] == before_res_handoff
-    assert after_bad_state["reserve_budget"]["notification"]["remaining"] == before_res_notif
     {:ok, conv_bad} = Conversations.get_group_conversation_record(group, c.home)
     assert is_nil(MailInteraction.raw_entry(conv_bad, key_bad))
 
@@ -1570,10 +1551,7 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                }
              })
 
-    # Re-calling notify on the same already-direct-notified generation spends ZERO extra budget.
-    {:ok, state_after_prev} = Proactive.state(%{}, c.ctx)
-    rem_after_prev = state_after_prev["reserve_budget"]["notification"]["remaining"]
-
+    # Re-calling notify on the same already-direct-notified generation is idempotent.
     assert {:ok, renotified} =
              HomeMail.action(c.user, %{}, group, %{
                "action" => "notify",
@@ -1583,11 +1561,12 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                "reason" => "Duplicate notify"
              })
 
+    assert %{"decision" => "notify", "decided_at" => decided_at} = prev["decision"]
+    assert is_integer(decided_at)
     assert renotified["generation"] == prev["generation"]
-    {:ok, state_after_renotify} = Proactive.state(%{}, c.ctx)
-    assert state_after_renotify["reserve_budget"]["notification"]["remaining"] == rem_after_prev
+    assert renotified["decision"] == prev["decision"]
 
-    # Mark prev handled, then require_clean_state rejects a continues direct_home at zero cost.
+    # Mark prev handled, then require_clean_state rejects a continues direct_home without writing an entry.
     assert {:ok, _} =
              HomeMail.action(c.user, %{}, group, %{
                "action" => "handled",
@@ -1596,9 +1575,7 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                "request_id" => "handle-prev-1"
              })
 
-    {:ok, state_before_cont} = Proactive.state(%{}, c.ctx)
-    rem_h_cont = state_before_cont["reserve_budget"]["handoff"]["remaining"]
-    rem_n_cont = state_before_cont["reserve_budget"]["notification"]["remaining"]
+    key_cont = MailInteraction.key("slack", "cont-after-handled-1")
 
     assert {:error, :direct_home_precondition_failed} =
              ConversationServer.mail_interaction(group, c.home, c.user["id"], router, %{
@@ -1607,7 +1584,7 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                "pool" => "reserve",
                "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
                "continues" => %{"key" => key_prev},
-               "key" => MailInteraction.key("slack", "cont-after-handled-1"),
+               "key" => key_cont,
                "request_id" => "req-cont-1",
                "account_id" => "slack",
                "thread_id" => "cont-after-handled-1",
@@ -1621,9 +1598,8 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
                }
              })
 
-    {:ok, state_after_cont} = Proactive.state(%{}, c.ctx)
-    assert state_after_cont["reserve_budget"]["handoff"]["remaining"] == rem_h_cont
-    assert state_after_cont["reserve_budget"]["notification"]["remaining"] == rem_n_cont
+    {:ok, conv_after_cont} = Conversations.get_group_conversation_record(group, c.home)
+    assert is_nil(MailInteraction.raw_entry(conv_after_cont, key_cont))
   end
 
   test "replaying a legacy pending Router present clears stale home_message_id from prior direct generation",

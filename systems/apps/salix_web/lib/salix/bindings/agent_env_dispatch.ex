@@ -25,6 +25,10 @@ defmodule Salix.Bindings.AgentEnvDispatch do
   def get_device(agent_id, device_id), do: SalixWeb.EnvDispatch.get_device(agent_id, device_id)
 
   @impl true
+  def device_owner(agent_id, device_id),
+    do: SalixWeb.EnvDispatch.device_owner(agent_id, device_id)
+
+  @impl true
   def exec(agent_id, target, cmd, opts),
     do: SalixWeb.EnvDispatch.exec(agent_id, target, cmd, opts)
 

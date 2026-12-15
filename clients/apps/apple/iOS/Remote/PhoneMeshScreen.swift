@@ -4,6 +4,9 @@ import SwiftUI
 import UIKit
 import os
 
+/// Remote desktop pointer position (0...1 of the picture) and CSS cursor shape (`default`, `text`, `pointer`, `crosshair`, `none`).
+struct RemoteCursor: Equatable, Sendable { let point: CGPoint; let shape: String }
+
 /// A view of a computer's screen, or of one of its devices, over the mesh: the core's `devices.openScreenView` gives its
 /// frames as the call's progress (core screen-views.ts), VideoToolbox decodes them on an `AVSampleBufferDisplayLayer`,
 /// and each frame shown is acknowledged, which the station paces the next by. Touches go back as the station's input.
@@ -15,9 +18,11 @@ final class PhoneMeshScreenModel {
     let core: any CoreAPI
     let workspace: String
     let device: String
-    /// `display`, or a device the station lists (`simulator:<udid>`, `android:<serial>`).
+    /// `display`, `app`, or a device the station lists (`simulator:<udid>`, `android:<serial>`).
     let target: String
     let instance: String?
+    let apps: [String]?
+    let maxWidth, maxHeight: Int?
     private(set) var phase: Phase = .connecting
     /// Whether this view drives the screen now.
     private(set) var control: Bool
@@ -28,16 +33,21 @@ final class PhoneMeshScreenModel {
     /// An agent leases the device; where its finger is, as a share of the picture.
     private(set) var agent = false
     private(set) var agentPointer: CGPoint?
+    /// The computer's pointer when the stream leaves it out of video frames.
+    private(set) var remoteCursor: RemoteCursor?
     private(set) var refused: String?
     let sink = PhoneScreenSink()
     /// The open view, as the core numbers it.
     private(set) var view: Int?
     private var task: Task<Void, Never>?
+    private weak var events: PhoneScreenEvents?
     private var switches = false
 
-    init(core: any CoreAPI, workspace: String, device: String, target: String, instance: String? = nil, control: Bool) {
+    init(core: any CoreAPI, workspace: String, device: String, target: String, instance: String? = nil, control: Bool,
+         apps: [String]? = nil, maxWidth: Int? = nil, maxHeight: Int? = nil) {
         self.core = core; self.workspace = workspace; self.device = device; self.target = target
         self.instance = instance; self.control = control
+        self.apps = apps; self.maxWidth = maxWidth; self.maxHeight = maxHeight
     }
 
     var isDevice: Bool { target.hasPrefix("simulator:") || target.hasPrefix("android:") }
@@ -111,8 +121,12 @@ final class PhoneMeshScreenModel {
         var params: [String: Any] = ["workspace": workspace, "device": device, "target": target,
                                      "codecs": ["h265", "h264"], "control": control]
         if let instance { params["instance"] = instance }
+        if target == "app", let apps, !apps.isEmpty { params["apps"] = apps }
+        if let maxWidth, maxWidth > 0 { params["maxWidth"] = min(8192, max(64, maxWidth)) }
+        if let maxHeight, maxHeight > 0 { params["maxHeight"] = min(8192, max(64, maxHeight)) }
         let sink = self.sink
         let box = PhoneScreenEvents(model: self)
+        events = box
         // Pictures straight from the core where it hands them over (no JSON, no base64); else as progress.
         #if DEBUG
         // A measured run started with `-CommaScreenJSON` takes the pictures as progress, as before the core handed them over.
@@ -121,7 +135,7 @@ final class PhoneMeshScreenModel {
         let asProgress = false
         #endif
         let token = asProgress ? nil : core.screenSink { frame in box.native(frame) }
-        defer { token?.close() }
+        defer { box.close(); if events === box { events = nil }; token?.close() }
         if let token { params["sink"] = token.id }
         var code = "screen_ended"
         do {
@@ -132,10 +146,11 @@ final class PhoneMeshScreenModel {
                     sink.queue.async { box.frame(progress) }
                 } else {
                     DispatchQueue.main.async { MainActor.assumeIsolated { box.page(progress) } }
+                    if type == "open", let view = progress.object?.int("view") { box.open(view) }
                 }
             }
             let wasLive = phase == .live
-            ended(nil)
+            ended(nil, box: box)
             return (code, wasLive)
         } catch is CancellationError {
             return nil
@@ -143,23 +158,26 @@ final class PhoneMeshScreenModel {
             if error.code == "cancelled" { return nil }
             code = error.code
             let wasLive = phase == .live
-            ended(error)
+            ended(error, box: box)
             return (code, wasLive)
         } catch {
             code = "failed"
-            ended(CoreError(code: code, message: error.localizedDescription))
+            ended(CoreError(code: code, message: error.localizedDescription), box: box)
         }
         return (code, false)
     }
 
     func stop() {
         watching?.cancel(); watching = nil
-        task?.cancel(); task = nil; view = nil
+        events?.close(); events = nil
+        task?.cancel(); task = nil; view = nil; remoteCursor = nil
         sink.reset()
     }
 
-    private func ended(_ error: CoreError?) {
-        view = nil
+    private func ended(_ error: CoreError?, box: PhoneScreenEvents) {
+        box.close()
+        guard events === box else { return }
+        events = nil; view = nil; remoteCursor = nil
         sink.reset()
         guard let error else { phase = .failed(String(localized: "The screen stopped.")); return }
         phase = Self.notHere.contains(error.code) && phase != .live ? .unavailable : .failed(error.errorDescription ?? error.code)
@@ -169,9 +187,8 @@ final class PhoneMeshScreenModel {
 
     fileprivate func configured(_ size: CGSize) { self.size = size }
 
-    fileprivate func shown(_ ts: Int64) {
+    fileprivate func markLive() {
         if phase != .live { phase = .live }
-        send(["ack": NSNumber(value: ts)])
     }
 
     fileprivate func keyframe() { send(["keyframe": true]) }
@@ -192,6 +209,16 @@ final class PhoneMeshScreenModel {
         }
         if let pointer = state.object("agentPointer"), let x = pointer.double("x"), let y = pointer.double("y") {
             agentPointer = pointer.bool("down") ? CGPoint(x: x, y: y) : nil
+        }
+        if let rawCursor = state["cursor"] {
+            if rawCursor is NSNull {
+                remoteCursor = nil
+            } else if let cursor = state.object("cursor"),
+                      let x = cursor.double("x"), let y = cursor.double("y"),
+                      x.isFinite, y.isFinite {
+                let point = CGPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
+                remoteCursor = RemoteCursor(point: point, shape: cursor.string("shape") ?? "default")
+            }
         }
     }
 
@@ -236,17 +263,83 @@ private struct SendableBlock: @unchecked Sendable {
 
 /// What the core's progress hands over, to the model on the main thread and to the sink on its queue.
 private final class PhoneScreenEvents: @unchecked Sendable {
+    private struct State {
+        var activeView: Int?; var pendingAckTs: Int64?; var pendingKeyframe = false
+        var liveReported = false; var closed = false; var ackRunning = false; var ackTask: Task<Void, Never>?
+    }
+
     private weak var model: PhoneMeshScreenModel?
+    private let core: any CoreAPI
     private let sink: PhoneScreenSink
-    @MainActor init(model: PhoneMeshScreenModel) { self.model = model; sink = model.sink }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var isClosed: Bool { state.withLock { $0.closed } }
+
+    @MainActor init(model: PhoneMeshScreenModel) { self.model = model; self.core = model.core; self.sink = model.sink }
+
+    private func flushLocked(_ s: inout State) -> (Bool, Bool, Bool) {
+        guard s.activeView != nil, s.pendingAckTs != nil || s.pendingKeyframe else { return (false, false, false) }
+        let start = s.pendingAckTs != nil && !s.ackRunning
+        if start { s.ackRunning = true }
+        let first = !s.liveReported; if first { s.liveReported = true }
+        let kf = s.pendingKeyframe; s.pendingKeyframe = false
+        return (start, first, kf)
+    }
+
+    private func dispatch(_ a: (Bool, Bool, Bool)) {
+        if a.0 { startAckLoop() }
+        if a.1 || a.2 { notifyMain(markLive: a.1, keyframe: a.2) }
+    }
+
+    func open(_ view: Int) {
+        dispatch(state.withLock { s in guard !s.closed else { return (false, false, false) }; s.activeView = view; return flushLocked(&s) })
+    }
+
+    func close() {
+        state.withLock { s -> Task<Void, Never>? in
+            s.closed = true; s.activeView = nil; s.pendingAckTs = nil; s.pendingKeyframe = false; s.ackRunning = false
+            defer { s.ackTask = nil }; return s.ackTask
+        }?.cancel()
+    }
 
     @MainActor func page(_ progress: CoreJSON) {
-        guard let model, let event = progress.object else { return }
+        guard !isClosed, let model, let event = progress.object else { return }
         switch event.string("type") {
         case "open": if let view = event.int("view") { model.opened(view) }
         case "state": if let state = event.object("state") { model.state(state) }
         default: break
         }
+    }
+
+    private func notifyMain(markLive: Bool, keyframe: Bool) {
+        DispatchQueue.main.async { MainActor.assumeIsolated {
+            guard !self.isClosed else { return }
+            if markLive { self.model?.markLive() }
+            if keyframe { self.model?.keyframe() }
+        } }
+    }
+
+    private func startAckLoop() {
+        let core = self.core
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
+            while let self {
+                guard let (view, ts) = self.state.withLock({ s -> (Int, Int64)? in
+                    guard !s.closed, let view = s.activeView, let ts = s.pendingAckTs else { s.ackRunning = false; s.ackTask = nil; return nil }
+                    s.pendingAckTs = nil; return (view, ts)
+                }) else { return }
+                _ = try? await core.call("devices.sendToScreenView", ["view": view, "ack": NSNumber(value: ts)])
+            }
+        }
+        if state.withLock({ s -> Bool in if s.closed || !s.ackRunning { return true }; s.ackTask = task; return false }) { task.cancel() }
+    }
+
+    /// Coalesces and sends ACKs off the main thread; buffers frames arriving before `open`.
+    private func acknowledge(ts: Int64, drawn: Bool) {
+        dispatch(state.withLock { s in
+            guard !s.closed else { return (false, false, false) }
+            s.pendingAckTs = s.pendingAckTs.map { max($0, ts) } ?? ts
+            if !drawn { s.pendingKeyframe = true }
+            return flushLocked(&s)
+        })
     }
 
     /// A picture straight from the core (`ScreenFrame`, no JSON), on the core's thread: copied once, then drawn on the
@@ -258,23 +351,19 @@ private final class PhoneScreenEvents: @unchecked Sendable {
             let codec = frame.kind == 2 ? "h265" : "h264"
             let width = frame.width, height = frame.height
             sink.queue.async { [self] in
+                guard !isClosed else { return }
                 guard sink.configure(codec: codec, width: width, height: height, description: description) else {
-                    DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.keyframe() } }
-                    return
+                    notifyMain(markLive: false, keyframe: true); return
                 }
-                DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.configured(CGSize(width: width, height: height)) } }
+                DispatchQueue.main.async { MainActor.assumeIsolated { if !self.isClosed { self.model?.configured(CGSize(width: width, height: height)) } } }
             }
         case 3, 4:
             let ts = Int64(frame.ts)
             let block = SendableBlock(PhoneScreenSink.block(copying: frame.bytes))
             sink.queue.async { [self] in
+                guard !isClosed else { return }
                 let drawn = block.value.map { sink.enqueue($0) } ?? false
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self.model?.shown(ts)
-                        if !drawn { self.model?.keyframe() }
-                    }
-                }
+                acknowledge(ts: ts, drawn: drawn)
             }
         default:
             break
@@ -284,26 +373,20 @@ private final class PhoneScreenEvents: @unchecked Sendable {
     /// On the sink's queue: a config makes the decoder's format, a frame is drawn and then acknowledged. A frame that
     /// could not be drawn is acknowledged too (the station would wait for it), and a key frame asked for.
     func frame(_ progress: CoreJSON) {
-        guard let event = progress.object else { return }
+        guard !isClosed, let event = progress.object else { return }
         if event.string("type") == "config" {
             guard let codec = event.string("codec"), let width = event.int("width"), let height = event.int("height"),
                   let text = event.string("description"), let description = Data(base64Encoded: text),
                   sink.configure(codec: codec, width: width, height: height, description: description) else {
-                DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.keyframe() } }
-                return
+                notifyMain(markLive: false, keyframe: true); return
             }
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.model?.configured(CGSize(width: width, height: height)) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { if !self.isClosed { self.model?.configured(CGSize(width: width, height: height)) } } }
             return
         }
         guard let ts = (event["ts"] as? NSNumber)?.int64Value else { return }
         let bytes = (event["data"] as? NSDictionary)?.string("$bytes").flatMap { Data(base64Encoded: $0) }
         let drawn = bytes.map { sink.enqueue($0) } ?? false
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                self.model?.shown(ts)
-                if !drawn { self.model?.keyframe() }
-            }
-        }
+        acknowledge(ts: ts, drawn: drawn)
     }
 }
 
@@ -394,12 +477,17 @@ final class PhoneScreenSink: @unchecked Sendable {
 /// The picture with what it says around it: the agent's finger while one drives, and a simulator's Home.
 struct PhoneMeshScreenView: View {
     let model: PhoneMeshScreenModel
+    /// The stream has one picture layer: of two views of one model, only the one that shows it holds it.
+    var shows = true
 
     var body: some View {
         GeometryReader { geometry in
             let picture = Self.fitted(model.size, in: geometry.size)
             ZStack(alignment: .topLeading) {
-                PhoneScreenLayer(model: model).frame(width: geometry.size.width, height: geometry.size.height)
+                PhoneScreenLayer(model: model, shows: shows).frame(width: geometry.size.width, height: geometry.size.height)
+                if !model.isDevice, let cursor = model.remoteCursor, cursor.shape != "none", let picture {
+                    RemoteCursorView(cursor: cursor, picture: picture)
+                }
                 if let pointer = model.agentPointer, let picture {
                     Circle().fill(CommaTheme.textPrimary.opacity(0.35)).frame(width: 28, height: 28)
                         .position(x: picture.minX + pointer.x * picture.width, y: picture.minY + pointer.y * picture.height)
@@ -424,25 +512,96 @@ struct PhoneMeshScreenView: View {
     }
 }
 
+/// High-contrast desktop cursor (white outline + black fill) aligned by its hotspot to the fitted picture.
+private struct RemoteCursorView: View {
+    let cursor: RemoteCursor
+    let picture: CGRect
+
+    private var hotspot: CGPoint {
+        switch cursor.shape {
+        case "text", "crosshair", "cell": CGPoint(x: 10, y: 10)
+        case "pointer": CGPoint(x: 8, y: 2)
+        default: CGPoint(x: 1, y: 1)
+        }
+    }
+
+    private static func stroke(_ ctx: inout GraphicsContext, _ segs: [(CGFloat, CGFloat, CGFloat, CGFloat)]) {
+        var path = Path()
+        for (x1, y1, x2, y2) in segs { path.move(to: CGPoint(x: x1, y: y1)); path.addLine(to: CGPoint(x: x2, y: y2)) }
+        ctx.stroke(path, with: .color(.white), style: StrokeStyle(lineWidth: 3.4, lineCap: .round))
+        ctx.stroke(path, with: .color(.black), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+    }
+
+    private static func filled(_ ctx: inout GraphicsContext, _ pts: [(CGFloat, CGFloat)]) {
+        var path = Path(); path.addLines(pts.map { CGPoint(x: $0.0, y: $0.1) }); path.closeSubpath()
+        ctx.stroke(path, with: .color(.white), style: StrokeStyle(lineWidth: 2.4, lineJoin: .round))
+        ctx.fill(path, with: .color(.black))
+    }
+
+    var body: some View {
+        let x = picture.minX + cursor.point.x * picture.width, y = picture.minY + cursor.point.y * picture.height
+        Canvas { ctx, _ in
+            switch cursor.shape {
+            case "text": Self.stroke(&ctx, [(7, 3, 13, 3), (10, 3, 10, 17), (7, 17, 13, 17)])
+            case "crosshair", "cell": Self.stroke(&ctx, [(10, 2, 10, 18), (2, 10, 18, 10)])
+            case "pointer": Self.filled(&ctx, [(8, 2), (9.6, 2), (9.6, 8.5), (15.8, 9.5), (15.8, 15), (14, 18), (7.5, 18), (4.5, 13.5), (4.5, 11), (6.4, 11), (6.4, 2)])
+            default: Self.filled(&ctx, [(1, 1), (1, 16), (4.8, 12.6), (7.6, 18.2), (9.8, 17.1), (7.0, 11.6), (12.2, 11.6)])
+            }
+        }
+        .frame(width: 20, height: 20)
+        .shadow(color: .black.opacity(0.35), radius: 1.5, y: 0.5)
+        .position(x: x + (10 - hotspot.x), y: y + (10 - hotspot.y))
+        .allowsHitTesting(false)
+    }
+}
+
 /// The sink's layer in a view that turns its touches into the picture's shares.
 private struct PhoneScreenLayer: UIViewRepresentable {
     let model: PhoneMeshScreenModel
+    let shows: Bool
 
     func makeUIView(context: Context) -> TouchView {
         let view = TouchView()
         view.model = model
-        view.layer.addSublayer(model.sink.layer)
+        if shows { view.hold() }
         return view
     }
 
-    func updateUIView(_ view: TouchView, context: Context) { view.model = model }
+    func updateUIView(_ view: TouchView, context: Context) {
+        view.model = model
+        if shows { view.hold() }
+    }
+
+    /// The sink's layer leaves with its view, so it can be shown again elsewhere and never lingers off screen.
+    static func dismantleUIView(_ view: TouchView, coordinator: ()) {
+        if let picture = view.picture, picture.superlayer === view.layer { picture.removeFromSuperlayer() }
+    }
 
     final class TouchView: UIView {
-        weak var model: PhoneMeshScreenModel?
+        /// A view holds at most its own model's picture: another computer's goes when the model changes.
+        weak var model: PhoneMeshScreenModel? {
+            didSet {
+                guard let picture, picture !== model?.sink.layer else { return }
+                if picture.superlayer === layer { picture.removeFromSuperlayer() }
+                self.picture = nil
+            }
+        }
+        /// The layer this view shows, kept to take it out when the view goes.
+        var picture: CALayer?
+
+        /// Takes the picture from wherever it is shown now.
+        func hold() {
+            guard let layer = model?.sink.layer, layer.superlayer !== self.layer else { return }
+            picture = layer
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            self.layer.addSublayer(layer)
+            layer.frame = bounds
+            CATransaction.commit()
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            model?.sink.layer.frame = bounds
+            if let picture, picture.superlayer === layer { picture.frame = bounds }
         }
 
         private func share(_ touches: Set<UITouch>) -> CGPoint? {

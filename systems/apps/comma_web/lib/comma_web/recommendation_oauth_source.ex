@@ -664,6 +664,111 @@ defmodule CommaWeb.RecommendationOAuthSource do
     end
   end
 
+  @slack_search_max_bytes 500_000
+  @slack_search_count 6
+  @slack_search_max_query_chars 140
+
+  @doc """
+  Runs one bounded read-only Slack `search.messages` query using the owner's
+  managed Slack grant (`search:read`), scoped to the member's own Slack
+  visibility, with cached `auth.test` verification and pre/post identity
+  fencing.
+  """
+  def slack_search(
+        workspace,
+        user_id,
+        source,
+        query,
+        deadline \\ RecommendationMemberRead.deadline(),
+        opts \\ []
+      )
+
+  def slack_search(
+        workspace,
+        user_id,
+        %{"kind" => "managed_oauth", "appId" => "slack"} = source,
+        query,
+        deadline,
+        opts
+      )
+      when is_binary(user_id) and is_binary(query) and is_list(opts) do
+    expected_subject = Keyword.fetch(opts, :expected_subject)
+
+    clean_query =
+      query
+      |> String.replace(~r/[\x00-\x1F\x7F]+/u, " ")
+      |> String.replace(~r/\s+/u, " ")
+      |> String.trim()
+
+    if clean_query == "" or String.length(clean_query) > @slack_search_max_query_chars do
+      {:error, :invalid_slack_query}
+    else
+      with {:ok, identity} <-
+             CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
+           :ok <- verify_expected_subject(identity, expected_subject),
+           {:ok, token} <- member_token(workspace, identity, "slack"),
+           {:ok, auth} <-
+             CommaWeb.SlackLocalMirror.auth_test(
+               workspace["salix_tenant_id"],
+               identity,
+               slack_token_fingerprint(token),
+               fn ->
+                 RecommendationMemberRead.call(
+                   deadline,
+                   fn ->
+                     request("slack", token, {:get, CommaWeb.SlackWebAPI.url("auth.test"), []})
+                   end,
+                   false
+                 )
+               end
+             ),
+           :ok <- verify_slack_search_auth(auth, identity),
+           url =
+             CommaWeb.SlackWebAPI.url("search.messages", %{
+               "query" => clean_query,
+               "count" => @slack_search_count,
+               "page" => 1,
+               "sort" => "timestamp",
+               "sort_dir" => "desc",
+               "highlight" => false
+             }),
+           {:ok, body} <-
+             RecommendationMemberRead.call(
+               deadline,
+               fn ->
+                 request("slack", token, {:get, url, max_bytes: @slack_search_max_bytes})
+               end,
+               false
+             ),
+           {:ok, matches} <- extract_slack_search_matches(body),
+           {:ok, ^identity} <-
+             CommaWeb.RecommendationMemberIdentity.resolve(workspace, user_id, source),
+           :ok <- verify_expected_subject(identity, expected_subject) do
+        {:ok, matches, identity["provider_workspace_id"]}
+      else
+        {:error, _} = error -> error
+        _ -> {:error, :member_source_changed}
+      end
+    end
+  end
+
+  def slack_search(_, _, _, _, _, _), do: {:error, :invalid_slack_query}
+
+  defp verify_slack_search_auth(
+         %{"ok" => true, "user_id" => user_id, "team_id" => team_id} = auth,
+         %{"provider_user_id" => user_id, "provider_workspace_id" => team_id}
+       ) do
+    if is_nil(auth["bot_id"]), do: :ok, else: {:error, :member_source_identity_mismatch}
+  end
+
+  defp verify_slack_search_auth(_auth, _identity), do: {:error, :member_source_identity_mismatch}
+
+  defp extract_slack_search_matches(%{"messages" => %{"matches" => matches}})
+       when is_list(matches),
+       do: {:ok, matches}
+
+  defp extract_slack_search_matches(_body), do: {:error, :invalid_provider_response}
+
   @doc """
   The member's own Feishu or Lark messages of the last 30 days through the
   source's managed grant, as `CommaWeb.RecommendationLarkMemberSource.own_messages/4`

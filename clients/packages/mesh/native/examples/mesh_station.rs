@@ -15,7 +15,8 @@
 //! - `/events` answers an event stream: its head (with `comma-station-resumed: 1` when asked `?since=`), then two `chat`
 //!   events (`ab.2`, `ab.3`), and stays open until the client gives it up.
 //! - `/.mesh/ping` answers 204. `/fail` answers an `error` frame (`internal`). `/early` answers 413 before it reads the
-//!   body, and stops reading it. `/wait/…` answers as any other path, 300 ms after it read the request; `/hold/<ms>` the same, `<ms>` after. `/big` answers 200 with 64 KiB of `a` in the frame's own packet and ends. Any other
+//!   body, and stops reading it. `/wait/…` answers as any other path, 300 ms after it read the request; `/hold/<ms>` the same, `<ms>` after. `/big` answers 200 with 64 KiB of `a` in the frame's own packet and ends; `/drip` the same 64 KiB in 4 KiB writes
+//!   20 ms apart, as a reader that paces itself meets it. Any other
 //!   path answers 200 with a JSON body that says the method, the path, the headers and the request's body as text.
 //! - With `MESH_STATION_SALIX=<url>` (a test's Comma client relay, examples/salix_relay.rs) it is reachable through
 //!   Salix too: bound with the Salix transport, its packets carried on a socket there (ticket `station.<pid>`), as a
@@ -214,6 +215,18 @@ async fn request(mut send: SendStream, mut recv: RecvStream, expired: Arc<Atomic
             let _ = send.write_all(format!("id: ab.{n}\nevent: chat\ndata: {row}\n\n").as_bytes()).await;
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        let _ = send.stopped().await;
+        return;
+    }
+    if path == "/drip" {
+        send_frame(&mut send, &json!({ "type": "response", "status": 200, "headers": [] })).await;
+        for _ in 0..16 {
+            if send.write_all(&[b'a'; 4096]).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _ = send.finish();
         let _ = send.stopped().await;
         return;
     }

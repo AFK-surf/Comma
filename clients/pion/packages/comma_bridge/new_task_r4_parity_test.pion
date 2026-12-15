@@ -204,6 +204,9 @@ test "R5 E2E (P1 #2): Settings Devices stale codex/gpt-a is ignored when /stillf
   ui::set_pointing(None)
   let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
   pdt_frame(r, t)
+  // (the New task window's computer warmed as the workspace is entered: its machines read, none here)
+  r4_machines(r.h, "ws_1")
+  pdt_frame(r, t)
   // 1. Visit Settings > Devices where stale device cache reports codex/gpt-a
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
   pdt_frame(r, t)
@@ -439,7 +442,13 @@ test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) a
 
 // (the account's machines read: no station, no computer; a place put back waits for them, NewStationTaskDialog.tsx:1393)
 fn r4_machines(h : comma_core::FakeHost, ws : String) -> Unit {
-  let _ = h.respond("GET", "/v1/comma/workspaces/" + ws + "/stations", 200, "{\"stations\":[]}")
+  // (the list read itself, not a stream of its events still out from before)
+  for x in h.waiting() {
+    if x.req.method == "GET" && x.req.path == "/v1/comma/workspaces/" + ws + "/stations" {
+      h.answer_id(x.id, 200, [], "{\"stations\":[]}".to_bytes())
+      break
+    }
+  }
   let _ = h.respond("GET", "/v1/comma/workspaces/" + ws + "/devices?limit=50", 200, "{\"devices\":[],\"next_cursor\":null}")
 }
 

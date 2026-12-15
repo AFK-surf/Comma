@@ -27,10 +27,12 @@ pub struct DevicesBridge {
   mut local_access_ws : String
   // The core's Bluetooth setup's version last seen (device_setup_wire.pion).
   mut setup_seen : Int
+  // The workspace `local` is proven this computer's id in ("" none proven: a legacy file shared by every workspace).
+  mut verified_ws : String
 }
 
 pub fn DevicesBridge::new() -> DevicesBridge {
-  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "", setup_seen: -1 }
+  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_scope_async: None, local_access_err: "", local_access_ws: "", setup_seen: -1, verified_ws: "" }
 }
 
 fn DevicesBridge::forget(self : DevicesBridge) -> Unit {
@@ -112,6 +114,7 @@ pub fn Bridge::set_local_device(self : Bridge, id : String) -> Unit {
   }
   x.local = id
   x.local_resolving = false
+  x.verified_ws = ""
   (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal(id, false))))
 }
 

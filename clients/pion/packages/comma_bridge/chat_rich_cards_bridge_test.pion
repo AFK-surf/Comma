@@ -46,7 +46,7 @@ fn sample_chat_view(conv : String, group : String, title : String, msg : comma_p
     title,
     rows: [comma_core::ChatRow::Message(msg)],
     composer: "",
-    has_older: false,
+    has_older: false, older_cursor: "",
     loading: false,
     loading_older: false,
     live: true,

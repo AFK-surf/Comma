@@ -41,7 +41,7 @@ let package = Package(
         ),
         .target(
             name: "CUStream",
-            dependencies: ["CUBackground", .product(name: "SimNative", package: "serve-sim")],
+            dependencies: ["CUShared", "CUBackground", .product(name: "SimNative", package: "serve-sim")],
             swiftSettings: [
                 .swiftLanguageMode(.v5),
                 // Match Swift 6 dependencies' ObjC async continuation ABI.

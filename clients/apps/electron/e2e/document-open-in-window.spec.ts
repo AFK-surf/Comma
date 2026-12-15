@@ -1,20 +1,11 @@
-import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
-import { electron, expect, test } from "./electron-test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { expect, test } from "./electron-test";
 import {
   chatSmokeTaskConversation,
   chatSmokeWorkspace,
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
-import { findElectronWindowByRole } from "../src/test-support/electron-window";
 import { findElectronWindowByNativeId } from "../src/test-support/electron-native-window";
-import { closeElectronTestApp } from "./close-electron-test-app";
 
-const electronAppDir = resolve(process.cwd(), "apps/electron");
-const electronMain = resolve(electronAppDir, ".vite/build/main.js");
-const TOKEN = "comma_sess_e2e_document_window";
 const EMAIL = "document-window-e2e@example.com";
 const fileName = "plan.md";
 const document = "# Plan\n\nThe plugin talks to the desktop.\n";
@@ -25,10 +16,8 @@ const document = "# Plan\n\nThe plugin talks to the desktop.\n";
 // @mac: it needs a desktop that shows windows.
 test(
   "Open in window shows a document in its own window on its panel's place, and the panel takes it back",
-  { tag: "@mac" },
-  async () => {
-    const userDataDir = await mkdtemp(join(tmpdir(), "comma-document-window-e2e-"));
-    recordElectronOnboardingCompleted(userDataDir, [`e2e-user:${EMAIL}`]);
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron: { app, mainWindow: main, signIn, useApi } }) => {
     const stub = await startChatSmokeStub({
       sessionEmail: EMAIL,
       attachmentFiles: {
@@ -56,22 +45,9 @@ test(
         },
       ],
     });
-    const { ELECTRON_RUN_AS_NODE: _runAsNode, ...env } = process.env;
-    const app = await electron.launch({
-      args: [electronMain, `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: {
-        ...env,
-        NODE_ENV: "test",
-        COMMA_API_BASE_URL: stub.baseUrl,
-        COMMA_ELECTRON_STARTUP_SESSION_TOKEN: TOKEN,
-        COMMA_ELECTRON_STARTUP_SESSION_EMAIL: EMAIL,
-      },
-    });
     try {
-      const main = await findElectronWindowByRole(app, "complementary", {
-        name: "App sidebar",
-      });
+      useApi(stub.server);
+      await signIn({ email: EMAIL, userId: stub.userId });
       await main.evaluate((hash) => {
         location.hash = hash;
       }, `#/inbox/${chatSmokeWorkspace.id}/${chatSmokeWorkspace.group_id}/${chatSmokeTaskConversation.id}`);
@@ -148,9 +124,7 @@ test(
       expect(stub.uploads[0]!.filename).toBe(fileName);
       expect(stub.uploads[0]!.bytes.toString()).toContain("Edited in its window.");
     } finally {
-      await closeElectronTestApp(app);
       await stub.close();
-      await rm(userDataDir, { force: true, recursive: true });
     }
   }
 );

@@ -1,13 +1,10 @@
 // Pure Invar Quick Chat: 1:1 port of the NameDrop GPU connection/shockwave shader (`effect.hlsl` / `effect.rs` /
-// `NameDropEffect.swift`) plus the floating interactive transcript, workspace switcher, and control bar panel.
+// `NameDropEffect.swift`) plus the panel over it: the native QuickChatHost's words, hint, tip and two round buttons
+// (`quick_chat_words.pion`), with no card, no target switcher, no attachment or microphone button.
 
 import "comma_app_state"
-import "comma_icons"
-import "comma_tokens"
-import "comma_ui"
 import "dmath"
 import "hostapi"
-import "paint"
 import "signals"
 import "ui"
 import "view"
@@ -866,23 +863,6 @@ pub fn quick_chat_effect_node(
   })
 }
 
-// --- Transcript auto-fit font size (1:1 with TranscriptFit.swift) ---------------------------------------------------
-
-fn quick_chat_font_size(text : String) -> Double {
-  let n = text.length()
-  if n <= 36 {
-    20.0
-  } else if n <= 72 {
-    18.5
-  } else if n <= 120 {
-    17.0
-  } else if n <= 180 {
-    15.5
-  } else {
-    15.0
-  }
-}
-
 ///|
 /// Resolved Quick Chat resume trigger derived from the same `quickChatShortcut` + `quickChatEnabled` preferences
 /// registered by desktop (`Electron quick-chat.ts:626-656`).
@@ -971,58 +951,15 @@ fn quick_chat_resume_trigger(model : comma_app_state::AppModel) -> QuickChatResu
   QuickChatResumeTrigger::{ tap_mod: None, chord, hint_key }
 }
 
-fn quick_chat_status_label(st : comma_app_state::QuickChatState, model : comma_app_state::AppModel) -> (String, Bool) {
-  let platform = model.platform
-  if st.error_banner != "" {
-    let key = if st.error_banner == "quick_chat_send_failed" && platform == comma_app_state::Platform::Windows {
-      "quick_chat_send_failed_windows"
-    } else {
-      st.error_banner
-    }
-    return (msg(key), true)
-  }
-  if st.phase == comma_app_state::QuickChatOverlayPhase::QcSending {
-    return (msg("quick_chat_preparing"), false)
-  }
-  let resume_hint = fn() -> String {
-    let hint = quick_chat_resume_trigger(model).hint_key
-    if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { "" }
-  }
-  match st.mic_status {
-    comma_app_state::QuickChatMicStatus::QcMicDenied =>
-      (msg(if platform == comma_app_state::Platform::Windows { "quick_chat_microphone_denied_windows" } else { "quick_chat_microphone_denied" }), true)
-    comma_app_state::QuickChatMicStatus::QcMicUnavailable => (msg("quick_chat_speech_unavailable"), false)
-    comma_app_state::QuickChatMicStatus::QcMicMuted => (resume_hint(), false)
-    comma_app_state::QuickChatMicStatus::QcMicStarting
-    | comma_app_state::QuickChatMicStatus::QcMicLive
-    | comma_app_state::QuickChatMicStatus::QcMicClips => (msg("quick_chat_listening"), false)
-    comma_app_state::QuickChatMicStatus::QcMicOff => (resume_hint(), false)
-  }
-}
-
-fn quick_chat_workspace_label(model : comma_app_state::AppModel, ws_id : String) -> String {
-  let spaces = model.ui.workspaces.get()
-  for w in spaces {
-    if w.id == ws_id {
-      return if w.name != "" { w.name } else { w.id }
-    }
-  }
-  if spaces.length() > 0 {
-    if spaces[0].name != "" { spaces[0].name } else { spaces[0].id }
-  } else {
-    let acct = model.account.get()
-    if acct.workspace != "" { acct.workspace } else { "Personal" }
-  }
-}
-
 // --- Interactive floating Quick Chat panel --------------------------------------------------------------------------
 
 ///|
-/// Mounts the interactive Quick Chat floating panel inside `parent` (TranscriptEditor, live status/voice meter,
-/// explicit target workspace switcher, mic toggle, close and primary send buttons). On Windows it is the native
-/// QuickChatHost's words, hint, tip and two round buttons instead (`quick_chat_words_layer`), `rise` how far its words
-/// rise as they are sent. `focused` says whether the window it is in holds the keyboard: a window beside the main one
-/// reads its own by its id (`ui::window_focused_of`).
+/// Mounts the interactive Quick Chat panel inside `parent`, all of it: the native QuickChatHost's words, hint, tip and
+/// two round buttons (`quick_chat_words_layer`; the Mac's `QuickChatController.swift`, Windows' `main.rs`), `rise` how
+/// far its words rise as they are sent. `focused` says whether the window it is in holds the keyboard: a window beside
+/// the main one reads its own by its id (`ui::window_focused_of`). `on_hit_rects` is told where a click is taken; the
+/// rest of the window lets it through to what is under it. `left_elsewhere` says that what leaves is drawn by
+/// `quick_chat_words_left_node` in another window, the two sharing `scroll`.
 pub fn quick_chat_panel_node(
   parent : view::View,
   model : comma_app_state::AppModel,
@@ -1031,9 +968,12 @@ pub fn quick_chat_panel_node(
   rise~ : () -> Double = fn() { quick_chat_words_rise(1080.0) },
   revealing~ : () -> Bool = fn() { false },
   on_hit_rects~ : (Array[(Double, Double, Double, Double)]) -> Unit = fn(_) { () },
+  left_elsewhere~ : () -> Bool = fn() { false },
+  scroll~ : Option[signals::Signal[Double]] = None,
 ) -> Unit {
-  // (Windows draws it as its native QuickChatHost did: quick_chat_words.pion)
-  let words_layer = model.platform == comma_app_state::Platform::Windows
+  // (while listening, a key held with these types nothing and keeps listening: Ctrl or Alt on Windows (main.rs:1313),
+  // ⌘ or Ctrl on the Mac (QuickChatController.swift key))
+  let listening_passes = if model.platform == comma_app_state::Platform::Windows { ui::mod_ctrl | ui::mod_alt } else { ui::mod_cmd | ui::mod_ctrl }
   let field = ui::Field::new(text=signals::untracked(fn() { model.quick_chat.state.get().text }))
   let field_view : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let prev_mods = signals::ref_new(0)
@@ -1062,31 +1002,32 @@ pub fn quick_chat_panel_node(
     .alpha(view::Live::By(fn() { if revealing() { 0.0 } else { 1.0 } }))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::End))
-    .padding(view::Live::Is(if words_layer { (0.0, 0.0, 0.0, 0.0) } else { (comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 44.0) }))
     // Query BEFORE focused `ui::field` consumes `⌘/Ctrl + A/C/V/X` or other shortcuts (`ModifierTapMonitor.swift:131-141`).
     .on_key_first(fn(k : view::Key) -> Bool {
       if k.code != 0 {
         held_non_mod_keys.set(k.code, true)
         cancel_mod_tap()
       }
-      // (Windows: while the input method composes, its keys are its own, Return and Escape too: main.rs:1327)
-      if words_layer && signals::untracked(fn() { field.composing() }) {
+      // (while the input method composes, its keys are its own, Return and Escape too: main.rs:1327, the text view's
+      // marked text)
+      if signals::untracked(fn() { field.composing() }) {
         return false
       }
       if k.code == ui::key_escape && k.mods == 0 {
-        let st = signals::untracked(fn() { model.quick_chat.state.get() })
-        if st.workspace_picker_open {
-          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleWorkspacePicker))
-        } else {
-          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
-        }
+        model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
         return true
       }
       let st = signals::untracked(fn() { model.quick_chat.state.get() })
-      if words_layer && st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && k.code != 0 {
-        // Listening, as the native host (main.rs:1303-1325): Return alone sends (what Send would), Tab types nothing,
-        // an editing key alone (Backspace, Delete, the arrows, Home, End) opens the words for editing and lands in
-        // them; with Ctrl or Alt nothing is taken. Characters open them as they are typed (SetText).
+      // A send whose last words are still coming is settled (the native host has left by then, QuickChatController.swift
+      // send): no key reaches the words, which would call the send off. Escape, above, still closes it.
+      if st.phase == comma_app_state::QuickChatOverlayPhase::QcSending {
+        return true
+      }
+      if st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && k.code != 0 {
+        // Listening, as the native host (QuickChatController.swift key, main.rs:1303-1325): Return alone sends (what
+        // Send would), Tab types nothing, an editing key (Backspace, Delete, the arrows, Home, End) opens the words for
+        // editing and lands in them; with `listening_passes` held nothing is taken. Characters open them as they are
+        // typed (SetText).
         if k.code == ui::key_enter && k.mods == 0 {
           (submit_ref.v)()
           return true
@@ -1094,7 +1035,7 @@ pub fn quick_chat_panel_node(
         if k.code == ui::key_tab {
           return true
         }
-        if (k.mods & (ui::mod_ctrl | ui::mod_alt)) != 0 {
+        if (k.mods & listening_passes) != 0 {
           return true
         }
         let editing_key = k.code == ui::key_code_backspace || k.code == ui::key_code_delete || k.code == ui::key_code_left ||
@@ -1206,11 +1147,6 @@ pub fn quick_chat_panel_node(
       }
     }, at_start=false)
 
-    let entered = comma_ui::eased_by(stage, fn() {
-      let p = model.quick_chat.state.get().phase
-      p != comma_app_state::QuickChatOverlayPhase::QcClosed && !(p is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
-    }, comma_tokens::ms_dialog_enter, comma_tokens::ease_smooth_out)
-
     // Keep ui::Field synced with external voice transcripts or draft restoration without breaking caret/selection
     // or active IME composition (`editor.rs:243-255`, `main.rs:follow_editing`).
     let seen_tail_seq : signals::Ref[Int] = signals::ref_new(0)
@@ -1279,7 +1215,8 @@ pub fn quick_chat_panel_node(
             }
         }
       }
-      if auto_focus && !pending && st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) {
+      // (never while a send's last words are waited for: what is sent is settled, and nothing typed is its)
+      if auto_focus && !pending && st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) && st.phase != comma_app_state::QuickChatOverlayPhase::QcSending {
         match field_view.v {
           Some(fv) if fv.alive() => { let _ = fv.ask_focus() }
           _ => ()
@@ -1287,25 +1224,15 @@ pub fn quick_chat_panel_node(
       }
     })
 
-    // Staged attachment row bound explicitly to Quick Chat's active target workspace (`__quick_chat__:<ws_id>`),
-    // completely isolated from the main window's `"home"` composer and across workspace switches.
+    // What is staged for Quick Chat's thread of the workspace a send goes to (`__quick_chat__:<ws_id>`), apart from the
+    // main window's `"home"` composer and from every other workspace's.
+    // (where a send goes, read so that what depends on it follows the app: the one rule, `quick_chat_workspace`, the
+    // workspace the app works in as it is sent. What is staged for another workspace is neither counted nor sent)
     let qc_ws_live = fn() -> String {
-      let st = model.quick_chat.state.get()
-      match st.pending_prep {
-        Some(p) if p.workspace_id != "" => return p.workspace_id
-        _ => ()
-      }
-      if st.workspace_id != "" {
-        st.workspace_id
-      } else {
-        let active = model.ui.workspace_id.get()
-        if active != "" {
-          active
-        } else {
-          let spaces = model.ui.workspaces.get()
-          if spaces.length() > 0 { spaces[0].id } else { "" }
-        }
-      }
+      let _ = model.quick_chat.state.get()
+      let _ = model.ui.workspace_id.get()
+      let _ = model.ui.workspaces.get()
+      model.quick_chat_workspace()
     }
     let qc_thread_live = fn() -> String {
       comma_app_state::quick_chat_thread_for(qc_ws_live())
@@ -1388,510 +1315,55 @@ pub fn quick_chat_panel_node(
       !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
     }
 
-    if words_layer {
-      submit_ref.v = quick_chat_words_layer(
-        stage,
-        model,
-        field,
-        field_view,
-        submit_quick_chat,
-        can_send,
-        cancel_mod_tap,
-        rise,
-        fn() {
-          let hint = quick_chat_resume_trigger(model).hint_key
-          if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { "" }
-        },
-        revealing~,
-        on_hit_rects~,
-      )
-      return
-    }
-
-    // Workspace picker menu floats cleanly right above the capsule when toggled open (never during QcSending).
-    stage.show(fn() {
-      let st = model.quick_chat.state.get()
-      st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) && st.phase != comma_app_state::QuickChatOverlayPhase::QcSending && st.workspace_picker_open
-    }, fn(pop_wrap : view::View) -> Unit {
-      let _ = pop_wrap
-      .width(view::Live::Is(Some(580.0)))
-      .row(view::Live::Is(true))
-      .lies_along(view::Live::Is(view::Lies::End))
-      .padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
-      let _ = pop_wrap.box(fn(menu : view::View) -> Unit {
-        let _ = menu
-        .min_width(view::Live::Is(Some(220.0)))
-        .max_width(view::Live::Is(Some(300.0)))
-        .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
-        .gap(view::Live::Is(2.0))
-        comma_ui::face(
-          menu,
-          fn() { comma_tokens::radius_lg },
-          fn() { if comma_ui::is_dark() { 0x181A20F2L } else { 0xFFFFFFF5L } },
-          edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF22L } else { 0x0F172A1AL }) },
-          shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
-        )
-        let spaces = signals::untracked(fn() { model.ui.workspaces.get() })
-        for ws in spaces {
-          let ws_id = ws.id
-          let ws_name = if ws.name != "" { ws.name } else { ws.id }
-          let _ = comma_ui::plain_button_node(
-            menu,
-            fn() { ws_name },
-            fn() {
-              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace(ws_id)))
-            },
-            fn(item : view::View) -> Unit {
-              let selected = fn() {
-                let cur = model.quick_chat.state.get().workspace_id
-                if cur != "" { cur == ws_id } else { model.ui.workspace_id.get() == ws_id }
-              }
-              let _ = item
-              .row(view::Live::Is(true))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .lies_along(view::Live::Is(view::Lies::Between))
-              .gap(view::Live::Is(comma_tokens::space_sm))
-              .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-              comma_ui::face(
-                item,
-                fn() { comma_tokens::radius_md },
-                fn() {
-                  if selected() {
-                    if comma_ui::is_dark() { 0xFFFFFF18L } else { 0x0F172A0EL }
-                  } else {
-                    0L
-                  }
-                },
-              )
-              let _ = item.box(fn(lbl : view::View) -> Unit {
-                let _ = lbl
-                .words(view::Live::Is(ws_name), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
-                .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
-              })
-              item.show(selected, fn(chk : view::View) -> Unit {
-                let _ = comma_ui::icon_node(chk, comma_icons::outlined_checkmark_1_small, 14.0, fn() { comma_ui::colors().fg_brand_primary })
-              })
-            },
-            hover_ground=false,
-          )
-        }
-      })
-    })
-
-    // Main floating Quick Chat glass capsule.
-    let _ = stage.box(fn(card : view::View) -> Unit {
-      let _ = card
-      .width(view::Live::Is(Some(580.0)))
-      .padding(view::Live::Is((20.0, 16.0, 20.0, 14.0)))
-      .gap(view::Live::Is(12.0))
-      .alpha(view::Live::By(fn() { entered.shown(card) }))
-      .shift(view::Live::By(fn() { (0.0, (1.0 - entered.shown(card)) * 18.0) }))
-      comma_ui::face(
-        card,
-        fn() { 22.0 },
-        fn() { if comma_ui::is_dark() { 0x12141AE8L } else { 0xFFFFFFEBL } },
-        edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF26L } else { 0x0F172A18L }) },
-        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) },
-      )
-
-      // Top bar: status / voice pulse pill on left, workspace switcher pill on right.
-      let _ = card.box(fn(top : view::View) -> Unit {
-        let _ = top
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .lies_along(view::Live::Is(view::Lies::Between))
-        .gap(view::Live::Is(comma_tokens::space_sm))
-
-        // Left: live status indicator + voice energy bar.
-        let _ = top.box(fn(status_row : view::View) -> Unit {
-          let _ = status_row
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(8.0))
-
-          let _ = status_row.box(fn(dot : view::View) -> Unit {
-            let _ = dot
-            .width(view::Live::By(fn() {
-              let st = model.quick_chat.state.get()
-              Some(if st.mic_status.is_active() { 8.0 + st.voice_level * 6.0 } else { 7.0 })
-            }))
-            .height(view::Live::Is(Some(7.0)))
-            comma_ui::face(
-              dot,
-              fn() { 999.0 },
-              fn() {
-                let st = model.quick_chat.state.get()
-                if st.error_banner != "" || st.mic_status == comma_app_state::QuickChatMicStatus::QcMicDenied {
-                  comma_ui::colors().fg_error_primary
-                } else if st.mic_status.is_active() {
-                  comma_ui::colors().fg_brand_primary
-                } else {
-                  comma_ui::colors().text_quaternary
-                }
-              },
-            )
-          })
-
-          let _ = status_row.box(fn(lbl : view::View) -> Unit {
-            let _ = lbl
-            .words(
-              view::Live::By(fn() {
-                let st = model.quick_chat.state.get()
-                quick_chat_status_label(st, model).0
-              }),
-              look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
-            )
-            .ink(view::Live::By(fn() {
-              let st = model.quick_chat.state.get()
-              let (_, is_err) = quick_chat_status_label(st, model)
-              if is_err { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_secondary }
-            }))
-          })
-        })
-
-        // Right: target workspace switcher pill (locked during QcSending so a prepared message cannot be retargeted).
-        let _ = comma_ui::plain_button_node(
-          top,
-          fn() {
-            let st = model.quick_chat.state.get()
-            quick_chat_workspace_label(model, st.workspace_id)
-          },
-          fn() {
-            let st = signals::untracked(fn() { model.quick_chat.state.get() })
-            if st.phase != comma_app_state::QuickChatOverlayPhase::QcSending {
-              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleWorkspacePicker))
-            }
-          },
-          fn(ws_btn : view::View) -> Unit {
-            let _ = ws_btn
-            .row(view::Live::Is(true))
-            .lines_up(view::Live::Is(Some(view::Along::Middle)))
-            .gap(view::Live::Is(4.0))
-            .padding(view::Live::Is((10.0, 4.0, 8.0, 4.0)))
-            .alpha(view::Live::By(fn() {
-              if model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending { 0.55 } else { 1.0 }
-            }))
-            comma_ui::face(
-              ws_btn,
-              fn() { 999.0 },
-              fn() { if comma_ui::is_dark() { 0xFFFFFF14L } else { 0x0F172A0BL } },
-              edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF1FL } else { 0x0F172A14L }) },
-            )
-            let _ = ws_btn.box(fn(wlbl : view::View) -> Unit {
-              let _ = wlbl
-              .words(
-                view::Live::By(fn() {
-                  let st = model.quick_chat.state.get()
-                  quick_chat_workspace_label(model, st.workspace_id)
-                }),
-                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
-              )
-              .ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
-            })
-            let _ = comma_ui::icon_node(ws_btn, comma_icons::outlined_chevron_down_small, 12.0, fn() { comma_ui::colors().text_tertiary })
-          },
-          disabled=fn() { model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending },
-          hover_ground=false,
-        )
-      })
-
-      let told_layer = chat_layer()
-      let qc_layer = fn() { layer_over(card, told_layer) }
-      card.show(fn() { staged_files(model, qc_thread_live()).length() > 0 }, fn(wrap : view::View) -> Unit {
-        wrap.switch_by(qc_thread_live, fn(slot : view::View, thr : String) -> Unit {
-          staged_row(slot, field, model, thr, qc_layer, fn(id : Int) {
-            for x in signals::untracked(fn() { model.snippets_for(thr) }) {
-              if x.id == id {
-                model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveSnippet(id))))
-                let d = signals::untracked(fn() { field.text() })
-                let next = if d == "" { x.text } else { d + "\n\n" + x.text }
-                field.set(next)
-                model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
-                field.focus()
-              }
-            }
-          })
-        })
-      })
-
-      // Center: Auto-fitting TranscriptEditor (20pt -> 15pt on 26px leading, direct typing OR live voice transcript).
-      let _ = card.box(fn(editor_wrap : view::View) -> Unit {
-        let _ = editor_wrap
-        .min_height(view::Live::Is(Some(32.0)))
-        .max_height(view::Live::Is(Some(164.0)))
-        .min_width(view::Live::Is(Some(0.0)))
-        let tf = ui::field(
-          editor_wrap,
-          field,
-          placeholder=msg("quick_chat_listening"),
-          label=msg("settings_quick_chat"),
-          min_lines=1,
-          max_lines=6,
-          enter_sends=true,
-          edited=fn(next : String) {
-            cancel_mod_tap()
-            model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
-          },
-          submitted=fn(_s : String) {
-            submit_quick_chat()
-          },
-          files=fn(fs : Array[(String, Bytes)]) {
-            let thr = qc_thread_now()
-            match composer_files_drop.v {
-              Some(take) => take(thr, fs)
-              None => attach_files(model, fs, true, thread=thr)
-            }
-          },
-          size_by=fn() { quick_chat_font_size(model.quick_chat.state.get().text) },
-          line=26.0,
-          colors_by=fn() {
-            let c = comma_ui::colors()
-            (c.text_primary, c.text_placeholder, c.fg_brand_primary)
-          },
-        )
-        let _ = ui::paths_into(
-          card,
-          field,
-          fn(paths : Array[ui::DroppedPath]) {
-            let thr = qc_thread_now()
-            match composer_path_drop.v {
-              Some(take) => take(thr, paths)
-              None => ()
-            }
-          },
-          takes=fn() { composer_path_drop.v is Some(_) },
-        )
-        let _ = tf
-        .grow(view::Live::Is(1.0))
-        .presses(view::Live::Is(true))
-        .focusable(view::Live::Is(true), keys=0)
-        .cursor(view::Live::Is(Some(view::Cursor::IBeam)))
-        .on_key(fn(k : view::Key) -> Bool {
-          if k.code != 0 {
-            cancel_mod_tap()
-          }
-          if k.code == ui::key_escape && k.mods == 0 {
-            model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
-            true
-          } else {
-            false
-          }
-        })
-        field_view.v = Some(tf)
-      })
-
-      // Bottom row: byte count hint (when near/over cap) + Mic / Close / Send action buttons.
-      let _ = card.box(fn(foot : view::View) -> Unit {
-        let _ = foot
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .lies_along(view::Live::Is(view::Lies::Between))
-        .gap(view::Live::Is(comma_tokens::space_sm))
-
-        // Left: subtle mic toggle button + optional byte cap counter.
-        let _ = foot.box(fn(left : view::View) -> Unit {
-          let _ = left
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(10.0))
-
-          let _ = comma_ui::plain_button_node(
-            left,
-            fn() { msg("ui_ai_add_attachment") },
-            fn() {
-              let thr = qc_thread_now()
-              model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thr, comma_app_state::PickFor::PickAttach)))
-            },
-            fn(add_btn : view::View) -> Unit {
-              let _ = add_btn
-              .width(view::Live::Is(Some(32.0)))
-              .height(view::Live::Is(Some(32.0)))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .lies_along(view::Live::Is(view::Lies::Middle))
-              comma_ui::face(
-                add_btn,
-                fn() { 999.0 },
-                fn() { if comma_ui::is_dark() { 0xFFFFFF12L } else { 0x0F172A0AL } },
-                edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF1FL } else { 0x0F172A14L }) },
-              )
-              let _ = comma_ui::icon_node(add_btn, comma_icons::outlined_plus_small, 15.0, fn() { comma_ui::colors().text_secondary })
-            },
-            hover_ground=false,
-          )
-
-          let active = fn() { model.quick_chat.state.get().mic_status.is_active() }
-          let _ = comma_ui::plain_button_node(
-            left,
-            fn() {
-              if active() {
-                msg("quick_chat_listening")
-              } else {
-                let hint = quick_chat_resume_trigger(model).hint_key
-                if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { msg("settings_quick_chat") }
-              }
-            },
-            fn() {
-              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
-            },
-            fn(mic_btn : view::View) -> Unit {
-              let _ = mic_btn
-              .width(view::Live::Is(Some(32.0)))
-              .height(view::Live::Is(Some(32.0)))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .lies_along(view::Live::Is(view::Lies::Middle))
-              comma_ui::face(
-                mic_btn,
-                fn() { 999.0 },
-                fn() {
-                  if active() {
-                    with_alpha(comma_ui::colors().fg_brand_primary, 0.16)
-                  } else if comma_ui::is_dark() {
-                    0xFFFFFF12L
-                  } else {
-                    0x0F172A0AL
-                  }
-                },
-                edge=fn() {
-                  if active() {
-                    (1.0, with_alpha(comma_ui::colors().fg_brand_primary, 0.45))
-                  } else {
-                    (1.0, if comma_ui::is_dark() { 0xFFFFFF1FL } else { 0x0F172A14L })
-                  }
-                },
-              )
-              mic_btn.switch_by(fn() { if active() { 1 } else { 0 } }, fn(slot : view::View, on : Int) -> Unit {
-                let ic = if on == 1 { comma_icons::filled_microphone } else { comma_icons::filled_microphone_off }
-                let _ = comma_ui::icon_node(slot, ic, 15.0, fn() {
-                  if on == 1 { comma_ui::colors().fg_brand_primary } else { comma_ui::colors().text_secondary }
-                })
-              })
-            },
-            hover_ground=false,
-          )
-
-          // Show byte counter only when approaching or exceeding the 16 KB cap.
-          left.show(fn() {
-            comma_app_state::quick_chat_text_bytes(model.quick_chat.state.get().text) > 12000
-          }, fn(cnt : view::View) -> Unit {
-            let _ = cnt
-            .words(
-              view::Live::By(fn() {
-                let n = comma_app_state::quick_chat_text_bytes(model.quick_chat.state.get().text)
-                "\{n} / \{comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES}"
-              }),
-              look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
-            )
-            .ink(view::Live::By(fn() {
-              let n = comma_app_state::quick_chat_text_bytes(model.quick_chat.state.get().text)
-              if n > comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary }
-            }))
-          })
-        })
-
-        // Right: Close (secondary round 32px) + Send (primary round 32px), matching QuickChatControls.swift.
-        let _ = foot.box(fn(right : view::View) -> Unit {
-          let _ = right
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(10.0))
-
-          let _ = comma_ui::plain_button_node(
-            right,
-            fn() { msg("quick_chat_close") },
-            fn() {
-              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
-            },
-            fn(close_btn : view::View) -> Unit {
-              let _ = close_btn
-              .width(view::Live::Is(Some(32.0)))
-              .height(view::Live::Is(Some(32.0)))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .lies_along(view::Live::Is(view::Lies::Middle))
-              comma_ui::face(
-                close_btn,
-                fn() { 999.0 },
-                fn() { if comma_ui::is_dark() { 0xFFFFFF14L } else { 0x0F172A0CL } },
-                edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF22L } else { 0x0F172A18L }) },
-              )
-              let _ = comma_ui::icon_node(close_btn, comma_icons::outlined_cross_medium, 14.0, fn() { comma_ui::colors().text_secondary })
-            },
-            hover_ground=false,
-          )
-
-          let _ = comma_ui::plain_button_node(
-            right,
-            fn() { msg("quick_chat_send") },
-            fn() {
-              if can_send() {
-                submit_quick_chat()
-              }
-            },
-            fn(send_btn : view::View) -> Unit {
-              let _ = send_btn
-              .width(view::Live::Is(Some(32.0)))
-              .height(view::Live::Is(Some(32.0)))
-              .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .lies_along(view::Live::Is(view::Lies::Middle))
-              .alpha(view::Live::By(fn() { if can_send() { 1.0 } else { 0.42 } }))
-              comma_ui::face(
-                send_btn,
-                fn() { 999.0 },
-                fn() { comma_ui::colors().bg_brand_solid },
-              )
-              let _ = comma_ui::icon_node(send_btn, comma_icons::outlined_arrow_up, 15.0, fn() { 0xFFFFFFFFL })
-            },
-            disabled=fn() { !can_send() },
-            hover_ground=false,
-          )
-        })
-      })
-    })
+    submit_ref.v = quick_chat_words_layer(
+      stage,
+      model,
+      field,
+      field_view,
+      submit_quick_chat,
+      can_send,
+      cancel_mod_tap,
+      rise,
+      fn() {
+        let hint = quick_chat_resume_trigger(model).hint_key
+        if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { "" }
+      },
+      revealing~,
+      on_hit_rects~,
+      left_here=fn() { !left_elsewhere() },
+      scroll~,
+    )
   })
 }
 
 ///|
-/// Self-contained preview scene combining a realistic desktop backdrop, the live NameDrop GPU glow shader,
-/// and the interactive Quick Chat floating panel (used for deterministic 2x Light/Dark offscreen rendering).
-pub fn quick_chat_preview_scene(
-  root : view::View,
+/// What leaves of Quick Chat's words, alone, over all of `parent` (a box the panel's size at its place in the effect's
+/// window): the lines of a send rising with the wave, the words and the hint fading at a close, a failed send's
+/// message, while `here` (the Mac, whose host drew its words in the overlay: the panel and the keyboard go at once,
+/// `QuickChatController.swift` end). It takes no key and no click. `scroll` is the panel's.
+pub fn quick_chat_words_left_node(
+  parent : view::View,
   model : comma_app_state::AppModel,
-  preview_time~ : Double = 1.6,
-  preview_phase~ : String = "present",
+  here : () -> Bool,
+  rise~ : () -> Double = fn() { quick_chat_words_rise(1080.0) },
+  scroll~ : Option[signals::Signal[Double]] = None,
 ) -> Unit {
-  let _ = root.box(fn(bg : view::View) -> Unit {
-    let _ = bg
-    .over(view::Live::Is(true))
-    .gradient(view::Live::By(fn() {
-      Some(if comma_ui::is_dark() {
-        paint_gradient(0x0E131FFFL, 0x1A2438FFL)
-      } else {
-        paint_gradient(0xE8EEF7FFL, 0xCEDAEBFFL)
-      })
-    }))
-    // Subtle mock desktop app window in background so transparency & NameDrop glow read clearly.
-    let _ = bg.box(fn(desk : view::View) -> Unit {
-      let _ = desk
-      .over(view::Live::Is(true), edges=(Some(88.0), Some(48.0), Some(88.0), Some(140.0)))
-      .padding(view::Live::Is((24.0, 20.0, 24.0, 20.0)))
-      .gap(view::Live::Is(12.0))
-      comma_ui::face(
-        desk,
-        fn() { 16.0 },
-        fn() { if comma_ui::is_dark() { 0x161B26D8L } else { 0xFFFFFFD8L } },
-        edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF18L } else { 0x0F172A14L }) },
-      )
-      let _ = desk.box(fn(hdr : view::View) -> Unit {
-        let _ = hdr
-        .words(view::Live::Is("Comma Workspace"), look=comma_ui::words_in(comma_tokens::type_regular, weight=comma_tokens::weight_semibold))
-        .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
-      })
-      let _ = desk.box(fn(sub : view::View) -> Unit {
-        let _ = sub
-        .words(view::Live::Is("Quarterly metrics and release checklist ready for review."), look=comma_ui::words_in(comma_tokens::type_small))
-        .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
-      })
-    })
-    quick_chat_effect_node(bg, model, preview_time=Some(preview_time), preview_phase=Some(preview_phase))
-    quick_chat_panel_node(bg, model, auto_focus=false)
+  let _ = parent.box(fn(stage : view::View) -> Unit {
+    let _ = stage.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = quick_chat_words_layer(
+      stage,
+      model,
+      ui::Field::new(),
+      signals::ref_new(None),
+      fn() { () },
+      fn() { false },
+      fn() { () },
+      rise,
+      fn() { "" },
+      twin=true,
+      left_here=here,
+      scroll~,
+    )
   })
 }
+

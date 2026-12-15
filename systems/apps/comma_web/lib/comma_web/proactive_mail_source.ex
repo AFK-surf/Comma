@@ -92,7 +92,15 @@ defmodule CommaWeb.ProactiveMailSource do
       %{
         "attachments" =>
           files
-          |> Enum.map(&{&1["filename"], &1["mimeType"], get_in(&1, ["body", "size"]), &1["body"]})
+          |> Enum.map(fn part ->
+            size =
+              case part["body"] do
+                %{"size" => s} -> s
+                _ -> nil
+              end
+
+            {part["filename"], part["mimeType"], size, part["body"]}
+          end)
           |> CommaWeb.ProactiveMailAttachments.read(read),
         "attachments_read" => true
       }
@@ -140,7 +148,8 @@ defmodule CommaWeb.ProactiveMailSource do
          "mailbox" => email,
          "url" =>
            "https://mail.google.com/mail/?authuser=" <>
-             URI.encode_www_form(email) <> "#inbox/" <> message["id"],
+             URI.encode_www_form(email) <>
+             "#" <> message_folder(message["labelIds"]) <> "/" <> message["id"],
          "messages" => kept,
          "thread_complete" => thread_complete,
          "attachments_read" => false
@@ -150,6 +159,17 @@ defmodule CommaWeb.ProactiveMailSource do
       _ -> {:error, :mail_thread_incomplete_or_too_large}
     end
   end
+
+  defp message_folder(labels) when is_list(labels) do
+    cond do
+      "SPAM" in labels -> "spam"
+      "INBOX" in labels -> "inbox"
+      "SENT" in labels -> "sent"
+      true -> "all"
+    end
+  end
+
+  defp message_folder(_labels), do: "all"
 
   defp select_messages(messages, _target_id) when length(messages) <= @max_messages,
     do: {messages, false}
@@ -310,29 +330,35 @@ defmodule CommaWeb.ProactiveMailSource do
 
   defp decode_body_parts(selected) do
     Enum.reduce_while(selected, {:ok, []}, fn part, {:ok, bodies} ->
-      encoded = get_in(part, ["body", "data"])
-      size = get_in(part, ["body", "size"])
+      case Map.get(part, "body") do
+        body when is_map(body) or is_nil(body) ->
+          encoded = if is_map(body), do: body["data"]
+          size = if is_map(body), do: body["size"]
 
-      cond do
-        encoded in [nil, ""] and size in [nil, 0] ->
-          {:cont, {:ok, bodies}}
-
-        is_binary(encoded) ->
-          case Base.url_decode64(encoded, padding: false) do
-            {:ok, ""} when size in [nil, 0] ->
+          cond do
+            encoded in [nil, ""] and size in [nil, 0] ->
               {:cont, {:ok, bodies}}
 
-            {:ok, data} when data != "" ->
-              if String.valid?(data),
-                do: {:cont, {:ok, [{part["mimeType"], data} | bodies]}},
-                else: {:halt, {:error, :mail_body_encoding_unavailable}}
+            is_binary(encoded) ->
+              case Base.url_decode64(encoded, padding: false) do
+                {:ok, ""} when size in [nil, 0] ->
+                  {:cont, {:ok, bodies}}
 
-            _ ->
+                {:ok, data} when data != "" ->
+                  if String.valid?(data),
+                    do: {:cont, {:ok, [{part["mimeType"], data} | bodies]}},
+                    else: {:halt, {:error, :mail_body_encoding_unavailable}}
+
+                _ ->
+                  {:halt, {:error, :mail_body_unavailable_or_too_large}}
+              end
+
+            true ->
               {:halt, {:error, :mail_body_unavailable_or_too_large}}
           end
 
-        true ->
-          {:halt, {:error, :mail_body_unavailable_or_too_large}}
+        _ ->
+          {:halt, {:error, :invalid_mail_mime}}
       end
     end)
     |> case do

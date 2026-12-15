@@ -1,51 +1,16 @@
-import { closeElectronTestApp } from "./close-electron-test-app";
 import { expect } from "../../../e2e/helpers/native-expect";
 import { type Locator, type Page } from "@playwright/test";
-import { electron, test } from "./electron-test";
+import { test } from "./electron-test";
 import {
   setElectronNativeTheme,
   setElectronWindowContentSize,
   setElectronWindowFullScreen,
 } from "./electron-operations";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { findElectronWindowByNativeRole as findWindowByNativeRole } from "../src/test-support/electron-native-window";
-import { findElectronWindowByRole } from "../src/test-support/electron-window";
-import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
 import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture";
 import { startChatSmokeStub } from "../../../e2e/p0/chat-stub";
 import { waitForImageDimensions } from "./e2e-wait-helpers";
 
-const electronAppDir = resolve(process.cwd(), "apps/electron");
-const electronMain = resolve(electronAppDir, ".vite/build/main.js");
-const SHELL_E2E_TOKEN = "comma_sess_shell_e2e";
 const SHELL_E2E_EMAIL = "shell-e2e@example.com";
-
-interface ElectronTestEnvOptions {
-  apiBaseUrl?: string;
-  signedIn?: boolean;
-}
-
-function electronTestEnv({ apiBaseUrl, signedIn = true }: ElectronTestEnvOptions = {}) {
-  const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...env } = process.env;
-  return {
-    ...env,
-    NODE_ENV: "test",
-    // Seed the session through the main-owned SecureStore (the kernel's bearer
-    // authority), not renderer localStorage — the renderer never holds the raw
-    // token. The hook only seeds when BOTH a base URL and token are present; the
-    // Main verifies the seeded credential against this fixture before exposing
-    // the signed-in projection to any renderer.
-    COMMA_API_BASE_URL: apiBaseUrl ?? shellSessionStub.baseUrl,
-    ...(signedIn
-      ? {
-          COMMA_ELECTRON_STARTUP_SESSION_TOKEN: SHELL_E2E_TOKEN,
-          COMMA_ELECTRON_STARTUP_SESSION_EMAIL: SHELL_E2E_EMAIL,
-        }
-      : {}),
-  };
-}
 
 async function expectWindowDragRegions(page: Page) {
   // The window bar starts at the frame's top edge — no shell margin above it —
@@ -567,10 +532,6 @@ async function waitForPaintFrames(page: Page, frameCount = 2) {
   );
 }
 
-// Isolate userData so the seeded SecureStore session never touches the
-// developer's real profile. On hooks so the tmp dir is removed even if launch
-// throws before the test body's try/finally runs.
-let userDataDir: string;
 let shellSessionStub: Awaited<ReturnType<typeof startSessionProjectionStub>>;
 
 test.beforeAll(async () => {
@@ -587,12 +548,6 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await shellSessionStub.close();
-});
-
-test.beforeEach(async () => {
-  userDataDir = await mkdtemp(join(tmpdir(), "comma-shell-e2e-"));
-  // Every stub here signs the shell account in.
-  recordElectronOnboardingCompleted(userDataDir, [shellSessionStub.userId]);
 });
 
 test(
@@ -699,20 +654,12 @@ test(
   }
 );
 
-test.afterEach(async () => {
-  await rm(userDataDir, { recursive: true, force: true });
-});
-
-test("electron Appearance lists installed font families", { tag: "@mac" }, async () => {
-  const app = await electron.launch({
-    args: [electronMain, `--user-data-dir=${userDataDir}`],
-    cwd: electronAppDir,
-    env: electronTestEnv(),
-  });
-
-  try {
-    const appWindow = await findWindowByNativeRole(app, "main-window");
-    await appWindow.waitForLoadState("domcontentloaded");
+test(
+  "electron Appearance lists installed font families",
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron: { mainWindow: appWindow, signIn, useApi } }) => {
+    useApi(shellSessionStub.server);
+    await signIn({ email: SHELL_E2E_EMAIL, userId: shellSessionStub.userId });
     await appWindow.evaluate(() => {
       window.location.hash = "#/settings?category=appearance";
     });
@@ -727,10 +674,8 @@ test("electron Appearance lists installed font families", { tag: "@mac" }, async
     await expect(options.nth(1)).toBeAttached();
     expect(await options.count()).toBeGreaterThan(1);
     expect((await options.nth(1).textContent()) ?? "").not.toBe("");
-  } finally {
-    await closeElectronTestApp(app);
   }
-});
+);
 
 test(
   "electron shell exposes the isolated bridge and native surfaces",
@@ -1015,79 +960,66 @@ test(
 
 test(
   "electron window bar gives the traffic-light slot back in full screen",
-  { tag: "@mac" },
-  async () => {
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron: { app, mainWindow: appWindow, signIn, useApi } }) => {
     test.skip(process.platform !== "darwin", "Only macOS paints traffic lights.");
-    const app = await electron.launch({
-      args: [electronMain, `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: electronTestEnv(),
-    });
-
-    try {
-      const appWindow = await findElectronWindowByRole(app, "complementary", {
-        name: "App sidebar",
-      });
-      await appWindow.waitForLoadState("domcontentloaded");
-      const bar = appWindow.getByTestId("comma-window-bar");
-      const slot = appWindow.getByTestId("comma-native-window-controls");
-      const readBackInset = () =>
-        bar.evaluate((element) => {
-          const back = element.querySelector('button[aria-label="Back"]')!;
-          return Math.round(
-            back.getBoundingClientRect().left - element.getBoundingClientRect().left
-          );
-        });
-      const setFullScreen = (fullScreen: boolean) =>
-        setElectronWindowFullScreen(app, appWindow, fullScreen);
-
-      await expect(slot).toHaveCount(1);
-      const windowedInset = await readBackInset();
-      expect(windowedInset).toBeGreaterThan(64);
-
-      const waitForBackInset = (expected: number) =>
-        bar.evaluate(
-          (element, target) =>
-            new Promise<number>((done) => {
-              const read = () => {
-                const back = element.querySelector('button[aria-label="Back"]');
-                if (!back) return -1;
-                return Math.round(
-                  back.getBoundingClientRect().left -
-                    element.getBoundingClientRect().left
-                );
-              };
-              const check = () => {
-                const inset = read();
-                if (inset !== target) return;
-                resizeObserver.disconnect();
-                mutationObserver.disconnect();
-                done(inset);
-              };
-              const resizeObserver = new ResizeObserver(check);
-              resizeObserver.observe(element);
-              const mutationObserver = new MutationObserver(check);
-              mutationObserver.observe(element, {
-                attributes: true,
-                childList: true,
-                subtree: true,
-              });
-              check();
-            }),
-          expected
+    useApi(shellSessionStub.server);
+    await signIn({ email: SHELL_E2E_EMAIL, userId: shellSessionStub.userId });
+    const bar = appWindow.getByTestId("comma-window-bar");
+    const slot = appWindow.getByTestId("comma-native-window-controls");
+    const readBackInset = () =>
+      bar.evaluate((element) => {
+        const back = element.querySelector('button[aria-label="Back"]')!;
+        return Math.round(
+          back.getBoundingClientRect().left - element.getBoundingClientRect().left
         );
-      // macOS hides the lights in full screen, so history takes their place at
-      // the trailing flank's inset; leaving restores the slot.
-      await setFullScreen(true);
-      await expect(slot).toHaveCount(0);
-      expect(await waitForBackInset(12)).toBe(12);
+      });
+    const setFullScreen = (fullScreen: boolean) =>
+      setElectronWindowFullScreen(app, appWindow, fullScreen);
 
-      await setFullScreen(false);
-      await expect(slot).toHaveCount(1);
-      expect(await waitForBackInset(windowedInset)).toBe(windowedInset);
-    } finally {
-      await closeElectronTestApp(app);
-    }
+    await expect(slot).toHaveCount(1);
+    const windowedInset = await readBackInset();
+    expect(windowedInset).toBeGreaterThan(64);
+
+    const waitForBackInset = (expected: number) =>
+      bar.evaluate(
+        (element, target) =>
+          new Promise<number>((done) => {
+            const read = () => {
+              const back = element.querySelector('button[aria-label="Back"]');
+              if (!back) return -1;
+              return Math.round(
+                back.getBoundingClientRect().left - element.getBoundingClientRect().left
+              );
+            };
+            const check = () => {
+              const inset = read();
+              if (inset !== target) return;
+              resizeObserver.disconnect();
+              mutationObserver.disconnect();
+              done(inset);
+            };
+            const resizeObserver = new ResizeObserver(check);
+            resizeObserver.observe(element);
+            const mutationObserver = new MutationObserver(check);
+            mutationObserver.observe(element, {
+              attributes: true,
+              childList: true,
+              subtree: true,
+            });
+            check();
+          }),
+        expected
+      );
+    // macOS hides the lights in full screen, so history takes their place at
+    // the trailing flank's inset; leaving restores the slot.
+    await setFullScreen(true);
+    await expect(slot).toHaveCount(0);
+    expect(await waitForBackInset(12)).toBe(12);
+
+    await setFullScreen(false);
+    await expect(slot).toHaveCount(1);
+    expect(await waitForBackInset(windowedInset)).toBe(windowedInset);
   }
 );
 

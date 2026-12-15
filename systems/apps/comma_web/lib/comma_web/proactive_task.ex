@@ -99,10 +99,6 @@ defmodule CommaWeb.ProactiveTask do
         {:snooze, max(div(quiet_until_ms - now_ms, 1000) + 2, 60)}
       else
         case apply_status(ctx, home, owner, task) do
-          {:error, reason}
-          when reason in [:proactive_budget_exhausted, :proactive_notification_budget_exhausted] ->
-            {:snooze, 15 * 60}
-
           {:error, :mail_operation_pending} ->
             {:snooze, 30}
 

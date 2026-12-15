@@ -85,7 +85,8 @@ pub enum DeskEv {
   // (whether it answered, its result's JSON or why not)
   Answered(Bool, String)
   // (workspace_id, local device_id ("" if none found on disk))
-  LocalDevice(String, String)
+  // (workspace, id, whether a file of that workspace's own said it: a legacy shared file proves no workspace)
+  LocalDevice(String, String, Bool)
   // (status, effective_on, failed): async SleepGuard result from desk worker
   SleepGuardState(String, Bool, Bool)
   // (active_key_or_empty, ok): real worker result of AirDropStart / AirDropStop
@@ -167,6 +168,17 @@ pub fn sleep_guard_step(cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_guard~ : S
 ///|
 /// The desk worker's step (its own thread, with a `World`). What it says is codes and what programs printed, never the
 /// app's words: those read the render thread's signals (`comma_app::locale`), so `DeskHost::heard` makes them there.
+fn host_darwin_major(w : World, os : DesktopOs) -> Option[Int] {
+  if os == DesktopOs::MacOS {
+    match proc_exec_capture(w, ["/usr/bin/uname", "-r"]) {
+      Ok(out) => darwin_major_of(out)
+      Err(_) => None
+    }
+  } else {
+    None
+  }
+}
+
 pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
   desk_step_with(w, cmd, emit)
 }
@@ -255,14 +267,7 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
     }
     DeskCmd::Probe(resources, arch, path, dir, inherit) => {
       let os = desktop_os()
-      let darwin_major = if os == DesktopOs::MacOS {
-        match proc_exec_capture(w, ["/usr/bin/uname", "-r"]) {
-          Ok(out) => darwin_major_of(out)
-          Err(_) => None
-        }
-      } else {
-        None
-      }
+      let darwin_major = host_darwin_major(w, os)
       let states : Array[json::Json] = []
       let mut synch = ""
       for h in all_helpers() {
@@ -325,8 +330,8 @@ pub fn desk_step_with(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit, sleep_g
       }
     }
     DeskCmd::ReadLocalDevice(dirs, ws) => {
-      let id = read_local_device_id(w, dirs.to_array(), ws)
-      emit(DeskEv::LocalDevice(ws, id))
+      let (id, own) = read_local_device_id_scoped(w, dirs.to_array(), ws)
+      emit(DeskEv::LocalDevice(ws, id, own))
     }
     DeskCmd::AppBundle(path) => {
       // (readAppBundleInfo, proactivity/index.ts: `plutil -extract <key> raw` of its Info.plist)
@@ -443,6 +448,13 @@ pub fn electron_user_data_dirs(w : World, channel : comma_protocol::CommaChannel
 /// `<ud>/station/instances/<dir>.json.status.json` and this app's `<ud>/station/connector/instances/<dir>.json.status.json`,
 /// then legacy `connector.json.status.json` / `static.json.status.json`.
 pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : String, read_file : (String) -> Option[String], sep~ : String = "/") -> String {
+  read_local_device_id_scoped_with(user_data_dirs, workspace_id, read_file, sep~).0
+}
+
+///|
+/// `read_local_device_id_with`, and whether the id came from a file of `workspace_id`'s own (false: a legacy file
+/// shared by every workspace, or none).
+pub fn read_local_device_id_scoped_with(user_data_dirs : Array[String], workspace_id : String, read_file : (String) -> Option[String], sep~ : String = "/") -> (String, Bool) {
   let try_file = fn(path : String) -> String {
     match read_file(path) {
       Some(text) => parse_connector_device_id(text)
@@ -454,38 +466,42 @@ pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : 
     for ud in user_data_dirs {
       let id = try_file(ud + sep + "connectors" + sep + dir_name + sep + "device.json")
       if id != "" {
-        return id
+        return (id, true)
       }
       let st = try_file(ud + sep + "station" + sep + "instances" + sep + dir_name + ".json.status.json")
       if st != "" {
-        return st
+        return (st, true)
       }
       // (this app's own connector's status: connector_runtime.pion `connector_instance_status_path` under
       // `<data>/station`)
       let own = try_file(ud + sep + "station" + sep + "connector" + sep + "instances" + sep + dir_name + ".json.status.json")
       if own != "" {
-        return own
+        return (own, true)
       }
     }
   }
   for ud in user_data_dirs {
     let legacy = try_file(ud + sep + "connector.json.status.json")
     if legacy != "" {
-      return legacy
+      return (legacy, false)
     }
     let st = try_file(ud + sep + "station" + sep + "instances" + sep + "static.json.status.json")
     if st != "" {
-      return st
+      return (st, false)
     }
   }
-  ""
+  ("", false)
 }
 
 ///|
 /// Read this computer's device id for `workspace_id` from Electron/Pion connector files on disk ("" if absent).
 pub fn read_local_device_id(w : World, user_data_dirs : Array[String], workspace_id : String) -> String {
+  read_local_device_id_scoped(w, user_data_dirs, workspace_id).0
+}
+
+fn read_local_device_id_scoped(w : World, user_data_dirs : Array[String], workspace_id : String) -> (String, Bool) {
   let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
-  read_local_device_id_with(user_data_dirs, workspace_id, fn(path : String) {
+  read_local_device_id_scoped_with(user_data_dirs, workspace_id, fn(path : String) {
     if !fs_exists(w, path) {
       return None
     }
@@ -899,9 +915,9 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
         }
       }
     }
-    DeskEv::LocalDevice(ws, id) =>
+    DeskEv::LocalDevice(ws, id, own) =>
       if ws == self.local_ws_seen {
-        self.bridge.set_local_device(id)
+        self.bridge.set_local_device_in(ws, id, own)
       }
     DeskEv::SleepGuardState(status, effective_on, failed) => {
       self.publish_sleep_guard_status(status)

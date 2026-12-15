@@ -33,6 +33,7 @@
 		0BAA520FE796BD6A94D0CBB0 /* TaskActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 535D78BF2EDA34ECD2C62543 /* TaskActivityAttributes.swift */; };
 		0C1626476E577CC57375483E /* FilterOptionRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CA9682FAAB709DAE11F5F77 /* FilterOptionRow.swift */; };
 		0C1A23009D40C72ACAE64445 /* ringback.wav in Resources */ = {isa = PBXBuildFile; fileRef = 579DAFC23C165D0BC3E33C05 /* ringback.wav */; };
+		0CB0605443DE36B081FED204 /* QuickControlComputerIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7A87E3F569DEB70DCA8DA3B /* QuickControlComputerIntent.swift */; };
 		0CD14B6756F3965A055F6C69 /* WatchPairingBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F67F8AA2C44B0A691A970D46 /* WatchPairingBridge.swift */; };
 		0DB873E93FF53B55387A673C /* SettingsAccountRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDC236D10B1574A9FA981365 /* SettingsAccountRow.swift */; };
 		0DE958A1581F56804D62BF28 /* AgentRequestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA7A232E314E4A6F47E08A24 /* AgentRequestTests.swift */; };
@@ -88,6 +89,7 @@
 		2A52D6009155E8F0027009F5 /* engine.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C9D5E91707E3A33C8959A314 /* engine.cpp */; };
 		2AA0ED7697016AC8D20B2CE0 /* TaskFilterSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 146178C4ABB2061BC2A696BE /* TaskFilterSheet.swift */; };
 		2AE1F450E7A4B1C25B4C6B9D /* SettingsPopGesturePolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3211B5D491A7B2DE02505392 /* SettingsPopGesturePolicy.swift */; };
+		2B0809EB29E1074228D4911C /* CallCardStashHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A208C3F6CC85E6C3BD4873F5 /* CallCardStashHost.swift */; };
 		2B627C6008EA2104FF6F37B2 /* TaskDockViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EF8EC51ADAE20F9439242CD /* TaskDockViewController.swift */; };
 		2B644A51B3C8ADF6C8A3213A /* ShellTabBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E27B0E93400445463C7AB918 /* ShellTabBarController.swift */; };
 		2C3206EE7BFB30D440081BED /* CommaStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A577F3D1CE67126B13476F60 /* CommaStoreTests.swift */; };
@@ -896,6 +898,7 @@
 		A0A111DA4C60FD70F92CC541 /* DuoStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuoStageView.swift; sourceTree = "<group>"; };
 		A18CBAC48F95FC408D366319 /* CommaTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommaTheme.swift; sourceTree = "<group>"; };
 		A1A4660F6829079C89FB8447 /* EmptyState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmptyState.swift; sourceTree = "<group>"; };
+		A208C3F6CC85E6C3BD4873F5 /* CallCardStashHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallCardStashHost.swift; sourceTree = "<group>"; };
 		A33658B7E93BC49F634E037B /* CallActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallActivity.swift; sourceTree = "<group>"; };
 		A3AD92E5AB5B2EB75EDD7F4B /* LiveStatusActivityCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveStatusActivityCoordinator.swift; sourceTree = "<group>"; };
 		A40BEEEC919A1AD3B5D8B998 /* TriggerMenuPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TriggerMenuPanel.swift; sourceTree = "<group>"; };
@@ -991,6 +994,7 @@
 		D59E2C338B8051CB8DA34760 /* AvatarCropView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AvatarCropView.swift; sourceTree = "<group>"; };
 		D5DE40699127215B3BEEE644 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		D69295E3257A8EBC09977B5A /* CommaTaskLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CommaTaskLiveActivity.swift; sourceTree = "<group>"; };
+		D7A87E3F569DEB70DCA8DA3B /* QuickControlComputerIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickControlComputerIntent.swift; sourceTree = "<group>"; };
 		D7B1D6073F215A123B447185 /* PhoneChannels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneChannels.swift; sourceTree = "<group>"; };
 		D7D9F9CBA9D8F51F69703B5B /* MiniAppRunView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MiniAppRunView.swift; sourceTree = "<group>"; };
 		D8C3A4327AA00EA17649C53C /* TaskDetailsCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskDetailsCard.swift; sourceTree = "<group>"; };
@@ -1116,10 +1120,12 @@
 			isa = PBXGroup;
 			children = (
 				E1D891A4EDBD198AACCEBB29 /* CallAudio.swift */,
+				A208C3F6CC85E6C3BD4873F5 /* CallCardStashHost.swift */,
 				1D07BA7E7FA71EDA830D5FE9 /* CallController.swift */,
 				023AC631CA48907FB0828919 /* CallSurface.swift */,
 				A6DF0A19E4F2B792BDC4E9FF /* CallView.swift */,
 				27D307543DD222BA34A6858E /* CoreVoiceCredentials.swift */,
+				D7A87E3F569DEB70DCA8DA3B /* QuickControlComputerIntent.swift */,
 			);
 			path = Call;
 			sourceTree = "<group>";
@@ -2635,6 +2641,7 @@
 				D33B9E5A142E210E2CB0E279 /* AvatarImage.swift in Sources */,
 				48C030F4BB46D325ED32B0E4 /* CallActivity.swift in Sources */,
 				D3DCFA3AEDE0594775A5E541 /* CallAudio.swift in Sources */,
+				2B0809EB29E1074228D4911C /* CallCardStashHost.swift in Sources */,
 				2EC17C9859DABA2FC3B97B78 /* CallController.swift in Sources */,
 				7F42720B747DC3BE476F2285 /* CallSurface.swift in Sources */,
 				97BA252ADF0DC952A6F2750A /* CallView.swift in Sources */,
@@ -2814,6 +2821,7 @@
 				B7FA797FC9185791764C2919 /* ProfileView.swift in Sources */,
 				EB88F70B8F05CBC4923D600F /* ProviderLogo.swift in Sources */,
 				F66481FD728B964308688090 /* QuestionCard.swift in Sources */,
+				0CB0605443DE36B081FED204 /* QuickControlComputerIntent.swift in Sources */,
 				4813F4C485896F1273406949 /* ReplyConnectors.swift in Sources */,
 				8F0799085EEE21B1B55F9960 /* ReplySwipe.swift in Sources */,
 				64C50D2F40D58793ED396D2B /* ReplyThreadLayer.swift in Sources */,

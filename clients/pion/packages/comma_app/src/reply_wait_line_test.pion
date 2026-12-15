@@ -28,7 +28,7 @@ fn rwl_shines(t : ui::Tester, words : String) -> Bool {
 }
 
 fn rwl_reply(m : comma_app_state::AppModel, thread : String, reply : comma_app_state::ReplyWait) -> Unit {
-  cas_live(m, [comma_app_state::ChatLive::{ thread, status: None, activity: None, older: false, reply }])
+  cas_live(m, [comma_app_state::ChatLive::{ thread, status: None, activity: None, older: false, older_cursor: "", reply }])
 }
 
 fn rwl_said(id : String, words : String, from~ : String = "") -> comma_app_state::Message {

@@ -22,7 +22,6 @@ import {
 } from "@comma/ui/components/settings-panel";
 import { useCallback, useInsertionEffect, useRef, useState } from "react";
 import {
-  mutedAppsByReturn,
   withDocFolder,
   withExcludedApp,
   withoutExcludedApp,
@@ -54,8 +53,6 @@ export interface ProactivitySettingsCategoryParams {
   onPickDocFolder?: () => Promise<{ path: string } | null>;
   /** Opens the macOS app picker: the chosen app, or null when cancelled. Without it there is no Add app. */
   onPickApp?: () => Promise<{ bundleId: string; appName: string } | null>;
-  /** Ends an app's mute now. Without it, a muted app waits out its mute. */
-  onUnmuteApp?: (bundleId: string) => void | Promise<void>;
   /** Asks macOS for Accessibility, as Comma Computer Use does. */
   onRequestAccessibility?: () => void;
   /**
@@ -423,44 +420,6 @@ export function useProactivitySettingsCategory(
       ]
     : [];
 
-  const muted = unique(mutedAppsByReturn(runtime), (app) => app.bundleId);
-  const mutedSection: SettingsPanelSection[] = muted.length
-    ? [
-        {
-          id: "proactivity.muted-apps",
-          title: m.settings_proactivity_muted_apps(),
-          description: m.settings_proactivity_muted_apps_rule(),
-          items: muted.map(
-            (app): SettingsPanelItem => ({
-              id: `proactivity.muted-apps.${app.bundleId}`,
-              title: app.appName,
-              description: m.settings_proactivity_muted_until({
-                date: formatDate(app.mutedUntilMs, locale, {
-                  month: "short",
-                  day: "numeric",
-                }),
-              }),
-              density: "compact",
-              ...(params.onUnmuteApp
-                ? {
-                    control: {
-                      type: "button",
-                      tone: "quiet",
-                      label: m.settings_proactivity_unmute(),
-                      ariaLabel: m.settings_proactivity_unmute_named({
-                        name: app.appName,
-                      }),
-                      disabled: locked,
-                      onPress: () => void latest.current.onUnmuteApp?.(app.bundleId),
-                    },
-                  }
-                : {}),
-            })
-          ),
-        },
-      ]
-    : [];
-
   // Default tool and working folder for Tasks run on this Mac. Individual tool switches
   // live under Settings → Devices → This Mac (`DeviceLocalCliSection`).
   const localCli = params.localCli;
@@ -676,7 +635,6 @@ export function useProactivitySettingsCategory(
       ...(supported ? [docFolders] : []),
       appsSection,
       ...windowsSection,
-      ...mutedSection,
     ].map((section) => ({
       ...section,
       items: section.items.map((item) => ({ ...item, wholeDescription: true })),

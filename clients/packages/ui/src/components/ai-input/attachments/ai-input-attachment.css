@@ -41,12 +41,6 @@
     scale var(--button-press-current-duration) var(--button-press-easing);
 }
 
-.comma-ai-input-attachment-close[data-pressed] {
-  --button-press-current-duration: var(--button-press-in-duration);
-
-  scale: var(--motion-scale-action-pressed);
-}
-
 :root[data-comma-reduced-motion="true"] .comma-ai-input-attachment-close {
   scale: 1 !important;
   transition: none !important;

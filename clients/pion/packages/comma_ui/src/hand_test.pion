@@ -1,0 +1,122 @@
+// A press target's hand (`Hand`) and a Button's held ground: under the pointer and held they answer by their ground,
+// their ink and their face sinking, at once with motion reduced, and their size never changes (`#7739`: no press scale).
+
+import "comma_tokens"
+import "signals"
+import "ui"
+import "view"
+
+// (the ground drawn over exactly `r`)
+fn hand_ground(t : ui::Tester, r : (Double, Double, Double, Double)) -> Int64 {
+  let (x, y, w, h) = r
+  let mut g = 0L
+  for d in t.drawn() {
+    if (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.ground != 0L {
+      g = d.ground
+    }
+  }
+  g
+}
+
+// (the ink of the words `w`)
+fn hand_ink(t : ui::Tester, w : String) -> Int64 {
+  let mut k = 0L
+  for d in t.drawn() {
+    if d.words == w {
+      k = d.ink
+    }
+  }
+  k
+}
+
+test "hand: a face of its own lit under the pointer, deeper and sunk while held, at rest after; never scaled (light, dark, reduced motion)" {
+  for dark in [false, true] {
+    for reduced in [false, true] {
+      let pressed = ui::ref_new(0)
+      let seen : signals::Ref[Option[Hand]] = signals::ref_new(None)
+      let t = case(fn(p : view::View) {
+        let _ = plain_button_node(p, fn() { "Pill" }, fn() { pressed.v = pressed.v + 1 }, fn(b : view::View) {
+          let hd = hand(b)
+          seen.v = Some(hd)
+          let _ = b.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+          face(b, fn() { comma_tokens::radius_full }, fn() { hd.neutral(colors().bg_primary) }, edge=fn() { (comma_tokens::border_width_default, colors().border_primary) }, insets=fn() { hd.sink() })
+          let _ = text_node(b, fn() { "Words" }, role=comma_tokens::type_small, one_line=true, ink=fn() { let c = colors(); hd.ink(c.text_secondary, c.text_primary) })
+        })
+      }, dark~)
+      t.set_reduce_motion(reduced)
+      let hd = match seen.v {
+        Some(h) => h
+        None => panic()
+      }
+      let say = "dark=\{dark} reduced=\{reduced}"
+      let c = colors()
+      let r = rect_of(t, view::Role::Button, "Pill")
+      let (x, y, w, h) = r
+      debug_assert(hand_ground(t, r) == c.bg_primary, "\{say}: at rest its own ground")
+      debug_assert(hand_ink(t, "Words") == c.text_secondary, "\{say}: at rest text-secondary")
+      debug_assert(hd.sink().length() == 0, "\{say}: at rest not sunk")
+      t.move_to(x + w / 2.0, y + h / 2.0)
+      t.run_shown(400.0)
+      debug_assert(hand_ground(t, r) == c.bg_secondary, "\{say}: lit bg-secondary")
+      debug_assert(hand_ink(t, "Words") == c.text_primary, "\{say}: lit text-primary")
+      debug_assert(hd.sink().length() == 0, "\{say}: lit, not sunk")
+      t.press_at(x + w / 2.0, y + h / 2.0)
+      t.run_shown(if reduced { 16.0 } else { 400.0 })
+      debug_assert(hand_ground(t, r) == c.bg_tertiary, "\{say}: held bg-tertiary")
+      debug_assert(hd.sink().length() > 0, "\{say}: held, sunk")
+      debug_assert(rect_of(t, view::Role::Button, "Pill") == r, "\{say}: held, never scaled")
+      t.release(x + w / 2.0, y + h / 2.0)
+      debug_assert(pressed.v == 1, "\{say}: pressed once")
+      t.move_to(1.0, 1.0)
+      t.run_shown(400.0)
+      debug_assert(hand_ground(t, r) == c.bg_primary && hand_ink(t, "Words") == c.text_secondary && hd.sink().length() == 0, "\{say}: at rest after")
+      t.dispose()
+    }
+  }
+  set_dark(None)
+}
+
+test "hand: off, it neither lights nor sinks" {
+  let off = signals::signal(true)
+  let seen : signals::Ref[Option[Hand]] = signals::ref_new(None)
+  let t = case(fn(p : view::View) {
+    let _ = plain_button_node(p, fn() { "Off" }, fn() { () }, fn(b : view::View) {
+      let hd = hand(b, on=fn() { !off.get() })
+      seen.v = Some(hd)
+      let _ = b.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm)))
+      face(b, fn() { comma_tokens::radius_full }, fn() { hd.neutral(colors().bg_primary) }, insets=fn() { hd.sink() })
+      let _ = text_node(b, fn() { "Off" }, role=comma_tokens::type_small, one_line=true, ink=fn() { colors().text_secondary })
+    })
+  })
+  let hd = match seen.v {
+    Some(h) => h
+    None => panic()
+  }
+  let r = rect_of(t, view::Role::Button, "Off")
+  let (x, y, w, h) = r
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.press_at(x + w / 2.0, y + h / 2.0)
+  t.run_shown(400.0)
+  debug_assert(hand_ground(t, r) == colors().bg_primary && hd.sink().length() == 0, "off: at rest under a held pointer")
+  t.release(x + w / 2.0, y + h / 2.0)
+  t.dispose()
+}
+
+test "button: a caller's held ground while pressed, its hover ground under the pointer, never scaled" {
+  let t = case(fn(p : view::View) {
+    let _ = button_node(p, fn() { "Record" }, fn() { () }, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, hover_ground=fn() { colors().bg_secondary_hover }, held_ground=fn() { colors().bg_quaternary })
+  })
+  let r = rect_of(t, view::Role::Button, "Record")
+  let (x, y, w, h) = r
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(400.0)
+  debug_assert(hand_ground(t, r) == colors().bg_secondary_hover, "hovered: its hover ground")
+  t.press_at(x + w / 2.0, y + h / 2.0)
+  t.run_shown(400.0)
+  debug_assert(hand_ground(t, r) == colors().bg_quaternary, "held: its held ground")
+  debug_assert(rect_of(t, view::Role::Button, "Record") == r, "held, never scaled")
+  t.release(x + w / 2.0, y + h / 2.0)
+  t.run_shown(400.0)
+  debug_assert(hand_ground(t, r) == colors().bg_secondary_hover, "released under the pointer: its hover ground again")
+  t.dispose()
+}

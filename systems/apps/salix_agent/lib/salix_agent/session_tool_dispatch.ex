@@ -110,7 +110,6 @@ defmodule SalixAgent.SessionToolDispatch do
       blocked ->
         blocked
     end)
-    |> authorize_triage(ctx)
     |> authorize_organization(ctx)
     |> Enum.map(fn
       {:execute, call} = decision ->
@@ -155,35 +154,15 @@ defmodule SalixAgent.SessionToolDispatch do
     end
   end
 
-  defp authorize_triage(decisions, ctx) do
-    if ctx[:triage_scopes] not in [nil, []] or
-         get_in(SalixStore.ActingPerson.origin(ctx) || %{}, ["triage_investigation"]) do
-      module = SystemsRuntime.get_env(:salix_agent, :triage_investigation_authority_mod)
-
-      Enum.map(decisions, fn
-        {:execute, call} ->
-          if module && module.authorize_call(call, ctx) == :ok do
-            {:execute, call}
-          else
-            {:blocked,
-             Map.put(
-               recommendation_policy_result(call),
-               :content,
-               "This Triage assignment permits research and completion in its assigned Task only. Its current authority could not authorize this call."
-             )}
-          end
-
-        blocked ->
-          blocked
-      end)
-    else
-      decisions
-    end
-  end
-
   defp authorize_organization(decisions, ctx) do
-    if ctx[:organization_scopes] not in [nil, []] or
-         get_in(SalixStore.ActingPerson.origin(ctx) || %{}, ["meeting_preparation"]) do
+    scopes =
+      [
+        get_in(SalixStore.ActingPerson.origin(ctx) || %{}, ["meeting_preparation"])
+        | List.wrap(ctx[:organization_scopes])
+      ]
+      |> Enum.reject(&(is_nil(&1) or match?(%{"role" => "router"}, &1)))
+
+    if scopes != [] do
       module = SystemsRuntime.get_env(:salix_agent, :meeting_preparation_mod)
 
       Enum.map(decisions, fn

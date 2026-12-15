@@ -1,6 +1,8 @@
 defmodule CommaWeb.RecommendationGoogleMemberSource do
   @moduledoc false
 
+  require SystemsRuntime.Proc
+
   alias CommaWeb.{RecommendationMemberRead, RecommendationSourceQuote}
 
   # Official Google APIs through the account-pinned proxy. Each read uses the
@@ -19,6 +21,15 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   @thread_concurrency 10
   @sent_window 25
   @sent_query "in:sent newer_than:30d"
+  @sent_reply_unread_query "is:unread -in:inbox -in:spam -in:trash -in:sent -in:drafts -in:chats -category:promotions -is:muted -in:snoozed newer_than:7d"
+  @sent_reply_unread_window 200
+  @sent_reply_sent_window 200
+  @sent_reply_limit 10
+  @sent_reply_chunk_size 5
+  @max_mime_depth 8
+  @max_mime_children 32
+  @max_mime_parts 64
+  @sent_reply_excluded_labels ~w(INBOX SENT SPAM TRASH DRAFT CHAT CATEGORY_PROMOTIONS)
   @promo_window 5
   @junk 10
 
@@ -133,7 +144,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   # The most recent spam follows it, marked as junk.
   def read(toolkit, request, now, opts \\ [])
 
-  def read("gmail", request, _now, opts) do
+  def read("gmail", request, %DateTime{} = now, opts) do
     terms = target_terms(opts)
 
     base_urls = [
@@ -176,43 +187,129 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         length(unique_threads) > @max_inbox_threads or
           (is_binary(recent["nextPageToken"]) and recent["nextPageToken"] != "")
 
-      results =
-        unique_threads
-        |> Enum.take(@max_inbox_threads)
-        |> RecommendationMemberRead.map(
-          &request.("GET", @gmail <> "/threads/" <> &1["id"] <> "?format=full", []),
-          @thread_concurrency
-        )
-        |> Enum.map(fn
-          {:ok, thread} when is_map(thread) -> awaiting(thread, email)
-          {:error, {:member_provider_http, 401}} -> :unauthorized
-          _unreadable -> :missing
+      inbox_thread_ids = unique_threads |> Enum.take(@max_inbox_threads) |> Enum.map(& &1["id"])
+
+      sent_reply_list_urls = [
+        messages_url(@sent_reply_unread_query, @sent_reply_unread_window),
+        messages_url(@sent_query, @sent_reply_sent_window)
+      ]
+
+      sent_list_tasks =
+        Enum.map(sent_reply_list_urls, fn url ->
+          start_optional(fn -> request.("GET", url, retry: false) end)
         end)
 
-      readable = for {:ok, item} <- results, do: item
-      missing = Enum.count(results, &(&1 in [:missing, :unauthorized]))
-      promoted = promotion_items(promo, request, readable, email, terms)
+      primary =
+        try do
+          raw_threads =
+            RecommendationMemberRead.map(
+              inbox_thread_ids,
+              &{&1,
+               bind_thread_response(
+                 &1,
+                 request.("GET", @gmail <> "/threads/" <> &1 <> "?format=full", [])
+               )},
+              @thread_concurrency
+            )
 
-      # Keep readable mail, but never report an unreadable mailbox as caught up.
-      if readable != [] or promoted != [] or missing == 0 do
-        data = %{
-          "messages" =>
-            readable ++ promoted ++ spam_items(spam, request, readable ++ promoted, email),
-          "memberRelation" => "awaiting_your_reply"
-        }
+          {cache_inbox, failed_inbox_ids, inbox_stressed?} =
+            index_thread_results(raw_threads, %{}, MapSet.new(), false)
 
-        data = if window_truncated?, do: Map.put(data, :source_truncated, true), else: data
+          results =
+            Enum.map(raw_threads, fn
+              {_id, {:ok, thread}} when is_map(thread) -> awaiting(thread, email)
+              {_id, {:error, {:member_provider_http, 401}}} -> :unauthorized
+              _unreadable -> :missing
+            end)
 
-        data =
-          if missing == 0,
-            do: data,
-            else: Map.put(data, :source_warnings, [:member_source_context_unavailable])
+          readable = for {:ok, item} <- results, do: item
+          missing = Enum.count(results, &(&1 in [:missing, :unauthorized]))
 
-        {:ok, data, %{"provider_mailbox" => email}}
-      else
-        if Enum.any?(results, &(&1 == :unauthorized)),
-          do: {:error, {:member_provider_http, 401}},
-          else: {:error, :member_source_context_unavailable}
+          {promoted, cache_after_promo, failed_after_promo, stressed_after_promo} =
+            promotion_items(
+              promo,
+              request,
+              readable,
+              email,
+              terms,
+              cache_inbox,
+              failed_inbox_ids,
+              inbox_stressed?
+            )
+
+          # Keep readable mail, but never report an unreadable mailbox as caught up.
+          if readable != [] or promoted != [] or missing == 0 do
+            {spam_list, cache_primary, failed_primary_ids, primary_stressed?} =
+              spam_items(
+                spam,
+                request,
+                readable ++ promoted,
+                email,
+                cache_after_promo,
+                failed_after_promo,
+                stressed_after_promo
+              )
+
+            {:ok, readable, promoted, spam_list, cache_primary, failed_primary_ids,
+             primary_stressed?, missing}
+          else
+            if Enum.any?(results, &(&1 == :unauthorized)),
+              do: {:error, {:member_provider_http, 401}},
+              else: {:error, :member_source_context_unavailable}
+          end
+        catch
+          kind, reason ->
+            Enum.each(sent_list_tasks, &stop_optional/1)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+
+      case primary do
+        {:ok, readable, promoted, spam_list, cache_primary, failed_primary_ids, primary_stressed?,
+         missing} ->
+          [unread_list, sent_list] = Enum.map(sent_list_tasks, &await_optional/1)
+
+          fetched_primary =
+            for {id, {:ok, %{"id" => id} = thread}} <- cache_primary, into: %{}, do: {id, thread}
+
+          {sent_replies, sent_replies_complete?} =
+            sent_reply_items(
+              unread_list,
+              sent_list,
+              request,
+              readable,
+              fetched_primary,
+              failed_primary_ids,
+              primary_stressed?,
+              email,
+              now
+            )
+
+          sent_tids = MapSet.new(sent_replies, & &1["threadId"])
+          kept_promoted = Enum.reject(promoted, &MapSet.member?(sent_tids, &1["threadId"]))
+          kept_spam = Enum.reject(spam_list, &MapSet.member?(sent_tids, &1["threadId"]))
+
+          data = %{
+            "messages" => readable ++ sent_replies ++ kept_promoted ++ kept_spam,
+            "memberRelation" => "awaiting_your_reply"
+          }
+
+          data = if window_truncated?, do: Map.put(data, :source_truncated, true), else: data
+
+          data =
+            if sent_replies_complete?,
+              do: Map.put(data, :source_lanes, ["gmail_sent_replies"]),
+              else: data
+
+          data =
+            if missing == 0,
+              do: data,
+              else: Map.put(data, :source_warnings, [:member_source_context_unavailable])
+
+          {:ok, data, %{"provider_mailbox" => email}}
+
+        {:error, _} = error ->
+          Enum.each(sent_list_tasks, &stop_optional/1)
+          error
       end
     else
       {:error, _} = error -> error
@@ -371,40 +468,55 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   end
 
   # A promotions rescue query that fails leaves promotions out; inbox decides readability.
-  defp promotion_items({:ok, %{"threads" => threads}}, request, inbox, email, terms)
+  defp promotion_items(
+         {:ok, %{"threads" => threads}},
+         request,
+         inbox,
+         email,
+         terms,
+         fetched,
+         failed_ids,
+         stressed?
+       )
        when is_list(threads) and terms != [] do
     seen = MapSet.new(inbox, & &1["threadId"])
 
-    threads
-    |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"]) and not MapSet.member?(seen, &1["id"])))
-    |> Enum.uniq_by(& &1["id"])
-    |> Enum.take(@promo_window)
-    |> RecommendationMemberRead.map(
-      &request.("GET", @gmail <> "/threads/" <> &1["id"] <> "?format=full", []),
-      5
-    )
-    |> Enum.flat_map(fn
-      {:ok, %{"id" => thread, "messages" => [_ | _] = messages}} when is_binary(thread) ->
-        latest = latest_non_draft_message(messages)
-        labels = if is_map(latest), do: latest["labelIds"], else: nil
+    ids =
+      threads
+      |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"]) and not MapSet.member?(seen, &1["id"])))
+      |> Enum.uniq_by(& &1["id"])
+      |> Enum.take(@promo_window)
+      |> Enum.map(& &1["id"])
 
-        with true <- is_list(labels) and valid_id?(latest["id"]),
-             true <-
-               "INBOX" in labels and "CATEGORY_PROMOTIONS" in labels and
-                 Enum.all?(~w(SENT SPAM TRASH), &(&1 not in labels)),
-             {:ok, item} <- mail_item(latest, thread, email, "inbox"),
-             true <- matches_any_term?(item, terms) do
-          [Map.put(item, "memberRelation", "mentions_your_work")]
-        else
-          _ -> []
-        end
+    {responses, next_fetched, next_failed, next_stressed?} =
+      fetch_cached_threads(ids, request, 5, fetched, failed_ids, stressed?)
 
-      _unreadable ->
-        []
-    end)
+    items =
+      Enum.flat_map(responses, fn
+        {:ok, %{"id" => thread, "messages" => [_ | _] = messages}} when is_binary(thread) ->
+          latest = latest_non_draft_message(messages)
+          labels = if is_map(latest), do: latest["labelIds"], else: nil
+
+          with true <- is_list(labels) and valid_id?(latest["id"]),
+               true <-
+                 "INBOX" in labels and "CATEGORY_PROMOTIONS" in labels and
+                   Enum.all?(~w(SENT SPAM TRASH), &(&1 not in labels)),
+               {:ok, item} <- mail_item(latest, thread, email, "inbox"),
+               true <- matches_any_term?(item, terms) do
+            [Map.put(item, "memberRelation", "mentions_your_work")]
+          else
+            _ -> []
+          end
+
+        _unreadable ->
+          []
+      end)
+
+    {items, next_fetched, next_failed, next_stressed?}
   end
 
-  defp promotion_items(_promo, _request, _inbox, _email, _terms), do: []
+  defp promotion_items(_promo, _request, _inbox, _email, _terms, fetched, failed_ids, stressed?),
+    do: {[], fetched, failed_ids, stressed?}
 
   defp target_terms(opts) do
     opts
@@ -434,38 +546,510 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   end
 
   # A spam read that fails only leaves spam out; the inbox decides readability.
-  defp spam_items({:ok, %{"threads" => threads}}, request, inbox, email) when is_list(threads) do
+  defp spam_items(
+         {:ok, %{"threads" => threads}},
+         request,
+         inbox,
+         email,
+         fetched,
+         failed_ids,
+         stressed?
+       )
+       when is_list(threads) do
     seen = MapSet.new(inbox, & &1["threadId"])
 
-    threads
-    |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"]) and not MapSet.member?(seen, &1["id"])))
-    |> Enum.uniq_by(& &1["id"])
-    |> RecommendationMemberRead.map(
-      &request.("GET", @gmail <> "/threads/" <> &1["id"] <> "?format=full", []),
-      8
-    )
-    |> Enum.flat_map(fn
-      {:ok, %{"id" => thread, "messages" => [_ | _] = messages}} when is_binary(thread) ->
-        latest = latest_non_draft_message(messages)
-        labels = if is_map(latest), do: latest["labelIds"], else: nil
+    ids =
+      threads
+      |> Enum.filter(&(is_map(&1) and valid_id?(&1["id"]) and not MapSet.member?(seen, &1["id"])))
+      |> Enum.uniq_by(& &1["id"])
+      |> Enum.map(& &1["id"])
 
-        with true <- is_list(labels) and valid_id?(latest["id"]),
-             true <- "SPAM" in labels and "SENT" not in labels,
-             {:ok, item} <- mail_item(latest, thread, email, "spam") do
-          [Map.put(item, "memberRelation", "in_your_junk_folder")]
-        else
-          _ -> []
-        end
+    {responses, next_fetched, next_failed, next_stressed?} =
+      fetch_cached_threads(ids, request, 8, fetched, failed_ids, stressed?)
 
-      _unreadable ->
+    items =
+      Enum.flat_map(responses, fn
+        {:ok, %{"id" => thread, "messages" => [_ | _] = messages}} when is_binary(thread) ->
+          latest = latest_non_draft_message(messages)
+          labels = if is_map(latest), do: latest["labelIds"], else: nil
+
+          with true <- is_list(labels) and valid_id?(latest["id"]),
+               true <- "SPAM" in labels and "SENT" not in labels,
+               {:ok, item} <- mail_item(latest, thread, email, "spam") do
+            [Map.put(item, "memberRelation", "in_your_junk_folder")]
+          else
+            _ -> []
+          end
+
+        _unreadable ->
+          []
+      end)
+
+    {items, next_fetched, next_failed, next_stressed?}
+  end
+
+  defp spam_items(_spam, _request, _inbox, _email, fetched, failed_ids, stressed?),
+    do: {[], fetched, failed_ids, stressed?}
+
+  defp fetch_cached_threads(ids, request, concurrency, thread_cache, failed_ids, stressed?) do
+    missing_ids = Enum.reject(ids, &Map.has_key?(thread_cache, &1))
+
+    newly_raw =
+      if missing_ids == [] do
         []
+      else
+        RecommendationMemberRead.map(
+          missing_ids,
+          &{&1,
+           bind_thread_response(
+             &1,
+             request.("GET", @gmail <> "/threads/" <> &1 <> "?format=full", [])
+           )},
+          concurrency
+        )
+      end
+
+    {next_cache, next_failed, next_stressed?} =
+      index_thread_results(newly_raw, thread_cache, failed_ids, stressed?)
+
+    responses = Enum.map(ids, &Map.fetch!(next_cache, &1))
+    {responses, next_cache, next_failed, next_stressed?}
+  end
+
+  defp bind_thread_response(id, {:ok, %{"id" => id} = thread}), do: {:ok, thread}
+  defp bind_thread_response(_id, {:ok, _mismatched}), do: {:error, :thread_id_mismatch}
+  defp bind_thread_response(_id, other), do: other
+
+  defp index_thread_results(raw, thread_cache, failed_ids, stressed?) do
+    Enum.reduce(raw, {thread_cache, failed_ids, stressed?}, fn {id, res}, {cache, fail, s} ->
+      next_cache = Map.put(cache, id, res)
+
+      case res do
+        {:ok, %{"id" => ^id}} ->
+          {next_cache, fail, s}
+
+        {:error, reason} ->
+          {next_cache, MapSet.put(fail, id), s or halt_reason?(reason)}
+
+        _other ->
+          {next_cache, MapSet.put(fail, id), s}
+      end
     end)
   end
 
-  defp spam_items(_spam, _request, _inbox, _email), do: []
+  defp halt_reason?({kind, 401}) when kind in [:http, :member_provider_http], do: true
+  defp halt_reason?(:optional_task_exited), do: true
+  defp halt_reason?(reason), do: RecommendationMemberRead.transient?(reason)
+
+  # Runs `fun` behind a bidirectional watcher: unlinked from `parent` so an
+  # abnormal worker exit degrades to `{:error, :optional_task_exited}` without
+  # terminating `parent`, while `parent` death or explicit `stop_optional/1`
+  # immediately kills `worker` (and any linked in-flight request inside it).
+  # Forwarding `{ref_tag, result}` through `watcher` preserves pairwise signal
+  # ordering before `watcher`'s `:DOWN`.
+  defp start_optional(fun) do
+    parent = SystemsRuntime.Proc.self()
+    ref_tag = SystemsRuntime.Proc.make_ref()
+    callers = [parent | Process.get(:"$callers", [])]
+
+    {watcher_pid, watcher_ref} =
+      SystemsRuntime.Proc.spawn_monitor(fn ->
+        SystemsRuntime.Proc.trap_exit(true)
+        watcher = SystemsRuntime.Proc.self()
+        parent_ref = SystemsRuntime.Proc.monitor(parent)
+
+        worker_pid =
+          SystemsRuntime.Proc.spawn_link(fn ->
+            Process.put(:"$callers", callers)
+            result = fun.()
+            SystemsRuntime.Proc.send(watcher, {ref_tag, result})
+          end)
+
+        SystemsRuntime.Proc.receive do
+          {^ref_tag, result} ->
+            SystemsRuntime.Proc.demonitor(parent_ref, [:flush])
+            SystemsRuntime.Proc.send(parent, {ref_tag, result})
+
+          {:EXIT, ^worker_pid, _reason} ->
+            SystemsRuntime.Proc.demonitor(parent_ref, [:flush])
+
+          {:DOWN, ^parent_ref, :process, ^parent, _reason} ->
+            SystemsRuntime.Proc.exit(worker_pid, :kill)
+
+            SystemsRuntime.Proc.receive do
+              {:EXIT, ^worker_pid, _reason} -> :ok
+            end
+
+          {:stop_optional, ^ref_tag} ->
+            SystemsRuntime.Proc.demonitor(parent_ref, [:flush])
+            SystemsRuntime.Proc.exit(worker_pid, :kill)
+
+            SystemsRuntime.Proc.receive do
+              {:EXIT, ^worker_pid, _reason} -> :ok
+            end
+        end
+      end)
+
+    {watcher_pid, watcher_ref, ref_tag}
+  end
+
+  defp await_optional({watcher_pid, watcher_ref, ref_tag}) do
+    SystemsRuntime.Proc.receive do
+      {^ref_tag, result} ->
+        SystemsRuntime.Proc.demonitor(watcher_ref, [:flush])
+        result
+
+      {:DOWN, ^watcher_ref, :process, ^watcher_pid, :normal} ->
+        {:error, :optional_task_exited}
+
+      {:DOWN, ^watcher_ref, :process, ^watcher_pid, _reason} ->
+        flush_optional_reply(ref_tag)
+        {:error, :optional_task_exited}
+    end
+  end
+
+  defp stop_optional({watcher_pid, watcher_ref, ref_tag}) do
+    SystemsRuntime.Proc.send(watcher_pid, {:stop_optional, ref_tag})
+
+    SystemsRuntime.Proc.receive do
+      {:DOWN, ^watcher_ref, :process, ^watcher_pid, _reason} -> :ok
+    end
+
+    flush_optional_reply(ref_tag)
+  end
+
+  defp flush_optional_reply(ref_tag) do
+    SystemsRuntime.Proc.receive do
+      {^ref_tag, _result} -> :ok
+    after
+      0 -> :ok
+    end
+  end
 
   defp threads_url(query, limit),
     do: @gmail <> "/threads?" <> URI.encode_query(%{"q" => query, "maxResults" => limit})
+
+  defp messages_url(query, limit),
+    do: @gmail <> "/messages?" <> URI.encode_query(%{"q" => query, "maxResults" => limit})
+
+  # Rescues unread non-inbox replies (e.g. Skip the Inbox filters) on threads
+  # the member sent into within the last 30 days by intersecting two bounded
+  # message-level lists, reusing already-fetched inbox threads, and validating
+  # each full thread strictly. Optional failures leave inbox untouched and
+  # withhold the lane marker so `lane_baselines` only stamps after a clean read.
+  defp sent_reply_items(
+         unread_list,
+         sent_list,
+         request,
+         readable,
+         fetched_threads,
+         failed_inbox_ids,
+         inbox_stressed?,
+         email,
+         now
+       ) do
+    with {:ok, unread_tids, unread_by_thread} <- parse_message_list(unread_list),
+         {:ok, sent_tids, sent_by_thread} <- parse_message_list(sent_list) do
+      sent_set = MapSet.new(sent_tids)
+      seen_readable = MapSet.new(readable, & &1["threadId"])
+
+      intersected_ids =
+        Enum.filter(
+          unread_tids,
+          &(MapSet.member?(sent_set, &1) and not MapSet.member?(seen_readable, &1))
+        )
+
+      already_failed? = Enum.any?(intersected_ids, &MapSet.member?(failed_inbox_ids, &1))
+
+      reusable_ids =
+        Enum.filter(
+          intersected_ids,
+          &(Map.has_key?(fetched_threads, &1) and not MapSet.member?(failed_inbox_ids, &1))
+        )
+
+      to_fetch =
+        intersected_ids
+        |> Enum.reject(
+          &(Map.has_key?(fetched_threads, &1) or MapSet.member?(failed_inbox_ids, &1))
+        )
+        |> Enum.take(@sent_reply_limit)
+
+      candidate_set = MapSet.new(reusable_ids ++ to_fetch)
+      candidate_ids = Enum.filter(intersected_ids, &MapSet.member?(candidate_set, &1))
+
+      {fetched_extra, fetch_ok?} =
+        cond do
+          to_fetch == [] -> {%{}, true}
+          inbox_stressed? -> {%{}, false}
+          true -> fetch_sent_reply_threads(request, to_fetch)
+        end
+
+      threads_by_id = Map.merge(fetched_threads, fetched_extra)
+      cutoff_ms = DateTime.to_unix(now, :millisecond) - @week * 1_000
+
+      {items_rev, valid_ids?} =
+        Enum.reduce(candidate_ids, {[], true}, fn id, {acc, ok?} ->
+          case Map.get(threads_by_id, id) do
+            %{"id" => ^id} = thread ->
+              unread_mids = Map.get(unread_by_thread, id, MapSet.new())
+              sent_mids = Map.get(sent_by_thread, id, MapSet.new())
+
+              case sent_reply_item(thread, id, email, cutoff_ms, unread_mids, sent_mids) do
+                {:ok, item} -> {[item | acc], ok?}
+                :skip -> {acc, ok?}
+              end
+
+            %{} ->
+              {acc, false}
+
+            nil ->
+              {acc, ok?}
+          end
+        end)
+
+      {Enum.reverse(items_rev), not already_failed? and fetch_ok? and valid_ids?}
+    else
+      :error -> {[], false}
+    end
+  end
+
+  defp parse_message_list({:ok, %{} = body}) do
+    next_token_result = Map.fetch(body, "nextPageToken")
+
+    valid_next? =
+      case next_token_result do
+        :error -> true
+        {:ok, token} when is_binary(token) -> true
+        {:ok, _other} -> false
+      end
+
+    has_next? = match?({:ok, token} when is_binary(token) and token != "", next_token_result)
+
+    cond do
+      Map.has_key?(body, "messages") and not is_list(body["messages"]) ->
+        :error
+
+      not valid_next? ->
+        :error
+
+      true ->
+        messages = Map.get(body, "messages", [])
+
+        cond do
+          messages == [] and has_next? ->
+            :error
+
+          Enum.all?(messages, &(is_map(&1) and valid_id?(&1["id"]) and valid_id?(&1["threadId"]))) ->
+            ordered_tids = messages |> Enum.map(& &1["threadId"]) |> Enum.uniq()
+
+            ids_by_thread =
+              Enum.reduce(messages, %{}, fn %{"id" => mid, "threadId" => tid}, acc ->
+                Map.update(acc, tid, MapSet.new([mid]), &MapSet.put(&1, mid))
+              end)
+
+            {:ok, ordered_tids, ids_by_thread}
+
+          true ->
+            :error
+        end
+    end
+  end
+
+  defp parse_message_list(_response), do: :error
+
+  defp fetch_sent_reply_threads(request, ids) do
+    ids
+    |> Enum.chunk_every(@sent_reply_chunk_size)
+    |> Enum.reduce_while({%{}, true}, fn chunk, {acc, ok?} ->
+      results =
+        chunk
+        |> Enum.map(fn id ->
+          {id,
+           start_optional(fn ->
+             request.("GET", @gmail <> "/threads/" <> id <> "?format=full", retry: false)
+           end)}
+        end)
+        |> Enum.map(fn {id, handle} -> {id, await_optional(handle)} end)
+
+      next_acc =
+        Enum.reduce(results, acc, fn
+          {id, {:ok, %{} = thread}}, map -> Map.put(map, id, thread)
+          _other, map -> map
+        end)
+
+      any_error? = Enum.any?(results, &(not match?({_, {:ok, %{}}}, &1)))
+
+      halt? =
+        Enum.any?(results, fn
+          {_, {:error, reason}} -> halt_reason?(reason)
+          _ -> false
+        end)
+
+      if halt? do
+        {:halt, {next_acc, false}}
+      else
+        {:cont, {next_acc, ok? and not any_error?}}
+      end
+    end)
+  end
+
+  defp sent_reply_item(
+         %{"id" => tid, "messages" => [_ | _] = messages} = thread,
+         expected_id,
+         email,
+         cutoff_ms,
+         unread_mids,
+         sent_mids
+       )
+       when tid == expected_id do
+    with false <- Map.has_key?(thread, "nextPageToken"),
+         true <- Enum.all?(messages, &valid_thread_message?(&1, expected_id)),
+         non_draft = Enum.reject(messages, &("DRAFT" in &1["labelIds"])),
+         [_ | _] <- non_draft,
+         {:ok, stamped} <- stamp_internal_ms(non_draft) do
+      max_ms = stamped |> Enum.map(&elem(&1, 1)) |> Enum.max()
+      newest = for {m, ms} <- stamped, ms == max_ms, do: m
+
+      earlier_sent? =
+        Enum.any?(stamped, fn {m, ms} ->
+          labels = m["labelIds"]
+
+          ms < max_ms and MapSet.member?(sent_mids, m["id"]) and "SENT" in labels and
+            "TRASH" not in labels and "SPAM" not in labels
+        end)
+
+      latest_eligible? =
+        Enum.all?(newest, fn m ->
+          labels = m["labelIds"]
+          "UNREAD" in labels and Enum.all?(@sent_reply_excluded_labels, &(&1 not in labels))
+        end)
+
+      latest = List.last(newest)
+
+      with true <- max_ms >= cutoff_ms,
+           true <- earlier_sent?,
+           true <- latest_eligible?,
+           true <- MapSet.member?(unread_mids, latest["id"]),
+           {:ok, item} <- mail_item(latest, tid, email, "all", fallback_subject?: true) do
+        {:ok,
+         item
+         |> Map.put("memberRelation", "replied_in_your_thread")
+         |> Map.put("memberLane", "gmail_sent_replies")}
+      else
+        _ -> :skip
+      end
+    else
+      _ -> :skip
+    end
+  end
+
+  defp sent_reply_item(_thread, _expected_id, _email, _cutoff_ms, _unread_mids, _sent_mids),
+    do: :skip
+
+  defp valid_thread_message?(%{"id" => id, "labelIds" => labels} = msg, expected_tid) do
+    mtid = msg["threadId"]
+    snippet = msg["snippet"]
+
+    valid_id?(id) and is_list(labels) and Enum.all?(labels, &is_binary/1) and
+      (is_nil(mtid) or mtid == expected_tid) and
+      (is_nil(snippet) or is_binary(snippet)) and
+      valid_mail_payload?(msg)
+  end
+
+  defp valid_thread_message?(_msg, _expected_tid), do: false
+
+  defp valid_mail_payload?(%{"payload" => nil}), do: true
+
+  defp valid_mail_payload?(%{"payload" => %{} = payload}),
+    do: match?({:ok, _count}, valid_mime_part(payload, 0, 0))
+
+  defp valid_mail_payload?(msg) when is_map(msg), do: not Map.has_key?(msg, "payload")
+
+  defp valid_mime_part(_part, depth, _count) when depth > @max_mime_depth, do: :error
+
+  defp valid_mime_part(%{} = part, depth, count) do
+    next_count = count + 1
+    headers = Map.get(part, "headers")
+    body = Map.get(part, "body")
+    children = Map.get(part, "parts")
+
+    cond do
+      next_count > @max_mime_parts ->
+        :error
+
+      not valid_headers?(headers) ->
+        :error
+
+      not (is_nil(body) or is_map(body)) ->
+        :error
+
+      not (is_nil(part["mimeType"]) or is_binary(part["mimeType"])) ->
+        :error
+
+      not (is_nil(part["filename"]) or is_binary(part["filename"])) ->
+        :error
+
+      is_nil(children) ->
+        {:ok, next_count}
+
+      is_list(children) and length(children) <= @max_mime_children ->
+        Enum.reduce_while(children, {:ok, next_count}, fn child, {:ok, acc} ->
+          case valid_mime_part(child, depth + 1, acc) do
+            {:ok, updated} -> {:cont, {:ok, updated}}
+            :error -> {:halt, :error}
+          end
+        end)
+
+      true ->
+        :error
+    end
+  end
+
+  defp valid_mime_part(_part, _depth, _count), do: :error
+
+  defp valid_headers?(nil), do: true
+
+  defp valid_headers?(headers) when is_list(headers) do
+    Enum.all?(headers, fn
+      %{} = h ->
+        (is_nil(h["name"]) or is_binary(h["name"])) and
+          (is_nil(h["value"]) or is_binary(h["value"]))
+
+      _ ->
+        false
+    end)
+  end
+
+  defp valid_headers?(_headers), do: false
+
+  defp stamp_internal_ms(messages) do
+    Enum.reduce_while(messages, {:ok, []}, fn msg, {:ok, acc} ->
+      case strict_internal_ms(msg["internalDate"]) do
+        {:ok, ms} -> {:cont, {:ok, [{msg, ms} | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      :error -> :error
+    end
+  end
+
+  defp strict_internal_ms(value) when is_integer(value) and value > 0 do
+    case DateTime.from_unix(value, :millisecond) do
+      {:ok, _dt} -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  defp strict_internal_ms(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {ms, ""} -> strict_internal_ms(ms)
+      _ -> :error
+    end
+  end
+
+  defp strict_internal_ms(_value), do: :error
 
   defp drive_files({:ok, %{"files" => files}}) when is_list(files), do: {files, []}
   defp drive_files({:error, reason}), do: {[], [reason]}
@@ -506,7 +1090,7 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
     end
   end
 
-  defp mail_item(message, thread, email, folder) do
+  defp mail_item(message, thread, email, folder, opts \\ []) do
     headers =
       Map.new(
         List.wrap(get_in(message, ["payload", "headers"])),
@@ -522,10 +1106,15 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
     has_attachments? = CommaWeb.ProactiveMailSource.attachments?(message)
     to_header = non_direct_recipient(headers["to"], email)
 
+    subject =
+      if Keyword.get(opts, :fallback_subject?, false),
+        do: fallback_subject(headers["subject"], message["snippet"], text, headers["from"]),
+        else: headers["subject"]
+
     item = %{
       "messageId" => message["id"],
       "threadId" => thread,
-      "subject" => headers["subject"],
+      "subject" => subject,
       "sender" => headers["from"],
       "to" => to_header,
       "messageTimestamp" => timestamp(message["internalDate"]),
@@ -573,6 +1162,17 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
        )}
     else
       :missing
+    end
+  end
+
+  defp fallback_subject(subject, snippet, text, from) do
+    if is_binary(subject) and String.trim(subject) != "" do
+      subject
+    else
+      Enum.find_value([snippet, text, sender_name(from), sender_email(from), from], fn val ->
+        cleaned = clean_sent_text(val, 120)
+        if cleaned != "", do: cleaned
+      end) || subject
     end
   end
 

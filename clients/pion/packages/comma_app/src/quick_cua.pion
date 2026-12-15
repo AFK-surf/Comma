@@ -1,0 +1,360 @@
+// Quick Control Computer's overlay (`QuickCuaViews.swift`): above the Dock, a compact capsule that says it listens, or
+// the running Task's title, with one round stop button; above it the Router's steps as bubbles, newest last and
+// nearest, older ones fainter, at most three. The person's words never show, and the overlay never takes the keyboard.
+// Solid capsules in the theme's popup surface with a hairline and a shadow, as every desktop surface (never glass). The
+// capsule comes as a bead that unfurls on a spring and draws back into the bead as the overlay goes; it grows and
+// shrinks about its middle to fit a title (`CUA_TITLE_W` at most): a longer one scrolls round with both edges faded,
+// and the words shine while it listens. Reduce Motion, also when changed while it shows, stops the scroll and the
+// shine and cuts a long title short. A step of a Task opens it when clicked. comma_bridge's `QuickCua` says what shows
+// (`QuickCuaOverlay`); what the person does goes to it (`QuickCuaUi`).
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+// (QuickCuaViews.swift `QuickCuaPill`: 42 high, at least 120 wide and for a title at most 184; the words 16 in, 10
+// before the 28 pt button, which sits 7 in from the end; a bubble 32 high, at most 380 wide: 12 in, a 16 pt icon, 8,
+// its words, 14; 8 between the bubbles, 10 over the capsule, 20 around)
+let CUA_PILL_H : Double = 42.0
+
+let CUA_PILL_MIN_W : Double = 120.0
+
+let CUA_TITLE_W : Double = 184.0
+
+let CUA_LEAD : Double = 16.0
+
+let CUA_TRAIL : Double = 10.0
+
+let CUA_BUTTON : Double = 28.0
+
+let CUA_BUTTON_IN : Double = 7.0
+
+let CUA_BUBBLE_H : Double = 32.0
+
+let CUA_BUBBLE_W : Double = 380.0
+
+let CUA_MARGIN : Double = 20.0
+
+// (a scrolling title: 28 between its end and its next start, 32 pt a second, resting 0.8 s at its start first)
+let CUA_MARQUEE_GAP : Double = 28.0
+
+let CUA_MARQUEE_SPEED : Double = 32.0
+
+// (the spring it unfurls and changes width on: stiffness 420, damping 30, mass 1)
+let CUA_SPRING_K : Double = 420.0
+
+let CUA_SPRING_RATIO : Double = 0.732
+
+///|
+/// The overlay's size (QuickCuaController.swift `present`): the widest bubble and three of them over the capsule, 20
+/// around.
+pub fn quick_cua_size() -> (Double, Double) {
+  (CUA_BUBBLE_W + 2.0 * CUA_MARGIN, CUA_MARGIN + CUA_PILL_H + 10.0 + 3.0 * (CUA_BUBBLE_H + comma_tokens::space_md) + CUA_MARGIN)
+}
+
+///|
+/// The capsule's width for `words` on one line (`QuickCuaPill.width(for:)`): the words, then the button.
+pub fn quick_cua_pill_width(words : String) -> Double {
+  let w = ui::measure_text_width(words, comma_tokens::type_small.size, weight=comma_tokens::weight_medium).ceil()
+  let all = CUA_LEAD + w + CUA_TRAIL + CUA_BUTTON + CUA_BUTTON_IN
+  if all > CUA_PILL_MIN_W { all } else { CUA_PILL_MIN_W }
+}
+
+fn cua_dress(v : view::View, h : Double) -> Unit {
+  comma_ui::face(
+    v,
+    fn() { h / 2.0 },
+    fn() { comma_ui::colors().bg_popup_primary },
+    edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+    shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+  )
+}
+
+fn cua_step_icon(parent : view::View, s : comma_app_state::QuickCuaStep) -> Unit {
+  let (name, ink) = match s.state {
+    comma_app_state::QuickCuaStepState::CuaWorking => ("LoadingCircleIcon", fn() { comma_ui::colors().text_tertiary })
+    comma_app_state::QuickCuaStepState::CuaPast => ("CheckIcon", fn() { comma_ui::colors().text_tertiary })
+    comma_app_state::QuickCuaStepState::CuaDone => ("CircleCheckFilledIcon", fn() { comma_ui::colors().fg_success_primary })
+    comma_app_state::QuickCuaStepState::CuaFailed => ("ExclamationTriangleIcon", fn() { comma_ui::colors().fg_warning_primary })
+    comma_app_state::QuickCuaStepState::CuaStopped => ("StopIcon", fn() { comma_ui::colors().text_tertiary })
+  }
+  let iv = comma_ui::icon_node(parent, ic(name), comma_tokens::space_xl, ink)
+  if s.state == comma_app_state::QuickCuaStepState::CuaWorking {
+    // (a spinner turns once a second)
+    ui::cycle_spin(iv, 1000.0)
+  }
+}
+
+fn cua_bubble(parent : view::View, s : comma_app_state::QuickCuaStep, fade : Double, ui_ : comma_app_state::QuickCuaUi, fresh : Bool) -> Unit {
+  let words = if s.said != "" { msg(s.said) } else { s.text }
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .height(view::Live::Is(Some(CUA_BUBBLE_H)))
+    .max_width(view::Live::Is(Some(CUA_BUBBLE_W)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_lg, 0.0, 14.0, 0.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Status, label=words))))
+    cua_dress(b, CUA_BUBBLE_H)
+    // (a new step rises from 14 below its place and fades in once the older ones made room: 0.3 s after 0.08; one
+    // shown already stays as it was, never a copy of it fading over the moving stack)
+    if fresh {
+      let e = comma_ui::Eased::new(0.0)
+      e.go(b, 1.0, 300.0, comma_tokens::ease_calm_out, delay=80.0)
+      let _ = b.alpha(view::Live::By(fn() { fade * e.shown(b) })).offset(view::Live::By(fn() { (0.0, 14.0 * (1.0 - e.shown(b))) }))
+    } else {
+      let _ = b.alpha(view::Live::Is(fade))
+    }
+    if s.task_id != "" {
+      let _ = b
+      .presses(view::Live::Is(true))
+      .cursor(view::Live::Is(Some(view::Cursor::Hand)))
+      .on_press(fn() { (ui_.open_task)(s.task_id, s.workspace_id) })
+    }
+    cua_step_icon(b, s)
+    let past = s.state == comma_app_state::QuickCuaStepState::CuaPast
+    let ink = fn() { if past { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_primary } }
+    let _ = words_node(b, fn() { words }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium, max_lines=1)
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+  })
+}
+
+///|
+/// The overlay in `parent` (its window's root, `quick_cua_size`): the steps over the capsule, at the bottom.
+pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+  let shown_before : signals::Ref[Array[comma_app_state::QuickCuaStep]] = signals::ref_new([])
+  let _ = parent.box(fn(stage : view::View) -> Unit {
+    let open = fn() { over().phase != comma_app_state::QuickCuaPhase::CuaIdle }
+    // (the steps fade as the capsule draws in: 0.18 s)
+    let steps_in = comma_ui::Eased::new(0.0)
+    let _ = stage
+    .over(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .gap(view::Live::Is(10.0))
+    .padding(view::Live::Is((CUA_MARGIN, CUA_MARGIN, CUA_MARGIN, CUA_MARGIN)))
+    // (the newest step nearest the capsule; older ones recede: 1, 0.9, 0.7)
+    stage.switch_by(fn() { over().steps }, fn(col : view::View, steps : Array[comma_app_state::QuickCuaStep]) -> Unit {
+      let _ = col
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .alpha(view::Live::By(fn() { steps_in.shown(col) }))
+      let before = shown_before.v
+      shown_before.v = steps
+      for i, s in steps {
+        let back = steps.length() - 1 - i
+        let mut fresh = true
+        for b in before {
+          if b.text == s.text && b.said == s.said {
+            fresh = false
+          }
+        }
+        cua_bubble(col, s, if back == 0 { 1.0 } else if back == 1 { 0.9 } else { 0.7 }, ui_, fresh && back == 0)
+      }
+    })
+    stage.reacts(open, fn(on : Bool) {
+      if on { steps_in.go(stage, 1.0, 1.0, comma_tokens::ease_calm_out) } else { steps_in.go(stage, 0.0, 180.0, comma_tokens::ease_calm_out) }
+    })
+    cua_pill(stage, over, ui_)
+  })
+}
+
+// The capsule: the words' room and the button, as wide as its words ask (a title's at most `CUA_TITLE_W`), changing on
+// the spring about its middle. As it opens it comes as a bead the button's size, which rises and unfurls to the left,
+// the words sliding in after it; as it closes, the words go first, then it draws in to the bead, which sinks and fades.
+fn cua_pill(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+  let words = fn() {
+    let o = over()
+    if o.title != "" { o.title } else { msg(o.words) }
+  }
+  let target = fn() {
+    let o = over()
+    let rest = quick_cua_pill_width(msg(o.words))
+    if o.title == "" {
+      return rest
+    }
+    let t = quick_cua_pill_width(o.title)
+    let t = if t < CUA_TITLE_W { t } else { CUA_TITLE_W }
+    if t > rest { t } else { rest }
+  }
+  let wide = comma_ui::Eased::new(signals::untracked(target))
+  let bead = comma_ui::Eased::new(0.0)
+  let rise = comma_ui::Eased::new(0.0)
+  let seen = comma_ui::Eased::new(0.0)
+  let room_in = comma_ui::Eased::new(0.0)
+  let _ = parent.box(fn(pill : view::View) -> Unit {
+    let w = fn() {
+      let full = wide.shown(pill)
+      CUA_PILL_H + (full - CUA_PILL_H) * bead.shown(pill)
+    }
+    let _ = pill
+    .width(view::Live::By(fn() { Some(w()) }))
+    .height(view::Live::Is(Some(CUA_PILL_H)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .padding(view::Live::Is((0.0, 0.0, CUA_BUTTON_IN, 0.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("quick_control_computer_label")))))
+    // (the bead sits at the capsule's right end, where the button is, while it unfurls or draws in; it rises from 10
+    // below and sinks 8 as it goes)
+    .offset(view::Live::By(fn() { ((wide.shown(pill) - w()) / 2.0, 10.0 * (1.0 - rise.shown(pill))) }))
+    .alpha(view::Live::By(fn() { seen.shown(pill) }))
+    cua_dress(pill, CUA_PILL_H)
+    pill.reacts(fn() { over().phase != comma_app_state::QuickCuaPhase::CuaIdle }, fn(on : Bool) {
+      if on {
+        // (rise and fade in 0.12 s; the glass unfurls 0.1 s on; the words slide and fade in 0.18 s on, over 0.2 s)
+        wide.go(pill, target(), 1.0, comma_tokens::ease_calm_out)
+        rise.spring(pill, 1.0, CUA_SPRING_K, CUA_SPRING_RATIO)
+        seen.go(pill, 1.0, 120.0, comma_tokens::ease_calm_out)
+        bead.spring(pill, 1.0, CUA_SPRING_K, CUA_SPRING_RATIO, delay=100.0)
+        room_in.go(pill, 1.0, 200.0, comma_tokens::ease_calm_out, delay=180.0)
+      } else {
+        // (the words fade 0.1 s; the glass draws in 0.2 s after 0.06; the bead sinks and fades 0.14 s after 0.22)
+        room_in.go(pill, 0.0, 100.0, comma_tokens::ease_calm_out)
+        bead.go(pill, 0.0, 200.0, comma_tokens::ease_sharp_in, delay=60.0)
+        rise.go(pill, 0.2, 140.0, comma_tokens::ease_sharp_in, delay=220.0)
+        seen.go(pill, 0.0, 140.0, comma_tokens::ease_sharp_in, delay=220.0)
+      }
+    })
+    // (a title that comes or goes: the capsule's width on the spring, about its middle)
+    pill.reacts(target, fn(t : Double) { if signals::untracked(fn() { over().phase }) != comma_app_state::QuickCuaPhase::CuaIdle { wide.spring(pill, t, CUA_SPRING_K, CUA_SPRING_RATIO) } }, at_start=false)
+    let _ = pill.box(fn(room : view::View) -> Unit {
+      let _ = room
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .height(view::Live::Is(Some(26.0)))
+      .padding(view::Live::Is((CUA_LEAD, 0.0, CUA_TRAIL, 0.0)))
+      .clips(view::Live::Is(true))
+      .alpha(view::Live::By(fn() { room_in.shown(room) }))
+      .offset(view::Live::By(fn() { (10.0 * (1.0 - room_in.shown(room)), 0.0) }))
+      room.switch_by(fn() { (words(), ui::reduced_motion(), target()) }, fn(slot : view::View, k : (String, Bool, Double)) -> Unit {
+        cua_words(slot, k.0, k.1, k.2 - CUA_LEAD - CUA_TRAIL - CUA_BUTTON - CUA_BUTTON_IN, over)
+      })
+    })
+    cua_button(pill, over, ui_)
+  })
+}
+
+// The words in their room (`room` wide): still and cut short with "…" should they not fit with less motion; otherwise
+// one line that, wider than the room, rests 0.8 s at its start, then scrolls round with its copy after it, both edges
+// faded over a tenth of the room each. New words fade in 0.1 s after the old ones went, over 0.2 s. While it listens a
+// band of light sweeps the room left to right every two seconds (`QuickCuaPill.sweep`): the words rest a little dimmed,
+// and each glyph comes to full strength where the band is over it, the band staying where it is as the words scroll.
+fn cua_words(slot : view::View, said : String, reduced : Bool, room : Double, over : () -> comma_app_state::QuickCuaOverlay) -> Unit {
+  let natural = ui::measure_text_width(said, comma_tokens::type_small.size, weight=comma_tokens::weight_medium).ceil()
+  let scrolls = natural > room && !reduced
+  let come = comma_ui::Eased::new(0.0)
+  come.go(slot, 1.0, 200.0, comma_tokens::ease_calm_out, delay=100.0)
+  let _ = slot
+  .grow(view::Live::Is(1.0))
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(CUA_MARQUEE_GAP))
+  .alpha(view::Live::By(fn() { come.shown(slot) }))
+  .fades(view::Live::Is(if scrolls { (0.1 * room, 0.0, 0.1 * room, 0.0) } else { (0.0, 0.0, 0.0, 0.0) }))
+  let copies = if scrolls { 2 } else { 1 }
+  let distance = natural + CUA_MARQUEE_GAP
+  let period = distance / CUA_MARQUEE_SPEED * 1000.0
+  for i in 0..<copies {
+    let line = words_node(slot, fn() { said }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    // (where the scroll has the line now: none until it starts)
+    let shifted : signals::Ref[Double] = signals::ref_new(-1.0)
+    let _ = line.glyphs_by_some(view::Live::By(fn() -> Option[(Double, Double, Int64)] {
+      if reduced || over().phase == comma_app_state::QuickCuaPhase::CuaIdle {
+        return None
+      }
+      let mid = cua_band_mid(line.cycle_resident(2000.0), room)
+      let dx = if shifted.v < 0.0 {
+        0.0
+      } else {
+        let q = line.cycle_resident(period) - shifted.v / period
+        -distance * (q - q.floor())
+      }
+      // (the band in the line's own place: the room's, less where this copy starts and how far it scrolled)
+      Some((mid - i.to_double() * distance - dx, 0.21 * room, comma_ui::colors().text_primary))
+    }), cua_glyph)
+    if scrolls {
+      let _ = line.shrink(view::Live::Is(0.0)).width(view::Live::Is(Some(natural)))
+      // (a whole copy along each round, at a steady speed: the copy then stands where the line began, no seam)
+      let _ = ui::after(line, 800.0, fn() {
+        let start = line.cause_at()
+        let shift = start - (start / period).floor() * period
+        shifted.v = shift
+        ui::cycle_look(line, period, fn(p : Double) {
+          let q = p - shift / period
+          ui::look(dx=-distance * (q - q.floor()))
+        })
+      })
+    } else {
+      let _ = line.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+  }
+}
+
+// Where the band of light's middle is at `share` of its sweep across a room `room` wide (`QuickCuaPill.sweep`): from a
+// fifth of the room before it to a fifth past it, eased in and out.
+fn cua_band_mid(share : Double, room : Double) -> Double {
+  let e = share * share * (3.0 - 2.0 * share)
+  room * (-0.2 + 1.4 * e)
+}
+
+// A glyph under the band (its middle, its half width, the words' ink): 0.62 of the ink where the band is off it, full at
+// its middle, linear between (the mask's 0.43, 0.5 and 0.57 stops); its left and right edges each their own, so the
+// light crosses a glyph a pixel at a time.
+fn cua_glyph(band : (Double, Double, Int64), at : view::GlyphAt) -> view::GlyphLook {
+  let (mid, half, ink) = band
+  let light = fn(x : Double) {
+    let d = (x - mid).abs()
+    comma_ui::alpha(ink, 0.62 + 0.38 * (if d < half { 1.0 - d / half } else { 0.0 }))
+  }
+  let edge = if at.w > 0.0 { at.w * 0.5 } else { 0.0 }
+  let from = light(at.cx - edge)
+  let to = light(at.cx + edge)
+  if from == to { view::GlyphLook::of(color=from) } else { view::GlyphLook::of(color=from, color_right=to) }
+}
+
+// The round stop button, a soft ring growing out of it with the voice (its scale 1 + half the loudness, its opacity
+// twice it).
+fn cua_button(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi) -> Unit {
+  headless::button(parent, fn() { msg("quick_control_computer_stop") }, fn(_v : view::View) { (ui_.stop)() }, fn(c : view::View, _b : headless::Button) -> Unit {
+    let _ = c
+    .width(view::Live::Is(Some(CUA_BUTTON)))
+    .height(view::Live::Is(Some(CUA_BUTTON)))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = c.box(fn(halo : view::View) -> Unit {
+      let _ = halo
+      .over(view::Live::Is(true))
+      .radius(view::Live::Is(CUA_BUTTON / 2.0))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().fg_primary, 0.16) }))
+      .scale(view::Live::By(fn() { 1.0 + over().level * 0.5 }))
+      .alpha(view::Live::By(fn() { let l = over().level * 2.0; if l < 1.0 { l } else { 1.0 } }))
+    })
+    let _ = c.box(fn(face : view::View) -> Unit {
+      let _ = face
+      .width(view::Live::Is(Some(CUA_BUTTON)))
+      .height(view::Live::Is(Some(CUA_BUTTON)))
+      .radius(view::Live::Is(CUA_BUTTON / 2.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .ground(view::Live::By(fn() { comma_ui::colors().fg_primary }))
+      // (a 9 pt square, its corners 2.5)
+      let _ = face.box(fn(g : view::View) -> Unit {
+        let _ = g
+        .width(view::Live::Is(Some(9.0)))
+        .height(view::Live::Is(Some(9.0)))
+        .radius(view::Live::Is(2.5))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+      })
+    })
+  })
+}

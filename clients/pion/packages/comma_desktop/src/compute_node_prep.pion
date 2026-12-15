@@ -1,0 +1,710 @@
+// The Agent VMM Host's software for maintenance, as Electron's host-preparation.ts stages it. The pinned release's
+// archive (`published_host`) is fetched over HTTPS only, resumed where it stopped, and checked against its size and
+// SHA-256, then for links, 100,000 entries or 8 GiB, before it is unpacked; a bundle is used only signed, its programs
+// runnable and its helper on Main's contract. A request's bundle (`.maintenance-<id>`) and the helper kept after it
+// (`.lifecycle-helper`) live beside the Host, under the preparation lock while maintenance runs. Every program goes
+// through compute_node_host.pion's runner (monotonic deadline, Quit). Before a first claim `ensure` publishes the
+// pinned release where no Host is installed (the owner refuses one the person uninstalled: maintenance reinstalls
+// it). Not here: source-checkout builds and an environment download URL.
+
+import "comma_app_state"
+import "json"
+import "url"
+
+///|
+/// The Host release this Comma ships with (.github/agent-vmm-host.json): its id, archive path, SHA-256 and size.
+#derive(Eq)
+pub struct HostArtifact {
+  pub release_id : String
+  pub path : String
+  pub sha256 : String
+  pub size : Int64
+}
+
+pub let published_host : HostArtifact = HostArtifact::{
+  release_id: "agent-vmm-b532d420ae7a6c5f2bebe550e4f86062e5c462d1",
+  path: "agent-vmm-host/releases/47110048743-1/Agent-VMM-Host.zip",
+  sha256: "0e7d89b8b53afe24526fd627e73190210587ba5cff57d4ebbc6c770e73e5625f",
+  size: 149974576L,
+}
+
+let host_app_name : String = "Agent VMM Host.app"
+// (how long publishing a new Host may take)
+let publish_ms : Int64 = 600000L
+let host_lifecycle_rel : String = "/Contents/Helpers/agent-vmm-lifecycle"
+// (one preparation's whole time)
+let prep_default_ms : Int64 = 2700000L
+
+///|
+/// What preparing needs of this Mac besides the runner: paths, names, renames, sizes, the lock (None: another holds
+/// it), the monotonic clock (ms), a bounded pause, and whether the app is quitting.
+pub struct HostFs {
+  pub exists : (String) -> Bool
+  pub list : (String) -> Option[Array[String]]
+  pub rename : (String, String) -> Bool
+  pub size : (String) -> Int64
+  pub lock : (String) -> Result[Option[Int64], String]
+  pub unlock : (Int64) -> Unit
+  pub mono : () -> Int64
+  pub pause : (Int) -> Unit
+  pub cancelled : () -> Bool
+}
+
+///|
+/// A verified bundle maintenance runs from: the app it is, and the release it installs.
+#derive(Eq)
+pub struct HostBundle {
+  pub source_app : String
+  pub target_release_id : String
+}
+
+///|
+/// The Host's preparation (AgentVMMHostPreparation) in `dir`, fetching from `base` ("" none), and its phase.
+pub struct HostPrep {
+  ports : ComputeHostPorts
+  fs : HostFs
+  pub dir : String
+  pub app : String
+  pub lifecycle : String
+  base : String
+  mut phase : String
+  mut failure : String
+  // (the staging under way's whole deadline on the monotonic clock (0: none): every program it runs ends by it)
+  mut until : Int64
+  pub mut on_phase : (String) -> Unit
+}
+
+///|
+/// The preparation of the Host under `home`, fetching from the public release `base`.
+pub fn HostPrep::new(ports : ComputeHostPorts, fs : HostFs, home : String, base : String) -> HostPrep {
+  let dir = home + "/Library/Application Support/Agent VMM Host/current"
+  let app = dir + "/" + host_app_name
+  HostPrep::{ ports, fs, dir, app, lifecycle: app + host_lifecycle_rel, base, phase: "idle", failure: "", until: 0L, on_phase: fn(_p) { () } }
+}
+
+fn HostPrep::set_phase(self : HostPrep, p : String, why~ : String = "") -> Unit {
+  self.phase = p
+  self.failure = if p == "failed" { clip(why, 4096) } else { "" }
+  (self.on_phase)(p)
+}
+
+///|
+/// The phase now ("idle", "checking", "downloading", "extracting", "installing", "ready", "failed").
+pub fn HostPrep::phase(self : HostPrep) -> String { self.phase }
+
+// (each attempt's failure is kept until the next one starts)
+fn prep_failed[T](self : HostPrep, e : ComputeCommandError) -> Result[T, ComputeCommandError] {
+  self.set_phase("failed", why=e.message)
+  Err(e)
+}
+
+// (a program run with the runner: within `ms`, and never past `deadline` or the staging's own on the monotonic clock)
+fn HostPrep::exec(self : HostPrep, file : String, args : Array[String], ms : Int64, deadline~ : Int64 = 0L, stdin~ : String = "") -> Result[String, ComputeCommandError] {
+  let mut t = ms
+  let end = if deadline > 0L && (self.until == 0L || deadline < self.until) { deadline } else { self.until }
+  if end > 0L {
+    let left = end - (self.fs.mono)()
+    if left <= 0L { return Err(compute_failure("Host preparation exceeded its deadline.")) }
+    if left < t { t = left }
+  }
+  (self.ports.run)(file, args, stdin, t.to_int())
+}
+
+fn HostPrep::ok(self : HostPrep, file : String, args : Array[String]) -> Bool {
+  self.exec(file, args, 120000L) is Ok(_)
+}
+
+fn HostPrep::rm(self : HostPrep, path : String) -> Unit {
+  if (self.fs.exists)(path) { let _ = self.exec("/bin/rm", ["-rf", "--", path], 120000L) }
+}
+
+fn HostPrep::mkdir(self : HostPrep, path : String) -> Result[Unit, ComputeCommandError] {
+  match self.exec("/bin/mkdir", ["-p", "-m", "700", path], 30000L) { Ok(_) => Ok(()); Err(e) => Err(e) }
+}
+
+fn HostPrep::is_link(self : HostPrep, path : String) -> Bool { self.ok("/bin/test", ["-L", path]) }
+
+///|
+/// The helper copy Main keeps after maintenance (`retainedApp`), in an app bundle's layout.
+pub fn HostPrep::retained_app(self : HostPrep) -> String { self.dir + "/.lifecycle-helper/" + host_app_name }
+
+///|
+/// A request's own bundle (`.maintenance-<id>`) and its lifecycle helper.
+pub fn HostPrep::frozen_helper(self : HostPrep, request_id : String) -> String {
+  self.dir + "/.maintenance-" + request_id + "/" + host_app_name + host_lifecycle_rel
+}
+
+///|
+/// The lifecycle helper inside an app bundle.
+pub fn host_lifecycle_of(app : String) -> String { app + host_lifecycle_rel }
+
+// (the preparation lock, waited for until `deadline` on the monotonic clock, 250 ms at a time; Quit stops the wait)
+fn HostPrep::acquire(self : HostPrep, deadline : Int64) -> Result[Int64, ComputeCommandError] {
+  while true {
+    match (self.fs.lock)(self.dir + "/.prepare.sqlite") {
+      Ok(Some(h)) => return Ok(h)
+      Ok(None) => ()
+      Err(e) => return Err(compute_failure(e))
+    }
+    if (self.fs.mono)() >= deadline {
+      return Err(compute_failure("Another Comma process is still preparing this Host. Try again later."))
+    }
+    if (self.fs.cancelled)() {
+      return Err(compute_failure("Host preparation stopped: the app is quitting.", reason="outcome_unknown"))
+    }
+    (self.fs.pause)(250)
+  }
+  Err(compute_failure("unreachable"))
+}
+
+// (`f` under the preparation lock, taken by `deadline`; the lock is let go however `f` ends)
+fn prep_locked[T](self : HostPrep, deadline : Int64, f : () -> Result[T, ComputeCommandError]) -> Result[T, ComputeCommandError] {
+  let h = self.acquire(deadline)?
+  // (a lock had only past the deadline starts nothing)
+  if deadline - (self.fs.mono)() <= 0L {
+    (self.fs.unlock)(h)
+    return Err(compute_failure("Host preparation exceeded its deadline."))
+  }
+  let r = f()
+  (self.fs.unlock)(h)
+  r
+}
+
+// (the lock only when no other preparer holds it now)
+fn HostPrep::try_locked(self : HostPrep, f : () -> Unit) -> Bool {
+  match (self.fs.lock)(self.dir + "/.prepare.sqlite") {
+    Ok(Some(h)) => {
+      f()
+      (self.fs.unlock)(h)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// A helper's release (`helperVersion`); a contract Main does not read is "incompatible".
+pub fn HostPrep::helper_version(self : HostPrep, helper : String) -> Result[String, ComputeCommandError] {
+  let v = match json::parse(self.exec(helper, ["version", "--json"], 15000L)?) {
+    Ok(v) => v
+    Err(_) => return Err(compute_failure("The Agent VMM Host helper's version is unreadable."))
+  }
+  match helper_contract_failure(v) {
+    "too_new" => return Err(compute_failure("Update Comma to use this Agent VMM Host component.", code="incompatible"))
+    "too_old" => return Err(compute_failure("Update Agent VMM Host in Local maintenance before changing this connection.", code="incompatible"))
+    _ => ()
+  }
+  match v.get_str("release_id") {
+    Some(r) => Ok(r)
+    None => Err(compute_failure("The Agent VMM Host helper's version is unreadable."))
+  }
+}
+
+// (a bundle used only when it is no link, signed, and its four programs run)
+fn HostPrep::verify(self : HostPrep, app : String, deadline : Int64) -> Result[Unit, ComputeCommandError] {
+  if self.is_link(app) { return Err(compute_failure("Host bundle cannot be a symbolic link.")) }
+  let _ = self.exec("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], 600000L, deadline~)?
+  for x in ["Helpers/agent-vmm-lifecycle", "Helpers/agent-vmm-service-executor", "Helpers/agent-vmm", "MacOS/agent-vmm-host"] {
+    if !self.ok("/bin/test", ["-x", app + "/Contents/" + x]) {
+      return Err(compute_failure("The Host bundle's " + x + " is not executable."))
+    }
+  }
+  Ok(())
+}
+
+///|
+/// The archive's URL (getPublishedAssetUrl): the public base and the path joined by one slash; "" without a base.
+pub fn host_download_url(base : String, path : String) -> String {
+  let mut b = base
+  while b.length() > 0 && b.code_unit_at(b.length() - 1) == 0x2F { b = b.slice(0, b.length() - 1).to_string() }
+  let mut p = path
+  while p.length() > 0 && p.code_unit_at(0) == 0x2F { p = p.slice(1, p.length()).to_string() }
+  if b == "" { "" } else { b + "/" + p }
+}
+
+///|
+/// Whether a download URL may be fetched: HTTPS, with a host and no credentials in it.
+pub fn host_url_ok(u : String) -> Bool {
+  if !u.starts_with("https://") || !compute_url_ok(u) { return false }
+  let rest = u.slice(8, u.length()).to_string()
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  !rest.slice(0, end).to_string().contains("@")
+}
+
+// (a decimal count, -1 where it is not one)
+fn prep_count(s : String) -> Int64 {
+  if s.length() == 0 || s.length() > 18 { return -1L }
+  let mut n = 0L
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 0x30 || c > 0x39 { return -1L }
+    n = n * 10L + (c - 0x30).to_int64()
+  }
+  n
+}
+
+///|
+/// An archive's `zipinfo -s` listing as extract-zip's guard reads it: its two header lines (`Archive:`, then `Zip file
+/// size:`), entries, then its totals; any other line refuses it; no link, no entry that climbs out (a `..` segment, a leading `/`, a control character), at
+/// most 100,000 entries and 8 GiB.
+pub fn host_zip_ok(listing : String) -> Bool {
+  let lines : Array[String] = []
+  for line in listing.split("\n") {
+    for i in 0..<line.length() {
+      if line.code_unit_at(i) < 0x20 && line.code_unit_at(i) != 0x09 && line.code_unit_at(i) != 0x0D { return false }
+    }
+    let t = line.trim().to_string()
+    if t != "" { lines.push(t) }
+  }
+  // (Apple's zipinfo heads its listing with the archive's name and, on the next line, its size and entry count)
+  if lines.length() < 2 || !lines[0].starts_with("Archive:") { return false }
+  let first = if lines[1].starts_with("Zip file size:") { 2 } else { 1 }
+  if lines.length() <= first { return false }
+  for i in first..<(lines.length() - 1) {
+    if !host_zip_entry_ok(lines[i]) { return false }
+  }
+  // ("N files, X bytes uncompressed, Y bytes compressed: Z%")
+  let words = lines[lines.length() - 1].split(" ")
+  if words.length() < 4 || !words[1].starts_with("file") || words[3] != "bytes" { return false }
+  let entries = prep_count(words[0])
+  let expanded = prep_count(words[2])
+  entries >= 0L && entries <= 100000L && expanded >= 0L && expanded <= 8589934592L
+}
+
+// (one entry: its mode (no link), version, system, size, type, method, date and time, then its name, which stays inside)
+fn host_zip_entry_ok(t : String) -> Bool {
+  let words : Array[String] = []
+  for w in t.split(" ") {
+    if w != "" { words.push(w) }
+  }
+  if words.length() < 9 || words[0].length() != 10 || prep_count(words[3]) < 0L { return false }
+  let kind = words[0].code_unit_at(0)
+  if kind != 0x2D && kind != 0x64 { return false }
+  for i in 1..<10 {
+    if !"rwxsStT-".contains(words[0].slice(i, i + 1).to_string()) { return false }
+  }
+  let rest : Array[String] = []
+  for i in 8..<words.length() { rest.push(words[i]) }
+  let name = rest.join(" ")
+  !name.starts_with("/") && !name.split("/").contains("..")
+}
+
+// (the validator of the last response in a header dump: its `ETag`, else its `Last-Modified`; "" none)
+fn host_validator(headers : String) -> String {
+  let mut etag = ""
+  let mut modified = ""
+  for raw in headers.split("\n") {
+    let line = raw.trim().to_string()
+    let low = comma_app_state::ascii_lower(line)
+    if low.starts_with("http/") {
+      etag = ""
+      modified = ""
+    } else if low.starts_with("etag:") {
+      etag = line.slice(5, line.length()).to_string().trim().to_string()
+    } else if low.starts_with("last-modified:") {
+      modified = line.slice(14, line.length()).to_string().trim().to_string()
+    }
+  }
+  if etag != "" { etag } else { modified }
+}
+
+fn prep_record(pairs : Array[(String, json::Json)]) -> String {
+  match json::stringify(obj(pairs)) { Ok(t) => t; Err(_) => "" }
+}
+
+// (an answer's status and `Location` from a header dump: its last response's)
+fn host_answer(headers : String) -> (Int, String) {
+  let mut code = 0
+  let mut to = ""
+  for raw in headers.split("\n") {
+    let line = raw.trim().to_string()
+    let low = comma_app_state::ascii_lower(line)
+    if low.starts_with("http/") {
+      let words = line.split(" ")
+      code = if words.length() > 1 { prep_count(words[1]).to_int() } else { 0 }
+      to = ""
+    } else if low.starts_with("location:") {
+      to = line.slice(9, line.length()).to_string().trim().to_string()
+    }
+  }
+  (code, to)
+}
+
+///|
+/// Where a redirect from `base` to `to` leads, as the WHATWG URL parser joins them (an absolute URL, a scheme-relative
+/// one, a path, a relative one, a query alone on `base`'s path); "" where it does not parse.
+pub fn host_redirect_target(base : String, to : String) -> String {
+  match url::Url::parse(base) {
+    Ok(u) => match u.join(to) { Ok(v) => v.href(); Err(_) => "" }
+    Err(_) => ""
+  }
+}
+
+// (`url` into `<archive>.part` (host-preparation.ts `downloadPart` over `fetchArchive`): the request itself follows at
+// most five redirects, each checked before it is asked (HTTPS, no credentials) and its body let go; resumed for the
+// same URL from where its redirects led with `If-Range` on the first answer's validator (a redirect then, or an answer
+// of the whole file, starts it over at once); 2 GiB at most, given up after 60 s without a byte or at the deadline; its SHA-256 and size)
+fn HostPrep::fetch(self : HostPrep, archive : String, url : String, deadline : Int64) -> Result[(String, Int64), ComputeCommandError] {
+  let part = archive + ".part"
+  let rec = archive + ".part.json"
+  let headers = archive + ".headers"
+  let mut again = true
+  while again {
+    again = false
+    let kept = match (self.ports.read)(rec) {
+      Ok(t) => match json::parse(t) {
+        Ok(v) if v.get_str("url") == Some(url) && (self.fs.exists)(part) => Some((v.get_str("validator").unwrap_or(""), v.get_str("at").unwrap_or(url)))
+        _ => None
+      }
+      Err(_) => None
+    }
+    if kept.is_none() {
+      self.rm(part)
+      if !(self.ports.write)(rec, prep_record([("url", json::Json::Str(url))])) { return Err(compute_failure("Host download cannot be recorded.")) }
+    }
+    let mut at = match kept { Some((_, a)) => a; None => url }
+    let mut hops = 0
+    let mut done = false
+    while !done {
+      if !host_url_ok(at) {
+        self.rm(part)
+        let _ = (self.ports.remove)(rec)
+        return Err(compute_failure("Host download redirected outside HTTPS or to a URL with credentials."))
+      }
+      let args = [
+        "--fail", "--silent", "--show-error", "--proto", "=https", "--max-redirs", "0", "--speed-limit", "1", "--speed-time",
+        "60", "--max-filesize", "2147483648", "--dump-header", headers, "--output", part,
+      ]
+      match kept {
+        Some((v, _)) => {
+          args.push("--continue-at")
+          args.push("-")
+          if v != "" { args.push("--header"); args.push("If-Range: " + v) }
+        }
+        None => ()
+      }
+      args.push(at)
+      let _ = (self.ports.remove)(headers)
+      let got = self.exec("/usr/bin/curl", args, prep_default_ms, deadline~)
+      let heard = match (self.ports.read)(headers) { Ok(t) => t; Err(_) => return Err(compute_failure("Host download's answer cannot be read.")) }
+      let (code, to) = host_answer(heard)
+      if [301, 302, 303, 307, 308].contains(code) {
+        // (a redirect's body is no part of the archive; a resumed part redirected starts over)
+        self.rm(part)
+        if kept.is_some() {
+          let _ = (self.ports.remove)(rec)
+          again = true
+          break
+        }
+        hops = hops + 1
+        if hops > 5 {
+          let _ = (self.ports.remove)(rec)
+          return Err(compute_failure("Host download exceeded five redirects."))
+        }
+        at = if to == "" { "" } else { host_redirect_target(at, to) }
+        continue
+      }
+      done = true
+      // (a fresh part keeps its first answer's validator at once, so an attempt cut short still resumes on it)
+      if kept.is_none() {
+        let _ = (self.ports.write)(rec, prep_record([("url", json::Json::Str(url)), ("validator", json::Json::Str(host_validator(heard))), ("at", json::Json::Str(at))]))
+      }
+      match got {
+        Ok(_) => ()
+        Err(e) => {
+          // (a kept part the server will not continue (a range it refuses, 416; one it ignores) starts over now, once; any
+          // other failure, a 503 among them, keeps the part to resume on the next attempt)
+          if kept.is_some() && ((e.message.contains("(22)") && code == 416) || e.message.contains("(33)")) {
+            self.rm(part)
+            let _ = (self.ports.remove)(rec)
+            again = true
+          } else {
+            return Err(compute_failure("Host download failed: " + e.message, reason=e.reason))
+          }
+        }
+      }
+    }
+  }
+  let sum = self.exec("/usr/bin/shasum", ["-a", "256", part], 600000L, deadline~)?
+  Ok((if sum.length() >= 64 { sum.slice(0, 64).to_string() } else { "" }, (self.fs.size)(part)))
+}
+
+// (the pinned archive, fetched unless the one kept is that very one, then unpacked: the staged app's path)
+fn HostPrep::download(self : HostPrep, prepared : String, deadline : Int64, artifact : HostArtifact) -> Result[String, ComputeCommandError] {
+  let url = host_download_url(self.base, artifact.path)
+  if !host_url_ok(url) {
+    return Err(compute_failure("The Agent VMM Host download must be a public HTTPS URL without credentials."))
+  }
+  let archive = prepared + "/Host.zip"
+  let meta = prepared + "/download.json"
+  let cached = (self.fs.exists)(archive) && (match (self.ports.read)(meta) {
+    Ok(t) =>
+      match json::parse(t) {
+        Ok(v) => v.get_str("url") == Some(url) && v.get_str("sha256") == Some(artifact.sha256) && v.get_i64("size") == Some(artifact.size)
+        Err(_) => false
+      }
+    Err(_) => false
+  })
+  if !cached {
+    self.set_phase("downloading")
+    let (sha, bytes) = self.fetch(archive, url, deadline)?
+    if bytes != artifact.size || sha != artifact.sha256 {
+      // (a wrong archive is never resumed again)
+      self.rm(archive + ".part")
+      let _ = (self.ports.remove)(archive + ".part.json")
+      return Err(compute_failure("Host download does not match the selected published artifact. Retry the download."))
+    }
+    if !(self.fs.rename)(archive + ".part", archive) { return Err(compute_failure("Host download cannot be kept.")) }
+    let _ = (self.ports.remove)(archive + ".part.json")
+    if !(self.ports.write)(meta, prep_record([("url", json::Json::Str(url)), ("sha256", json::Json::Str(sha)), ("size", json::Json::Int(bytes))])) {
+      return Err(compute_failure("Host download cannot be recorded."))
+    }
+  }
+  self.set_phase("extracting")
+  let out = prepared + "/unpacked"
+  self.rm(out)
+  self.mkdir(out)?
+  // (the listing goes to a file: a large archive's is past what a helper's answer may hold)
+  let listed = prepared + "/listing.txt"
+  let listing = match self.exec("/bin/sh", ["-c", "exec /usr/bin/zipinfo -s \"$1\" > \"$2\"", "sh", archive, listed], 120000L, deadline~) {
+    Ok(_) => match (self.ports.read)(listed) { Ok(t) => t; Err(_) => "" }
+    Err(_) => ""
+  }
+  let _ = (self.ports.remove)(listed)
+  let unpacked = if host_zip_ok(listing) { self.exec("/usr/bin/ditto", ["-x", "-k", archive, out], prep_default_ms, deadline~) } else { Err(compute_failure("Host archive contains an unsupported link or exceeds 8 GiB.")) }
+  match unpacked {
+    Ok(_) => Ok(out + "/" + host_app_name)
+    Err(e) => {
+      let _ = (self.ports.remove)(meta)
+      Err(e)
+    }
+  }
+}
+
+///|
+/// Makes sure the Host is there before a first claim (host-preparation.ts `ensure`), under the preparation lock, by
+/// `deadline_at` on the wall clock (0: within 45 minutes): a pending update another Comma staged is applied; an
+/// installed Host is used as it is; none is published from the pinned release, downloaded and verified. Its phase is
+/// said as it goes; a failure is kept as its phase until the next attempt.
+pub fn HostPrep::ensure(self : HostPrep, deadline_at : Int64) -> Result[Unit, ComputeCommandError] {
+  let left = if deadline_at > 0L { deadline_at - (self.ports.now)() } else { prep_default_ms }
+  let end = (self.fs.mono)() + left
+  self.set_phase("checking")
+  if left <= 0L {
+    return prep_failed(self, compute_failure("Host preparation exceeded its deadline."))
+  }
+  self.until = end
+  let r = match self.mkdir(self.dir) { Ok(_) => prep_locked(self, end, fn() { self.prepare(end) }); Err(e) => Err(e) }
+  self.until = 0L
+  match r {
+    Ok(_) => {
+      self.set_phase("ready")
+      Ok(())
+    }
+    Err(e) => prep_failed(self, e)
+  }
+}
+
+// (`prepare` without a rebuild, under the lock)
+fn HostPrep::prepare(self : HostPrep, end : Int64) -> Result[Unit, ComputeCommandError] {
+  let pending = self.dir + "/.pending-update.json"
+  if (self.fs.exists)(pending) {
+    self.set_phase("installing")
+    let source = self.apply_update(pending, end)?
+    if !(self.ports.remove)(pending) { return Err(compute_failure("The pending Host update record cannot be removed.")) }
+    self.rm(source)
+    self.rm(self.dir + "/.prepared")
+    return Ok(())
+  }
+  if (self.fs.exists)(self.app) {
+    if self.is_link(self.app) { return Err(compute_failure("Host installation cannot be a symbolic link.")) }
+    if !self.ok("/bin/test", ["-x", self.lifecycle]) { return Err(compute_failure("The Agent VMM lifecycle helper is not executable.")) }
+    return Ok(())
+  }
+  let prepared = self.dir + "/.prepared"
+  self.mkdir(prepared)?
+  let staged = self.download(prepared, end, published_host)?
+  self.set_phase("installing")
+  match self.verify(staged, end) {
+    Ok(_) => ()
+    Err(e) => {
+      let _ = (self.ports.remove)(prepared + "/download.json")
+      return Err(e)
+    }
+  }
+  let _ = self.exec(host_lifecycle_of(staged), ["publish-host", "--source-app", staged, "--service-type", "agent"], publish_ms, deadline=end)?
+  self.rm(prepared)
+  Ok(())
+}
+
+// (`applyUpdate`: the staged sibling a pending record names updates the Host in place, by `end`; the record must name
+// a `.Agent VMM Host.*.app` beside it, its release and request, and the sibling be no link, signed, its programs
+// runnable and its helper on Main's contract before it runs. The sibling's path)
+fn HostPrep::apply_update(self : HostPrep, pending : String, end : Int64) -> Result[String, ComputeCommandError] {
+  let bad = Err(compute_failure("The pending Host update record is invalid."))
+  let v = match (self.ports.read)(pending) { Ok(t) => match json::parse(t) { Ok(v) => v; Err(_) => return bad }; Err(_) => return bad }
+  let source = v.get_str("sourceApp").unwrap_or("")
+  let release = v.get_str("targetReleaseId").unwrap_or("")
+  let id = v.get_str("requestId").unwrap_or("")
+  let name = if source.starts_with(self.dir + "/") { source.slice(self.dir.length() + 1, source.length()).to_string() } else { "" }
+  if name == "" || name.contains("/") || !name.starts_with(".Agent VMM Host.") || !name.ends_with(".app") || release == "" || id == "" {
+    return bad
+  }
+  self.verify(source, end)?
+  // (the copy must be the release the record names)
+  if self.helper_version(host_lifecycle_of(source))? != release {
+    return bad
+  }
+  let ask = prep_record([
+    ("version", json::Json::Int(1L)), ("requestId", json::Json::Str(id)), ("action", json::Json::Str("update")),
+    ("dataPolicy", json::Json::Str("preserve")), ("sourceApp", json::Json::Str(source)), ("targetApp", json::Json::Str(self.app)),
+    ("targetReleaseId", json::Json::Str(release)), ("confirmSharedHost", json::Json::Bool(true)),
+  ])
+  let _ = self.exec(host_lifecycle_of(source), ["host-maintain", "--service-type", "auto"], publish_ms, deadline=end, stdin=ask)?
+  Ok(source)
+}
+
+///|
+/// Stages `request_id`'s verified bundle of `artifact` (`stageMaintenance`), reusing a kept one that verifies, and runs
+/// `execute` on it under the preparation lock; a helper of another contract stops it.
+pub fn HostPrep::stage_maintenance(self : HostPrep, request_id : String, artifact : HostArtifact, execute : (HostBundle) -> Result[Unit, ComputeCommandError]) -> Result[HostBundle, ComputeCommandError] {
+  if !uuid_ok(request_id) || request_id != comma_app_state::ascii_lower(request_id) {
+    return Err(compute_failure("Invalid maintenance request."))
+  }
+  let end = (self.fs.mono)() + prep_default_ms
+  self.until = end
+  let r = self.mkdir(self.dir)
+  let r = match r { Ok(_) => prep_locked(self, end, fn() { self.stage_locked(request_id, artifact, end, execute) }); Err(e) => Err(e) }
+  self.until = 0L
+  match r { Ok(b) => Ok(b); Err(e) => prep_failed(self, e) }
+}
+
+fn HostPrep::stage_locked(self : HostPrep, request_id : String, artifact : HostArtifact, end : Int64, execute : (HostBundle) -> Result[Unit, ComputeCommandError]) -> Result[HostBundle, ComputeCommandError] {
+  let source_dir = self.dir + "/.maintenance-" + request_id
+  if (self.fs.exists)(source_dir) && self.is_link(source_dir) {
+    return Err(compute_failure("Maintenance bundle directory cannot be a symbolic link."))
+  }
+  let source = source_dir + "/" + host_app_name
+  let prepared = self.dir + "/.prepared"
+  // (one signature check per bundle before it is used: a kept bundle as it is used again, a new one as it lands)
+  let mut kept = false
+  if (self.fs.exists)(source) {
+    let release = match self.verify(source, end) { Ok(_) => self.helper_version(host_lifecycle_of(source)); Err(e) => Err(e) }
+    match release {
+      Ok(r) if r == artifact.release_id => kept = true
+      Err(e) if e.code == "incompatible" => return Err(e)
+      _ => self.rm(source)
+    }
+  }
+  if !kept {
+    self.mkdir(source_dir)?
+    self.mkdir(prepared)?
+    let staged = self.download(prepared, end, artifact)?
+    match self.verify(staged, end) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = (self.ports.remove)(prepared + "/download.json")
+        return Err(e)
+      }
+    }
+    if !(self.fs.rename)(staged, source) { return Err(compute_failure("The maintenance bundle cannot be kept.")) }
+    self.rm(prepared + "/unpacked")
+    let _ = self.helper_version(host_lifecycle_of(source))?
+  }
+  self.set_phase("ready")
+  let bundle = HostBundle::{ source_app: source, target_release_id: artifact.release_id }
+  // (the preparation lock is kept through the maintenance: the native owner holds its own at the mutation)
+  execute(bundle)?
+  Ok(bundle)
+}
+
+// (copies `helper` into the retained app in one rename; the copy must speak the contract: its release)
+fn HostPrep::retain(self : HostPrep, helper : String) -> Result[String, ComputeCommandError] {
+  let d = self.dir + "/.lifecycle-helper"
+  if (self.fs.exists)(d) && self.is_link(d) {
+    return Err(compute_failure("Retained helper directory cannot be a symbolic link."))
+  }
+  let target = host_lifecycle_of(self.retained_app())
+  self.mkdir(self.retained_app() + "/Contents/Helpers")?
+  let copy = target + "." + (self.ports.new_id)() + ".tmp"
+  let done = self.ok("/bin/cp", [helper, copy]) && self.ok("/bin/chmod", ["755", copy]) && (self.fs.rename)(copy, target)
+  self.rm(copy)
+  if !done { return Err(compute_failure("The lifecycle helper cannot be kept.")) }
+  self.helper_version(target)
+}
+
+///|
+/// Keeps a settled request's `helper` as the retained one (`retainHelper`); false while another preparer holds the lock.
+pub fn HostPrep::retain_helper(self : HostPrep, helper : String) -> Bool {
+  let mut kept = false
+  let _ = self.try_locked(fn() { kept = self.retain(helper) is Ok(_) })
+  kept
+}
+
+///|
+/// An uninstall from the installed helper alone (`stageUninstall`) when it is signed and `artifact`'s release, retained
+/// first; None otherwise, and the caller stages `artifact`, never an older helper.
+pub fn HostPrep::stage_uninstall(self : HostPrep, artifact : HostArtifact, execute : (HostBundle) -> Result[Unit, ComputeCommandError]) -> Result[Option[HostBundle], ComputeCommandError] {
+  if !(self.fs.exists)(self.lifecycle) { return Ok(None) }
+  let end = (self.fs.mono)() + prep_default_ms
+  self.until = end
+  let r = match self.mkdir(self.dir) {
+    Ok(_) =>
+      prep_locked(self, end, fn() {
+        let usable = self.exec("/usr/bin/codesign", ["--verify", "--strict", self.lifecycle], 120000L) is Ok(_) && self.helper_version(self.lifecycle) == Ok(artifact.release_id)
+        let release = if usable { match self.retain(self.lifecycle) { Ok(r) => r; Err(_) => "" } } else { "" }
+        if release == "" { return Ok(None) }
+        self.set_phase("ready")
+        let bundle = HostBundle::{ source_app: self.retained_app(), target_release_id: release }
+        execute(bundle)?
+        Ok(Some(bundle))
+      })
+    Err(e) => Err(e)
+  }
+  self.until = 0L
+  match r { Ok(b) => Ok(b); Err(e) => prep_failed(self, e) }
+}
+
+///|
+/// What `cleanup_maintenance` removes (`maintenanceLeftovers`): other requests' bundles, update copies no record names,
+/// and with `prepared` and nothing kept the download cache.
+pub fn HostPrep::leftovers(self : HostPrep, keep : String, prepared : Bool) -> Array[String] {
+  let names = match (self.fs.list)(self.dir) { Some(n) => n; None => return [] }
+  let pending = match (self.ports.read)(self.dir + "/.pending-update.json") {
+    Ok(t) => match json::parse(t) { Ok(v) => v.get_str("sourceApp").unwrap_or(""); Err(_) => "" }
+    Err(_) => ""
+  }
+  let out : Array[String] = []
+  for n in names {
+    if (n.starts_with(".maintenance-") && (keep == "" || n != ".maintenance-" + keep)) ||
+      (n.starts_with(".Agent VMM Host.comma-update-") && n.ends_with(".app") && self.dir + "/" + n != pending) ||
+      (prepared && keep == "" && n == ".prepared") {
+      out.push(n)
+    }
+  }
+  out
+}
+
+///|
+/// Removes the leftovers (host-preparation.ts `cleanupMaintenance`), only while no other preparer holds the directory.
+pub fn HostPrep::cleanup_maintenance(self : HostPrep, keep : String, prepared : Bool) -> Unit {
+  if self.leftovers(keep, prepared).length() == 0 { return }
+  let _ = self.try_locked(fn() {
+    for n in self.leftovers(keep, prepared) { self.rm(self.dir + "/" + n) }
+  })
+}
+
+///|
+/// Removes one settled request's bundle under the preparation lock (`cleanupMaintenanceRequest`).
+pub fn HostPrep::cleanup_request(self : HostPrep, request_id : String) -> Unit {
+  if maintenance_id_ok(request_id) {
+    let _ = self.try_locked(fn() { self.rm(self.dir + "/.maintenance-" + request_id) })
+  }
+}

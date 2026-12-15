@@ -320,12 +320,6 @@
   }
 }
 
-.comma-router-header-btn:active,
-.comma-router-header-btn[data-pressed] {
-  transform: scale(0.94);
-  transition-duration: 90ms;
-}
-
 /* Body: hosts the live ConversationView cleanly inside the floating container */
 .comma-router-popover-body {
   display: flex;
@@ -379,15 +373,8 @@
   .comma-router-shell[data-open="true"] {
     transform: none;
   }
-
-  .comma-router-header-btn:active,
-  .comma-router-header-btn[data-pressed] {
-    transform: none;
-  }
 }
 
-:root[data-comma-reduced-motion="true"] .comma-router-shell,
-:root[data-comma-reduced-motion="true"] .comma-router-header-btn:active,
-:root[data-comma-reduced-motion="true"] .comma-router-header-btn[data-pressed] {
+:root[data-comma-reduced-motion="true"] .comma-router-shell {
   transform: none;
 }

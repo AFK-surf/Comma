@@ -73,8 +73,6 @@ defmodule CommaWeb.ProactiveNotebook do
           locale: Comma.Accounts.locale(owner),
           timezone: (profile && profile.timezone) || "Etc/UTC",
           automatic: MailInteraction.enabled?(conversation, owner),
-          notifications: MailInteraction.notification_budget(conversation, owner, now),
-          urgent: MailInteraction.notification_budget(conversation, owner, now, true),
           matters: matters(conversation, owner),
           monitors: monitors,
           sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
@@ -467,14 +465,7 @@ defmodule CommaWeb.ProactiveNotebook do
   defp section(heading, rows, _empty), do: ["", "## " <> heading, "" | rows]
 
   defp status_line(facts, t) do
-    budget =
-      case {facts.notifications, facts.urgent} do
-        {{:open, remaining}, _} -> t.budget_open.(remaining)
-        {{:closed, at}, {:open, _}} -> t.budget_urgent.(time(at, facts))
-        {{:closed, _}, {:closed, at}} -> t.budget_closed.(time(at, facts))
-      end
-
-    if facts.automatic, do: t.automatic_on <> " " <> budget, else: t.automatic_off
+    if facts.automatic, do: t.automatic_on, else: t.automatic_off
   end
 
   # Where one matter belongs. A matter the Router told the owner about, or a
@@ -526,6 +517,8 @@ defmodule CommaWeb.ProactiveNotebook do
         name == "later" && clean(matter["followup_reason"]),
         name == "waiting" && is_binary(matter["task_id"]) && t.in_task,
         name == "waiting" && matter["state"] == "failed" && t.failed,
+        name == "done" && MailInteraction.dismissed_resolution?(matter["resolution"]) &&
+          t.dismissed,
         is_binary(get_in(matter, ["continues", "subject"])) &&
           t.continues.(clean(matter["continues"]["subject"])),
         decision(matter, facts, t)
@@ -613,6 +606,11 @@ defmodule CommaWeb.ProactiveNotebook do
     |> Enum.map(fn item ->
       status =
         case item["matter"] do
+          %{"state" => "handled", "resolution" => res} ->
+            if MailInteraction.dismissed_resolution?(res),
+              do: t.dismissed,
+              else: t.briefing_handled
+
           %{"state" => "handled"} ->
             t.briefing_handled
 
@@ -769,9 +767,6 @@ defmodule CommaWeb.ProactiveNotebook do
       intro: "Comma 会自动更新这页：它在跟进什么、做了什么决定、为什么没打扰你。这里的修改会被覆盖；想调整请直接在聊天里告诉 Comma。",
       automatic_on: "自动提醒已开启。",
       automatic_off: "自动提醒已关闭。Comma 不会检查新到的消息，你让它盯着的事情照常跟进。",
-      budget_open: &"今天还能主动提醒你 #{&1} 次。",
-      budget_urgent: &"#{&1} 之前只会为紧急的事提醒你。",
-      budget_closed: &"今天的主动提醒额度已用完，#{&1} 恢复。",
       today: "今天先确认",
       empty_today: "现在没有需要你处理的事。",
       later: "接下来",
@@ -823,6 +818,7 @@ defmodule CommaWeb.ProactiveNotebook do
       judged_in_briefing: "在最新简报里",
       briefing: "最新简报",
       briefing_handled: "已处理",
+      dismissed: "已忽略",
       briefing_notified: "已提醒你",
       judged_invalid: "这次没能判断，稍后再看",
       judged_duplicate: "和已跟进的事项相同，没有新进展",
@@ -832,13 +828,13 @@ defmodule CommaWeb.ProactiveNotebook do
       deferred: &"#{&1}，#{&2} 再看",
       deferred_reason:
         &(%{
-            "notification_budget" => "今天的提醒额度暂满",
-            "handoff_budget" => "今天的自动检查额度暂满",
-            "budgets" => "今天的提醒额度暂满",
+            "notification_budget" => "等待复查",
+            "handoff_budget" => "等待复查",
+            "budgets" => "等待复查",
             "in_meeting" => "正在开会",
             "quiet_hours" => "夜间免打扰",
-            "prep_budget" => "会前简报额度暂满",
-            "screen_cap" => "排队稍后再看"
+            "prep_budget" => "等待复查",
+            "screen_cap" => "等待复查"
           }[&1] || "暂缓"),
       separator: "；",
       colon: "："
@@ -853,9 +849,6 @@ defmodule CommaWeb.ProactiveNotebook do
       automatic_on: "Automatic messages are on.",
       automatic_off:
         "Automatic messages are off. Comma does not check new arrivals; matters you asked it to follow continue.",
-      budget_open: &"#{&1} more automatic messages today.",
-      budget_urgent: &"Until #{&1}, only urgent matters can interrupt you.",
-      budget_closed: &"No automatic messages until #{&1}.",
       today: "Needs you",
       empty_today: "Nothing needs you right now.",
       later: "Coming up",
@@ -909,6 +902,7 @@ defmodule CommaWeb.ProactiveNotebook do
       judged_in_briefing: "in the latest briefing",
       briefing: "Latest briefing",
       briefing_handled: "handled",
+      dismissed: "dismissed",
       briefing_notified: "told you",
       judged_invalid: "could not be judged this time, will retry",
       judged_duplicate: "same as a matter Comma already follows, nothing new",
@@ -918,13 +912,13 @@ defmodule CommaWeb.ProactiveNotebook do
       deferred: &"#{&1}, checking again #{&2}",
       deferred_reason:
         &(%{
-            "notification_budget" => "no automatic messages left for now",
-            "handoff_budget" => "no automatic checks left for now",
-            "budgets" => "no automatic messages left for now",
+            "notification_budget" => "waiting for recheck",
+            "handoff_budget" => "waiting for recheck",
+            "budgets" => "waiting for recheck",
             "in_meeting" => "in a meeting",
             "quiet_hours" => "during quiet hours",
-            "prep_budget" => "pre-meeting brief limit reached",
-            "screen_cap" => "queued for the next check"
+            "prep_budget" => "waiting for recheck",
+            "screen_cap" => "waiting for recheck"
           }[&1] || "waiting"),
       separator: "; ",
       colon: ": "

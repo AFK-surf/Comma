@@ -3,21 +3,14 @@ defmodule CommaWeb.MemberPortraitTest do
 
   alias CommaWeb.MemberPortrait
 
-  test "feedback_signals captures dismissed card on the first Home message and never duplicates the last message" do
+  test "feedback_signals captures persisted and verified transcript card dismissals sorted newest-first" do
     now_ms = 1_795_000_000_000
+    owner = "usr-owner"
+    profile = %Comma.Data.RecommendationProfile{user_id: owner}
 
     mail_interactions = %{
-      "slack:card-1" => %{
-        "automatic" => true,
-        "account_id" => "slack",
-        "home_message_id" => "msg-agent-1",
-        "subject" => "Weekly marketing newsletter",
-        "channel" => "marketing",
-        "source_url" => "https://acme.slack.com/archives/C1/p1",
-        "state" => "active",
-        "changed_at" => now_ms
-      },
       "slack:card-2" => %{
+        "owner_id" => owner,
         "automatic" => true,
         "account_id" => "slack",
         "home_message_id" => "msg-agent-2",
@@ -25,32 +18,343 @@ defmodule CommaWeb.MemberPortraitTest do
         "channel" => "random",
         "source_url" => "https://acme.slack.com/archives/C2/p2",
         "state" => "active",
+        "changed_at" => now_ms - 20_000
+      },
+      "slack:card-3" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "home_message_id" => "msg-agent-3",
+        "subject" => "Team lunch poll",
+        "channel" => "random",
+        "source_url" => "https://acme.slack.com/archives/C3/p3",
+        "state" => "active",
+        "changed_at" => now_ms - 30_000
+      },
+      "slack:persisted-new" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "subject" => "Scrolled-off vendor webinar",
+        "channel" => "events",
+        "source_url" => "https://acme.slack.com/archives/C6/p6",
+        "state" => "handled",
+        "resolution" => %{"dismissed" => true, "kind" => "card_dismissed"},
+        "changed_at" => now_ms
+      },
+      # Rolling-deploy compaction by an older node strips `dismissed` while keeping `kind`.
+      "slack:persisted-compact-kind" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "subject" => "Legacy compacted newsletter",
+        "channel" => "marketing",
+        "source_url" => "https://acme.slack.com/archives/C8/p8",
+        "state" => "handled",
+        "resolution" => %{"kind" => "card_skipped"},
+        "changed_at" => now_ms - 5_000
+      }
+    }
+
+    card_msg = fn id, skip_behavior ->
+      %{
+        "message_id" => id,
+        "kind" => "message",
+        "actor_type" => "agent",
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Follow up?",
+            "skip_behavior" => skip_behavior,
+            "choices" => [
+              %{"id" => "action_1", "label" => "Check it"},
+              %{"id" => "dismiss", "label" => "Dismiss", "action" => "close"}
+            ]
+          }
+        ]
+      }
+    end
+
+    answer_msg = fn id, qid, text, answer ->
+      %{
+        "message_id" => id,
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "owner_comma_interaction_v1" => true,
+        "reply_to_message_id" => qid,
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{"type" => "text", "text" => text},
+          Map.put(answer, "type", "question_answer")
+        ]
+      }
+    end
+
+    # Preloaded scrolled-off question (msg-agent-2) before user reply still classifies close choice.
+    messages = [
+      card_msg.("msg-agent-2", "dismiss"),
+      card_msg.("msg-agent-3", "dismiss"),
+      answer_msg.("u-2", "msg-agent-2", "Dismiss", %{
+        "question_message_id" => "msg-agent-2",
+        "choice_ids" => ["dismiss"]
+      }),
+      answer_msg.("u-3", "msg-agent-3", "Skipped", %{
+        "question_message_id" => "msg-agent-3",
+        "choice_ids" => [],
+        "skipped" => true
+      }),
+      %{
+        "message_id" => "u-6",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "metadata" => %{"message_type" => "text"},
+        "content" => [%{"type" => "text", "text" => "Focus on the core billing service"}]
+      }
+    ]
+
+    signals = MemberPortrait.feedback_signals(profile, [], mail_interactions, messages, now_ms)
+    subjects = Enum.map(signals, & &1["subject"])
+
+    assert subjects == [
+             "Scrolled-off vendor webinar",
+             "Legacy compacted newsletter",
+             "Office snack survey",
+             "Team lunch poll"
+           ]
+
+    # Persisted dismissals survive empty Home history after transcript scroll.
+    persisted_only = MemberPortrait.feedback_signals(profile, [], mail_interactions, [], now_ms)
+
+    assert Enum.map(persisted_only, & &1["subject"]) == [
+             "Scrolled-off vendor webinar",
+             "Legacy compacted newsletter"
+           ]
+
+    # Nil profile / missing user_id fails closed for dismissed_card signals.
+    assert MemberPortrait.feedback_signals(nil, [], mail_interactions, messages, now_ms) == []
+
+    # Close-action and dismiss-skip replies are excluded from member_home_conversation.
+    portrait_input = MemberPortrait.input([], messages, [], "peng", [], %{})
+    texts = Enum.map(portrait_input["conversation"] || [], & &1["text"])
+    assert texts == ["Focus on the core billing service"]
+  end
+
+  test "feedback_signals fails closed on untrusted, wrong-owner, restricted, missing-question, decide-skip, action, advice_closed, and irreversible cards" do
+    now_ms = 1_795_000_000_000
+    owner = "usr-owner"
+    profile = %Comma.Data.RecommendationProfile{user_id: owner}
+
+    mail_interactions = %{
+      "slack:other-owner" => %{
+        "owner_id" => "usr-other",
+        "automatic" => true,
+        "account_id" => "slack",
+        "subject" => "Other owner dismissed",
+        "source_url" => "https://acme.slack.com/archives/C1/p1",
+        "state" => "handled",
+        "resolution" => %{"dismissed" => true, "kind" => "card_dismissed"},
+        "changed_at" => now_ms
+      },
+      "slack:irreversible" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "subject" => "Domain suspension warning",
+        "source_url" => "https://acme.slack.com/archives/C2/p2",
+        "state" => "handled",
+        "assessment" => %{"reversible" => false},
+        "resolution" => %{"dismissed" => true, "kind" => "card_skipped"},
+        "changed_at" => now_ms
+      },
+      "slack:advice-closed" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "subject" => "Advice closed normally",
+        "source_url" => "https://acme.slack.com/archives/C3/p3",
+        "state" => "handled",
+        "resolution" => %{"advice_closed" => true, "kind" => "card_dismissed"},
+        "changed_at" => now_ms
+      },
+      "slack:untrusted" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "home_message_id" => "q-1",
+        "subject" => "Untrusted close tap",
+        "source_url" => "https://acme.slack.com/archives/C4/p4",
+        "state" => "active",
+        "changed_at" => now_ms
+      },
+      "slack:decide" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "home_message_id" => "q-decide",
+        "subject" => "Design doc needs review",
+        "source_url" => "https://acme.slack.com/archives/C5/p5",
+        "state" => "active",
+        "changed_at" => now_ms
+      },
+      "slack:action" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "home_message_id" => "q-action",
+        "subject" => "Release deploy checklist",
+        "source_url" => "https://acme.slack.com/archives/C6/p6",
+        "state" => "active",
+        "changed_at" => now_ms
+      },
+      "slack:missing-q" => %{
+        "owner_id" => owner,
+        "automatic" => true,
+        "account_id" => "slack",
+        "home_message_id" => "q-missing",
+        "subject" => "Scrolled-off unknown skip",
+        "source_url" => "https://acme.slack.com/archives/C7/p7",
+        "state" => "active",
         "changed_at" => now_ms
       }
     }
 
-    dismissal = fn id, reply_to ->
+    card = fn id, skip ->
       %{
-        "id" => id,
+        "message_id" => id,
         "kind" => "message",
-        "actor_type" => "user",
-        "reply_to_message_id" => reply_to,
-        "metadata" => %{"message_type" => "text"},
-        "content" => [%{"type" => "question_answer", "action" => "close"}]
+        "actor_type" => "agent",
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Follow up?",
+            "skip_behavior" => skip,
+            "choices" => [
+              %{"id" => "action_1", "label" => "Check it"},
+              %{"id" => "dismiss", "label" => "Dismiss", "action" => "close"}
+            ]
+          }
+        ]
       }
     end
 
-    # First message in the Home window is a direct reply dismissal (no prior message in slice).
     messages = [
-      dismissal.("u-1", "msg-agent-1"),
-      %{"id" => "msg-agent-2", "kind" => "message", "actor_type" => "agent"},
-      dismissal.("u-2", nil)
+      card.("q-1", "dismiss"),
+      # Missing owner_comma_interaction_v1
+      %{
+        "message_id" => "u-unstamped",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "reply_to_message_id" => "q-1",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "q-1",
+            "choice_ids" => ["dismiss"]
+          }
+        ]
+      },
+      # Restricted session
+      %{
+        "message_id" => "u-restricted",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "owner_comma_interaction_v1" => true,
+        "reply_to_message_id" => "q-1",
+        "metadata" => %{"message_type" => "text", "restricted_session" => true},
+        "content" => [
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "q-1",
+            "choice_ids" => ["dismiss"]
+          }
+        ]
+      },
+      # Wrong user_id
+      %{
+        "message_id" => "u-wrong",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => "usr-other",
+        "owner_comma_interaction_v1" => true,
+        "reply_to_message_id" => "q-1",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "q-1",
+            "choice_ids" => ["dismiss"]
+          }
+        ]
+      },
+      # Default decide-skip (must NOT produce dismissed_card; pure skip boilerplate is excluded from conversation)
+      card.("q-decide", "decide"),
+      %{
+        "message_id" => "u-decide",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "owner_comma_interaction_v1" => true,
+        "reply_to_message_id" => "q-decide",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{"type" => "text", "text" => "Skipped"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "q-decide",
+            "choice_ids" => [],
+            "skipped" => true
+          }
+        ]
+      },
+      # Action choice tap (must NOT produce dismissed_card and must remain in conversation)
+      card.("q-action", "dismiss"),
+      %{
+        "message_id" => "u-action",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "owner_comma_interaction_v1" => true,
+        "reply_to_message_id" => "q-action",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{"type" => "text", "text" => "Check it"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "q-action",
+            "choice_ids" => ["action_1"]
+          }
+        ]
+      },
+      # Missing referenced question block (unknown skip must fail closed)
+      %{
+        "message_id" => "u-missing",
+        "kind" => "message",
+        "actor_type" => "user",
+        "user_id" => owner,
+        "owner_comma_interaction_v1" => true,
+        "reply_to_message_id" => "q-missing",
+        "metadata" => %{"message_type" => "text"},
+        "content" => [
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "q-missing",
+            "choice_ids" => [],
+            "skipped" => true
+          }
+        ]
+      }
     ]
 
-    signals = MemberPortrait.feedback_signals(nil, [], mail_interactions, messages, now_ms)
-    subjects = Enum.map(signals, & &1["subject"])
+    assert MemberPortrait.feedback_signals(profile, [], mail_interactions, messages, now_ms) == []
 
-    assert subjects == ["Weekly marketing newsletter", "Office snack survey"]
+    portrait_input = MemberPortrait.input([], messages, [], "peng", [], %{})
+    texts = Enum.map(portrait_input["conversation"] || [], & &1["text"])
+    assert texts == ["Check it"]
   end
 
   test "targets exclude preference watch targets while keeping duty/ongoing and life decision targets" do
@@ -346,5 +650,32 @@ defmodule CommaWeb.MemberPortraitTest do
     assert by_text["Skip automated green deploy pings"]["watch"] == ["#deploy-bot"]
     assert by_text["Handles production incident triage"]["watch"] == ["#eng-incidents"]
     assert by_text["Maintains gateway"]["watch"] == ["#eng-gateway"]
+  end
+
+  test "personal_signals_from_items excludes in_your_mail_folder while keeping replied_in_your_thread" do
+    now = ~U[2026-12-15 10:00:00Z]
+
+    item = fn id, rel ->
+      %Comma.Data.MemberSourceItem{
+        toolkit: "outlook",
+        app: "Outlook",
+        title: "Update #{id}",
+        excerpt: "Note #{id}",
+        url: "https://outlook.office.com/mail/#{id}",
+        relationship: rel,
+        facts: %{"messageTimestamp" => "2026-12-15T09:00:00Z"},
+        provider_ids: %{"messageId" => id, "threadId" => "t-#{id}"},
+        first_seen_at: now
+      }
+    end
+
+    signals =
+      MemberPortrait.personal_signals_from_items([
+        item.("inbox", "your_recent_inbox_and_upcoming_events"),
+        item.("folder", "in_your_mail_folder"),
+        item.("reply", "replied_in_your_thread")
+      ])
+
+    assert Enum.sort(Enum.map(signals, & &1["title"])) == ["Update inbox", "Update reply"]
   end
 end

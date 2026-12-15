@@ -258,7 +258,10 @@ sign_app() {
 }
 
 build_app() {
+  # The package's own manifest cache: other SwiftPM builds may run at the same
+  # time (build-native.ts), and the shared manifest database has one lock.
   build_args=(
+    --manifest-cache local
     --package-path "$package_dir"
     -c "$configuration"
     --product "$product"
@@ -268,7 +271,7 @@ build_app() {
   fi
 
   if [ "$package_only" = "0" ]; then
-    swift package --package-path "$package_dir" resolve
+    swift package --manifest-cache local --package-path "$package_dir" resolve
     local permission_flow="$package_dir/.build/checkouts/PermissionFlow"
     local header_patch="$helper_dir/native/macos/patches/permission-flow-stable-header.patch"
     # Keep the pinned dependency's header width stable across Settings focus changes.

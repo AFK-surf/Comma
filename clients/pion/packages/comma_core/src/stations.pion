@@ -207,7 +207,21 @@ fn profiles_key(ws : String, station : String) -> String {
 ///|
 /// What is known of `station`'s profiles in `ws` (nothing until `ReadStationProfiles`).
 pub fn Core::station_profiles(self : Core, ws : String, station : String) -> Option[StationProfilesView] {
-  self.stations.profiles.get(profiles_key(ws, station))
+  let k = profiles_key(ws, station)
+  match self.stations.profiles.get(k) {
+    Some(v) => return Some(v)
+    None => ()
+  }
+  // Read only the requested station from the restored account documents. A preview never
+  // occupies the in-flight map, so it cannot suppress the actual mesh request.
+  match self.kept_json("task_profiles:" + k) {
+    Some(v) =>
+      match comma_protocol::decode_station_profiles(v, "$") {
+        Ok(profiles) => Some(StationProfilesView::{ loading: true, failed: "", profiles })
+        Err(_) => None
+      }
+    None => None
+  }
 }
 
 fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Unit {
@@ -216,7 +230,7 @@ fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Un
     Some(v) => if v.loading { return }
     None => ()
   }
-  let kept = match self.stations.profiles.get(k) {
+  let kept = match self.station_profiles(ws, station) {
     Some(v) => v.profiles
     None => []
   }
@@ -361,6 +375,10 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
   self.stations.asked.set(id, call)
   let req = MeshAskRequest::{ link: comma_protocol::station_link(call.ws, call.station), station: call.station, relays, ips, credential: cred, method: call.method, path: call.path, headers, body: call.body }
   self.emit(if call.duplex { Effect::MeshDuplex(id, req, call.timeout_ms) } else if call.stream { Effect::MeshStream(id, req, call.timeout_ms) } else { Effect::MeshAsk(id, req, call.timeout_ms) })
+  match call.purpose {
+    StationPurpose::Duplex(key) => self.duplex_dispatched(key, id)
+    _ => ()
+  }
 }
 
 fn Core::stations_fail_all(self : Core, code : String, message : String) -> Unit {
@@ -499,6 +517,10 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
     if call.issued || call.again || st.refusing.get(link) is Some(_) {
       st.refusing.set(link, true)
       self.station_answered(call, Err((code, message)))
+    } else if !self.call_resendable(call) {
+      // (not sent again, but the credential it was refused goes, so the next ask takes one issued afresh)
+      self.forget_credential(call)
+      self.station_answered(call, Err((code, message)))
     } else {
       // The kept one goes, and the request waits for one issued afresh.
       st.creds.remove(call.ws)
@@ -509,7 +531,10 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
     // A credential the station says expired: the kept one goes, and the request waits for one issued afresh, which
     // the link takes (renewed on the connection) before the request goes again; once.
     MeshResult::MeshFailed(code, message) =>
-    if code == "credential_expired" && !call.again {
+    if code == "credential_expired" && !self.call_resendable(call) {
+      self.forget_credential(call)
+      self.station_answered(call, Err((code, message)))
+    } else if code == "credential_expired" && !call.again {
       match st.creds.get(call.ws) {
         Some((c, _)) => if c == call.sent_with { st.creds.remove(call.ws) }
         None => ()
@@ -520,6 +545,22 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
     } else {
       self.station_answered(call, Err((if code == "unreachable" || code == "timeout" { "machine_offline" } else { code }, message)))
     }
+  }
+}
+
+// (the credential `call` went with, where it is still the one kept)
+fn Core::forget_credential(self : Core, call : StationCall) -> Unit {
+  match self.stations.creds.get(call.ws) {
+    Some((c, _)) => if c == call.sent_with { self.stations.creds.remove(call.ws) }
+    None => ()
+  }
+}
+
+// (a debug action whose body went is never sent again: installing twice is not asked)
+fn Core::call_resendable(self : Core, call : StationCall) -> Bool {
+  match call.purpose {
+    StationPurpose::Duplex(key) => self.duplex_resendable(key)
+    _ => true
   }
 }
 
@@ -548,7 +589,10 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
       let view = match r {
         Ok(v) =>
         match comma_protocol::decode_station_profiles(v, "$") {
-          Ok(ps) => StationProfilesView::{ loading: false, failed: "", profiles: ps }
+          Ok(ps) => {
+            self.keep_station_profiles(k, ps)
+            StationProfilesView::{ loading: false, failed: "", profiles: ps }
+          }
           Err(_) => StationProfilesView::{ loading: false, failed: "bad_response", profiles: kept }
         }
         Err((code, _)) => StationProfilesView::{ loading: false, failed: code, profiles: kept }

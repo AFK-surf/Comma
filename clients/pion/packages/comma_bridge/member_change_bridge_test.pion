@@ -28,7 +28,7 @@ test "P1 member change: `collaboration.member_changed` left/joined/removed reach
     comma_core::ChatRow::Message(member_event("m-other", "left", "u-kai", event="collaboration.renamed")),
   ]
   let view = comma_core::ChatView::{
-    conversation_id: "t-1", group_id: "g-1", title: "Launch", rows, composer: "", has_older: false, loading: false, loading_older: false,
+    conversation_id: "t-1", group_id: "g-1", title: "Launch", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false,
     live: true, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None,
     reply_wait: comma_core::ReplyWait::NotAwaited,
   }

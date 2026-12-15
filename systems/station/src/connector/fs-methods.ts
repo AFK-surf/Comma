@@ -10,7 +10,7 @@ import type { Session } from "./session.ts";
 
 export const MAX_OUTPUT_BYTES = 64 * 1024;
 export const MAX_FILE_BYTES = 10 * 1024 * 1024;
-export const READ_STREAM_CHUNK = 64 * 1024;
+export const READ_STREAM_CHUNK = 256 * 1024;
 
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
 const attempt = <A>(f: () => Promise<A>) => Effect.tryPromise({ try: f, catch: toError });

@@ -12,8 +12,8 @@ char *comma_point_read(int gen, double x, double y, int mode, int pid, unsigned 
   (void)bx; (void)by; (void)bw; (void)bh;
   *len = 0; return NULL;
 }
-char *comma_point_read_region(int gen, double rx, double ry, double rw, double rh, long long *len) {
-  (void)gen; (void)rx; (void)ry; (void)rw; (void)rh;
+char *comma_point_read_region(int gen, unsigned int expected, double rx, double ry, double rw, double rh, long long *len) {
+  (void)expected; (void)gen; (void)rx; (void)ry; (void)rw; (void)rh;
   *len = 0; return NULL;
 }
 char *comma_point_fill_back(int gen, int pid, unsigned int wid,
@@ -28,3 +28,5 @@ char *comma_point_app_icon(const char *bundle_id, long long *len) {
   *len = 0; return NULL;
 }
 void comma_point_free(void *p) { free(p); }
+
+int comma_point_display(double x, double y, double *out) { (void)x; (void)y; (void)out; return 0; }

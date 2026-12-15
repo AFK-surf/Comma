@@ -83,23 +83,8 @@ fn parent_of(p : String) -> String {
 // `${dev}:${ino}`), modification time and size; None for anything else. One `lstat`, one `open` + `fstat` and one `stat`
 // of a path the person just used, local, no directory read: on the thread that asks, as the Electron app's
 // `fs.stat` is on its main thread.
-pub fn proactivity_stat(w : World, path : String) -> Option[HotFileStat] {
-  if path == "" {
-    return None
-  }
-  let kind = ls_fs_kind(path)
-  if !kind.starts_with("file:") {
-    return None
-  }
-  let (opened, size) = ls_fs_open_check(path)
-  if opened != 1 || size < 0L {
-    return None
-  }
-  let mtime = fs_mtime_ms(w, path)
-  if mtime < 0L {
-    return None
-  }
-  Some(HotFileStat::{ inode_key: kind.slice(5, kind.length()), mtime_ms: mtime, size_bytes: size })
+pub fn proactivity_stat(_w : World, path : String) -> Option[HotFileStat] {
+  ls_proactivity_stat(path)
 }
 
 // The package's resources: the app bundle's `Contents/Resources` on macOS, `resources` beside the executable in the
@@ -543,12 +528,24 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     let _ = install_mini_calendar(mini, mac_apps, cal_worker)
   }
   let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
+  // (the windows beside the main one the reset and the quit close: aux_windows.pion)
+  let aux = AuxWindows::new()
+  aux.mini = Some(mini)
+  aux.quick = Some(quick)
   // (the meeting recorder's own window, floating over the meeting's app where the host makes a clear panel)
   if recorder_window_supported(desktop_os()) {
-    let _ = install_recorder_window(bridge)
+    aux.recorder = Some(install_recorder_window(bridge))
   }
   let qc_dict = QuickChatDictation::new(bridge, qc_dict_worker, ws_worker=Some(qc_ws_worker), api_base=opts.api(), scripted~)
   quick.attach_dictation(qc_dict)
+  // (Quick Control Computer: macOS, beside Quick Chat and its dictation; followed each frame)
+  let cua_wake = WakeClock::new()
+  let (cua_apps_worker, cua_apps_ctx) : (ui::Worker[CuaAppCmd, CuaAppEv], ui::WorkerCtx[CuaAppCmd, CuaAppEv]) = ui::Worker::pair()
+  let cua_apps_stop = AtomicInt::new(0)
+  let cua = install_quick_cua(bridge, book, quick, cua_wake, cua_apps_worker)
+  cua.attach_dictation(qc_dict)
+  shell.cua = Some(cua)
+  let _ = ui::on_before_frame(fn() { cua.follow(signals::untracked(fn() { bridge.model.pref_on("quickChatEnabled", true) })) })
   let _ = ui::on_before_frame(fn() { qc_dict.poll() })
   // (Quick Chat's leaving windows by their time, the clock's thread waking the frame: `QcLeaveClock`)
   let _ = ui::on_before_frame(fn() { let _ = quick.poll_leave(qc_mono_ms()) })
@@ -556,9 +553,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   // (the meeting presence probe's next time woken by a clock of its own, whether a window draws or not: WakeClock)
   let meeting_wake = WakeClock::new()
   desk.on_reset_close(fn() {
-    mini.close_all_windows()
+    aux.reset_close()
     mac_apps.begin_reset()
-    quick.close_now()
   })
   desk.on_reset_done(fn() { mac_apps.reset_done() })
   // (nearby and AirDrop: nearby_host.pion, a thread for each of its lanes)
@@ -570,14 +566,28 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let (proactivity_fc_worker, proactivity_fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
   let (proactivity_sensor_worker, proactivity_sensor_ctx) : (ui::Worker[SensorWorkerCmd, SensorWorkerEv], ui::WorkerCtx[SensorWorkerCmd, SensorWorkerEv]) = ui::Worker::pair()
   let (proactivity_api_worker, proactivity_api_ctx) : (ui::Worker[ProactivityApiCmd, ProactivityApiEv], ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv]) = ui::Worker::pair()
-  // (the person's home and the file system's answers for Lane F: `proactivity_stat`)
+  let (proactivity_fs_worker, proactivity_fs_ctx) : (ui::Worker[ProactivityFsCmd, ProactivityFsEv], ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv]) = ui::Worker::pair()
+  // (the local run's calls to this computer's station, never on the render thread: proactivity_local_run.pion)
+  let (proactivity_cli_worker, proactivity_cli_ctx) : (ui::Worker[LocalCliCmd, LocalCliEv], ui::WorkerCtx[LocalCliCmd, LocalCliEv]) = ui::Worker::pair()
+  // (what the proactivity workers check as they work, kept by the render thread: `ProactivityLiveGate`)
+  let proactivity_live = proactivity_live_gate()
+  let (call_delivery_worker, call_delivery_ctx) : (ui::Worker[CallDeliveryCmd, CallDeliveryEv], ui::WorkerCtx[CallDeliveryCmd, CallDeliveryEv]) = ui::Worker::pair()
+  // (the person's home and the file system's answers for Lane F: `proactivity_stat`, run off the render thread via `proactivity_fs_worker`)
   // (the draft preview's lease and undo timers woken by a clock of their own, the preview window shown or not)
   let preview_wake = WakeClock::new()
-  shell.proactivity = Some(ProactivityHost::new(if mac { Some(proactivity_fc_worker) } else { None }, if mac { Some(proactivity_sensor_worker) } else { None }, api_worker=if mac { Some(proactivity_api_worker) } else { None }, supported=mac, home_directory=user_home(w), stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } }))
+  let file_card_presenter = FileCardPresenter::new(if mac { Some(proactivity_fc_worker) } else { None }, supported=mac)
+  nearby.set_on_prompting(fn(active : Bool) { file_card_presenter.set_explicit_surface("nearby", active) })
+  shell.file_card_presenter = Some(file_card_presenter)
+  if mac { let cd = CallDeliveryPresenter::new(file_card_presenter, dir, worker=Some(call_delivery_worker)); cd.cleanup_expired(); shell.call_delivery = Some(cd) }
+  let proactivity_host = ProactivityHost::new(None, if mac { Some(proactivity_sensor_worker) } else { None }, presenter=Some(file_card_presenter), api_worker=if mac { Some(proactivity_api_worker) } else { None }, fs_worker=if mac { Some(proactivity_fs_worker) } else { None }, live=proactivity_live, local_cli_worker=if mac { Some(proactivity_cli_worker) } else { None }, supported=mac, wall_ms=Some(fn() { clock_now_ms(w) }), mono_ms=Some(fn() { clock_monotonic_us() / 1000L }), home_directory=user_home(w), downloads_dir=downloads_dir(w), watch_has_events=ls_proactivity_watch_has_events, stat_probe=fn(p : String) { proactivity_stat(w, p) }, preview_ports=PreviewWindowPorts::{ ..preview_window_ports(), wake_at: fn(at : Int64) { preview_wake.wake_at(at) } })
+  if mac { let gp = dir + "/proactivity-governance.json"; proactivity_host.attach_governance_store(fs_read(w, gp).unwrap_or(""), fn(g) { let _ = fs_write_atomic(gp, encode_persisted_governance(g), mode_0600=true) }) }
+  shell.proactivity = Some(proactivity_host)
   follow_site_permissions(desk.sites)
   let clip = comma_host::install_clipboard(bridge)
   // (a computer's screen in the sidebar, viewed on a two-way stream the core holds with its station)
-  install_remote_screen(Some(core_screen_way(app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) })))
+  // (a device's debugging touches the disk on a thread of its own: an app read to install, a recording written)
+  let (screen_files_worker, screen_files_ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  install_remote_screen(Some(core_screen_way(app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) })), files=Some(ScreenFiles::new(screen_files_worker)))
   let res = resources_dir(w)
   // (an inheriting Windows build keeps the station release and Cua Driver where the Electron app did, and looks for them
   // there alone: `packaged_station_dir`, `inherited_computer_use_path`)
@@ -621,8 +631,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     synch_link.close(synch_abort)
     hostapi::window_set_visible(0, false)
     shell.enter_quitting()
+    cua.shutdown()
     quick.shutdown()
     match shell.point_ask { Some(pa) => pa.shutdown(); None => () }
+    aux.quit_close()
     quick.leave_clock.stop()
     meeting_wake.stop()
     preview_wake.stop()
@@ -659,7 +671,14 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let pa_env = if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("").trim() } else { "" }
   let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if mac { if pa_env != "" { pa_env } else { comma_app_state::point_to_ask_default } } else { "off" })
   point_ask.attach_station_host(station_host)
+  let (pta_worker,pta_ctx) : (ui::Worker[PointLease,Unit],ui::WorkerCtx[PointLease,Unit]) = ui::Worker::pair()
+  if mac {
+    let temp = env_get(w,"TMPDIR").unwrap_or("")
+    point_ask.endpoint = Some(PointBridge::{supervisor:pta_worker,root:point_path(dir),
+      temp:if temp == "" { "/tmp" } else { point_path(temp) },owner:"",current:None})
+  }
   shell.point_ask = Some(point_ask)
+  aux.point_ask = Some(point_ask)
   shell.point_ask_env_override = pa_env != "" && pa_env != "off"
   let _ = ui::on_before_frame(fn() { point_ask.sync_from_core() })
   bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) && !(match blender { Some(b) => b.effect(e); None => false }) { shell.effect(e) } })
@@ -709,6 +728,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     }
   })
   let sheet = if sheet_here(desktop_os()) { Some(install_onboarding_sheet(bridge)) } else { None }
+  aux.sheet = sheet
   // (the meeting lane from the start: a recording a crash interrupted is queued again at the sign-in)
   shell.more_host().wake = Some(meeting_wake)
   shell.follow_meetings()
@@ -733,6 +753,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { qc_leave_clock_run(qc_leave_clock_next(qc_leave_ch), fn() { qc_mono_ms() }, fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit { meeting_wake.run(fn() { ui::wake_now() }) })
+    spawn(s, fn() -> Unit { cua_wake.run(fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit { preview_wake.run(fn() { ui::wake_now() }) })
     spawn(s, fn() -> Unit {
       update_clock_run(update_clock, fn() { clock_monotonic_us() / 1000L }, fn() { ls_clock_now_ms() }, fn(ms : Int) { ls_sleep_ms(ms) }, fn() { ui::wake_now() })
@@ -749,7 +770,8 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     // while the handoff is tried again waits, given nothing, until it is let go)
     if station_hold == "" || handoff_retrying {
       spawn(s, fn() -> Unit {
-        let st_state = StationWorkerState::new(if res != "" { packaged_station_dir(res, desktop_os(), inherited_layout) } else { exe_dir(w) }, dir, user_home(w), desktop_os(), resources=res, inherit=inherited_layout, synch_bin~, drive_grants~)
+        let cu_env = env_get(w, if desktop_os() == DesktopOs::MacOS { Helper::ComputerUseDaemon.env_name() } else { Helper::ComputerUse.env_name() }).unwrap_or("")
+        let st_state = StationWorkerState::new(if res != "" { packaged_station_dir(res, desktop_os(), inherited_layout) } else { exe_dir(w) }, dir, user_home(w), desktop_os(), resources=res, inherit=inherited_layout, synch_bin~, drive_grants~, computer_use_env=cu_env, darwin_major=host_darwin_major(w, desktop_os()))
         st_state.station.log = fn(line : String) { hostapi::log(line) }
         match bl_control {
           Some((_, port)) => st_state.connector.client_control = ("http://127.0.0.1:" + port.to_string(), bl_token)
@@ -815,10 +837,15 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { discovery_ctx.run_loop(fn(cmd : DiscoveryCmd, emit : (DiscoveryEv) -> Unit) { discovery_step(w, cmd, emit) }) })
     nearby_run(w, s, nearby_ctxs)
     if mac {
+      spawn(s, fn() -> Unit { cua_apps_ctx.run_loop(fn(cmd : CuaAppCmd, emit : (CuaAppEv) -> Unit) { quick_cua_apps_step(w, user_home(w), cua_apps_stop, cmd, emit) }) })
       spawn(s, fn() -> Unit { notch_worker_run(w, notch_ctx) })
       spawn(s, fn() -> Unit { file_card_worker_run(w, proactivity_fc_ctx) })
       spawn(s, fn() -> Unit { sensor_worker_run(w, proactivity_sensor_ctx) })
-      spawn(s, fn() -> Unit { proactivity_api_worker_run(w, proactivity_api_ctx, opts.api(), place) })
+      spawn(s, fn() -> Unit { proactivity_api_worker_run(w, proactivity_api_ctx, opts.api(), place, proactivity_live) })
+      spawn(s, fn() -> Unit { proactivity_fs_worker_run(w, proactivity_fs_ctx, proactivity_live) })
+      spawn(s, fn() -> Unit { local_cli_worker_run(w, proactivity_cli_ctx, proactivity_live, dir + "/station") })
+      spawn(s, fn() -> Unit { call_delivery_ctx.run_loop(fn(cmd, emit) { call_delivery_worker_step(w, opts.api(), place, cmd, emit) }) })
+      spawn(s, fn() -> Unit { while ls_proactivity_watch_wait() { ui::wake_now() } })
     }
     spawn(s, fn() -> Unit { cal_ctx.run_loop(fn(cmd : CalCmd, emit : (CalEv) -> Unit) { mini_calendar_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
@@ -834,11 +861,13 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     spawn(s, fn() -> Unit { loc_ctx.run_loop(fn(cmd : LocCmd, emit : (LocEv) -> Unit) { loc_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { passkey_tunnels_run(w, passkey_ctx) })
     spawn(s, fn() -> Unit { download_ctx.run_loop(fn(cmd : BrowserDownloadCmd, emit : (BrowserDownloadEv) -> Unit) { browser_download_step(cmd, emit) }) })
+    spawn(s, fn() -> Unit { screen_files_run(w, screen_files_ctx) })
     spawn(s, fn() -> Unit {
       let roots : Map[Int, String] = Map::new()
       let order : Array[Int] = []
       drive_folder_ctx.run_loop(fn(cmd : DriveFolderCmd, emit : (DriveFolderEv) -> Unit) { drive_folder_step(w, cmd, emit, roots, order) })
     })
+    if mac { spawn(s, fn() -> Unit { run_point_bridge(pta_ctx,fn(ok) { if !ok { hostapi::log("point_ask: bridge unavailable") } }) }) }
     spawn(s, fn() -> Unit { run_point_worker(point_ctx, point_hover_gen) })
     spawn(s, fn() -> Unit {
       let env = real_browser_import_env(w, desktop_os())
@@ -973,6 +1002,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     proactivity_fc_worker.close()
     proactivity_sensor_worker.close()
     proactivity_api_worker.close()
+    proactivity_fs_worker.close()
+    proactivity_cli_worker.close()
+    ls_proactivity_watch_shutdown()
     files.close()
     audio_worker.close()
     audio_util_worker.close()
@@ -986,6 +1018,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     }
     sample_stop_worker.close()
     sample_worker.close()
+    pta_worker.close()
     point_worker.close()
     loc_worker.close()
     browser_import_worker.close()
@@ -993,7 +1026,10 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
     passkeys.close_all()
     passkey_worker.close()
     download_worker.close()
+    screen_files_worker.close()
     drive_folder_worker.close()
+    cua_apps_stop.store(1)
+    cua_apps_worker.close()
     update_clock.stop()
     updates.close()
     quit_go.close()

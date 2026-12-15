@@ -1,0 +1,231 @@
+// The computer-use session read from a Worker's steps (`computerUseSession.test.ts`, ported case by case), and what the
+// model reads for its card: only with the Debug switch on, the open chat's working Worker's history, the History panel
+// first.
+
+let cu_epoch : Int64 = 1788564963000L
+
+fn cu_json(v : json::Json) -> String {
+  match json::stringify(v) { Ok(s) => s; Err(_) => "{}" }
+}
+
+// One finished tool call: the model's request and the tool's result (`step`).
+fn cu_step(index : Int, name : String, args : json::Json, failed~ : Bool = false) -> Array[SessionHistoryRichRecord] {
+  let id = "call_" + index.to_string()
+  let at = cu_epoch + index.to_int64() * 2000L
+  let ex = fn(eid : String, lane : String, start : Int64, end : Int64) {
+    Some(SessionHistoryExecution::{ id: eid, lane, started_at_ms: start, first_token_at_ms: None, observed_at_ms: end, completed_at_ms: Some(end), duration_ms: end - start, live: false })
+  }
+  let call = json::Json::obj([("id", json::Json::Str(id + ":call")), ("kind", json::Json::Str("assistant")), ("content", json::Json::obj([("tool_calls", json::Json::Array([json::Json::obj([("id", json::Json::Str(id)), ("name", json::Json::Str(name)), ("args", args)])]))]))])
+  let status = if failed { "failed" } else { "completed" }
+  let result = json::Json::obj([("id", json::Json::Str(id + ":result")), ("kind", json::Json::Str("tool")), ("content", json::Json::obj([("type", json::Json::Str("tool_call_" + status)), ("tool_call_id", json::Json::Str(id)), ("status", json::Json::Str(status))]))])
+  let base = SessionHistoryRichRecord::{
+    id: id + ":call", kind: "assistant", event_kind: "model", summary: "", summary_code: "", input_text: "", input_source: None,
+    timestamp_ms: at, lane: "model", duration_ms: 500L, live: false, execution: ex(id + ":model", "model", at - 500L, at),
+    tool_calls: [SessionHistoryToolCall::{ id, name, summary: "", operation: "", dest_id: "", dest_name: "", action: "" }],
+    call_id: "", is_tool_event: false, tool_name: "", operation: "", action: "", dest_id: "", dest_name: "", metrics: None, raw_json: cu_json(call),
+  }
+  [
+    base,
+    SessionHistoryRichRecord::{
+      ..base,
+      id: id + ":result", kind: "tool", event_kind: if failed { "error" } else { "result" }, timestamp_ms: at + 1000L, lane: "tool", duration_ms: 900L,
+      execution: ex(id, "tool", at + 100L, at + 1000L), tool_calls: [], call_id: id, is_tool_event: true, tool_name: name, raw_json: cu_json(result),
+    },
+  ]
+}
+
+fn cu_session(steps : Array[Array[SessionHistoryRichRecord]]) -> Option[ComputerUseSession] {
+  let rs : Array[SessionHistoryRichRecord] = []
+  for s in steps {
+    for r in s {
+      rs.push(r)
+    }
+  }
+  open_computer_use_session(project_session_history_entries(rs))
+}
+
+fn cu_use(index : Int, action : String, args~ : Option[json::Json] = None) -> Array[SessionHistoryRichRecord] {
+  let fields = [("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str(action))]
+  match args { Some(a) => fields.push(("args", a)); None => () }
+  cu_step(index, "env.computer_use", json::Json::obj(fields))
+}
+
+fn cu_strs(xs : Array[String]) -> json::Json {
+  let out : Array[json::Json] = []
+  for x in xs {
+    out.push(json::Json::Str(x))
+  }
+  json::Json::Array(out)
+}
+
+fn cu_s(device : String, apps : Array[String], screen~ : String = "") -> Option[ComputerUseSession] {
+  Some(ComputerUseSession::{ device, apps, screen })
+}
+
+test "computer use: names the computer and the apps of the session that start opened" {
+  let got = cu_session([cu_step(1, "env.exec", json::Json::obj([("command", json::Json::Str("ls"))])), cu_use(2, "start", args=Some(json::Json::obj([("apps", cu_strs(["TextEdit", "Safari"]))]))), cu_use(3, "left_click", args=Some(json::Json::obj([("x", json::Json::Float(10.0))])))])
+  debug_assert(got == cu_s("dev_mac", ["TextEdit", "Safari"]), "the session start opened")
+}
+
+test "computer use: no session after end or stop; the newest after an earlier one ended" {
+  debug_assert(cu_session([cu_use(1, "start", args=Some(json::Json::obj([("apps", cu_strs(["TextEdit"]))]))), cu_use(2, "end")]) is None, "end")
+  debug_assert(cu_session([cu_use(1, "start"), cu_use(2, "stop")]) is None, "stop")
+  debug_assert(cu_session([cu_use(1, "start", args=Some(json::Json::obj([("apps", cu_strs(["TextEdit"]))]))), cu_use(2, "end"), cu_use(3, "start", args=Some(json::Json::obj([("apps", cu_strs(["Notes"]))])))]) == cu_s("dev_mac", ["Notes"]), "the newest")
+}
+
+test "computer use: shows the driven computer when start left the loaded page" {
+  debug_assert(cu_session([cu_use(1, "get-screenshot")]) == cu_s("dev_mac", []), "a later action alone")
+}
+
+test "computer use: get_app_state names the app where start was skipped or named none, never over start's apps (#7713)" {
+  debug_assert(cu_session([cu_use(1, "get_app_state", args=Some(json::Json::obj([("app", json::Json::Str("Safari"))])))]) == cu_s("dev_mac", ["Safari"]), "skipped start")
+  debug_assert(cu_session([cu_use(1, "start"), cu_use(2, "get-app-state", args=Some(json::Json::obj([("app", json::Json::Str("  Notes "))])))]) == cu_s("dev_mac", ["Notes"]), "start named none")
+  debug_assert(cu_session([cu_use(1, "start", args=Some(json::Json::obj([("apps", cu_strs(["TextEdit", "Safari"]))]))), cu_use(2, "get_app_state", args=Some(json::Json::obj([("app", json::Json::Str("Notes"))])))]) == cu_s("dev_mac", ["TextEdit", "Safari"]), "start's apps stay")
+}
+
+test "computer use: a failed start or a status check opens nothing" {
+  debug_assert(cu_session([cu_step(1, "env.computer_use", json::Json::obj([("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str("start"))]), failed=true)]) is None, "failed start")
+  debug_assert(cu_session([cu_use(1, "permissions-status")]) is None, "a status check")
+}
+
+test "computer use: listing apps or windows before a start shows nothing, then the app start names (PASSIVE_ACTIONS)" {
+  for list in ["list_apps", "list-applications", "list_windows"] {
+    debug_assert(cu_session([cu_use(1, list)]) is None, "listing alone: \{list}")
+    debug_assert(cu_session([cu_use(1, list), cu_use(2, "start", args=Some(json::Json::obj([("apps", cu_strs(["Calculator"]))])))]) == cu_s("dev_mac", ["Calculator"]), "then start: \{list}")
+  }
+}
+
+test "computer use: the computer's Android device and simulator a Worker leased, until it ends the lease" {
+  let dev = fn(tool : String, index : Int, action : String, target : String) {
+    let f = [("device_id", json::Json::Str("dev_mac")), ("environment", json::Json::Str("env")), ("action", json::Json::Str(action))]
+    if target != "" {
+      f.push(("target", json::Json::Str(target)))
+    }
+    cu_step(index, tool, json::Json::obj(f))
+  }
+  debug_assert(cu_session([dev("env.android", 1, "status", ""), dev("env.android", 2, "start", "android:3B162S00P0N00000"), dev("env.android", 3, "tap", "")]) == cu_s("dev_mac", [], screen="android:3B162S00P0N00000"), "android leased")
+  debug_assert(cu_session([dev("env.android", 1, "start", "android:emulator-5554"), dev("env.android", 2, "end", "")]) is None, "android ended")
+  let sim = "simulator:0702F8CC-2E2A-4D0A-8401-C37FA01E1646"
+  debug_assert(cu_session([dev("env.screen", 1, "start", sim), dev("env.screen", 2, "tap", "")]) == cu_s("dev_mac", [], screen=sim), "simulator leased")
+  debug_assert(cu_session([dev("env.screen", 1, "start", sim), dev("env.screen", 2, "end", "")]) is None, "simulator ended")
+  // (a target of another kind is not this tool's lease; a failed start changes nothing)
+  debug_assert(cu_session([dev("env.android", 1, "start", "simulator:X")]) is None, "not android's")
+  debug_assert(cu_session([cu_step(1, "env.android", json::Json::obj([("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str("start")), ("target", json::Json::Str("android:e"))]), failed=true)]) is None, "failed lease")
+}
+
+test "computer use: a call's args read as a JSON string; the key tells sessions apart" {
+  let rs = cu_step(1, "env.computer_use", json::Json::Str("{\"device_id\":\"dev_2\",\"action\":\"start\",\"args\":{\"apps\":[\"Notes\"]}}"))
+  debug_assert(cu_session([rs]) == cu_s("dev_2", ["Notes"]), "string args")
+  let k = ComputerUseSession::{ device: "d", apps: ["A", "B"], screen: "" }.key()
+  debug_assert(k == "d\nA\nB\n" && k != ComputerUseSession::{ device: "d", apps: ["A"], screen: "" }.key(), "the key tells sessions apart")
+}
+
+fn cu_model(on~ : Bool = true, active~ : Bool = true) -> AppModel {
+  let m = AppModel::new(tasks=[])
+  m.user_id.set("u_lin")
+  if on {
+    let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  }
+  let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
+  m.more.participant_status.set(Some(ParticipantStatusFeed::{ thread: "t1", participant_id: "p1", state: if active { "active" } else { "stopped" }, issue: "", trigger: "", source: "", profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  m
+}
+
+fn cu_loads(fx : Array[Effect]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for e in fx {
+    match e {
+      Effect::More(MoreCmd::LoadComputerUseHistory(c, p)) => out.push((c, p))
+      _ => ()
+    }
+  }
+  out
+}
+
+fn cu_stops(fx : Array[Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    match e { Effect::More(MoreCmd::StopComputerUseHistory) => n += 1; _ => () }
+  }
+  n
+}
+
+fn cu_panel_fx(fx : Array[Effect]) -> Int {
+  let mut n = 0
+  for e in fx {
+    match e { Effect::More(MoreCmd::LoadSessionHistory(_, _, _)) | Effect::More(MoreCmd::StopSessionHistoryStream) => n += 1; _ => () }
+  }
+  n
+}
+
+test "computer use: off by default reads no history; on, the open chat's working Worker's, once; stopped or elsewhere, let go" {
+  let off = cu_model(on=false)
+  debug_assert(!off.computer_use_on() && off.computer_use_history() is None, "off by default")
+  debug_assert(off.dispatch(AppAction::FollowComputerUse).length() == 0, "off: nothing read")
+  let m = cu_model()
+  debug_assert(m.computer_use_history() == Some(("t1", "p1")), "on: the chat's Worker")
+  let fx = m.dispatch(AppAction::FollowComputerUse)
+  debug_assert(cu_loads(fx) == [("t1", "p1")] && cu_panel_fx(fx) == 0, "the card's read, not the panel's")
+  debug_assert(m.dispatch(AppAction::FollowComputerUse).length() == 0, "followed already: nothing again")
+  debug_assert(cu_model(active=false).computer_use_history() is None, "a Worker not working")
+  m.route.set(Route::Home)
+  debug_assert(cu_stops(m.dispatch(AppAction::FollowComputerUse)) == 1, "another page: let go")
+  m.route.set(Route::Chat("t1"))
+  m.user_id.set("")
+  debug_assert(m.computer_use_history() is None, "signed out")
+}
+
+test "computer use: the session is read from the card's own history; the panel's History of another participant leaves it be" {
+  let m = cu_model()
+  let rich = fn(conv : String, part : String, records : Array[SessionHistoryRichRecord]) {
+    SessionHistoryRichFeed::{ conversation: conv, participant: part, records, live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }
+  }
+  let _ = m.dispatch(AppAction::FollowComputerUse)
+  m.more.computer_use_history_rich.set(Some(rich("t1", "p9", cu_use(1, "start"))))
+  debug_assert(m.computer_use_session() is None, "another participant's history")
+  m.more.computer_use_history_rich.set(Some(rich("t1", "p1", cu_use(1, "start", args=Some(json::Json::obj([("apps", cu_strs(["Safari"]))]))))))
+  // (the panel's history is another's: it does not count for the card)
+  m.more.session_history_rich.set(Some(rich("t1", "p1", [])))
+  debug_assert(m.computer_use_session() == cu_s("dev_mac", ["Safari"]), "its own")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Do(SettingsCmd::SetPref("sessionHistoryEnabled", "true"))))
+  let fx = m.dispatch(AppAction::Sidebar(SidebarAct::OpenHistory(HistoryTab::{ conversation: "t1", participant: "p2", name: "Router" })))
+  debug_assert(cu_stops(fx) == 0 && cu_loads(fx).length() == 0, "the panel's read alone")
+  debug_assert(cu_stops(m.dispatch(AppAction::FollowComputerUse)) == 0 && m.computer_use_session() == cu_s("dev_mac", ["Safari"]), "the card's kept")
+  debug_assert(cu_stops(m.dispatch(AppAction::ToggleRightSidebar)) == 0, "the panel closed: the card's untouched")
+}
+
+test "computer use: an app's tab in the open Chat Sidebar holds that app's card; the computer's display tab does not" {
+  let m = cu_model()
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenScreen("dev_mac", "display")))
+  debug_assert(m.right_sidebar_open.get() && !m.screen_in_sidebar("dev_mac", ["Safari"]), "the display's tab: not Safari's")
+  let _ = m.dispatch(AppAction::Sidebar(SidebarAct::OpenScreenApps("dev_mac", ["Safari"])))
+  debug_assert(m.screen_in_sidebar("dev_mac", ["Safari"]), "Safari's tab")
+  let mut apps_tabs = 0
+  for t in m.sidebar.tabs.get() {
+    match t {
+      SideTab::Screen(x) if x.screen == "app" => {
+        apps_tabs += 1
+        debug_assert(x.apps == ["Safari"], "an app's view of Safari alone")
+      }
+      _ => ()
+    }
+  }
+  debug_assert(apps_tabs == 1, "one app tab")
+  debug_assert(!m.screen_in_sidebar("dev_mac", ["Notes"]) && !m.screen_in_sidebar("dev_2", ["Safari"]), "another app, another computer")
+  let _ = m.dispatch(AppAction::ToggleRightSidebar)
+  debug_assert(!m.screen_in_sidebar("dev_mac", ["Safari"]), "the panel closed")
+}
+
+test "computer use: a real `call` wrapper reads its tool and params; a top-level target, even empty, is the target" {
+  let wrapped = cu_step(1, "call", json::Json::obj([("tool", json::Json::Str("env.computer_use")), ("params", json::Json::obj([("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str("start")), ("args", json::Json::obj([("apps", cu_strs(["Notes"]))]))]))]))
+  // (the protocol names a `call`'s step by its inner tool, as the history's decoder does)
+  let named : Array[SessionHistoryRichRecord] = []
+  for r in wrapped {
+    named.push(if r.kind == "assistant" { SessionHistoryRichRecord::{ ..r, tool_calls: [SessionHistoryToolCall::{ ..r.tool_calls[0], name: "env.computer_use" }] } } else { SessionHistoryRichRecord::{ ..r, tool_name: "env.computer_use" } })
+  }
+  debug_assert(cu_session([named]) == cu_s("dev_mac", ["Notes"]), "the wrapped call's params")
+  let dev = fn(target : json::Json) { cu_step(1, "env.android", json::Json::obj([("device_id", json::Json::Str("dev_mac")), ("action", json::Json::Str("start")), ("target", target), ("args", json::Json::obj([("target", json::Json::Str("android:inner"))]))])) }
+  debug_assert(cu_session([dev(json::Json::Str(""))]) is None, "an empty top-level target is not args.target")
+  debug_assert(cu_session([dev(json::Json::Str("android:top"))]) == cu_s("dev_mac", [], screen="android:top"), "the top-level one")
+  debug_assert(cu_session([dev(json::Json::Null)]) == cu_s("dev_mac", [], screen="android:inner"), "none at the top: args.target")
+}

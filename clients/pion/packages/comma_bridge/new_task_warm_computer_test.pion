@@ -1,0 +1,350 @@
+// The New task window's computer warmed before `⌘N` first opens it in the workspace (P-96): the account's machines
+// read once, then the station the window would settle on asked for its runs once; not in a Team Workspace; again in
+// a workspace entered again. Opened, and reopened, the window shows the station's run on its first frame.
+// Made-up data.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "ui"
+import "view"
+
+// (the stations' `/overview` asks still unanswered over the mesh)
+fn warm_profiles_asked(r : Run) -> Int {
+  let mut n = 0
+  for a in r.app.host.mesh_asks {
+    if a.1.path == "/overview" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// (the workspace's station list read, its presence stream aside)
+fn warm_list_reads(r : Run) -> Int {
+  let mut n = 0
+  for x in r.app.host.sent {
+    if x.req.method == "GET" && x.req.path == ws_demo_path + "/stations" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+test "New task warm: the station the window opens on is asked for its runs before the window first opens" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.app.host.core.set_station_mesh(true)
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(asked(r, "GET", ws_demo_path + "/devices") == 1 && warm_list_reads(r) == 1, "the machines read once, the window not opened")
+  debug_assert(r.app.host.core.station_profiles_here("st_lab") is None, "no station asked before the machines are known")
+  let _ = r.app.host.respond("GET", ws_demo_path + "/stations", 200, "{\"stations\":[{\"id\":\"st_off\",\"name\":\"Old Mac\",\"version\":\"1.2.0\",\"online\":false,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"},{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}")
+  let _ = r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[],\"next_cursor\":null}")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(r.b.model.new_task.get() is None, "the window is still closed")
+  debug_assert(r.app.host.core.station_profiles_here("st_lab") is Some(_) && r.app.host.core.station_profiles_here("st_off") is None, "the first station reached asked for its runs, the offline one not")
+  for _ in 0..<5 {
+    r.b.sync()
+    t.run_shown(300.0)
+  }
+  debug_assert(asked(r, "GET", ws_demo_path + "/devices") == 1 && warm_list_reads(r) == 1, "warmed once: nothing read again")
+  // (the station answers over the mesh before the window opens)
+  let h = r.app.host
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[\"https://relay.example.com\"],\"route_policy\":\"relay-first\"}"), "me")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", ws_demo_path + "/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential")
+  debug_assert(warm_profiles_asked(r) == 1 && r.app.host.mesh_asks[0].1.station == "st_lab", "one /overview, to the station warmed")
+  let overview = "{\"profiles\":[{\"id\":\"default\",\"name\":\"Default\",\"runtimes\":[\"codex\"],\"model\":\"gpt-5\",\"models\":[\"gpt-5\"]}]}"
+  h.mesh_done(h.mesh_asks[h.mesh_asks.length() - 1].0, comma_core::MeshResult::MeshAnswered(200, [], overview.to_bytes()))
+  for _ in 0..<3 {
+    r.b.sync()
+    t.run_shown(300.0)
+  }
+  debug_assert(warm_profiles_asked(r) == 0, "answered, not asked again")
+  // (the window opens on what is known: settled at once on the station warmed, on its run, never the cloud's model or
+  // Model first)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(16.0)
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "settled on it as it opens")
+  debug_assert(t.query(view::Role::Button, label="gpt-5") is Some(_) && t.query(view::Role::Button, label=comma_app::msg("station_task_model")) is None, "its run on the first frame")
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  t.run_shown(600.0)
+  // (reopened: its runs read again, the ones said before shown meanwhile)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(16.0)
+  debug_assert(warm_profiles_asked(r) == 1, "read again as it reopens")
+  debug_assert(t.query(view::Role::Button, label="gpt-5") is Some(_) && t.query(view::Role::Button, label=comma_app::msg("station_task_model")) is None, "reopened: its run on the first frame, never Model")
+  nt_type(t, "Run the tests")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "Create waits for the runs said again")
+  h.mesh_done(h.mesh_asks[h.mesh_asks.length() - 1].0, comma_core::MeshResult::MeshAnswered(200, [], overview.to_bytes()))
+  r.b.sync()
+  t.run_shown(100.0)
+  debug_assert(!t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled && t.query(view::Role::Button, label="gpt-5") is Some(_), "said again: Create")
+  t.dispose()
+}
+
+test "New task warm: a Team Workspace's computers are not warmed; a workspace entered again is" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  r.b.team(comma_core::TeamCmd::CreateTeam("Test", "test-team"))
+  debug_assert(r.app.host.core.current_workspace() == Some("ws_team"), "team workspace ready")
+  let (t, _) = nt_window(r)
+  hold.on = true
+  r.app.host.core.set_station_mesh(true)
+  for _ in 0..<3 {
+    r.b.sync()
+    t.run_shown(300.0)
+  }
+  debug_assert(asked(r, "GET", "/v1/comma/workspaces/ws_team/devices") == 0 && warm_profiles_asked(r) == 0, "a Team Workspace: nothing warmed")
+  r.app.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(r.app.host.core.current_workspace() == Some("ws_demo") && asked(r, "GET", ws_demo_path + "/devices") == 1, "the personal workspace entered: its machines read")
+  t.dispose()
+}
+
+// (Lab Mac online, as the server says it now)
+let warm_lab : String = "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}"
+let warm_none : String = "{\"devices\":[],\"next_cursor\":null}"
+
+// (the workspace's list read answered, its events' stream aside)
+fn warm_answer_list(r : Run, body : String) -> Bool {
+  for x in r.app.host.waiting() {
+    if x.req.method == "GET" && x.req.path == ws_demo_path + "/stations" {
+      r.app.host.answer_id(x.id, 200, [], body.to_bytes())
+      return true
+    }
+  }
+  false
+}
+
+// (signed in with a Team Workspace too, then into the personal one with the mesh up: warmed, the list read as `kept`
+// says and kept on the device; then the Team Workspace's machines read (its window opened and closed) and back, as on
+// a cold start: the personal workspace's list only as kept, its machines and stations read again by the warming)
+fn warm_rewarm(hold : NtHold, kept~ : String = "{\"stations\":[]}") -> (Run, ui::Tester) {
+  let r = nt_run(hold, [], mesh=false)
+  r.b.team(comma_core::TeamCmd::CreateTeam("Test", "test-team"))
+  hold.on = true
+  r.app.host.core.set_station_mesh(true)
+  let (t, _) = nt_window(r)
+  r.app.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
+  r.b.sync()
+  debug_assert(warm_answer_list(r, kept) && r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "warmed")
+  r.b.sync()
+  r.app.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_team"))
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  t.run_shown(600.0)
+  r.app.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
+  r.b.sync()
+  t.run_shown(300.0)
+  (r, t)
+}
+
+test "New task warm: with the empty list kept from before, the list read again is waited for (never given up), and the station it says online is warmed and chosen" {
+  let hold = NtHold::{ on: false }
+  let (r, t) = warm_rewarm(hold)
+  // (the computers answer first: the stations kept from before are known, but not yet read again)
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "devices")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(warm_answer_list(r, warm_lab), "the list read again still out, not given up")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(r.app.host.core.station_profiles_here("st_lab") is Some(_), "the station now online warmed")
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the window opens on it")
+  t.dispose()
+}
+
+test "New task warm: on the empty list kept from before, the window waits for the list read again: no cloud model, no Task, then the station it says online" {
+  let hold = NtHold::{ on: false }
+  let (r, t) = warm_rewarm(hold)
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "the computers answer first")
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  r.b.act(comma_app_state::AppAction::NewTaskModelsLoaded([comma_app_state::NewTaskModel::{ id: "anthropic/claude-opus-4-6", name: "Opus 4.6", vendor: "anthropic", family: "Claude", efforts: [], explicit: true, default: true }]))
+  t.run_shown(300.0)
+  nt_type(t, "Run the tests")
+  debug_assert(r.b.model.new_task_place_now() == comma_app_state::NewTaskPlaceNow::PlaceWaiting, "waiting on the list read again")
+  debug_assert(t.query(view::Role::Button, label="Opus 4.6") is None && r.b.model.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "no cloud model said, no Task made")
+  debug_assert(warm_answer_list(r, warm_lab), "read")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_lab")), "the station online")
+  t.dispose()
+}
+
+test "New task warm: the computer kept, online as kept but offline as read again, gives way once to the one read online; then stays as the machines change, and reopens on it at once" {
+  let hold = NtHold::{ on: false }
+  let (r, t) = warm_rewarm(hold, kept=warm_lab)
+  r.app.host.cmd(comma_core::CoreCmd::KeepNewTaskChoice("", "station:st_lab", ""))
+  debug_assert(r.app.host.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "the computers answer first")
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(300.0)
+  debug_assert(r.b.model.new_task_place_now() == comma_app_state::NewTaskPlaceNow::PlaceWaiting, "waiting on the list read again, not on Lab Mac as kept")
+  debug_assert(warm_answer_list(r, "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":false,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"},{\"id\":\"st_b\",\"name\":\"Build Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}"), "read")
+  r.b.sync()
+  t.run_shown(300.0)
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_b")), "the one online")
+  // (Lab Mac back while the person writes: the place stays)
+  r.b.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_lab", true), ("st_b", true)]), true))
+  t.run_shown(300.0)
+  debug_assert(nt_target(r.b.model) == Some(comma_app_state::NewTaskTarget::TargetComputer("st_b")), "no move while it is written")
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  t.run_shown(600.0)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(16.0)
+  debug_assert(r.b.model.new_task_place_now() != comma_app_state::NewTaskPlaceNow::PlaceWaiting, "reopened: settled at once, on the list read")
+  t.dispose()
+}
+
+test "New task warm: signed out while the warming's reads are out, its hold is let go at once" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  hold.on = true
+  r.app.host.core.set_station_mesh(true)
+  let (t, _) = nt_window(r)
+  debug_assert(warm_list_reads(r) == 1 && r.b.follow.warm_held == "ws_demo", "the warming holds the list while it is read")
+  // (signed out at once: the core forgets the account's lists and holds each holder's again, signed out)
+  hold.on = false
+  r.b.act(comma_app_state::AppAction::SignOut)
+  t.run_shown(300.0)
+  debug_assert(r.b.follow.warm_held == "" && r.app.host.core.station_list_view("ws_demo") is None, "let go with the account")
+  t.dispose()
+}
+
+fn cold_run(previous : comma_core::FakeHost, user : String) -> Run {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let h = app.host
+  for k in previous.store.keys() {
+    h.store.set(k, previous.store.get(k).unwrap_or(""))
+  }
+  h.seed_credential("demo-bearer", "s_demo", user, "lin@example.com")
+  let ports = app.ports(fn(_url : String) { () }, comma_app_state::Platform::MacOS, false)
+  let b = Bridge::new(BridgePorts::{ ..ports, dispatch: fn(c : comma_core::CoreCmd) { h.cmd(c) } })
+  h.start()
+  let _ = app.signals.apply(h.core)
+  b.sync()
+  Run::{ app, b, cmds: [], opened: [] }
+}
+
+fn cold_link(h : comma_core::FakeHost) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_demo\"},\"workspaces\":[],\"relay_urls\":[]}"), "station requested")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", ws_demo_path + "/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "credential")
+}
+
+fn cold_answer_mesh(h : comma_core::FakeHost, model : String) -> Unit {
+  cold_link(h)
+  let overview = "{\"profiles\":[{\"id\":\"default\",\"runtime\":\"codex\",\"model\":\"" + model + "\",\"token\":\"discard-me\"}]}"
+  for a in h.mesh_asks {
+    if a.1.path == "/overview" {
+      h.mesh_done(a.0, comma_core::MeshResult::MeshAnswered(200, [], overview.to_bytes()))
+      return
+    }
+  }
+  abort("missing overview")
+}
+
+test "B6 cold New Task shows the restored station and model before any response" {
+  let hold = NtHold::{ on: false }
+  let prior = nt_run(hold, [], mesh=false)
+  let old = prior.app.host
+  hold.on = true
+  old.core.set_station_mesh(true)
+  old.cmd(comma_core::CoreCmd::KeepNewTaskChoice("", "station:st_lab", ""))
+  prior.b.sync()
+  debug_assert(warm_answer_list(prior, warm_lab), "station list")
+  debug_assert(old.respond("GET", ws_demo_path + "/devices?limit=50", 200, "{\"devices\":[{\"device_id\":\"dev_lab\",\"station_id\":\"st_lab\",\"secret\":\"discard-me\"}]}"), "devices")
+  prior.b.sync()
+  cold_answer_mesh(old, "gpt-5")
+  for k in old.store.keys() {
+    debug_assert(!old.store.get(k).unwrap_or("").contains("discard-me"), "unknown fields not persisted")
+  }
+  let other = cold_run(old, "u_other")
+  debug_assert(other.app.host.core.station_profiles("ws_demo", "st_lab") is None && !other.app.host.core.task_machines().known, "another account")
+  let r = cold_run(old, "u_demo")
+  let h = r.app.host
+  let (t, _) = nt_window(r)
+  let warmed = asked(r, "GET", "/v1/comma/stations/me") == 1 && asked(r, "GET", ws_demo_path + "/devices") == 1
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_shown(0.0)
+  debug_assert(t.query(view::Role::Button, label="gpt-5") is Some(_) && t.query(view::Role::Button, label="Lab Mac") is Some(_) && t.query(view::Role::Button, label=comma_app::msg("station_task_model")) is None, "cold first frame must show Lab Mac and gpt-5")
+  debug_assert(warmed && h.core.task_machines().stations[0].device_id == "dev_lab" && asked(r, "GET", ws_demo_path + "/devices") == 1, "restored device and one refresh")
+  t.run_shown(300.0)
+  nt_type(t, "Check the draft")
+  debug_assert(r.b.model.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "cached runs cannot submit")
+  cold_answer_mesh(h, "gpt-6")
+  r.b.sync()
+  t.run_shown(16.0)
+  debug_assert(match h.core.station_profiles_here("st_lab") { Some(v) => v.profiles.length() == 1 && v.profiles[0].model == Some("gpt-6"); None => false }, "mesh updates core")
+  debug_assert(match r.b.model.new_task_computer_run_shown("st_lab") { Some(v) => v.model == "gpt-6"; None => false }, "mesh updates model")
+  debug_assert(t.query(view::Role::Button, label="gpt-6") is Some(_), "mesh updates chip")
+  debug_assert(r.b.model.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "mesh alone cannot submit")
+  debug_assert(warm_answer_list(r, warm_lab) && h.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "live machines")
+  r.b.sync()
+  t.run_shown(16.0)
+  debug_assert(t.query(view::Role::Button, label="gpt-6") is Some(_) && !t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "live model ready")
+  t.dispose()
+  h.cmd(comma_core::CoreCmd::SignOut)
+  debug_assert(h.core.station_profiles("ws_demo", "st_lab") is None && !h.core.task_machines().known, "sign out forgets previews")
+  for k in h.store.keys() {
+    debug_assert(!k.starts_with("acct:u_demo:task_"), "task documents removed")
+  }
+}
+
+test "B6 R2 an offline station failure stops loading and cannot submit" {
+  let hold = NtHold::{ on: false }
+  let r = nt_run(hold, [], mesh=false)
+  let h = r.app.host
+  hold.on = true
+  h.core.set_station_mesh(true)
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  debug_assert(warm_answer_list(r, "{\"stations\":[{\"id\":\"st_off\",\"name\":\"Old Mac\",\"online\":false}]}") && h.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "live roster")
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetComputer("st_off")))
+  r.b.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
+  cold_link(h)
+  debug_assert(warm_profiles_asked(r) == 1, "one profile request")
+  for a in h.mesh_asks {
+    if a.1.path == "/overview" && a.1.station == "st_off" {
+      h.mesh_done(a.0, comma_core::MeshResult::MeshFailed("machine_offline", "Offline"))
+      break
+    }
+  }
+  r.b.sync()
+  let c = r.b.model.new_task_computer.get()
+  debug_assert(c.station == "st_off" && c.failed == "machine_offline", "offline failure delivered")
+  debug_assert(!c.loading, "offline failure stops the spinner")
+  debug_assert(r.b.model.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "offline station cannot submit")
+}
+
+test "B6 R2 a cached alternate is warmed when the preferred station goes offline" {
+  let hold = NtHold::{ on: false }
+  let prior = nt_run(hold, [], mesh=false)
+  let old = prior.app.host
+  hold.on = true
+  old.core.set_station_mesh(true)
+  old.cmd(comma_core::CoreCmd::KeepNewTaskChoice("", "station:st_b", ""))
+  prior.b.sync()
+  debug_assert(warm_answer_list(prior, "{\"stations\":[{\"id\":\"st_a\",\"name\":\"A\",\"online\":true},{\"id\":\"st_b\",\"name\":\"B\",\"online\":true}]}") && old.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "previous roster")
+  prior.b.sync()
+  cold_answer_mesh(old, "gpt-5")
+  old.cmd(comma_core::CoreCmd::KeepNewTaskChoice("", "station:st_a", ""))
+  let r = cold_run(old, "u_demo")
+  let h = r.app.host
+  cold_link(h)
+  debug_assert(warm_profiles_asked(r) == 1 && h.mesh_asks[0].1.station == "st_a", "preferred station first")
+  debug_assert(match h.core.station_profiles_here("st_b") { Some(v) => v.loading && v.profiles.length() == 1; None => false }, "alternate has a restored preview")
+  debug_assert(warm_answer_list(r, "{\"stations\":[{\"id\":\"st_a\",\"name\":\"A\",\"online\":false},{\"id\":\"st_b\",\"name\":\"B\",\"online\":true}]}") && h.respond("GET", ws_demo_path + "/devices?limit=50", 200, warm_none), "preferred station offline")
+  r.b.sync()
+  r.b.sync()
+  debug_assert(r.b.model.new_task.get() is None && warm_profiles_asked(r) == 2 && h.mesh_asks[1].1.station == "st_b", "one live overview of the cached alternate before opening")
+}

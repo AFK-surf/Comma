@@ -10,7 +10,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
-import surf.comma.android.BuildConfig
+import surf.comma.android.AppVersion
 import surf.comma.android.R
 import surf.comma.android.auth.AuthState
 import surf.comma.android.settings.devices.HomeDevices
@@ -275,7 +275,7 @@ internal class RootPage(private val ctx: SettingsContext) : SettingsPage {
         val voice = link(R.drawable.ic_settings_info, R.string.ds_voice, open { surf.comma.android.settings.desktop.VoiceSettingsPage(ctx) }).opens(surf.comma.android.settings.desktop.VoiceSettingsPage.KEY)
         workspaceRows += voice
         val version = SettingsRow(activity, R.drawable.ic_settings_info, activity.getString(R.string.settings_version))
-            .value(activity.getString(R.string.settings_version_value, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
+            .value(AppVersion.of(activity).let { activity.getString(R.string.settings_version_value, it.name, it.code) })
         version.id = R.id.settings_version
         val licenses = SettingsRow(activity, R.drawable.ic_settings_licenses, activity.getString(R.string.settings_licenses))
             .value(null, chevron = true).onClick { ctx.openFromList(LicensesPage(ctx)) }

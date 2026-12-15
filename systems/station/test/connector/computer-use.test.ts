@@ -12,10 +12,12 @@ import { Effect, Exit } from "effect";
 import { applyConfigFile, defaultConfig, normalizeConfig } from "../../src/connector/config.ts";
 import { type Connector, makeConnector } from "../../src/connector/connector.ts";
 import {
+  COMPUTER_USE_AUTO_STARTED_ACTIVE_NOTE,
   COMPUTER_USE_HELLO_MESSAGE,
   COMPUTER_USE_IMAGE_MAX_BYTES,
   COMPUTER_USE_IMAGE_MAX_COUNT,
   COMPUTER_USE_IMAGE_TTL_MS,
+  COMPUTER_USE_INLINE_IMAGE_MAX_BYTES,
   COMPUTER_USE_SOCKET_DIRECTORY_NAME,
   COMPUTER_USE_SOCKET_PATH_MAX_BYTES,
   COMPUTER_USE_USER_TOOK_CONTROL_CODE,
@@ -26,6 +28,7 @@ import {
   makeComputerUse,
   makeComputerUseDaemons,
 } from "../../src/connector/computer-use.ts";
+import { type DriverConnection, makeWindowsComputerUse } from "../../src/connector/computer-use-windows.ts";
 import { ScreenHelpers } from "../../src/screens/helper.ts";
 import { tempDir } from "./support/temp.ts";
 
@@ -558,6 +561,46 @@ test("TestComputerUseBatchActionsAndOutputFlagsForwardToDaemon", macOnly, async 
   });
 });
 
+test("TestComputerUsePressGlobalKeyNeedsNoSnapshot", macOnly, async () => {
+  const daemon = await fakeDaemon('{"kind":"final","response":{"ok":true,"text":"Pressed option+command+space for the whole system."}}');
+  const c = computerUseConnector(daemon.path);
+  const result = await run(c.computerUse({ action: "press-global-key", args: { key: "option+command+space" } }));
+  assert.equal(result.ok, true);
+  assert.deepEqual((await daemon.request).action, { press_global_key: { key: "option+command+space" } });
+  assert.match(String((await run(c.computerUse({ action: "press_global_key", args: {} }))).error), /'key'/);
+});
+
+test("TestComputerUsePointToAskPassthroughAndValidation", macOnly, async () => {
+  const daemon = await fakeDaemon('{"kind":"final","response":{"ok":true,"text":"Point to Ask (hover)\\n  Active: yes"}}');
+  const c = computerUseConnector(daemon.path);
+  const res = await run(c.computerUse({
+    action: "point-to-ask",
+    args: { op: "hover", snapshot_id: "snap-1", element_index: 4 },
+  }));
+  assert.equal(res.ok, true);
+  assert.deepEqual((await daemon.request).action, {
+    point_to_ask: { op: "hover", snapshot_id: "snap-1", element_index: 4 },
+  });
+
+  const regionDaemon = await fakeDaemon('{"kind":"final","response":{"ok":true,"text":"Point to Ask (select_region)\\n  Active: yes"}}');
+  const c2 = computerUseConnector(regionDaemon.path);
+  const regionRes = await run(c2.computerUse({
+    action: "point_to_ask",
+    args: { op: "select-region", x: 10, y: 20, w: 300, h: 150 },
+  }));
+  assert.equal(regionRes.ok, true);
+  assert.deepEqual((await regionDaemon.request).action, {
+    point_to_ask: { op: "select_region", x: 10, y: 20, w: 300, h: 150 },
+  });
+
+  assert.match(String((await run(c.computerUse({ action: "point_to_ask", args: {} }))).error), /'op' is required/);
+  assert.match(String((await run(c.computerUse({ action: "point_to_ask", args: { op: "bogus" } }))).error), /must be one of/);
+  assert.match(String((await run(c.computerUse({ action: "point_to_ask", args: { op: "hover" } }))).error), /requires 'element_index'/);
+  assert.match(String((await run(c.computerUse({ action: "point_to_ask", args: { op: "hover", element_index: 2 } }))).error), /'snapshot_id' is required/);
+  assert.match(String((await run(c.computerUse({ action: "point_to_ask", args: { op: "select_region", x: 10, y: 20, w: 0, h: 50 } }))).error), /positive 'w' and 'h'/);
+  assert.match(String((await run(c.computerUse({ action: "point_to_ask", args: { op: "submit", text: "   " } }))).error), /'text' is required/);
+});
+
 test("TestComputerUseBatchActionsValidateSteps", async () => {
   const c = makeConnector({});
   assert.match(String((await run(c.computerUse({ action: "actions", args: { steps: [{ op: "press_key", key: "tab" }] } }))).error), /snapshot_id/);
@@ -616,6 +659,49 @@ test("TestComputerUseScriptExecutesMultiStepFlowOverDaemon", macOnly, async () =
     assert.equal(seen.length, 2);
     assert.deepEqual(seen[0].action.get_app_state, { app: "Notes" });
     assert.deepEqual(seen[1].action.click, { snapshot_id: "s1", element_index: 1 });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseScriptKeepsPhysicalScreenOnAutoStart", macOnly, async () => {
+  const socketPath = testSocketPath("script-physical");
+  const seen: Array<Record<string, any>> = [];
+  let started = false;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      if (parsed.action?.start) started = true;
+      const response =
+        parsed.action?.get_app_state && !started
+          ? { ok: false, error: "no active session" }
+          : { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>\n0 window\n</app_state>" };
+      conn.end(`${JSON.stringify({ kind: "final", response })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  try {
+    const c = computerUseConnector(socketPath);
+    const result = await run(
+      c.computerUse({
+        action: "script",
+        args: { code: `await cua.getAppState("Slack"); return 1;`, virtual_desktop: false },
+      }),
+    );
+    assert.equal(result.ok, true);
+    const start = seen.find((req) => req.action?.start)?.action.start;
+    assert.deepEqual(start, { apps: ["Slack"], mode: "background", virtual_desktop: false });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });
@@ -883,6 +969,948 @@ test("TestComputerUsePreservesUserTookControlCodeOnLocalMacNotchPause", macOnly,
     assert.equal(scripted.ok, false);
     assert.equal(scripted.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
     assert.match(String(scripted.error), /^user_took_control:/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseGetAppStateAutoStartsOnNoActiveSessionAndUsesHotPathAfterward", macOnly, async () => {
+  const socketPath = testSocketPath("auto-start");
+  const seen: Array<Record<string, any>> = [];
+  let sessionActive = false;
+  const jpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString("base64");
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      if (parsed.action?.start) {
+        sessionActive = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state) {
+        if (!sessionActive) {
+          conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+          return;
+        }
+        conn.end(
+          `${JSON.stringify({
+            kind: "final",
+            response: {
+              ok: true,
+              text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>ok</app_state>",
+              imageData: jpegBase64,
+              imageContentType: "image/jpeg",
+              imageWidth: 1536,
+              imageHeight: 288,
+            },
+          })}\n`,
+        );
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const helpers = new ScreenHelpers();
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+    undefined,
+    helpers,
+  );
+  try {
+    const cold = await run(
+      cu.call({
+        action: "get_app_state",
+        args: { app: "Notes", title: "Review", virtual_desktop: false },
+        session_id: "sess-cold",
+      }),
+    );
+    assert.equal(cold.ok, true);
+    assert.equal(cold.auto_started, true);
+    assert.match(String(cold.help), /get_app_state/);
+    assert.match(String(cold.image_path), /^capture-[0-9a-f]+\.jpg$/);
+    assert.equal(cold.image_content_type, "image/jpeg");
+    assert.equal(helpers.agent, "agent");
+    assert.equal(seen.length, 3);
+    assert.ok("get_app_state" in seen[0]!.action);
+    assert.deepEqual(seen[1]!.action.start, { apps: ["Notes"], mode: "background", title: "Review", virtual_desktop: false });
+    assert.ok("get_app_state" in seen[2]!.action);
+
+    // Hot path: active session sends only one get_app_state and zero start requests.
+    const hot = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-cold" }));
+    assert.equal(hot.ok, true);
+    assert.equal(hot.auto_started, undefined);
+    assert.equal(hot.help, undefined);
+    assert.equal(seen.length, 4);
+    assert.ok("get_app_state" in seen[3]!.action);
+  } finally {
+    await run(cu.shutdown);
+    helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseGetAppStateNeverAutoStartsOnStoppedForeignStartingOrHeld", macOnly, async () => {
+  const socketPath = testSocketPath("no-auto-start");
+  const seen: Array<Record<string, any>> = [];
+  let nextError = "";
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: nextError } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const helpers = new ScreenHelpers();
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+    undefined,
+    helpers,
+  );
+  try {
+    for (const err of [
+      "the user stopped this Computer Use session from the notch; ask the user before starting it again",
+      "Computer Use is currently used by another session; cannot perform actions on its session",
+      "user_took_control: the user paused this Computer Use session to take control",
+      "session is still starting; retry once start completes",
+    ]) {
+      nextError = err;
+      const res = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-x" }));
+      assert.equal(res.ok, false);
+      assert.equal(res.error, err);
+    }
+    assert.equal(seen.filter((req) => Boolean(req.action?.start)).length, 0, "must never auto-start on non-empty-session errors");
+
+    const release = helpers.hold();
+    const heldRes = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-x" }));
+    assert.equal(heldRes.ok, false);
+    assert.equal(heldRes.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    assert.equal(seen.length, 4, "must not contact daemon while desktopControl is held");
+    release(true);
+  } finally {
+    await run(cu.shutdown);
+    helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseGetAppStateAutoStartAbortsIfHeldDuringStart", macOnly, async () => {
+  const socketPath = testSocketPath("auto-start-held");
+  const seen: Array<Record<string, any>> = [];
+  const helpers = new ScreenHelpers();
+  const holdState: { release: ((immediate?: boolean) => void) | null } = { release: null };
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      if (parsed.action?.get_app_state) {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+        return;
+      }
+      if (parsed.action?.start) {
+        holdState.release = helpers.hold();
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+    undefined,
+    helpers,
+  );
+  try {
+    const res = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-held" }));
+    assert.equal(res.ok, false);
+    assert.equal(res.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    assert.equal(seen.length, 2, "must not retry get_app_state after takeover during auto-start");
+    assert.ok("get_app_state" in seen[0]!.action);
+    assert.ok("start" in seen[1]!.action);
+  } finally {
+    holdState.release?.(true);
+    await run(cu.shutdown);
+    helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseWindowsGetAppStateAutoStartsAndPreservesMultiSessionMutex", async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  const jpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString("base64");
+  const connection: DriverConnection = {
+    async callTool(name, args) {
+      calls.push([name, args]);
+      if (name === "list_apps") {
+        return { structured: { apps: [{ name: "Notepad", pid: 1140, running: true }] }, text: "", isError: false };
+      }
+      if (name === "list_windows") {
+        return { structured: { windows: [{ pid: 1140, title: "Untitled - Notepad", window_id: 42, is_on_screen: true, z_index: 1 }] }, text: "", isError: false };
+      }
+      if (name === "get_window_state") {
+        return {
+          structured: {
+            app_name: "notepad.exe",
+            window_title: "Untitled - Notepad",
+            capture_id: "cap_1",
+            screenshot_width: 800,
+            screenshot_height: 600,
+            tree_markdown: '- Window "Untitled - Notepad"',
+            elements: [],
+          },
+          image: { data: jpegBase64, mimeType: "image/jpeg" },
+          text: "",
+          isError: false,
+        };
+      }
+      return { structured: {}, text: "", isError: false };
+    },
+    close: async () => {},
+  };
+  const runtimePath = tempDir();
+  const helpers = new ScreenHelpers();
+  const win = makeWindowsComputerUse(
+    {
+      executable: "cua-driver.exe",
+      home: join(runtimePath, "cua-driver"),
+      cursorThemes: join(runtimePath, "themes"),
+      env: {},
+      storeImage: (response) =>
+        Effect.succeed({
+          ok: true,
+          image_path: response.imageContentType === "image/jpeg" ? "capture-win.jpg" : "capture-win.png",
+          image_content_type: response.imageContentType,
+        }),
+      isHeld: () => helpers.held(),
+      watchHold: (listener) => helpers.watchHold(listener),
+    },
+    async () => connection,
+  );
+  const cu = makeComputerUse(
+    { computerUseHelperApp: "cua-driver.exe", computerUseSocketPath: "", computerUseRuntimePath: runtimePath, env: {} },
+    () => {},
+    undefined,
+    helpers,
+    win,
+  );
+  try {
+    // Cold get_app_state auto-starts session A and returns help + JPEG image.
+    const cold = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "sess-A" }));
+    assert.equal(cold.ok, true);
+    assert.equal(cold.auto_started, true);
+    assert.match(String(cold.help), /get_app_state/);
+    assert.equal(cold.image_path, "capture-win.jpg");
+    assert.equal(cold.image_content_type, "image/jpeg");
+    assert.equal(calls.filter(([name]) => name === "start_session").length, 1);
+
+    // Hot path for session A does not call start_session again.
+    const hot = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "sess-A" }));
+    assert.equal(hot.ok, true);
+    assert.equal(hot.auto_started, undefined);
+    assert.equal(calls.filter(([name]) => name === "start_session").length, 1);
+
+    // Foreign session B is rejected by multi-session mutex and never bypasses ownership.
+    const foreign = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "sess-B" }));
+    assert.equal(foreign.ok, false);
+    assert.match(String(foreign.error), /another session/);
+    assert.equal(calls.filter(([name]) => name === "start_session").length, 1);
+  } finally {
+    await run(cu.shutdown);
+    helpers.dispose();
+  }
+});
+
+test("TestComputerUseMacAutoStartFailedGetAppStateReportsActiveSessionAndDeliversHelpOnNextSuccess", macOnly, async () => {
+  const socketPath = testSocketPath("mac-autostart-fail");
+  const seen: Array<Record<string, any>> = [];
+  let sessionActive = false;
+  let failOnce = true;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      seen.push(parsed);
+      if (parsed.action?.start) {
+        sessionActive = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state) {
+        if (!sessionActive) {
+          conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+          return;
+        }
+        if (failOnce) {
+          failOnce = false;
+          conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "windowNotFound app=Notes" } })}\n`);
+          return;
+        }
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>ok</app_state>" } })}\n`);
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+  );
+  try {
+    const failed = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-f" }));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.auto_started, true);
+    assert.match(String(failed.error), /windowNotFound/);
+    assert.equal(failed.text, COMPUTER_USE_AUTO_STARTED_ACTIVE_NOTE);
+    assert.equal(seen.filter((req) => Boolean(req.action?.start)).length, 1);
+
+    const recovered = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-f" }));
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.auto_started, true);
+    assert.match(String(recovered.help), /get_app_state/);
+    assert.equal(seen.filter((req) => Boolean(req.action?.start)).length, 1);
+
+    const third = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-f" }));
+    assert.equal(third.ok, true);
+    assert.equal(third.auto_started, undefined);
+    assert.equal(third.help, undefined);
+  } finally {
+    await run(cu.shutdown);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseWindowsAutoStartFailedGetAppStateDeliversHelpAndIdleExpiryRestarts", async () => {
+  const calls: Array<[string, Record<string, unknown>]> = [];
+  let now = 1_000_000;
+  const connection: DriverConnection = {
+    async callTool(name, args) {
+      calls.push([name, args]);
+      if (name === "list_apps") {
+        return { structured: { apps: [{ name: "Notepad", pid: 1140, running: true }] }, text: "", isError: false };
+      }
+      if (name === "list_windows") {
+        return { structured: { windows: [{ pid: 1140, title: "Untitled - Notepad", window_id: 42, is_on_screen: true, z_index: 1 }] }, text: "", isError: false };
+      }
+      if (name === "get_window_state") {
+        return {
+          structured: {
+            app_name: "notepad.exe",
+            window_title: "Untitled - Notepad",
+            capture_id: "cap_1",
+            screenshot_width: 800,
+            screenshot_height: 600,
+            tree_markdown: '- Window "Untitled - Notepad"',
+            elements: [],
+          },
+          text: "",
+          isError: false,
+        };
+      }
+      return { structured: {}, text: "", isError: false };
+    },
+    close: async () => {},
+  };
+  const runtimePath = tempDir();
+  const win = makeWindowsComputerUse(
+    {
+      executable: "cua-driver.exe",
+      home: join(runtimePath, "cua-driver"),
+      cursorThemes: join(runtimePath, "themes"),
+      env: {},
+      storeImage: () => Effect.succeed({ ok: true, image_path: "capture-win.jpg", image_content_type: "image/jpeg" }),
+      nowMs: () => now,
+      idleTimeoutMs: 10_000,
+    },
+    async () => connection,
+  );
+  const cu = makeComputerUse(
+    { computerUseHelperApp: "cua-driver.exe", computerUseSocketPath: "", computerUseRuntimePath: runtimePath, env: {} },
+    () => {},
+    undefined,
+    undefined,
+    win,
+  );
+  try {
+    // Auto-start succeeds, but get_app_state fails (app not running): surface active-session note and keep help owed.
+    const failed = await run(cu.call({ action: "get_app_state", args: { app: "Paint" }, session_id: "sess-w" }));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.auto_started, true);
+    assert.match(String(failed.error), /not running/);
+    assert.equal(failed.text, COMPUTER_USE_AUTO_STARTED_ACTIVE_NOTE);
+    assert.equal(calls.filter(([name]) => name === "start_session").length, 1);
+
+    // Next get_app_state succeeds on the active session and delivers owed help without re-starting.
+    const recovered = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "sess-w" }));
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.auto_started, true);
+    assert.match(String(recovered.help), /get_app_state/);
+    assert.equal(calls.filter(([name]) => name === "start_session").length, 1);
+
+    // After idle timeout expires, windows.owns(sessionKey) becomes false and get_app_state auto-starts again.
+    now += 10_001;
+    const afterIdle = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "sess-w" }));
+    assert.equal(afterIdle.ok, true);
+    assert.equal(afterIdle.auto_started, true);
+    assert.match(String(afterIdle.help), /get_app_state/);
+    assert.equal(calls.filter(([name]) => name === "start_session").length, 2);
+  } finally {
+    await run(cu.shutdown);
+  }
+});
+
+test("TestComputerUseScriptPropagatesAutoStartAndHelp", macOnly, async () => {
+  const socketPath = testSocketPath("script-autostart");
+  let sessionActive = false;
+  let seq = 0;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      if (parsed.action?.start) {
+        sessionActive = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state && !sessionActive) {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+        return;
+      }
+      seq++;
+      conn.end(
+        `${JSON.stringify({
+          kind: "final",
+          response: { ok: true, text: `Computer Use state (ComputerUseNext Snapshot: s${seq})\n<app_state>\n0 window\n1 button Save\n</app_state>` },
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+  );
+  try {
+    const first = await run(
+      cu.call({
+        action: "script",
+        session_id: "sess-script",
+        args: {
+          code: `
+            await cua.getAppState("Notes");
+            await cua.click(1);
+            return "done";
+          `,
+        },
+      }),
+    );
+    assert.equal(first.ok, true);
+    assert.equal(first.auto_started, true);
+    assert.match(String(first.help), /get_app_state/);
+    assert.equal(JSON.parse(String(first.text)).result, "done");
+
+    const second = await run(
+      cu.call({
+        action: "script",
+        session_id: "sess-script",
+        args: { code: `await cua.getAppState("Notes"); return "hot";` },
+      }),
+    );
+    assert.equal(second.ok, true);
+    assert.equal(second.auto_started, undefined);
+    assert.equal(second.help, undefined);
+  } finally {
+    await run(cu.shutdown);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseScriptFailureAndHoldPreserveAutoStartNoteAndOwedHelp", macOnly, async () => {
+  const socketPath = testSocketPath("script-fail-hold");
+  let sessionActive = false;
+  let holdOnClick = false;
+  const helpers = new ScreenHelpers();
+  const holdState: { release: ((immediate?: boolean) => void) | null } = { release: null };
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      if (parsed.action?.start) {
+        sessionActive = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.end) {
+        sessionActive = false;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state && !sessionActive) {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+        return;
+      }
+      if (parsed.action?.click && holdOnClick) {
+        holdOnClick = false;
+        holdState.release = helpers.hold();
+      }
+      conn.end(
+        `${JSON.stringify({
+          kind: "final",
+          response: { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>ok</app_state>" },
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+    undefined,
+    helpers,
+  );
+  try {
+    // 1) Script auto-starts then throws: surfaces auto_started + active note in valid JSON summary, and keeps help owed.
+    const failedScript = await run(
+      cu.call({
+        action: "script",
+        session_id: "sess-sf",
+        args: { code: `await cua.getAppState("Notes"); throw new Error("boom");` },
+      }),
+    );
+    assert.equal(failedScript.ok, false);
+    assert.equal(failedScript.auto_started, true);
+    const parsedFail = JSON.parse(String(failedScript.text));
+    assert.equal(parsedFail.auto_started, true);
+    assert.equal(parsedFail.note, COMPUTER_USE_AUTO_STARTED_ACTIVE_NOTE);
+    const afterFail = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-sf" }));
+    assert.equal(afterFail.ok, true);
+    assert.equal(afterFail.auto_started, true);
+    assert.match(String(afterFail.help), /get_app_state/);
+
+    // Reset session for mid-script takeover check.
+    assert.equal((await run(cu.call({ action: "end", session_id: "sess-sf" }))).ok, true);
+
+    // 2) Script auto-starts then user takes control mid-script: returns user_took_control and preserves helpOwed.
+    holdOnClick = true;
+    const heldScript = await run(
+      cu.call({
+        action: "script",
+        session_id: "sess-sf",
+        args: { code: `await cua.getAppState("Notes"); await cua.click(1); return "done";` },
+      }),
+    );
+    assert.equal(heldScript.ok, false);
+    assert.equal(heldScript.error_code, COMPUTER_USE_USER_TOOK_CONTROL_CODE);
+    holdState.release?.(true);
+    holdState.release = null;
+
+    const afterRelease = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-sf" }));
+    assert.equal(afterRelease.ok, true);
+    assert.equal(afterRelease.auto_started, true);
+    assert.match(String(afterRelease.help), /get_app_state/);
+  } finally {
+    holdState.release?.(true);
+    await run(cu.shutdown);
+    helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseAutoStartOmitsActiveNoteWhenSessionEndedByUser", macOnly, async () => {
+  const socketPath = testSocketPath("autostart-stopped");
+  let sessionActive = false;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      if (parsed.action?.start) {
+        sessionActive = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state) {
+        if (!sessionActive) {
+          conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+          return;
+        }
+        conn.end(
+          `${JSON.stringify({
+            kind: "final",
+            response: { ok: false, error: "the user stopped this Computer Use session from the notch; ask the user before starting it again" },
+          })}\n`,
+        );
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+  );
+  try {
+    const res = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-stop" }));
+    assert.equal(res.ok, false);
+    assert.equal(res.auto_started, true);
+    assert.equal(res.text, undefined, "stopped session must not carry a contradictory remains-active note");
+  } finally {
+    await run(cu.shutdown);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseInlineImageBase64BoundedAndFallbackReadable", async () => {
+  const runtimePath = tempDir();
+  const c = makeConnector({ computerUseRuntimePath: runtimePath });
+
+  // <= 512 KiB JPEG and PNG include inline_image_base64 matching stored bytes and remain readable via read_image.
+  for (const [mime, bytes] of [
+    ["image/jpeg", Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])],
+    ["image/png", Buffer.alloc(COMPUTER_USE_INLINE_IMAGE_MAX_BYTES, 0x5a)],
+  ] as const) {
+    const stored = await run(c.storeComputerUseImage({ imageData: bytes, imageContentType: mime, imageWidth: 100, imageHeight: 50 }));
+    assert.equal(stored.ok, true);
+    assert.equal(stored.inline_image_base64, bytes.toString("base64"));
+    const onDisk = readFileSync(join(runtimePath, "screenshots", String(stored.image_path)));
+    assert.deepEqual(onDisk, bytes);
+    const read = await run(c.readComputerUseImage(String(stored.image_path)));
+    assert.equal(read.ok, true);
+    assert.equal(read.image_base64, bytes.toString("base64"));
+  }
+
+  // > 512 KiB omits inline_image_base64 and relies on read_image fallback.
+  const largeBytes = Buffer.alloc(COMPUTER_USE_INLINE_IMAGE_MAX_BYTES + 1, 0x7f);
+  const large = await run(c.storeComputerUseImage({ imageData: largeBytes, imageContentType: "image/jpeg", imageWidth: 1536, imageHeight: 1024 }));
+  assert.equal(large.ok, true);
+  assert.equal(large.inline_image_base64, undefined);
+  const readLarge = await run(c.readComputerUseImage(String(large.image_path)));
+  assert.equal(readLarge.ok, true);
+  assert.equal(readLarge.image_base64, largeBytes.toString("base64"));
+});
+
+test("TestComputerUseScriptKeepsInlineImageBase64OutOfSummaryText", macOnly, async () => {
+  const socketPath = testSocketPath("script-inline-img");
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      conn.end(
+        `${JSON.stringify({
+          kind: "final",
+          response: {
+            ok: true,
+            text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>\n0 window\n</app_state>",
+            imageData: "AQID",
+            imageContentType: "image/jpeg",
+            imageWidth: 10,
+            imageHeight: 20,
+          },
+        })}\n`,
+      );
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  try {
+    const c = computerUseConnector(socketPath);
+    const result = await run(
+      c.computerUse({
+        action: "script",
+        args: { code: `const st = await cua.getAppState("Notes"); return st;` },
+      }),
+    );
+    assert.equal(result.ok, true);
+    assert.equal(typeof result.image_path, "string");
+    assert.equal(result.inline_image_base64, "AQID");
+    assert.ok(!String(result.text).includes("inline_image_base64"), "inline_image_base64 must never leak into script summary text JSON");
+    assert.ok(!String(result.text).includes("AQID"), "raw base64 must never leak into script summary text JSON");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseBackgroundMousePrimitivesClickHoverScrollAndBatch", macOnly, async () => {
+  for (const [action, args, expected] of [
+    [
+      "click",
+      { snapshot_id: "s1", element_index: 5, button: "right", clicks: 2, modifiers: ["cmd", "shift"] },
+      { snapshot_id: "s1", element_index: 5, button: "right", clicks: 2, modifiers: ["cmd", "shift"] },
+    ],
+    [
+      "click",
+      { snapshot_id: "s1", x: 10, y: 20, modifiers: "opt,ctrl" },
+      { snapshot_id: "s1", x: 10, y: 20, modifiers: ["opt", "ctrl"] },
+    ],
+    ["right_click", { snapshot_id: "s1", element_index: 4 }, { snapshot_id: "s1", element_index: 4 }],
+    ["double_click", { snapshot_id: "s1", x: 30, y: 40 }, { snapshot_id: "s1", x: 30, y: 40 }],
+    ["hover", { snapshot_id: "s1", element_index: 3 }, { snapshot_id: "s1", element_index: 3 }],
+    ["hover", { snapshot_id: "s1", x: 120, y: 240 }, { snapshot_id: "s1", x: 120, y: 240 }],
+    ["mouse_move", { snapshot_id: "s1", x: 15, y: 25 }, { snapshot_id: "s1", x: 15, y: 25 }],
+    ["scroll", { snapshot_id: "s1", x: 300, y: 400, direction: "left", pages: 2 }, { snapshot_id: "s1", x: 300, y: 400, direction: "left", pages: 2 }],
+    [
+      "actions",
+      {
+        snapshot_id: "s1",
+        steps: [
+          { op: "click", element_index: 2, button: "right", modifiers: ["cmd"] },
+          { op: "double_click", x: 50, y: 60 },
+          { op: "hover", x: 10, y: 20 },
+          { op: "scroll", x: 300, y: 400, direction: "right", pages: 3 },
+        ],
+      },
+      {
+        snapshot_id: "s1",
+        steps: [
+          { op: "click", element_index: 2, button: "right", modifiers: ["cmd"] },
+          { op: "click", clicks: 2, x: 50, y: 60 },
+          { op: "hover", x: 10, y: 20 },
+          { op: "scroll", x: 300, y: 400, direction: "right", pages: 3 },
+        ],
+      },
+    ],
+  ] as const) {
+    const daemon = await fakeDaemon('{"kind":"final","response":{"ok":true,"text":"state"}}');
+    const c = computerUseConnector(daemon.path);
+    const res = await run(c.computerUse({ action, args }));
+    assert.equal(res.ok, true, `${action} failed: ${String(res.error ?? "")}`);
+    assert.deepEqual((await daemon.request).action[action], expected);
+  }
+
+  // Invalid button, clicks, modifier, or missing snapshot_id on hover fail before hitting daemon.
+  for (const [action, args, pat] of [
+    ["hover", { element_index: 1 }, /snapshot_id/],
+    ["click", { snapshot_id: "s1", element_index: 1, button: "side" }, /button/],
+    ["click", { snapshot_id: "s1", element_index: 1, clicks: 4 }, /clicks/],
+    ["click", { snapshot_id: "s1", element_index: 1, modifiers: ["bogus"] }, /invalid modifier/],
+    ["actions", { snapshot_id: "s1", steps: [{ op: "click", element_index: 1, clicks: 0 }] }, /clicks/],
+    ["click", { snapshot_id: "s1", element_index: 1, button: 2 }, /button/],
+    ["click", { snapshot_id: "s1", element_index: 1, clicks: 1.5 }, /clicks/],
+    ["click", { snapshot_id: "s1", element_index: 1, clicks: "0" }, /clicks/],
+    ["scroll", { snapshot_id: "s1", element_index: 1, direction: "downward" }, /direction/],
+    ["scroll", { snapshot_id: "s1", element_index: 1, direction: "down", pages: 0 }, /pages/],
+    ["scroll", { snapshot_id: "s1", element_index: 1, direction: "down", pages: 21 }, /pages/],
+    // One bad step fails the whole batch before any step is sent.
+    [
+      "actions",
+      { snapshot_id: "s1", steps: [{ op: "click", element_index: 1 }, { op: "scroll", element_index: 2, direction: "sideways" }] },
+      /direction/,
+    ],
+  ] as const) {
+    const res = await run(makeConnector({}).computerUse({ action, args }));
+    assert.equal(res.ok, false);
+    assert.match(String(res.error), pat);
+  }
+});
+
+test("TestComputerUseWindowsRefusesMousePrimitivesItCannotCarryOut", async () => {
+  const calls: string[] = [];
+  const connection: DriverConnection = {
+    async callTool(name) {
+      calls.push(name);
+      if (name === "list_apps") return { structured: { apps: [{ name: "Notepad", pid: 1140, running: true }] }, text: "", isError: false };
+      if (name === "list_windows") {
+        return { structured: { windows: [{ pid: 1140, title: "Untitled - Notepad", window_id: 42, is_on_screen: true, z_index: 1 }] }, text: "", isError: false };
+      }
+      if (name === "get_window_state") {
+        return {
+          structured: { app_name: "notepad.exe", window_title: "Untitled - Notepad", capture_id: "cap_1", screenshot_width: 800, screenshot_height: 600, tree_markdown: "", elements: [] },
+          text: "",
+          isError: false,
+        };
+      }
+      return { structured: {}, text: "", isError: false };
+    },
+    close: async () => {},
+  };
+  const runtimePath = tempDir();
+  const helpers = new ScreenHelpers();
+  const win = makeWindowsComputerUse(
+    {
+      executable: "cua-driver.exe",
+      home: join(runtimePath, "cua-driver"),
+      cursorThemes: join(runtimePath, "themes"),
+      env: {},
+      storeImage: () => Effect.succeed({ ok: true }),
+      isHeld: () => helpers.held(),
+      watchHold: (listener) => helpers.watchHold(listener),
+    },
+    async () => connection,
+  );
+  const cu = makeComputerUse(
+    { computerUseHelperApp: "cua-driver.exe", computerUseSocketPath: "", computerUseRuntimePath: runtimePath, env: {} },
+    () => {},
+    undefined,
+    helpers,
+    win,
+  );
+  try {
+    const state = await run(cu.call({ action: "get_app_state", args: { app: "notepad" }, session_id: "s" }));
+    assert.equal(state.ok, true);
+    assert.doesNotMatch(String(state.help), /hover|args\.button|args\.x and args\.y, args\.direction/);
+    const sent = calls.length;
+    for (const [action, args, pattern] of [
+      ["hover", { snapshot_id: "x", x: 1, y: 2 }, /hover is not supported on Windows/],
+      ["press_global_key", { key: "option+command+space" }, /press_global_key is not supported on Windows/],
+      ["point_to_ask", { op: "open" }, /point_to_ask is not supported on Windows/],
+      ["right_click", { snapshot_id: "x", element_index: 1 }, /right_click is not supported on Windows/],
+      ["double_click", { snapshot_id: "x", x: 1, y: 2 }, /double_click is not supported on Windows/],
+      ["click", { snapshot_id: "x", element_index: 1, button: "right" }, /only left clicks/],
+      ["click", { snapshot_id: "x", element_index: 1, clicks: 2 }, /double and triple clicks/],
+      ["click", { snapshot_id: "x", x: 1, y: 2, modifiers: ["cmd"] }, /modifiers/],
+      ["scroll", { snapshot_id: "x", x: 1, y: 2, direction: "down" }, /scroll needs element_index on Windows/],
+      ["scroll", { snapshot_id: "x", element_index: 1, direction: "down", pages: 50 }, /pages/],
+      [
+        "actions",
+        { snapshot_id: "x", steps: [{ op: "click", x: 1, y: 2 }, { op: "hover", x: 3, y: 4 }] },
+        /steps\[1\]: hover is not supported on Windows/,
+      ],
+    ] as const) {
+      const result = await run(cu.call({ action, args, session_id: "s" }));
+      assert.equal(result.ok, false, action);
+      assert.match(String(result.error), pattern);
+    }
+    // Nothing reached the driver: not even the first, valid step of the refused batch.
+    assert.deepEqual(calls.slice(sent), []);
+  } finally {
+    await run(cu.shutdown);
+    helpers.dispose();
+  }
+});
+
+test("TestComputerUseScriptSendsNoActionWithAWrongMouseOption", macOnly, async () => {
+  const socketPath = join("/tmp", `cu-${process.pid}-${++daemonSeq}.sock`);
+  let connections = 0;
+  const server = createServer((conn) => {
+    connections++;
+    conn.destroy();
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const c = computerUseConnector(socketPath);
+  try {
+    const result = await run(
+      c.computerUse({
+        action: "script",
+        args: {
+          code: `
+            const errors = [];
+            for (const call of [
+              () => cua.click(5, { snapshotId: "s1", clicks: "0" }),
+              () => cua.click(5, { snapshotId: "s1", button: 2 }),
+              () => cua.click(5, { snapshotId: "s1", modifiers: 42 }),
+              () => cua.scroll(5, "down", "21", { snapshotId: "s1" }),
+              () => cua.scroll(5, "down", 0, { snapshotId: "s1" }),
+            ]) {
+              try { await call(); errors.push("sent"); } catch (error) { errors.push(String(error.message ?? error)); }
+            }
+            return errors;
+          `,
+        },
+      }),
+    );
+    assert.equal(result.ok, true, String(result.error ?? ""));
+    const errors = JSON.parse(String(result.text)).result as string[];
+    assert.equal(errors.length, 5);
+    for (const [error, pattern] of errors.map((e, i) => [e, [/clicks/, /button/, /modifiers/, /pages/, /pages/][i]] as const)) {
+      assert.match(error, pattern);
+    }
+    // Nothing reached the daemon.
+    assert.equal(connections, 0);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });

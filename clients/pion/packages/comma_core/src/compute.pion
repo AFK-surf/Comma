@@ -1,0 +1,880 @@
+// Settings › Compute (core compute.ts): a workspace's compute environments and workloads (one page; `after` names it),
+// the Shell a person creates, and changes to a workload. While shown, it is read again every 5 s while anything is
+// preparing or a creation waits for its answer (or the last read failed), at most 60 reads per visit; the lease back,
+// it is read again.
+//
+// A creation and a deletion each carry a request id kept on the device (`acct:<user>:computeCreation:<ws>`,
+// `computeDeletion:<ws>[:<id>]`) before they are sent: the request goes only once the store says it wrote it
+// (`Effect::StoreKeep`), so one that got no answer (the app quit, the network dropped) is asked again with the same id
+// and the server does it once. A refusal from the owner's transaction (`DELETION_REFUSALS`) committed no deletion: its
+// id is let go. Any other failure, an HTTP status included, says nothing of acceptance. An accepted deletion keeps its
+// receipt and what names its workload, so it is followed after a restart or on another page until it ends. An older
+// deletion kept as its bare request id (or without its generation) is sent again only after a fresh Delete confirmation
+// and an owner read that allows it.
+//
+// Each change answers the page under the ticket it was asked with (`ComputeView::answers`): the page keeps only its
+// latest tickets, so an answer for a workspace or selection it left is never shown. The lease closing answers each
+// change still under way as `cancelled`.
+//
+// Bounds: at most 60 sequential read cycles per page shown. Each cycle reads the page and at most one pending request
+// or off-page workload. Each change is one request.
+
+import "comma_protocol"
+import "json"
+
+let COMPUTE_EVERY_MS : Int64 = 5000L
+let COMPUTE_READS : Int = 60
+let COMPUTE_ANSWERS : Int = 8
+
+///|
+/// These owner transaction refusals commit no deletion (HTTP status alone says nothing about acceptance).
+pub let DELETION_REFUSALS : Array[String] = ["invalid_deletion_request", "revision_conflict", "stale_generation", "deletion_in_progress", "business_owner_required", "update_in_progress", "unsupported_provider", "shared_allocation"]
+
+///|
+/// What Settings › Compute asks of the core. A change carries the page's ticket; its answer comes back under it.
+pub enum ComputeCmd {
+  // The page shown: the workspace it prefers ("" the current) and the page (`after`, "" the first). The same again
+  // keeps the visit; another is a new one.
+  Open(String, String)
+  Close
+  // Read again from the start of the visit's budget (a person asked, the window came back, the local node changed).
+  Refresh
+  // (ticket, workspace, environment, name, the kept request a Retry continues ("" a new Shell))
+  Create(Int, String, String, String, String)
+  // (ticket, workspace, workload)
+  Workload(Int, String, String)
+  // (ticket, workspace, workload, generation)
+  Retry(Int, String, String, Int64)
+  // (ticket, workspace, workload, name)
+  Rename(Int, String, String, String)
+  // (ticket, workspace, workload, generation, the request to continue ("" a new one), whether a person confirmed it
+  // just now in the Delete dialog)
+  Delete(Int, String, String, Int64, String, Bool)
+}
+
+///|
+/// A Shell's creation kept until it is answered: its request id, environment and name.
+#derive(Eq)
+pub struct ComputeCreation {
+  pub request_id : String
+  pub environment_id : String
+  pub name : String
+}
+
+///|
+/// A deletion kept until its result is known: the workload, request and generation; whether its result is still
+/// unknown, whether it may be sent again, the phase it ended in ("" not yet) and the workload last seen of it.
+#derive(Eq)
+pub struct ComputeDeletion {
+  pub workload_id : String
+  pub request_id : String
+  pub generation : Int64
+  pub uncertain : Bool
+  pub can_continue : Bool
+  pub terminal : String
+  pub workload : Option[comma_protocol::ComputeWorkload]
+}
+
+///|
+/// A change's answer: the workload, or the failure's code and HTTP status (0 none).
+#derive(Eq)
+pub struct ComputeAnswer {
+  pub workload : Option[comma_protocol::ComputeWorkload]
+  pub code : String
+  pub status : Int
+}
+
+///|
+/// The page as the core holds it (compute.ts `ComputeValue`).
+#derive(Eq)
+pub struct ComputeView {
+  pub workspace : String
+  pub projection : Option[comma_protocol::ComputeProjection]
+  pub error : Bool
+  pub creation : Option[ComputeCreation]
+  pub accepted : Option[comma_protocol::ComputeWorkload]
+  pub creation_read_error : Bool
+  pub deletion : Option[ComputeDeletion]
+  pub observation_paused : Bool
+  pub answers : Array[(Int, ComputeAnswer)]
+  // (counts each time the lease closed and every change under way was answered `cancelled`)
+  pub cancelled : Int
+}
+
+enum ComputeReq {
+  // (visit, cycle) the page; the creation's answer; the deletion's or the accepted workload's exact read
+  Page(Int, Int)
+  Asked(Int, Int, String)
+  Exact(Int, Int, ComputeDeletion)
+  Accepted(Int, Int, String)
+  // (ticket, workspace, creation)
+  Create(Int, String, ComputeCreation)
+  // (ticket, workspace, workload)
+  Detail(Int, String, String)
+  // (ticket, workspace)
+  Change(Int, String)
+  // (ticket, workspace, workload, generation, target, confirmed; whether it was kept before)
+  DeleteCheck(Int, String, String, Int64, ComputeDeletion, Bool)
+  DeleteSend(Int, String, String, ComputeDeletion, Bool)
+}
+
+// What goes once the request id is written: a creation, or a deletion (as `ComputeReq::DeleteCheck`, kept before).
+enum ComputeThen {
+  Create(Int, String, ComputeCreation)
+  Delete(Int, String, String, Int64, ComputeDeletion, Bool, Bool)
+}
+
+struct ComputeState {
+  mut open : Bool
+  mut key : (String, String)
+  mut visit : Int
+  mut workspace : String
+  mut projection : Option[comma_protocol::ComputeProjection]
+  mut error : Bool
+  mut creation : Option[ComputeCreation]
+  mut accepted : Option[comma_protocol::ComputeWorkload]
+  mut creation_read_error : Bool
+  mut deletion : Option[ComputeDeletion]
+  mut reads : Int
+  seen : Array[String]
+  settled : Array[String]
+  // (the read cycle under way (0 none), the next one's number, one asked meanwhile, the creation it found kept)
+  mut cycle : Int
+  mut cycles : Int
+  mut again : Bool
+  mut kept_creation : Bool
+  mut timer : Option[Int]
+  answers : Array[(Int, ComputeAnswer)]
+  // (the changes asked and not answered yet; the request ids being written: batch, lease, account, keys, what follows)
+  inflight : Array[Int]
+  keeps : Array[(Int, Int, String, Array[(String, Option[String])], ComputeThen)]
+  mut cancelled : Int
+  mut ver : Int
+}
+
+fn new_compute() -> ComputeState {
+  ComputeState::{ open: false, key: ("", ""), visit: 0, workspace: "", projection: None, error: false, creation: None, accepted: None, creation_read_error: false, deletion: None, reads: 0, seen: [], settled: [], cycle: 0, cycles: 0, again: false, kept_creation: false, timer: None, answers: [], inflight: [], keeps: [], cancelled: 0, ver: 0 }
+}
+
+///|
+/// Whether a workload is on its way somewhere: deleting, or wanted ready while it connects, allocates or starts.
+pub fn compute_preparing(w : comma_protocol::ComputeWorkload) -> Bool {
+  match w.deletion { Some(d) if d.phase != "complete" && d.phase != "cloud_retired" => true; _ => w.desired_state == "ready" && ["waiting_connection", "allocating", "starting"].contains(w.phase) }
+}
+
+///|
+/// Whether a workload still exists for the person (not deleted, its deletion not complete).
+pub fn compute_current(w : comma_protocol::ComputeWorkload) -> Bool {
+  !["deleted", "cloud_retired"].contains(w.phase) && (match w.deletion { Some(d) => d.phase != "complete" && d.phase != "cloud_retired"; None => true })
+}
+
+pub fn Core::compute(self : Core) -> ComputeView {
+  let x = self.cstate
+  ComputeView::{
+    workspace: x.workspace, projection: x.projection, error: x.error, creation: x.creation, accepted: x.accepted,
+    creation_read_error: x.creation_read_error, deletion: x.deletion,
+    observation_paused: x.reads >= COMPUTE_READS && compute_needs(x), answers: x.answers.copy(), cancelled: x.cancelled,
+  }
+}
+
+pub fn Core::version_compute(self : Core) -> Int {
+  self.cstate.ver
+}
+
+fn Core::compute_bump(self : Core) -> Unit {
+  self.cstate.ver = self.cstate.ver + 1
+}
+
+fn Core::compute_stop_timer(self : Core) -> Unit {
+  match self.cstate.timer { Some(id) => self.cancel_timer(id); None => () }
+  self.cstate.timer = None
+}
+
+// Another account (or none): nothing of the one before is kept, nothing in flight for it applies, and the page opens
+// again for the next one (the bridge's `Open`).
+fn Core::forget_compute(self : Core) -> Unit {
+  self.compute_stop_timer()
+  let x = self.cstate
+  // (a write asked for the account before is no one's: its answer, when it comes, is dropped (`batch_kept`))
+  for k in x.keeps { self.batch_kept.remove(k.0) }
+  self.cstate = { ..new_compute(), visit: x.visit + 1, ver: x.ver + 1 }
+}
+
+// The lease closed: nothing in flight applies any more and each change under way is answered (its request id stays
+// kept); reading starts over as the lease comes back.
+fn Core::close_compute(self : Core) -> Unit {
+  self.compute_stop_timer()
+  let x = self.cstate
+  x.cycle = 0
+  x.again = false
+  for t in x.inflight.copy() { self.compute_answer(t, compute_refused("cancelled")) }
+  x.cancelled = x.cancelled + 1
+  self.compute_bump()
+}
+
+fn Core::reopen_compute(self : Core) -> Unit {
+  let x = self.cstate
+  if x.open {
+    x.reads = 0
+    self.compute_read()
+  }
+}
+
+// --- What the device keeps --------------------------------------------------------------------------------------
+
+fn Core::kept_drop(self : Core, what : String) -> Unit {
+  let k = self.acct_key(what)
+  if self.kept.contains(k) {
+    self.kept.remove(k)
+    self.emit(Effect::StoreDelete(k))
+  }
+}
+
+fn jfield(v : json::Json, key : String) -> String {
+  match v.get(key) { Some(json::Json::Str(s)) => s; _ => "" }
+}
+
+fn Core::kept_creation(self : Core, ws : String) -> Option[ComputeCreation] {
+  match self.kept_json("computeCreation:" + ws) {
+    Some(v) if jfield(v, "requestId") != "" => Some(ComputeCreation::{ request_id: jfield(v, "requestId"), environment_id: jfield(v, "environmentId"), name: jfield(v, "name") })
+    _ => None
+  }
+}
+
+fn creation_json(c : ComputeCreation) -> json::Json {
+  comma_protocol::jobj([("requestId", comma_protocol::jstr(c.request_id)), ("environmentId", comma_protocol::jstr(c.environment_id)), ("name", comma_protocol::jstr(c.name))])
+}
+
+fn Core::keep_creation(self : Core, ws : String, c : Option[ComputeCreation]) -> Unit {
+  match c {
+    Some(c) => self.put_kept("computeCreation:" + ws, creation_json(c))
+    None => self.kept_drop("computeCreation:" + ws)
+  }
+}
+
+// (the deletion kept for a workload, and the one the workspace's index names: its workload as kept, else (a terminal
+// one) as shown; an older one kept as its bare request id is uncertain, its generation unknown (0))
+fn Core::kept_deletion_of(self : Core, ws : String, id : String) -> Option[ComputeDeletion] {
+  let v = match self.kept_json("computeDeletion:" + ws + ":" + id) {
+    Some(json::Json::Str(r)) if r != "" => comma_protocol::jobj([("requestId", comma_protocol::jstr(r)), ("uncertain", json::Json::Bool(true))])
+    Some(v) if jfield(v, "requestId") != "" => v
+    _ => return None
+  }
+  let rid = jfield(v, "requestId")
+  let flag = fn(k : String) { match v.get(k) { Some(json::Json::Bool(b)) => b; _ => false } }
+  let kept = match v.get("workload") { Some(w) => match comma_protocol::decode_compute_workload(w, "$") { Ok(x) => Some(x); Err(_) => None }; None => None }
+  let shown = match self.cstate.deletion { Some(d) if d.request_id == rid => d.workload; _ => None }
+  // (the whole workload shown in memory over the receipt kept, unless the kept one is newer)
+  let workload = match (shown, kept) { (Some(s), Some(k)) if k.revision > s.revision => Some(k); (Some(s), _) => Some(s); (None, k) => k }
+  Some(ComputeDeletion::{ workload_id: id, request_id: rid, generation: match v.get("generation") { Some(json::Json::Int(n)) => n; _ => 0L }, uncertain: flag("uncertain"), can_continue: flag("canContinue"), terminal: jfield(v, "terminal"), workload })
+}
+
+fn Core::kept_deletion(self : Core, ws : String) -> Option[ComputeDeletion] {
+  // (`{id}`, or an older bare id)
+  match self.kept_json("computeDeletion:" + ws) { Some(json::Json::Str(id)) if id != "" => self.kept_deletion_of(ws, id); Some(v) if jfield(v, "id") != "" => self.kept_deletion_of(ws, jfield(v, "id")); _ => None }
+}
+
+// (a deletion as kept: an unfinished one with its workload's receipt and name; a terminal one without)
+fn deletion_json(d : ComputeDeletion) -> json::Json {
+  let f = [
+    ("requestId", comma_protocol::jstr(d.request_id)), ("uncertain", json::Json::Bool(d.uncertain)),
+    ("canContinue", json::Json::Bool(d.can_continue)), ("terminal", comma_protocol::jstr(d.terminal)),
+  ]
+  if d.generation > 0L { f.push(("generation", comma_protocol::jint(d.generation))) }
+  match d.workload { Some(w) if d.terminal == "" => f.push(("workload", comma_protocol::encode_compute_receipt(w))); _ => () }
+  comma_protocol::jobj(f)
+}
+
+fn Core::keep_deletion(self : Core, ws : String, id : String, d : Option[ComputeDeletion]) -> Unit {
+  match d {
+    Some(d) => {
+      self.put_kept("computeDeletion:" + ws + ":" + id, deletion_json(d))
+      self.put_kept("computeDeletion:" + ws, comma_protocol::jobj([("id", comma_protocol::jstr(id))]))
+    }
+    None => {
+      self.kept_drop("computeDeletion:" + ws + ":" + id)
+      self.kept_drop("computeDeletion:" + ws)
+    }
+  }
+}
+
+// A request id written as one batch whose answer is waited for (`keep_batch`); what follows goes only once it is kept.
+fn Core::compute_keep(self : Core, writes : Array[(String, Option[json::Json])], then : ComputeThen) -> Unit {
+  let ops : Array[StoreOp] = []
+  let kept : Array[(String, Option[String])] = []
+  for w in writes {
+    let k = self.acct_key(w.0)
+    let text = match w.1 { Some(v) => Some(comma_protocol::encode(v)); None => None }
+    ops.push(match text { Some(t) => StoreOp::Put(k, t); None => StoreOp::Delete(k) })
+    kept.push((k, text))
+  }
+  self.cstate.keeps.push((self.keep_batch(ops), self.lease_gen(), self.account_key, kept, then))
+}
+
+///|
+/// After each step: each request id answered written goes on (under the lease and account it was asked in); one the
+/// store did not write is answered `store_failed`, nothing sent.
+fn Core::compute_settle(self : Core) -> Unit {
+  let x = self.cstate
+  if x.keeps.length() == 0 { return }
+  let rest : Array[(Int, Int, String, Array[(String, Option[String])], ComputeThen)] = []
+  let ready : Array[(Bool, ComputeThen)] = []
+  for k in x.keeps {
+    match self.take_kept(k.0) {
+      // (another account's or none's: nothing of it taken)
+      Some(_) if k.2 != self.account_key => ()
+      // (this account's, under a lease since closed: answered as it closed, never sent; what it wrote is known as
+      // written where nothing newer took its key)
+      Some(ok) if k.1 != self.lease_gen() || self.lease().is_none() => if ok {
+        for w in k.3 { match w.1 { Some(t) if !self.kept.contains(w.0) => self.kept.set(w.0, t); _ => () } }
+        let ws = match k.4 {
+          ComputeThen::Create(_, ws, target) => {
+            if x.workspace == ws && x.creation.is_none() { match self.kept_creation(ws) { Some(c) if c == target => x.creation = Some(c); _ => () } }
+            ws
+          }
+          ComputeThen::Delete(_, ws, _, _, _, _, _) => {
+            if x.workspace == ws && x.deletion.is_none() { x.deletion = self.kept_deletion(ws) }
+            ws
+          }
+        }
+        self.compute_bump()
+        // (a lease back meanwhile: what it kept is read as at a cold start, never sent)
+        if self.lease().is_some() { self.compute_restart(ws) }
+      }
+      Some(ok) => {
+        if ok { for w in k.3 { match w.1 { Some(t) => self.kept.set(w.0, t); None => self.kept.remove(w.0) } } }
+        ready.push((ok, k.4))
+      }
+      None => rest.push(k)
+    }
+  }
+  x.keeps.clear()
+  for k in rest { x.keeps.push(k) }
+  for r in ready {
+    let (ok, then) = r
+    let ticket = match then { ComputeThen::Create(t, _, _) | ComputeThen::Delete(t, _, _, _, _, _, _) => t }
+    if !ok { self.compute_answer(ticket, compute_refused("store_failed")); continue }
+    self.compute_go(then)
+  }
+}
+
+// (a request id kept: the creation sent with it; the deletion sent with it, or, kept before, checked first)
+fn Core::compute_go(self : Core, then : ComputeThen) -> Unit {
+  let x = self.cstate
+  match then {
+    ComputeThen::Create(ticket, ws, target) => {
+      if x.workspace == ws || x.workspace == "" { x.creation = Some(target) }
+      self.compute_restart(ws)
+      let body = [("environment_id", comma_protocol::jstr(target.environment_id)), ("kind", comma_protocol::jstr("shell")), ("request_id", comma_protocol::jstr(target.request_id))]
+      if target.name != "" { body.push(("name", comma_protocol::jstr(target.name))) }
+      let _ = self.compute_send("POST", comma_protocol::compute_path(ws) + "/workloads", Some(comma_protocol::jobj(body)), ComputeReq::Create(ticket, ws, target))
+    }
+    ComputeThen::Delete(ticket, ws, id, generation, target, confirmed, saved) => {
+      if x.workspace == ws {
+        x.deletion = Some(target)
+        x.reads = 0
+        self.compute_bump()
+      }
+      let _ = if saved {
+        self.compute_send("GET", comma_protocol::compute_workload_path(ws, id), None, ComputeReq::DeleteCheck(ticket, ws, id, generation, target, confirmed))
+      } else { self.compute_delete_send(ticket, ws, id, target, generation, false) }
+    }
+  }
+}
+
+// (a new request id is being written for this key: another ask meanwhile waits for it)
+fn Core::compute_keeping(self : Core, what : String) -> Bool {
+  let k = self.acct_key(what)
+  for b in self.cstate.keeps { for w in b.3 { if w.0 == k { return true } } }
+  false
+}
+
+// A version 4 UUID from the core's randomness (`#requestId`).
+fn Core::compute_request_id(self : Core) -> String {
+  let h = hex64(self.next_random()) + hex64(self.next_random())
+  let v = "89ab".code_unit_at((self.next_random() & 3L).to_int()).to_byte()
+  let sb = StringBuilder::new()
+  sb.write_string(h.slice(0, 8).to_string() + "-" + h.slice(8, 12).to_string() + "-4" + h.slice(13, 16).to_string() + "-")
+  sb.write_byte(v)
+  sb.write_string(h.slice(17, 20).to_string() + "-" + h.slice(20, 32).to_string())
+  sb.to_string()
+}
+
+// --- Reading --------------------------------------------------------------------------------------------------------
+
+// (whether the page still needs reading: nothing read yet, something preparing, a creation awaiting its answer)
+fn compute_needs(x : ComputeState) -> Bool {
+  let p = match x.projection { Some(p) => p; None => return true }
+  if x.creation.is_some() { return true }
+  match x.deletion { Some(d) if d.uncertain || (match d.workload { Some(w) => compute_preparing(w); None => false }) => return true; _ => () }
+  for w in p.workloads {
+    let terminal = match x.deletion { Some(d) => d.terminal != "" && w.id == d.workload_id && w.generation == d.generation; None => false }
+    if compute_preparing(w) && !terminal { return true }
+  }
+  match x.accepted { Some(w) => compute_preparing(w); None => false }
+}
+
+fn Core::compute_workspace(self : Core, prefer : String) -> String {
+  for w in self.workspaces { if w.id == prefer && prefer != "" { return prefer } }
+  self.current_workspace.unwrap_or("")
+}
+
+// A visit starts: the kept first page, creation and deletion shown at once, then a first read.
+fn Core::compute_start(self : Core) -> Unit {
+  let x = self.cstate
+  let (prefer, after) = x.key
+  let ws = self.compute_workspace(prefer)
+  if ws != "" {
+    x.workspace = ws
+    x.creation = self.kept_creation(ws)
+    x.deletion = self.kept_deletion(ws)
+    if after == "" {
+      match self.kept_json("compute:" + ws) { Some(v) => match comma_protocol::decode_compute_projection(v, "$") { Ok(p) => x.projection = Some(p); Err(_) => () }; None => () }
+    }
+  }
+  self.compute_read()
+}
+
+// One read cycle now; one asked during a cycle follows it.
+fn Core::compute_read(self : Core) -> Unit {
+  let x = self.cstate
+  if !x.open || self.lease().is_none() || x.reads >= COMPUTE_READS { return }
+  if x.cycle != 0 {
+    x.again = true
+    return
+  }
+  self.compute_stop_timer()
+  let (prefer, after) = x.key
+  let ws = self.compute_workspace(prefer)
+  x.reads = x.reads + 1
+  if ws == "" {
+    x.error = true
+    self.compute_bump()
+    return self.compute_done()
+  }
+  x.workspace = ws
+  x.cycles = x.cycles + 1
+  if !self.compute_send("GET", comma_protocol::compute_page_path(ws, after), None, ComputeReq::Page(x.visit, x.cycles)) { return }
+  x.cycle = x.cycles
+}
+
+fn Core::compute_send(self : Core, method : String, path : String, body : Option[json::Json], req : ComputeReq) -> Bool {
+  self.api_request(method, path, body, Pending::Compute(self.lease_gen(), req)).is_some()
+}
+
+// The cycle ended: another asked meanwhile goes now; else the next in 5 s while something prepares (or the read
+// failed), within the visit's budget.
+fn Core::compute_done(self : Core) -> Unit {
+  let x = self.cstate
+  x.cycle = 0
+  self.compute_bump()
+  if !x.open { return }
+  if x.again {
+    x.again = false
+    return self.compute_read()
+  }
+  if !compute_waits(x) { return }
+  x.timer = Some(self.set_timer(Timer::Compute(self.lease_gen(), x.visit), COMPUTE_EVERY_MS))
+}
+
+fn Core::on_compute_timer(self : Core, gen : Int, visit : Int) -> Unit {
+  let x = self.cstate
+  x.timer = None
+  if gen == self.lease_gen() && visit == x.visit && compute_waits(x) { self.compute_read() }
+}
+
+// (another read is due in 5 s: something prepares or the last read failed, within the budget)
+fn compute_waits(x : ComputeState) -> Bool {
+  x.open && x.reads < COMPUTE_READS && (compute_needs(x) || x.error)
+}
+
+fn find_workload(rows : Array[comma_protocol::ComputeWorkload], id : String) -> Option[comma_protocol::ComputeWorkload] {
+  for w in rows { if w.id == id { return Some(w) } }
+  None
+}
+
+// The page read: what it says of preparing workloads (progress gives the budget back), then the creation kept.
+fn Core::compute_page(self : Core, cycle : Int, raw : json::Json, p : comma_protocol::ComputeProjection) -> Unit {
+  let x = self.cstate
+  let ws = x.workspace
+  x.projection = Some(p)
+  if x.key.1 == "" { self.put_kept("compute:" + ws, raw) }
+  let mut progressed = false
+  let mut any = false
+  for w in p.workloads {
+    if compute_preparing(w) {
+      any = true
+      if !x.seen.contains(w.id) { x.seen.push(w.id) }
+    } else if x.seen.contains(w.id) && !x.settled.contains(w.id) {
+      x.settled.push(w.id)
+      progressed = true
+    }
+  }
+  if progressed && any && x.reads > 1 { x.reads = 1 }
+  x.error = false
+  x.creation_read_error = false
+  let saved = self.kept_creation(ws)
+  x.creation = saved
+  x.kept_creation = saved.is_some()
+  match saved { Some(c) => if self.compute_send("GET", comma_protocol::compute_request_path(ws, c.request_id), None, ComputeReq::Asked(x.visit, cycle, c.request_id)) { return }; None => () }
+  self.compute_after_creation(cycle)
+}
+
+// The deletion kept: observed in the page, else read exactly while its result is unknown or it is under way.
+fn Core::compute_after_creation(self : Core, cycle : Int) -> Unit {
+  let x = self.cstate
+  let ws = x.workspace
+  let d = self.kept_deletion(ws)
+  x.deletion = d
+  match (d, x.projection) {
+    (Some(d), Some(p)) =>
+      match find_workload(p.workloads, d.workload_id) {
+        Some(w) => self.compute_observe(ws, d, w, false)
+        None =>
+          if !x.kept_creation && (d.uncertain || (match d.workload { Some(w) => compute_preparing(w); None => false })) {
+            if self.compute_send("GET", comma_protocol::compute_workload_path(ws, d.workload_id), None, ComputeReq::Exact(x.visit, cycle, d)) { return }
+          }
+      }
+    _ => ()
+  }
+  self.compute_after_deletion(cycle)
+}
+
+// The Shell just accepted: let go once the page lists it, else read where it is (it may be on another page).
+fn Core::compute_after_deletion(self : Core, cycle : Int) -> Unit {
+  let x = self.cstate
+  let ws = x.workspace
+  x.deletion = self.kept_deletion(ws)
+  let busy = match x.deletion { Some(d) => d.uncertain || (match d.workload { Some(w) => compute_preparing(w); None => false }); None => false }
+  match (x.accepted, x.projection) {
+    (Some(a), Some(p)) if !x.kept_creation && !busy =>
+      if find_workload(p.workloads, a.id).is_some() {
+        x.accepted = None
+      } else if self.compute_send("GET", comma_protocol::compute_workload_path(ws, a.id), None, ComputeReq::Accepted(x.visit, cycle, a.id)) { return }
+    _ => ()
+  }
+  self.compute_done()
+}
+
+// What a workload read says of a deletion asked (compute.ts `#observeDeletion`): its receipt for this very request
+// settles it (kept as the phase it ended in once the workload is gone); otherwise it may be sent again only while the
+// workload stands as it was asked (same generation, no deletion, still current).
+fn Core::compute_observe(self : Core, ws : String, target : ComputeDeletion, w : comma_protocol::ComputeWorkload, exact : Bool) -> Unit {
+  if w.id != target.workload_id { return }
+  let cur = match self.kept_deletion_of(ws, target.workload_id) { Some(c) if c.request_id == target.request_id => c; _ => return }
+  let rid = match w.deletion { Some(r) => r.request_id; None => "" }
+  if cur.terminal != "" && (rid != target.request_id || compute_current(w) || (match w.deletion { Some(r) => r.phase; None => "" }) != cur.terminal) { return }
+  match cur.workload {
+    Some(prev) => {
+      if prev.revision > w.revision { return }
+      // (acceptance cannot turn back into an unaccepted snapshot for the same request)
+      if (match prev.deletion { Some(r) => r.request_id == target.request_id; None => false }) && rid != target.request_id { return }
+    }
+    None => ()
+  }
+  let receipt = match w.deletion { Some(r) => r.generation; None => 0L }
+  let matches = rid == target.request_id && (target.generation == 0L || receipt == 0L || receipt == target.generation)
+  let observed = ComputeDeletion::{
+    ..target,
+    // (an older request gains its generation only from its own receipt)
+    generation: if target.generation == 0L && matches { receipt } else { target.generation },
+    uncertain: if matches { false } else { target.uncertain },
+    can_continue: !matches && (exact || target.can_continue) && target.generation != 0L && w.generation == target.generation && w.deletion.is_none() && compute_current(w),
+    workload: Some(w),
+  }
+  let gone = matches && !compute_current(w)
+  let kept = if gone { { ..observed, uncertain: false, can_continue: false, terminal: match w.deletion { Some(r) => r.phase; None => w.phase } } } else { observed }
+  self.keep_deletion(ws, target.workload_id, Some(kept))
+  let x = self.cstate
+  if x.workspace == ws {
+    match x.deletion { Some(d) if d.request_id == target.request_id => x.deletion = Some(kept); _ => () }
+    match x.accepted { Some(a) if gone && a.id == w.id => x.accepted = None; _ => () }
+    self.compute_bump()
+  }
+}
+
+// --- Changes --------------------------------------------------------------------------------------------------------
+
+fn Core::compute_answer(self : Core, ticket : Int, a : ComputeAnswer) -> Unit {
+  let x = self.cstate
+  let rest : Array[Int] = []
+  for t in x.inflight { if t != ticket { rest.push(t) } }
+  x.inflight.clear()
+  for t in rest { x.inflight.push(t) }
+  x.answers.push((ticket, a))
+  while x.answers.length() > COMPUTE_ANSWERS { let _ = x.answers.remove(0) }
+  self.compute_bump()
+}
+
+fn compute_failed(e : comma_protocol::ApiError) -> ComputeAnswer {
+  ComputeAnswer::{ workload: None, code: e.code, status: e.status.unwrap_or(0) }
+}
+
+fn compute_refused(code : String) -> ComputeAnswer {
+  ComputeAnswer::{ workload: None, code, status: 0 }
+}
+
+// The page of `ws` starts its reads over now: its budget back, the cycle under way followed by a new one.
+fn Core::compute_restart(self : Core, ws : String) -> Unit {
+  let x = self.cstate
+  if x.open && (x.workspace == "" || x.workspace == ws) {
+    x.reads = 0
+    self.compute_read()
+  }
+}
+
+// (a change's answer: a workload accepted earlier follows it; the page is read again either way)
+fn Core::compute_changed(self : Core, ws : String, w : Option[comma_protocol::ComputeWorkload]) -> Unit {
+  let x = self.cstate
+  match (w, x.accepted) { (Some(w), Some(a)) if x.workspace == ws && a.id == w.id => x.accepted = if compute_current(w) { Some(w) } else { None }; _ => () }
+  // (a change made while the workspace is not shown: its kept first page no longer says what is there)
+  if !x.open || x.workspace != ws { self.kept_drop("compute:" + ws) }
+  self.compute_restart(ws)
+}
+
+fn compute_id_ok(s : String) -> Bool {
+  s != "" && s.length() <= 160
+}
+
+fn Core::on_compute_cmd(self : Core, cmd : ComputeCmd) -> Unit {
+  let x = self.cstate
+  match cmd {
+    ComputeCmd::Open(prefer, after) => {
+      // (the same visit again: nothing new)
+      if x.open && x.key == (prefer, after) { return }
+      self.compute_stop_timer()
+      let ver = x.ver
+      self.cstate = { ..new_compute(), visit: x.visit + 1, ver: ver + 1, open: true, key: (prefer, after), answers: x.answers, inflight: x.inflight, keeps: x.keeps, cancelled: x.cancelled }
+      return self.compute_start()
+    }
+    ComputeCmd::Close => {
+      self.compute_stop_timer()
+      x.open = false
+      x.visit = x.visit + 1
+      x.cycle = 0
+      x.again = false
+      return self.compute_bump()
+    }
+    ComputeCmd::Refresh => {
+      x.reads = 0
+      x.seen.clear()
+      x.settled.clear()
+      return self.compute_read()
+    }
+    _ => ()
+  }
+  // (a change asked with no lease is answered at once; else it is under way till answered)
+  let ticket = match cmd { ComputeCmd::Create(t, _, _, _, _) | ComputeCmd::Workload(t, _, _) | ComputeCmd::Retry(t, _, _, _) | ComputeCmd::Rename(t, _, _, _) | ComputeCmd::Delete(t, _, _, _, _, _) => t; _ => return }
+  if self.lease().is_none() { return self.compute_answer(ticket, compute_refused("cancelled")) }
+  x.inflight.push(ticket)
+  match cmd {
+    ComputeCmd::Create(ticket, ws, env, name, retry) => {
+      if !compute_id_ok(ws) || !compute_id_ok(env) { return self.compute_answer(ticket, compute_refused("invalid")) }
+      if self.compute_keeping("computeCreation:" + ws) { return self.compute_answer(ticket, compute_refused("busy")) }
+      let n = name.trim(" \t\r\n").to_string()
+      match self.kept_creation(ws) {
+        // (kept already: sent again as it is, nothing written)
+        Some(c) if retry == "" || c.request_id == retry => self.compute_go(ComputeThen::Create(ticket, ws, c))
+        // (a Retry of a request answered or replaced meanwhile: no new Shell)
+        _ if retry != "" => {
+          self.compute_restart(ws)
+          self.compute_answer(ticket, compute_refused("settled"))
+        }
+        _ => {
+          let target = ComputeCreation::{ request_id: self.compute_request_id(), environment_id: env, name: if n.length() > 80 { n.slice(0, 80).to_string() } else { n } }
+          self.compute_keep([("computeCreation:" + ws, Some(creation_json(target)))], ComputeThen::Create(ticket, ws, target))
+        }
+      }
+    }
+    ComputeCmd::Workload(ticket, ws, id) => {
+      if !compute_id_ok(ws) || !compute_id_ok(id) { return self.compute_answer(ticket, compute_refused("invalid")) }
+      let _ = self.compute_send("GET", comma_protocol::compute_workload_path(ws, id), None, ComputeReq::Detail(ticket, ws, id))
+    }
+    ComputeCmd::Retry(ticket, ws, id, generation) => {
+      if !compute_id_ok(ws) || !compute_id_ok(id) || generation < 1L { return self.compute_answer(ticket, compute_refused("invalid")) }
+      let _ = self.compute_send("POST", comma_protocol::compute_workload_path(ws, id) + "/retry", Some(comma_protocol::jobj([("generation", comma_protocol::jint(generation))])), ComputeReq::Change(ticket, ws))
+    }
+    ComputeCmd::Rename(ticket, ws, id, name) => {
+      // (the last rename wins: the server compares no revision)
+      let n = name.trim(" \t\r\n").to_string()
+      if !compute_id_ok(ws) || !compute_id_ok(id) || n == "" || name.length() > 80 { return self.compute_answer(ticket, compute_refused("invalid")) }
+      let _ = self.compute_send("PATCH", comma_protocol::compute_workload_path(ws, id), Some(comma_protocol::jobj([("name", comma_protocol::jstr(n))])), ComputeReq::Change(ticket, ws))
+    }
+    ComputeCmd::Delete(ticket, ws, id, generation, given, confirmed) => {
+      if !compute_id_ok(ws) || !compute_id_ok(id) || generation < 1L { return self.compute_answer(ticket, compute_refused("invalid")) }
+      // (the request id is kept before anything is sent: a deletion kept is continued, or checked, never made anew)
+      let saved = self.kept_deletion_of(ws, id)
+      let shown = match x.projection { Some(p) if x.workspace == ws => find_workload(p.workloads, id); _ => None }
+      let target = match saved {
+        Some(d) => d
+        None => ComputeDeletion::{ workload_id: id, request_id: if given != "" { given } else { self.compute_request_id() }, generation, uncertain: true, can_continue: true, terminal: "", workload: match shown { Some(w) => Some(w); None => match x.accepted { Some(a) if a.id == id => Some(a); _ => None } } }
+      }
+      if self.compute_keeping("computeDeletion:" + ws + ":" + id) { return self.compute_answer(ticket, compute_refused("busy")) }
+      let then = ComputeThen::Delete(ticket, ws, id, generation, target, confirmed, saved.is_some())
+      match saved {
+        // (kept already: checked first, nothing written; its index names it again)
+        Some(_) => {
+          self.put_kept("computeDeletion:" + ws, comma_protocol::jobj([("id", comma_protocol::jstr(id))]))
+          self.compute_go(then)
+        }
+        None => self.compute_keep([("computeDeletion:" + ws + ":" + id, Some(deletion_json(target))), ("computeDeletion:" + ws, Some(comma_protocol::jobj([("id", comma_protocol::jstr(id))])))], then)
+      }
+    }
+    _ => ()
+  }
+}
+
+// (an older request without its generation goes with the one just confirmed)
+fn Core::compute_delete_send(self : Core, ticket : Int, ws : String, id : String, target : ComputeDeletion, generation : Int64, saved : Bool) -> Bool {
+  self.compute_send("POST", comma_protocol::compute_workload_path(ws, id) + "/deletion", Some(comma_protocol::jobj([("generation", comma_protocol::jint(if target.generation > 0L { target.generation } else { generation })), ("request_id", comma_protocol::jstr(target.request_id))])), ComputeReq::DeleteSend(ticket, ws, id, target, saved))
+}
+
+// (a deletion that may only be checked now: it is not sent again)
+fn Core::compute_query_only(self : Core, ws : String, id : String, target : ComputeDeletion) -> Unit {
+  let latest = self.kept_deletion_of(ws, id).unwrap_or(target)
+  let q = { ..latest, can_continue: false }
+  self.keep_deletion(ws, id, Some(q))
+  let x = self.cstate
+  if x.workspace == ws {
+    match x.deletion { Some(d) if d.request_id == q.request_id || id == d.workload_id => x.deletion = Some(q); _ => () }
+    self.compute_bump()
+  }
+}
+
+fn Core::on_compute_http(self : Core, gen : Int, req : ComputeReq, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() { return }
+  let x = self.cstate
+  let answer = self.product_answer(r, timed_out, true)
+  if gen != self.lease_gen() { return }
+  let workload = fn() -> Result[comma_protocol::ComputeWorkload, comma_protocol::ApiError] {
+    match answer {
+      Ok(v) => match comma_protocol::decode_compute_answer(v, "$") { Ok(w) => Ok(w); Err(e) => Err(comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: None }) }
+      Err(e) => Err(e)
+    }
+  }
+  match req {
+    ComputeReq::Page(visit, cycle) => {
+      if visit != x.visit || cycle != x.cycle { return }
+      match answer { Ok(v) => match comma_protocol::decode_compute_projection(v, "$") { Ok(p) => return self.compute_page(cycle, v, p); Err(_) => x.error = true }; Err(_) => x.error = true }
+      self.compute_done()
+    }
+    ComputeReq::Asked(visit, cycle, rid) => {
+      if visit != x.visit || cycle != x.cycle { return }
+      match workload() {
+        Ok(w) =>
+          if (match self.kept_creation(x.workspace) { Some(c) => c.request_id == rid; None => false }) {
+            self.keep_creation(x.workspace, None)
+            x.creation = None
+            x.accepted = if compute_current(w) { Some(w) } else { None }
+          }
+        // (a not-found read can race the original commit: the same id is asked again)
+        Err(e) => if e.status != Some(404) { x.creation_read_error = true }
+      }
+      self.compute_after_creation(cycle)
+    }
+    ComputeReq::Exact(visit, cycle, d) => {
+      if visit != x.visit || cycle != x.cycle { return }
+      match workload() { Ok(w) => self.compute_observe(x.workspace, d, w, true); Err(_) => () }
+      self.compute_after_deletion(cycle)
+    }
+    ComputeReq::Accepted(visit, cycle, _) => {
+      if visit != x.visit || cycle != x.cycle { return }
+      match workload() { Ok(w) => x.accepted = if compute_current(w) { Some(w) } else { None }; Err(_) => x.creation_read_error = true }
+      self.compute_done()
+    }
+    ComputeReq::Create(ticket, ws, target) =>
+      match workload() {
+        Ok(w) => {
+          // (a recovery or a newer creation already replaced this request)
+          if (match self.kept_creation(ws) { Some(c) => c.request_id == target.request_id; None => false }) {
+            self.keep_creation(ws, None)
+            if x.workspace == ws {
+              x.creation = None
+              x.accepted = if compute_current(w) { Some(w) } else { None }
+            }
+            self.compute_changed(ws, None)
+          }
+          self.compute_answer(ticket, ComputeAnswer::{ workload: Some(w), code: "", status: 0 })
+        }
+        Err(e) => self.compute_answer(ticket, compute_failed(e))
+      }
+    ComputeReq::Detail(ticket, ws, id) =>
+      match workload() {
+        Ok(w) => {
+          match self.kept_deletion_of(ws, id) {
+            Some(_) => {
+              self.put_kept("computeDeletion:" + ws, comma_protocol::jobj([("id", comma_protocol::jstr(id))]))
+              match self.kept_deletion(ws) {
+                Some(t) => {
+                  if x.workspace == ws { x.deletion = Some(t) }
+                  self.compute_observe(ws, t, w, true)
+                }
+                None => ()
+              }
+            }
+            None => ()
+          }
+          self.compute_answer(ticket, ComputeAnswer::{ workload: Some(w), code: "", status: 0 })
+        }
+        Err(e) => {
+          // (an owner that no longer shows the workload says nothing of the deletion: it may only be checked)
+          match self.kept_deletion_of(ws, id) { Some(t) if e.status == Some(403) || e.status == Some(404) => self.compute_query_only(ws, id, t); _ => () }
+          self.compute_answer(ticket, compute_failed(e))
+        }
+      }
+    ComputeReq::Change(ticket, ws) =>
+      match workload() {
+        Ok(w) => {
+          self.compute_changed(ws, Some(w))
+          self.compute_answer(ticket, ComputeAnswer::{ workload: Some(w), code: "", status: 0 })
+        }
+        Err(e) => {
+          // (a transport or post-commit read failure still starts the page's reads over)
+          self.compute_restart(ws)
+          self.compute_answer(ticket, compute_failed(e))
+        }
+      }
+    ComputeReq::DeleteCheck(ticket, ws, id, generation, target, confirmed) => {
+      let read = workload()
+      match read {
+        Ok(w) => {
+          self.compute_observe(ws, target, w, true)
+          if w.id == id && (match w.deletion { Some(d) => d.request_id == target.request_id; None => false }) {
+            self.compute_restart(ws)
+            return self.compute_answer(ticket, ComputeAnswer::{ workload: Some(w), code: "", status: 0 })
+          }
+        }
+        Err(_) => ()
+      }
+      // (an older request without its generation: only after a fresh Delete confirmation of this very generation, and
+      // an owner read that still allows it)
+      let resend = match read {
+        Ok(w) => target.uncertain && w.id == id && (if target.generation == 0L { confirmed && w.generation == generation && w.can_delete } else { target.generation == generation && w.generation == target.generation }) && w.deletion.is_none() && compute_current(w)
+        Err(_) => false
+      }
+      if !resend {
+        self.compute_query_only(ws, id, target)
+        self.compute_restart(ws)
+        return self.compute_answer(ticket, compute_refused("deletion_uncertain"))
+      }
+      let _ = self.compute_delete_send(ticket, ws, id, target, generation, true)
+    }
+    ComputeReq::DeleteSend(ticket, ws, id, target, saved) =>
+      match workload() {
+        Ok(w) => {
+          self.compute_observe(ws, target, w, false)
+          self.compute_changed(ws, Some(w))
+          self.compute_answer(ticket, ComputeAnswer::{ workload: Some(w), code: "", status: 0 })
+        }
+        Err(e) => {
+          // (only the owner's own refusal of a new request commits nothing: its id is let go)
+          if !saved && DELETION_REFUSALS.contains(e.code) {
+            self.keep_deletion(ws, id, None)
+            match x.deletion { Some(d) if d.request_id == target.request_id => x.deletion = None; _ => () }
+          }
+          self.compute_restart(ws)
+          self.compute_answer(ticket, if saved && target.uncertain { ComputeAnswer::{ workload: None, code: "deletion_uncertain", status: e.status.unwrap_or(0) } } else { compute_failed(e) })
+        }
+      }
+  }
+}

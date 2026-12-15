@@ -209,14 +209,14 @@ struct CardControllerTests {
         controller.show(harness.card("c1"))
         defer { controller.finishLeaving() }
         var tall = harness.card("c2")
-        tall.anchorRect = AnchorRect(x: 100, y: 60, width: 600, height: 880)
+        tall.placementSpec = .anchored(anchorRect: AnchorRect(x: 100, y: 60, width: 600, height: 880), placement: .outside)
         controller.show(tall)
         #expect(harness.sink.events == [
             .shown(cardId: "c1"), .skipped(cardId: "c2", reason: .noRoom), .closed(cardId: "c1", reason: .replaced),
         ])
         #expect(!controller.isShowing)
         var nowhere = harness.card("c3")
-        nowhere.anchorRect = AnchorRect(x: 0, y: 0, width: 0, height: 0)
+        nowhere.placementSpec = .anchored(anchorRect: AnchorRect(x: 0, y: 0, width: 0, height: 0), placement: .outside)
         controller.show(nowhere)
         #expect(harness.sink.events.last == .skipped(cardId: "c3", reason: .noScreen))
     }
@@ -327,8 +327,8 @@ struct CardControllerTests {
         #expect(harness.sink.events.last == .action(cardId: "c1", action: .attach))
     }
 
-    /// Only the controls take the pointer: the words, the room between them
-    /// and the blur around them let every click, scroll and hover through.
+    /// Only the controls (and the draggable icon + filename) take the pointer: the subtitle,
+    /// the room below and around them, and the blur let every click, scroll and hover through.
     @Test func thePointerReachesOnlyTheControls() {
         let harness = Harness()
         let controller = harness.controller
@@ -336,18 +336,56 @@ struct CardControllerTests {
         defer { controller.finishLeaving() }
         harness.layOut()
         let hosting = controller.hostingView
-        #expect(controller.target(at: harness.point(.title)) == nil)
+        #expect(controller.target(at: harness.point(.title)) == .visual)
         #expect(controller.target(at: harness.point(.subtitle)) == nil)
         #expect(controller.target(at: CGPoint(x: 4, y: 4)) == nil)
-        #expect(hosting.hitTest(hosting.convert(harness.point(.title), to: hosting.superview)) == nil)
+        #expect(hosting.hitTest(hosting.convert(harness.point(.subtitle), to: hosting.superview)) == nil)
+        #expect(hosting.hitTest(hosting.convert(CGPoint(x: 4, y: 4), to: hosting.superview)) == nil)
         #expect(controller.target(at: harness.point(.visual)) == .visual)
         #expect(controller.target(at: harness.point(.dismiss)) == .dismiss)
 
-        controller.syncPointerPassThrough(at: harness.screenPoint(harness.point(.title)))
+        controller.syncPointerPassThrough(at: harness.screenPoint(harness.point(.subtitle)))
         #expect(controller.panel.ignoresMouseEvents)
+        controller.syncPointerPassThrough(at: harness.screenPoint(harness.point(.title)))
+        #expect(!controller.panel.ignoresMouseEvents)
+        #expect(controller.model.hovered == .visual)
         controller.syncPointerPassThrough(at: harness.screenPoint(harness.point(.primary)))
         #expect(!controller.panel.ignoresMouseEvents)
         #expect(controller.model.hovered == .primary)
+    }
+
+    @Test func draggingFromTitleCoversVisualGapStopsAboveSubtitleAndStartsDrag() {
+        let harness = Harness()
+        let controller = harness.controller
+        controller.show(harness.card())
+        defer { controller.finishLeaving() }
+        harness.layOut()
+        let visual = controller.model.regions[.visual]!
+        let title = controller.model.regions[.title]!
+        let subtitle = controller.model.regions[.subtitle]!
+        let insets = controller.model.insets
+        func at(_ x: CGFloat, _ y: CGFloat) -> CardTarget? {
+            controller.target(at: CGPoint(x: x + insets.left, y: y + insets.top))
+        }
+        // Gap between icon and filename stays continuously draggable with no dead zone.
+        #expect(at(visual.maxX + 2, title.midY) == .visual)
+        #expect(at(title.minX - 2, title.midY) == .visual)
+        #expect(at((visual.maxX + title.minX) / 2, title.midY) == .visual)
+        // Bottom edge stops strictly at title.maxY: inside title.maxY hits, 1pt below title and subtitle top pass through.
+        #expect(at(title.midX, title.maxY - 0.5) == .visual)
+        #expect(at(title.midX, title.maxY) == nil)
+        #expect(at(title.midX, title.maxY + 1) == nil)
+        #expect(at(subtitle.midX, subtitle.minY) == nil)
+        // Pressing on title arms `.visual` drag, moving past the drag threshold keeps `.visual` pressed, and entering drag emits `drag_started`.
+        let start = harness.point(.title)
+        #expect(controller.pressBegan(at: start) == .visual)
+        #expect(controller.isPressing(.visual))
+        let dragged = CGPoint(x: start.x + 8, y: start.y)
+        controller.pressMoved(to: dragged)
+        #expect(controller.isPressing(.visual))
+        controller.dragBegan()
+        #expect(controller.isDragging)
+        #expect(harness.sink.events.last == .action(cardId: "c1", action: .dragStarted))
     }
 
     @Test func aPreviewOrAPathlessFileIsNeverDragged() {
@@ -356,8 +394,9 @@ struct CardControllerTests {
             let controller = harness.controller
             controller.show(content)
             harness.layOut()
-            // The file is no control then: the pointer goes through it.
+            // The file is no control then: the pointer goes through both icon and filename.
             #expect(controller.target(at: harness.point(.visual)) == nil)
+            #expect(controller.target(at: harness.point(.title)) == nil)
             controller.dragBegan()
             #expect(!controller.isDragging)
             #expect(harness.sink.events == [.shown(cardId: "c1")])
@@ -884,9 +923,288 @@ struct CardControllerTests {
         controller.handle(.hide(cardId: "c1", immediate: false))
         #expect(!controller.isExiting)
         #expect(controller.panel.ignoresMouseEvents)
-        controller.dragEnded()
+        controller.dragEnded(completed: false)
         #expect(controller.isExiting)
-        #expect(harness.sink.events.last == .closed(cardId: "c1", reason: .hidden))
+        #expect(harness.sink.events == [
+            .shown(cardId: "c1"),
+            .action(cardId: "c1", action: .dragStarted),
+            .action(cardId: "c1", action: .dragCancelled),
+            .closed(cardId: "c1", reason: .hidden),
+        ])
+    }
+
+    @Test func completedDragDuringDeferredHideEmitsDragCompletedBeforeClosed() {
+        let harness = Harness()
+        let controller = harness.controller
+        controller.show(harness.card())
+        defer { controller.finishLeaving() }
+        controller.dragBegan()
+        // AX/assistive activate must be blocked while dragging or pending deferred hide.
+        controller.model.activate?(.primary)
+        controller.model.activate?(.dismiss)
+        controller.handle(.hide(cardId: "c1", immediate: false))
+        #expect(!controller.isExiting)
+        controller.model.activate?(.primary)
+        controller.model.activate?(.dismiss)
+        controller.dragEnded(completed: true)
+        #expect(controller.isExiting)
+        #expect(harness.sink.events == [
+            .shown(cardId: "c1"),
+            .action(cardId: "c1", action: .dragStarted),
+            .action(cardId: "c1", action: .dragCompleted),
+            .closed(cardId: "c1", reason: .hidden),
+        ])
+        controller.dragEnded(completed: true)
+        #expect(harness.sink.events.count == 4)
+    }
+
+    @Test func cancelledDragKeepsCardAliveAndResumesAutoDismiss() {
+        let harness = Harness()
+        let controller = harness.controller
+        var clock = 100.0
+        controller.now = { clock }
+        controller.show(harness.card(autoDismissMs: 10_000))
+        defer { controller.finishLeaving() }
+        harness.layOut()
+        clock += 3
+        controller.dragBegan()
+        #expect(harness.later.pending.isEmpty)
+        clock += 20
+        controller.dragEnded(completed: false)
+        #expect(!controller.isExiting)
+        #expect(controller.isShowing)
+        #expect(harness.sink.events == [
+            .shown(cardId: "c1"),
+            .action(cardId: "c1", action: .dragStarted),
+            .action(cardId: "c1", action: .dragCancelled),
+        ])
+        #expect(harness.later.pending.map(\.delay) == [7])
+        controller.dragEnded(completed: true)
+        #expect(harness.sink.events.count == 3)
+    }
+
+    @Test func completedDragWithoutHideEmitsDragCompleted() {
+        let harness = Harness()
+        let controller = harness.controller
+        controller.show(harness.card())
+        defer { controller.finishLeaving() }
+        controller.dragBegan()
+        controller.dragEnded(completed: true)
+        #expect(harness.sink.events == [
+            .shown(cardId: "c1"),
+            .action(cardId: "c1", action: .dragStarted),
+            .action(cardId: "c1", action: .dragCompleted),
+        ])
+    }
+
+    @Test func dragHandleFrameUnionsVisualAndTitleAndFallsBackToVisual() throws {
+        let harness = Harness()
+        let controller = harness.controller
+        controller.show(harness.card())
+        defer { controller.finishLeaving() }
+        harness.layOut()
+
+        let visual = try #require(controller.model.regions[.visual])
+        let title = try #require(controller.model.regions[.title])
+        let insets = controller.model.insets
+        let expectedUnion = visual.union(title).offsetBy(dx: insets.left, dy: insets.top)
+        let handle = try #require(controller.dragHandleFrameInView())
+        #expect(handle == expectedUnion)
+        // Covers grab points from the icon's left edge all the way to the filename's tail.
+        #expect(handle.contains(CGPoint(x: visual.minX + insets.left + 1, y: visual.midY + insets.top)))
+        #expect(handle.contains(CGPoint(x: title.maxX + insets.left - 1, y: title.midY + insets.top)))
+
+        // Safely falls back to `.visual` when `.title` is absent.
+        controller.model.regions.removeValue(forKey: .title)
+        let fallback = try #require(controller.dragHandleFrameInView())
+        #expect(fallback == visual.offsetBy(dx: insets.left, dy: insets.top))
+    }
+
+    @Test func preRenderedDualDragComponentsUpdateOnShowThumbnailWidenAndStayHotPathFree() throws {
+        let harness = Harness()
+        let controller = harness.controller
+        var img = harness.card("c1")
+        img.fileName = "Screenshot 2026-12-10 at 14.32.png"
+        img.fileExtension = "PNG"
+        img.fileKind = .image
+        img.appearance = .dark
+        controller.show(img)
+        defer { controller.finishLeaving() }
+        harness.layOut()
+
+        let first = try #require(controller.preparedDragImages)
+        #expect(first.isDark)
+        #expect(first.icon.size.width > 0 && first.icon.size.height > 0)
+        #expect(first.label.size.width > 0 && first.label.size.height > 0)
+        let rendersAfterShow = controller.dragImageRenderCount
+        #expect(rendersAfterShow == 1)
+
+        // Dual components use cached images with zero ImageRenderer calls on the drag hot path.
+        let components = controller.dragImageComponents()
+        #expect(controller.dragImageRenderCount == rendersAfterShow)
+        #expect(components.count == 2)
+        let iconComp = try #require(components.first { $0.key == .icon })
+        let labelComp = try #require(components.first { $0.key == .label })
+        let iconImg = try #require(iconComp.contents as? NSImage)
+        let labelImg = try #require(labelComp.contents as? NSImage)
+        #expect(iconImg.size.width > 0 && labelImg.size.width > 0)
+        #expect(labelComp.frame.minX > iconComp.frame.minX)
+        // In unflipped item-local coordinates, title sits near the top of the 36pt icon.
+        let handle = try #require(controller.dragHandleFrameInView())
+        let title = try #require(controller.model.regions[.title])
+        let expectedTitleLocalMidY = handle.maxY - (title.midY + controller.model.insets.top)
+        #expect(abs(labelComp.frame.midY - expectedTitleLocalMidY) < 0.5)
+
+        // Updating thumbnail refreshes the cached icon component in place.
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        controller.handle(.updateThumbnail(cardId: "c1", thumbnailPNG: png))
+        #expect(controller.dragImageRenderCount == rendersAfterShow + 1)
+        let afterThumb = try #require(controller.preparedDragImages)
+        #expect(afterThumb.icon.size.width > first.icon.size.width)
+
+        // Closing or hiding immediately releases offscreen drag bitmaps with zero idle timers left.
+        controller.handle(.hide(cardId: "c1", immediate: false))
+        #expect(controller.preparedDragImages == nil)
+        controller.finishLeaving()
+        #expect(controller.preparedDragImages == nil)
+        #expect(controller.isIdle)
+    }
+
+    @Test func mouseDraggedRespects4ptThresholdUsesDualComponentsAndSkipsNonDraggableCards() throws {
+        func mouse(_ type: NSEvent.EventType, at viewPoint: CGPoint, in hosting: CardHostingView) throws -> NSEvent {
+            let winPt = hosting.convert(viewPoint, to: nil)
+            return try #require(NSEvent.mouseEvent(
+                with: type, location: winPt, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: hosting.window?.windowNumber ?? 0,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+        }
+
+        let harness = Harness()
+        let controller = harness.controller
+        controller.show(harness.card())
+        defer { controller.finishLeaving() }
+        harness.layOut()
+
+        var capturedItems: [NSDraggingItem] = []
+        controller.hostingView.onBeginFileDrag = { items, _ in
+            capturedItems = items
+            return true
+        }
+
+        let start = harness.point(.title)
+        let rendersBeforeDrag = controller.dragImageRenderCount
+        controller.hostingView.mouseDown(with: try mouse(.leftMouseDown, at: start, in: controller.hostingView))
+        #expect(controller.model.pressed == .visual)
+        #expect(!controller.model.dragging)
+
+        // 3pt travel stays below the 4pt drag threshold.
+        controller.hostingView.mouseDragged(
+            with: try mouse(.leftMouseDragged, at: CGPoint(x: start.x + 3, y: start.y), in: controller.hostingView)
+        )
+        #expect(capturedItems.isEmpty)
+        #expect(!controller.model.dragging)
+        #expect(controller.model.pressed == .visual)
+
+        // >= 4pt travel starts the drag with union draggingFrame, dual components, and zero hot-path renders.
+        // Without AppKit's `willBeginAt` callback, `model.dragging` stays false and `mouseUp` recovers cleanly.
+        controller.hostingView.mouseDragged(
+            with: try mouse(.leftMouseDragged, at: CGPoint(x: start.x + 4, y: start.y), in: controller.hostingView)
+        )
+        #expect(capturedItems.count == 1)
+        #expect(controller.dragImageRenderCount == rendersBeforeDrag)
+        #expect(!controller.model.dragging)
+        let item = try #require(capturedItems.first)
+        #expect(item.draggingFrame == controller.dragHandleFrameInView())
+        let comps = try #require(item.imageComponentsProvider?())
+        #expect(comps.map(\.key) == [.icon, .label])
+        controller.hostingView.mouseUp(
+            with: try mouse(.leftMouseUp, at: CGPoint(x: start.x + 4, y: start.y), in: controller.hostingView)
+        )
+        #expect(controller.model.pressed == nil)
+        #expect(!controller.model.dragging)
+
+        // When AppKit fires `willBeginAt` -> `dragBegan()`, dragging dims and `dragEnded(completed: false)` restores.
+        controller.dragBegan()
+        #expect(controller.model.dragging)
+        #expect(controller.model.pressed == nil)
+        controller.dragEnded(completed: false)
+        #expect(!controller.model.dragging)
+
+        // Non-draggable cards (preview / empty path) never pre-render or start a drag.
+        for content in [Harness().card(preview: true), Harness().card(path: "")] {
+            let h2 = Harness()
+            h2.controller.show(content)
+            h2.layOut()
+            #expect(h2.controller.preparedDragImages == nil)
+            #expect(h2.controller.dragImageComponents().isEmpty)
+            var started = false
+            h2.controller.hostingView.onBeginFileDrag = { _, _ in started = true; return true }
+            let p = h2.point(.visual)
+            h2.controller.hostingView.mouseDown(with: try mouse(.leftMouseDown, at: p, in: h2.controller.hostingView))
+            h2.controller.hostingView.mouseDragged(
+                with: try mouse(.leftMouseDragged, at: CGPoint(x: p.x + 8, y: p.y), in: h2.controller.hostingView)
+            )
+            #expect(!started)
+            h2.controller.finishLeaving()
+        }
+    }
+
+    @Test func dragCacheSyncsOnThumbnailTruncationUpdateModeDeferredHideBackingAndAccessibility() throws {
+        // 1. Long-name image: show without thumbnail -> updateThumbnail shrinks title room, recomputes shownName & label.
+        let h1 = Harness()
+        let c1 = h1.controller
+        var scale: CGFloat = 1
+        var highContrast = false
+        c1.backingScale = { scale }
+        c1.increaseContrast = { highContrast }
+        var img = h1.card("img1")
+        img.fileName = "Screenshot20261215QuarterlyArchitecture.png"
+        img.fileExtension = "PNG"
+        img.fileKind = .image
+        img.reason = "Downloaded just now from your browser"
+        img.primaryActionLabel = "Apply"
+        c1.show(img)
+        defer { c1.finishLeaving() }
+        let nameBeforeThumb = c1.model.shownName
+        let renders1 = c1.dragImageRenderCount
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        c1.handle(.updateThumbnail(cardId: "img1", thumbnailPNG: png))
+        #expect(c1.model.shownName != nameBeforeThumb)
+        #expect(c1.dragImageRenderCount == renders1 + 1)
+
+        // 2. updateMode with longer button ("Apply" -> "Copy file") at maxWidth does not widen card, still refreshes label.
+        let widthBeforeMode = c1.model.contentWidth
+        let nameBeforeMode = c1.model.shownName
+        let renders2 = c1.dragImageRenderCount
+        c1.handle(.updateMode(cardId: "img1", actionMode: .copyOrDrag, primaryActionLabel: "Copy file", notice: "Changed"))
+        #expect(c1.model.contentWidth == widthBeforeMode)
+        #expect(c1.model.shownName != nameBeforeMode)
+        #expect(c1.dragImageRenderCount == renders2 + 1)
+
+        // 3. Backing scale & accessibility display option changes re-render cached images.
+        scale = 2
+        c1.hostingView.viewDidChangeBackingProperties()
+        #expect(c1.preparedDragImages?.scale == 2)
+        let renders3 = c1.dragImageRenderCount
+        highContrast = true
+        c1.accessibilityDisplayOptionsDidChange()
+        #expect(c1.preparedDragImages?.increasedContrast == true)
+        #expect(c1.dragImageRenderCount == renders3 + 1)
+
+        // 4. Deferred hide during drag clears cache immediately and blocks rebuild while leaving/exiting.
+        c1.dragBegan()
+        c1.handle(.hide(cardId: "img1", immediate: false))
+        #expect(c1.preparedDragImages == nil)
+        c1.refreshDragImagesIfNeeded()
+        #expect(c1.preparedDragImages == nil)
+        c1.dragEnded(completed: false)
+        #expect(c1.isExiting)
+        c1.refreshDragImagesIfNeeded()
+        #expect(c1.preparedDragImages == nil)
+        c1.finishLeaving()
+        #expect(c1.isIdle)
     }
 
     @Test func dismissLeavesAndLetsClicksThroughAtOnce() {
@@ -1273,5 +1591,282 @@ struct FieldTests {
         // The halo stays off the file.
         #expect(FieldMetrics.strength(.halo, atX: insets.left + 2, y: insets.top + 22, content: content,
                                       words: words, opensUpward: true) < 1)
+    }
+
+    @Test func updateThumbnailUpdatesInPlaceWithoutResettingInteractionOrTimer() {
+        let harness = Harness()
+        let controller = harness.controller
+        var img = harness.card("c1", autoDismissMs: 5000)
+        img.fileName = "shot.png"
+        img.fileExtension = "PNG"
+        img.fileKind = .image
+        controller.show(img)
+        defer { controller.finishLeaving() }
+        let shownName = controller.model.shownName
+        let timerCountBefore = harness.later.items.count
+        controller.model.hovered = .primary
+        controller.model.pressed = .primary
+        controller.model.dragging = true
+        controller.model.notice = "notice"
+        // Minimal valid 1x1 PNG bytes.
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+        // Stale cardId is ignored.
+        controller.handle(.updateThumbnail(cardId: "stale", thumbnailPNG: png))
+        #expect(controller.model.content?.thumbnailPNG == nil)
+        #expect(controller.model.thumbnail == nil)
+        // Matching cardId updates thumbnail without re-emitting shown, resetting timer, or touching interaction state.
+        controller.handle(.updateThumbnail(cardId: "c1", thumbnailPNG: png))
+        #expect(controller.model.content?.thumbnailPNG == png)
+        #expect(controller.model.thumbnail != nil)
+        #expect(controller.model.hovered == .primary)
+        #expect(controller.model.pressed == .primary)
+        #expect(controller.model.dragging)
+        #expect(controller.model.notice == "notice")
+        #expect(controller.model.shownName == shownName)
+        #expect(harness.sink.events == [.shown(cardId: "c1")])
+        #expect(harness.later.items.count == timerCountBefore)
+        // Corrupt image bytes must not overwrite the existing thumbnail.
+        controller.handle(.updateThumbnail(cardId: "c1", thumbnailPNG: Data("not-an-image".utf8)))
+        #expect(controller.model.content?.thumbnailPNG == png)
+        #expect(controller.model.thumbnail != nil)
+        // Ignored while exiting.
+        controller.handle(.hide(cardId: "c1", immediate: false))
+        #expect(controller.isExiting)
+        let png2 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        controller.handle(.updateThumbnail(cardId: "c1", thumbnailPNG: png2))
+        #expect(controller.model.content?.thumbnailPNG == png)
+        controller.finishLeaving()
+        // Ignored for non-image (.file) cards.
+        var doc = harness.card("c2", autoDismissMs: 5000)
+        doc.fileName = "report.pdf"
+        doc.fileExtension = "PDF"
+        doc.fileKind = .file
+        controller.show(doc)
+        controller.handle(.updateThumbnail(cardId: "c2", thumbnailPNG: png))
+        #expect(controller.model.content?.thumbnailPNG == nil)
+        #expect(controller.model.thumbnail == nil)
+    }
+
+    @Test func firstMatchingWindowBoundsFiltersZOrderWithoutReadingWindowName() {
+        func rectDict(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSDictionary {
+            CGRect(x: x, y: y, width: w, height: h).dictionaryRepresentation as NSDictionary
+        }
+        let entries: [[String: Any]] = [
+            // Different PID
+            [kCGWindowOwnerPID as String: 999, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(10, 20, 800, 600)],
+            // Non-zero layer (floating status/menu)
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 25, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(10, 20, 800, 600)],
+            // Invisible alpha
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 0.0, kCGWindowBounds as String: rectDict(10, 20, 800, 600)],
+            // Too small helper window
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(10, 20, 100, 60)],
+            // First valid window (intentionally omits kCGWindowName)
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(100, 82, 900, 700)],
+            // Second valid window behind it
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(300, 100, 600, 500)],
+        ]
+        let bounds = CardController.firstMatchingWindowBounds(in: entries, ownerPID: 42, primaryScreenHeight: 982)
+        // AppKit y = 982 - (82 + 700) = 200.
+        #expect(bounds == CGRect(x: 100, y: 200, width: 900, height: 700))
+        // No match for Finder desktop / minimized-only app returns nil.
+        #expect(CardController.firstMatchingWindowBounds(in: entries, ownerPID: 777, primaryScreenHeight: 982) == nil)
+    }
+
+    @Test func windowCornerShowsReliablySupportsDualDragAndRelocatesOnEventsOnlyWhileVisible() {
+        let harness = Harness()
+        let controller = harness.controller
+        let primary = (CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 0, y: 0, width: 1512, height: 949))
+        let secondary = (CGRect(x: 1512, y: 0, width: 1920, height: 1080), CGRect(x: 1512, y: 0, width: 1920, height: 1055))
+        var activeScreens = [primary, secondary]
+        var activeWindow: CGRect? = CGRect(x: 100, y: 120, width: 900, height: 680)
+        var orderFrontCount = 0
+        controller.screens = { activeScreens }
+        controller.frontmostWindowBounds = { activeWindow }
+        controller.pointerLocation = { NSPoint(x: 2000, y: 400) }
+        controller.orderFrontPanel = { panel in
+            orderFrontCount += 1
+            panel.orderFrontRegardless()
+        }
+
+        let cornerCard = CardContent(
+            cardId: "wc1", fileName: "Q4 Review.pdf", fileExtension: "PDF", fileKind: .file,
+            filePath: "/Users/lin/Downloads/Q4 Review.pdf", reason: "Delivered",
+            actionMode: .copyOrDrag, primaryActionLabel: "Copy", placementSpec: .windowCorner,
+            dismissLabel: "Dismiss"
+        )
+        // SCB-3: occluded windowCorner card honestly reports .skipped(.occluded) and cleans up observers.
+        controller.isPanelPresented = { _, _ in false }
+        controller.show(cornerCard)
+        #expect(harness.sink.events == [.skipped(cardId: "wc1", reason: .occluded)])
+        #expect(controller.isIdle)
+        harness.sink.events.removeAll()
+
+        // BB-2: switching from an already-visible anchored card to a non-inPlace windowCorner card raises to front.
+        controller.isPanelPresented = { panel, _ in panel.isVisible }
+        controller.show(harness.card("a0"))
+        let frontBeforeCorner = orderFrontCount
+        controller.show(cornerCard)
+        defer { controller.finishLeaving() }
+        #expect(orderFrontCount > frontBeforeCorner)
+        let width = controller.model.contentWidth
+        let inset = CardPlacementSolver.cornerInset
+        #expect(harness.sink.events.last == .shown(cardId: "wc1"))
+        #expect(controller.placement?.cardFrame == CGRect(x: 1000 - inset - width, y: 120 + inset, width: width, height: 44))
+        // Dual-component drag images are prepared and intact.
+        harness.layOut()
+        let dragComponents = controller.dragImageComponents()
+        #expect(dragComponents.map(\.key) == [.icon, .label])
+        #expect(!controller.isIdle)
+
+        // BB-1: switching between two same-size windows (unchanged cardFrame) still raises panel to front.
+        let frontBeforeSameFrame = orderFrontCount
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        #expect(orderFrontCount >= frontBeforeSameFrame + 2)
+
+        // Switching app activates didActivateApplicationNotification -> relocates to new window bottom-right.
+        activeWindow = CGRect(x: 1600, y: 200, width: 800, height: 600)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == CGRect(x: 2400 - inset - width, y: 200 + inset, width: width, height: 44))
+
+        // While dragging, notifications must NOT move the card, but defer reposition until dragEnded(completed: false).
+        let frameBeforeDrag = controller.placement?.cardFrame
+        controller.dragBegan()
+        activeWindow = nil
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == frameBeforeDrag)
+        controller.dragEnded(completed: false)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == CGRect(
+            x: 1512 + 1920 - inset - width, y: inset, width: width, height: 44
+        ))
+
+        // Screen parameter change with no focused window -> updates to new visibleFrame on pointer's screen.
+        activeScreens = [
+            primary,
+            (CGRect(x: 1512, y: 0, width: 1920, height: 1080), CGRect(x: 1512, y: 60, width: 1920, height: 995)),
+        ]
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == CGRect(
+            x: 1512 + 1920 - inset - width, y: 60 + inset, width: width, height: 44
+        ))
+
+        // Switching to an anchored card immediately tears down windowCorner observers.
+        controller.show(harness.card("a1"))
+        let anchoredFrame = controller.placement?.cardFrame
+        activeWindow = CGRect(x: 50, y: 50, width: 500, height: 500)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == anchoredFrame)
+
+        // finishLeaving tears down everything; controller.isIdle == true.
+        controller.finishLeaving()
+        #expect(controller.isIdle)
+
+        // Also verify finishLeaving directly from a windowCorner card leaves isIdle == true.
+        controller.show(cornerCard)
+        #expect(!controller.isIdle)
+        controller.finishLeaving()
+        #expect(controller.isIdle)
+    }
+
+    @Test func windowCornerFloatsMovesToActiveSpaceAndRestoresNormalOnAnchored() {
+        let harness = Harness()
+        let controller = harness.controller
+        let primary = (CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 0, y: 0, width: 1512, height: 949))
+        controller.screens = { [primary] }
+        controller.frontmostWindowBounds = { CGRect(x: 100, y: 120, width: 900, height: 680) }
+        var logs: [String] = []
+        controller.logWindowCornerDiagnostic = { logs.append($0) }
+
+        let cornerCard = CardContent(
+            cardId: "wc-style", fileName: "SecretPlan.pdf", fileExtension: "PDF", fileKind: .file,
+            filePath: "/Users/lin/Private/SecretPlan.pdf", reason: "Delivered",
+            actionMode: .copyOrDrag, primaryActionLabel: "Copy", placementSpec: .windowCorner,
+            dismissLabel: "Dismiss"
+        )
+        controller.show(cornerCard)
+        defer { controller.finishLeaving() }
+        #expect(controller.panel.level == .floating)
+        #expect(controller.panel.sharingType == .none)
+        #expect(controller.panel.collectionBehavior.contains(.moveToActiveSpace))
+        #expect(!controller.panel.collectionBehavior.contains(.canJoinAllSpaces))
+        #expect(logs.count == 1)
+        #expect(logs[0].hasPrefix("[windowCorner] trigger=show "))
+        #expect(logs[0].contains("match=layer0 win=900x680@100,120 "))
+        #expect(!logs[0].contains("SecretPlan") && !logs[0].contains("/Users/lin"))
+
+        controller.show(harness.card("a-restore"))
+        #expect(controller.panel.level == .normal)
+        #expect(!controller.panel.collectionBehavior.contains(.moveToActiveSpace))
+        #expect(!controller.panel.collectionBehavior.contains(.canJoinAllSpaces))
+    }
+
+    @Test func firstMatchingWindowBoundsUsesMinimumWindowSizeAuthorityToSkipAuxAndOffscreenWindows() {
+        func rectDict(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSDictionary {
+            CGRect(x: x, y: y, width: w, height: h).dictionaryRepresentation as NSDictionary
+        }
+        let primary = (CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 0, y: 0, width: 1512, height: 949))
+        let cardSize = CGSize(width: 288, height: 44)
+        let minSize = CardPlacementSolver.minimumWindowSize(for: cardSize)
+        #expect(minSize == CGSize(width: 320, height: 76))
+
+        // Small 200x120 auxiliary window and offscreen window in front of 1200x800 main window -> skips both.
+        let entries: [[String: Any]] = [
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(20, 40, 200, 120)],
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(5000, 40, 800, 600)],
+            [kCGWindowOwnerPID as String: 42, kCGWindowLayer as String: 0, kCGWindowAlpha as String: 1.0, kCGWindowBounds as String: rectDict(80, 100, 1200, 800)],
+        ]
+        let matched = CardController.firstMatchingWindowBounds(
+            in: entries, ownerPID: 42, primaryScreenHeight: 982, minSize: minSize, screens: [primary]
+        )
+        // AppKit y = 982 - (100 + 800) = 82.
+        #expect(matched == CGRect(x: 80, y: 82, width: 1200, height: 800))
+        // Place with that matched window lands in main window bottom-right (not screen bottom-right).
+        let placed = CardPlacementSolver.placeWindowCorner(
+            cardSize: cardSize, windowFrame: matched,
+            pointerLocation: NSPoint(x: 1400, y: 500), screens: [primary]
+        )
+        let inset = CardPlacementSolver.cornerInset
+        #expect((try? placed.get())?.cardFrame == CGRect(x: 1280 - inset - 288, y: 82 + inset, width: 288, height: 44))
+    }
+
+    @Test func windowCornerActiveSpaceNotificationRepositionsAndCleansUp() {
+        let harness = Harness()
+        let controller = harness.controller
+        let primary = (CGRect(x: 0, y: 0, width: 1512, height: 982), CGRect(x: 0, y: 0, width: 1512, height: 949))
+        var activeWindow: CGRect? = CGRect(x: 100, y: 120, width: 900, height: 680)
+        controller.screens = { [primary] }
+        controller.frontmostWindowBounds = { activeWindow }
+        controller.logWindowCornerDiagnostic = { _ in }
+
+        let cornerCard = CardContent(
+            cardId: "wc-space", fileName: "deck.pdf", fileExtension: "PDF", fileKind: .file,
+            filePath: "/Users/lin/Downloads/deck.pdf", reason: "Delivered",
+            actionMode: .copyOrDrag, primaryActionLabel: "Copy", placementSpec: .windowCorner,
+            dismissLabel: "Dismiss"
+        )
+        controller.show(cornerCard)
+        let width = controller.model.contentWidth
+        let inset = CardPlacementSolver.cornerInset
+
+        activeWindow = CGRect(x: 300, y: 150, width: 800, height: 600)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == CGRect(x: 1100 - inset - width, y: 150 + inset, width: width, height: 44))
+
+        // Switching to anchored immediately removes activeSpaceDidChangeNotification observer; closing leaves isIdle == true.
+        controller.show(harness.card("a-after-space"))
+        let anchoredFrame = controller.placement?.cardFrame
+        activeWindow = CGRect(x: 50, y: 50, width: 700, height: 500)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        harness.later.runAll()
+        #expect(controller.placement?.cardFrame == anchoredFrame)
+
+        controller.finishLeaving()
+        #expect(controller.isIdle)
     }
 }

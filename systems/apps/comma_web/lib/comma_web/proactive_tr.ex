@@ -672,7 +672,6 @@ defmodule CommaWeb.ProactiveTr do
     }
   end
 
-  defp mail_skip(:proactive_notification_budget_exhausted), do: :daily_budget_exhausted
   defp mail_skip(:tr_already_accepted), do: :already_accepted
   defp mail_skip(:mail_source_handled), do: :already_handled
   defp mail_skip(:tr_already_delivered), do: :already_handled

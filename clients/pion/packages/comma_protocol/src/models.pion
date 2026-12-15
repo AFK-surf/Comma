@@ -824,6 +824,10 @@ pub struct ParticipantStatus {
   pub wait_tool : String
   pub wait_started_at : Int64
   pub working_conversation_ids : Array[String]
+  pub actor_role : String
+  pub tool_name : String
+  pub tool_goal : String
+  pub tool_target : String
 }
 
 // An Activity frame (`type: "activity"`, conversationChannel.ts applyActivity / activityPayloadValue): what the
@@ -994,6 +998,21 @@ fn decode_activity(d : json::Json) -> Option[ChatActivity] {
   })
 }
 
+fn participant_tool_prose(d : json::Json, key : String) -> String {
+  match d.get(key) {
+    Some(json::Json::Str(s)) => {
+      let mut points = 0
+      for i in 0..<s.length() {
+        if (s.code_unit_at(i) & 0xC0) != 0x80 {
+          points += 1
+        }
+      }
+      if s.trim(" \t\r\n").to_string() == "" || points > 512 { "" } else { s }
+    }
+    _ => ""
+  }
+}
+
 fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
   let conversation_id = d.get_str("conversation_id")?
   let participant_id = d.get_str("participant_id")?
@@ -1059,6 +1078,14 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
       }
     None => ("", "", "", 0L)
   }
+  let actor_role = match d.get_str("actor_role") {
+    Some("router") => "router"
+    Some("worker") => "worker"
+    _ => ""
+  }
+  let tool_name = if active { participant_tool_prose(d, "tool_name") } else { "" }
+  let tool_goal = if active { participant_tool_prose(d, "tool_goal") } else { "" }
+  let tool_target = if active { participant_tool_prose(d, "tool_target") } else { "" }
   Some(ParticipantStatus::{
     conversation_id,
     participant_id,
@@ -1075,6 +1102,10 @@ fn decode_participant_status(d : json::Json) -> Option[ParticipantStatus] {
     wait_tool,
     wait_started_at,
     working_conversation_ids,
+    actor_role,
+    tool_name,
+    tool_goal,
+    tool_target,
   })
 }
 

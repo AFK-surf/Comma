@@ -53,6 +53,7 @@ defmodule SalixWeb.OAuthEgressProxy do
                               "x-tt-logid",
                               "x-ogw-ratelimit-limit",
                               "x-ogw-ratelimit-reset",
+                              "x-slack-req-id",
                               "retry-after"
                             ])
 
@@ -141,7 +142,7 @@ defmodule SalixWeb.OAuthEgressProxy do
   end
 
   defp verify_provider(provider, %{"provider" => claim_provider})
-       when provider in ["feishu", "lark"] and provider == claim_provider,
+       when provider in ["feishu", "lark", "slack"] and provider == claim_provider,
        do: :ok
 
   defp verify_provider(_provider, _claims),
@@ -162,12 +163,15 @@ defmodule SalixWeb.OAuthEgressProxy do
       raw_upstream_path =
         binary_part(request_path, byte_size(prefix), byte_size(request_path) - byte_size(prefix))
 
+      expected_prefix = if provider == "slack", do: "/api/", else: "/open-apis/"
+
       cond do
         raw_upstream_path == "" or not String.starts_with?(raw_upstream_path, "/") ->
-          {:error, 403, "path_not_allowed", "upstream path must start with /open-apis/"}
+          {:error, 403, "path_not_allowed", "upstream path must start with #{expected_prefix}"}
 
         not EgressPolicy.allowed_proxy_path?(provider, raw_upstream_path) ->
-          {:error, 403, "path_not_allowed", "upstream path must be a valid /open-apis/ path"}
+          {:error, 403, "path_not_allowed",
+           "upstream path must be a valid #{expected_prefix} path"}
 
         EgressPolicy.blocked_member_im_path?(provider, method, raw_upstream_path) ->
           {:error, 403, "im_send_blocked_by_egress_proxy",
@@ -278,6 +282,8 @@ defmodule SalixWeb.OAuthEgressProxy do
   # Single org member_im_policy lookup per request: enforces both 4A
   # `require_directory_email_match` and 3B `disabled_personal_im_capabilities`
   # with zero extra RPCs, failing closed when the policy cannot be fetched.
+  defp check_org_member_im_policy(_group_id, "slack", _conn_record, _method, _safe_path), do: :ok
+
   defp check_org_member_im_policy(group_id, provider, conn_record, method, safe_path) do
     case OrgPolicy.for_group(group_id) do
       {:ok, :not_team} ->
@@ -516,7 +522,7 @@ defmodule SalixWeb.OAuthEgressProxy do
 
   defp connection_app(tenant_id, provider, alias_name, _conn_record) do
     lookup =
-      if alias_name == "#{provider}-member",
+      if provider in ["feishu", "lark"] and alias_name == "#{provider}-member",
         do: OAuthApps.get_own(tenant_id, provider),
         else: OAuthApps.get(tenant_id, provider)
 

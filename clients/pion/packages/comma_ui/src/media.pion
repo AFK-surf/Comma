@@ -257,7 +257,7 @@ fn card_marks(c : view::View, im : GroupImage) -> Unit {
     let _ = c.box(fn(u : view::View) -> Unit {
       let _ = u.over(view::Live::Is(true)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { alpha(colors().bg_overlay, 0.4) })).says(view::Live::Is(Some(view::said(view::Role::Status, label="Uploading " + im.alt))))
       let spin = icon_node(u, comma_icons::outlined_loading_circle, tw(5.0), fn() { colors().fg_white })
-      let _ = spin.turn(view::Live::By(fn() { 2.0 * 3.141592653589793 * spin.cycle(comma_tokens::ms_task_status_spin) }))
+      ui::cycle_spin(spin, comma_tokens::ms_task_status_spin)
     })
   }
 }
@@ -658,8 +658,11 @@ pub fn image_group_node(
                 })
               }, fn(b : view::View, _h : headless::Button) -> Unit {
                 let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { colors().bg_popup_primary }))
-                face(b, fn() { comma_tokens::radius_full }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) })
-                let _ = icon_node(b, if side < 0 { comma_icons::outlined_chevron_left_small } else { comma_icons::outlined_chevron_right_small }, comma_tokens::space_2xl, fn() { colors().text_secondary })
+                // (a secondary-gray Button's hand: bg-secondary and text-primary under the pointer, held bg-tertiary and
+                // sunk; a mouse's press is never a scale)
+                let hd = hand(b)
+                face(b, fn() { comma_tokens::radius_full }, fn() { hd.neutral(0L) }, edge=fn() { (comma_tokens::border_width_0_5, colors().border_primary) }, shadow=fn() { elevation(comma_tokens::shadow_sm, comma_tokens::shadow_dark_sm) }, insets=fn() { hd.sink() })
+                let _ = icon_node(b, if side < 0 { comma_icons::outlined_chevron_left_small } else { comma_icons::outlined_chevron_right_small }, comma_tokens::space_2xl, fn() { let c = colors(); hd.ink(c.text_secondary, c.text_primary) })
                 press_scale(b, comma_tokens::motion_scale_action_pressed)
                 ring_node(b, ink=focus_ink_gray())
               })
@@ -1271,6 +1274,45 @@ pub fn video_pip_size(w : Double, h : Double) -> (Double, Double) {
 }
 
 ///|
+/// Where a video `video_w` by `video_h` shows in a stage `stage_w` by `stage_h` (`.chat-panel-video-content`
+/// `object-fit: contain`): the largest box at the video's own ratio within the stage, as wide as the stage with bars
+/// above and below it where the video is wider than the stage, else as tall with bars at its sides. Its size not known
+/// yet, the whole stage; no stage, nothing.
+pub fn video_contain_size(stage_w : Double, stage_h : Double, video_w : Double, video_h : Double) -> (Double, Double) {
+  if stage_w <= 0.0 || stage_h <= 0.0 {
+    return (0.0, 0.0)
+  }
+  if video_w <= 0.0 || video_h <= 0.0 {
+    return (stage_w, stage_h)
+  }
+  let vr = video_w / video_h
+  let sr = stage_w / stage_h
+  if vr > sr {
+    (stage_w, stage_w / vr)
+  } else {
+    (stage_h * vr, stage_h)
+  }
+}
+
+///|
+/// How round the corners of a picture `w` by `h` in the middle of a stage `stage_w` by `stage_h` rounded `corner` are
+/// drawn so that none of the picture shows outside the stage's round corners: the stage's own where the picture fills it
+/// (less than half a point from its edges), less the wider of its bars where those are narrower than the corner, square
+/// where its bars are as wide as the corner or more (the stage's ground rounds them).
+pub fn video_contain_corner(stage_w : Double, stage_h : Double, w : Double, h : Double, corner : Double) -> Double {
+  let gx = (stage_w - w) / 2.0
+  let gy = (stage_h - h) / 2.0
+  let gap = if gx > gy { gx } else { gy }
+  if gap < 0.5 {
+    corner
+  } else if gap >= corner {
+    0.0
+  } else {
+    corner - gap
+  }
+}
+
+///|
 /// Where the picture-in-picture window goes in a window `ww` by `wh` as the person last put it (`corner`: right, foot;
 /// its distances from that corner), kept `md` within the window (positionFor with clampPosition).
 pub fn pip_place(ww : Double, wh : Double, w : Double, h : Double, right : Bool, foot : Bool, dx : Double, dy : Double) -> (Double, Double) {
@@ -1390,7 +1432,7 @@ fn media_control(parent : view::View, icons : Array[comma_icons::Icon], which : 
       })
       // (`motion-safe:animate-spin`: a whole turn a second, linear; still where motion is reduced)
       if i == spins {
-        let _ = glyph.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * glyph.cycle(1000.0) } }))
+        ui::cycle_spin(glyph, 1000.0)
       }
     })
     press_scale(b, comma_tokens::motion_scale_pressed, on=fn() { !off() })
@@ -1662,19 +1704,45 @@ pub fn media_player_node(
       let _ = bar(holder, in_window)
     })
   }
-  // (the picture: the player's native view where `here()` says it is to be)
-  let picture = fn(at : view::View, here : () -> Bool) {
+  let size = fn() { let s = status(); (s.width, s.height) }
+  // (the picture: the player's native view where `here()` says it is to be, in a stage rounded `corner`. The host fills
+  // the box it is given with the video, so the box is the video's own ratio (`.chat-panel-video-content` `object-fit:
+  // contain`): `video_contain_size` in the middle of the stage as the stage and the video's size go, the stage's ground
+  // in the bars; its corners by `video_contain_corner`)
+  let picture = fn(at : view::View, here : () -> Bool, corner : Double) {
     at.pick(fn() { let _ = status(); here() && media.native() is Some(_) }, fn(slot : view::View, there : Bool) {
       let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
       if there {
         match signals::untracked(fn() { media.native() }) {
-          Some(nv) => { let _ = ui::native(slot, nv, kept=true).fill() }
+          Some(nv) => {
+            let _ = slot.by_room(fn(held : view::View, room : view::Room) {
+              // (the stage's size, then the picture's in it)
+              let fit = fn() {
+                let sw = room.width()
+                let sh = match room.height() {
+                  Some(h) => h
+                  None => 0.0
+                }
+                let (vw, vh) = size()
+                let (w, h) = video_contain_size(sw, sh, vw, vh)
+                (sw, sh, w, h)
+              }
+              let _ = held.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+              let _ = ui::native(held, nv, kept=true, corners=fn() {
+                let (sw, sh, w, h) = fit()
+                let r = video_contain_corner(sw, sh, w, h, corner)
+                (r, r, r, r)
+              })
+              .width(view::Live::By(fn() { Some(fit().2) }))
+              .height(view::Live::By(fn() { Some(fit().3) }))
+              .shrink(view::Live::Is(0.0))
+            }).fill()
+          }
           None => ()
         }
       }
     })
   }
-  let size = fn() { let s = status(); (s.width, s.height) }
   let said = view::Live::Is(Some(view::said(view::Role::Group, label=label)))
   parent.box(fn(root : view::View) -> Unit {
     let _ = root.on_key(fn(k : view::Key) -> Bool {
@@ -1729,16 +1797,16 @@ pub fn media_player_node(
             face(r, fn() { corner }, fn() { 0L }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
           }
           let _ = r.box(fn(stage : view::View) -> Unit {
-            // (`.chat-panel-video-stage`: clear; the player's dark backdrop only behind the words it leaves in picture in
-            // picture (`[data-picture-in-picture="true"]`))
+            // (`.chat-panel-video-stage`: the player's dark backdrop (`markdown-sound-video-bg-preview`), behind the bars
+            // round a picture not at the frame's ratio and behind the words it leaves in picture in picture)
             if inline {
               let b = Some(comma_tokens::border_width_0_5)
               let _ = stage.over(view::Live::Is(true), edges=(b, b, b, b))
             } else {
               let _ = stage.over(view::Live::Is(true))
             }
-            let _ = stage.radius(view::Live::Is(stage_corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { if in_pip.get() { colors().markdown_sound_video_bg_preview } else { 0L } }))
-            picture(stage, fn() { !in_pip.get() && !full.get() })
+            let _ = stage.radius(view::Live::Is(stage_corner)).clips(view::Live::Is(true)).ground(view::Live::By(fn() { colors().markdown_sound_video_bg_preview }))
+            picture(stage, fn() { !in_pip.get() && !full.get() }, stage_corner)
             // (in picture in picture: what plays where, and Play here)
             stage.show(fn() { in_pip.get() }, fn(ph : view::View) -> Unit {
               let _ = ph.over(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md))
@@ -1766,7 +1834,7 @@ pub fn media_player_node(
         let h = layer.holder(root)
         let _ = h.points(view::Live::Is(false))
         h.show(fn() { in_pip.get() }, leave=comma_tokens::ms_picture_in_picture_exit, fn(win : view::View) -> Unit {
-          pip_window(win, layer, fn() { in_pip.get() }, size, fn(at : view::View) { picture(at, fn() { in_pip.get() && !full.get() }) }, fn(at : view::View) { video_bar(at, at, true) }, fn() {
+          pip_window(win, layer, fn() { in_pip.get() }, size, fn(at : view::View) { picture(at, fn() { in_pip.get() && !full.get() }, comma_tokens::radius_xl) }, fn(at : view::View) { video_bar(at, at, true) }, fn() {
             // (Full window: the picture over the window, the window closed)
             cause(fn() { full.set(true); in_pip.set(false) })
           }, fn() {
@@ -1787,7 +1855,7 @@ pub fn media_player_node(
         // (Full window: ChatPanelMediaPreview's default variant over the window)
         let fh = layer.holder(root)
         fh.show(fn() { full.get() }, leave=comma_tokens::ms_state_change, fn(s : view::View) -> Unit {
-          full_window(s, fn() { full.get() }, fn(keys : Bool) { if keys { full.set(false) } else { cause(fn() { full.set(false) }) } }, size, fn(at : view::View) { picture(at, fn() { full.get() }) }, fn(at : view::View) { video_bar(at, at, true) })
+          full_window(s, fn() { full.get() }, fn(keys : Bool) { if keys { full.set(false) } else { cause(fn() { full.set(false) }) } }, size, fn(at : view::View) { picture(at, fn() { full.get() }, comma_tokens::radius_xl) }, fn(at : view::View) { video_bar(at, at, true) })
         })
       }
     }

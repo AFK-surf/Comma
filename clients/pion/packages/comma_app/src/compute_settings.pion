@@ -135,6 +135,41 @@ pub struct ComputePort {
   pub refresh : () -> Unit
 }
 
+///|
+/// An earlier connection the account may take back (ComputeRecoveryCandidates' row): its key, label and workspace.
+#derive(Eq)
+pub struct ComputeRecoveryCandidate {
+  pub key : String
+  pub label : String
+  pub workspace_id : String
+}
+
+///|
+/// One page of a workspace's candidates: the confirmation they were offered under, the account's email, the next cursor.
+#derive(Eq)
+pub struct ComputeRecoveryPage {
+  pub workspace_id : String
+  pub confirmation_id : String
+  pub account : String
+  pub candidates : ImmArray[ComputeRecoveryCandidate]
+  pub next_cursor : String
+  pub first : Bool
+}
+
+///|
+/// Recovery while unbound (useComputeRecoverySection.tsx) from the desktop host: the page, the choice, what is under
+/// way, its failure, `discover` (workspace, cursor), `recover` (key, confirmation) and `forget` (the workspace changed:
+/// all of it let go).
+pub struct ComputeRecoveryPort {
+  pub page : signals::Signal[Option[ComputeRecoveryPage]]
+  pub pick : signals::Signal[String]
+  pub pending : signals::Signal[Bool]
+  pub error : signals::Signal[String]
+  pub discover : (String, String) -> Unit
+  pub recover : (String, String) -> Unit
+  pub forget : () -> Unit
+}
+
 // --- The host's port and the confirmations ------------------------------------------------------------------------
 
 let compute_port_ref : signals::Ref[Option[ComputePort]] = signals::ref_new(None)
@@ -153,6 +188,62 @@ pub fn set_compute_port(port : Option[ComputePort]) -> Unit {
 pub fn compute_port() -> Option[ComputePort] {
   let _ = compute_port_rev.get()
   compute_port_ref.v
+}
+
+let compute_recovery_ref : signals::Ref[Option[ComputeRecoveryPort]] = signals::ref_new(None)
+
+///|
+/// Install or clear the desktop host's recovery while unbound.
+pub fn set_compute_recovery_port(port : Option[ComputeRecoveryPort]) -> Unit {
+  compute_recovery_ref.v = port
+  compute_port_rev.set(signals::untracked(fn() { compute_port_rev.get() }) + 1)
+}
+
+///|
+/// The host's recovery, if installed (tracked as `compute_port` is).
+pub fn compute_recovery_port() -> Option[ComputeRecoveryPort] {
+  let _ = compute_port_rev.get()
+  compute_recovery_ref.v
+}
+
+// (recovery's screen open over Sandbox settings: ComputeSettingsView's `authorization` screen; one more each time a
+// recovery went through (the page goes back to the overview); and the workspace recovery was asked for)
+let compute_recovery_screen : signals::Signal[Bool] = signals::signal(false)
+let compute_recovery_exit : signals::Signal[Int] = signals::signal(0)
+let compute_recovery_ws : signals::Ref[String] = signals::ref_new("")
+
+///|
+/// Recovery's screen is put away (another session or account); `exit`: a recovery went through, and the page goes
+/// back to the overview (useComputeRecoverySection `onRecovered`).
+pub fn compute_recovery_closed(exit : Bool) -> Unit {
+  compute_recovery_ws.v = ""
+  comma_ui::cause(fn() {
+    compute_recovery_screen.set(false)
+    if exit { compute_recovery_exit.set(signals::untracked(fn() { compute_recovery_exit.get() }) + 1) }
+  })
+}
+
+///|
+/// Recovery is put away by the page: its screen closed and what it found, chose or asked let go (its ticket too, so a
+/// late answer never comes back): leaving it, opening Sandbox settings, another workspace or Devices made again.
+pub fn compute_recovery_forget() -> Unit {
+  let asked = compute_recovery_ws.v != "" || signals::untracked(fn() { compute_recovery_screen.get() })
+  compute_recovery_ws.v = ""
+  comma_ui::cause(fn() { compute_recovery_screen.set(false) })
+  match compute_recovery_ref.v { Some(r) if asked => (r.forget)(); _ => () }
+}
+
+// (the page now acts on another workspace than recovery was asked for: what it found, chose or asked is let go, as the
+// section's reset on `workspaceId` does)
+fn compute_recovery_follow(port : ComputePort) -> Unit {
+  let ws = compute_recovery_ws.v
+  match compute_recovery_ref.v {
+    Some(r) if ws != "" && ws != port.workspace_id => {
+      compute_recovery_ws.v = ""
+      (r.forget)()
+    }
+    _ => ()
+  }
 }
 
 ///|
@@ -182,6 +273,11 @@ pub fn compute_confirm_of(id : String, bound : Bool, workspace : String) -> Opti
     "force_recovery" => c(msg("compute_maintenance_confirm_force_title"), msg("compute_maintenance_confirm_force_detail"), msg("compute_maintenance_force_action"), true)
     _ => None
   }
+}
+
+// (a confirmed reset, data-deleting uninstall or Force recovery takes over a maintenance request under way)
+fn compute_takes_over(id : String) -> Bool {
+  id == "reinstall_reset" || id == "uninstall_reset" || id == "force_recovery"
 }
 
 // (the action waiting on its confirmation, and the port it goes to once confirmed)
@@ -249,9 +345,11 @@ pub fn compute_dialogs(layer : comma_ui::Layer) -> Unit {
       None => ComputeConfirm::{ title: "", detail: "", action: "", destructive: false }
     }
   }
+  // (a confirmed reset, uninstall or Force recovery may take over a maintenance request under way)
   let pending = fn() -> Bool {
+    let over = match compute_asked.get() { Some((_, a)) => compute_takes_over(a.id); None => false }
     match compute_port() {
-      Some(p) => p.node_pending.get() || p.maintenance_pending.get()
+      Some(p) => p.node_pending.get() || (p.maintenance_pending.get() && !over)
       None => true
     }
   }
@@ -577,9 +675,20 @@ fn compute_node_row(card : view::View, port : ComputePort, c : ComputeCard, unav
       for i, x in c.actions {
         let id = x.0
         let local = id == "force_recovery" || id == "resume_maintenance" || id == "reinstall_reset"
-        let busy = port.loading.get() || (if local { port.maintenance_pending.get() } else { port.node_pending.get() || !port.available || (id == "enable" && port.workspace_id == "") })
+        let busy = port.loading.get() || (if local { port.maintenance_pending.get() && !compute_takes_over(id) } else { port.node_pending.get() || !port.available || (id == "enable" && port.workspace_id == "") })
         compute_act(a, x.1, fn() {
           let ask = compute_ask(port, id)
+          // (Recover with nothing bound looks for this Mac's earlier connections: useComputeSettingsController `run`)
+          match compute_recovery_port() {
+            Some(r) if id == "recover" && ask.expected.is_none() => {
+              comma_ui::cause(fn() { compute_recovery_screen.set(true); r.pick.set("") })
+              open_settings()
+              compute_recovery_ws.v = port.workspace_id
+              (r.discover)(port.workspace_id, "")
+              return
+            }
+            _ => ()
+          }
           if id == "reinstall_reset" {
             open_settings()
           }
@@ -675,7 +784,10 @@ pub fn compute_host_section(parent : view::View, port : ComputePort, open_settin
           device_rule(f)
           compute_actions(f, fn(a : view::View) {
             if v.maintenance_entry {
-              compute_act(a, msg("compute_sandbox_settings_title"), open_settings)
+              compute_act(a, msg("compute_sandbox_settings_title"), fn() {
+                compute_recovery_forget()
+                open_settings()
+              })
             }
             if v.disconnect {
               compute_act(a, msg("compute_ui_disconnect"), fn() { compute_request(port, compute_ask(port, "remove")) }, disabled=port.loading.get(), danger=true)
@@ -699,8 +811,10 @@ pub fn compute_sandbox_settings(parent : view::View, port : ComputePort) -> Unit
   let h = port.maintenance.get()
   let st = port.node.get()
   let op = match h { Some(x) => x.operation; None => None }
-  // (a maintenance request under way, or this account's state not read yet)
-  let pending = port.maintenance_pending.get() || port.loading.get()
+  // (a maintenance request under way, or this account's state not read yet; a confirmed reset, uninstall or Force
+  // recovery waits only for the latter: it takes over the one under way)
+  let loading = port.loading.get()
+  let pending = port.maintenance_pending.get() || loading
   let unread = port.maintenance_unread.get()
   let running = match op { Some(o) => o.outcome == "pending"; None => false }
   let blocked = pending || unread || h.is_none() || running
@@ -722,8 +836,8 @@ pub fn compute_sandbox_settings(parent : view::View, port : ComputePort) -> Unit
   device_section(parent, msg("compute_sandbox_maintenance_title"), fn(_a : view::View) { () }, fn(s : view::View) {
     device_card(s, fn(card : view::View) {
       let reset_and_uninstall = fn(last : Bool) {
-        row(card, msg("compute_sandbox_reset_title"), msg("compute_sandbox_reset_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_reset_action"), act("reinstall_reset"), disabled=pending || unread || h.is_none(), danger=true) }, whole=true)
-        row(card, msg("compute_sandbox_uninstall_title"), msg("compute_sandbox_uninstall_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_uninstall_action"), act("uninstall_reset"), disabled=pending || unread, danger=true) }, last~, whole=true)
+        row(card, msg("compute_sandbox_reset_title"), msg("compute_sandbox_reset_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_reset_action"), act("reinstall_reset"), disabled=loading || unread || h.is_none(), danger=true) }, whole=true)
+        row(card, msg("compute_sandbox_uninstall_title"), msg("compute_sandbox_uninstall_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_uninstall_action"), act("uninstall_reset"), disabled=loading || unread, danger=true) }, last~, whole=true)
       }
       let force = port.force_available && v.needs_recovery
       match op {
@@ -743,7 +857,7 @@ pub fn compute_sandbox_settings(parent : view::View, port : ComputePort) -> Unit
           row(card, msg("compute_sandbox_repair_title"), msg("compute_sandbox_repair_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_repair_action"), act("repair"), disabled=blocked) }, whole=true)
           reset_and_uninstall(!force)
         }
-        _ => row(card, msg("compute_sandbox_uninstall_title"), msg("compute_sandbox_uninstall_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_uninstall_action"), act("uninstall_reset"), disabled=pending || unread, danger=true) }, last=true, whole=true)
+        _ => row(card, msg("compute_sandbox_uninstall_title"), msg("compute_sandbox_uninstall_description"), fn(x : view::View) { compute_act(x, msg("compute_sandbox_uninstall_action"), act("uninstall_reset"), disabled=loading || unread, danger=true) }, last=true, whole=true)
       }
       if force {
         let recommended = match (h, op) { (Some(x), Some(o)) if x.force_recovery_recommended => Some(o); _ => None }
@@ -751,7 +865,7 @@ pub fn compute_sandbox_settings(parent : view::View, port : ComputePort) -> Unit
           Some(o) => force_recovery_reason(o)
           None => if (match h { Some(x) => x.record_unreadable; None => false }) { msg("compute_maintenance_force_unreadable") } else { msg("compute_maintenance_force_description") }
         }
-        row(card, msg("compute_maintenance_force_title"), about, fn(x : view::View) { compute_act(x, msg("compute_maintenance_force_action"), act("force_recovery"), disabled=pending, danger=recommended.is_some()) }, last=true, whole=true)
+        row(card, msg("compute_maintenance_force_title"), about, fn(x : view::View) { compute_act(x, msg("compute_maintenance_force_action"), act("force_recovery"), disabled=loading, danger=recommended.is_some()) }, last=true, whole=true)
       }
     })
     // (the last action's failure, said here too, whatever the maintenance request says)
@@ -833,6 +947,7 @@ pub fn compute_sandbox_page(parent : view::View, port : ComputePort) -> Unit {
 /// settings opens over the page.
 pub fn compute_device_section(parent : view::View, port : ComputePort) -> Unit {
   parent.switch_by(fn() { compute_key(port) }, fn(v : view::View, _k : ComputeKey) -> Unit {
+    signals::untracked(fn() { compute_recovery_follow(port) })
     signals::untracked(fn() { compute_host_section(v, port, fn() { set_compute_sandbox_open(true) }) })
   })
 }
@@ -842,7 +957,11 @@ pub fn compute_device_section(parent : view::View, port : ComputePort) -> Unit {
 /// state or the locale changes.
 pub fn compute_settings_panel(parent : view::View, port : ComputePort, settings~ : Bool = false, screen? : signals::Signal[Bool]) -> Unit {
   let screen = match screen { Some(s) => s; None => signals::signal(settings) }
-  parent.switch_by(fn() { (screen.get(), compute_key(port)) }, fn(page : view::View, k : (Bool, ComputeKey)) -> Unit {
+  // (a recovery that went through goes back to the overview)
+  let _ = parent.reacts(fn() { compute_recovery_exit.get() }, fn(_n : Int) -> Unit { comma_ui::cause(fn() { screen.set(false) }) }, at_start=false)
+  parent.switch_by(fn() { (screen.get(), compute_key(port), compute_recovery_key()) }, fn(page : view::View, k : (Bool, ComputeKey, ComputeRecoveryKey)) -> Unit {
+    signals::untracked(fn() { compute_recovery_follow(port) })
+    let recovering = k.0 && k.2.open
     let _ = page.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl)))
     let _ = page.box(fn(head : view::View) -> Unit {
       let _ = head.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
@@ -850,19 +969,109 @@ pub fn compute_settings_panel(parent : view::View, port : ComputePort, settings~
         // (the way back at the head's start, as a device's page has it)
         let _ = head.box(fn(b : view::View) -> Unit {
           let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
-          let _ = comma_ui::button_node(b, fn() { msg("compute_back") }, fn() { comma_ui::cause(fn() { screen.set(false) }) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+          let _ = comma_ui::button_node(b, fn() { msg("compute_back") }, fn() {
+            compute_recovery_forget()
+            comma_ui::cause(fn() { screen.set(false) })
+          }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
         })
       }
-      let _ = words_node(head, fn() { if k.0 { msg("compute_sandbox_settings_title") } else { msg("settings_compute_node") } }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-      let _ = words_node(head, fn() { if k.0 { msg("compute_this_mac") } else { port.workspace } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+      let _ = words_node(head, fn() { if recovering { msg("compute_recovery_title") } else if k.0 { msg("compute_sandbox_settings_title") } else { msg("settings_compute_node") } }, comma_tokens::type_scale_text_md, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+      let _ = words_node(head, fn() { if k.0 && !recovering { msg("compute_this_mac") } else { port.workspace } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
     })
     // (the state is the switch's key: read once as the page is made)
     signals::untracked(fn() {
+      match compute_recovery_ref.v {
+        Some(r) if recovering => return compute_recovery_section(page, port, r)
+        _ => ()
+      }
       if k.0 {
         compute_sandbox_settings(page, port)
       } else {
         compute_host_section(page, port, fn() { comma_ui::cause(fn() { screen.set(true) }) })
       }
+    })
+  })
+}
+
+// --- Recovery while unbound ----------------------------------------------------------------------------------------
+
+#derive(Eq)
+struct ComputeRecoveryKey {
+  open : Bool
+  page : Option[ComputeRecoveryPage]
+  pick : String
+  pending : Bool
+  error : String
+}
+
+fn compute_recovery_key() -> ComputeRecoveryKey {
+  match compute_recovery_port() {
+    Some(r) => ComputeRecoveryKey::{ open: compute_recovery_screen.get(), page: r.page.get(), pick: r.pick.get(), pending: r.pending.get(), error: r.error.get() }
+    None => ComputeRecoveryKey::{ open: false, page: None, pick: "", pending: false, error: "" }
+  }
+}
+
+///|
+/// Recovery's screen (ComputeSettingsView `authorization`): the candidates, the chosen one's facts with Recover (the
+/// press is the confirmation), and Retry or the next page.
+pub fn compute_recovery_section(parent : view::View, port : ComputePort, r : ComputeRecoveryPort) -> Unit {
+  let page = r.page.get()
+  let pending = r.pending.get()
+  // (a page of another workspace is not this one's)
+  let rows = match page { Some(p) if p.workspace_id == port.workspace_id => p.candidates.to_array(); _ => [] }
+  let label = fn(id : String) -> String {
+    if id == port.workspace_id { port.workspace } else { msg("compute_workspace_label", args=[("id", id.slice(if id.length() > 8 { id.length() - 8 } else { 0 }, id.length()).to_string())]) }
+  }
+  compute_line(parent, msg("compute_recovery_explanation"))
+  if pending { compute_line(parent, msg("compute_loading")) }
+  if r.error.get() != "" { compute_line(parent, r.error.get(), error=true) }
+  let mut chosen : Option[ComputeRecoveryCandidate] = None
+  for c in rows {
+    if c.key == r.pick.get() { chosen = Some(c) }
+  }
+  match (chosen, page) {
+    (Some(c), Some(p)) =>
+      device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
+        device_card(s, fn(card : view::View) {
+          let facts = [
+            (msg("compute_ui_account"), if p.account != "" { p.account } else { msg("compute_ui_account_unknown") }),
+            (msg("compute_ui_device"), c.label), (msg("compute_ui_workspace"), label(c.workspace_id)),
+            (msg("compute_ui_service"), msg("compute_activity_unknown")),
+          ]
+          for i, f in facts {
+            row(card, f.0, f.1, fn(_x : view::View) { () }, dense=true, last=i == facts.length() - 1, whole=true)
+          }
+        })
+        // (`compute-actions compute-note`: the actions a step below the facts)
+        let _ = s.box(fn(b : view::View) -> Unit {
+          let _ = b.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+          compute_actions(b, fn(a : view::View) {
+            if rows.length() > 1 { compute_act(a, msg("settings_profile_cancel"), fn() { comma_ui::cause(fn() { r.pick.set("") }) }) }
+            compute_act(a, msg("compute_recovery_title"), fn() { (r.recover)(c.key, p.confirmation_id) }, disabled=pending, hierarchy=comma_ui::Hierarchy::Primary)
+          })
+        })
+      })
+    _ =>
+      if rows.length() > 0 {
+        device_section(parent, "", fn(_a : view::View) { () }, fn(s : view::View) {
+          device_card(s, fn(card : view::View) {
+            for i, c in rows {
+              row(card, msg("compute_recovery_candidate", args=[("id", c.label)]), label(c.workspace_id), fn(x : view::View) {
+                compute_act(x, msg("compute_recovery_select"), fn() { comma_ui::cause(fn() { r.pick.set(c.key) }) }, disabled=pending)
+              }, last=i == rows.length() - 1, whole=true)
+            }
+          })
+        })
+      }
+  }
+  if !pending && page.is_some() && rows.length() == 0 { compute_line(parent, msg("compute_recovery_none")) }
+  let next = match page { Some(p) if p.workspace_id == port.workspace_id => p.next_cursor; _ => "" }
+  // (`compute-recovery-actions`: a step below what is above them)
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
+    compute_actions(b, fn(a : view::View) {
+      if !pending && rows.length() == 0 { compute_act(a, msg("compute_retry"), fn() { (r.discover)(port.workspace_id, "") }) }
+      if next != "" { compute_act(a, msg("compute_recovery_next"), fn() { (r.discover)(port.workspace_id, next) }, disabled=pending) }
     })
   })
 }

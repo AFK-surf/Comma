@@ -1517,9 +1517,6 @@ defmodule SalixMeet.Delivery do
       :skip ->
         complete_activation(meeting_id, claim, :skipped, :activation_skipped)
 
-      {:error, :meeting_activation_capability_expired} ->
-        complete_activation(meeting_id, claim, :skipped, :activation_skipped)
-
       {:error, reason} ->
         fail_activation(meeting_id, claim, reason)
     end

@@ -130,6 +130,52 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert schedule_ids(project) == MapSet.new()
   end
 
+  test "a CLI session reads the badge and pauses a hired colleague, but cannot hire", ctx do
+    %{conn: conn, owner: owner, org: org} = ctx
+
+    %{"project" => %{"id" => id}} =
+      conn
+      |> post(api(org, "/operators/hire"), %{
+        "name" => "Bot",
+        "role_template" => "custom",
+        "charter" => "Watch the queue."
+      })
+      |> json_response(201)
+      |> data()
+
+    drain_all()
+
+    {:ok, %{token: token, session: session}} =
+      BridgeForTeams.Auth.Sessions.create(owner, device: "bft-cli")
+
+    {:ok, _} = BridgeForTeams.CLI.Login.grant_cli_session_orgs(session, [org.id], owner.id)
+
+    cli =
+      build_conn()
+      |> put_req_header("accept", "application/json")
+      |> put_req_header("authorization", "Bearer #{token}")
+
+    assert %{"operator" => %{"operator" => %{"status" => "active"}}} =
+             cli |> get(api(org, "/projects/#{id}/operator")) |> json_response(200) |> data()
+
+    assert %{"paused" => true} =
+             cli
+             |> post(api(org, "/projects/#{id}/operator/pause"), %{"paused" => true})
+             |> json_response(200)
+             |> data()
+
+    assert %Project{operator_paused_at: %DateTime{}} = Repo.get!(Project, id)
+
+    assert %{"error" => %{"code" => "cli_session_not_allowed"}} =
+             cli
+             |> post(api(org, "/operators/hire"), %{
+               "name" => "Bot 2",
+               "role_template" => "custom",
+               "charter" => "Watch the queue."
+             })
+             |> json_response(403)
+  end
+
   test "bad input is 422 and only a Swarm admin changes or pauses it", ctx do
     %{conn: conn, org: org, bystander: bystander, bystander_conn: bystander_conn} = ctx
 
@@ -144,6 +190,19 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
              |> json_response(422)
 
     assert Map.has_key?(fields, "plugin_ids")
+
+    # What is stored is what a person sees: no hidden or reordering characters.
+    for {field, body} <- [
+          {"name", %{"name" => "Bot\u202Egpj.exe", "charter" => "Watch the queue."}},
+          {"charter", %{"name" => "Bot", "charter" => "Watch\u200B the queue.\u{E0041}"}}
+        ] do
+      assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
+               conn
+               |> post(api(org, "/operators/hire"), Map.put(body, "role_template", "custom"))
+               |> json_response(422)
+
+      assert Map.keys(fields) == [field]
+    end
 
     %{"project" => %{"id" => id}} =
       conn

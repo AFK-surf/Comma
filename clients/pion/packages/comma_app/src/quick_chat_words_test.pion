@@ -1,5 +1,5 @@
-// Quick Chat on Windows as the native QuickChatHost drew it (quick_chat_words.pion): where it goes, how the words come
-// in and fit, what shows in each state, and what each control does.
+// Quick Chat as the native QuickChatHost drew it, on Windows and on the Mac (quick_chat_words.pion): where it goes,
+// how the words come in and fit, what shows in each state, and what each control does.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -257,32 +257,558 @@ test "quick chat words: the send goes to the workspace shown when it is sent; Re
   t.dispose()
 }
 
-test "quick chat: on macOS the card's target is where it sends, the main window switched or not" {
-  set_locale(comma_i18n::Locale::En)
+fn qcm_test_model() -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   m.login.set(comma_app_state::LoginStage::SignedIn)
-  let spaces = [
-    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
-    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
-  ]
-  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(spaces, "ws-personal")))
-  let sent : Array[String] = []
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(
+    [
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+    ],
+    "ws-personal",
+  )))
+  m
+}
+
+// (the panel window as the Mac opens it on a 1440 x 900 display with a 78 point Dock: 408 x 240, the words 360 wide)
+fn qcm_tester(m : comma_app_state::AppModel) -> ui::Tester {
+  ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m, auto_focus=true) }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+fn qcm_phase(m : comma_app_state::AppModel) -> comma_app_state::QuickChatOverlayPhase {
+  signals::untracked(fn() { m.quick_chat.state.get().phase })
+}
+
+// The regression of P-92: on the Mac Quick Chat was a white card (a status row, a target switcher, a bordered editor,
+// an attachment button, a microphone button) the native host never had. QuickChatHost draws bare white words with a
+// dark halo over the screen, a dim hint while there are none, and two round buttons under them, 32 across and 12
+// apart (TranscriptLayer.swift, QuickChatControls.swift).
+test "quick chat on macOS: bare words over the screen and two round buttons, as the native host; no card, status row, target switcher, attachment or microphone button" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  let sends : Array[(String, String)] = []
   m.on_effect(fn(e : comma_app_state::Effect) {
     match e {
-      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(ws, _, _)) => sent.push(ws)
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(ws, _crid, text)) => sends.push((ws, text))
       _ => ()
     }
   })
   qcw_act(m, comma_app_state::QuickChatAct::Open)
-  let t = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m, auto_focus=true) }, w=640.0, h=380.0, theme=comma_ui::ui_theme, platform=0)
-  t.run_for(200.0)
-  qcw_act(m, comma_app_state::QuickChatAct::SetText("Ship it"))
-  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(spaces, "ws-team")))
-  t.run_for(200.0)
-  let shows_personal = qcw_drawn(t, "Personal") is Some(_)
+  let t = qcm_tester(m)
+  t.run_for(300.0)
+
+  // Listening with no words: the hint alone, in the words' place and their look, dim (white 0.5) with the halo.
+  let hint = match qcw_drawn(t, msg("quick_chat_listening")) {
+    Some(d) => d
+    None => {
+      debug_assert(false, "the Listening hint shows")
+      return
+    }
+  }
+  debug_assert(hint.ink == 0xFFFFFF80L && hint.halo.0 == 8.0 && hint.words_look.size == 24.0 && hint.words_look.weight == 500, "the hint as the words are set, dim: ink \{hint.ink} halo \{hint.halo.0} size \{hint.words_look.size}")
+  let mut hints = 0
+  for d in t.drawn() {
+    if d.words == msg("quick_chat_listening") && d.halo.0 > 0.0 && d.alpha > 0.01 {
+      hints = hints + 1
+    }
+  }
+  debug_assert(hints == 1, "the hint is said once, in the words' place, with no status row over it: \{hints}")
+  // No card: nothing in the window is painted on a ground but the two round buttons.
+  let mut grounds = 0
+  for d in t.drawn() {
+    if d.alpha > 0.01 && (d.ground & 0xFFL) != 0L {
+      grounds = grounds + 1
+      debug_assert(d.w == 32.0 && d.h == 32.0 && d.radius == 16.0, "only round 32 point buttons have a ground: \{d.w} x \{d.h}")
+    }
+  }
+  debug_assert(grounds == 2, "two grounds, the buttons': \{grounds}")
+  debug_assert(t.find("Personal") is None && t.find("Default workspace") is None, "no target switcher")
+  debug_assert(t.try_get(view::Role::Button, label=msg("ui_ai_add_attachment")) is Err(_), "no attachment button")
+  debug_assert(t.try_get(view::Role::Button, label=msg("quick_chat_listening")) is Err(_), "no microphone button")
+  debug_assert(t.try_get(view::Role::Button, label=msg("settings_quick_chat")) is Err(_), "no microphone button, muted")
+  let mut buttons = 0
+  for d in t.drawn() {
+    if d.alpha > 0.01 && d.w == 32.0 && d.h == 32.0 && d.radius == 16.0 {
+      buttons = buttons + 1
+    }
+  }
+  debug_assert(buttons == 2, "two buttons in all: \{buttons}")
+  // Close on the left, send on the right, 12 apart about the window's middle, their middle 28 under the words' bottom
+  // (QuickChatControls.swift place, QuickChatController.swift Geometry: the words 58 over the Dock, the buttons 30).
+  let round : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.alpha > 0.01 && d.w == 32.0 && d.h == 32.0 && d.radius == 16.0 {
+      round.push(d)
+    }
+  }
+  let (close, send) = if round[0].x < round[1].x { (round[0], round[1]) } else { (round[1], round[0]) }
+  debug_assert(close.x == 204.0 - 6.0 - 32.0 && send.x == 204.0 + 6.0 && close.y == send.y, "12 apart about the middle: \{close.x}, \{send.x}")
+  debug_assert(close.y + 16.0 == 240.0 - QC_WORDS_BELOW + 28.0, "their middle 28 under the words' bottom: \{close.y}")
+  // (close dark and translucent, send nearly white and dimmed while there is nothing to send)
+  debug_assert((close.ground >> 8) == 0L && (send.ground >> 8) == 0xFFFFFFL, "close dark, send white: \{close.ground}, \{send.ground}")
+  // Send is dim and does nothing while there is nothing to send.
+  t.click(view::Role::Button, label=msg("quick_chat_send"))
+  t.enter()
+  t.run_for(50.0)
+  debug_assert(sends.length() == 0 && qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcListening, "nothing sent with no words")
+  // A voice heard with no words yet sends nothing on the Mac (QuickChatController.swift send: the source's text).
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  qcw_act(m, comma_app_state::QuickChatAct::SetVoiceLevel(sid, 0.6))
+  t.run_for(50.0)
+  t.enter()
+  t.run_for(50.0)
+  debug_assert(sends.length() == 0 && qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcListening, "a voice alone sends nothing")
+
+  // Words as said: white 0.96 with the halo, centred, medium, in the hint's place.
+  let said = "Remind me to send the quarterly report to Lin before Friday's review meeting."
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, said))
+  t.run_for(300.0)
+  let words = match qcw_drawn(t, said) {
+    Some(d) => d
+    None => {
+      debug_assert(false, "the words show")
+      return
+    }
+  }
+  debug_assert(words.halo.0 == 8.0 && words.halo.1 == 0x00000099L && words.words_look.weight == 500 && (words.ground & 0xFFL) == 0L, "bare words with the halo")
+  debug_assert(words.x >= QC_WORDS_PAD && words.x + words.w <= 408.0 - QC_WORDS_PAD && words.y + words.h <= 240.0 - QC_WORDS_BELOW + 0.5, "in the words' box, over the buttons")
+  debug_assert(qcw_drawn(t, msg("quick_chat_listening")) is None, "the hint gives way to the words")
+  // ⌘ with a key while listening keeps listening (QuickChatController.swift key).
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  t.run_for(50.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcListening, "⌘C keeps listening")
+
+  // A click on the words opens them for editing, where they stand; the tip says how to listen again half a second
+  // later, over them.
+  t.tap(words.x + words.w / 2.0, words.y + words.h / 2.0)
+  t.run_for(100.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcEditing, "a click on the words edits")
+  let tip = msg("quick_chat_resume", args=[("key", "⌘")])
+  debug_assert(qcw_drawn(t, tip) is None, "no tip at once")
+  t.run_for(900.0)
+  match qcw_drawn(t, tip) {
+    Some(d) => debug_assert(d.words_look.size == 11.0 && d.ink == 0xFFFFFF99L && d.y + d.h <= words.y, "the tip over the words: \{d.y}")
+    None => debug_assert(false, "the tip after 0.5 s: \{tip}")
+  }
+  // Still no card round the editor.
+  let mut edit_grounds = 0
+  for d in t.drawn() {
+    if d.alpha > 0.01 && (d.ground & 0xFFL) != 0L {
+      edit_grounds = edit_grounds + 1
+    }
+  }
+  debug_assert(edit_grounds == 2, "editing, the buttons' grounds alone: \{edit_grounds}")
+  t.type_text(" Thanks")
+  t.run_for(50.0)
+  // Return sends to the workspace the app works in then, the main window switched meanwhile (quick-chat.ts).
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(
+    [
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Engineering", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
+    ],
+    "ws-team",
+  )))
+  t.run_for(50.0)
   t.enter()
   t.run_for(100.0)
-  debug_assert(shows_personal && sent.length() == 1 && sent[0] == "ws-personal", "shows Personal=\{shows_personal}, sends \{sent.length()}")
+  debug_assert(sends.length() == 1 && sends[0].0 == "ws-team" && sends[0].1.contains("Thanks"), "Return sends once, to the workspace in use")
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcLeaving(true), "the words leave")
+  t.dispose()
+}
+
+test "quick chat on macOS: Escape and the close button drop the words; a refused microphone and a failed send say the Mac's words" {
+  set_locale(comma_i18n::Locale::En)
+  // Escape.
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let t = qcm_tester(m)
+  t.run_for(100.0)
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "draft"))
+  t.run_for(100.0)
+  t.key(ui::key_escape)
+  t.run_for(100.0)
+  let st = signals::untracked(fn() { m.quick_chat.state.get() })
+  debug_assert(st.phase == comma_app_state::QuickChatOverlayPhase::QcLeaving(false) && st.kept_draft == "", "Escape drops the words")
+  t.dispose()
+  // The close button.
+  let m2 = qcm_test_model()
+  qcw_act(m2, comma_app_state::QuickChatAct::Open)
+  let t2 = qcm_tester(m2)
+  t2.run_for(100.0)
+  t2.click(view::Role::Button, label=msg("quick_chat_close"))
+  t2.run_for(100.0)
+  debug_assert(qcm_phase(m2) == comma_app_state::QuickChatOverlayPhase::QcLeaving(false), "the close button closes")
+  t2.dispose()
+  // The microphone refused, no words yet: said where the words will be, dim, though the listening has ended.
+  let m3 = qcm_test_model()
+  qcw_act(m3, comma_app_state::QuickChatAct::Open)
+  let t3 = qcm_tester(m3)
+  t3.run_for(100.0)
+  let sid3 = signals::untracked(fn() { m3.quick_chat.state.get().session_id })
+  qcw_act(m3, comma_app_state::QuickChatAct::SetMicStatus(sid3, comma_app_state::QuickChatMicStatus::QcMicDenied))
+  t3.run_for(100.0)
+  let denied = msg("quick_chat_microphone_denied", args=[("productName", "Comma")])
+  match qcw_drawn(t3, denied) {
+    Some(d) => debug_assert(d.ink == 0xFFFFFF80L && denied.contains("System Settings"), "the Mac's words, dim: \{denied}")
+    None => debug_assert(false, "the refusal stands in the box: \{denied}")
+  }
+  debug_assert(qcw_drawn(t3, msg("quick_chat_listening")) is None, "no Listening while refused")
+  t3.dispose()
+  // A send failed as its words leave: the Mac's message, as bright as words.
+  let m4 = qcm_test_model()
+  let crids : Array[String] = []
+  m4.on_effect(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(_, crid, _)) => crids.push(crid)
+      _ => ()
+    }
+  })
+  qcw_act(m4, comma_app_state::QuickChatAct::Open)
+  let t4 = qcm_tester(m4)
+  t4.run_for(100.0)
+  qcw_act(m4, comma_app_state::QuickChatAct::SetText("Ship it"))
+  t4.run_for(100.0)
+  t4.enter()
+  t4.run_for(120.0)
+  debug_assert(crids.length() == 1, "Return sends")
+  qcw_act(m4, comma_app_state::QuickChatAct::SendResult(crids[0], false, ""))
+  t4.run_for(100.0)
+  match qcw_drawn(t4, msg("quick_chat_send_failed")) {
+    Some(d) => debug_assert(d.ink == 0xFFFFFFF5L, "the failure as bright as words")
+    None => debug_assert(false, "the Mac's failure stands in the box")
+  }
+  t4.dispose()
+}
+
+test "quick chat on macOS: where it goes over the Dock, and where a click is taken, are the native host's panels'" {
+  // 1440 x 900 with a 78 point Dock: stage min(1440, 500, 900 x 0.38) = 342, less 60, at least 360: the words 360
+  // wide, their bottom 58 over the Dock (764), the window 48 above the tallest words and 52 under them; the overlay the
+  // whole screen, so the words rise 0.3 of 900.
+  let (x, y, w, h) = quick_chat_words_rect((0.0, 0.0, 1440.0, 900.0), (0.0, 25.0, 1440.0, 797.0), short=0.0)
+  debug_assert(x == 516.0 && y == 576.0 && w == 408.0 && h == 240.0, "the frame \{x},\{y} \{w}x\{h}")
+  debug_assert(quick_chat_words_rise(900.0, short=0.0) == 270.0, "the words rise 0.3 of the screen")
+  // The Dock hidden or at a side: 58 over the screen's bottom.
+  let (_, y2, _, _) = quick_chat_words_rect((0.0, 0.0, 1440.0, 900.0), (0.0, 25.0, 1440.0, 875.0), short=0.0)
+  debug_assert(y2 == 900.0 - 58.0 - 140.0 - 48.0, "no Dock under it: \{y2}")
+
+  let hit_in = fn(rs : Array[(Double, Double, Double, Double)], px : Double, py : Double) -> Bool {
+    for r in rs {
+      if px >= r.0 && py >= r.1 && px < r.0 + r.2 && py < r.1 + r.3 {
+        return true
+      }
+    }
+    false
+  }
+  let listening = comma_app_state::QuickChatOverlayPhase::QcListening
+  // No words: the key panel takes no click (placeKeyPanel: ignoresMouseEvents); the buttons' panel is one rectangle
+  // round both, 76 x 32, the gap between them and their corners in it (QuickChatControls.swift place).
+  let none = quick_chat_words_hit_rects(408.0, 240.0, listening, "", 0.0, 0.0, panels=true)
+  debug_assert(none.length() == 1 && none[0] == (166.0, 200.0, 76.0, 32.0), "the buttons' panel alone")
+  debug_assert(hit_in(none, 204.0, 216.0) && hit_in(none, 167.0, 201.0) && !hit_in(none, 204.0, 100.0), "the gap and the corners taken, the hint let through")
+  // A line of words 200 wide: over their ink and 12 round it, never the whole width.
+  let one = quick_chat_words_hit_rects(408.0, 240.0, listening, "Hello there", 31.0, 0.0, panels=true, ink_w=200.0)
+  debug_assert(one.length() == 2 && one[0] == (92.0, 114.0, 224.0, 55.0), "the key panel round the words: \{one[0].0},\{one[0].1} \{one[0].2}x\{one[0].3}")
+  debug_assert(!hit_in(one, 40.0, 140.0) && !hit_in(one, 204.0, 60.0), "beside and above the words a click goes to what is under them")
+  // Editing: the whole text area and 12 round it, where it stays put.
+  let editing = quick_chat_words_hit_rects(408.0, 240.0, comma_app_state::QuickChatOverlayPhase::QcEditing, "Hello there", 31.0, 0.0, panels=true, ink_w=200.0)
+  debug_assert(editing[0] == (12.0, 36.0, 384.0, 164.0), "the text area while editing")
+  // Leaving, or not laid out: none.
+  debug_assert(quick_chat_words_hit_rects(408.0, 240.0, listening, "Hello", 31.0, 0.0, gone=true, panels=true).length() == 0, "none as it leaves")
+
+  // The mounted panel tells the same: no words, then words, then the editor.
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let said : Array[Array[(Double, Double, Double, Double)]] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_panel_node(root, m, auto_focus=true, on_hit_rects=fn(rs : Array[(Double, Double, Double, Double)]) { said.push(rs) })
+  }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  debug_assert(said.length() >= 1 && said[said.length() - 1] == none, "no words: the buttons' panel")
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Hello there"))
+  t.run_for(200.0)
+  let with_words = said[said.length() - 1]
+  debug_assert(with_words.length() == 2 && with_words[0].2 < 384.0 && with_words[0].3 < 140.0, "words: the key panel round their ink, \{with_words[0].2} x \{with_words[0].3}")
+  qcw_act(m, comma_app_state::QuickChatAct::ToggleMic)
+  t.run_for(50.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcEditing && said[said.length() - 1][0] == (12.0, 36.0, 384.0, 164.0), "editing: the whole text area")
+  t.dispose()
+}
+
+test "quick chat on macOS: what leaves is drawn once, by the effect window's layer, while the panel draws what is used" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let scroll = signals::signal(0.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_panel_node(root, m, auto_focus=true, left_elsewhere=fn() { true }, scroll=Some(scroll))
+    quick_chat_words_left_node(root, m, fn() { true }, rise=fn() { 270.0 }, scroll=Some(scroll))
+  }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(200.0)
+  let count = fn(words : String) -> Int {
+    let mut n = 0
+    for d in t.drawn() {
+      let mut all = d.words
+      if all == "" {
+        for r in d.runs {
+          all = all + r.text
+        }
+      }
+      if all == words && d.alpha > 0.01 && d.halo.0 > 0.0 {
+        n = n + 1
+      }
+    }
+    n
+  }
+  debug_assert(count(msg("quick_chat_listening")) == 1, "the hint once while listening: \{count(msg("quick_chat_listening"))}")
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Ship it"))
+  t.run_for(200.0)
+  debug_assert(count("Ship it") == 1, "the words once while listening: \{count("Ship it")}")
+  let y0 = match qcw_drawn(t, "Ship it") { Some(d) => d.y, None => -1.0 }
+  // (typed: open for editing, so Return sends at once with no words left to finish)
+  qcw_act(m, comma_app_state::QuickChatAct::SetText("Ship it"))
+  t.run_for(100.0)
+  let mut buttons = 0
+  for d in t.drawn() {
+    if d.alpha > 0.01 && d.w == 32.0 && d.h == 32.0 && d.radius == 16.0 {
+      buttons = buttons + 1
+    }
+  }
+  debug_assert(buttons == 2, "one pair of buttons: \{buttons}")
+  t.enter()
+  t.run_for(80.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcLeaving(true), "Return sends")
+  debug_assert(count("Ship it") == 1, "the leaving line once: \{count("Ship it")}")
+  match qcw_drawn(t, "Ship it") {
+    Some(d) => debug_assert(y0 > 0.0 && y0 - d.y > 60.0 && y0 - d.y < 270.0 && d.alpha < 1.0, "rising with the wave: \{y0 - d.y}, alpha \{d.alpha}")
+    None => debug_assert(false, "the line leaves")
+  }
+  t.dispose()
+  // With no such layer the panel draws nothing of what leaves: the effect window's is the only one.
+  let m2 = qcm_test_model()
+  qcw_act(m2, comma_app_state::QuickChatAct::Open)
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_panel_node(root, m2, auto_focus=true, left_elsewhere=fn() { true })
+  }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_for(100.0)
+  qcw_act(m2, comma_app_state::QuickChatAct::SetText("Ship it"))
+  t2.run_for(200.0)
+  t2.enter()
+  t2.run_for(48.0)
+  debug_assert(qcw_drawn(t2, "Ship it") is None, "the panel alone draws no leaving line")
+  t2.dispose()
+}
+
+// Open for editing, words that cannot be sent said nothing of why once the card and its status row were gone, and
+// Send was dim with no reason. The reason stands over the words, as bright as they are, till they can be sent.
+test "quick chat: open for editing, what keeps the words from being sent is said over them, and gone once they can be sent" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let m = if platform == comma_app_state::Platform::MacOS { qcm_test_model() } else { qcw_test_model() }
+    let sends : Array[String] = []
+    m.on_effect(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(_, _, text)) => sends.push(text)
+        _ => ()
+      }
+    })
+    qcw_act(m, comma_app_state::QuickChatAct::Open)
+    let t = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m, auto_focus=true) }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=(if platform == comma_app_state::Platform::MacOS { 0 } else { 1 }))
+    t.run_for(100.0)
+    // Words past the size a message takes.
+    let big = StringBuilder::new()
+    for _i in 0..<2050 {
+      big.write_string("12345678")
+    }
+    qcw_act(m, comma_app_state::QuickChatAct::SetText(big.to_string()))
+    t.run_for(100.0)
+    match qcw_drawn(t, msg("quick_chat_task_too_long")) {
+      Some(d) => debug_assert(d.ink == 0xFFFFFFF5L && d.words_look.size == 11.0, "the reason as bright as words")
+      None => debug_assert(false, "too long is said")
+    }
+    t.click(view::Role::Button, label=msg("quick_chat_send"))
+    t.enter()
+    t.run_for(50.0)
+    debug_assert(sends.length() == 0, "nothing sent while too long")
+    // Shortened: the reason goes and Return sends.
+    qcw_act(m, comma_app_state::QuickChatAct::SetText("Short enough"))
+    t.run_for(400.0)
+    debug_assert(qcw_drawn(t, msg("quick_chat_task_too_long")) is None, "the reason gone once it can be sent")
+    // A send that failed to prepare, or whose workspace is gone, left open for editing: its reason.
+    let cur = signals::untracked(fn() { m.quick_chat.state.get() })
+    m.quick_chat.state.set(comma_app_state::QuickChatState::{ ..cur, error_banner: "quick_chat_task_workspace_lost" })
+    t.run_for(100.0)
+    debug_assert(qcw_drawn(t, msg("quick_chat_task_workspace_lost")) is Some(_), "the workspace gone is said")
+    m.quick_chat.state.set(comma_app_state::QuickChatState::{ ..cur, error_banner: "" })
+    t.run_for(400.0)
+    t.enter()
+    t.run_for(100.0)
+    debug_assert(sends.length() == 1 && sends[0] == "Short enough", "sent once it can be: \{sends.length()}")
+    t.dispose()
+  }
+}
+
+// Astra R2 P1. Send pressed while listening waits for the last words (up to 12 s). The editor still held the keyboard
+// then, and a key, a paste or an input method's text went to the model as an edit, which called the send off: the
+// last words, when they came, were dropped. What is sent is settled once Send is pressed.
+test "quick chat: once Send is pressed, what is typed while its last words are still coming changes nothing, and they are sent once" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let m = if mac { qcm_test_model() } else { qcw_test_model() }
+    let sends : Array[String] = []
+    m.on_effect(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(_, _, text)) => sends.push(text)
+        _ => ()
+      }
+    })
+    qcw_act(m, comma_app_state::QuickChatAct::Open)
+    let t = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m, auto_focus=true) }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=(if mac { 0 } else { 1 }))
+    t.run_for(100.0)
+    let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+    qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive))
+    qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "do not ship"))
+    t.run_for(200.0)
+    t.enter()
+    t.run_for(50.0)
+    let waiting = signals::untracked(fn() { m.quick_chat.state.get() })
+    debug_assert(waiting.phase == comma_app_state::QuickChatOverlayPhase::QcSending && waiting.pending_prep is Some(_), "Return while listening waits for the last words")
+    // Typed, an editing key, an input method's text, Return and the send button again: none of it is the send's.
+    t.type_text(" at all")
+    t.key(ui::key_code_backspace)
+    t.key(ui::key_of_char('v'), mods=(if mac { ui::mod_cmd } else { ui::mod_ctrl }))
+    t.compose("ni")
+    t.type_text("你")
+    t.enter()
+    t.click(view::Role::Button, label=msg("quick_chat_send"))
+    t.run_for(100.0)
+    let still = signals::untracked(fn() { m.quick_chat.state.get() })
+    debug_assert(still.phase == comma_app_state::QuickChatOverlayPhase::QcSending && still.pending_prep is Some(_) && still.text == "do not ship" && sends.length() == 0, "still waiting, the words as they were: '\{still.text}'")
+    debug_assert(qcw_drawn(t, msg("quick_chat_sending")) is Some(_) && qcw_drawn(t, "do not ship") is Some(_), "it says it is sending, the words still there")
+    // The last words come: sent once, whole, nothing typed in them.
+    qcw_act(m, comma_app_state::QuickChatAct::SubmitClip(sid, "do not ship it today"))
+    t.run_for(50.0)
+    debug_assert(sends.length() == 1 && sends[0] == "do not ship it today", "sent once as said: \{sends.length()}")
+    t.dispose()
+
+    // Its preparation fails and it is open for editing again: the words take what is typed, and the reason goes as
+    // they are changed.
+    let m2 = if mac { qcm_test_model() } else { qcw_test_model() }
+    qcw_act(m2, comma_app_state::QuickChatAct::Open)
+    let t2 = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m2, auto_focus=true) }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=(if mac { 0 } else { 1 }))
+    t2.run_for(100.0)
+    let sid2 = signals::untracked(fn() { m2.quick_chat.state.get().session_id })
+    qcw_act(m2, comma_app_state::QuickChatAct::SetMicStatus(sid2, comma_app_state::QuickChatMicStatus::QcMicLive))
+    qcw_act(m2, comma_app_state::QuickChatAct::TranscriptUpdated(sid2, "do not ship"))
+    t2.run_for(200.0)
+    t2.enter()
+    t2.run_for(50.0)
+    qcw_act(m2, comma_app_state::QuickChatAct::FailClip(sid2, "do not ship", ""))
+    t2.run_for(100.0)
+    let back = signals::untracked(fn() { m2.quick_chat.state.get() })
+    debug_assert(back.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && back.error_banner == "quick_chat_send_failed", "open for editing again, its failure said")
+    debug_assert(qcw_drawn(t2, msg(if mac { "quick_chat_send_failed" } else { "quick_chat_send_failed_windows" })) is Some(_), "the failure over the words")
+    t2.key(ui::key_code_end)
+    t2.type_text("!")
+    t2.run_for(100.0)
+    let edited = signals::untracked(fn() { m2.quick_chat.state.get() })
+    debug_assert(edited.text == "do not ship!" && edited.error_banner == "", "it takes what is typed, the failure gone: '\{edited.text}' '\{edited.error_banner}'")
+    // Escape closes a send that waits, as the close button does.
+    let m3 = if mac { qcm_test_model() } else { qcw_test_model() }
+    qcw_act(m3, comma_app_state::QuickChatAct::Open)
+    let t3 = ui::Tester::tree(fn(root : view::View) { quick_chat_panel_node(root, m3, auto_focus=true) }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=(if mac { 0 } else { 1 }))
+    t3.run_for(100.0)
+    let sid3 = signals::untracked(fn() { m3.quick_chat.state.get().session_id })
+    qcw_act(m3, comma_app_state::QuickChatAct::SetMicStatus(sid3, comma_app_state::QuickChatMicStatus::QcMicLive))
+    qcw_act(m3, comma_app_state::QuickChatAct::TranscriptUpdated(sid3, "never mind"))
+    t3.run_for(200.0)
+    t3.enter()
+    t3.run_for(50.0)
+    t3.key(ui::key_escape)
+    t3.run_for(50.0)
+    debug_assert(signals::untracked(fn() { m3.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcLeaving(false), "Escape still closes it")
+    t2.dispose()
+    t3.dispose()
+  }
+}
+
+// Astra R2 P2. Changing the words clears what they could not be sent for, but a workspace that is gone.
+test "quick chat: changing the words clears a failed send's reason, never a workspace that is gone" {
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  qcw_act(m, comma_app_state::QuickChatAct::SetText("first"))
+  let cur = signals::untracked(fn() { m.quick_chat.state.get() })
+  m.quick_chat.state.set(comma_app_state::QuickChatState::{ ..cur, error_banner: "quick_chat_send_failed" })
+  qcw_act(m, comma_app_state::QuickChatAct::SetText("first"))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().error_banner }) == "quick_chat_send_failed", "the same words: still said")
+  qcw_act(m, comma_app_state::QuickChatAct::SetText("first try"))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().error_banner }) == "", "changed: gone")
+  let now = signals::untracked(fn() { m.quick_chat.state.get() })
+  m.quick_chat.state.set(comma_app_state::QuickChatState::{ ..now, error_banner: "quick_chat_task_workspace_lost" })
+  qcw_act(m, comma_app_state::QuickChatAct::SetText("second try"))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().error_banner }) == "quick_chat_task_workspace_lost", "a workspace gone stays said")
+}
+
+// One scroll shared by the panel and the effect window's layer: a line more of words moves it once, by the layer that
+// is used; and the editor opens on its last line.
+test "quick chat on macOS: the scroll the two layers share is moved once as the words grow, and the editor opens at its end" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let scroll = signals::signal(0.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_panel_node(root, m, auto_focus=true, left_elsewhere=fn() { true }, scroll=Some(scroll))
+    quick_chat_words_left_node(root, m, fn() { true }, rise=fn() { 270.0 }, scroll=Some(scroll))
+  }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let line = "the quick brown fox jumps over the lazy dog and runs on "
+  let mut long = ""
+  for _i in 0..<9 {
+    long = long + line
+  }
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, long))
+  t.run_for(100.0)
+  let (_, h0) = quick_chat_words_fit(long, 360.0)
+  debug_assert(h0 > QC_WORDS_TALLEST, "taller than the box holds: \{h0}")
+  // Scrolled back 20; more words come: it keeps the lines being read in place, the growth added once.
+  scroll.set(20.0)
+  let longer = long + line + line
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, longer))
+  t.run_for(100.0)
+  let (_, h1) = quick_chat_words_fit(longer, 360.0)
+  debug_assert(h1 > h0 && signals::untracked(fn() { scroll.get() }) == 20.0 + (h1 - h0), "moved once by the growth \{h1 - h0}: \{signals::untracked(fn() { scroll.get() })}")
+  // Open for editing: the editor shows its last line, and so do the words drawn again from it.
+  qcw_act(m, comma_app_state::QuickChatAct::ToggleMic)
+  t.run_for(50.0)
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcEditing && signals::untracked(fn() { scroll.get() }) == 0.0, "the editor opens at its end")
+  t.dispose()
+}
+
+// The Mac's key panel reaches 12 points round the words: a click in that ring opens them for editing too.
+test "quick chat on macOS: a click in the 12 points round the words opens them for editing" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let said : Array[Array[(Double, Double, Double, Double)]] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_panel_node(root, m, auto_focus=true, on_hit_rects=fn(rs : Array[(Double, Double, Double, Double)]) { said.push(rs) })
+  }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(100.0)
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  // (three lines at the largest size fill the box: the ring's lower 12 points lie under it, outside the editor)
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Remind me to send the quarterly report to Lin before Friday's review meeting."))
+  t.run_for(300.0)
+  let key = said[said.length() - 1][0]
+  let below = key.1 + key.3 - 4.0
+  debug_assert(below > 240.0 - QC_WORDS_BELOW, "the ring reaches under the words' box: \{below}")
+  t.tap(key.0 + key.2 / 2.0, below)
+  t.run_for(50.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcEditing, "a click in the ring edits")
   t.dispose()
 }
 

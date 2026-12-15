@@ -105,7 +105,7 @@ test "disk: read on one boot, canonical counts; another boot shows none; a faile
     write: fn(_p, _t) { true }, remove: fn(_p) { true }, now: fn() { 0L }, new_id: fn() { "x" },
   }
   let last = comma_app::ComputeDisk::{ used_bytes: "1", capacity_bytes: "2", collected_at: 5L, fresh: true }
-  debug_assert(compute_disk_read(ports, "/helper", Some(last)) == Some({ ..last, fresh: false }), "kept, not fresh")
+  debug_assert(compute_disk_read(LocalOperator::new(ports, "/helper", "/d"), Some(last)) == Some({ ..last, fresh: false }), "kept, not fresh")
   debug_assert(log == ["local-environments"], "the summary is not read once the page failed: " + log.join(","))
 }
 
@@ -249,7 +249,7 @@ fn RunRig::begin(self : RunRig, eligible~ : Bool = true) -> ComputeRun {
 fn RunRig::last_state(self : RunRig) -> (Int, Option[comma_app::ComputeNodeState]) {
   let mut out = (-1, None)
   for ev in self.said {
-    match ev { ComputeEv::State(_, e, _, n, _, _, _) => out = (e, n); _ => () }
+    match ev { ComputeEv::State(_, e, _, n, _, _, _, _) => out = (e, n); _ => () }
   }
   out
 }
@@ -346,7 +346,7 @@ test "helper: nothing starts once Quit is set; an input past the limit is refuse
 fn RunRig::phases(self : RunRig) -> Array[(Int, String)] {
   let out : Array[(Int, String)] = []
   for ev in self.said {
-    match ev { ComputeEv::State(_, e, p, _, _, _, _) => out.push((e, p)); _ => () }
+    match ev { ComputeEv::State(_, e, p, _, _, _, _, _) => out.push((e, p)); _ => () }
   }
   out
 }
@@ -399,7 +399,7 @@ test "run: an account switched while the maintenance records are read: the old s
   debug_assert(e == ph[ph.length() - 1].0 && (match n { Some(s) => s.binding_workspace_id == "" && s.confirmation_id == "s9"; None => false }), "kai's state last")
   // (lin's read was never said under the new epoch)
   for x in g.said {
-    match x { ComputeEv::State(_, ep, "ready", Some(s), _, _, _) => debug_assert(!(ep == e && s.confirmation_id == "s1"), "no lin state in kai's epoch"); _ => () }
+    match x { ComputeEv::State(_, ep, "ready", Some(s), _, _, _, _) => debug_assert(!(ep == e && s.confirmation_id == "s1"), "no lin state in kai's epoch"); _ => () }
   }
 }
 
@@ -442,10 +442,10 @@ test "run: an account switched while the service opens: loading says no node; th
   let reads = [0]
   g.on_session = fn() { reads[0] += 1; if reads[0] == 2 { g.now = Some(run_session("kai", "s9")) } }
   let run = g.start()
-  match g.said[0] { ComputeEv::State(_, _, "loading", None, _, _, _) => (); _ => panic("loading with no node first") }
+  match g.said[0] { ComputeEv::State(_, _, "loading", None, _, _, _, _) => (); _ => panic("loading with no node first") }
   run.session_changed(1)
   for x in g.said {
-    match x { ComputeEv::State(_, _, _, Some(s), _, _, _) => debug_assert(s.confirmation_id != "s1", "no node of lin's said"); _ => () }
+    match x { ComputeEv::State(_, _, _, Some(s), _, _, _, _) => debug_assert(s.confirmation_id != "s1", "no node of lin's said"); _ => () }
   }
   debug_assert(match g.last_state() { (_, Some(s)) => s.confirmation_id == "s9"; _ => false }, "kai's said")
 }

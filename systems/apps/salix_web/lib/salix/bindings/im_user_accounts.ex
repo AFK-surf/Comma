@@ -68,9 +68,9 @@ defmodule Salix.Bindings.IMUserAccounts do
         with {:ok, binding} <- privacy_binding(provider, group_id, acting),
              do: {:ok, binding |> List.wrap() |> Enum.map(&account/1)}
       else
-        sole_owner_principal =
+        sole_owner =
           if field(acting, "personal_im") == true,
-            do: lookup_sole_workspace_owner_principal(group_id),
+            do: lookup_sole_workspace_owner(group_id),
             else: nil
 
         require_dir_email? = require_directory_email_match?(group_id)
@@ -83,7 +83,7 @@ defmodule Salix.Bindings.IMUserAccounts do
                 binding,
                 acting,
                 governed? != :any,
-                sole_owner_principal,
+                sole_owner,
                 require_dir_email?
               ),
               governed? == :any or governed?.(binding) do
@@ -272,17 +272,17 @@ defmodule Salix.Bindings.IMUserAccounts do
   # calendar read's (never the team calendar's), unless the Group is governed,
   # where a lead's serves everyone for non-personal-IM reads; a sign-in with no
   # owner every non-personal-IM read's.
-  defp visible?(provider, binding, acting, governed?, sole_owner_principal, require_dir_email?) do
+  defp visible?(provider, binding, acting, governed?, sole_owner, require_dir_email?) do
     dir_email_ok? =
-      if require_dir_email? and binding["alias"] == member_alias(provider),
-        do: directory_email_verified?(binding["connection_id"]),
-        else: true
+      if provider in ["feishu", "lark"] and require_dir_email? and
+           binding["alias"] == member_alias(provider),
+         do: directory_email_verified?(binding["connection_id"]),
+         else: true
 
     dir_email_ok? and
       cond do
         field(acting, "personal_im") == true ->
-          present?(binding["owner"]) and acts_for_owner?(binding, acting) and
-            is_binary(sole_owner_principal) and binding["owner"] == sole_owner_principal
+          personal_im_visible?(provider, binding, acting, sole_owner)
 
         binding["alias"] == member_alias(provider) ->
           acts_for_owner?(binding, acting)
@@ -297,6 +297,44 @@ defmodule Salix.Bindings.IMUserAccounts do
           acts_for_owner?(binding, acting) or field(acting, "member_calendar") == true
       end
   end
+
+  defp personal_im_visible?(_provider, _binding, _acting, nil), do: false
+
+  defp personal_im_visible?(provider, binding, acting, sole_owner) do
+    cond do
+      present?(binding["owner"]) ->
+        acts_for_owner?(binding, acting) and binding["owner"] == sole_owner.principal
+
+      provider == "slack" and is_binary(sole_owner.workspace_id) and
+          sole_owner.workspace_id != "" ->
+        acting_person(acting) == sole_owner.principal and
+          slack_comma_member_verified?(
+            binding["connection_id"],
+            sole_owner.user_id,
+            sole_owner.workspace_id
+          )
+
+      true ->
+        false
+    end
+  end
+
+  defp slack_comma_member_verified?(connection_id, user_id, workspace_id)
+       when is_binary(connection_id) and connection_id != "" do
+    case SalixStore.OAuth.get(connection_id) do
+      {:ok,
+       %{
+         "provider" => "slack",
+         "comma_member" => %{"user_id" => ^user_id, "workspace_id" => ^workspace_id}
+       } = conn} ->
+        not present?(conn["owner"])
+
+      _ ->
+        false
+    end
+  end
+
+  defp slack_comma_member_verified?(_connection_id, _user_id, _workspace_id), do: false
 
   defp directory_email_verified?(connection_id) when is_binary(connection_id) do
     case SalixStore.OAuth.get(connection_id) do
@@ -322,19 +360,39 @@ defmodule Salix.Bindings.IMUserAccounts do
 
   def require_directory_email_match?(_group_id), do: false
 
-  defp lookup_sole_workspace_owner_principal(group_id) when is_binary(group_id) do
+  defp lookup_sole_workspace_owner(group_id) when is_binary(group_id) do
     workspaces = SystemsRuntime.get_env(:salix_agent, :workspaces_mod, :"Elixir.Comma.Workspaces")
 
-    if Code.ensure_loaded?(workspaces) and function_exported?(workspaces, :sole_owner_user_id, 1) do
-      case apply(workspaces, :sole_owner_user_id, [group_id]) do
-        {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" ->
-          SalixAgent.Principal.encode!({:comma_user, owner_user_id})
+    cond do
+      Code.ensure_loaded?(workspaces) and function_exported?(workspaces, :sole_owner_identity, 1) ->
+        case apply(workspaces, :sole_owner_identity, [group_id]) do
+          {:ok, %{user_id: owner_user_id, workspace_id: workspace_id}}
+          when is_binary(owner_user_id) and owner_user_id != "" ->
+            %{
+              principal: SalixAgent.Principal.encode!({:comma_user, owner_user_id}),
+              user_id: owner_user_id,
+              workspace_id: workspace_id
+            }
 
-        _ ->
-          nil
-      end
-    else
-      nil
+          _ ->
+            nil
+        end
+
+      Code.ensure_loaded?(workspaces) and function_exported?(workspaces, :sole_owner_user_id, 1) ->
+        case apply(workspaces, :sole_owner_user_id, [group_id]) do
+          {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" ->
+            %{
+              principal: SalixAgent.Principal.encode!({:comma_user, owner_user_id}),
+              user_id: owner_user_id,
+              workspace_id: nil
+            }
+
+          _ ->
+            nil
+        end
+
+      true ->
+        nil
     end
   rescue
     _ -> nil
@@ -342,7 +400,7 @@ defmodule Salix.Bindings.IMUserAccounts do
     _, _ -> nil
   end
 
-  defp lookup_sole_workspace_owner_principal(_group_id), do: nil
+  defp lookup_sole_workspace_owner(_group_id), do: nil
 
   defp member_alias(provider), do: provider <> "-member"
 

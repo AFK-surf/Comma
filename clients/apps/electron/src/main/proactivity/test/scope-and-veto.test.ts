@@ -304,6 +304,33 @@ describe("scope", () => {
     expect(tracker.epoch).toBe(beforeClear + 1);
   });
 
+  it("matchesIdentity recognizes same target without mutating epoch and rejects window or thread changes", () => {
+    const tracker = new ContextTracker();
+    const base = focus("发 PDF", { windowId: 1, title: "(2) Grace - Slack" });
+    expect(tracker.matchesIdentity(base)).toBe(false);
+    tracker.observe(base, "slack:T1/C1");
+    const ep = tracker.epoch;
+    expect(
+      tracker.matchesIdentity(
+        focus("", { windowId: 1, title: "Grace - Slack" }),
+        "slack:T1/C1"
+      )
+    ).toBe(true);
+    expect(
+      tracker.matchesIdentity(
+        focus("", { windowId: 2, title: "Grace - Slack" }),
+        "slack:T1/C1"
+      )
+    ).toBe(false);
+    expect(
+      tracker.matchesIdentity(
+        focus("", { windowId: 1, title: "Grace - Slack" }),
+        "slack:T1/C2"
+      )
+    ).toBe(false);
+    expect(tracker.epoch).toBe(ep);
+  });
+
   it("keeps the scope through an unread counter in the title", () => {
     expect(scopeKey(focus("a", { title: "(3) Grace - Slack" }), 0, 1)).toBe(
       scopeKey(focus("a", { title: "Grace - Slack" }), 0, 1)

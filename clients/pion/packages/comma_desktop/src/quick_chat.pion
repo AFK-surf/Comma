@@ -1,5 +1,6 @@
 // Pure Invar Quick Chat host: full-screen transparent click-through NameDrop GPU effect overlay + non-activating
-// interactive MBPanel + global double-tap/chord shortcut + live voice dictation (zero external QuickChatHost binary).
+// interactive MBPanel round the words and their two buttons, as the native QuickChatHost placed them + global
+// double-tap/chord shortcut + live voice dictation (zero external QuickChatHost binary).
 
 import "comma_app"
 import "comma_app_state"
@@ -200,7 +201,8 @@ pub fn quick_chat_fx_spec(bounds : (Double, Double, Double, Double)) -> String {
 }
 
 ///|
-/// Computes the interactive Quick Chat panel frame `(x, y, w, h)` centered near the bottom of `work`.
+/// The frame `(x, y, w, h)` the interactive Quick Chat panel is made with, near the bottom of `work`; `open` then puts
+/// it round the words (`comma_app::quick_chat_words_rect`) before it is shown.
 pub fn quick_chat_panel_rect(work : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
   let (wx, wy, ww, wh) = work
   let pw = if ww < 640.0 { ww } else { 640.0 }
@@ -211,7 +213,7 @@ pub fn quick_chat_panel_rect(work : (Double, Double, Double, Double)) -> (Double
 }
 
 ///|
-/// Window spec for the interactive non-activating Quick Chat `MBPanel` centered near the bottom of `work`.
+/// Window spec for the interactive non-activating Quick Chat `MBPanel` (`quick_chat_panel_rect`).
 /// Opens with `"noActivate":true` and acquires keyboard focus via `ui::window_front_here(wid, activate=false)`
 /// (`ui::window_focus_no_activate`) so macOS never activates Comma and Windows captures/restores the prior
 /// external foreground `HWND`.
@@ -274,7 +276,7 @@ pub struct QuickChatOverlayPorts {
 pub fn quick_chat_overlay_ports() -> QuickChatOverlayPorts {
   QuickChatOverlayPorts::{
     open: fn(spec : String) { ui::window_open_here(spec) },
-    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
     is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
     full: fn(wid : Int) { ui::screen_full_bounds(wid) },
     work: fn(wid : Int) { ui::screen_work_area(wid) },
@@ -371,11 +373,20 @@ pub struct QuickChat {
   // `leave_clock`'s thread whether a window draws or not.
   pub mut leave_due : Int64
   pub mut leave_clock : QcLeaveClock
-  // Windows' words (comma_app's quick_chat_words.pion): how far they rise as they are sent on this display, and the
-  // send whose words leave now ("" none), whose failure stands in the box while they do.
+  // The words (comma_app's quick_chat_words.pion): how far they rise as they are sent on this display, the panel's
+  // frame round them, and the send whose words leave now ("" none), whose failure stands in the box while they do.
   pub mut words_rise : Double
   pub mut words_rect : (Double, Double, Double, Double)
   pub mut leaving_crid : String
+  // With an effect window, but on Windows: what leaves of the words is drawn there
+  // (`comma_app::quick_chat_words_left_node`), at `words_at` in that window, as the Mac's native host drew its words in
+  // its overlay; the panel and the keyboard go as Quick Chat is left (QuickChatController.swift end). Windows' panel
+  // stays while they leave. `words_scroll` is how far the words are scrolled back.
+  pub left_in_fx : signals::Signal[Bool]
+  words_at : signals::Signal[(Double, Double, Double, Double)]
+  words_scroll : signals::Signal[Double]
+  // Before it opens (Quick Control Computer's overlay goes first).
+  pub mut before_open : () -> Unit
 }
 
 ///|
@@ -427,6 +438,10 @@ pub fn install_quick_chat(
     words_rise: comma_app::quick_chat_words_rise(1080.0),
     words_rect: (0.0, 0.0, 0.0, 0.0),
     leaving_crid: "",
+    left_in_fx: signals::signal(false),
+    words_at: signals::signal((0.0, 0.0, 0.0, 0.0)),
+    words_scroll: signals::signal(0.0),
+    before_open: fn() { () },
   }
   comma_host::window_kind("quick-chat-fx", fn(root : view::View, _wid : Int, _what : String) { q.fx_window_tree(root) })
   comma_host::window_kind("quick-chat", fn(root : view::View, wid : Int, _what : String) { q.panel_window_tree(root, wid~) })
@@ -496,15 +511,35 @@ pub fn QuickChat::poll_silence(self : QuickChat, now_ms : Double) -> Bool {
 
 ///|
 /// Handles panel window focus loss (clicking outside Quick Chat): cancels capture, stops mic/WS, preserves draft,
-/// and tears down the overlay (`QuickChatController.swift:105,424-454`).
+/// and tears down the overlay (`QuickChatController.swift:105,424-454`). Never a send under way: once Return or Send
+/// is pressed the native host has left (`send` ends the session at once) and the words still being finished are sent
+/// on their own (`QuickChatSubmission`), whatever the person clicks next; so the keyboard lost while the last words are
+/// waited for (`QcSending`) cancels nothing. Should that send then fail to prepare and come back for editing with the
+/// panel no longer holding the keyboard, it is cancelled then, its words kept (`sending_came_back`).
 pub fn QuickChat::handle_panel_blur(self : QuickChat) -> Unit {
   let st = signals::untracked(fn() { self.bridge.model.quick_chat.state.get() })
   match st.phase {
-    comma_app_state::QuickChatOverlayPhase::QcListening
-    | comma_app_state::QuickChatOverlayPhase::QcEditing
-    | comma_app_state::QuickChatOverlayPhase::QcSending =>
+    comma_app_state::QuickChatOverlayPhase::QcListening | comma_app_state::QuickChatOverlayPhase::QcEditing =>
       self.cancel_session()
     _ => ()
+  }
+}
+
+///|
+/// A send's words were being finished (`was` QcSending) and it is open for editing or listening again (`st`), its
+/// preparation failed: with the panel not holding the keyboard (`held`), the person has gone elsewhere, and it closes
+/// as a click elsewhere closes it, the words kept for the next Quick Chat. True if it did.
+pub fn QuickChat::sending_came_back(self : QuickChat, was : comma_app_state::QuickChatOverlayPhase, st : comma_app_state::QuickChatState, held : Bool) -> Bool {
+  if was != comma_app_state::QuickChatOverlayPhase::QcSending || held {
+    return false
+  }
+  match st.phase {
+    comma_app_state::QuickChatOverlayPhase::QcListening | comma_app_state::QuickChatOverlayPhase::QcEditing => {
+      hostapi::log("quick chat: a send came back for editing with the keyboard elsewhere: cancelled, its words kept")
+      self.cancel_session()
+      true
+    }
+    _ => false
   }
 }
 
@@ -792,13 +827,25 @@ pub fn quick_chat_align_monitors(
   (aligned, chosen_full, chosen_work)
 }
 
-// QuickChatHost main.rs: SHORT_OF_TOP avoids Windows treating the overlay as exclusive full screen.
+// QuickChatHost main.rs: SHORT_OF_TOP avoids Windows treating the overlay as exclusive full screen. The Mac's overlay
+// is the whole screen (QuickChatController.swift present).
+fn QuickChat::short_of_top(self : QuickChat) -> Double {
+  if self.bridge.model.platform == comma_app_state::Platform::Windows { 2.0 } else { 0.0 }
+}
+
 fn QuickChat::fx_bounds(self : QuickChat, full : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
-  if self.words_layer() && full.3 > 2.0 {
-    (full.0, full.1 + 2.0, full.2, full.3 - 2.0)
+  let short = self.short_of_top()
+  if short > 0.0 && full.3 > short {
+    (full.0, full.1 + short, full.2, full.3 - short)
   } else {
     full
   }
+}
+
+// Whether the panel waits, letting every click through, for the effect to draw the captured desktop: Windows' native
+// host did (`main.rs:1247,1475-1490`); the Mac's showed its words at once.
+fn QuickChat::reveal_gated(self : QuickChat) -> Bool {
+  self.bridge.model.platform == comma_app_state::Platform::Windows
 }
 
 ///|
@@ -809,6 +856,7 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
   if !signals::untracked(fn() { self.bridge.model.pref_on("quickChatEnabled", true) }) {
     return
   }
+  (self.before_open)()
   let signed_in = signals::untracked(fn() { self.bridge.model.route.get() }) != comma_app_state::Route::Login
   if !signed_in {
     hostapi::window_set_visible(0, true)
@@ -837,9 +885,9 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
     self.reconcile()
     return
   }
-  // (Windows: summoned again as its words leave, it stays on its display, its windows as they are, the panel round
-  // the words again and taking clicks: the native host laid out anew only from idle, main.rs present)
-  if self.words_layer() && self.panel_wid != 0 && (self.ports.is_open)(self.panel_wid) &&
+  // (summoned again as its words leave, it stays on its display, its windows as they are, the panel round the words
+  // again and taking clicks)
+  if self.panel_wid != 0 && (self.ports.is_open)(self.panel_wid) &&
      (prev_phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) && self.words_rect.2 > 0.0 {
     let (x, y, w, h) = self.words_rect
     (self.ports.set_frame)(self.panel_wid, x, y, w, h)
@@ -919,26 +967,27 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
           eff_work = moved_work
         }
       }
-      let (px, py, pw, ph) = if self.words_layer() {
-        // (Windows: around the words, the tip and the buttons only, as the native host placed them)
-        let on_full = (self.ports.full)(self.panel_wid)
-        let disp = if on_full.2 > 0.0 && on_full.3 > 0.0 { on_full } else { full }
-        self.words_rise = comma_app::quick_chat_words_rise(disp.3)
-        self.words_rect = comma_app::quick_chat_words_rect(disp, eff_work)
-        self.words_rect
-      } else {
-        quick_chat_panel_rect(eff_work)
-      }
+      // (around the words, the tip and the buttons only, as the native host placed them: 58 over the Dock or the
+      // taskbar, QuickChatController.swift Geometry, main.rs:741-756)
+      let on_full = (self.ports.full)(self.panel_wid)
+      let disp = if on_full.2 > 0.0 && on_full.3 > 0.0 { on_full } else { full }
+      let short = self.short_of_top()
+      self.words_rise = comma_app::quick_chat_words_rise(disp.3, short~)
+      self.words_rect = comma_app::quick_chat_words_rect(disp, eff_work, short~)
+      let (px, py, pw, ph) = self.words_rect
       (self.ports.set_frame)(self.panel_wid, px, py, pw, ph)
-      if self.words_layer() {
-        // Hold overlay click-through while display capture reveal is pending (`main.rs:1247,1475-1490`).
-        if self.stream_id > 0 {
-          self.begin_reveal()
-        } else {
-          self.revealing.set(false)
-        }
-        qc_apply_hit_rects(self.panel_wid, [])
+      let in_fx = self.fx_wid != 0 && self.bridge.model.platform != comma_app_state::Platform::Windows
+      let fx_at = self.fx_bounds(disp)
+      self.words_at.set((px - fx_at.0, py - fx_at.1, pw, ph))
+      self.left_in_fx.set(in_fx)
+      // Hold overlay click-through while display capture reveal is pending (`main.rs:1247,1475-1490`).
+      if self.reveal_gated() && self.stream_id > 0 {
+        self.begin_reveal()
+      } else {
+        self.revealing.set(false)
       }
+      // (no click taken till the words' tree says where: the clear panel is never a wall over what is under it)
+      qc_apply_hit_rects(self.panel_wid, [])
       (self.ports.ignores_mouse)(self.panel_wid, false)
       self.ask_focus()
       hostapi::log("quick chat: opened panel " + self.panel_wid.to_string() + ", effect " + self.fx_wid.to_string())
@@ -1020,7 +1069,7 @@ fn QuickChat::granted(self : QuickChat) -> Bool {
 pub fn QuickChat::reconcile(self : QuickChat) -> Unit {
   let st = signals::untracked(fn() { self.bridge.model.quick_chat.state.get() })
   let listening = match self.dictation {
-    Some(d) => d.active_sid != 0 && d.finishing_sid == 0
+    Some(d) => d.active_sid != 0 && d.active_sid < quick_cua_sid_base && d.finishing_sid == 0
     None => false
   }
   let should = self.mic_may_start()
@@ -1051,7 +1100,7 @@ pub fn QuickChat::reconcile(self : QuickChat) -> Unit {
       }
       self.disarm_silence()
       match self.dictation {
-        Some(d) => d.stop(finish=false)
+        Some(d) => d.stop_unless_cua()
         None => ()
       }
     }
@@ -1102,7 +1151,7 @@ pub fn QuickChat::effect(self : QuickChat, fx : comma_app_state::QuickChatFx) ->
       self.disarm_silence()
       self.mic_wanted = -1
       match self.dictation {
-        Some(d) => d.stop(finish=false)
+        Some(d) => d.stop_unless_cua()
         None => ()
       }
       self.reconcile()
@@ -1116,16 +1165,16 @@ pub fn QuickChat::effect(self : QuickChat, fx : comma_app_state::QuickChatFx) ->
       // (left: the microphone is let go now, never after the exit wave, which a window that does not draw would never
       // finish; a send's own listening finishes its words: `finish_for_send`, never stopped here)
       self.reconcile()
-      if self.words_layer() && self.panel_wid != 0 {
-        // (Windows: the words leave from the panel, rising with the wave: it stays, as tall again as they rise, letting
-        // every click through, till the wave's time; a send failed meanwhile holds it FAILED_SECONDS more)
+      self.leaving_crid = if sent {
+        signals::untracked(fn() { self.bridge.model.quick_chat.state.get().active_request_id })
+      } else {
+        ""
+      }
+      if self.panel_wid != 0 && !self.left_in_fx.untracked() {
+        // (the words leave from the panel, rising with the wave: it stays, as tall again as they rise, letting every
+        // click through, till the wave's time; a send failed meanwhile holds it FAILED_SECONDS more)
         let pwid = self.panel_wid
         self.focus_given = 0
-        self.leaving_crid = if sent {
-          signals::untracked(fn() { self.bridge.model.quick_chat.state.get().active_request_id })
-        } else {
-          ""
-        }
         (self.ports.ignores_mouse)(pwid, true)
         if sent {
           let (x, y, w, h) = self.words_rect
@@ -1138,7 +1187,8 @@ pub fn QuickChat::effect(self : QuickChat, fx : comma_app_state::QuickChatFx) ->
         self.leave_clock.arm(self.leave_due)
         return
       }
-      // Hide interactive panel immediately while the NameDrop exit wave finishes on `fx_wid`'s own View clock.
+      // (`left_in_fx`: the words leave in the effect window; the panel goes now and the keyboard is the app in front's
+      // again, as the Mac's native host's key panel went, QuickChatController.swift end)
       if self.panel_wid != 0 {
         let pwid = self.panel_wid
         self.panel_wid = 0
@@ -1175,20 +1225,22 @@ pub fn QuickChat::close_now(self : QuickChat) -> Unit {
   self.edit_mod_down_at = 0.0
   self.held_non_mod_keys.clear()
   match self.dictation {
-    Some(d) => d.stop(finish=false)
+    Some(d) => d.stop_unless_cua()
     None => ()
   }
   let had_window = self.fx_wid != 0 || self.panel_wid != 0
   if self.panel_wid != 0 {
     let pwid = self.panel_wid
     self.panel_wid = 0
-    ui::window_set_hit_rects(pwid, [])
+    // (every click let through first, its hit regions left as they are: `[]` would make the whole clear panel take
+    // clicks till it closes)
     (self.ports.ignores_mouse)(pwid, true)
     (self.ports.close)(pwid)
   }
   if self.fx_wid != 0 {
     let fwid = self.fx_wid
     self.fx_wid = 0
+    (self.ports.ignores_mouse)(fwid, true)
     (self.ports.close)(fwid)
   }
   self.book.close(quick_chat_what)
@@ -1328,19 +1380,14 @@ pub fn qc_apply_hit_rects(wid : Int, rects : Array[(Double, Double, Double, Doub
 }
 
 ///|
-/// Whether Quick Chat draws as Windows' native host did (`comma_app::quick_chat_words_layer`): by the model's platform.
-pub fn QuickChat::words_layer(self : QuickChat) -> Bool {
-  self.bridge.model.platform == comma_app_state::Platform::Windows
-}
-
 ///|
 /// Seconds a send's failure stands in the box while its words still leave (`main.rs:107` FAILED_SECONDS).
 pub let QUICK_CHAT_FAILED_SECONDS : Double = 3.0
 
-// (Windows: the send whose words leave failed: its message stands in their place, the windows kept FAILED_SECONDS
-// from now; once, for that send)
+// (the send whose words leave failed: its message stands in their place, the windows kept FAILED_SECONDS from now;
+// once, for that send: main.rs:1159-1162, QuickChatController.swift handle .result)
 fn QuickChat::hold_for_failure(self : QuickChat, st : comma_app_state::QuickChatState) -> Unit {
-  if !self.words_layer() || self.leaving_crid == "" || self.leave_due < 0L {
+  if self.leaving_crid == "" || self.leave_due < 0L {
     return
   }
   match st.phase {
@@ -1384,14 +1431,33 @@ pub fn QuickChat::fx_window_tree(self : QuickChat, root : view::View) -> Unit {
     on_frame=fn(vals, drawn, tick) {
       self.on_fx_frame(drawn && vals.has_screen > 0.5, tick)
     },
-    // (Windows: the windows go by their time, `leave_due`, never at the wave's end: a send that failed as its words left
-    // keeps its message in the box FAILED_SECONDS more, the wave over, as the native host's did)
-    on_exit_done=fn() {
-      if !self.words_layer() {
-        self.close_now()
-      }
-    },
+    // (the windows go by their time, `leave_due`, never at the wave's end: a send that failed as its words left keeps
+    // its message in the box FAILED_SECONDS more, the wave over, as the native host's did)
   )
+  // (a send that fails as its words leave is held from here too: where the words leave in this window the panel, and
+  // what it watched with, has gone by then)
+  root.reacts(fn() { self.bridge.model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {
+    self.hold_for_failure(st)
+  }, at_start=false)
+  // What leaves of the words, where the panel showed them (`left_in_fx`: never on Windows).
+  if self.bridge.model.platform == comma_app_state::Platform::Windows {
+    return
+  }
+  let _ = root.box(fn(at : view::View) -> Unit {
+    let _ = at
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .points(view::Live::Is(false))
+    .offset(view::Live::By(fn() { (self.words_at.get().0, self.words_at.get().1) }))
+    .width(view::Live::By(fn() { Some(self.words_at.get().2) }))
+    .height(view::Live::By(fn() { Some(self.words_at.get().3) }))
+    comma_app::quick_chat_words_left_node(
+      at,
+      self.bridge.model,
+      fn() { self.left_in_fx.get() },
+      rise=fn() { self.words_rise },
+      scroll=Some(self.words_scroll),
+    )
+  })
 }
 
 pub fn QuickChat::panel_window_tree(self : QuickChat, root : view::View, wid~ : Int = 0) -> Unit {
@@ -1400,15 +1466,9 @@ pub fn QuickChat::panel_window_tree(self : QuickChat, root : view::View, wid~ : 
   root.reacts(fn() { root.window_downs() }, fn(_n : Int) {
     self.input_at(hostapi::now() / 1000.0)
   }, at_start=false)
+  // (the native host took no files: nothing dropped on its words is taken)
   let _ = ui::paths_onto(root, held=fn(_at : Option[(Double, Double)]) { () }, take=fn(_x : Double, _y : Double) -> Option[(Array[ui::DroppedPath]) -> Unit] {
-    // (Windows' native host took no files: nothing dropped on its words is taken)
-    if self.words_layer() || signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login {
-      return None
-    }
-    Some(fn(paths : Array[ui::DroppedPath]) {
-      let thr = comma_app_state::quick_chat_thread_for(self.bridge.model.quick_chat_workspace())
-      comma_host::take_dropped_paths(self.bridge, thr, paths, fn(_a, _r) { () })
-    })
+    None
   })
   let layer = comma_app::own_layer(root, None)
   comma_app::set_chat_layer(layer)
@@ -1433,13 +1493,21 @@ pub fn QuickChat::panel_window_tree(self : QuickChat, root : view::View, wid~ : 
     rise=fn() { self.words_rise },
     revealing=fn() { self.revealing.get() },
     on_hit_rects=fn(rects : Array[(Double, Double, Double, Double)]) {
-      if self.words_layer() && wid == self.panel_wid {
+      if wid == self.panel_wid {
         qc_apply_hit_rects(wid, rects)
       }
     },
+    left_elsewhere=fn() { self.left_in_fx.get() },
+    scroll=Some(self.words_scroll),
   )
+  let phase_was = signals::ref_new(signals::untracked(fn() { self.bridge.model.quick_chat.state.get().phase }))
   root.reacts(fn() { self.bridge.model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {
     self.hold_for_failure(st)
+    let was = phase_was.v
+    phase_was.v = st.phase
+    if wid == self.session_wid() {
+      let _ = self.sending_came_back(was, st, signals::untracked(focused))
+    }
   }, at_start=false)
   // Watch panel focus loss (clicking outside Quick Chat) -> cancel while preserving draft (`QuickChatController.swift:105`).
   let saw_focus = signals::ref_new(false)

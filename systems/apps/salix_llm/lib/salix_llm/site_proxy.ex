@@ -14,7 +14,7 @@ defmodule SalixLlm.SiteProxy do
 
     * `""` / `"chat_completions"` → `{base}/chat/completions` passthrough
       (model forced by the caller; `max_completion_tokens` for
-      gpt-5/o1/o3/o4 models; `stream_options.include_usage` on streams)
+      gpt-5/gpt-6/o1/o3/o4 models; `stream_options.include_usage` on streams)
     * `"anthropic"` → `{base}/v1/messages` (Salix's Anthropic URL
       convention, sharing `SalixLlm.Anthropic`'s URL and header construction so
       `auth_token` Bearer templates and `default_headers` work here too),

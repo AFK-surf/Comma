@@ -1,7 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { EventEmitter } from "node:events";
+import { describe, expect, it, vi } from "vitest";
+
+const { logInfo, mockSpawn } = vi.hoisted(() => ({
+  logInfo: vi.fn(),
+  mockSpawn: vi.fn(),
+}));
+vi.mock("electron-log/main", () => ({ default: { info: logInfo } }));
+vi.mock("node:child_process", () => ({ spawn: mockSpawn }));
 
 import {
   FileCardHostBridge,
+  spawnFileCardHostProcess,
   type FileCardHostEvent,
   type FileCardHostProcess,
 } from "../file-card-host-bridge";
@@ -102,6 +111,24 @@ describe("FileCardHostBridge", () => {
     expect(events).toEqual([{ type: "exited" }]);
     bridge.show(card);
     expect(host.spawned()).toBe(2);
+  });
+
+  it("serializes windowCorner show without anchorRect or targetWindowNumber", () => {
+    const host = fakeHost();
+    const bridge = new FileCardHostBridge({
+      executablePath: "/x",
+      spawnHost: host.spawn,
+      onEvent: () => undefined,
+    });
+    const { anchorRect: _a, targetWindowNumber: _w, ...base } = card;
+    bridge.show({ ...base, placement: "windowCorner" });
+    host.say({ type: "ready" });
+    expect(host.written).toEqual([
+      { type: "show", ...base, placement: "windowCorner" },
+    ]);
+    const serialized = host.written[0] as Record<string, unknown>;
+    expect("anchorRect" in serialized).toBe(false);
+    expect("targetWindowNumber" in serialized).toBe(false);
   });
 });
 
@@ -281,5 +308,31 @@ describe("FileCardHostBridge: lanes R and T's rows", () => {
     okHost.say({ type: "ready" });
     expect(okHost.written).toEqual([{ type: "show", ...card }]);
     expect(okEvents).toEqual([]);
+  });
+
+  it("forwards only [windowCorner] zero-PII stderr diagnostics to electron-log", () => {
+    logInfo.mockClear();
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const stderr = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
+    const stdin = Object.assign(new EventEmitter(), { writable: true, write: vi.fn() });
+    const child = Object.assign(new EventEmitter(), {
+      stdout,
+      stderr,
+      stdin,
+      kill: vi.fn(),
+    });
+    mockSpawn.mockReturnValueOnce(child);
+
+    spawnFileCardHostProcess("/x/ProactiveFileCardHost");
+    stderr.emit("data", "noise line\n[windowCorner] trigger=show ");
+    stderr.emit(
+      "data",
+      "frontmost=com.apple.Safari pid=42 match=layer0 win=1200x800@80,82 card=976,98 screens=1\nother err\n"
+    );
+    expect(logInfo).toHaveBeenCalledTimes(1);
+    expect(logInfo).toHaveBeenCalledWith(
+      "[file-card-host]",
+      "[windowCorner] trigger=show frontmost=com.apple.Safari pid=42 match=layer0 win=1200x800@80,82 card=976,98 screens=1"
+    );
   });
 });

@@ -1403,7 +1403,7 @@ fn models_page(c : view::View, f : Frame) -> Unit {
 // (a press's scale and how it comes: `[data-slot="studio-press"]:active { transform: scale(motion-scale-tactile-pressed) }`
 // over feedback-in)
 fn studio_press(v : view::View, on : view::View) -> Unit {
-  let e = comma_ui::eased_by(v, fn() { on.pressed() && !ui::reduced_motion() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
+  let e = comma_ui::eased_by(v, fn() { on.pressed() && ui::pointing() != ui::Pointing::Mouse && !ui::reduced_motion() }, comma_tokens::ms_feedback_in, comma_tokens::ease_smooth_out)
   let _ = v.scale(view::Live::By(fn() { 1.0 - (1.0 - comma_tokens::motion_scale_tactile_pressed) * e.shown(v) }))
 }
 
@@ -1749,8 +1749,9 @@ pub enum SettingsSubpage {
   TeamPluginDetail(String)
   TeamGeneralEditName
   TeamGeneralEditSlug
-  // Settings › Devices: a computer's page (its id).
+  // Settings › Devices: a computer's page (its id); a workload's page or New shell (`workload`, `create`).
   Device(String)
+  Workload(String)
   // Settings › Requests: a waiting request's Review (the request as it was opened), and Enter invite.
   TaskRequestReview(comma_app_state::IncomingRequestRow)
   TaskRequestInvite

@@ -1236,9 +1236,10 @@ test "R9 #3: Intro recursive CommaLogoAnimation opens cutout aperture & nested c
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
   mac_onboarding(m)
   let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  // (the mark's whole-ink parts are one compound even-odd shape, drawn last; a part while it fades is a shape before it)
   let find_logo_shapes = fn(ts : ui::Tester) -> Array[paint::Shape] {
     for d in ts.drawn() {
-      if d.shapes.length() >= 2 && (d.w - comma_tokens::space_8xl).abs() <= 2.0 && (d.h - comma_tokens::space_8xl).abs() <= 2.0 {
+      if d.shapes.length() >= 1 && (d.w - comma_tokens::space_8xl).abs() <= 2.0 && (d.h - comma_tokens::space_8xl).abs() <= 2.0 {
         return d.shapes
       }
     }
@@ -1247,24 +1248,23 @@ test "R9 #3: Intro recursive CommaLogoAnimation opens cutout aperture & nested c
   // Reach exact start of thinking loop: 3000ms dim + 900ms logo enter = 3900ms
   t.run_shown(3900.0)
   let s0 = find_logo_shapes(t)
-  debug_assert(s0.length() == 2 && !s0[1].even_odd && s0[1].outlines.length() == 1, "R9 #3: at 0ms of loop, logo shows 2 static solid shapes (outer + comma), got len=" + s0.length().to_string())
+  debug_assert(s0.length() == 1 && s0[0].outlines.length() == 2, "R9 #3: at 0ms of loop, the mark is the ring and the solid comma, got len=" + s0.length().to_string())
 
-  // +850ms (4750ms): aperture cutout punched through comma (even_odd=true, 2 outlines) + 3rd shape = emerging nested comma!
+  // +850ms (4750ms): the aperture open through the comma, the next comma whole within it
   t.run_shown(850.0)
   let s850 = find_logo_shapes(t)
-  debug_assert(s850.length() == 3, "R9 #3: at 850ms, logo must have 3 shapes (outer + punched comma + emerging nested comma), got len=" + s850.length().to_string())
-  debug_assert(s850[1].even_odd && s850[1].outlines.length() == 2, "R9 #3: at 850ms, main comma must have even_odd cutout aperture hole (2 outlines)")
-  debug_assert(s850[2].outlines.length() >= 1 && s850[2].fill == comma_tokens::palette_alpha_white100, "R9 #3: at 850ms, emerging nested comma must be visible in full white inside aperture")
+  debug_assert(s850.length() == 1 && s850[0].even_odd && s850[0].outlines.length() == 4, "R9 #3: at 850ms, the mark is the ring, the comma, its aperture and the next comma in one even-odd path, got len=" + s850.length().to_string())
+  debug_assert(s850[0].fill == comma_tokens::palette_alpha_white100, "R9 #3: at 850ms, the next comma is in full white inside the aperture")
 
-  // +250ms -> 1100ms (5000ms): outer exited, crescent + larger zoomed nested comma (2 shapes)
+  // +250ms -> 1100ms (5000ms): outer exited, crescent + larger zoomed nested comma
   t.run_shown(250.0)
   let s1100 = find_logo_shapes(t)
-  debug_assert(s1100.length() == 2 && !s1100[0].even_odd, "R9 #3: at 1100ms, outer exited and logo renders crescent + growing nested comma, got len=" + s1100.length().to_string())
+  debug_assert(s1100.length() == 1 && s1100[0].outlines.length() == 2, "R9 #3: at 1100ms, the ring has gone and the mark is the crescent and the growing next comma, got len=" + s1100.length().to_string())
 
-  // +600ms -> 1700ms (5600ms): near-settled crescent + full nested comma (2 shapes)
+  // +600ms -> 1700ms (5600ms): near-settled crescent + full nested comma
   t.run_shown(600.0)
   let s1700 = find_logo_shapes(t)
-  debug_assert(s1700.length() == 2 && s1700[0].outlines.length() >= 1 && s1700[1].outlines.length() >= 1, "R9 #3: at 1700ms, logo continues recursive zoom cleanly")
+  debug_assert(s1700.length() == 1 && s1700[0].outlines.length() == 2, "R9 #3: at 1700ms, logo continues recursive zoom cleanly")
   t.dispose()
 
   // Reduced motion: logo stays completely static across 3900ms / 4750ms / 5000ms
@@ -1281,7 +1281,125 @@ test "R9 #3: Intro recursive CommaLogoAnimation opens cutout aperture & nested c
   t_rm.set_reduce_motion(false)
   t_rm.dispose()
   set_locale(prev_locale)
-  debug_assert(r0.length() == 2 && r850.length() == 2 && !r850[1].even_odd && r1100.length() == 2, "R9 #3 reduced_motion: Intro logo must stay strictly static without cutout zoom")
+  debug_assert(r0.length() == 1 && r0[0].outlines.length() == 2 && r850 == r0 && r1100 == r0, "R9 #3 reduced_motion: Intro logo must stay strictly static without cutout zoom")
+}
+
+test "Intro mark at 2x: through a whole thinking cycle no fill of it is cut into GPU triangles" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
+  mac_onboarding(m)
+  let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, scale=2.0, theme=comma_ui::ui_theme, platform=0)
+  // (the thinking loop's start: 3000 ms dim + 900 ms logo enter)
+  t.run_shown(3900.0)
+  let (_, _, _, cut_before) = t.shape_stats()
+  let mut moved = 0
+  let mut last : Array[paint::Shape] = []
+  for _ in 0..<213 {
+    t.frame(ms=16.0)
+    for d in t.drawn() {
+      if d.shapes.length() >= 1 && (d.w - comma_tokens::space_8xl).abs() <= 2.0 && (d.h - comma_tokens::space_8xl).abs() <= 2.0 {
+        if d.shapes != last {
+          moved += 1
+          last = d.shapes
+        }
+      }
+    }
+  }
+  let (_, _, _, cut_after) = t.shape_stats()
+  t.dispose()
+  set_locale(prev_locale)
+  debug_assert(moved > 60, "the mark zooms frame by frame through its cycle, moved " + moved.to_string())
+  debug_assert(cut_after == cut_before, "a concave outline of the mark was ear-clipped on the GPU (its shared diagonals crack on Metal): " + (cut_after - cut_before).to_string() + " GPU ear-clip emits")
+}
+
+test "Intro mark at 2x: the ring whose fade still rounds to whole ink (1008 + 12.045 ms) is not cut into GPU triangles" {
+  let at : signals::Signal[Double] = signals::signal(960.0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.box(fn(mark : view::View) -> Unit {
+      let _ = mark.width(view::Live::Is(Some(comma_tokens::space_8xl))).height(view::Live::Is(Some(comma_tokens::space_8xl)))
+      onboarding_intro_logo_node(mark, comma_tokens::space_8xl, fn() { at.get() }, fn() { comma_tokens::palette_alpha_white100 })
+    })
+  }, w=400.0, h=400.0, scale=2.0, theme=comma_ui::ui_theme, platform=0)
+  t.frame(ms=16.0)
+  let (_, _, _, cut_before) = t.shape_stats()
+  // (up to the ring's exit, 30% of 3400 ms, in fine steps through it: at 1020.045 ms its share of ink is 0.9985,
+  // 255 of 255 as drawn)
+  let mut ms = 976.0
+  while ms < 1016.0 {
+    at.set(ms)
+    t.frame(ms=16.0)
+    ms += 8.0
+  }
+  for step in [1018.0, 1019.0, 1020.0, 1020.03, 1020.045, 1020.06, 1020.09, 1020.2, 1021.0, 1024.0, 1030.0, 1040.0, 1056.0] {
+    at.set(step)
+    t.frame(ms=16.0)
+  }
+  let (_, _, _, cut_after) = t.shape_stats()
+  t.dispose()
+  debug_assert(cut_after == cut_before, "the ring alone in ink that rounds to whole was ear-clipped on the GPU: " + (cut_after - cut_before).to_string() + " GPU ear-clip emits")
+}
+
+// (the model at the shortcut's step, its page shown and armed)
+fn shortcut_step() -> (comma_app_state::AppModel, ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps([], true))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(3, 3, true, []))))
+  let t = ui::Tester::tree(fn(root : view::View) { onboarding_sheet_tree(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  (m, t)
+}
+
+test "Shortcut step: Option + comma finishes it after a click on the page, as a Chinese input source or Option types the comma, and as it is said pressed from outside" {
+  let prev_locale = signals::untracked(fn() { locale() })
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+
+  // A click on the page's empty ground first (the focus off the keys), then Option + , in one press.
+  let (m, t) = shortcut_step()
+  t.tap(120.0, 120.0)
+  t.run_for(100.0)
+  t.hold_mods(ui::mod_alt)
+  t.key(1000 + 44, mods=ui::mod_alt)
+  t.run_for(200.0)
+  let after_click = sheet_drawn_has(t, msg("onboarding_shortcut_done_title"))
+  t.key_release(1000 + 44, mods=0)
+  t.hold_mods(0)
+  t.run_shown(comma_tokens::ms_onboarding_shortcut_done + comma_tokens::ms_onboarding_sweep + 400.0)
+  let welcomed = t.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_)
+  let phase_after = match signals::untracked(fn() { m.more.onboarding.get() }) { Some(o) => Some(o.phase); None => None }
+  t.dispose()
+
+  // The comma's key as a Chinese input source types it (，) and as Option makes it on a Mac's layout (≤).
+  let typed : Array[Bool] = []
+  for code in [0xFF0C, 0x2264] {
+    let (_, tc) = shortcut_step()
+    tc.hold_mods(ui::mod_alt)
+    tc.key(1000 + code, mods=ui::mod_alt)
+    tc.run_for(200.0)
+    typed.push(sheet_drawn_has(tc, msg("onboarding_shortcut_done_title")))
+    tc.key_release(1000 + code, mods=0)
+    tc.hold_mods(0)
+    tc.dispose()
+  }
+
+  // Said pressed from outside its page (a host's own hotkey): on to the welcome, never left on the keys.
+  let (mo, to) = shortcut_step()
+  mo.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+  to.run_shown(comma_tokens::ms_onboarding_sweep + 600.0)
+  let outside = to.query(view::Role::Button, label=msg("onboarding_welcome_action")) is Some(_)
+  let keys_left = sheet_drawn_has(to, msg("onboarding_shortcut_eyebrow"))
+  to.dispose()
+  set_locale(prev_locale)
+
+  debug_assert(after_click, "Option + , after a click on the page lights the keys and finishes the step")
+  debug_assert(welcomed && phase_after == Some(comma_app_state::OnboardingPhase::Welcome), "the finished step goes on to the welcome, the model with it")
+  debug_assert(typed == [true, true], "the comma's key counts as a full-width comma and as Option's character")
+  debug_assert(outside && !keys_left, "the shortcut said pressed from outside goes on to the welcome: welcome=" + outside.to_string() + ", keys=" + keys_left.to_string())
 }
 
 test "R10: Name 40 UTF-16 code-unit budget preserves 32 CJK chars, caps 25 astral emoji to 20, and preserves trailing suffix when pasting at start" {

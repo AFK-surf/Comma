@@ -15,20 +15,31 @@ import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 // drop. Salix answers `session.started` with `resumed` and the call is `connected` again, with the same start time;
 // a close 4404 (the call is gone) or the 15 s passing ends it.
 //
+// How the Router takes the call is Salix's to say (`call.mode`, again on each resume): `voice`, or `cua`, where it does
+// work on a computer and shows its steps as text. A call started for that (`initialMode` `cua`) asks for it once Salix
+// answers, and is text only: the window plays and records nothing (Main keeps the socket alive and acknowledges the
+// Router's audio itself), since its requests come as text (`voiceCall.sendCommand`, `call.command`). A request goes
+// once Salix says the call speaks as the Router; until then it waits, and it fails when the call ends first (every way
+// a call ends goes through `#reset`), when Salix says it does not, or when it is withdrawn. Each call has its number
+// (`generation`), which a request or a hang-up can name, so neither reaches another call.
+//
 // The window reports what its audio measured (`voiceCall.reportAudio`); Salix hears the latest as `client.metrics`
 // every 10 s while connected and once before a hang-up. No audio or text goes in it.
 //
 // Bounds: one call at a time; one key request and one delete per call; at most one workspace list read per call; at
 // most 9 socket opens per drop; one metrics frame per 10 s; 40 caption turns of at most 2,000 characters, every running
-// delegation and the 8 newest finished.
+// delegation and the 8 newest finished; 8 requests waiting for the call to connect (Salix's own bound on requests in
+// flight).
 import { CoreError, Priority, type Value } from "@comma/core-kernel";
-import { DateTime, Duration, Effect, type Fiber } from "effect";
+import { DateTime, Deferred, Duration, Effect, type Fiber } from "effect";
 import { z } from "zod";
 import { route } from "./api.ts";
 import { voiceKeyCreatedSchema } from "./comma/schemas.ts";
 import type {
   VoiceCallAudioStats,
   VoiceCallDelegation,
+  VoiceCallFile,
+  VoiceCallMode,
   VoiceCallState,
   VoiceCallTranscript,
   VoiceCallValue,
@@ -43,11 +54,9 @@ const keysPath = (ws: string) => route`/v1/comma/workspaces/${ws}/voice-api-keys
 /** How long a call's key lasts if it is never deleted (the app quit mid-call). */
 const KEY_LIFETIME_MS = 60 * 60 * 1000;
 const CLIENT = "comma-desktop/1";
-const START = JSON.stringify({
-  type: "session.start",
-  audio_format: "pcm16_24k",
-  client: CLIENT,
-});
+const MAX_FILES = 8;
+const MAX_FILE_PATH = 4_096;
+const MAX_FILE_LABEL = 160;
 /** How long Salix keeps a dropped call for its `session.resume`. */
 const RESUME_WINDOW_MS = 15_000;
 /** The wait before each reopen of a dropped call's socket; the last repeats until the window ends. */
@@ -67,6 +76,37 @@ const MAX_TRANSCRIPT_CHARS = 2_000;
 /** Finished delegations kept, besides every one still running (as Salix's `replay_delegations`). */
 const MAX_DELEGATIONS = 8;
 const MAX_TEXT = 256;
+/** A request's text, in UTF-8 bytes (`call.command`). */
+const MAX_COMMAND_BYTES = 4_096;
+/** A Task id the Router names, in UTF-8 bytes. */
+const MAX_TASK_ID_BYTES = 256;
+/** Cancelled delegations of the call Salix has not yet said ended, oldest dropped first. */
+const MAX_CANCELLED = 32;
+
+/** A delegation or Task id: a non-blank string of at most `MAX_TASK_ID_BYTES` UTF-8 bytes. */
+function boundedId(value: unknown): string | null {
+  return typeof value === "string" &&
+    value.trim() !== "" &&
+    new TextEncoder().encode(value).length <= MAX_TASK_ID_BYTES
+    ? value
+    : null;
+}
+
+function cancelledFrame(delegationId: string, taskId: string): string {
+  return JSON.stringify({
+    type: "call.task_cancelled",
+    delegation_id: delegationId,
+    task_id: taskId,
+  });
+}
+const MAX_WAITING_COMMANDS = 8;
+/** A computer's `device_id`, as Salix accepts it. */
+const DEVICE_ID = /^[A-Za-z0-9._:-]{1,128}$/u;
+/**
+ * A request's own id (`client_request_id`, as Salix accepts it): it can be withdrawn by it while it waits, and Salix
+ * names it on every update of the request's delegation.
+ */
+const COMMAND_ID = /^[A-Za-z0-9._:-]{1,64}$/u;
 
 const idle = (
   available: boolean,
@@ -74,14 +114,20 @@ const idle = (
 ): VoiceCallValue => ({
   available,
   phase: "idle",
+  generation: null,
+  callId: null,
+  textOnly: false,
   workspace: null,
   muted: false,
   connectedAt: null,
   agentName: null,
   routerCall: null,
   callState: null,
+  callMode: "voice",
+  callDeviceId: null,
   transcripts: [],
   delegations: [],
+  files: [],
   lastEnd,
 });
 
@@ -100,7 +146,34 @@ export function registerNoVoiceCall(ctx: Ctx): void {
     "voiceCall.end": { run: () => Effect.succeed(null) },
     "voiceCall.dismissEnd": { run: () => Effect.succeed(null) },
     "voiceCall.setMuted": { run: unavailable },
+    "voiceCall.setMode": { run: unavailable },
+    "voiceCall.sendCommand": { run: unavailable },
+    "voiceCall.withdrawCommand": { run: () => Effect.succeed(false) },
+    "voiceCall.taskCancelled": { run: () => Effect.succeed(null) },
     "voiceCall.reportAudio": { run: () => Effect.succeed(null) },
+  });
+}
+
+type Mode = { mode: VoiceCallMode; deviceId: string | null };
+
+/** `deviceId` as given: absent or null is none; anything else must be a `device_id` Salix accepts. */
+function deviceIdOf(p: unknown): string | null | undefined {
+  const deviceId = (p as { deviceId?: unknown } | null)?.deviceId;
+  if (deviceId === undefined || deviceId === null) return null;
+  return typeof deviceId === "string" && DEVICE_ID.test(deviceId)
+    ? deviceId
+    : undefined;
+}
+
+function modeOf(value: unknown): VoiceCallMode | null {
+  return value === "voice" || value === "cua" ? value : null;
+}
+
+function modeFrame({ mode, deviceId }: Mode): string {
+  return JSON.stringify({
+    type: "call.mode",
+    mode,
+    ...(deviceId ? { device_id: deviceId } : {}),
   });
 }
 
@@ -137,13 +210,38 @@ export class VoiceCall {
   #transcriptSeq = 0;
   /** The interim (not final) end of the newest caption turn: replaced by the next fragment of that turn. */
   #interim = "";
+  /** The mode asked for before the call could hear it: sent once Salix answers. */
+  #askedMode: Mode | null = null;
+  /** Requests made before Salix said the call speaks as the Router, sent in order once it does. */
+  #waiting: {
+    id: string | null;
+    frame: string;
+    sent: Deferred.Deferred<null, CoreError>;
+  }[] = [];
+
+  /**
+   * This call's delegations whose Task was cancelled here (`voiceCall.taskCancelled`), by delegation id, until Salix
+   * says they ended: told again, before any request, when the call resumes.
+   */
+  #cancelled = new Map<string, string>();
 
   readonly #workspaces: Workspaces;
+  readonly #localDeviceId?: ((workspace: string) => string | undefined) | undefined;
 
-  constructor(ctx: Ctx, ports: VoiceCallPorts, workspaces: Workspaces) {
+  get callId(): string | null {
+    return this.#value.callId;
+  }
+
+  constructor(
+    ctx: Ctx,
+    ports: VoiceCallPorts,
+    workspaces: Workspaces,
+    localDeviceId?: (workspace: string) => string | undefined
+  ) {
     this.#ctx = ctx;
     this.#ports = ports;
     this.#workspaces = workspaces;
+    this.#localDeviceId = localDeviceId;
     ctx.kernel.source("voiceCall", {
       start() {},
       stop() {},
@@ -153,18 +251,109 @@ export class VoiceCall {
       "voiceCall.start": {
         doing: true,
         run: (p) => {
-          const workspace = (p as { workspace?: unknown } | null)?.workspace;
+          const raw = p as { workspace?: unknown; initialMode?: unknown } | null;
+          const workspace = raw?.workspace;
           if (
             typeof workspace !== "string" ||
             workspace === "" ||
             workspace.length > 256
           )
             return Effect.fail(CoreError.invalid("workspace is required"));
-          return this.#start(workspace);
+          const mode =
+            raw?.initialMode === undefined ? "voice" : modeOf(raw.initialMode);
+          const deviceId = deviceIdOf(p);
+          if (!mode)
+            return Effect.fail(CoreError.invalid("initialMode is voice or cua"));
+          if (deviceId === undefined)
+            return Effect.fail(CoreError.invalid("deviceId is not a device id"));
+          return this.#start(workspace, mode === "cua" ? { mode, deviceId } : null);
         },
       },
+      "voiceCall.setMode": {
+        run: (p) =>
+          Effect.suspend(() => {
+            const mode = modeOf((p as { mode?: unknown } | null)?.mode);
+            const deviceId = deviceIdOf(p);
+            if (!mode) return Effect.fail(CoreError.invalid("mode is voice or cua"));
+            if (deviceId === undefined)
+              return Effect.fail(CoreError.invalid("deviceId is not a device id"));
+            if (this.#value.phase === "idle")
+              return Effect.fail(new CoreError("unavailable", "There is no call."));
+            const asked = { mode, deviceId: mode === "cua" ? deviceId : null };
+            if (this.#value.phase === "connected") this.#send(modeFrame(asked));
+            else this.#askedMode = asked;
+            return Effect.succeed(null);
+          }),
+      },
+      "voiceCall.sendCommand": {
+        run: (p) => Effect.suspend(() => this.#command(p)),
+      },
+      "voiceCall.withdrawCommand": {
+        run: (p) =>
+          Effect.sync(() => {
+            const raw = p as { id?: unknown; generation?: unknown } | null;
+            const id = raw?.id;
+            // A request of another call is not this call's to give back.
+            if (
+              raw?.generation !== undefined &&
+              raw.generation !== this.#value.generation
+            )
+              return false;
+            const index = this.#waiting.findIndex((w) => w.id === id);
+            if (typeof id !== "string" || index < 0) return false;
+            const [withdrawn] = this.#waiting.splice(index, 1);
+            Effect.runSync(
+              Deferred.fail(withdrawn!.sent, new CoreError("cancelled", "Withdrawn."))
+            );
+            return true;
+          }),
+      },
+      "voiceCall.taskCancelled": {
+        run: (p) =>
+          Effect.suspend(() => {
+            const raw = p as {
+              delegationId?: unknown;
+              taskId?: unknown;
+              generation?: unknown;
+            } | null;
+            const delegationId = boundedId(raw?.delegationId);
+            const taskId = boundedId(raw?.taskId);
+            if (!delegationId || !taskId)
+              return Effect.fail(
+                CoreError.invalid(
+                  "delegationId and taskId name a delegation and its Task"
+                )
+              );
+            // A Task of another call, or no call: nothing to tell.
+            if (
+              (raw?.generation !== undefined &&
+                raw.generation !== this.#value.generation) ||
+              this.#value.phase === "idle"
+            )
+              return Effect.succeed(null);
+            // Kept until Salix says the delegation ended, so a resumed socket tells it again.
+            this.#cancelled.delete(delegationId);
+            this.#cancelled.set(delegationId, taskId);
+            if (this.#cancelled.size > MAX_CANCELLED) {
+              const [oldest] = this.#cancelled.keys();
+              this.#cancelled.delete(oldest!);
+            }
+            if (this.#value.phase === "connected")
+              this.#send(cancelledFrame(delegationId, taskId));
+            return Effect.succeed(null);
+          }),
+      },
       "voiceCall.end": {
-        run: () => Effect.sync(() => this.#hangUp()).pipe(Effect.as(null)),
+        run: (p) =>
+          Effect.sync(() => {
+            // A hang-up for another call (its number, mode or Workspace) does nothing to this one.
+            const params = p as Record<string, unknown> | null;
+            const keys = ["generation", "textOnly", "workspace"] as const;
+            const other = keys.some(
+              (k) => (params?.[k] ?? this.#value[k]) !== this.#value[k]
+            );
+            if (!other) this.#hangUp();
+          }).pipe(Effect.as(null)),
       },
       "voiceCall.dismissEnd": {
         run: (p) =>
@@ -212,14 +401,30 @@ export class VoiceCall {
     this.#hangUp();
   }
 
-  #start(workspace: string): Effect.Effect<null, CoreError> {
-    if (this.#value.phase !== "idle")
-      return Effect.fail(new CoreError("busy", "A call is already in progress."));
+  #start(
+    workspace: string,
+    mode: Mode | null
+  ): Effect.Effect<{ generation: number }, CoreError> {
+    const textOnly = mode !== null;
+    if (this.#value.phase !== "idle") {
+      if (this.#value.textOnly === textOnly)
+        return Effect.fail(new CoreError("busy", "A call is already in progress."));
+      // Opposite-kind call (voice <-> text-only Quick CUA): silently hang up the old one first.
+      this.#hangUp();
+    }
     const generation = ++this.#generation;
     this.#lastReason = null;
     this.#transcriptSeq = 0;
     this.#interim = "";
-    this.#set({ ...idle(true), phase: "calling", workspace });
+    this.#askedMode = mode;
+    this.#set({
+      ...idle(true),
+      phase: "calling",
+      generation,
+      workspace,
+      textOnly,
+      muted: textOnly,
+    });
     const ctx = this.#ctx;
     const expiresAt = DateTime.formatIso(
       DateTime.makeUnsafe(ctx.now() + KEY_LIFETIME_MS)
@@ -241,20 +446,111 @@ export class VoiceCall {
           }
           this.#key = { workspace, id: created.key_id };
           this.#socket = { url: created.sessions_url, key: created.key };
-          this.#ports.command({
-            op: "open",
-            url: created.sessions_url,
-            key: created.key,
-          });
+          this.#open();
         })
       ),
       Effect.tapError(() =>
         Effect.sync(() => {
-          if (generation === this.#generation) this.#set(idle(true));
+          if (generation === this.#generation) this.#reset(null);
         })
       ),
-      Effect.as(null)
+      Effect.as({ generation })
     );
+  }
+
+  #open(): void {
+    const socket = this.#socket;
+    if (!socket) return;
+    this.#ports.command({
+      op: "open",
+      url: socket.url,
+      key: socket.key,
+      ...(this.#value.textOnly ? { textOnly: true } : {}),
+    });
+  }
+
+  /**
+   * `voiceCall.sendCommand`: sent now on a connected call that speaks as the Router, else once Salix says it does. One
+   * that names a call (`generation`) goes only on that call.
+   */
+  #command(p: unknown): Effect.Effect<null, CoreError> {
+    const raw = p as {
+      text?: unknown;
+      id?: unknown;
+      generation?: unknown;
+      activeApp?: unknown;
+    } | null;
+    const text = raw?.text;
+    const deviceId = deviceIdOf(p);
+    if (typeof text !== "string" || text.trim() === "")
+      return Effect.fail(CoreError.invalid("text is required"));
+    if (new TextEncoder().encode(text).length > MAX_COMMAND_BYTES)
+      return Effect.fail(CoreError.invalid("text is at most 4,096 bytes"));
+    if (deviceId === undefined)
+      return Effect.fail(CoreError.invalid("deviceId is not a device id"));
+    const id = raw?.id ?? null;
+    if (id !== null && (typeof id !== "string" || !COMMAND_ID.test(id)))
+      return Effect.fail(CoreError.invalid("id is not a request id"));
+    const rawApp = typeof raw?.activeApp === "string" ? raw.activeApp.trim() : "";
+    const activeApp =
+      rawApp && new TextEncoder().encode(rawApp).length <= 128 ? rawApp : null;
+    const { phase, routerCall, generation } = this.#value;
+    if (phase === "idle")
+      return Effect.fail(new CoreError("unavailable", "There is no call."));
+    if (raw?.generation !== undefined && raw.generation !== generation)
+      return Effect.fail(new CoreError("gone", "That call ended."));
+    if (routerCall === false) return Effect.fail(notRouter());
+    const frame = JSON.stringify({
+      type: "call.command",
+      text,
+      ...(deviceId ? { device_id: deviceId } : {}),
+      ...(id ? { client_request_id: id } : {}),
+      ...(activeApp ? { active_app: activeApp } : {}),
+    });
+    if (phase === "connected" && routerCall === true) {
+      this.#send(frame);
+      return Effect.succeed(null);
+    }
+    if (this.#waiting.length >= MAX_WAITING_COMMANDS)
+      return Effect.fail(
+        new CoreError("busy", "Too many requests are waiting for the call.")
+      );
+    return Effect.gen({ self: this }, function* () {
+      const sent = yield* Deferred.make<null, CoreError>();
+      this.#waiting.push({ id, frame, sent });
+      return yield* Deferred.await(sent);
+    });
+  }
+
+  /** Salix answered: the mode asked for goes. */
+  #sendAskedMode(): void {
+    const asked = this.#askedMode;
+    this.#askedMode = null;
+    if (asked) this.#send(modeFrame(asked));
+  }
+
+  /** The requests that waited go once the call speaks as the Router, and fail once Salix says it does not. */
+  #sendCancelled(): void {
+    for (const [delegationId, taskId] of this.#cancelled)
+      this.#send(cancelledFrame(delegationId, taskId));
+  }
+
+  #flush(): void {
+    const { phase, routerCall } = this.#value;
+    if (phase !== "connected" || routerCall === null || this.#waiting.length === 0)
+      return;
+    const waiting = this.#waiting;
+    this.#waiting = [];
+    for (const { frame, sent } of waiting) {
+      if (routerCall) this.#send(frame);
+      Effect.runSync(
+        routerCall ? Deferred.succeed(sent, null) : Deferred.fail(sent, notRouter())
+      );
+    }
+  }
+
+  #send(text: string): void {
+    this.#ports.command({ op: "send", text });
   }
 
   /** Whether `workspace` takes calls: the account has it, and it is not a team workspace. */
@@ -272,10 +568,17 @@ export class VoiceCall {
     });
   }
 
+  #localDeviceIdAttr(): { local_device_id?: string } {
+    const ws = this.#value.workspace;
+    const id = ws ? this.#localDeviceId?.(ws) : undefined;
+    return typeof id === "string" && DEVICE_ID.test(id) ? { local_device_id: id } : {};
+  }
+
   #on(event: VoiceCallSocketEvent): void {
     if (this.#value.phase === "idle") return;
     switch (event.kind) {
-      case "open":
+      case "open": {
+        const dev = this.#localDeviceIdAttr();
         this.#ports.command({
           op: "send",
           text:
@@ -285,10 +588,19 @@ export class VoiceCall {
                   resume_token: this.#resumeToken,
                   audio_format: "pcm16_24k",
                   client: CLIENT,
+                  ...dev,
                 })
-              : START,
+              : JSON.stringify({
+                  type: "session.start",
+                  audio_format: "pcm16_24k",
+                  client: CLIENT,
+                  ...dev,
+                  // Quick Control Computer's text-only channel: no voice model, no speech, no call ending in Home.
+                  ...(this.#value.textOnly ? { text_only: true } : {}),
+                }),
         });
         return;
+      }
       case "message":
         this.#message(event.text);
         return;
@@ -306,25 +618,48 @@ export class VoiceCall {
       case "session.started": {
         const token = str(message.resume_token, 4_096);
         if (token) this.#resumeToken = token;
+        const callId = str(message.call_id) ?? value.callId;
         const identity = identityOf(message);
         if (value.phase === "calling") {
           this.#set({
             ...value,
             ...identity,
+            callId,
             phase: "connected",
             connectedAt: this.#ctx.now(),
           });
           this.#startMetrics();
+          this.#sendAskedMode();
+          this.#sendCancelled();
+          this.#flush();
         } else if (value.phase === "reconnecting") {
           this.#stopResume();
-          this.#set({ ...value, ...identity, phase: "connected" });
+          this.#set({ ...value, ...identity, callId, phase: "connected" });
           this.#startMetrics();
+          this.#sendAskedMode();
+          // Places freed while the socket was down are freed before a waiting request takes one.
+          this.#sendCancelled();
+          this.#flush();
         }
+        return;
+      }
+      case "call.mode": {
+        const mode = modeOf(message.mode);
+        if (!mode) return;
+        const deviceId = mode === "cua" ? str(message.device_id) : null;
+        if (mode !== value.callMode || deviceId !== value.callDeviceId)
+          this.#set({ ...value, callMode: mode, callDeviceId: deviceId });
         return;
       }
       case "session.ended":
         if (typeof message.reason === "string") this.#lastReason = message.reason;
+        if (value.files?.length) this.#set({ ...value, files: [] });
         return;
+      case "call.file": {
+        const file = callFileOf(message);
+        if (file) this.#file(file);
+        return;
+      }
       case "call.identity": {
         const identity = identityOf(message);
         if (
@@ -332,6 +667,8 @@ export class VoiceCall {
           (identity.routerCall ?? value.routerCall) !== value.routerCall
         )
           this.#set({ ...value, ...identity });
+        // Salix may say whose call it is after it answered.
+        this.#flush();
         return;
       }
       case "call.state": {
@@ -409,7 +746,7 @@ export class VoiceCall {
     this.#resumeTimer = this.#after(wait, () => {
       if (generation !== this.#generation || !this.#socket) return;
       // The reopen's own failure comes back as another close: the next wait, or the end.
-      this.#ports.command({ op: "open", url: this.#socket.url, key: this.#socket.key });
+      this.#open();
       this.#resumeTimer = this.#after(
         Math.max(0, drop.deadline - this.#ctx.now()),
         () => {
@@ -440,7 +777,6 @@ export class VoiceCall {
   }
 
   #finish(lastEnd: VoiceCallValue["lastEnd"]): void {
-    this.#generation++;
     this.#lastReason = null;
     this.#stopResume();
     this.#stopMetrics();
@@ -454,6 +790,27 @@ export class VoiceCall {
     // Closes the socket if it is still open (Salix hears the caller leave), and ends the window's audio, which runs
     // from the call's first open to its end, across reopens.
     this.#ports.command({ op: "close" });
+    // A text-only call is no phone call: its end is never reported as one.
+    this.#reset(this.#value.textOnly ? null : lastEnd);
+  }
+
+  /**
+   * Every way a call ends, from a refused dial to a hang-up: the next call has a new number, and nothing asked of this
+   * one (its mode, its waiting requests, which fail) reaches it.
+   */
+  #reset(lastEnd: VoiceCallValue["lastEnd"]): void {
+    this.#generation++;
+    this.#askedMode = null;
+    this.#cancelled.clear();
+    const waiting = this.#waiting;
+    this.#waiting = [];
+    for (const { sent } of waiting)
+      Effect.runSync(
+        Deferred.fail(
+          sent,
+          new CoreError("unavailable", "The call ended before the request was sent.")
+        )
+      );
     this.#set(idle(true, lastEnd));
   }
 
@@ -505,7 +862,15 @@ export class VoiceCall {
     );
   }
 
+  #file(next: VoiceCallFile): void {
+    const list = this.#value.files ?? [];
+    if (list.some((f) => f.id === next.id)) return;
+    this.#set({ ...this.#value, files: [...list, next].slice(-MAX_FILES) });
+  }
+
   #delegation(next: VoiceCallDelegation): void {
+    if (next.status === "done" || next.status === "failed")
+      this.#cancelled.delete(next.id);
     const list = this.#value.delegations;
     const index = list.findIndex((d) => d.id === next.id);
     if (index >= 0) {
@@ -517,12 +882,14 @@ export class VoiceCall {
         summary: next.summary ?? current.summary,
         taskId: next.taskId ?? current.taskId,
         taskTitle: next.taskTitle ?? current.taskTitle,
+        clientRequestId: next.clientRequestId ?? current.clientRequestId,
       };
       if (
         merged.status === current.status &&
         merged.summary === current.summary &&
         merged.taskId === current.taskId &&
-        merged.taskTitle === current.taskTitle
+        merged.taskTitle === current.taskTitle &&
+        merged.clientRequestId === current.clientRequestId
       )
         return;
       const delegations = list.slice();
@@ -593,6 +960,10 @@ export class VoiceCall {
   }
 }
 
+function notRouter(): CoreError {
+  return new CoreError("forbidden", "The call does not speak as the Router.");
+}
+
 const NORMAL_END_REASONS = new Set([
   "completed",
   "caller_hangup",
@@ -655,7 +1026,33 @@ function delegationOf(message: Message): VoiceCallDelegation | null {
     summary: str(message.summary, 1_000),
     taskId: str(message.task_id),
     taskTitle: str(message.task_title),
+    clientRequestId:
+      typeof message.client_request_id === "string" &&
+      COMMAND_ID.test(message.client_request_id)
+        ? message.client_request_id
+        : null,
   };
+}
+
+function callFileOf(message: Message): VoiceCallFile | null {
+  const { id, device_id: deviceId, path } = message;
+  if (
+    typeof id !== "string" ||
+    id.length === 0 ||
+    id.length > 64 ||
+    typeof deviceId !== "string" ||
+    !DEVICE_ID.test(deviceId) ||
+    typeof path !== "string" ||
+    path.length === 0 ||
+    path.length > MAX_FILE_PATH ||
+    path.includes("\0") ||
+    path.includes("\r") ||
+    path.includes("\n") ||
+    (!path.startsWith("/") && !path.startsWith("~/"))
+  )
+    return null;
+  const label = str(message.label, MAX_FILE_LABEL);
+  return { id, deviceId, path, ...(label ? { label } : {}) };
 }
 
 function parseMessage(text: string): Message | null {

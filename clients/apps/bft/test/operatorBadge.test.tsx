@@ -714,15 +714,6 @@ describe("OperatorBadgeView", () => {
     ).toBeInTheDocument();
   });
 
-  it("reads a probation from a server of an earlier release as at work", () => {
-    setup(badge({ status: "probation", day1_started: true }));
-    expect(screen.getByText(t.status.working)).toBeInTheDocument();
-    cleanup();
-
-    setup(badge({ status: "probation", day1_started: false }));
-    expect(screen.getByText(t.status.waiting)).toBeInTheDocument();
-  });
-
   it("shows a state it does not know as unknown, not as at work", () => {
     setup(badge({ status: "retired" as never, day1_started: true }));
     expect(screen.getByText(t.status.unknown)).toBeInTheDocument();
@@ -1026,93 +1017,4 @@ describe("OperatorBadgeView", () => {
     });
     expect(odd.mentor?.workspace.status).toBe("unavailable");
   });
-});
-
-// The whole badge as a node of the earlier release answers it during a
-// rollout: a `probation` status, the probation fields and the one-shot
-// probation review among its schedules.
-const earlierReleaseBadge = (status: string, day1Started: boolean) => ({
-  operator: {
-    role_template: "customer_support",
-    charter: "Answer tickets. Never promise refunds.",
-    probation_days: 7,
-    probation_ends_at: "2026-12-17T09:00:00Z",
-    probation_days_left: 3,
-    day1_started: day1Started,
-    status,
-  },
-  lead: lin,
-  router_agent_id: "agent_1",
-  plan: { status: "pending" },
-  report: { status: "pending" },
-  channels: {
-    status: "ok",
-    chat_providers: ["feishu"],
-    day1_ready: true,
-    day1_started: day1Started,
-    missing_group_messages: false,
-  },
-  listening: { status: "ok", chats: [], listening_count: 0, total: 0 },
-  plugins: { status: "ok", enabled: [] },
-  schedules: {
-    status: "ok",
-    items: ["beat", "digest", "probation", "day1", "day1_report"].map((kind, n) => ({
-      kind,
-      id: `sch1_${n}`,
-      paused: status === "paused",
-      cron: null,
-      timezone: "UTC",
-      run_at: null,
-      next_fire_at: null,
-      last_run: null,
-    })),
-  },
-});
-
-const json = (data: unknown) =>
-  new Response(JSON.stringify({ ok: true, data }), {
-    headers: { "content-type": "application/json" },
-  });
-
-describe("OperatorBadge during a rollout", () => {
-  for (const [status, day1Started, label, toggle, paused] of [
-    ["probation", true, t.status.working, t.pause, true],
-    ["probation", false, t.status.waiting, t.pause, true],
-    ["paused", true, t.status.paused, t.resume, false],
-  ] as const) {
-    it(`reads an earlier node's ${status} badge (Day 1 ${day1Started ? "started" : "not yet"}) and lets the lead ${toggle}`, async () => {
-      const project = `prj_${status}_${day1Started}`;
-      const api = createBftApi({
-        csrfToken: () => "token",
-        fetch: async (input) => {
-          const path = String(input);
-          if (path.endsWith("/operator"))
-            return json({ operator: earlierReleaseBadge(status, day1Started) });
-          if (path.endsWith("/operator/pause")) return json({ paused });
-          return json({
-            project: { id: project, name: "Support", role: "admin" },
-            status: "ok",
-            tasks: [],
-            next_cursor: null,
-          });
-        },
-      });
-      const pause = vi.spyOn(api, "pauseOperator");
-      render(
-        <ApiContext value={api}>
-          <OperatorBadge admin org="acme" project={project} />
-        </ApiContext>
-      );
-
-      const head = await screen.findByRole("region", { name: t.badgeLabel });
-      expect(within(head).getByText(label)).toBeInTheDocument();
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      expect(screen.getByText(t.scheduleKinds.beat)).toBeInTheDocument();
-      expect(screen.getByText(t.scheduleKinds.day1_report)).toBeInTheDocument();
-      expect(screen.getAllByRole("listitem")).toHaveLength(4);
-
-      await userEvent.setup().click(screen.getByRole("button", { name: toggle }));
-      await waitFor(() => expect(pause).toHaveBeenCalledWith("acme", project, paused));
-    });
-  }
 });

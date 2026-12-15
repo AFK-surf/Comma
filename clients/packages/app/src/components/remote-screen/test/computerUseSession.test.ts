@@ -103,6 +103,31 @@ describe("openComputerUseSession", () => {
     });
   });
 
+  it("reads the target app from get_app_state when start was skipped or left apps empty, without overwriting start apps", () => {
+    expect(session(computerUse(1, "get_app_state", { app: "Safari" }))).toEqual({
+      device: "dev_mac",
+      apps: ["Safari"],
+    });
+    expect(
+      session(
+        computerUse(1, "start"),
+        computerUse(2, "get-app-state", { app: "  Notes " })
+      )
+    ).toEqual({
+      device: "dev_mac",
+      apps: ["Notes"],
+    });
+    expect(
+      session(
+        computerUse(1, "start", { apps: ["TextEdit", "Safari"] }),
+        computerUse(2, "get_app_state", { app: "Notes" })
+      )
+    ).toEqual({
+      device: "dev_mac",
+      apps: ["TextEdit", "Safari"],
+    });
+  });
+
   it("opens nothing for a failed start or a status check", () => {
     expect(
       session(

@@ -203,7 +203,7 @@ test "lane_f: truncation, local_date, categories, CJK bigram & context overlap, 
 
   let parsed = file_decide_response_from_json("{\"need_bp\":8200,\"pick\":\"c0\",\"top1_bp\":9100,\"margin_bp\":3400}")
   debug_assert(
-    parsed == Some(FileDecideResponse::{ need_bp: 8200, pick: "c0", top1_bp: 9100, margin_bp: 3400 }),
+    parsed == Some(FileDecideResponse::{ need_bp: 8200, pick: "c0", top1_bp: 9100, margin_bp: 3400, skipped_reason: None }),
     "FileDecideResponse decoded",
   )
 }
@@ -297,10 +297,10 @@ test "lane_f_engine: T0-A fast path, filename vs context priority, thresholds, t
         seen_order.push(c.name)
       }
       if t1_calls == 1 {
-        Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 })
+        Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500, skipped_reason: None })
       } else {
         // Below T_F_MARGIN_BP (2000)
-        Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 1500 })
+        Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 1500, skipped_reason: None })
       }
     })),
     working_set=Some(ws),
@@ -404,7 +404,7 @@ test "lane_f_engine #7536: desktop scope quota 6, browser anchor 2, refunds on a
         mono = mono + LANE_F_T1_BUDGET_MS + 1L
         return None
       }
-      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 })
+      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500, skipped_reason: None })
     })),
     on_funnel=fn(stage : String) { stages.push(stage) },
     working_set=Some(ws),
@@ -622,7 +622,7 @@ test "lane_f_engine PR-E: T1 waits off the render thread; the answer, the 4500 m
   debug_assert(deadlines.length() == 1 && deadlines[0].0 == LANE_F_T1_BUDGET_MS, "deadline = remaining budget")
   // The answer arrives on a later frame: shown, the deadline cancelled; a late duplicate answer changes nothing.
   mono = mono + 300L
-  (asked[0])(Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 }))
+  (asked[0])(Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500, skipped_reason: None }))
   (asked[0])(None)
   (deadlines[0].1)()
   debug_assert(got == ["show T1 billing_summary.pdf"] && cancelled_deadlines == 1 && engine.t1_in_flight() == 0, "settled once by the answer")
@@ -632,7 +632,7 @@ test "lane_f_engine PR-E: T1 waits off the render thread; the answer, the 4500 m
   engine.decide(input("deadline"), note)
   mono = mono + LANE_F_T1_BUDGET_MS
   (deadlines[1].1)()
-  (asked[1])(Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 }))
+  (asked[1])(Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500, skipped_reason: None }))
   debug_assert(got.length() == 2 && got[1] == "t1_timeout", "deadline: t1_timeout, the late answer ignored")
   note(decide_now(engine, input("deadline")))
   debug_assert(got.length() == 3 && got[2] == "t1_scope_limit" && asked.length() == 2, "throttled for the min gap")
@@ -653,11 +653,12 @@ test "lane_f_engine PR-E: T1 waits off the render thread; the answer, the 4500 m
 }
 
 test "lane_f_engine: already-arrived T1 answer past budget is kept when guard is still current" {
-  let now = 4_000_000L
+  let mut now = 4_000_000L
   let mut mono = 100_000L
   let home = "/Users/lin"
   let pool = HotFilePool::new(fn() { now }, home)
   let _ = pool.admit(HotFileAdmission::new("/Users/lin/Desktop/report.pdf", HotFileSource::DownloadComplete))
+  now = now + 130_000L
   let stat_ok = fn(_p : String) -> Option[HotFileStat] {
     Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 10L })
   }
@@ -670,7 +671,7 @@ test "lane_f_engine: already-arrived T1 answer past budget is kept when guard is
     stat_ok,
     file_decide=Some(sync_port(fn(_req : FileDecideRequest) -> Option[FileDecideResponse] {
       mono = mono + LANE_F_T1_BUDGET_MS + 50L
-      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500 })
+      Some(FileDecideResponse::{ need_bp: 8000, pick: "c0", top1_bp: 8500, margin_bp: 2500, skipped_reason: None })
     })),
   )
   match decide_now(engine, LaneFInput::{
@@ -693,4 +694,273 @@ test "lane_f_engine: already-arrived T1 answer past budget is kept when guard is
     LaneFDecision::Show(LaneFVia::T1, _) => ()
     _ => debug_assert(false, "already-arrived T1 answer with intact guard must be shown")
   }
+}
+
+test "lane_f PR2: bounded Top-16 selection on 2800-file full pool (2000 hot + 800 recall) with real Governance and WorkingSet" {
+  let home = "/Users/lin"
+  let now : Int64 = 1_797_336_000_000L
+  let hot = HotFilePool::new(fn() { now }, home, max_entries=2000, max_bytes=10_000_000)
+  let recall = HotFilePool::new(fn() { now }, home, max_entries=800, max_bytes=10_000_000)
+  let ws = WorkingSet::new(fn() { now })
+  let gov = ProactivityGovernance::new(now)
+  for k in 0..<5 {
+    let dk_a = DismissKey::{ auth_epoch: 1, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p", canonical_path: home + "/Docs/accepted_" + k.to_string() + ".pdf", window_id: Some(1) }
+    gov.record_accepted(dk_a, now)
+    let dk_r = DismissKey::{ auth_epoch: 1, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p", canonical_path: home + "/Docs/rejected_" + k.to_string() + ".pdf", window_id: Some(1) }
+    let _ = gov.record_rejected(dk_r, "Slack", true, now)
+  }
+  for i in 0..<1999 {
+    let _ = hot.admit(HotFileAdmission::new(home + "/Docs/note_" + i.to_string() + ".pdf", HotFileSource::UserDirWrite))
+  }
+  let target_path = home + "/Docs/q4_budget_review.pdf"
+  let _ = hot.admit(HotFileAdmission::new(target_path, HotFileSource::Screenshot))
+  ws.observe_front(Some(WorkingSetResource::File(target_path)), app_bundle_id=Some("com.apple.Preview"))
+  for i in 0..<800 {
+    let _ = recall.admit(HotFileAdmission::new(home + "/Archive/rec_" + i.to_string() + ".pdf", HotFileSource::AxDocument))
+  }
+  debug_assert(hot.size() == 2000 && recall.size() == 800, "full pool has 2000 hot + 800 recall")
+  let mut sync_stats = 0
+  let mut last_batch_len = 0
+  let mut last_first = ""
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { 60_000L },
+    hot,
+    home,
+    fn(_p) { sync_stats += 1; None },
+    verify_batch=Some(fn(paths, reply) {
+      last_batch_len = paths.length()
+      last_first = if paths.length() > 0 { paths[0] } else { "" }
+      reply(Some([]))
+    }),
+    recall_pool=Some(recall),
+    working_set=Some(ws),
+  )
+  let dguard = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(1L), input_text_hash: "h2800" }
+  let input = LaneFInput::{
+    anchor: None, text: "please review the q4 budget file", app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [], scope_key: "s-2800", settled_at_ms: now, settled_at_mono_ms: Some(60_000L),
+    decision_guard: dguard, is_guard_current: fn(_) { true },
+    is_dismissed: fn(p) { gov.is_dismissed(DismissKey::{ auth_epoch: 1, app_bundle_id: "com.tinyspeck.slackmacgap", peer_hash: "p", canonical_path: p, window_id: Some(1) }, now) },
+    local_only: false, local_match_enabled: true, cloud_rank_enabled: true, may_call_cloud: None, aborted: None,
+  }
+  engine.decide(input, fn(_d) { () })
+  debug_assert(sync_stats == 0, "0 sync stat_probe calls when verify_batch is wired")
+  debug_assert(last_batch_len == 16, "bounded Top-16 probes at most 16 candidates")
+  debug_assert(last_first == target_path, "fresh T0 + working-set + token-overlap candidate ranked #1")
+}
+
+test "lane_f PR2: async verify_batch checks guard/rev before set_stat, refuses T0-A on incomplete/pool_changed/spotlight, and abort/supersede never leaks or starts second batch" {
+  let home = "/Users/lin"
+  let now : Int64 = 1_797_336_000_000L
+  let pool = HotFilePool::new(fn() { now }, home)
+  let recall = HotFilePool::new(fn() { now }, home)
+  let _ = pool.admit(HotFileAdmission::new(home + "/Desktop/report.pdf", HotFileSource::Screenshot))
+  let _ = pool.admit(HotFileAdmission::new(home + "/Downloads/report.pdf", HotFileSource::DownloadComplete))
+  let _ = recall.admit(HotFileAdmission::new(home + "/Archive/report.pdf", HotFileSource::AxDocument))
+  let mut sync_stats = 0
+  let mut batch_calls = 0
+  let mut spotlight_paths : Array[String] = []
+  let mut pending_reply : Option[(Option[Array[Option[HotFileStat]]]) -> Unit] = None
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { 60_000L },
+    pool,
+    home,
+    fn(_p) { sync_stats += 1; None },
+    verify_batch=Some(fn(_paths, reply) {
+      if pending_reply is Some(prev) { pending_reply = None; prev(None) }
+      batch_calls += 1; pending_reply = Some(reply)
+    }),
+    spotlight_probe=fn(_q) { LaneFSpotlightResult::{ paths: spotlight_paths, truncated: false } },
+    recall_pool=Some(recall),
+  )
+  let dguard = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(2L), input_text_hash: "h-inc" }
+  let mut guard_ok = true
+  let mut cloud_on = false
+  let mk_input = fn() {
+    LaneFInput::{
+      anchor: None, text: "send report.pdf now", app_bundle_id: "com.tinyspeck.slackmacgap",
+      place_labels: [], scope_key: "s-inc", settled_at_ms: now, settled_at_mono_ms: Some(60_000L),
+      decision_guard: dguard, is_guard_current: fn(_) { guard_ok }, is_dismissed: fn(_) { false },
+      local_only: false, local_match_enabled: true, cloud_rank_enabled: cloud_on, may_call_cloud: None, aborted: None,
+    }
+  }
+  // 1) Incomplete batch (1 result for 2 matching files): must NOT infer T0-A uniqueness.
+  let mut got1 : Option[LaneFDecision] = None
+  engine.decide(mk_input(), fn(d) { got1 = Some(d) })
+  debug_assert(sync_stats == 0 && got1.is_none(), "async verify_batch does not block or run sync stat")
+  match pending_reply {
+    Some(r) => { pending_reply = None; r(Some([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 100L })])) }
+    None => debug_assert(false, "verify_batch must be called")
+  }
+  match got1 {
+    Some(LaneFDecision::Abstain("t1_off", _)) => ()
+    _ => debug_assert(false, "incomplete batch must not promote partial survivor to T0-A")
+  }
+  // 2) Guard invalidated before verify_batch callback returns: abstains context_moved and does NOT write set_stat.
+  let mut got2 : Option[LaneFDecision] = None
+  engine.decide(mk_input(), fn(d) { got2 = Some(d) })
+  guard_ok = false
+  match pending_reply {
+    Some(r) => { pending_reply = None; r(Some([Some(HotFileStat::{ inode_key: "9:9", mtime_ms: now + 99L, size_bytes: 999L }), None])) }
+    None => debug_assert(false, "verify_batch must be called on second decide")
+  }
+  match got2 {
+    Some(LaneFDecision::Abstain("context_moved", _)) => ()
+    _ => debug_assert(false, "stale guard after async verify_batch must abstain context_moved")
+  }
+  debug_assert(match pool.get(home + "/Downloads/report.pdf") { Some(f) => match f.stat { Some(s) => s.inode_key == "1:1"; None => false }; None => false }, "stale guard must not overwrite pool stat")
+  // 3) BB-5/BB-6: same-millisecond pool replacement bumps rev -> abstains pool_changed and does NOT pollute new entry stat.
+  guard_ok = true
+  let mut got3 : Option[LaneFDecision] = None
+  engine.decide(mk_input(), fn(d) { got3 = Some(d) })
+  pool.remove(home + "/Downloads/report.pdf")
+  let _ = pool.admit(HotFileAdmission::new(home + "/Downloads/report.pdf", HotFileSource::ClipboardFileUrl))
+  match pending_reply {
+    Some(r) => { pending_reply = None; r(Some([Some(HotFileStat::{ inode_key: "8:8", mtime_ms: now, size_bytes: 888L }), None])) }
+    None => debug_assert(false, "verify_batch must be called on third decide")
+  }
+  match got3 {
+    Some(LaneFDecision::Abstain("pool_changed", _)) => ()
+    _ => debug_assert(false, "pool mutation during verify_batch must abstain pool_changed")
+  }
+  debug_assert(match pool.get(home + "/Downloads/report.pdf") { Some(f) => f.stat.is_none(); None => false }, "same-ms replacement must not receive stale stat")
+  // 4) BB-5: Spotlight async branch checks pool.rev and abstains pool_changed when pool mutates during spotlight verify.
+  pool.clear()
+  spotlight_paths = [home + "/Spot/report.pdf"]
+  let mut got4 : Option[LaneFDecision] = None
+  engine.decide(mk_input(), fn(d) { got4 = Some(d) })
+  let _ = pool.admit(HotFileAdmission::new(home + "/Desktop/report.pdf", HotFileSource::Screenshot))
+  match pending_reply {
+    Some(r) => { pending_reply = None; r(Some([Some(HotFileStat::{ inode_key: "7:7", mtime_ms: now, size_bytes: 77L })])) }
+    None => debug_assert(false, "spotlight verify_batch must be called")
+  }
+  match got4 {
+    Some(LaneFDecision::Abstain("pool_changed", _)) => ()
+    _ => debug_assert(false, "pool mutation during async spotlight verify must abstain pool_changed")
+  }
+  // 5) R2-BB2/BB-7: with cloud_rank_enabled=true & recall_pool populated, abort_in_flight starts 0 second batch;
+  //    back-to-back decide without abort cancels old via None without leaking t1_in_flight.
+  spotlight_paths = []
+  cloud_on = true
+  let before_abort_calls = batch_calls
+  engine.decide(mk_input(), fn(_d) { () })
+  debug_assert(batch_calls == before_abort_calls + 1, "one batch started")
+  engine.abort_in_flight()
+  debug_assert(batch_calls == before_abort_calls + 1 && engine.t1_in_flight() == 0, "abort_in_flight must not trigger recall batch or leak in_flight")
+  engine.decide(mk_input(), fn(_d) { () })
+  engine.decide(mk_input(), fn(_d) { () })
+  debug_assert(engine.t1_in_flight() == 1, "superseding decide via None cancels prior in_flight without leaking")
+  engine.abort_in_flight()
+}
+
+test "lane_f PR2: has_hard_refusal CN/EN bounded window matches Electron semantics without false positives" {
+  // Positive CN/EN cases with intervening objects/words and R2-SCB2 boundaries
+  for s in [
+    "不要把文件发出去", "别把这个发给他", "等老板批完再发", "等明天以后",
+    "不用把这个文件上传了", "不 要 把截图给出去", "明天再传", "后天我再给", "刚才传给你了",
+    "don't even send", "do not ever accidentally send", "stop trying to send", "never quietly share",
+    "no report.pdf", "no report.pdf, thanks", "no report.7z", "no, thanks", "no!",
+    "send the report tomorrow", "send it later.", "don't\u{00A0}send", "not   sending",
+  ] {
+    debug_assert(has_hard_refusal(s), "expected hard refusal: " + s)
+  }
+  // Negative exceptions / punctuation / lookbehind-lookahead boundaries
+  for s in [
+    "别人发给我的", "区别发一下", "不用谢，发给我吧", "不要了，发我吧",
+    "等一下，再发", "等再发", "don't, send it", "do not ever really accidentally send",
+    "send later today", "no example.com", "no fileserver", "send report.pdf please", "把文件发给他",
+  ] {
+    debug_assert(!has_hard_refusal(s), "expected non-refusal: " + s)
+  }
+}
+
+test "lane_f PR3: L0 offline direct show, 2-T0 ambiguity, empty input, media conflict, and is_benign_append" {
+  let home = "/Users/lin"
+  let now = 5_000_000L
+  let stat_ok = fn(_p : String) -> Option[HotFileStat] {
+    Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 10L })
+  }
+  let dg = DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(7L), input_text_hash: "h" }
+  let sure = Some(FileDecideResponse::{ need_bp: 9000, pick: "c0", top1_bp: 9000, margin_bp: 5000, skipped_reason: None })
+
+  // 1. Offline L0 direct show (cloud_rank_enabled=false, 0 T1 calls)
+  let p1 = HotFilePool::new(fn() { now }, home)
+  let _ = p1.admit(HotFileAdmission::new("/Users/lin/Desktop/shot.png", HotFileSource::Screenshot))
+  let t1_calls = signals::ref_new(0)
+  let e1 = LaneFEngine::new(fn() { now }, fn() { 1000L }, p1, home, stat_ok, file_decide=Some(sync_port(fn(_) { t1_calls.v += 1; sure })))
+  let d1 = decide_now(e1, LaneFInput::{ anchor: None, text: "发你截图", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s1", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None })
+  debug_assert(d1 is LaneFDecision::Show(LaneFVia::T0A, _) && t1_calls.v == 0, "offline L0 direct show with 0 T1 calls")
+
+  // 2. Two fresh T0s -> ambiguous -> falls back to T1
+  let _ = p1.admit(HotFileAdmission::new("/Users/lin/Desktop/shot2.png", HotFileSource::Screenshot))
+  let d2 = decide_now(e1, LaneFInput::{ anchor: None, text: "发你截图", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s2", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: true, may_call_cloud: None, aborted: None })
+  debug_assert(d2 is LaneFDecision::Show(LaneFVia::T1, _) && t1_calls.v == 1, "2 fresh T0s fall back to T1")
+
+  // 3. Empty box never triggers L0; media conflict (screenshot vs non-image / doc noun) falls back to T1
+  let p3 = HotFilePool::new(fn() { now }, home)
+  let _ = p3.admit(HotFileAdmission::new("/Users/lin/Desktop/shot.png", HotFileSource::Screenshot))
+  let e3 = LaneFEngine::new(fn() { now }, fn() { 1000L }, p3, home, stat_ok, file_decide=Some(sync_port(fn(_) { t1_calls.v += 1; sure })))
+  let d_empty = decide_now(e3, LaneFInput::{ anchor: Some(ThreadAnchor::{ anchor_type: "github", key: "github:a/b/issues/1" }), text: "", app_bundle_id: "com.google.Chrome", place_labels: [], scope_key: "s3", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: true, may_call_cloud: None, aborted: None })
+  debug_assert(d_empty is LaneFDecision::Show(LaneFVia::T1, _), "empty box falls back to T1")
+  let d_conflict = decide_now(e3, LaneFInput::{ anchor: None, text: "发你合同", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s4", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: true, may_call_cloud: None, aborted: None })
+  debug_assert(d_conflict is LaneFDecision::Show(LaneFVia::T1, _), "screenshot vs doc noun falls back to T1")
+
+  // 4. is_benign_append symmetry + R1-BB2/BB3/BB4/strong L0 cue regressions
+  debug_assert(is_benign_append("发你报价单", "发你报价单看看"), "benign short append")
+  debug_assert(is_benign_append("Send Northstar €50", "Send  Northstar, €50."), "spacing/punctuation preserved")
+  debug_assert(!is_benign_append("发你报价单", "发你报价单，等审批通过以后"), "clause break rejected")
+  debug_assert(!is_benign_append("发你报价单", "发你报价单算了"), "hard refusal rejected")
+  debug_assert(!is_benign_append("发你报价单", "发你报价单 report.pdf"), "new filename rejected")
+  debug_assert(!is_benign_append("发你报价单", "发你报价"), "backspace rejected")
+  debug_assert(!is_benign_append("send a-b.pdf", "send ab.pdf"), "explicit mention change rejected before substance")
+  debug_assert(!is_benign_append("send", "sender"), "ASCII word split rejected")
+  debug_assert(!is_benign_append("send it", "sendit"), "cue-breaking space removal rejected before substance")
+  let mut pad = ""
+  for _ in 0..<505 { pad = pad + "!" }
+  debug_assert(!is_benign_append("发你报价单", "发你报价单" + pad), ">500-char punctuation append rejected")
+  debug_assert(!has_l0_media_conflict("看看截图...abc", p3.entries()[0]), "ellipsis does not trigger dotted-ext conflict")
+  debug_assert(has_l0_media_conflict("send .png or .pdf", p3.entries()[0]), "multi-dotted-ext conflict caught")
+  debug_assert(has_l0_media_conflict("PDFs", p3.entries()[0]), "PDFs conflicts with screenshot")
+
+  let p_pdf = HotFilePool::new(fn() { now }, home)
+  let _ = p_pdf.admit(HotFileAdmission::new("/Users/lin/Downloads/budget.pdf", HotFileSource::DownloadComplete))
+  let e_pdf = LaneFEngine::new(fn() { now }, fn() { 1000L }, p_pdf, home, stat_ok, file_decide=Some(sync_port(fn(_) { sure })))
+  for txt in ["开发环境", "发现一个问题", "发你照片", "发你视频", "发你压缩包", "send PNG", "send MP4", "there is a bug", "where are we", "outlook at 5"] {
+    let d = decide_now(e_pdf, LaneFInput::{ anchor: None, text: txt, app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s-pdf", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None })
+    debug_assert(d is LaneFDecision::Abstain("t1_off", false), "must not hit L0: " + txt)
+  }
+  debug_assert(!has_l0_media_conflict("发你合同", p_pdf.entries()[0]), "pdf satisfies doc cue 发你合同")
+  let p_zip = HotFilePool::new(fn() { now }, home)
+  let _ = p_zip.admit(HotFileAdmission::new("/Users/lin/Downloads/archive.zip", HotFileSource::DownloadComplete))
+  debug_assert(has_l0_media_conflict("发你表格", p_zip.entries()[0]) && has_l0_media_conflict("send XLSX", p_zip.entries()[0]), "zip conflicts with sheet/XLSX")
+  let p_vid = HotFilePool::new(fn() { now }, home)
+  let _ = p_vid.admit(HotFileAdmission::new("/Users/lin/Downloads/demo.mp4", HotFileSource::DownloadComplete))
+  debug_assert(has_l0_media_conflict("send PDF", p_vid.entries()[0]), "send PDF conflicts with mp4")
+  let p_xls = HotFilePool::new(fn() { now }, home)
+  let _ = p_xls.admit(HotFileAdmission::new("/Users/lin/Downloads/budget.xlsx", HotFileSource::DownloadComplete))
+  debug_assert(has_l0_media_conflict("send：.pdf", p_xls.entries()[0]), "full-width colon dotted ext conflicts with xlsx")
+  debug_assert(has_l0_media_conflict("发你文档", p3.entries()[0]), "screenshot conflicts with 发你文档")
+  let d_inv = decide_now(e_pdf, LaneFInput::{ anchor: None, text: "invoices", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s-inv", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None })
+  debug_assert(d_inv is LaneFDecision::Abstain(_, _), "bare noun invoices does not hit L0 offline")
+  let d_inv_send = decide_now(e_pdf, LaneFInput::{ anchor: None, text: "sending you the invoice", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s-inv2", settled_at_ms: now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None })
+  debug_assert(d_inv_send is LaneFDecision::Show(LaneFVia::T0A, _), "explicit sending phrase hits L0 offline")
+
+  let p_clip = HotFilePool::new(fn() { now }, home)
+  let _ = p_clip.admit(HotFileAdmission::new("/Users/lin/Desktop/shot.png", HotFileSource::ClipboardFileUrl))
+  debug_assert(has_l0_media_conflict("发你合同", p_clip.entries()[0]), "clipboard png conflicts with doc noun")
+
+  // 119_999ms start + 2ms async verify completion (past 120s) must not hit L0
+  let mut late_now = now
+  let p_late = HotFilePool::new(fn() { late_now }, home)
+  let _ = p_late.admit(HotFileAdmission::new("/Users/lin/Desktop/shot.png", HotFileSource::Screenshot))
+  late_now += 119_999L
+  let late_k : signals::Ref[Option[(Option[Array[Option[HotFileStat]]]) -> Unit]] = signals::ref_new(None)
+  let e_late = LaneFEngine::new(fn() { late_now }, fn() { 1000L }, p_late, home, stat_ok, verify_batch=Some(fn(_ps, cb) { late_k.v = Some(cb) }))
+  let late_res : signals::Ref[Option[LaneFDecision]] = signals::ref_new(None)
+  e_late.decide(LaneFInput::{ anchor: None, text: "发你截图", app_bundle_id: "com.tinyspeck.slackmacgap", place_labels: [], scope_key: "s-late", settled_at_ms: late_now, settled_at_mono_ms: Some(1000L), decision_guard: dg, is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false }, local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None }, fn(d) { late_res.v = Some(d) })
+  late_now += 2L
+  match late_k.v { Some(cb) => cb(Some([Some(HotFileStat::{ inode_key: "1:1", mtime_ms: late_now, size_bytes: 10L })])); None => debug_assert(false, "expected verify_batch") }
+  debug_assert(late_res.v is Some(LaneFDecision::Abstain("t1_off", false)), "119999+2ms past 120s does not hit L0")
 }

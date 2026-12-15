@@ -431,14 +431,19 @@ const proposalPath = (key: string, action: string) =>
 
 export const FILE_DECIDE_PATH = `${PROACTIVE_API_PREFIX}/file-decide`;
 
-export const fileDecideResponseSchema = z.looseObject({
-  // A skipped ranking answers `ok: false` with a `skipped_reason`; it fails this schema and is dropped silently.
-  ok: z.literal(true),
-  need_bp: z.number().int().min(0).max(10_000),
-  pick: z.string().regex(/^(c[0-7]|none)$/),
-  top1_bp: z.number().int().min(0).max(10_000),
-  margin_bp: z.number().int().min(-10_000).max(10_000),
-});
+export const fileDecideResponseSchema = z.union([
+  z.looseObject({
+    ok: z.literal(true),
+    need_bp: z.number().int().min(0).max(10_000),
+    pick: z.string().regex(/^(c[0-7]|none)$/),
+    top1_bp: z.number().int().min(0).max(10_000),
+    margin_bp: z.number().int().min(-10_000).max(10_000),
+  }),
+  z.looseObject({
+    ok: z.literal(false),
+    skipped_reason: z.string().min(1).max(64),
+  }),
+]);
 
 export function fileDecideBody(
   request: FileDecideRequest,

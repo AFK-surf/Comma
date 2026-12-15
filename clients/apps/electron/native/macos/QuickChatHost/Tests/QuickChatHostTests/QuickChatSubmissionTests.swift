@@ -8,6 +8,7 @@ import Testing
 private final class PendingSpeech: TranscriptSource {
     var onText: ((String) -> Void)?
     var onLevel: ((CGFloat) -> Void)?
+    var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
     let text = "The local words"
     let draft = ""

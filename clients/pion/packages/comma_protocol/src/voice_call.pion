@@ -28,6 +28,31 @@ pub let VOICE_MAX_TEXT : Int = 1000
 
 pub let VOICE_MAX_TOKEN : Int = 4096
 
+// A request's text (`call.command`), in UTF-8 bytes; requests held until the call is a Router call.
+pub let VOICE_MAX_COMMAND_BYTES : Int = 4096
+
+pub let VOICE_MAX_WAITING_COMMANDS : Int = 8
+pub let VOICE_MAX_FILES : Int = 8
+pub let VOICE_MAX_FILE_PATH : Int = 4096
+pub let VOICE_MAX_FILE_LABEL : Int = 160
+
+///|
+/// `s` is 1..`max` of `[A-Za-z0-9._:-]`: a `device_id` (128) or a `client_request_id` (64), as Salix accepts them.
+pub fn voice_id_ok(s : String, max : Int) -> Bool {
+  if s.length() == 0 || s.length() > max {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) ||
+      c == 0x2E || c == 0x5F || c == 0x3A || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
 ///|
 /// Formats Unix epoch milliseconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`), matching `new Date(ms).toISOString()`.
 pub fn format_utc_iso_ms(ms : Int64) -> String {
@@ -87,21 +112,17 @@ pub fn voice_call_audio_stats_zero() -> VoiceCallAudioStats {
   VoiceCallAudioStats::{ underruns: 0, buffer_ms: 0, jitter_ms: 0 }
 }
 
-pub fn encode_voice_start(audio_format : String, client : String) -> String {
-  encode(jobj([
-    ("type", jstr("session.start")),
-    ("audio_format", jstr(audio_format)),
-    ("client", jstr(client)),
-  ]))
+pub fn encode_voice_start(audio_format : String, client : String, local_device_id~ : String = "", text_only~ : Bool = false) -> String {
+  let pairs = [("type", jstr("session.start")), ("audio_format", jstr(audio_format)), ("client", jstr(client))]
+  if text_only { pairs.push(("text_only", json::Json::Bool(true))) }
+  if voice_id_ok(local_device_id, 128) { pairs.push(("local_device_id", jstr(local_device_id))) }
+  encode(jobj(pairs))
 }
 
-pub fn encode_voice_resume(resume_token : String, audio_format : String, client : String) -> String {
-  encode(jobj([
-    ("type", jstr("session.resume")),
-    ("resume_token", jstr(resume_token)),
-    ("audio_format", jstr(audio_format)),
-    ("client", jstr(client)),
-  ]))
+pub fn encode_voice_resume(resume_token : String, audio_format : String, client : String, local_device_id~ : String = "") -> String {
+  let pairs = [("type", jstr("session.resume")), ("resume_token", jstr(resume_token)), ("audio_format", jstr(audio_format)), ("client", jstr(client))]
+  if voice_id_ok(local_device_id, 128) { pairs.push(("local_device_id", jstr(local_device_id))) }
+  encode(jobj(pairs))
 }
 
 pub fn encode_voice_end() -> String {
@@ -113,6 +134,39 @@ pub fn encode_voice_output_played(name : String) -> String {
     ("type", jstr("output.played")),
     ("name", jstr(name)),
   ]))
+}
+
+///|
+/// `call.mode {mode, device_id?}`: asks Salix to take the call in `mode` ("voice" | "cua").
+pub fn encode_voice_mode(mode : String, device_id : Option[String]) -> String {
+  let pairs = [("type", jstr("call.mode")), ("mode", jstr(mode))]
+  match device_id {
+    Some(d) => pairs.push(("device_id", jstr(d)))
+    None => ()
+  }
+  encode(jobj(pairs))
+}
+
+///|
+/// `call.task_cancelled {delegation_id, task_id}`: the delegation's Task was cancelled here, so Salix ends it and frees
+/// its place.
+pub fn encode_voice_task_cancelled(delegation_id : String, task_id : String) -> String {
+  encode(jobj([("type", jstr("call.task_cancelled")), ("delegation_id", jstr(delegation_id)), ("task_id", jstr(task_id))]))
+}
+
+///|
+/// `call.command {text, device_id?, client_request_id?}`: a typed request for the Router, with no speech.
+pub fn encode_voice_command(text : String, device_id : Option[String], request_id : Option[String]) -> String {
+  let pairs = [("type", jstr("call.command")), ("text", jstr(text))]
+  match device_id {
+    Some(d) => pairs.push(("device_id", jstr(d)))
+    None => ()
+  }
+  match request_id {
+    Some(r) => pairs.push(("client_request_id", jstr(r)))
+    None => ()
+  }
+  encode(jobj(pairs))
 }
 
 pub fn encode_voice_client_metrics(s : VoiceCallAudioStats) -> String {
@@ -134,15 +188,28 @@ pub struct VoiceDelegationUpdate {
   pub summary : Option[String]
   pub task_id : Option[String]
   pub task_title : Option[String]
+  // The `client_request_id` of the `call.command` that made it, as Salix echoes it; None for spoken requests.
+  pub request_id : Option[String]
+}
+
+#derive(Eq)
+pub struct VoiceFile {
+  pub id : String
+  pub device_id : String
+  pub path : String
+  pub label : Option[String]
 }
 
 #derive(Eq)
 pub enum VoiceServerFrame {
-  // resume_token, agent_name, router_call, resumed
-  SessionStarted(Option[String], Option[String], Option[Bool], Bool)
+  // resume_token, agent_name, router_call, resumed, call_id
+  SessionStarted(Option[String], Option[String], Option[Bool], Bool, Option[String])
   // agent_name, router_call
   CallIdentity(Option[String], Option[Bool])
   CallState(String)
+  // mode ("voice" | "cua"), device_id (only for "cua")
+  CallMode(String, Option[String])
+  CallFile(VoiceFile)
   DelegationUpdated(VoiceDelegationUpdate)
   // role ("caller" | "agent"), text, final
   Transcript(String, String, Bool)
@@ -210,6 +277,14 @@ pub fn voice_tail_str(s : String, max_chars : Int) -> String {
   s.slice(starts[starts.length() - max_chars], n)
 }
 
+fn voice_path_has_ctl(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0 || c == 10 || c == 13 { return true }
+  }
+  false
+}
+
 fn opt_non_empty(v : json::Json, key : String, max_chars : Int) -> Option[String] {
   match v.get_str(key) {
     Some(s) => if s.length() > 0 { Some(voice_bound_str(s, max_chars)) } else { None }
@@ -238,7 +313,8 @@ pub fn decode_voice_server_frame(text : String) -> Option[VoiceServerFrame] {
       let agent_name = opt_non_empty(v, "agent_name", VOICE_MAX_STRING)
       let router_call = v.get_bool("router_call")
       let resumed = v.get_bool("resumed").unwrap_or(false)
-      Some(VoiceServerFrame::SessionStarted(token, agent_name, router_call, resumed))
+      let call_id = opt_non_empty(v, "call_id", VOICE_MAX_STRING)
+      Some(VoiceServerFrame::SessionStarted(token, agent_name, router_call, resumed, call_id))
     }
     "call.identity" => {
       let agent_name = opt_non_empty(v, "agent_name", VOICE_MAX_STRING)
@@ -251,6 +327,23 @@ pub fn decode_voice_server_frame(text : String) -> Option[VoiceServerFrame] {
         _ => return None
       }
       Some(VoiceServerFrame::CallState(st))
+    }
+    "call.mode" => {
+      let mode = match v.get_str("mode") {
+        Some("voice") | Some("cua") => v.get_str("mode").unwrap_or("")
+        _ => return None
+      }
+      let device = if mode == "cua" { opt_non_empty(v, "device_id", VOICE_MAX_STRING) } else { None }
+      Some(VoiceServerFrame::CallMode(mode, device))
+    }
+    "call.file" => {
+      let id = match v.get_str("id") { Some(s) if s.length() > 0 && s.length() <= 64 => s; _ => return None }
+      let dev = match v.get_str("device_id") { Some(s) if voice_id_ok(s, 128) => s; _ => return None }
+      let path = match v.get_str("path") {
+        Some(s) if s.length() > 0 && s.length() <= VOICE_MAX_FILE_PATH && (s.starts_with("/") || s.starts_with("~/")) && !voice_path_has_ctl(s) => s
+        _ => return None
+      }
+      Some(VoiceServerFrame::CallFile(VoiceFile::{ id, device_id: dev, path, label: opt_non_empty(v, "label", VOICE_MAX_FILE_LABEL) }))
     }
     "delegation.updated" => {
       let id = match opt_non_empty(v, "delegation_id", VOICE_MAX_STRING) {
@@ -267,6 +360,10 @@ pub fn decode_voice_server_frame(text : String) -> Option[VoiceServerFrame] {
         summary: opt_non_empty(v, "summary", VOICE_MAX_TEXT),
         task_id: opt_non_empty(v, "task_id", VOICE_MAX_STRING),
         task_title: opt_non_empty(v, "task_title", VOICE_MAX_STRING),
+        request_id: match v.get_str("client_request_id") {
+          Some(r) => if voice_id_ok(r, 64) { Some(r) } else { None }
+          None => None
+        },
       }))
     }
     "transcript" => {
@@ -492,8 +589,8 @@ test "voice_call protocol codecs and caption_text" {
     "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":8,\"buffer_ms\":120}",
   )
   vc_eq(
-    decode_voice_server_frame("{\"type\":\"session.started\",\"resume_token\":\"rt_1\",\"agent_name\":\"Comma\",\"router_call\":true,\"resumed\":true}"),
-    Some(VoiceServerFrame::SessionStarted(Some("rt_1"), Some("Comma"), Some(true), true)),
+    decode_voice_server_frame("{\"type\":\"session.started\",\"resume_token\":\"rt_1\",\"agent_name\":\"Comma\",\"router_call\":true,\"resumed\":true,\"call_id\":\"vc_1\"}"),
+    Some(VoiceServerFrame::SessionStarted(Some("rt_1"), Some("Comma"), Some(true), true, Some("vc_1"))),
   )
   vc_eq(
     decode_voice_server_frame("{\"type\":\"transcript\",\"role\":\"agent\",\"text\":\"hi\"}"),
@@ -507,8 +604,30 @@ test "voice_call protocol codecs and caption_text" {
       summary: Some("Checking"),
       task_id: Some("t1"),
       task_title: Some("Flights"),
+      request_id: None,
     })),
   )
+  // `client_request_id` echoes a typed request; one Salix would not accept is not one.
+  match decode_voice_server_frame("{\"type\":\"delegation.updated\",\"delegation_id\":\"d2\",\"status\":\"started\",\"client_request_id\":\"qc.1:a-b_c\"}") {
+    Some(VoiceServerFrame::DelegationUpdated(d)) => vc_eq(d.request_id, Some("qc.1:a-b_c"))
+    _ => vc_ok(false)
+  }
+  match decode_voice_server_frame("{\"type\":\"delegation.updated\",\"delegation_id\":\"d3\",\"status\":\"started\",\"client_request_id\":\"bad id\"}") {
+    Some(VoiceServerFrame::DelegationUpdated(d)) => vc_eq(d.request_id, None)
+    _ => vc_ok(false)
+  }
+  vc_eq(
+    decode_voice_server_frame("{\"type\":\"call.mode\",\"mode\":\"cua\",\"device_id\":\"dev_1\"}"),
+    Some(VoiceServerFrame::CallMode("cua", Some("dev_1"))),
+  )
+  vc_eq(decode_voice_server_frame("{\"type\":\"call.mode\",\"mode\":\"phone\"}"), None)
+  vc_eq(encode_voice_mode("cua", Some("dev_1")), "{\"type\":\"call.mode\",\"mode\":\"cua\",\"device_id\":\"dev_1\"}")
+  vc_eq(
+    encode_voice_command("open mail", None, Some("r1")),
+    "{\"type\":\"call.command\",\"text\":\"open mail\",\"client_request_id\":\"r1\"}",
+  )
+  vc_ok(voice_id_ok("A.b_c:d-9", 64))
+  vc_ok(!voice_id_ok("", 64) && !voice_id_ok("a/b", 64) && !voice_id_ok("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 64))
   vc_eq(
     decode_voice_server_frame("{\"type\":\"output.mark\",\"name\":\"m1\"}"),
     Some(VoiceServerFrame::OutputMark("m1")),

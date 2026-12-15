@@ -13,7 +13,8 @@ open Data Provider Messages
 set_option maxHeartbeats 4000000
 
 theorem TurnRole.anthropic_leading {m : Term} (role : TurnRole m) :
-    member (openaiRole m) ["system", "summary", "runtime"] = false := by
+    systemMessage m = false := by
+  unfold systemMessage
   rcases role with h | h <;> rw [h] <;> simp (config := {decide := true}) [text_beq_text]
 
 theorem Answered.drop_takeWhile {p : Term → Bool} {L : List Term} (h : Answered L) :
@@ -32,43 +33,32 @@ theorem anthropicParts_append {H E : List Term} {model v₀ v₁ : Term} {j₀ j
     ∃ sys ms₀ ms₁ t₀ t₁, v₀ = .tuple [sys, list ms₀, t₀] ∧ v₁ = .tuple [sys, list ms₁, t₁] ∧ ms₀ <+: ms₁ := by
   unfold anthropicParts at h₀ h₁
   simp only [Session.bind_ok_iff] at h₀ h₁
-  obtain ⟨s₀, ja, hs₀, t₀, jb, ht₀, h₀⟩ := h₀
-  obtain ⟨s₁, ja', hs₁, t₁, jb', ht₁, h₁⟩ := h₁
+  obtain ⟨s₀, ja, hs₀, sys₀, jb, hsys₀, tss₀, jc, htss₀, h₀⟩ := h₀
+  obtain ⟨s₁, ja', hs₁, sys₁, jb', hsys₁, tss₁, jc', htss₁, h₁⟩ := h₁
   obtain ⟨vH, T, jH, hsynH, rfl, ⟨m, mvH, role⟩, -, -⟩ :=
-    syntheticRuntime_append turn (matched_closed true matched) hs₁
+    syntheticRuntime_append turn (matched_closed true matched (sys := true)) hs₁
   have := (syntheticRuntime.stateless H true true).same hs₀ hsynH
   subst this
-  have leadStop : ∃ x ∈ s₀, (fun m => member (openaiRole m) ["system", "summary", "runtime"]) x = false :=
+  have leadStop : ∃ x ∈ s₀, systemMessage x = false :=
     ⟨m, mvH, role.anthropic_leading⟩
-  rw [takeWhile_append_of_false leadStop] at ht₁ h₁
-  have texts := (Stateless.mapM (fun _ => by stateless) _).same ht₀ ht₁
-  subst texts
-  rw [drop_append_of_le (takeWhile_length_le _ _)] at h₁
+  rw [takeWhile_append_of_false leadStop] at hsys₁ htss₁
+  have esys := (anthropicSystem.stateless _).same hsys₀ hsys₁
+  subst esys
+  rw [drop_append_of_le (takeWhile_length_le _ _)] at htss₁
   -- The tags of the history leave no tool use pending.
   have tagsClosed : ∀ {tss j k}, List.mapM (fun x => anthropicMessage x model)
-      (s₀.drop (s₀.takeWhile (fun m => member (openaiRole m) ["system", "summary", "runtime"])).length) j
+      (s₀.drop (s₀.takeWhile systemMessage).length) j
         = .ok (tss, k) → ∀ c ∈ tss.flatten.foldl anthPendingStep [], c = nil := by
     intro tss j k htags
     exact anthPending_closed _ (anthropic_tags_answered
       (syntheticRuntime_matched turn matched hsynH).answeredEq.drop_takeWhile htags)
-  split at h₀ <;> split at h₁ <;> (try contradiction)
-  all_goals
-    obtain ⟨sys₀, _, hsys₀, h₀⟩ := Session.bind_ok_iff.mp h₀
-    obtain ⟨sys₁, _, hsys₁, h₁⟩ := Session.bind_ok_iff.mp h₁
-    obtain ⟨tss₀, _, htss₀, h₀⟩ := Session.bind_ok_iff.mp h₀
-    obtain ⟨tss₁, _, htss₁, h₁⟩ := Session.bind_ok_iff.mp h₁
-    obtain ⟨tH, tT, _, htH, -, rfl⟩ := mapM_append_ok htss₁
-    have := (Stateless.mapM (fun _ => by stateless) _).same htss₀ htH
-    subst this
-    obtain ⟨zs, hzs⟩ := adjacentAnthropic_append tss₀.flatten tT.flatten (tagsClosed htss₀)
-    simp only [Session.pure_ok_iff, Prod.mk.injEq] at h₀ h₁
-    rw [h₀.1, h₁.1, List.flatten_append, hzs]
-  · simp only [Session.pure_ok_iff, Prod.mk.injEq] at hsys₀ hsys₁
-    rw [hsys₀.1, hsys₁.1]
-    exact ⟨_, _, _, _, _, rfl, rfl, ⟨zs.map Prod.snd, by simp⟩⟩
-  · have := (Provider.join.stateless _ _).same hsys₀ hsys₁
-    subst this
-    exact ⟨_, _, _, _, _, rfl, rfl, ⟨zs.map Prod.snd, by simp⟩⟩
+  obtain ⟨tH, tT, _, htH, -, rfl⟩ := mapM_append_ok htss₁
+  have := (Stateless.mapM (fun _ => by stateless) _).same htss₀ htH
+  subst this
+  obtain ⟨zs, hzs⟩ := adjacentAnthropic_append tss₀.flatten tT.flatten (tagsClosed htss₀)
+  simp only [Session.pure_ok_iff, Prod.mk.injEq] at h₀ h₁
+  rw [h₀.1, h₁.1, List.flatten_append, hzs]
+  exact ⟨_, _, _, _, _, rfl, rfl, ⟨zs.map Prod.snd, by simp⟩⟩
 
 /-- The Anthropic body before its streaming or effort setting. -/
 def anthropicBase (cfg msgs sys specs : Term) : Term :=

@@ -362,10 +362,7 @@ defmodule SalixAgent.ExternalToolCallTest do
     assert activity.() == nil
   end
 
-  # A CMFT Session stages every input `no_wake` only because the cloud loop
-  # never runs it. A call that answers a finished meeting is the meeting's own
-  # turn, so the meeting still restricts it: it is no passive context.
-  test "a call that answers a finished meeting stays restricted by the meeting",
+  test "a call in a turn with a finished meeting origin can create a schedule",
        %{agent_id: agent_id} do
     source = "meeting-activation:mtg_cmft"
 
@@ -389,8 +386,9 @@ defmodule SalixAgent.ExternalToolCallTest do
                requester_source_message_ids: []
              )
 
-    assert inspect(result) =~ "schedule.create source provenance rejected"
-    assert {:ok, []} = SalixCluster.Schedules.list_by_agents([agent_id])
+    assert result.error == false
+    assert {:ok, [sched]} = SalixCluster.Schedules.list_by_agents([agent_id])
+    assert sched["prompt"] == "send elsewhere"
   end
 
   test "a direct capability call has its direct-poll record before the request a callback completes",

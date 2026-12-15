@@ -29,7 +29,7 @@ public struct RemoteWindowInput {
 
     /// The window takes the keys and the next press. Blocks for about 170 ms.
     public func focus(at point: CGPoint) {
-        try? dispatcher.primeClick(at: local(point))
+        _ = try? dispatcher.primeClick(at: local(point))
     }
 
     public func mouseEvent(_ type: CGEventType, at point: CGPoint, button: Int, clicks: Int) -> CGEvent? {

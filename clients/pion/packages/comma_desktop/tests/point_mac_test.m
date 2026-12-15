@@ -600,7 +600,7 @@ static void checkSubtreeAndPointOcclusion(void) {
   {
     long long rlen = 0;
     unlocked = NO;
-    char *rLocked = comma_point_read_region(8, 20, 30, 100, 100, &rlen);
+    char *rLocked = comma_point_read_region(8, 0, 20, 30, 100, 100, &rlen);
     assert(rLocked && strstr(rLocked, "\"abortReason\":\"locked\"") != NULL);
     comma_point_free(rLocked);
     unlocked = YES;

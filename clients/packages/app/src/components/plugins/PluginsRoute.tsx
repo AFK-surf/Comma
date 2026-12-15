@@ -392,7 +392,9 @@ export function PluginsRoute() {
               plugin={selectedPlugin}
               reauthorizingConnectionId={reauthorizingConnectionId}
             />
-            {selectedPlugin.id === "feishu" || selectedPlugin.id === "lark" ? (
+            {selectedPlugin.id === "feishu" ||
+            selectedPlugin.id === "lark" ||
+            selectedPlugin.id === "slack" ? (
               <PersonalImSettingsSection
                 groupId={groupId}
                 provider={selectedPlugin.id}

@@ -89,6 +89,12 @@ test "quick chat core: prepareMessage holds in open Home, sendMessage ensures Ho
   h.advance(1000L)
   debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/c_home_1/messages", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_1\",\"messages\":[]}"), "retry accepted")
   debug_assert(h.core.quick_chat_send_status("qc_req_000000000001") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_1")), "accepted message recorded")
+  // (P-105 #7410: the message the send became, read by the Notch after the send's status is consumed, till sign-out)
+  h.core.forget_quick_chat_send("qc_req_000000000001")
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000001") is None, "status consumed")
+  debug_assert(h.core.quick_chat_message_id("qc_req_000000000001") == Some("m_qc_1"), "message id kept")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.quick_chat_message_id("qc_req_000000000001") is None, "gone with the account")
 }
 
 test "quick chat core: explicit non-active workspace ensures Home without switching main workspace; failPreparation & too_long" {

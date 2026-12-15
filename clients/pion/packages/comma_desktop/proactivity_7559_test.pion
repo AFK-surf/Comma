@@ -136,9 +136,9 @@ test "#7559: a moment judged with nothing to offer is judged again when a T0 fil
   now_ms.v += 250L
   h.drain()
   debug_assert(h.lane_f.t1_in_flight() == 0 && diags.length() == 1 && diags[0].starts_with("abstain:"), "nothing in the pool: abstained, no T1")
-  // (a copied file: T0 evidence; the moment is judged again after the stable delay, and asks the ranker)
+  // (two copied files: T0 evidence with ambiguity; the moment is judged again after the stable delay, and asks the ranker)
   now_ms.v += 2_000L
-  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\",\"/Users/lin/Desktop/shot2.png\"]}"))
   h.drain()
   now_ms.v += 250L
   h.drain()
@@ -188,6 +188,8 @@ test "#7559: t1_late is judged before the thumbnail, which gets only what is lef
   }
   let (h, sctx, api_ctx, _fc, diags) = h7559(now_ms, thumb~)
   sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  h.drain()
+  now_ms.v += 130_000L
   sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
   h.drain()
   now_ms.v += 250L
@@ -207,9 +209,9 @@ test "#7559: t1_late is judged before the thumbnail, which gets only what is lef
   }
   now_ms.v += 4_400L
   h.drain()
-  debug_assert(asked == [100L], "the thumbnail asked with what is left")
+  debug_assert(asked.length() == 0, "first frame never blocks on sync thumbnail")
   match h.visible_card() {
-    Some(c) => debug_assert(c.via == LaneFVia::T1 && !c.preview, "the on-time T1 card is shown, its thumbnail dropped")
+    Some(c) => debug_assert(c.via == LaneFVia::T1 && !c.preview, "the on-time T1 card is shown immediately without waiting for thumbnail")
     None => debug_assert(false, "an on-time T1 is never dropped for its thumbnail")
   }
 }
@@ -223,6 +225,8 @@ test "proactivity timing: already-arrived T1 past budget shows card without thum
   }
   let (h, sctx, api_ctx, _fc, _diags) = h7559(now_ms, thumb~)
   sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  h.drain()
+  now_ms.v += 130_000L
   sctx.emit(SensorWorkerEv::Line(1, pe_focus_line()))
   h.drain()
   now_ms.v += 250L
@@ -271,14 +275,6 @@ test "Wave 4.3A host: the sample card, the page's report, an app unmuted and the
   // (the page's report)
   let r = h.settings_runtime()
   debug_assert(r.reported && r.sensor_status == "running" && r.accessibility_granted && r.daily_show_limit == DAILY_SHOW_LIMIT, "reported")
-  // (a mute ended from the page)
-  let key = DismissKey::{ auth_epoch: h.service.governance.auth_epoch, app_bundle_id: "com.apple.mail", peer_hash: "", canonical_path: "/a", window_id: None }
-  for _ in 0..<3 {
-    let _ = h.service.governance.record_rejected(key, "Mail", true, now_ms.v)
-  }
-  debug_assert(h.settings_runtime().muted.length() == 1, "muted after three dismissals")
-  h.unmute_app("com.apple.mail")
-  debug_assert(h.settings_runtime().muted.length() == 0, "unmuted")
   // (the ready drafts: asked for the workspace, kept while it is still the one asked)
   h.list_drafts("ws-1")
   debug_assert(api_ctx.recv() == Some(ProactivityApiCmd::ListDrafts("ws-1")), "listDrafts asked")

@@ -376,7 +376,7 @@ fn ls_client_settings(c : json::Json) -> Bool {
   let allowed = [
     "appShortcutOverrides", "appearance", "localePreference", "defaultHomeView", "sessionHistoryEnabled",
     "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled",
-    "personalMeetingBotEnabled", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
+    "personalMeetingBotEnabled", "quickControlComputerEnabled", "computerMesh", "meetingStartRecording", "meetingHideRecorder", "meetingSmartSummary",
     "requestSound", "slashNewTaskRemember", "openCommaShortcut", "pointToAskShortcut", "quickChatShortcut", "sidebarNavOrder",
     "onboardingCompletedUserIds", "routerProfileNoticeSeen", "usageAnalyticsEnabled", "proactivity",
   ]
@@ -399,7 +399,7 @@ fn ls_client_settings(c : json::Json) -> Bool {
     }
     _ => return false
   }
-  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "routerProfileNoticeSeen", "usageAnalyticsEnabled"] {
+  for k in ["sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "voiceLabsEnabled", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "meetingHideRecorder", "meetingSmartSummary", "requestSound", "slashNewTaskRemember", "routerProfileNoticeSeen", "usageAnalyticsEnabled"] {
     if !ls_bool(c.get(k)) {
       return false
     }
@@ -746,7 +746,7 @@ pub fn legacy_settings(text : String) -> LegacySettings {
       // (usage analytics said always for a file the old app read (`.default(true)` where it has none): the analytics'
       // consent reads a done import without it as a file not to rely on)
       prefs.push(("usageAnalyticsEnabled", match c.get("usageAnalyticsEnabled") { Some(json::Json::Bool(false)) => "false"; _ => "true" }))
-      for k in ["requestSound", "meetingHideRecorder", "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "peopleEnabled", "personalMeetingBotEnabled", "slashNewTaskRemember"] {
+      for k in ["requestSound", "meetingHideRecorder", "meetingSmartSummary", "sessionHistoryEnabled", "computerUseScreenEnabled", "condensedWorkspaceSettingsVisible", "peopleEnabled", "personalMeetingBotEnabled", "quickControlComputerEnabled", "slashNewTaskRemember"] {
         put_bool(c.get(k), k)
       }
       // (the rail's order (SidebarChrome `sidebarNavOrder`, ids of `defaultHomeView`'s set) as this app keeps it

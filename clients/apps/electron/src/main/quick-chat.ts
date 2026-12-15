@@ -26,7 +26,7 @@ import {
   type SessionLifecycleSnapshot,
   type SessionProductLease,
 } from "@comma/session-contract";
-import type { HostCommand } from "../quick-chat-host/messages";
+import type { HostCommand, QuickCuaCommand } from "../quick-chat-host/messages";
 import { joinSpoken } from "../quick-chat-host/spoken";
 import { realMainClock, type MainClock } from "./clock";
 import { readMainLocale, type MainLocaleSource } from "./main-locale";
@@ -37,6 +37,33 @@ import { labeled, mainWorkspaceLabel, workspaceIn } from "./workspace-label";
 export interface QuickChatNotch extends MainNotchTasks {
   close(): unknown;
   onEvent(listener: (event: NotchHostEvent) => void): () => void;
+}
+
+/** Quick CUA (quick-cua.ts): what the helper says in its Computer mode. */
+export interface QuickChatCua {
+  /** Hangs up any active non-text-only voice call before Quick CUA takes the microphone. */
+  preemptVoiceCall?(): void;
+  /** The overlay listens (`epoch`) in `workspace`: it shows that workspace's run, and the call is dialled ahead. */
+  listen(epoch: number, workspace: string | undefined): void;
+  /** The workspace in focus. */
+  workspace(): string | undefined;
+  /** What was said, for the Router in `workspace` (where the listening began), with optional frontmost app name. */
+  submit(
+    requestId: string,
+    text: string,
+    workspace: string | undefined,
+    activeApp?: string
+  ): unknown;
+  /** The stop button or Esc: the run of `workspace` stops; another workspace's goes on. */
+  stop(workspace?: string): Promise<void>;
+  /** A step's bubble was clicked: its Task opens. */
+  openTask(taskId: string): unknown;
+  /** Quick CUA closed, or its helper went away. */
+  dismiss(): void;
+  /** The session changed, or Quick Chat stopped: nothing of the last session goes. */
+  sessionEnded(): void;
+  /** Quick CUA was turned off: as `sessionEnded`, and the call it made is hung up now. */
+  shutDown(): void;
 }
 
 type SpawnQuickChatHost = (
@@ -102,6 +129,10 @@ export interface QuickChatServiceOptions {
   selectWorkspace(workspace: string): Promise<unknown>;
   /** Shows the main window at an app route. */
   openRoute(route: string): void;
+  /** Quick CUA, on macOS: its requests, stop and close. Absent, the helper is never asked for it. */
+  cua?: QuickChatCua | undefined;
+  /** The person's setting (`quickControlComputerEnabled`): off, Quick CUA neither starts nor takes requests. */
+  cuaEnabled?: boolean | undefined;
   /** Whether `listen` can start Quick Chat: its helper is running and ready. */
   onAvailableChanged?: ((available: boolean) => void) | undefined;
   /** The person's setting (`quickChatEnabled`); off, no helper runs. Default on. */
@@ -278,6 +309,14 @@ export class QuickChatService {
   readonly #selectWorkspace: QuickChatServiceOptions["selectWorkspace"];
   readonly #openRoute: QuickChatServiceOptions["openRoute"];
   readonly #onAvailableChanged: QuickChatServiceOptions["onAvailableChanged"];
+  readonly #cua: QuickChatCua | undefined;
+  #cuaEnabled: boolean;
+  /**
+   * Quick CUA's listening while its overlay is open: its number (each new listening has the next) and the workspace in
+   * focus when it began. Only its requests go, and only there; a change of focus ends it.
+   */
+  #cuaListening: { epoch: number; workspace: string | undefined } | undefined;
+  #cuaListenings = 0;
   #available = false;
   readonly #clock: MainClock;
   readonly #supported: boolean;
@@ -317,6 +356,8 @@ export class QuickChatService {
     selectWorkspace,
     openRoute,
     onAvailableChanged,
+    cua,
+    cuaEnabled = false,
     enabled = true,
     shortcut = null,
     clock = realMainClock,
@@ -346,6 +387,8 @@ export class QuickChatService {
     this.#spawnHost = spawnHost;
     this.#appUserModelId = appUserModelId;
     this.#platform = platform;
+    this.#cua = platform === "darwin" ? cua : undefined;
+    this.#cuaEnabled = cuaEnabled;
     this.#supported =
       (platform === "darwin"
         ? Number.parseInt(osRelease().split(".")[0] ?? "", 10) >= MINIMUM_DARWIN_MAJOR
@@ -414,8 +457,68 @@ export class QuickChatService {
   listen() {
     const host = this.#host;
     if (this.#closed || !host?.ready) return false;
+    // The helper closes Quick CUA's overlay for Quick Chat: its listening ends here at once.
+    this.#endCuaListening();
     this.#write(host, { type: "listen" });
     return true;
+  }
+
+  /** Quick CUA's menu-bar row or shortcut: the helper listens for work on this Mac. False where it cannot. */
+  listenCua() {
+    const host = this.#host;
+    if (this.#closed || !this.#cua || !this.#cuaEnabled || !host?.ready) return false;
+    // Every listening has a number of its own: what an earlier one says late is never this one's.
+    const listening = {
+      epoch: ++this.#cuaListenings,
+      workspace: this.#cua.workspace(),
+    };
+    this.#cuaListening = listening;
+    this.#cua.preemptVoiceCall?.();
+    this.#write(host, { type: "listenCua", epoch: listening.epoch });
+    this.#cua.listen(listening.epoch, listening.workspace);
+    return true;
+  }
+
+  /** The workspace in focus changed: Quick CUA's listening in another one ends, and nothing more of it goes. */
+  workspaceChanged() {
+    const listening = this.#cuaListening;
+    if (!listening || listening.workspace === this.#cua?.workspace()) return;
+    this.#endCuaListening();
+    if (this.#host?.ready) this.#write(this.#host, { type: "cuaClose" });
+  }
+
+  /** Quick CUA's listening ends: its overlay shows nothing more, and nothing more of it goes. */
+  #endCuaListening() {
+    if (!this.#cuaListening) return;
+    this.#cuaListening = undefined;
+    this.#cua?.dismiss();
+  }
+
+  /** Whether `listenCua` can start Quick CUA: Quick Chat runs, on macOS. */
+  get cuaAvailable() {
+    return Boolean(this.#cua && this.#cuaEnabled && this.#host?.ready);
+  }
+
+  /**
+   * The person's setting (`quickControlComputerEnabled`). Turned off, the overlay closes and Quick CUA ends what it has
+   * and hangs up the call it made; a call the person made is left alone.
+   */
+  setCuaEnabled(enabled: boolean) {
+    if (this.#closed || enabled === this.#cuaEnabled) return;
+    this.#cuaEnabled = enabled;
+    if (enabled || !this.#cua) return;
+    this.#cuaListening = undefined;
+    if (this.#host?.ready) this.#write(this.#host, { type: "cuaClose" });
+    this.#cua.shutDown();
+  }
+
+  /** What Quick CUA tells the helper: a request's answer, the run, or closing the overlay. */
+  tellCua(command: QuickCuaCommand) {
+    const host = this.#host;
+    if (this.#closed || !this.#cua) return;
+    if (command.type === "cuaClose") this.#cuaListening = undefined;
+    if (!host?.ready) return;
+    this.#write(host, command);
   }
 
   /** Main's language changed: the helper and delivery rows follow. */
@@ -456,6 +559,8 @@ export class QuickChatService {
   /** Stops the helper and the list, and takes Main's Tasks out of the Notch. */
   #end() {
     this.#epoch += 1;
+    this.#cuaListening = undefined;
+    this.#cua?.sessionEnded();
     this.#cancelRestart?.();
     this.#cancelRestart = undefined;
     this.#stopHost();
@@ -529,6 +634,8 @@ export class QuickChatService {
   #lost(host: QuickChatHostGeneration) {
     this.#host = undefined;
     this.#followAvailability();
+    this.#cuaListening = undefined;
+    this.#cua?.dismiss();
     for (const [id, task] of this.#tasks) {
       if (task.preparing?.host === host) {
         this.#failPreparing(
@@ -622,6 +729,78 @@ export class QuickChatService {
       this.#giveDictationTicket(host, event.requestId);
       return;
     }
+    if (
+      this.#cua &&
+      event.type === "cuaSubmit" &&
+      typeof event.requestId === "string"
+    ) {
+      const text = typeof event.text === "string" ? event.text.trim() : "";
+      if (!REQUEST_ID.test(event.requestId) || !text || !this.#cuaEnabled) {
+        this.#answer(
+          host,
+          event.requestId,
+          false,
+          "Quick CUA sent an empty or invalid request."
+        );
+        return;
+      }
+      // Said in an earlier listening, or the focus left its workspace since: it goes nowhere.
+      const listening = this.#cuaListening;
+      if (
+        !listening ||
+        event.epoch !== listening.epoch ||
+        listening.workspace !== this.#cua.workspace()
+      ) {
+        const locale = { locale: readMainLocale(this.#locale) };
+        this.#answer(
+          host,
+          event.requestId,
+          false,
+          messages.quick_control_computer_moved({}, locale)
+        );
+        return;
+      }
+      // A listening with no workspace takes nothing: nothing of it could be stopped.
+      if (!listening.workspace) {
+        const locale = { locale: readMainLocale(this.#locale) };
+        this.#answer(
+          host,
+          event.requestId,
+          false,
+          messages.quick_control_computer_unavailable({}, locale)
+        );
+        return;
+      }
+      const activeApp =
+        typeof event.activeApp === "string" && event.activeApp.trim()
+          ? event.activeApp.trim()
+          : undefined;
+      if (activeApp) {
+        void this.#cua.submit(event.requestId, text, listening.workspace, activeApp);
+      } else {
+        void this.#cua.submit(event.requestId, text, listening.workspace);
+      }
+      return;
+    }
+    if (this.#cua && event.type === "cuaStop") {
+      // Only the open listening stops, and only its workspace's run: an earlier one's stop arriving late does nothing.
+      const listening = this.#cuaListening;
+      if (!listening || event.epoch !== listening.epoch || !listening.workspace) return;
+      void this.#cua.stop(listening.workspace);
+      return;
+    }
+    if (this.#cua && event.type === "cuaOpenTask" && typeof event.taskId === "string") {
+      if (event.taskId && event.taskId.length <= 256)
+        void this.#cua.openTask(event.taskId);
+      return;
+    }
+    if (this.#cua && event.type === "cuaDismiss") {
+      // An earlier listening closing late leaves the open one alone.
+      if (event.epoch !== this.#cuaListening?.epoch) return;
+      this.#cuaListening = undefined;
+      this.#cua.dismiss();
+      return;
+    }
     log.warn(`QuickChatHost sent an unknown event: ${String(event.type)}`);
   }
 
@@ -653,6 +832,17 @@ export class QuickChatService {
           ? messages.quick_chat_send_failed_windows({}, locale)
           : messages.quick_chat_send_failed({}, locale),
         speechUnavailable: messages.quick_chat_speech_unavailable({}, locale),
+        ...(this.#cua
+          ? {
+              cua: {
+                label: messages.quick_control_computer_label({}, locale),
+                listening: messages.quick_chat_listening({}, locale),
+                stop: messages.quick_control_computer_stop({}, locale),
+                stopped: messages.quick_control_computer_stopped({}, locale),
+                working: messages.quick_control_computer_working({}, locale),
+              },
+            }
+          : {}),
       },
       tap: "tap" in shortcut ? shortcut.tap : null,
       type: "configure",

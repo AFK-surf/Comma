@@ -541,13 +541,31 @@ defmodule SalixAgent.Tools.HttpRequest do
           |> to_string()
           |> String.trim()
 
-        if provider in ~w(feishu lark) and alias_name == "#{provider}-member" and
-             SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
-               provider,
-               http_method,
-               uri.path
-             ) do
-          raise "#{@tool}: #{provider}-member credential cannot call #{http_method} #{uri.path}; use personal_im.send_message instead"
+        cond do
+          provider in ~w(feishu lark) and alias_name == "#{provider}-member" and
+              SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
+                provider,
+                http_method,
+                uri.path
+              ) ->
+            raise "#{@tool}: #{provider}-member credential cannot call #{http_method} #{uri.path}; use personal_im.send_message instead"
+
+          provider == "slack" and
+              String.downcase(String.trim(uri.host || "")) == "files.slack.com" ->
+            unless http_method in ["GET", "HEAD"] do
+              raise "#{@tool}: slack credential on files.slack.com only allows GET or HEAD"
+            end
+
+          provider == "slack" and
+              SalixStore.OAuth.EgressPolicy.blocked_member_im_path?(
+                "slack",
+                http_method,
+                uri.path
+              ) ->
+            raise "#{@tool}: slack credential cannot call #{http_method} #{uri.path}; only read-only Slack Web API methods are allowed here, use personal_im.send_message for sending messages"
+
+          true ->
+            :ok
         end
 
         check_member_http_capability_policy!(
@@ -668,20 +686,37 @@ defmodule SalixAgent.Tools.HttpRequest do
        do: :ok
 
   defp http_override_matches?(provider, host) when is_binary(host) do
-    case SalixStore.OAuth.Adapter.endpoint(provider, "api_url", nil) do
-      url when is_binary(url) and url != "" ->
-        case URI.parse(url) do
-          %URI{scheme: "http", host: override_host}
-          when is_binary(override_host) and override_host != "" ->
-            String.downcase(String.trim(override_host)) == String.downcase(String.trim(host))
+    normalized_host = host |> String.trim() |> String.downcase()
 
-          _ ->
-            false
-        end
+    api_url_matches? =
+      case SalixStore.OAuth.Adapter.endpoint(provider, "api_url", nil) do
+        url when is_binary(url) and url != "" ->
+          case URI.parse(url) do
+            %URI{scheme: "http", host: override_host}
+            when is_binary(override_host) and override_host != "" ->
+              String.downcase(String.trim(override_host)) == normalized_host
 
-      _ ->
-        false
-    end
+            _ ->
+              false
+          end
+
+        _ ->
+          false
+      end
+
+    api_host_loopback_matches? =
+      case SalixStore.OAuth.Adapter.endpoint(provider, "api_host", nil) do
+        override_host when is_binary(override_host) and override_host != "" ->
+          normalized_override = override_host |> String.trim() |> String.downcase()
+
+          normalized_override == normalized_host and
+            normalized_host in ["127.0.0.1", "localhost", "::1"]
+
+        _ ->
+          false
+      end
+
+    api_url_matches? or api_host_loopback_matches?
   end
 
   defp http_override_matches?(_provider, _host), do: false

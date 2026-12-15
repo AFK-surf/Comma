@@ -1,8 +1,79 @@
+import Darwin
+@testable import CUBackground
+import CUStream
 import XCTest
 import CUShared
 @testable import CommaComputerUseDaemon
 
 final class PermissionAuthorizationTests: XCTestCase {
+    @MainActor
+    func testScreenLockPrecedesWindowLookupAndCachedActions() {
+        ScreenAccess.$isScreenLocked.withValue({ true }) { () -> Void in
+            @MainActor func expectLocked(_ operation: () throws -> Void) {
+                XCTAssertThrowsError(try operation()) { error in
+                    guard case .screenLocked? = error as? ComputerUseError else {
+                        return XCTFail("expected screenLocked, got \(error)")
+                    }
+                }
+            }
+            expectLocked { _ = try ComputerUseCore.captureSnapshot(appIdentifier: "Missing App") }
+            expectLocked { _ = try ComputerUseCore.resolveLiveSnapshot(snapshotID: "missing") }
+            expectLocked { _ = try ComputerUseCore.resolveActionElement(snapshotID: "missing", elementIndex: 1) }
+        }
+    }
+
+    func testLockedDisplaySendsAnErrorBeforeStartingCapture() throws {
+        var pair = [Int32](repeating: -1, count: 2)
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { return XCTFail("socketpair failed") }
+        defer {
+            close(pair[0])
+            close(pair[1])
+        }
+        ScreenAccess.$isScreenLocked.withValue({ true }) {
+            ScreenStreamConnection(socket: pair[0]).run(options: ["target": "display"]) {
+                XCTFail("locking must not restart the daemon")
+            }
+        }
+        shutdown(pair[0], SHUT_WR)
+        let (kind, payload) = try XCTUnwrap(ScreenChannel(fd: pair[1]).message())
+        XCTAssertEqual(kind, 1)
+        let info = try JSONDecoder().decode([String: String].self, from: payload)
+        XCTAssertEqual(info["code"], "locked")
+        XCTAssertTrue(info["error"]?.contains("screenLocked") == true)
+    }
+
+    func testAvailableOrAuthorizedCaptureDoesNotReportMissingPermission() throws {
+        let url = URL(fileURLWithPath: "/capture.jpg")
+        let image = try BackgroundWindowCapture.captureWindowScreenshot(
+            windowID: 1, capture: { _ in (url, .zero) },
+            preflight: {
+                XCTFail("successful capture must skip the permission check")
+                return false
+            }
+        )
+        XCTAssertEqual(image?.url, url)
+        let unavailable = try BackgroundWindowCapture.captureWindowScreenshot(
+            windowID: 1, capture: { _ in nil }, preflight: { true }
+        )
+        XCTAssertNil(unavailable)
+    }
+
+    func testMixedDisplayScaleUsesLargestQuartzIntersection() {
+        let main = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let upper = CGRect(x: 0, y: 900, width: 1920, height: 1080)
+        let lower = CGRect(x: 0, y: -1080, width: 1920, height: 1080)
+        let right = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+        func scale(_ x: CGFloat, _ y: CGFloat, beside other: CGRect) -> CGFloat? {
+            BackgroundWindowCapture.scaleFactor(
+                for: CGRect(x: x, y: y, width: 400, height: 300), screens: [(main, 2), (other, 1)]
+            )
+        }
+        XCTAssertEqual(scale(40, -250, beside: upper), 1)
+        XCTAssertEqual(scale(40, 820, beside: lower), 1)
+        XCTAssertEqual(scale(1300, 90, beside: right), 1)
+        XCTAssertEqual(scale(1100, 90, beside: right), 2)
+    }
+
     func testInstallsOutsideContainingAppAndUpdatesWithoutChangingIdentity() throws {
         let files = FileManager.default
         let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

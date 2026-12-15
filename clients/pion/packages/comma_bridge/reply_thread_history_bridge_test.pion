@@ -1,0 +1,208 @@
+// A reply thread opened from a reply whose root an earlier page of the conversation holds, through the whole chain:
+// the core over the scripted server (comma_core's FakeHost), the bridge, the pages in a window (ui::Tester; the
+// harness of open_at_newest_bridge_test.pion). The read around the root fails; the page before what is held is read
+// all the same and brings the root into the thread, and a reader off the thread's foot stays where they read.
+// A page that failed, or that reached no further back, is not asked again; pages that show nothing but reach further
+// back are read on till the root comes.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+import "view"
+
+// (a thread as the server sends it: its root, then `n` replies in it)
+fn rth_rows(n : Int) -> Array[String] {
+  let out : Array[String] = ["{\"message_id\":\"h-root\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"user\",\"created_at\":1720000001,\"content\":[{\"type\":\"text\",\"text\":\"Root question about the rollout\"}]}"]
+  for i in 0..<n {
+    out.push("{\"message_id\":\"h-a\{i}\",\"seq\":\{i + 2},\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"reply_to_message_id\":\"h-root\",\"thread_root_message_id\":\"h-root\",\"created_at\":\{1720000002 + i},\"content\":[{\"type\":\"text\",\"text\":\"Thread reply \{i}: one more step of the rollout is done and checked on every platform.\"}]}")
+  }
+  out
+}
+
+// (where `words` is drawn within the box `(x, y, w, h)`, its top; none: not there)
+fn rth_drawn_in(t : ui::Tester, words : String, box : (Double, Double, Double, Double)) -> Option[Double] {
+  for d in t.drawn() {
+    if d.alpha > 0.5 && d.words.contains(words) && d.y >= box.1 && d.y < box.1 + box.3 {
+      return Some(d.y)
+    }
+  }
+  None
+}
+
+// (the pages of `t-long`'s history, and the reads around its root, the server has not answered yet)
+fn rth_pages(o : Oan) -> Array[Int] {
+  let out : Array[Int] = []
+  for s in o.host.waiting() {
+    if s.req.method == "GET" && s.req.path.contains("/conversations/t-long/messages") && !s.req.path.contains("/context") {
+      out.push(s.id)
+    }
+  }
+  out
+}
+
+fn rth_contexts(o : Oan) -> Array[Int] {
+  let out : Array[Int] = []
+  for s in o.host.waiting() {
+    if s.req.method == "GET" && s.req.path.contains("/messages/h-root/context") {
+      out.push(s.id)
+    }
+  }
+  out
+}
+
+// (signed in, the Task `t-long` open on `held`, the newest of its messages; Reply on `reply`, one of them, whose
+// thread's root `h-root` is not among them: its thread is open, the read around its root and the page before what is
+// held both asked)
+fn rth_opened(held : Array[String], reply : String) -> Oan {
+  let o = oan_signed_in()
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations?archive=include", 200, "{\"data\":[{\"group_id\":\"g_p\",\"id\":\"t-long\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Long\",\"updated_at\":1720000100}]}")
+  o.settle()
+  o.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-long"))))
+  o.settle()
+  let _ = o.host.respond("GET", "/v1/comma/groups/g_p/conversations/t-long", 200, "{\"group_id\":\"g_p\",\"id\":\"t-long\",\"title\":\"Long\",\"status\":\"active\",\"kind\":\"agent_task\",\"messages\":[" + held.join(",") + "]}")
+  for _ in 0..<40 {
+    o.settle()
+  }
+  debug_assert(rth_pages(o).length() == 0 && rth_contexts(o).length() == 0, "the conversation at its foot reads nothing more by itself: \{oan_waiting(o)}")
+  o.b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-long", message_id: reply, from: "Worker", excerpt: "Thread reply" }))
+  for _ in 0..<40 {
+    o.settle()
+  }
+  debug_assert(o.b.model.reply_thread_root("t-long") == Some("h-root"), "the thread of the root the reply names")
+  debug_assert(rth_contexts(o).length() == 1, "the root read with the messages around it: \{oan_waiting(o)}")
+  debug_assert(rth_pages(o).length() == 1, "and the page before what is held, not waiting on that read: \{oan_waiting(o)}")
+  o
+}
+
+// (the thread's newest 16 replies alone: its root and its first 14 on the page before)
+fn rth_newest(rows : Array[String]) -> Array[String] {
+  let newest : Array[String] = []
+  for i in 15..<31 {
+    newest.push(rows[i])
+  }
+  newest
+}
+
+test "reply thread e2e: its root on an earlier page and the read around it failed, the page before what is held brings the root; a reader off its foot stays where they read" {
+  let rows = rth_rows(30)
+  let o = rth_opened(rth_newest(rows), "h-a20")
+  let pages = fn() -> Array[Int] { rth_pages(o) }
+  let contexts = fn() -> Array[Int] { rth_contexts(o) }
+  // (the reader takes the thread up off its foot, and reads a reply there)
+  let layer = o.t.get(view::Role::ScrollArea, label=comma_app::msg("chat_reply_thread"))
+  let box = layer.rect
+  o.t.wheel(box.0 + box.2 * 0.5, box.1 + box.3 * 0.5, -400.0)
+  for _ in 0..<40 {
+    o.settle()
+  }
+  let mut read = -1
+  let mut read_y = 0.0
+  for i in 15..<30 {
+    match rth_drawn_in(o.t, "Thread reply \{i}:", (box.0, box.1 + 60.0, box.2, box.3 - 120.0)) {
+      Some(y) => if read < 0 { read = i; read_y = y }
+      None => ()
+    }
+  }
+  debug_assert(read >= 0, "a reply read in the thread, off its foot")
+  // (the read around the root fails; the page before comes, the root in it)
+  for id in contexts() {
+    o.host.answer_id(id, 500, [], "{\"error\":\"unavailable\"}".to_bytes())
+  }
+  let older : Array[String] = []
+  for i in 0..<15 {
+    older.push(rows[i])
+  }
+  for id in pages() {
+    o.host.answer_id(id, 200, [], ("{\"data\":[" + older.join(",") + "],\"has_older\":false}").to_bytes())
+  }
+  for _ in 0..<60 {
+    o.settle()
+  }
+  debug_assert(pages().length() == 0, "the root held: no page more asked: \{oan_waiting(o)}")
+  match rth_drawn_in(o.t, "Thread reply \{read}:", box) {
+    Some(y) => debug_assert((y - read_y).abs() <= 1.0, "what was read stays where it was as the page comes at the thread's head: \{read_y} -> \{y}")
+    None => debug_assert(false, "the reply read still in sight")
+  }
+  // (the thread taken to its top: its root gathered there with its first replies)
+  o.t.wheel(box.0 + box.2 * 0.5, box.1 + box.3 * 0.5, -100000.0)
+  for _ in 0..<40 {
+    o.settle()
+  }
+  debug_assert(rth_drawn_in(o.t, "Root question about the rollout", box) is Some(_), "the root the page brought gathered at the thread's head")
+  debug_assert(rth_drawn_in(o.t, "Thread reply 0:", box) is Some(_), "its first reply under it")
+  o.t.dispose()
+}
+
+test "reply thread e2e: the read around its root and the page before what is held both failed, no page is asked again" {
+  let o = rth_opened(rth_newest(rth_rows(30)), "h-a20")
+  for id in rth_contexts(o) {
+    o.host.answer_id(id, 500, [], "{\"error\":\"unavailable\"}".to_bytes())
+  }
+  for id in rth_pages(o) {
+    o.host.answer_id(id, 500, [], "{\"error\":\"unavailable\"}".to_bytes())
+  }
+  for _ in 0..<80 {
+    o.settle()
+    debug_assert(rth_pages(o).length() == 0 && rth_contexts(o).length() == 0, "the page that failed is not asked again: \{oan_waiting(o)}")
+  }
+  debug_assert(o.b.model.reply_thread_root("t-long") == Some("h-root"), "the thread still open on what is held")
+  o.t.dispose()
+}
+
+test "reply thread e2e: the page before what is held come the same as what is held, reaching no further back, no page is asked again" {
+  let newest = rth_newest(rth_rows(30))
+  let o = rth_opened(newest, "h-a20")
+  for id in rth_contexts(o) {
+    o.host.answer_id(id, 500, [], "{\"error\":\"unavailable\"}".to_bytes())
+  }
+  // (the server says more is before, and gives the page held again: seqs 16 to 31)
+  for id in rth_pages(o) {
+    o.host.answer_id(id, 200, [], ("{\"data\":[" + newest.join(",") + "],\"covered\":{\"first\":16,\"last\":31},\"has_older\":true}").to_bytes())
+  }
+  for _ in 0..<80 {
+    o.settle()
+    debug_assert(rth_pages(o).length() == 0 && rth_contexts(o).length() == 0, "a page that reached no further back is not asked again: \{oan_waiting(o)}")
+  }
+  o.t.dispose()
+}
+
+test "reply thread e2e: pages that show nothing but reach further back are read on, past the core's own run of them, till the root comes; then none" {
+  // (the thread's replies all held, at seqs 1001 on; its root the conversation's first message; between them eleven
+  // pages of messages the transcript hides, one more than the core reads on by itself (`MAX_OLDER_PAGES`))
+  let held : Array[String] = []
+  for i in 0..<16 {
+    held.push("{\"message_id\":\"h-a\{i}\",\"seq\":\{1001 + i},\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"role_label\":\"worker\",\"reply_to_message_id\":\"h-root\",\"thread_root_message_id\":\"h-root\",\"created_at\":\{1720001001 + i},\"content\":[{\"type\":\"text\",\"text\":\"Thread reply \{i}: one more step of the rollout is done.\"}]}")
+  }
+  let o = rth_opened(held, "h-a10")
+  for id in rth_contexts(o) {
+    o.host.answer_id(id, 500, [], "{\"error\":\"unavailable\"}".to_bytes())
+  }
+  let mut answered = 0
+  let mut low = 1001
+  for _ in 0..<60 {
+    for id in rth_pages(o) {
+      if answered < 11 {
+        let first = low - 90
+        o.host.answer_id(id, 200, [], ("{\"data\":[{\"message_id\":\"h-s\{answered}\",\"seq\":\{first},\"kind\":\"message\",\"actor_type\":\"system\",\"agent_input\":{\"kind\":\"note\"},\"created_at\":\{1720000000 + first},\"content\":[{\"type\":\"text\",\"text\":\"Hidden input\"}]}],\"covered\":{\"first\":\{first},\"last\":\{low - 1}},\"has_older\":true}").to_bytes())
+        low = first
+      } else {
+        o.host.answer_id(id, 200, [], ("{\"data\":[" + rth_rows(0)[0] + "],\"covered\":{\"first\":1,\"last\":\{low - 1}},\"has_older\":false}").to_bytes())
+      }
+      answered += 1
+    }
+    o.settle()
+  }
+  debug_assert(answered == 12, "eleven pages that showed nothing, each read on from where the last reached, then the root's: \{answered}")
+  for _ in 0..<40 {
+    o.settle()
+    debug_assert(rth_pages(o).length() == 0, "the root held: no page more asked: \{oan_waiting(o)}")
+  }
+  let layer = o.t.get(view::Role::ScrollArea, label=comma_app::msg("chat_reply_thread"))
+  let box = layer.rect
+  o.t.wheel(box.0 + box.2 * 0.5, box.1 + box.3 * 0.5, -100000.0)
+  for _ in 0..<40 {
+    o.settle()
+  }
+  debug_assert(rth_drawn_in(o.t, "Root question about the rollout", box) is Some(_), "the root the pages brought gathered at the thread's head")
+  o.t.dispose()
+}

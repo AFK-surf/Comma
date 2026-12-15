@@ -1,0 +1,781 @@
+// Wave A: Lane R's companion anchors and local documents on `/anchor-trigger` (#7449, #7445), the screenshot folder and
+// name the person set and the on-device reading of a screenshot saved to disk (#7512, #7496), and Lane F's Spotlight
+// query on the fs worker (#7278). Every file system answer here is made up; nothing touches the disk.
+
+fn wa_cfg(session~ : String = "sess-1") -> ProactivityConfig {
+  ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    file_local_match_enabled: true,
+    file_cloud_rank_enabled: true,
+    workspace_id: "ws-1",
+    session_id: session,
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+}
+
+fn wa_pr(n : Int) -> SensorFocus {
+  test_focus("com.google.Chrome", anchor_url=Some("https://github.com/AFK-surf/Cue/pull/" + n.to_string()))
+}
+
+// (the last `/anchor-trigger` body sent for `key`, as the API worker would post it)
+fn wa_trigger_body(cmds : Array[ProactivityApiCmd], key : String) -> Option[String] {
+  let mut found : Option[String] = None
+  for c in cmds {
+    match c {
+      ProactivityApiCmd::AnchorTrigger(_, _, k, _, _, _, _, _) if k == key => {
+        let (_, _, body) = encode_proactivity_api_request(c)
+        found = Some(body)
+      }
+      _ => ()
+    }
+  }
+  found
+}
+
+// (the fs worker's commands held back: how many document reads, and the first taken out)
+fn wa_docs_asked(held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)]) -> Int {
+  let mut n = 0
+  for h in held { if h.0 is ProactivityFsCmd::CollectDocs(_, _, _, _, _) { n += 1 } }
+  n
+}
+
+fn wa_take_docs(held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)]) -> (ProactivityFsCmd, (ProactivityFsEv) -> Unit) {
+  for i in 0..<held.length() { if held[i].0 is ProactivityFsCmd::CollectDocs(_, _, _, _, _) { return held.remove(i) } }
+  debug_assert(false, "a document read was asked")
+  held.remove(0)
+}
+
+// (a document in the pool under its own real path, as the fs worker's realpath answer marks it: `directPath`)
+fn wa_admit_direct(host : ProactivityHost, path : String) -> Unit {
+  let _ = host.hot_pool.admit(HotFileAdmission::new(path, HotFileSource::AxDocument))
+  if host.hot_pool.get(path) is Some(f) { f.direct_path = true }
+}
+
+fn wa_direct(host : ProactivityHost, path : String) -> Option[Bool] {
+  match host.hot_pool.get(path) { Some(f) => Some(f.direct_path); None => None }
+}
+
+fn wa_count(cmds : Array[ProactivityApiCmd], key : String) -> Int {
+  let mut n = 0
+  for c in cmds {
+    match c {
+      ProactivityApiCmd::AnchorTrigger(_, _, k, _, _, _, _, _) if k == key => n += 1
+      _ => ()
+    }
+  }
+  n
+}
+
+test "wave A P-97: a Lane R trigger carries the anchors visited and the documents read on the fs worker, as anchorTriggerBody" {
+  let mut now = 1797160000000L
+  let sent : Array[ProactivityApiCmd] = []
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { sent.push(cmd) })
+  let doc_path = "/Users/lin/Notes/plan.md"
+  let mut reads = 0
+  let st = LocalDocStat::{ is_file: true, is_dir: false, nlink: 1L, blocks: 8L, size: 22L, mtime_ms: now, dev: 1L, ino: 7L, ctime_ns: 5L }
+  let port = LocalDocFsPort::{
+    realpath: fn(p) { Some(p) },
+    lstat: fn(p) { if p == doc_path { Some(st) } else { None } },
+    read_utf8_no_follow: fn(p, _n) { reads += 1; if p == doc_path { Some((st, "Q4 plan: ship the beta")) } else { None } },
+  }
+  let live = proactivity_live_gate()
+  let fs_st = ProactivityFsState::new(live~)
+  let mut hold = false
+  let mut closed = false
+  let held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)] = []
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+    if hold { held.push((cmd, emit)) } else { proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { None }, doc_fs=Some(port), mono_ms=fn() { now }) }
+  })
+  let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api), fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin", live~)
+  host.apply_service_effects(host.service.sync_config(wa_cfg()))
+  host.handle_sensor_admitted(4242)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.set_doc_roots(["/Users/lin/Notes"])
+  let admit_doc = fn() { wa_admit_direct(host, doc_path) }
+  admit_doc()
+  // (an anchor in front for 45 s: an idle pause, its trigger)
+  let idle_at = fn(n : Int) {
+    host.handle_sensor_event(SensorToMain::Focus(wa_pr(n)), now)
+    now += 47_000L
+    host.drain()
+    host.drain()
+  }
+  idle_at(7449)
+  idle_at(7445)
+  let body = wa_trigger_body(sent, "github:afk-surf/cue/pull/7445").unwrap_or("")
+  debug_assert(
+    body.starts_with("{\"companion_anchors\":[{\"anchor_type\":\"github\",\"anchor_key\":\"github:afk-surf/cue/pull/7449\"}],\"local_docs\":[{\"name\":\"plan.md\",\"excerpt\":\"Q4 plan: ship the beta\"}],\"workspace_id\":\"ws-1\",\"anchor_type\":\"github\",\"anchor_key\":\"github:afk-surf/cue/pull/7445\""),
+    "companions (the anchor visited before) and the document read go first, then the claim's fields: " + body,
+  )
+  debug_assert(body.ends_with(",\"breakpoint_kind\":\"idle_pause\"}"), "breakpoint_kind last")
+
+  // A folder taken back while its documents are read: the trigger goes, without them.
+  hold = true
+  host.handle_sensor_event(SensorToMain::Focus(wa_pr(7500)), now)
+  now += 47_000L
+  host.drain()
+  debug_assert(wa_docs_asked(held) == 1, "the documents are read on the fs worker, not the render thread")
+  debug_assert(wa_count(sent, "github:afk-surf/cue/pull/7500") == 0, "the trigger waits for its documents")
+  host.set_doc_roots([])
+  let (c1, e1) = wa_take_docs(held)
+  reads = 0
+  proactivity_fs_step(fs_st, c1, e1, stat_probe=fn(_p) { None }, doc_fs=Some(port), mono_ms=fn() { now })
+  debug_assert(reads == 0, "the worker reads the folders live: nothing of a folder taken back is read")
+  host.drain()
+  let b2 = wa_trigger_body(sent, "github:afk-surf/cue/pull/7500").unwrap_or("")
+  debug_assert(b2 != "" && !b2.contains("local_docs") && b2.contains("companion_anchors"), "documents of a folder taken back are never sent: " + b2)
+
+  // A folder taken back and given again while its documents are read: what was read under the old grant never goes.
+  host.set_doc_roots(["/Users/lin/Notes"])
+  host.handle_sensor_event(SensorToMain::Focus(wa_pr(7504)), now)
+  now += 47_000L
+  host.drain()
+  host.set_doc_roots([])
+  host.set_doc_roots(["/Users/lin/Notes"])
+  let (c5, e5) = wa_take_docs(held)
+  match c5 { ProactivityFsCmd::CollectDocs(id, _, _, _, _) => e5(ProactivityFsEv::DocsResult(id, ImmArray::from_array([LocalDoc::{ name: "plan.md", excerpt: "old grant" }]))); _ => () }
+  host.drain()
+  let b5 = wa_trigger_body(sent, "github:afk-surf/cue/pull/7504").unwrap_or("")
+  debug_assert(b5 != "" && !b5.contains("old grant"), "a read under an older grant of the same folder is dropped: " + b5)
+
+  // Past the deadline: sent without documents, and the late answer sends nothing more.
+  host.handle_sensor_event(SensorToMain::Focus(wa_pr(7501)), now)
+  now += 47_000L
+  host.drain()
+  // (the answer is there when the frame comes, but the deadline passed first)
+  now += LOCAL_DOCS_DEADLINE_MS
+  let (c2, e2) = wa_take_docs(held)
+  match c2 { ProactivityFsCmd::CollectDocs(id, _, _, _, _) => e2(ProactivityFsEv::DocsResult(id, ImmArray::from_array([LocalDoc::{ name: "plan.md", excerpt: "late" }]))); _ => () }
+  host.drain()
+  host.drain()
+  let b3 = wa_trigger_body(sent, "github:afk-surf/cue/pull/7501").unwrap_or("")
+  debug_assert(b3 != "" && !b3.contains("local_docs"), "past the deadline it goes without documents, even when they came in the same frame")
+  debug_assert(wa_count(sent, "github:afk-surf/cue/pull/7501") == 1, "sent once")
+
+  // Another account while its documents are read: nothing is sent for the old one.
+  host.handle_sensor_event(SensorToMain::Focus(wa_pr(7502)), now)
+  now += 47_000L
+  host.drain()
+  debug_assert(wa_docs_asked(held) == 1, "reading")
+  host.apply_service_effects(host.service.sync_config(wa_cfg(session="sess-2")))
+  let (c3, e3) = wa_take_docs(held)
+  reads = 0
+  proactivity_fs_step(fs_st, c3, e3, stat_probe=fn(_p) { None }, doc_fs=Some(port), mono_ms=fn() { now })
+  debug_assert(reads == 0, "nothing is read for the old account")
+  host.drain()
+  now += LOCAL_DOCS_DEADLINE_MS
+  host.drain()
+  debug_assert(wa_count(sent, "github:afk-surf/cue/pull/7502") == 0, "an auth epoch moved drops the trigger")
+  debug_assert(host.companion_history.recent("", now).length() == 0, "the anchors visited go with the account")
+
+  // An fs worker that takes nothing: the trigger is sent at once, without documents.
+  hold = false
+  admit_doc()
+  fs.close()
+  closed = true
+  host.handle_sensor_event(SensorToMain::Focus(wa_pr(7503)), now)
+  now += 47_000L
+  host.drain()
+  let b4 = wa_trigger_body(sent, "github:afk-surf/cue/pull/7503").unwrap_or("")
+  debug_assert(closed && b4 != "" && !b4.contains("local_docs"), "a closed fs worker never holds the trigger back")
+  host.dispose()
+}
+
+test "wave A P-97: a privacy veto drops a trigger waiting on its documents and forgets the anchors visited" {
+  let mut now = 1797170000000L
+  let sent : Array[ProactivityApiCmd] = []
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { sent.push(cmd) })
+  let held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)] = []
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) { held.push((cmd, emit)) })
+  let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api), fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin")
+  host.apply_service_effects(host.service.sync_config(wa_cfg()))
+  host.handle_sensor_admitted(4243)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.set_doc_roots(["/Users/lin/Notes"])
+  wa_admit_direct(host, "/Users/lin/Notes/a.md")
+  host.handle_sensor_event(SensorToMain::Focus(wa_pr(7600)), now)
+  now += 47_000L
+  host.drain()
+  debug_assert(host.companion_history.recent("", now).length() == 1, "the anchor that made the breakpoint is a companion")
+  let mut asked = false
+  for h in held { if h.0 is ProactivityFsCmd::CollectDocs(_, _, _, _, _) { asked = true } }
+  debug_assert(asked && wa_count(sent, "github:afk-surf/cue/pull/7600") == 0, "waiting on its documents")
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password")), now)
+  debug_assert(host.companion_history.recent("", now).length() == 0, "a privacy veto forgets the companions")
+  for h in held {
+    if h.0 is ProactivityFsCmd::CollectDocs(id, _, _, _, _) { (h.1)(ProactivityFsEv::DocsResult(id, ImmArray::from_array([LocalDoc::{ name: "a.md", excerpt: "x" }]))) }
+  }
+  host.drain()
+  debug_assert(wa_count(sent, "github:afk-surf/cue/pull/7600") == 0, "nothing is sent after a privacy veto")
+  host.dispose()
+}
+
+test "wave A P-98: the screenshot folder and name the person set, read on the fs worker" {
+  let defaults = fn(k : String) { if k == "location" { Some("~/Pictures/Shots/") } else if k == "name" { Some("  Captura ") } else { None } }
+  let dirs = fn(p : String) { p == "/Users/lin/Pictures/Shots" }
+  debug_assert(screenshot_folder(defaults("location"), defaults("name"), "/Users/lin", "/Users/lin/Desktop", dirs) == ("/Users/lin/Pictures/Shots", Some("Captura")), "~ made home, the name trimmed")
+  debug_assert(screenshot_folder(Some("/Volumes/Gone"), None, "/Users/lin", "/Users/lin/Desktop", dirs) == ("/Users/lin/Desktop", None), "a folder not there: the Desktop")
+  debug_assert(screenshot_folder(None, Some(""), "/Users/lin", "/Users/lin/Desktop", dirs) == ("/Users/lin/Desktop", None), "nothing set: the Desktop")
+  let st = ProactivityFsState::new(home="/Users/lin")
+  let evs : Array[ProactivityFsEv] = []
+  let mut watched = ""
+  let stat = HotFileStat::{ inode_key: "1:2", mtime_ms: 10L, size_bytes: 9L }
+  proactivity_fs_step(st, ProactivityFsCmd::WatchStart(1, "/Users/lin/Downloads", "/Users/lin/Desktop", 0L), fn(e) { evs.push(e) }, stat_probe=fn(_p) { None }, screencapture=defaults, is_dir=dirs, watch_start=fn(_d, s) { watched = s; true })
+  debug_assert(watched == "/Users/lin/Pictures/Shots", "the folder the person set is watched")
+  debug_assert(evs.length() == 1 && evs[0] is ProactivityFsEv::ScreenshotPrefix(1, "Captura"), "the name prefix is told")
+  evs.clear()
+  proactivity_fs_step(st, ProactivityFsCmd::WatchDrain(1, "/Users/lin/Downloads", "/Users/lin/Desktop"), fn(e) { evs.push(e) }, stat_probe=fn(_p) { Some(stat) }, watch_drain=fn() { [("S", "Captura 2026-12-15 10.00.png"), ("S", "notes.png")] })
+  debug_assert(evs.length() == 2 && evs[0] is ProactivityFsEv::ScreenshotEntry(1, "/Users/lin/Pictures/Shots", "Captura 2026-12-15 10.00.png", Some(_)), "a screenshot with the person's name, in their folder")
+}
+
+test "wave A P-98: a screenshot saved to disk is read on the device when the last focus had no veto" {
+  let now = 1797180000000L
+  let mk = fn() {
+    // (a worker of its own: `dispose` closes it)
+    let fs_st = ProactivityFsState::new(home="/Users/lin")
+    let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+      proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { None }, screencapture=fn(k) { if k == "name" { Some("Captura") } else { None } })
+    })
+    let h = ProactivityHost::new(None, None, supported=true, fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin")
+    h.apply_service_effects(h.service.sync_config(wa_cfg()))
+    h.handle_sensor_admitted(5151)
+    h.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+    h.start_fs_watch()
+    h.drain()
+    h
+  }
+  let stat = Some(HotFileStat::{ inode_key: "3:4", mtime_ms: now, size_bytes: 2048L })
+  let shot = "/Users/lin/Desktop/Captura 2026-12-15 10.00.png"
+  // (no focus yet: in the pool, unread)
+  let h0 = mk()
+  h0.handle_screenshot_entry("/Users/lin/Desktop", "Captura 2026-12-15 10.00.png", stat)
+  debug_assert(h0.hot_pool.get(shot) is Some(_), "the person's screenshot name enters the pool")
+  debug_assert(h0.ocr.pending_count() == 0, "no focus seen: never read")
+  h0.dispose()
+  // (a focus under no veto: labelled and read)
+  let h1 = mk()
+  h1.handle_sensor_event(SensorToMain::Focus(test_focus("com.apple.TextEdit", title=Some("Q4 Plan"))), now)
+  h1.handle_screenshot_entry("/Users/lin/Desktop", "Captura 2026-12-15 10.00.png", stat)
+  debug_assert(h1.ocr.pending_count() == 1, "read on the device")
+  debug_assert(h1.service.file_card_host.is_running(), "the file card host takes ocrImage")
+  match h1.hot_pool.get(shot) {
+    Some(f) => debug_assert(f.context == Some("App - Q4 Plan"), "labelled with the window in front")
+    None => debug_assert(false, "admitted")
+  }
+  h1.dispose()
+  // (a privacy veto: neither in the pool nor read)
+  let h2 = mk()
+  h2.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password")), now)
+  h2.handle_screenshot_entry("/Users/lin/Desktop", "Captura 2026-12-15 10.00.png", stat)
+  debug_assert(h2.hot_pool.get(shot) is None && h2.ocr.pending_count() == 0, "a privacy veto keeps it out and unread")
+  h2.dispose()
+}
+
+test "wave A P-99: Lane F's Spotlight query is answered off the render thread, and a late or let-go answer is dropped" {
+  let home = "/Users/lin"
+  let now : Int64 = 1_797_336_000_000L
+  let pool = HotFilePool::new(fn() { now }, home)
+  let mut sync_calls = 0
+  let mut waiting : Option[(Option[LaneFSpotlightResult]) -> Unit] = None
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { 60_000L },
+    pool,
+    home,
+    fn(_p) { Some(HotFileStat::{ inode_key: "5:5", mtime_ms: now, size_bytes: 10L }) },
+    spotlight_probe=fn(_q) { sync_calls += 1; LaneFSpotlightResult::{ paths: [], truncated: false } },
+    spotlight_async=Some(fn(_q, k) { waiting = Some(k); fn() { () } }),
+  )
+  let input = LaneFInput::{
+    anchor: None, text: "send report.pdf now", app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [], scope_key: "s-spot", settled_at_ms: now, settled_at_mono_ms: Some(60_000L),
+    decision_guard: DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(2L), input_text_hash: "h" },
+    is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false },
+    local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None,
+  }
+  let mut got : Option[LaneFDecision] = None
+  engine.decide(input, fn(d) { got = Some(d) })
+  debug_assert(got.is_none() && sync_calls == 0, "no mdfind on the render thread")
+  match waiting {
+    Some(k) => { waiting = None; k(Some(LaneFSpotlightResult::{ paths: [home + "/Spot/report.pdf"], truncated: false })) }
+    None => debug_assert(false, "asked")
+  }
+  match got {
+    Some(LaneFDecision::Show(LaneFVia::T0A, c)) => debug_assert(c.via_spotlight && c.file.path == home + "/Spot/report.pdf", "the one file Spotlight found")
+    _ => debug_assert(false, "shown from Spotlight")
+  }
+  got = None
+  engine.decide(input, fn(d) { got = Some(d) })
+  engine.abort_in_flight()
+  match waiting {
+    Some(k) => { waiting = None; k(Some(LaneFSpotlightResult::{ paths: [home + "/Spot/report.pdf"], truncated: false })) }
+    None => debug_assert(false, "asked again")
+  }
+  debug_assert(got.is_none(), "an answer after the decision was let go is dropped")
+}
+
+test "wave A P-99: the host asks the fs worker, makes the paths real, and answers none past the deadline or once let go" {
+  let mut now = 1797190000000L
+  let live = proactivity_live_gate()
+  let fs_st = ProactivityFsState::new(live~)
+  let mut hold = false
+  let held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)] = []
+  let spot = fn(_h : String, _q : String) { LaneFSpotlightResult::{ paths: ["/Users/lin/Link/report.pdf", "/Users/lin/gone.pdf"], truncated: true } }
+  let real = fn(p : String) { if p == "/Users/lin/Link/report.pdf" { Some("/Users/lin/Docs/report.pdf") } else { None } }
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+    if hold { held.push((cmd, emit)) } else { proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { None }, spotlight=spot, realpath=real, mono_ms=fn() { now }) }
+  })
+  let host = ProactivityHost::new(None, None, supported=true, fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin", live~)
+  host.apply_service_effects(host.service.sync_config(wa_cfg()))
+  debug_assert(host.lane_f.spotlight_async.is_some(), "Lane F asks through the fs worker")
+  let answers : Array[Option[LaneFSpotlightResult]] = []
+  let _ = host.ask_spotlight("report", fn(r) { answers.push(r) })
+  debug_assert(answers.length() == 0, "answered on the next frame, not inline on the render thread's ask")
+  host.drain()
+  debug_assert(answers.length() == 1, "one answer")
+  match answers[0] {
+    Some(r) => debug_assert(r.paths == ["/Users/lin/Docs/report.pdf"] && r.truncated, "the paths made real, one that cannot be left out, truncated kept")
+    None => debug_assert(false, "answered")
+  }
+  hold = true
+  answers.clear()
+  let _ = host.ask_spotlight("report", fn(r) { answers.push(r) })
+  // (the answer is there when the frame comes, but the deadline passed first)
+  now += SPOTLIGHT_TIMEOUT_MS + STAT_PROBE_TIMEOUT_MS
+  let (c, e) = held.remove(0)
+  match c { ProactivityFsCmd::Spotlight(id, _, _, _) => e(ProactivityFsEv::SpotlightResult(id, ImmArray::from_array(["/Users/lin/Docs/report.pdf"]), false)); _ => () }
+  host.drain()
+  host.drain()
+  debug_assert(answers.length() == 1 && answers[0].is_none(), "past the deadline: none, once, even when the answer came in the same frame")
+  // (a query let go is not run on: the worker skips it before mdfind)
+  let mut runs = 0
+  answers.clear()
+  let _ = host.ask_spotlight("first", fn(r) { answers.push(r) })
+  let _ = host.ask_spotlight("second", fn(r) { answers.push(r) })
+  let (c1, e1) = held.remove(0)
+  proactivity_fs_step(fs_st, c1, e1, stat_probe=fn(_p) { None }, spotlight=fn(h, q) { runs += 1; spot(h, q) }, realpath=real, mono_ms=fn() { now })
+  debug_assert(runs == 0, "a query a newer one replaced never runs mdfind")
+  let (c2, e2) = held.remove(0)
+  proactivity_fs_step(fs_st, c2, e2, stat_probe=fn(_p) { None }, spotlight=fn(h, q) { runs += 1; spot(h, q) }, realpath=real, mono_ms=fn() { now })
+  host.drain()
+  debug_assert(runs == 1 && answers.length() == 2 && answers[0].is_none() && answers[1].is_some(), "the older answered none, the newer run and answered")
+  answers.clear()
+  let _ = host.ask_spotlight("report", fn(r) { answers.push(r) })
+  host.apply_service_effects(host.service.sync_config(wa_cfg(session="sess-2")))
+  debug_assert(answers.length() == 1 && answers[0].is_none(), "another account lets the query go")
+  host.dispose()
+}
+
+test "wave A R2: a trigger queued behind another API call is never posted once the folders, a privacy veto or the account moved" {
+  let mut now = 1797200000000L
+  let live = proactivity_live_gate()
+  // (the API worker busy with an earlier call: everything sent waits in its queue)
+  let queued : Array[ProactivityApiCmd] = []
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { queued.push(cmd) })
+  let doc_path = "/Users/lin/Notes/plan.md"
+  let st = LocalDocStat::{ is_file: true, is_dir: false, nlink: 1L, blocks: 8L, size: 11L, mtime_ms: now, dev: 1L, ino: 8L, ctime_ns: 5L }
+  let port = LocalDocFsPort::{
+    realpath: fn(p) { Some(p) },
+    lstat: fn(p) { if p == doc_path { Some(st) } else { None } },
+    read_utf8_no_follow: fn(p, _n) { if p == doc_path { Some((st, "secret plan")) } else { None } },
+  }
+  let fs_st = ProactivityFsState::new(live~)
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+    proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { None }, doc_fs=Some(port), mono_ms=fn() { now })
+  })
+  let host = ProactivityHost::new(None, None, supported=true, api_worker=Some(api), fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin", live~)
+  host.apply_service_effects(host.service.sync_config(wa_cfg()))
+  host.handle_sensor_admitted(4244)
+  host.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  host.set_doc_roots(["/Users/lin/Notes"])
+  wa_admit_direct(host, doc_path)
+  let trigger = fn(n : Int) -> ProactivityApiCmd {
+    host.handle_sensor_event(SensorToMain::Focus(wa_pr(n)), now)
+    now += 47_000L
+    host.drain()
+    host.drain()
+    let key = "github:afk-surf/cue/pull/" + n.to_string()
+    let mut found : Option[ProactivityApiCmd] = None
+    for c in queued { if c is ProactivityApiCmd::AnchorTrigger(_, _, k, _, _, _, _, _) && k == key { found = Some(c) } }
+    match found {
+      Some(c) => c
+      None => { debug_assert(false, "queued " + key); ProactivityApiCmd::ListDrafts("") }
+    }
+  }
+  let with_docs = fn(c : ProactivityApiCmd) { match c { ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, ctx) => ctx.docs.length() == 1; _ => false } }
+  // (the folder taken back)
+  let t1 = trigger(7700)
+  debug_assert(with_docs(t1) && proactivity_api_admits(live, t1), "queued with the document; posted if nothing moves")
+  host.set_doc_roots([])
+  debug_assert(!proactivity_api_admits(live, t1), "a folder taken back: its document is never posted")
+  // (a privacy veto)
+  host.set_doc_roots(["/Users/lin/Notes"])
+  let t2 = trigger(7701)
+  debug_assert(with_docs(t2) && proactivity_api_admits(live, t2), "queued")
+  host.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password")), now)
+  debug_assert(!proactivity_api_admits(live, t2), "a privacy veto: never posted")
+  // (another account)
+  let t3 = trigger(7702)
+  debug_assert(with_docs(t3) && proactivity_api_admits(live, t3), "queued")
+  host.apply_service_effects(host.service.sync_config(wa_cfg(session="sess-2")))
+  debug_assert(!proactivity_api_admits(live, t3), "another account: the old account's document is never posted")
+  // (the host gone)
+  host.dispose()
+  let mut posted = 0
+  for c in queued { if c is ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, _) && proactivity_api_admits(live, c) { posted += 1 } }
+  debug_assert(posted == 0, "the released queue posts no trigger")
+}
+
+test "wave A R2: a screenshot first seen empty enters the pool on its retry under its real path and is read; a veto or a new account before the retry drops it" {
+  let mut now = 1797210000000L
+  let real = fn(p : String) { if p.starts_with("/Users/lin/Desktop") { Some("/Users/lin/Shots" + p.slice(18, p.length()).to_string()) } else { Some(p) } }
+  let mk = fn() {
+    let live = proactivity_live_gate()
+    let fs_st = ProactivityFsState::new(home="/Users/lin", live~)
+    let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+      proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { Some(HotFileStat::{ inode_key: "9:9", mtime_ms: now, size_bytes: 4096L }) }, realpath=real, screencapture=fn(k) { if k == "name" { Some("Captura") } else { None } })
+    })
+    let h = ProactivityHost::new(None, None, supported=true, fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin", live~)
+    h.apply_service_effects(h.service.sync_config(wa_cfg()))
+    h.handle_sensor_admitted(6161)
+    h.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+    h.start_fs_watch()
+    h.drain()
+    h.handle_sensor_event(SensorToMain::Focus(test_focus("com.apple.TextEdit", title=Some("Q4 Plan"))), now)
+    h.handle_screenshot_entry("/Users/lin/Desktop", "Captura 1.png", Some(HotFileStat::{ inode_key: "9:9", mtime_ms: now, size_bytes: 0L }))
+    debug_assert(h.hot_pool.size() == 0, "empty: not yet")
+    h
+  }
+  let real_shot = "/Users/lin/Shots/Captura 1.png"
+  let h1 = mk()
+  now += SCREENSHOT_RETRY_MS
+  h1.drain()
+  h1.drain()
+  debug_assert(h1.hot_pool.get(real_shot) is Some(_) && h1.hot_pool.get("/Users/lin/Desktop/Captura 1.png") is None, "the retry enters it under its real path")
+  debug_assert(h1.ocr.pending_count() == 1, "and it is read")
+  h1.dispose()
+  let h2 = mk()
+  h2.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password")), now)
+  now += SCREENSHOT_RETRY_MS
+  h2.drain()
+  h2.drain()
+  debug_assert(h2.hot_pool.size() == 0 && h2.ocr.pending_count() == 0, "a privacy veto before the retry drops it")
+  h2.dispose()
+  let h3 = mk()
+  h3.apply_service_effects(h3.service.sync_config(wa_cfg(session="sess-2")))
+  now += SCREENSHOT_RETRY_MS
+  h3.drain()
+  h3.drain()
+  debug_assert(h3.hot_pool.size() == 0 && h3.ocr.pending_count() == 0, "another account before the retry drops it")
+  h3.dispose()
+}
+
+// (a host signed in as `session`, files allowed in, the Notes folder allowed, and the gate its workers check)
+fn wa_signed_in(now : () -> Int64, session : String, fs~ : Option[ui::Worker[ProactivityFsCmd, ProactivityFsEv]] = None, api~ : Option[ui::Worker[ProactivityApiCmd, ProactivityApiEv]] = None, live~ : Mutex[ProactivityLiveGate] = proactivity_live_gate()) -> ProactivityHost {
+  let h = ProactivityHost::new(None, None, supported=true, api_worker=api, fs_worker=fs, now_ms=now, home_directory="/Users/lin", live~)
+  h.apply_service_effects(h.service.sync_config(wa_cfg(session~)))
+  h.handle_sensor_admitted(7171)
+  h.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now())
+  h.set_doc_roots(["/Users/lin/Notes"])
+  h
+}
+
+test "wave A R3: the API worker checks again just before it posts, under the vault's account; a trigger without a stamp never goes" (w : World) {
+  let now = 1797220000000L
+  let lin = proactivity_session_id(true, "u-lin", "lin@example.com")
+  let kai = proactivity_session_id(true, "u-kai", "kai@example.com")
+  let h = wa_signed_in(fn() { now }, lin)
+  let trigger = fn() {
+    h.sync_live()
+    ProactivityApiCmd::AnchorTrigger("ws-1", AnchorType::Github, "github:afk-surf/cue/pull/7800", BreakpointKind::IdlePause, "dev-1", h.service.governance.auth_epoch, now, trigger_context([], [LocalDoc::{ name: "plan.md", excerpt: "secret plan" }], live=Some(h.live_stamp(true))))
+  }
+  let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
+  // (posts `cmd`, `during` run while the vault is read: how many times it reached the network)
+  let post = fn(cmd : ProactivityApiCmd, vault : (String, String, String), during : () -> Unit) -> Int {
+    let mut sends = 0
+    proactivity_api_step(w, "https://salix.example", place, cmd, fn(_e) { () }, h.live, read_identity=Some(fn() { during(); Some(vault) }), transport=Some(fn(_o, _b, _cb) { sends += 1 }))
+    sends
+  }
+  let lin_vault = ("tok-lin", "u-lin", "lin@example.com")
+  debug_assert(post(trigger(), lin_vault, fn() { () }) == 1, "nothing moved: posted")
+  debug_assert(post(trigger(), lin_vault, fn() { h.set_doc_roots([]) }) == 0, "the folder taken back while the vault is read: not posted")
+  h.set_doc_roots(["/Users/lin/Notes"])
+  debug_assert(post(trigger(), lin_vault, fn() { h.handle_sensor_event(SensorToMain::Focus(test_focus("com.1password.1password")), now) }) == 0, "a privacy veto while the vault is read: not posted")
+  h.handle_sensor_event(SensorToMain::Focus(wa_pr(7801)), now)
+  debug_assert(post(trigger(), ("tok-kai", "u-kai", "kai@example.com"), fn() { () }) == 0, "the vault already on another account: not posted")
+  debug_assert(post(ProactivityApiCmd::AnchorTrigger("ws-1", AnchorType::Github, "github:afk-surf/cue/pull/7802", BreakpointKind::IdlePause, "dev-1", h.service.governance.auth_epoch, now, trigger_context([], [])), lin_vault, fn() { () }) == 0, "a trigger without a stamp: never posted")
+  debug_assert(post(trigger(), lin_vault, fn() { h.apply_service_effects(h.service.sync_config(wa_cfg(session=kai))) }) == 0, "another account while the vault is read: not posted")
+  debug_assert(post(trigger(), ("tok-kai", "u-kai", "kai@example.com"), fn() { h.dispose() }) == 0, "the host gone while the vault is read: not posted")
+}
+
+test "wave A R3: only a file that entered the pool under its own real path is read as a local document" {
+  let mut now = 1797230000000L
+  let doc_path = "/Users/lin/Notes/plan.md"
+  let mut reads = 0
+  let st = LocalDocStat::{ is_file: true, is_dir: false, nlink: 1L, blocks: 8L, size: 9L, mtime_ms: now, dev: 1L, ino: 9L, ctime_ns: 5L }
+  let port = LocalDocFsPort::{
+    realpath: fn(p) { Some(p) },
+    lstat: fn(p) { if p == doc_path { Some(st) } else { None } },
+    read_utf8_no_follow: fn(p, _n) { reads += 1; if p == doc_path { Some((st, "the plan.")) } else { None } },
+  }
+  let sent : Array[ProactivityApiCmd] = []
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { sent.push(cmd) })
+  let live = proactivity_live_gate()
+  let fs_st = ProactivityFsState::new(live~)
+  // (the fs worker's realpath: the document is its own real path, the link is not)
+  let real = fn(p : String) { if p == "/Users/lin/Notes/link.md" { Some(doc_path) } else { Some(p) } }
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+    proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { None }, doc_fs=Some(port), realpath=real, mono_ms=fn() { now })
+  })
+  let h = wa_signed_in(fn() { now }, "sess-1", fs=Some(fs), api=Some(api), live~)
+  let idle = fn(n : Int) -> String {
+    h.handle_sensor_event(SensorToMain::Focus(wa_pr(n)), now)
+    now += 47_000L
+    h.drain()
+    h.drain()
+    wa_trigger_body(sent, "github:afk-surf/cue/pull/" + n.to_string()).unwrap_or("")
+  }
+  // (in the pool, but never marked as under its own real path: realpath equal and under the folder allowed, unread)
+  let _ = h.hot_pool.admit(HotFileAdmission::new(doc_path, HotFileSource::AxDocument))
+  let b1 = idle(7900)
+  debug_assert(reads == 0 && b1 != "" && !b1.contains("local_docs"), "not entered under its own real path: never read")
+  // (entered through a link: the worker's answer leaves it unmarked)
+  let _ = h.hot_pool.admit(HotFileAdmission::new("/Users/lin/Notes/link.md", HotFileSource::ClipboardFileUrl))
+  h.resolve_direct("/Users/lin/Notes/link.md")
+  h.drain()
+  debug_assert(wa_direct(h, "/Users/lin/Notes/link.md") == Some(false), "a link is not its own real path")
+  // (the worker's answer marks the document itself)
+  h.resolve_direct(doc_path)
+  h.drain()
+  debug_assert(wa_direct(h, doc_path) == Some(true), "marked")
+  let b2 = idle(7901)
+  debug_assert(reads == 1 && b2.contains("\"local_docs\":[{\"name\":\"plan.md\""), "entered under its own real path: read and sent: " + b2)
+  h.dispose()
+}
+
+test "wave A R3: Lane F letting a decision go lets its Spotlight query go, and the worker never runs it" {
+  let now = 1797240000000L
+  let live = proactivity_live_gate()
+  let fs_st = ProactivityFsState::new(live~)
+  let held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)] = []
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) { held.push((cmd, emit)) })
+  let host = ProactivityHost::new(None, None, supported=true, fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin", live~)
+  let home = "/Users/lin"
+  let engine = LaneFEngine::new(
+    fn() { now },
+    fn() { now },
+    HotFilePool::new(fn() { now }, home),
+    home,
+    fn(_p) { None },
+    spotlight_async=Some(fn(q, k) { host.ask_spotlight(q, k) }),
+  )
+  let input = LaneFInput::{
+    anchor: None, text: "send report.pdf now", app_bundle_id: "com.tinyspeck.slackmacgap",
+    place_labels: [], scope_key: "s-abort", settled_at_ms: now, settled_at_mono_ms: Some(now),
+    decision_guard: DecisionGuard::{ auth_epoch: 1, context_epoch: 1, window_id: Some(2L), input_text_hash: "h" },
+    is_guard_current: fn(_) { true }, is_dismissed: fn(_) { false },
+    local_only: false, local_match_enabled: true, cloud_rank_enabled: false, may_call_cloud: None, aborted: None,
+  }
+  let mut got : Option[LaneFDecision] = None
+  engine.decide(input, fn(d) { got = Some(d) })
+  debug_assert(held.length() == 1 && held[0].0 is ProactivityFsCmd::Spotlight(_, _, _, _), "asked of the fs worker")
+  engine.abort_in_flight()
+  let mut runs = 0
+  let (c, e) = held.remove(0)
+  proactivity_fs_step(fs_st, c, e, stat_probe=fn(_p) { None }, spotlight=fn(_h, _q) { runs += 1; LaneFSpotlightResult::{ paths: [], truncated: false } }, mono_ms=fn() { now })
+  host.drain()
+  debug_assert(runs == 0 && got.is_none(), "a query its decision let go never runs mdfind, and answers nothing")
+  host.dispose()
+}
+
+test "wave A R4: a trigger goes only when the stamp's and the vault's accounts are both named and the same" (w : World) {
+  let now = 1797250000000L
+  let lin = proactivity_session_id(true, "u-lin", "lin@example.com")
+  let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
+  let post = fn(h : ProactivityHost, vault : (String, String, String)) -> Int {
+    h.sync_live()
+    let cmd = ProactivityApiCmd::AnchorTrigger("ws-1", AnchorType::Github, "github:afk-surf/cue/pull/7810", BreakpointKind::IdlePause, "dev-1", h.service.governance.auth_epoch, now, trigger_context([], [LocalDoc::{ name: "plan.md", excerpt: "secret plan" }], live=Some(h.live_stamp(true))))
+    let mut sends = 0
+    proactivity_api_step(w, "https://salix.example", place, cmd, fn(_e) { () }, h.live, read_identity=Some(fn() { Some(vault) }), transport=Some(fn(_o, _b, _cb) { sends += 1 }))
+    sends
+  }
+  let unknown = wa_signed_in(fn() { now }, "active")
+  debug_assert(post(unknown, ("tok-lin", "u-lin", "lin@example.com")) == 0, "asked before the account was known: never posted")
+  unknown.dispose()
+  let named = wa_signed_in(fn() { now }, lin)
+  debug_assert(post(named, ("tok-lin", "", "")) == 0, "a vault that names no account: never posted")
+  debug_assert(post(named, ("tok-lin", "u-lin", "lin@example.com")) == 1, "both named and the same: posted")
+  named.dispose()
+}
+
+test "wave A R4: a download is its own real path only when it is one" {
+  let mut now = 1797260000000L
+  let dl = "/Users/lin/Downloads"
+  let notes = dl + "/notes.md"
+  let link = dl + "/link.md"
+  let mut reads = 0
+  let st = LocalDocStat::{ is_file: true, is_dir: false, nlink: 1L, blocks: 8L, size: 10L, mtime_ms: now, dev: 1L, ino: 11L, ctime_ns: 5L }
+  let port = LocalDocFsPort::{
+    realpath: fn(p) { Some(p) },
+    lstat: fn(p) { if p == notes || p == link { Some(st) } else { None } },
+    read_utf8_no_follow: fn(p, _n) { reads += 1; if p == notes || p == link { Some((st, "the notes.")) } else { None } },
+  }
+  let queue : Array[(String, String)] = []
+  let real = fn(p : String) { if p == link { Some(notes) } else { Some(p) } }
+  let live = proactivity_live_gate()
+  let fs_st = ProactivityFsState::new(live~)
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) {
+    proactivity_fs_step(fs_st, cmd, emit, stat_probe=fn(_p) { Some(HotFileStat::{ inode_key: "1:1", mtime_ms: now, size_bytes: 10L }) }, watch_drain=fn() { let out = queue.copy(); queue.clear(); out }, doc_fs=Some(port), realpath=real, mono_ms=fn() { now })
+  })
+  let sent : Array[ProactivityApiCmd] = []
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { sent.push(cmd) })
+  let h = ProactivityHost::new(None, None, supported=true, api_worker=Some(api), fs_worker=Some(fs), now_ms=fn() { now }, home_directory="/Users/lin", downloads_dir=dl, watch_has_events=fn() { queue.length() > 0 }, live~)
+  h.apply_service_effects(h.service.sync_config(wa_cfg()))
+  h.handle_sensor_admitted(8181)
+  h.handle_sensor_event(SensorToMain::Environment(false, true, false, true, false), now)
+  h.set_doc_roots([dl])
+  h.start_fs_watch()
+  h.drain()
+  let idle = fn(n : Int) -> String {
+    h.handle_sensor_event(SensorToMain::Focus(wa_pr(n)), now)
+    now += 47_000L
+    h.drain()
+    h.drain()
+    wa_trigger_body(sent, "github:afk-surf/cue/pull/" + n.to_string()).unwrap_or("")
+  }
+  // (a link saved into Downloads: in the pool, never read)
+  queue.push(("D", "link.md"))
+  h.drain()
+  h.drain()
+  debug_assert(wa_direct(h, link) == Some(false), "a link is not its own real path")
+  let b1 = idle(8000)
+  debug_assert(reads == 0 && b1 != "" && !b1.contains("local_docs"), "a download through a link is never read")
+  // (a file saved into Downloads itself: read and sent)
+  queue.push(("D", "notes.md"))
+  h.drain()
+  h.drain()
+  debug_assert(wa_direct(h, notes) == Some(true), "a download under its own real path")
+  let b2 = idle(8001)
+  debug_assert(reads == 1 && b2.contains("\"local_docs\":[{\"name\":\"notes.md\""), "read and sent: " + b2)
+  h.dispose()
+}
+
+test "wave A R4: an older realpath answer never marks a newer entry at the same path" {
+  let now = 1797270000000L
+  let held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)] = []
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) { held.push((cmd, emit)) })
+  let h = wa_signed_in(fn() { now }, "sess-1", fs=Some(fs))
+  let p = "/Users/lin/Notes/a.md"
+  // (answer the held realpath ask `i` with `direct`)
+  let answer = fn(i : Int, direct : Bool) {
+    for x in held { if x.0 is ProactivityFsCmd::Realpath(seq, q) && seq == i { (x.1)(ProactivityFsEv::Realpath(seq, q, direct)) } }
+    h.drain()
+  }
+  let _ = h.hot_pool.admit(HotFileAdmission::new(p, HotFileSource::ClipboardFileUrl))
+  h.resolve_direct(p)
+  h.hot_pool.remove(p)
+  let _ = h.hot_pool.admit(HotFileAdmission::new(p, HotFileSource::ClipboardFileUrl))
+  h.resolve_direct(p)
+  let mut first = -1
+  let mut second = -1
+  for x in held { if x.0 is ProactivityFsCmd::Realpath(seq, _) { if first < 0 { first = seq } else { second = seq } } }
+  debug_assert(first > 0 && second > first, "asked twice")
+  answer(first, true)
+  debug_assert(wa_direct(h, p) == Some(false), "the older answer (its own real path then) does not mark the newer entry")
+  answer(second, false)
+  debug_assert(wa_direct(h, p) == Some(false), "the newer answer holds")
+  answer(second, true)
+  debug_assert(wa_direct(h, p) == Some(false), "an answer is taken once")
+  h.dispose()
+}
+
+test "wave B1: a realpath ask that never reached the fs worker, the old account's asks, and one a direct admission answered are forgotten" {
+  let now = 1797280000000L
+  let held : Array[(ProactivityFsCmd, (ProactivityFsEv) -> Unit)] = []
+  let fs : ui::Worker[ProactivityFsCmd, ProactivityFsEv] = ui::Worker::inline(fn(cmd, emit) { held.push((cmd, emit)) })
+  let h = wa_signed_in(fn() { now }, "sess-1", fs=Some(fs))
+  let p = "/Users/lin/Downloads/a.md"
+  // (an admission that said its real path itself: an older ask's answer no longer marks it)
+  let _ = h.hot_pool.admit(HotFileAdmission::new(p, HotFileSource::ClipboardFileUrl))
+  h.resolve_direct(p)
+  h.hot_pool.remove(p)
+  let stamp = match h.admission_gate.stamp(h.service.governance.auth_epoch, h.file_watch_allowed()) {
+    Some(s) => s
+    None => { debug_assert(false, "admission open"); return }
+  }
+  h.admit_watched_file(p, HotFileSource::DownloadComplete, stamp, None, direct=true)
+  debug_assert(wa_direct(h, p) == Some(true) && h.direct_asks.get(p).is_none(), "the admission's own answer stands, the ask forgotten")
+  for x in held { if x.0 is ProactivityFsCmd::Realpath(seq, q) { (x.1)(ProactivityFsEv::Realpath(seq, q, false)) } }
+  h.drain()
+  debug_assert(wa_direct(h, p) == Some(true), "the old answer does not overwrite it")
+  // (the old account's asks go with it; the sequence only goes up)
+  h.resolve_direct("/Users/lin/Notes/b.md")
+  let seq = h.direct_seq
+  h.reset_wave3b_state()
+  debug_assert(h.direct_asks.get("/Users/lin/Notes/b.md").is_none() && h.direct_seq == seq, "forgotten, the sequence kept")
+  // (an ask the worker did not take is not waited on)
+  fs.close()
+  h.resolve_direct("/Users/lin/Notes/c.md")
+  debug_assert(h.direct_asks.get("/Users/lin/Notes/c.md").is_none(), "an ask never sent is not kept")
+  h.dispose()
+}
+
+test "wave B1 R2: an Apply queued under one account is never sent under another; its caller is told it went nowhere" (w : World) {
+  let now = 1797290000000L
+  let lin = proactivity_session_id(true, "u-lin", "lin@example.com")
+  let kai = proactivity_session_id(true, "u-kai", "kai@example.com")
+  let held : Array[ProactivityApiCmd] = []
+  let api : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, _emit) { held.push(cmd) })
+  let h = wa_signed_in(fn() { now }, lin, api=Some(api))
+  let draft = LocalRunDraft::{ workspace_id: "ws-1", draft_id: "d-1", draft_rev: 2, mail_key: "mk-1", intent_epoch: "ie-1" }
+  let answers : Array[String] = []
+  h.launch_here(LocalRunLaunch::{ draft, device_id: "dev-1", runtime: "codex", target_dir: "/Users/lin/code", action_generation: "lcg_1" }, fn(a) { answers.push(a.error_code.unwrap_or("ok")) })
+  let place = comma_host::Place::{ memory: true, dir: "", keychain_service: "" }
+  // (posts `cmd` through the API worker's step under `vault`: how many times it reached the network, and what it said)
+  let post = fn(cmd : ProactivityApiCmd, vault : (String, String, String)) -> (Int, Array[ProactivityApiEv]) {
+    let mut sends = 0
+    let evs : Array[ProactivityApiEv] = []
+    proactivity_api_step(w, "https://salix.example", place, cmd, fn(e) { evs.push(e) }, h.live, read_identity=Some(fn() { Some(vault) }), transport=Some(fn(_o, _b, _cb) { sends += 1 }))
+    (sends, evs)
+  }
+  let lin_apply = held[0]
+  h.apply_service_effects(h.service.sync_config(wa_cfg(session=kai)))
+  let (n1, evs1) = post(lin_apply, ("tok-kai", "u-kai", "kai@example.com"))
+  debug_assert(n1 == 0, "Lin's Station Apply never goes under Kai")
+  let told = if evs1.length() != 1 { "" } else { match evs1[0] { ProactivityApiEv::ApplyTaskDone(_, _, _, _, ApplyTaskResult::Failed(code, _, no_effect), _) => code + (if no_effect { " no_effect" } else { "" }); _ => "" } }
+  debug_assert(told == "aborted no_effect", "told it went nowhere")
+  let (n2, _) = post(lin_apply, ("tok-lin", "u-lin", "lin@example.com"))
+  debug_assert(n2 == 0, "nor under Lin once the account moved on")
+  // (an Apply that says nothing of what it was asked under never goes)
+  let bare = match lin_apply { ProactivityApiCmd::ApplyTask(a, b, c, d, e, f, g, r, call) => ProactivityApiCmd::ApplyTask(a, b, c, d, e, f, g, r, ApplyCall::{ ..call, live: None }); x => x }
+  debug_assert(post(bare, ("tok-kai", "u-kai", "kai@example.com")).0 == 0, "no stamp: not sent")
+  // (Kai's own goes)
+  held.clear()
+  h.launch_here(LocalRunLaunch::{ draft, device_id: "dev-1", runtime: "codex", target_dir: "/Users/kai/code", action_generation: "lcg_2" }, fn(a) { answers.push(a.error_code.unwrap_or("ok")) })
+  debug_assert(post(held[0], ("tok-kai", "u-kai", "kai@example.com")).0 == 1, "the account's own Apply is sent")
+  h.dispose()
+}
+
+test "wave B1 R2: no fs worker, no realpath ask kept" {
+  let h = ProactivityHost::new(None, None, supported=true, now_ms=fn() { 1797290000000L }, home_directory="/Users/lin")
+  h.resolve_direct("/Users/lin/Notes/a.md")
+  debug_assert(h.direct_asks.get("/Users/lin/Notes/a.md").is_none(), "not waited on")
+  h.dispose()
+}
+
+test "file card host (#7781): the last `[windowCorner]` line it writes before it ends is not lost" (w : World) {
+  let dir = "/tmp/comma-fch-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(dir)
+  let prog = dir + "/host.sh"
+  let _ = fs_write_atomic(prog, "#!/bin/sh\necho 'other line /Users/lin/secret.md' >&2\necho '[windowCorner] last placement' >&2\nexit 0\n", mode_0600=true)
+  let _ = ls_fs_chmod_exec(prog)
+  let evs : Array[String] = []
+  file_card_run_child(w, 3, prog, ProactivityChildLink::new([]), fn(ev : FileCardWorkerEv) {
+    match ev { FileCardWorkerEv::Diag(g, l) => evs.push(g.to_string() + " " + l); FileCardWorkerEv::Exited(_, _) => evs.push("exited"); _ => () }
+  })
+  debug_assert(evs == ["3 [windowCorner] last placement", "exited"], "kept before the exit")
+}

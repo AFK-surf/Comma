@@ -3744,9 +3744,12 @@ fn keepalive_notice(parent : view::View, f : Frame) -> Unit {
           let label_fn = fn() { if d == 1 { msg("sandbox_keepalive_days_one", args=[("days", "1")]) } else { msg("sandbox_keepalive_days_other", args=[("days", "\{d}")]) } }
           let _ = plain_button(rg, label_fn, fn() { comma_ui::cause(fn() { days.set(d) }) }, fn(pill : view::View) {
             let selected = fn() { days.get() == d }
+            // (an unchosen one under the hand as a secondary-gray Button: bg-secondary and text-primary, held bg-tertiary;
+            // either held sunk as a flat Button's; never a scale)
+            let hd = comma_ui::hand(pill)
             let _ = pill.padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_xs, comma_tokens::space_sm, comma_tokens::space_xs))).shrink(view::Live::Is(0.0))
-            comma_ui::face(pill, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if selected() { c.bg_brand_solid } else { c.bg_primary } }, edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, if selected() { c.border_brand } else { c.border_secondary }) })
-            let _ = words_node(pill, label_fn, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if selected() { c.text_white } else { c.text_secondary } }, weight=comma_tokens::weight_medium)
+            comma_ui::face(pill, fn() { comma_tokens::radius_md }, fn() { let c = comma_ui::colors(); if selected() { c.bg_brand_solid } else { hd.neutral(c.bg_primary) } }, edge=fn() { let c = comma_ui::colors(); (comma_tokens::border_width_default, if selected() { c.border_brand } else { c.border_secondary }) }, insets=fn() { hd.sink() })
+            let _ = words_node(pill, label_fn, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if selected() { c.text_white } else { hd.ink(c.text_secondary, c.text_primary) } }, weight=comma_tokens::weight_medium)
           })
         }
       })
@@ -4629,8 +4632,8 @@ fn task_chips(f : Frame, meta : Option[comma_app_state::TaskMeta], labels : Arra
           let _ = faces.box(fn(av : view::View) -> Unit {
             let _ = av.shrink(view::Live::Is(0.0))
             .margin(view::Live::Is((if idx == 0 { 0.0 } else { -comma_tokens::space_xs }, 0.0, 0.0, 0.0)))
-            .radius(view::Live::Is(comma_tokens::radius_full))
-            .ring(view::Live::By(fn() { (comma_tokens::space_xxs, 0.0, comma_ui::colors().todo_kanban_bg_card_primary) }))
+            // (`ring-2 ring-todo-kanban-bg-card-primary`: the hole round each face, under it (seat_node))
+            comma_ui::seat_node(av, comma_tokens::space_xxs, fn() { comma_ui::colors().todo_kanban_bg_card_primary })
             let _ = keyed_face(av, m, fn() { resolve_face(id_) }, fn() { people_avatar_of(m, id_) }, size=comma_ui::AvatarSize::Avatar2xs)
           })
         }
@@ -5101,7 +5104,7 @@ fn task_sequence_node(head : view::View, f : Frame, id : String, sequence~ : Opt
             }
             let g = comma_ui::icon_node(b, ic(icon), comma_ui::tw(3.0), fn() { let c = comma_ui::colors(); if blocked { c.text_disabled } else { c.markdown_icon_primary } })
             if !blocked {
-              let _ = g.scale(view::Live::By(fn() { if b.pressed() { comma_tokens::motion_scale_tactile_pressed } else { 1.0 } }))
+              let _ = g.scale(view::Live::By(fn() { if b.pressed() && ui::pointing() != ui::Pointing::Mouse { comma_tokens::motion_scale_tactile_pressed } else { 1.0 } }))
             }
             comma_ui::ring_node(b, ink=comma_ui::focus_ink_gray())
           })
@@ -5855,8 +5858,10 @@ fn feed_page_end(content : view::View, port : view::View, scroll : view::Scroll,
   })
 }
 
-// (the narrow feed (`< 768`): the columns as tabs (`rounded-full border px-lg py-xs text-sm font-medium`, the chosen
-// one `border-secondary bg-todo-kanban-bg-card-primary shadow-xs`, the rest `text-tertiary`) over the one chosen)
+// (the narrow feed (`< 768`): the columns as tabs (`rounded-full border px-lg py-xs text-sm font-medium`, the rest
+// `text-tertiary`) over the one chosen, one pill (`SegmentedIndicator`: `rounded-full border border-secondary
+// bg-todo-kanban-bg-card-primary shadow-xs`) sliding behind the chosen one; until it is measured, the chosen tab wears
+// that look itself (`TaskFeedNarrowTabs`, #7086))
 fn feed_narrow(parent : view::View, f : Frame, deck : FeedDeck, sorted : signals::Computed[Array[comma_app_state::FeedEntry]]) -> Unit {
   let entries = fn() { sorted.get() }
   let chosen : signals::Signal[comma_app_state::TaskState] = signals::signal(signals::untracked(fn() { let xs = deck.cols.get(); if xs.length() > 0 { xs[0] } else { comma_app_state::TaskState::NeedsReview } }))
@@ -5871,17 +5876,24 @@ fn feed_narrow(parent : view::View, f : Frame, deck : FeedDeck, sorted : signals
     let _ = col.box(fn(tabs : view::View) -> Unit {
       let _ = tabs.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
       .says(view::Live::By(fn() { Some(view::said(view::Role::TabList, label=msg("task_feed_region"))) }))
+      let seg = comma_ui::segmented_indicator_node(tabs, fn() { chosen.get().id() }, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().todo_kanban_bg_card_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
       tabs.each(fn() { deck.cols.get() }, fn(s : comma_app_state::TaskState) { s.id() }, fn(tv : view::View, item : signals::Signal[comma_app_state::TaskState]) -> Unit {
         let s = signals::untracked(fn() { item.get() })
-        let _ = plain_button(tv, fn() { feed_column_label(s) }, fn() { comma_ui::cause(fn() { chosen.set(s) }) }, fn(b : view::View) {
+        let btn = plain_button(tv, fn() { feed_column_label(s) }, fn() { comma_ui::cause(fn() { chosen.set(s) }) }, fn(b : view::View) {
           let on = fn() { chosen.get() == s }
+          // (the chosen tab's own look only until the pill is behind it)
+          let worn = fn() { on() && !seg.is_ready() }
+          // (an unchosen tab under the hand: bg-secondary and its words text-primary, held bg-tertiary and sunk; never a
+          // scale)
+          let hd = comma_ui::hand(b, on=fn() { !on() })
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
-          comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { if on() { comma_ui::colors().todo_kanban_bg_card_primary } else { 0L } }, edge=fn() { (comma_tokens::border_width_default, if on() { comma_ui::colors().border_secondary } else { 0L }) }, shadow=fn() { if on() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
-          let _ = words_node(b, fn() { feed_column_label(s) }, comma_tokens::type_small, fn() { if on() { comma_ui::colors().text_primary } else { comma_ui::colors().text_tertiary } }, weight=comma_tokens::weight_medium)
+          comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { if worn() { comma_ui::colors().todo_kanban_bg_card_primary } else if on() { 0L } else { hd.neutral(0L) } }, edge=fn() { (comma_tokens::border_width_default, if worn() { comma_ui::colors().border_secondary } else { 0L }) }, shadow=fn() { if worn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
+          let _ = words_node(b, fn() { feed_column_label(s) }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { hd.ink(c.text_tertiary, c.text_primary) } }, weight=comma_tokens::weight_medium)
           let _ = b.box(fn(n : view::View) -> Unit {
             let _ = n.words(view::Live::By(fn() { "\{feed_in(entries, s).length()}" }), look=comma_ui::words_in(comma_tokens::type_mini)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
           })
         })
+        seg.register(s.id(), btn)
       })
     })
     let _ = col.box(fn(one : view::View) -> Unit {
@@ -6007,7 +6019,11 @@ fn feed_entry_node(parent : view::View, f : Frame, deck : FeedDeck, s : comma_ap
   let earlier = if steps.length() > 1 { steps.length() - 1 } else { 0 }
   let _ = plain_button(parent, fn() { e.title }, fn() { if !signals::untracked(fn() { replying.get() }) { select("") } }, fn(card : view::View) {
     let _ = card.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_lg)))
-    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().todo_kanban_bg_card_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    // (under the hand as a board's card is (`task_card`): bg-quaternary-hover, lazily; held sunk as a flat Button's; never
+    // a scale)
+    let hover_t = lazy_task_hover(card)
+    let hd = comma_ui::hand(card)
+    comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { let t = hover_t(); let c = comma_ui::colors(); if t <= 0.0 { c.todo_kanban_bg_card_primary } else { comma_ui::mix(c.bg_quaternary_hover, t, c.todo_kanban_bg_card_primary) } }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { hd.sink() })
     let _ = card.box(fn(a : view::View) -> Unit {
       let _ = a.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       .ground(view::Live::By(fn() { feed_avatar_ground(e.state) }))

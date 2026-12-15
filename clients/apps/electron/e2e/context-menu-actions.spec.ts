@@ -1,25 +1,18 @@
 import { type ElectronApplication, type Locator } from "@playwright/test";
-import { electron, expect, test } from "./electron-test";
+import { expect, test } from "./electron-test";
 import {
   clickElectronMenuItem,
   focusElectronWindow,
   hideElectronWindow,
 } from "./electron-operations";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { recordElectronOnboardingCompleted } from "../../../e2e/helpers/electron-profile";
+import { realpath } from "node:fs/promises";
 import {
   chatSmokeWorkspace,
   chatSmokeWorkspaceChat,
   startChatSmokeStub,
 } from "../../../e2e/p0/chat-stub";
-import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
-import { closeElectronTestApp } from "./close-electron-test-app";
 import { waitForApplicationMenuItem } from "./e2e-wait-helpers";
 
-const electronAppDir = resolve(process.cwd(), "apps/electron");
-const electronMain = resolve(electronAppDir, ".vite/build/main.js");
 const externalDocsUrl = "https://example.com/context-menu";
 const assistantReplyMarkdown = [
   `[External docs](${externalDocsUrl})`,
@@ -30,17 +23,6 @@ const assistantReplyMarkdown = [
   "const copiedThroughMain = true",
   "```",
 ].join("\n");
-
-function electronEnv(baseUrl: string) {
-  const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...env } = process.env;
-  return {
-    ...env,
-    COMMA_API_BASE_URL: baseUrl,
-    COMMA_ELECTRON_STARTUP_SESSION_EMAIL: "context-menu@comma.local",
-    COMMA_ELECTRON_STARTUP_SESSION_TOKEN: "context-menu-session-token",
-    NODE_ENV: "test",
-  };
-}
 
 test(
   "Electron text and link context menus use the Main-owned clipboard",
@@ -382,19 +364,16 @@ function waitForOsClipboard(app: ElectronApplication, expected: string) {
 
 test(
   "application menu navigates Comma and reflects shortcut and sidebar state",
-  { tag: "@mac" },
-  async () => {
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron }) => {
     const apiStub = await startChatSmokeStub();
-    const userDataDir = await mkdtemp(join(tmpdir(), "comma-application-menu-e2e-"));
-    recordElectronOnboardingCompleted(userDataDir, [apiStub.userId]);
-    const app = await electron.launch({
-      args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: electronEnv(apiStub.baseUrl),
-    });
+    const { app, mainWindow: page, userDataDir } = sharedElectron;
     try {
-      const page = await findElectronWindowByNativeRole(app, "main-window");
-      await page.waitForLoadState("domcontentloaded");
+      sharedElectron.useApi(apiStub.server);
+      await sharedElectron.signIn({
+        email: "context-menu@comma.local",
+        userId: apiStub.userId,
+      });
       await page.bringToFront();
       const nativeWindow = await app.browserWindow(page);
       // A desktop that keeps another app in front never gives the focus: the failed test's report names that app.
@@ -463,9 +442,8 @@ test(
       ).toBe(true);
       expect((await item("go-inbox"))?.icon).toBe(true);
       expect((await item("go-inbox"))?.label).toContain("G → I");
-      expect((await item("go-search"))?.accelerator).toMatch(
-        /(Super|Command|Meta)\+K/i
-      );
+      const defaultGoSearchAccelerator = (await item("go-search"))?.accelerator ?? "";
+      expect(defaultGoSearchAccelerator).toMatch(/(Super|Command|Meta)\+K/i);
       expect((await item("drive-upload"))?.enabled).toBe(false);
       const installedMenu = await app.evaluateHandle(({ Menu }) =>
         Menu.getApplicationMenu()
@@ -532,6 +510,19 @@ test(
       await click("browser-close-tab");
       await click("go-shortcuts");
       await expect(page).toHaveURL(/category=keyboard-shortcuts/);
+      // The shared app's application menu outlives the test: its accelerator is back at the default before it ends.
+      await page.evaluate(() =>
+        window.commaNative!.appPreferences.update({
+          clientSettings: { appShortcutOverrides: {} },
+        })
+      );
+      expect(
+        (
+          await waitForApplicationMenuItem(app, "go-search", {
+            accelerator: defaultGoSearchAccelerator,
+          })
+        ).accelerator
+      ).toBe(defaultGoSearchAccelerator);
       await hideElectronWindow(
         app,
         await app.evaluateHandle(
@@ -543,9 +534,7 @@ test(
           .enabled
       ).toBe(false);
     } finally {
-      await closeElectronTestApp(app);
       await apiStub.close();
-      await rm(userDataDir, { recursive: true, force: true });
     }
   }
 );

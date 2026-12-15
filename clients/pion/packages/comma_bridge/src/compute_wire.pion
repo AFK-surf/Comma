@@ -1,0 +1,90 @@
+// Settings › Devices' workloads between comma_app's page (compute_workloads.pion) and the core (comma_core
+// compute.pion): the page asks through `set_compute_workloads_ask` (each ask the core's `ComputeCmd`); the core's
+// `ComputeView` reaches the page each time it changes (`compute_workloads_feed`). Devices left, nothing is read.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn compute_ask_cmd(a : comma_app::WorkloadsAsk) -> comma_core::ComputeCmd {
+  match a {
+    comma_app::WorkloadsAsk::Open(ws, after) => comma_core::ComputeCmd::Open(ws, after)
+    comma_app::WorkloadsAsk::Close => comma_core::ComputeCmd::Close
+    comma_app::WorkloadsAsk::Refresh => comma_core::ComputeCmd::Refresh
+    comma_app::WorkloadsAsk::Create(t, ws, env, name, retry) => comma_core::ComputeCmd::Create(t, ws, env, name, retry)
+    comma_app::WorkloadsAsk::Detail(t, ws, id) => comma_core::ComputeCmd::Workload(t, ws, id)
+    comma_app::WorkloadsAsk::Retry(t, ws, id, g) => comma_core::ComputeCmd::Retry(t, ws, id, g)
+    comma_app::WorkloadsAsk::Rename(t, ws, id, name) => comma_core::ComputeCmd::Rename(t, ws, id, name)
+    comma_app::WorkloadsAsk::Delete(t, ws, id, g, rid, confirmed) => comma_core::ComputeCmd::Delete(t, ws, id, g, rid, confirmed)
+  }
+}
+
+///|
+/// A workload as the page reads it.
+pub fn compute_workload_of(w : comma_protocol::ComputeWorkload) -> comma_app::Workload {
+  let uses : Array[(String, String, String)] = []
+  for u in w.uses { uses.push((u.kind, u.id, u.label)) }
+  comma_app::Workload::{
+    id: w.id, environment_id: w.environment_id, name: w.name, kind: w.kind, revision: w.revision, generation: w.generation,
+    desired_state: w.desired_state, observed_state: w.observed_state, phase: w.phase,
+    deletion: match w.deletion { Some(d) => Some(comma_app::WorkloadDeletion::{ request_id: d.request_id, phase: d.phase, generation: d.generation, error: d.error }); None => None },
+    provider: w.provider, device_id: w.device_id, can_rename: w.can_rename, can_delete: w.can_delete, can_retry: w.can_retry, uses,
+    uses_truncated: w.uses_truncated,
+    owned: w.owned, problem: w.problem, has_actions: w.has_actions, has_uses: w.has_uses, has_owner: w.has_owner, has_problem: w.has_problem,
+  }
+}
+
+fn compute_opt(w : Option[comma_protocol::ComputeWorkload]) -> Option[comma_app::Workload] {
+  match w { Some(x) => Some(compute_workload_of(x)); None => None }
+}
+
+///|
+/// The core's page as the page reads it.
+pub fn compute_shown_of(v : comma_core::ComputeView) -> comma_app::WorkloadsShown {
+  let envs : Array[(String, Bool, String)] = []
+  let rows : Array[comma_app::Workload] = []
+  match v.projection {
+    Some(p) => {
+      for e in p.environments { envs.push((e.id, e.can_create, e.unavailable_reason)) }
+      for w in p.workloads { rows.push(compute_workload_of(w)) }
+    }
+    None => ()
+  }
+  let answers : Array[(Int, Option[comma_app::Workload], String, Int)] = []
+  for a in v.answers { answers.push((a.0, compute_opt(a.1.workload), a.1.code, a.1.status)) }
+  let p = v.projection
+  comma_app::WorkloadsShown::{
+    workspace: v.workspace, read: p.is_some(), can_manage: match p { Some(x) => x.can_manage; None => false },
+    workspace_name: match p { Some(x) => x.workspace_name; None => "" }, environments: envs, workloads: rows,
+    next_cursor: match p { Some(x) => x.next_cursor; None => "" }, error: v.error,
+    creation: match v.creation { Some(c) => (c.request_id, c.environment_id, c.name); None => ("", "", "") },
+    accepted: compute_opt(v.accepted), creation_read_error: v.creation_read_error,
+    deletion: match v.deletion { Some(d) => (d.workload_id, d.request_id, d.generation, d.uncertain, d.can_continue, d.terminal); None => ("", "", 0L, false, false, "") },
+    deletion_workload: match v.deletion { Some(d) => compute_opt(d.workload); None => None },
+    observation_paused: v.observation_paused, answers, cancelled: v.cancelled,
+  }
+}
+
+// The core's page to the page, as it changes; the page's way to the core given once.
+fn Bridge::compute_from_core(self : Bridge) -> Unit {
+  let x = self.extra
+  if !x.compute_asks {
+    x.compute_asks = true
+    let dispatch = self.ports.dispatch
+    comma_app::set_compute_workloads_ask(Some(fn(a : comma_app::WorkloadsAsk) { dispatch(comma_core::CoreCmd::Compute(compute_ask_cmd(a))) }))
+  }
+  let ver = self.ports.core.version_compute()
+  if ver != x.compute_seen {
+    x.compute_seen = ver
+    comma_app::compute_workloads_feed(compute_shown_of(self.ports.core.compute()))
+  }
+}
+
+// Devices left: the core reads the page no more (the page opens it again as it shows).
+fn Bridge::compute_from_model(self : Bridge, tab : Option[comma_app_state::SettingsTab]) -> Unit {
+  let open = tab == Some(comma_app_state::SettingsTab::Devices)
+  let x = self.extra
+  if x.compute_open && !open { (self.ports.dispatch)(comma_core::CoreCmd::Compute(comma_core::ComputeCmd::Close)) }
+  x.compute_open = open
+}

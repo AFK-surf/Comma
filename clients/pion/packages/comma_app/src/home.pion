@@ -2116,7 +2116,7 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
           b.switch_by(refreshing, fn(g : view::View, on : Bool) -> Unit {
             let glyph = comma_ui::icon_node(g, ic(if on { "LoadingCircleIcon" } else { "ReloadIcon" }), 14.0, fn() { let c = comma_ui::colors(); comma_ui::mix(c.text_primary, hand.shown(b), c.text_tertiary) })
             if on {
-              let _ = glyph.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * glyph.cycle(1000.0) } }))
+              ui::cycle_spin(glyph, 1000.0)
             }
           })
         }, disabled=fn() { refreshing() || no_source() })

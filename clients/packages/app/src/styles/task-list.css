@@ -94,10 +94,6 @@ button.comma-task-label-chip:focus-visible {
   background: var(--color-bg-quaternary-hover);
 }
 
-.comma-task-label-chip[data-interactive="true"]:active {
-  transform: scale(var(--motion-scale-tactile-pressed));
-}
-
 /* Task card platform & host chip: 16px brand/machine mark with 6px leading
    inset and 8px trailing inset so square icons never crowd the rounded border. */
 .comma-task-platform-chip {
@@ -264,12 +260,6 @@ button.comma-task-label-chip:focus-visible {
     background-color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
     color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
     transform var(--motion-duration-press-recoil) var(--motion-easing-press-recoil);
-}
-
-.comma-task-panel-add-label[data-pressed] {
-  transform: scale(var(--motion-scale-pressed));
-  transition-duration: var(--motion-duration-press-travel);
-  transition-timing-function: var(--motion-easing-press-travel);
 }
 
 .comma-task-panel-add-label svg {

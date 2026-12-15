@@ -60,7 +60,7 @@ test("TestMetadataAdvertisesLocalFileIndexVersion", async () => {
 test("TestLocalFileReadScopeRefusesEveryMethodExceptReadRef", async () => {
   const c = scopedConnector("0123456789abcdef0123456789abcdef", { name: "attachment-reader" });
   for (const method of [
-    "exec", "read", "write", "delete", "stat", "list", "glob", "grep", "computer_use", "read_stream", "write_stream", "process_start", "process_list",
+    "exec", "read", "write", "delete", "stat", "list", "glob", "grep", "find_files", "computer_use", "read_stream", "write_stream", "process_start", "process_list",
     "process_write", "process_tail", "process_stop", "http_request", "agent_runtime_input", "runtime_probe", "meeting_join", "meeting_send_chat", "meeting_artifact_read",
   ]) {
     assert.match((await dispatchError(c, method)) ?? "", /not permitted/, `method ${method} was not refused by the scope`);

@@ -74,7 +74,7 @@ defmodule SalixIM.GroupTriage.Adapter do
   evaluation: `{:silence, reason}` keeps the batch silent with no
   evaluation; `{:ok, state}` gives the evaluator that work's state (`nil`
   for none) — for ordinary `:triage`, only in a chat without outside
-  members; for an AI colleague (`:lead`/`:operator`), whenever all
+  members; for an AI colleague (`:operator`), whenever all
   triggering senders in the batch prove `:internal_only` (human senders,
   plus live-verified workspace root bots/apps on Slack; internal
   evaluation and Router-handoff input only, never posted directly to the

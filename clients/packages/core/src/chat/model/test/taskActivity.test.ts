@@ -11,6 +11,7 @@ import {
   taskActivity,
   transcriptMessages,
   withActivityHistory,
+  withEarlier,
   withLoopRuns,
 } from "../taskActivity";
 
@@ -276,5 +277,108 @@ describe("Task Activity", () => {
       message(1, [milestone("Not mine")], { actor_type: "user", agent_id: undefined }),
     ]);
     expect(forged[0]?.milestones).toBeUndefined();
+  });
+
+  it("tracks liveMilestone across consecutive milestones, replies, follow-ups, loop runs, and withEarlier", () => {
+    // First-round milestone
+    const first = read([
+      brief(1),
+      message(2, [milestone("Collected logs")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+    ]);
+    const act1 = taskActivity(first);
+    expect(act1?.liveMilestone).toBe("Collected logs");
+
+    // Consecutive standalone milestones update liveMilestone to the latest one
+    const second = read([
+      brief(1),
+      message(2, [milestone("Collected logs")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+      message(3, [milestone("Comparing prod and staging")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+    ]);
+    const act2 = taskActivity(second);
+    expect(act2?.liveMilestone).toBe("Comparing prod and staging");
+    expect(act2?.key).not.toBe(act1?.key);
+
+    // Another role (Router) posting a visible message does not clear Worker's liveMilestone
+    const withRouterMsg = read([
+      brief(1),
+      message(2, [milestone("Comparing prod and staging")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+      message(3, [text("Checking in from Router")], {
+        participant_id: "ptp_router",
+        agent_id: "agt_router",
+      }),
+    ]);
+    expect(taskActivity(withRouterMsg)?.liveMilestone).toBe(
+      "Comparing prod and staging"
+    );
+
+    // Same Worker posting a visible reply clears liveMilestone
+    const settled = read([
+      brief(1),
+      message(2, [milestone("Comparing prod and staging")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+      message(3, [text("Here is the root cause.")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+    ]);
+    expect(taskActivity(settled)?.liveMilestone).toBeUndefined();
+
+    // User follow-up starts a new group and clears prior unsettled liveMilestone
+    const afterFollowUp = read([
+      brief(1),
+      message(2, [milestone("Stale round step")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+      person(3, "Check staging too"),
+    ]);
+    expect(taskActivity(afterFollowUp)?.liveMilestone).toBeUndefined();
+
+    // New Loop run clears prior unsettled liveMilestone
+    const loopMsgs = read([
+      brief(1),
+      message(2, [milestone("Run 1 step")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+      message(5, [text("Run 2 started")], {
+        participant_id: "ptp_router",
+        agent_id: "agt_router",
+      }),
+    ]);
+    expect(
+      taskActivity(loopMsgs, [{ seq: 4, at: 1_720_000_004 }])?.liveMilestone
+    ).toBeUndefined();
+
+    // Trailing Loop wake with no subsequent message yet also clears stale liveMilestone
+    const trailingLoopMsgs = read([
+      brief(1),
+      message(2, [milestone("Run 1 step")], {
+        participant_id: "ptp_worker",
+        agent_id: "agt_worker",
+      }),
+    ]);
+    expect(
+      taskActivity(trailingLoopMsgs, [{ seq: 4, at: 1_720_000_004 }])?.liveMilestone
+    ).toBeUndefined();
+
+    // withEarlier preserves liveMilestone
+    const earlier = withEarlier(act2, "reading");
+    expect(earlier?.liveMilestone).toBe("Comparing prod and staging");
+    expect(earlier?.earlier).toBe("reading");
   });
 });

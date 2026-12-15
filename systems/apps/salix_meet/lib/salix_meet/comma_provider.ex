@@ -297,7 +297,7 @@ defmodule SalixMeet.CommaProvider do
     end
   end
 
-  defp requested_url([], _requested), do: {:error, :meet_url_not_in_current_source}
+  defp requested_url([], ""), do: {:error, :missing_meet_url}
   defp requested_url([url], ""), do: {:ok, url}
   defp requested_url(_urls, ""), do: {:error, :ambiguous_meet_urls}
 
@@ -307,7 +307,7 @@ defmodule SalixMeet.CommaProvider do
     case Enum.find(urls, fn url ->
            url == requested or (code != "" and meeting_code(url) == code)
          end) do
-      nil -> {:error, :meet_url_not_in_current_source}
+      nil -> validate_direct_meet_url(requested)
       matched -> {:ok, matched}
     end
   end
@@ -1145,7 +1145,9 @@ defmodule SalixMeet.CommaProvider do
 
   defp task_status_text(%{"status" => "error"} = event, _lang, _text) do
     case first_nonblank([event["message"], event["error"]]) do
-      "" -> "Could not join the meeting. Send the link again in Home chat to retry."
+      "" ->
+        "Could not join the meeting. Send the link again in Home chat to retry."
+
       reason ->
         reason = String.trim_trailing(reason, ".")
         "Could not join the meeting: #{reason}. Send the link again in Home chat to retry."

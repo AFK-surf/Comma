@@ -278,6 +278,15 @@ defmodule Salix.Bindings.AgentConversations do
       })
 
   @impl SalixIM.Ports.TaskCreate
+  def voice_cua_task_model(scope),
+    do:
+      {:ok,
+       SalixAgent.VoiceCuaModel.resolve_choice(
+         %{tenant_id: scope.tenant_id, group_id: scope.group_id},
+         "worker"
+       )}
+
+  @impl SalixIM.Ports.TaskCreate
   # A runtime without a model id, on a station: the station's default model of
   # that runtime, which it must run (a sandbox Task's switch and
   # `SalixIM.TaskPlacement`, for a person's computer or a new sandbox, ask

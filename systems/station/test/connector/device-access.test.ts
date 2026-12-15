@@ -27,6 +27,7 @@ test("TestDesktopDeviceAccessSetsTheComputersOneValue", async () => {
   const files = tempDir();
   writeFileSync(join(files, "hello.txt"), "hello", { mode: 0o600 });
   const asked = desktop(config, "", files);
+  asked.setHooksForTest({ findFilesDeps: { platform: "linux" } });
   const other = desktop(config, SCOPE_LOCAL_FILE_READ);
   assert.equal(other.currentScope(), "", "the other connection kept its own file's scope");
   const ask = async (params: Record<string, unknown>) => (await Effect.runPromise(asked.dispatchForTest("a", "device_access", params))) as Record<string, unknown>;
@@ -37,13 +38,16 @@ test("TestDesktopDeviceAccessSetsTheComputersOneValue", async () => {
   assert.deepEqual([asked.currentScope(), asked.metadata().capabilities!.access, asked.metadata().capabilities!.scope], [SCOPE_LOCAL_FILE_READ, "off", SCOPE_LOCAL_FILE_READ]);
   await eventually(() => other.currentScope() === SCOPE_LOCAL_FILE_READ, "the other connection following off");
   assert.ok(Exit.isFailure(await Effect.runPromiseExit(asked.dispatchForTest("r", "read", { path: "hello.txt" }))), "off read a file");
+  assert.ok(Exit.isFailure(await Effect.runPromiseExit(asked.dispatchForTest("f", "find_files", { query: "hello" }))), "off ran find_files");
   // The 2-level request of before: false keeps an off computer off, true is full, false then is read.
   assert.equal((await ask({ allow_operations: false })).access, "off");
   assert.deepEqual(await ask({ allow_operations: true }), { access: "full", allows_operations: true });
   assert.equal(asked.currentScope(), "");
   await eventually(() => other.currentScope() === "", "the other connection following full");
+  assert.ok(Exit.isSuccess(await Effect.runPromiseExit(asked.dispatchForTest("f", "find_files", { query: "hello" }))), "full refused find_files");
   assert.deepEqual(await ask({ allow_operations: false }), { access: "read", allows_operations: false });
   assert.ok(Exit.isSuccess(await Effect.runPromiseExit(asked.dispatchForTest("r", "read", { path: "hello.txt" }))), "read refused a file read");
+  assert.ok(Exit.isSuccess(await Effect.runPromiseExit(asked.dispatchForTest("f", "find_files", { query: "hello" }))), "read refused find_files");
   assert.ok(Exit.isFailure(await Effect.runPromiseExit(asked.dispatchForTest("e", "exec", { command: "true" }))), "read ran a command");
   assert.ok(Exit.isFailure(await Effect.runPromiseExit(asked.dispatchForTest("a", "device_access", { access: "all" }))), "an unknown level was taken");
   assert.equal(accessOf(config.raw()), "read");

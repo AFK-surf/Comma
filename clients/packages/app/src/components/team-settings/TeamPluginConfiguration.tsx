@@ -100,7 +100,7 @@ export function TeamPluginConfiguration({
         plugin={plugin}
         reauthorizingConnectionId={plugin.reauthorizing}
       />
-      {plugin.id === "feishu" || plugin.id === "lark" ? (
+      {plugin.id === "feishu" || plugin.id === "lark" || plugin.id === "slack" ? (
         <PersonalImSettingsSection groupId={groupId} provider={plugin.id} />
       ) : null}
     </div>

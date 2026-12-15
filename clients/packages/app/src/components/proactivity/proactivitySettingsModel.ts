@@ -63,13 +63,6 @@ export function withoutExcludedWindow(
   };
 }
 
-/** Muted apps, the soonest to come back first. */
-export function mutedAppsByReturn(runtime: ProactivityRuntimeSnapshot | undefined) {
-  return (runtime?.mutedApps ?? []).toSorted(
-    (left, right) => left.mutedUntilMs - right.mutedUntilMs
-  );
-}
-
 /** The apps where Apply has been checked to keep the file as an unsent draft. */
 export function verifiedPasteApps(runtime: ProactivityRuntimeSnapshot | undefined) {
   return [

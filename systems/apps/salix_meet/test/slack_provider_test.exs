@@ -1461,13 +1461,20 @@ defmodule SalixMeet.SlackProviderTest do
       }
     }
 
-    assert {:error, :meet_url_not_in_current_source} =
+    assert {:error, :invalid_google_meet_url} =
+             SalixMeet.SlackProvider.join_from_router(connect, source, %{
+               "meet_url" => "https://evil.example.com/abc-defg-hij"
+             })
+
+    assert RuntimeDriver.calls() == []
+
+    assert {:ok, %{"status" => "joining", "provider" => "slack"}} =
              SalixMeet.SlackProvider.join_from_router(connect, source, %{
                "meet_url" => "https://meet.google.com/abc-defg-hij"
              })
 
-    assert RuntimeDriver.calls() == []
-    assert meeting_ids() == []
+    assert [join_call] = RuntimeDriver.calls()
+    assert get_in(join_call, ["state", "meet_url"]) == "https://meet.google.com/abc-defg-hij"
   end
 
   test "Feishu provider accepts a real bot mention with one Meet URL and bypasses Router",
@@ -2154,12 +2161,7 @@ defmodule SalixMeet.SlackProviderTest do
       }
     end
 
-    # A link the request names must be the link of the thread.
-    assert {:error, :meet_url_not_in_current_source} =
-             SalixMeet.LarkProvider.join_from_router(connect, source.("om_ask", "omt_one"), %{
-               "meet_url" => "https://meet.google.com/xyz-abcd-efg"
-             })
-
+    # Explicit valid meet_url is accepted even when absent from the thread; omitting it still requires a unique thread link.
     assert {:error, :meeting_source_not_unique} =
              SalixMeet.LarkProvider.join_from_router(connect, source.("om_ask2", "omt_two"), %{})
 
@@ -2176,6 +2178,17 @@ defmodule SalixMeet.SlackProviderTest do
     assert state["lark_ref"]["thread_id"] == "omt_one"
     assert state["lark_ref"]["root_message_id"] == "om_root"
     assert state["lark_ref"]["trigger_message_id"] == "om_ask"
+
+    explicit_source =
+      put_in(source.("om_ask4", ""), ["metadata", "root_message_id"], "om_root_explicit")
+
+    assert {:ok, %{"meeting_id" => explicit_id, "status" => "joining"}} =
+             SalixMeet.LarkProvider.join_from_router(connect, explicit_source, %{
+               "meet_url" => "https://meet.google.com/xyz-abcd-efg"
+             })
+
+    assert {:ok, %{"state" => explicit_state}, _etag} = Store.get(explicit_id)
+    assert explicit_state["meet_url"] == "https://meet.google.com/xyz-abcd-efg"
   end
 
   test "Lark gets one notice per runtime join status, in the thread of the meeting",

@@ -1326,7 +1326,7 @@ fn preview_api(clock : FakeClock, paths : Array[String]) -> ui::Worker[Proactivi
         ",\"expires_at_ms\":" + (clock.now_ms + 60000L).to_string() + ",\"stale_unverified\":false,\"discussion_updated\":false,\"root_key\":\"rk\",\"mail_key\":\"mk-1\",\"intent_epoch\":\"ie-1\"," +
         "\"title\":\"Q4 Rollout\",\"body_markdown\":\"# Plan\\nhttps://example.com/spec\",\"evidence_rev\":\"ev-1\",\"snapshot_at_ms\":1000,\"contributing_sources\":[{\"source_id\":\"s-1\",\"toolkit\":\"slack\",\"label\":\"#eng\",\"url\":\"https://example.com/thread\",\"read_status\":\"unread\"}]}"
       ProactivityApiCmd::PreviewDiscard(_, _, _, _) => "{\"ok\":true,\"row_generation\":7,\"burn_at_ms\":" + (clock.now_ms + 10000L).to_string() + ",\"undo_window_ms\":10000}"
-      ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _) => "{\"ok\":true,\"conversation_id\":\"c-9\",\"group_id\":\"g-9\",\"task_id\":\"t-9\"}"
+      ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _, _) => "{\"ok\":true,\"conversation_id\":\"c-9\",\"group_id\":\"g-9\",\"task_id\":\"t-9\"}"
       _ => "{\"ok\":true}"
     }
     match interpret_proactivity_api_response(cmd, 200, body) {
@@ -1550,7 +1550,7 @@ test "proactivity preview save & sources: the system's save panel, the path chec
   // Convert in the sandbox: the Apply goes out, and the Task made ends the preview.
   let opened_tasks : Array[String] = []
   h.set_on_open_task(fn(m : MadeTask) { opened_tasks.push(m.conversation_id) })
-  (cb.on_convert_to_task)(comma_app::ProactiveTaskTarget::Sandbox, "")
+  (cb.on_convert_to_task)(comma_app::ProactiveTaskTarget::Sandbox, "", false)
   debug_assert(paths.contains("POST /v1/comma/proactive/proposals/mk-1/apply") && h.preview_window_model.busy_action.untracked() == "convert", "the sandbox Apply sent")
   h.drain()
   debug_assert(opened_tasks == ["c-9"], "the Task made opens")
@@ -1848,6 +1848,7 @@ test "proactivity_card E2E (PR-E): focus -> 250 ms -> async T1 -> show -> receip
   sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
   h.drain()
   debug_assert(h.hot_pool.entries().length() == 1, "the copied screenshot is in T0")
+  now_ms.v += 130_000L
 
   // 1. #7538 diagnostics: a field in a window without an id abstains as no_window_id once the text settles; a focus
   // without the field's frame as no_frame.
@@ -2020,7 +2021,7 @@ test "proactivity_card (PR-E): file card words, placement, substance and a Dismi
   debug_assert(en.reason(LaneFVia::T0A, Some(HotFileSource::DownloadComplete), 60_000L) == "Downloaded 1 minute ago", "en 1 minute")
   debug_assert(en.reason(LaneFVia::T0A, None, 150_000L) == "Saved 3 minutes ago", "en 2.5 minutes rounds up")
   debug_assert(zh.reason(LaneFVia::T0A, Some(HotFileSource::ClipboardFileUrl), 120_000L) == "2 分钟前复制", "zh minutes")
-  debug_assert(zh.reason(LaneFVia::T0B, None, 0L) == "匹配你输入的文件名" && zh.attach == "应用", "zh words")
+  debug_assert(zh.reason(LaneFVia::T1, None, 0L) == "适合这条消息" && zh.attach == "应用", "zh words")
   debug_assert(en.age(59_400L) == "59s ago" && en.age(59_600L) == "1m ago" && en.age(90L * 60_000L) == "2h ago" && en.age(48L * 3_600_000L) == "2d ago", "age")
   debug_assert(en.source(Some(HotFileSource::AxDocument)) == "Open document" && zh.source(None) == "最近的文件", "source")
   debug_assert(lane_f_substance("发一下，  这个文件！") == lane_f_substance("发一下这个文件") && lane_f_substance("a+b") == "a+b", "substance")
@@ -2043,6 +2044,7 @@ test "proactivity_card (PR-E): file card words, placement, substance and a Dismi
     app_name: "Slack",
     mode: FileCardActionMode::Attach,
     shown: true,
+    drag_state: CardDragState::Idle,
     settled_at_ms: 0L,
     last_key_at_ms: 0L,
     anchor_rect: r,

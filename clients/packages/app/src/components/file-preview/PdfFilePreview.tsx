@@ -65,6 +65,8 @@ const thumbPadding = spacing.sm;
 const thumbGap = spacing.xxs;
 /** A selection smaller than this on either side is a click, not an area. */
 const minRegion = 4;
+/** Shown heights closer than this (CSS px) are a tie: the earlier page is the one being read. */
+const shownTolerance = 1e-6;
 /** Pages and thumbnails mounted on each side of the one being read, besides those near the view. */
 const mountedAround = 2;
 
@@ -524,15 +526,17 @@ export function PdfFilePreview({
       )
         gliding.current = undefined;
       const top = pageAt(tops, scrollTop);
-      // The page being read is the one that fills most of the view; the earlier one on a tie.
+      // The page being read is the one that fills most of the view; the earlier one on a tie. A page's shown part is
+      // its height less what the view cuts off, so whole pages of one height tie exactly at any offset.
       const bottom = scrollTop + clientHeight;
       let current = top;
       let mostShown = 0;
       for (let page = top; page < tops.length && tops[page]! < bottom; page += 1) {
         const height = sizes[page]!.height * scale;
-        const overlap =
-          Math.min(bottom, tops[page]! + height) - Math.max(scrollTop, tops[page]!);
-        if (overlap > mostShown) {
+        const above = Math.max(0, scrollTop - tops[page]!);
+        const below = Math.max(0, tops[page]! + height - bottom);
+        const overlap = height - above - below;
+        if (overlap > mostShown + shownTolerance) {
           mostShown = overlap;
           current = page;
         }

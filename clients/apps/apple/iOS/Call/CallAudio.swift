@@ -81,7 +81,7 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
     // MARK: Lifetime
 
     /// Call after microphone permission is granted. Throws if the audio system refuses the call.
-    func start() throws {
+    @MainActor func start() throws {
         let session = AVAudioSession.sharedInstance()
         #if os(watchOS)
         try session.setCategory(.playAndRecord, mode: .voiceChat)
@@ -118,7 +118,7 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
         }
     }
 
-    func stop() {
+    @MainActor func stop() {
         lock.withLock { running = false; ringing = false }
         buffer.clear()
         observers.forEach(NotificationCenter.default.removeObserver)
@@ -232,7 +232,7 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
     private func firstPlayback() {
         let first = lock.withLock { () -> Bool in defer { reportedPlayback = true }; return !reportedPlayback }
         guard first else { return }
-        stopRinging()
+        Task { @MainActor [weak self] in self?.stopRinging() }
         onPlaybackStarted?()
     }
 
@@ -284,7 +284,7 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
     }
 
     /// The tone stops once the agent is heard, never on a timer.
-    func stopRinging() {
+    @MainActor private func stopRinging() {
         let stop = lock.withLock { () -> Bool in defer { ringing = false }; return ringing }
         if stop { ringer.stop() }
     }
@@ -307,7 +307,7 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
             self?.reportOutput()
         })
         observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            self?.restartAfterConfigurationChange()
+            Task { @MainActor [weak self] in self?.restartAfterConfigurationChange() }
         })
     }
 
@@ -315,7 +315,7 @@ final class CallAudio: VoicePlaybackSink, @unchecked Sendable {
 
     /// A route change can stop the engine; resume it. The jitter buffer keeps its audio and marks, and the source
     /// node pulls from it again once the engine runs.
-    private func restartAfterConfigurationChange() {
+    @MainActor private func restartAfterConfigurationChange() {
         guard lock.withLock({ running }), !engine.isRunning else { return }
         Self.log.info("Call audio: engine configuration changed; restarting")
         do {

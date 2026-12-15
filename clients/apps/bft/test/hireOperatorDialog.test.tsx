@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BftApiError, createBftApi } from "../src/api";
 import { HireOperatorDialog } from "../src/HireOperatorDialog";
 import { messages } from "../src/messages";
-import { hireRequest, initialHireForm, templateCharter } from "../src/operatorModel";
+import {
+  hireRequest,
+  initialHireForm,
+  templateCharter,
+  type HireDraft,
+} from "../src/operatorModel";
 import { ApiContext } from "../src/resource";
 
 afterEach(cleanup);
@@ -31,7 +36,20 @@ const options = {
   defaults: { timezone: "UTC", work_beat_cron: "0 9 * * 1-5" },
 };
 
-function setup(canCreate = true, membersComplete = true) {
+const draft: HireDraft = {
+  template: "engineering_oncall",
+  name: "Night watch",
+  charter: "Watch the payment alerts at night.\nRed lines: never restart production.",
+};
+
+const charter = () =>
+  (
+    screen.getByRole("textbox", {
+      name: new RegExp(t.charterLabel),
+    }) as HTMLTextAreaElement
+  ).value;
+
+function setup(canCreate = true, membersComplete = true, drafted?: HireDraft) {
   const api = createBftApi();
   vi.spyOn(api, "operatorHireOptions").mockResolvedValue({
     ...options,
@@ -44,7 +62,12 @@ function setup(canCreate = true, membersComplete = true) {
   });
   render(
     <ApiContext value={api}>
-      <HireOperatorDialog onClose={() => undefined} org="acme" viewerId="usr_maya" />
+      <HireOperatorDialog
+        onClose={() => undefined}
+        org="acme"
+        viewerId="usr_maya"
+        {...(drafted ? { draft: drafted } : {})}
+      />
     </ApiContext>
   );
   return { hire, user: userEvent.setup() };
@@ -161,35 +184,65 @@ describe("HireOperatorDialog", () => {
     });
   });
 
-  it("fills the charter with each role's way of working, and names its persona", async () => {
+  it("fills the charter with each role's responsibilities and red lines only", async () => {
     const { user } = setup();
     await screen.findByDisplayValue(t.templates.customer_support.name);
-    const charter = () =>
-      (
-        screen.getByRole("textbox", {
-          name: new RegExp(t.charterLabel),
-        }) as HTMLTextAreaElement
-      ).value;
 
-    expect(charter()).toContain(t.styleTitle);
-    expect(charter()).toContain(t.templates.customer_support.style);
-    expect(charter()).not.toContain(t.templates.customer_support.persona);
-    expect(
-      screen.getByText(new RegExp(t.templates.customer_support.persona))
-    ).toBeInTheDocument();
+    expect(charter()).toBe(t.templates.customer_support.charter);
 
     await user.click(
       screen.getByRole("radio", {
         name: new RegExp(t.templates.engineering_oncall.title),
       })
     );
-    expect(charter()).toContain(t.templates.engineering_oncall.style);
-    expect(charter()).not.toContain(t.templates.customer_support.style);
+    expect(charter()).toBe(t.templates.engineering_oncall.charter);
 
     await user.click(
       screen.getByRole("radio", { name: new RegExp(t.templates.custom.title) })
     );
-    expect(charter()).toBe(`${t.styleTitle}\n${t.templates.custom.style}`);
+    expect(charter()).toBe("");
+  });
+
+  it("opens an agent's draft for the viewer to check, and hires only when they confirm", async () => {
+    const { hire, user } = setup(true, true, draft);
+
+    expect(await screen.findByDisplayValue(draft.name)).toBeInTheDocument();
+    expect(charter()).toBe(draft.charter);
+    expect(screen.getByText(t.draftNotice)).toBeInTheDocument();
+    expect(
+      screen.getByRole("radio", {
+        name: new RegExp(t.templates.engineering_oncall.title),
+      })
+    ).toBeChecked();
+    // The viewer leads it; no tool is picked for them.
+    expect(screen.getByText("Maya Chen · maya@example.com")).toBeInTheDocument();
+    for (const box of screen.getAllByRole("checkbox", { hidden: true }))
+      expect(box).not.toBeChecked();
+    expect(hire).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: t.hireConfirm }));
+    await waitFor(() => expect(hire).toHaveBeenCalledTimes(1));
+    expect(hire.mock.calls[0]?.[1]).toEqual({
+      name: draft.name,
+      role_template: "engineering_oncall",
+      charter: draft.charter,
+      lead_user_id: "usr_maya",
+      plugin_ids: [],
+      timezone: expect.any(String),
+      work_beat_cron: "0 9 * * 1-5",
+    });
+  });
+
+  it("no longer calls it an agent's draft once another role is picked", async () => {
+    const { user } = setup(true, true, draft);
+    await screen.findByDisplayValue(draft.name);
+
+    await user.click(
+      screen.getByRole("radio", { name: new RegExp(t.templates.data_ops.title) })
+    );
+    expect(screen.queryByText(t.draftNotice)).toBeNull();
+    expect(screen.getByDisplayValue(t.templates.data_ops.name)).toBeInTheDocument();
+    expect(charter()).toBe(t.templates.data_ops.charter);
   });
 
   it("says so and does not submit when the member may not create a Swarm", async () => {

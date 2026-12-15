@@ -32,9 +32,15 @@ pub struct CodingReposView {
 
 ///|
 /// The account's machines in the workspace (`task_machines`): the stations under Your devices and the computers that
-/// need their station installed or updated; `known` once both reads answered.
+/// need their station installed or updated; `known` once both reads answered (the stations perhaps only as kept from
+/// before); `live` once the stations were also read from the server in the workspace (where a place is settled from);
+/// `settled` once this round's reads answered: the computers, and the stations read again.
 pub struct TaskMachinesView {
   pub known : Bool
+  pub live : Bool
+  pub settled : Bool
+  // A refused list can settle the dialog, but can never authorize a cached station.
+  pub verified : Bool
   pub stations : Array[comma_protocol::TaskMachine]
   pub installs : Array[comma_protocol::TaskInstall]
 }
@@ -79,7 +85,7 @@ pub fn Core::coding_branches(self : Core, owner : String, name : String) -> Opti
 pub fn Core::task_machines(self : Core) -> TaskMachinesView {
   let d = self.devices
   if d.machines_ws != self.current_workspace.unwrap_or("") {
-    return TaskMachinesView::{ known: false, stations: [], installs: [] }
+    return TaskMachinesView::{ known: false, live: false, settled: false, verified: false, stations: [], installs: [] }
   }
   let listed = self.station_list_view(d.machines_ws)
   let enrolled = match listed {
@@ -87,7 +93,15 @@ pub fn Core::task_machines(self : Core) -> TaskMachinesView {
     None => []
   }
   let (stations, installs) = comma_protocol::task_machines(enrolled, d.computers.unwrap_or([]))
-  TaskMachinesView::{ known: (match listed { Some(v) => !v.loading; None => false }) && d.computers is Some(_), stations, installs }
+  let known = (match listed { Some(v) => !v.loading; None => false }) && d.computers is Some(_)
+  // (a list held now that its server answered, followed or refused, counts as read)
+  let (read, following, refused) = match self.stations.lists.get(d.machines_ws) {
+    Some(l) => (!l.reading, l.following, l.error is Some(_))
+    None => (false, false, false)
+  }
+  let verified = known && d.computers_live && (d.stations_live || following)
+  let live = verified || (known && d.computers_live && refused)
+  TaskMachinesView::{ known, live, verified, settled: live && read && d.machines_out == 0, stations, installs }
 }
 
 ///|
@@ -218,26 +232,31 @@ fn Core::read_task_machines(self : Core) -> Unit {
     return
   }
   if d.machines_ws != ws {
-    d.computers = None
+    self.restore_task_choices(ws)
   }
-  d.machines_ws = ws
-  d.machines_out = 0
-  if self.live_request("GET", comma_protocol::workspace_computers_path(ws), None, LiveReq::TaskMachines(ws, "devices")) {
+  d.machines_epoch = d.machines_epoch + 1
+  if self.live_request("GET", comma_protocol::workspace_computers_path(ws), None, LiveReq::TaskMachines(ws, d.machines_epoch)) {
     d.machines_out = d.machines_out + 1
   }
   d.ver = d.ver + 1
 }
 
-fn Core::on_task_machines(self : Core, gen : Int, ws : String, which : String, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_task_machines(self : Core, gen : Int, ws : String, epoch : Int, r : HttpResult, timed_out : Bool) -> Unit {
   let d = self.devices
-  if ws != d.machines_ws || d.machines_out == 0 {
+  if gen != self.lease_gen() || ws != d.machines_ws || epoch != d.machines_epoch || d.machines_out == 0 {
     return
   }
   d.machines_out = d.machines_out - 1
   // (a list that cannot be read lists nothing: the window offers the places it has)
-  let _ = which
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    d.computers = Some(comma_protocol::decode_workspace_computers(v, "$").unwrap_or([]))
+    match comma_protocol::decode_workspace_computers(v, "$") {
+      Ok(cs) => {
+        d.computers = Some(cs)
+        self.keep_computers(ws, cs)
+      }
+      Err(_) => d.computers = Some([])
+    }
   }, fn(_e : comma_protocol::ApiError) { d.computers = Some([]) })
+  d.computers_live = true
   d.ver = d.ver + 1
 }

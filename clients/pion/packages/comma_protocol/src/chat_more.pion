@@ -1636,6 +1636,11 @@ pub fn decode_task_line_status(v : json::Json, path : String) -> Result[Option[P
     }
   }
   for ps in all {
+    if ps.actor_role == "worker" && ps.state == "active" {
+      return Ok(Some(ps))
+    }
+  }
+  for ps in all {
     if ps.state == "active" {
       return Ok(Some(ps))
     }

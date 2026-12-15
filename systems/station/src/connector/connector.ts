@@ -17,6 +17,7 @@ import { windowsScreenBinary } from "../screens/win-desktop.ts";
 import { hasLinuxDesktop } from "../screens/linux-desktop.ts";
 import { MeetHttp, liveMeetHttp, makeMeeting, meetingArtifactRequestTimeoutMs } from "./meeting.ts";
 import { type FsMethods, MAX_OUTPUT_BYTES, grantedWorkingDir, makeFsMethods, resolvePath } from "./fs-methods.ts";
+import { type FindFilesDeps, findFiles } from "./find-files.ts";
 import { type Closer, toCloser } from "./io.ts";
 import { type Message, STREAM_FRAMES_HEADER, encodeMessage, intParam, streamBytes, stringParam } from "./message.ts";
 import { type ProcessStdin, ManagedProcess, execEnv, makeProcessTable, processStartEnv, signalGroup, spawnManaged } from "./processes.ts";
@@ -275,6 +276,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     beforeManagedProcessStart?: Effect.Effect<void>;
     /** Opens a folder to wait for its answer (`wideSearchOpened`); a test holds it as macOS holds a prompted one. */
     openFolder?: (folder: string) => Promise<unknown>;
+    findFilesDeps?: FindFilesDeps;
   } = {};
 
   // Cleanup and fatal errors.
@@ -549,6 +551,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     list: (_s, _id, p) => fs.list(p),
     glob: (_s, _id, p) => Effect.andThen(wideSearchOpened(p), fs.glob(p)),
     grep: (_s, _id, p) => Effect.andThen(wideSearchOpened(p), fs.grep(p)),
+    find_files: (_s, _id, p) => findFiles(p, { homeDir: home, ...hooks.findFilesDeps }),
     read_stream: (s, id, p) => fs.readStream(s, id, p),
     write_stream: (s, id, p) => fs.prepareWriteStream(s, id, p),
     process_start: (_s, _id, p) => processStart(p),
@@ -624,7 +627,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       // its files unless its access is off, and access itself stays manageable. client_mcp reaches only Main,
       // which allows the Mac apps the user turned on in Plugins; like a read, it stops when access is off. What Salix says
       // for the mesh (station_mesh) reaches a device that asked for it, whatever its access: a revocation must get there.
-      const deviceRead = cfg.deviceMode && (method === "device_access" || (method === "station_mesh" && meshAsked()) || (["read", "list", "stat", "read_stream", "client_mcp"].includes(method) && deviceAccessLevel() !== "off"));
+      const deviceRead = cfg.deviceMode && (method === "device_access" || (method === "station_mesh" && meshAsked()) || (["read", "list", "stat", "read_stream", "find_files", "client_mcp"].includes(method) && deviceAccessLevel() !== "off"));
       if (method !== "read_ref" && !deviceRead && scope === SCOPE_LOCAL_FILE_READ) {
         return Effect.fail(new Error(`method "${method}" is not permitted for a ${SCOPE_LOCAL_FILE_READ} station`));
       }

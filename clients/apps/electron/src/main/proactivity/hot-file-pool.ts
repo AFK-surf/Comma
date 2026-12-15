@@ -22,6 +22,8 @@ export function tierOfSource(source: HotFileSource): HotFileTier {
 }
 
 export const HOT_POOL_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const EPHEMERAL_CLIPBOARD_SHOT_TTL_MS = 30 * 60 * 1000;
+export const EPHEMERAL_CLIPBOARD_SHOT_MAX_COUNT = 8;
 export const HOT_POOL_MAX_ENTRIES = 2_000;
 export const HOT_POOL_MAX_BYTES = 2 * 1024 * 1024;
 export const HOT_POOL_MAX_PATH_BYTES = 512;
@@ -72,6 +74,7 @@ export interface HotFile {
   openedAtMs: number | null;
   modifiedAtMs: number | null;
   context?: string | undefined;
+  ephemeralExpiresAtMs?: number | undefined;
 }
 
 export type HotFileRejection =
@@ -177,7 +180,9 @@ export class HotFilePool {
   readonly #maxBytes: number;
   // Insertion order is least recently seen first. Refresh by deleting before reinsertion.
   readonly #entries = new Map<string, HotFile>();
+  readonly #ephemeral = new Set<string>();
   #bytes = 0;
+  #rev = 0;
 
   constructor({
     clock,
@@ -205,6 +210,10 @@ export class HotFilePool {
 
   get bytes() {
     return this.#bytes;
+  }
+
+  get rev() {
+    return this.#rev;
   }
 
   admit({
@@ -265,14 +274,23 @@ export class HotFilePool {
         : existing?.context
           ? { context: existing.context }
           : {}),
+      ...(allowedTempDir !== undefined
+        ? { ephemeralExpiresAtMs: now + EPHEMERAL_CLIPBOARD_SHOT_TTL_MS }
+        : {}),
     };
     this.#insert(entry);
+    this.#rev += 1;
     return entry;
   }
 
   get(path: string): HotFile | undefined {
     const entry = this.#entries.get(path);
-    if (entry && this.#clock.now() - entry.lastSeenMs > HOT_POOL_MAX_AGE_MS) {
+    if (!entry) return undefined;
+    const now = this.#clock.now();
+    if (
+      now - entry.lastSeenMs > HOT_POOL_MAX_AGE_MS ||
+      (entry.ephemeralExpiresAtMs !== undefined && now >= entry.ephemeralExpiresAtMs)
+    ) {
       this.#remove(path);
       return undefined;
     }
@@ -312,11 +330,18 @@ export class HotFilePool {
 
   clear() {
     this.#entries.clear();
+    this.#ephemeral.clear();
     this.#bytes = 0;
+    this.#rev += 1;
   }
 
   #insert(entry: HotFile) {
     this.#entries.set(entry.path, entry);
+    if (entry.ephemeralExpiresAtMs !== undefined) {
+      this.#ephemeral.add(entry.path);
+      while (this.#ephemeral.size > EPHEMERAL_CLIPBOARD_SHOT_MAX_COUNT)
+        this.#remove(this.#ephemeral.values().next().value!);
+    }
     this.#bytes += entryBytes(entry);
     this.#evictOverflow();
   }
@@ -333,13 +358,23 @@ export class HotFilePool {
     const entry = this.#entries.get(path);
     if (!entry) return;
     this.#entries.delete(path);
+    this.#ephemeral.delete(path);
     this.#bytes -= entryBytes(entry);
+    this.#rev += 1;
   }
 
   #expire(now: number) {
     for (const [path, entry] of this.#entries) {
       if (now - entry.lastSeenMs <= HOT_POOL_MAX_AGE_MS) break;
       this.#remove(path);
+    }
+    for (const path of this.#ephemeral) {
+      const entry = this.#entries.get(path);
+      if (
+        entry?.ephemeralExpiresAtMs !== undefined &&
+        now >= entry.ephemeralExpiresAtMs
+      )
+        this.#remove(path);
     }
   }
 }

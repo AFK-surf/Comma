@@ -2,12 +2,11 @@ defmodule SalixMediaTest do
   @moduledoc """
   Media generation and vision clients: each Req client POSTs a
   well-formed request to a mock provider server (Bandit on a random port) and
-  parses the canned response, plus per-turn cap enforcement via
-  `SalixMedia.Caps`.
+  parses the canned response.
   """
   use SystemsClock.Case, async: false
 
-  alias SalixMedia.{ImageGen, VideoGen, Vision, Caps}
+  alias SalixMedia.{ImageGen, VideoGen, Vision}
 
   test "subscription image edits send reference bytes and honor the returned format" do
     transport = fn url, opts ->
@@ -43,14 +42,6 @@ defmodule SalixMediaTest do
   end
 
   describe "OpenAICompat.put_chat_max_tokens/3" do
-  end
-
-  describe "Caps.check/2 (pure per-turn limits)" do
-    test "allows image.generate up to 2 and rejects the 3rd" do
-      assert :ok = Caps.check(%{}, "image.generate")
-      assert :ok = Caps.check(%{"image.generate" => 1}, "image.generate")
-      assert {:error, :cap_exceeded} = Caps.check(%{"image.generate" => 2}, "image.generate")
-    end
   end
 
   describe "clients against a mock server" do
@@ -127,6 +118,8 @@ defmodule SalixMediaTest do
     @vision_token_field_cases [
       {"Vision describe uses max_completion_tokens for newer OpenAI chat models",
        "openai/gpt-5-mini", 321, "A UI screenshot.", "max_completion_tokens", "max_tokens"},
+      {"Vision describe uses max_completion_tokens for GPT-6 chat models", "openai/gpt-6.1-terra",
+       321, "A UI screenshot.", "max_completion_tokens", "max_tokens"},
       {"Vision describe keeps max_tokens for legacy chat models", "gpt-4o-mini", 123, "A chart.",
        "max_tokens", "max_completion_tokens"}
     ]
@@ -172,6 +165,16 @@ defmodule SalixMediaTest do
 
       req = SalixMedia.MockMedia.last_request()
       assert req["max_completion_tokens"] == 4096
+      assert req["reasoning_effort"] == "low"
+
+      assert {:ok, _} =
+               Vision.describe("https://cdn/x.png",
+                 config: Map.put(config, "model", "gpt-6.1-terra")
+               )
+
+      req = SalixMedia.MockMedia.last_request()
+      assert req["max_completion_tokens"] == 4096
+      refute Map.has_key?(req, "max_tokens")
       assert req["reasoning_effort"] == "low"
 
       assert {:ok, _} =

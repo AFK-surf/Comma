@@ -51,7 +51,9 @@ struct HostWireTests {
         """#
         guard case let .show(card) = try decode(line) else { Issue.record(); return }
         #expect(card.appearance == .system)
-        #expect(card.targetWindowNumber == 0)
+        #expect(card.placementSpec == .anchored(
+            anchorRect: AnchorRect(x: 0, y: 0, width: 300, height: 36), placement: .outside, targetWindowNumber: 0
+        ))
         #expect(card.actionMode == .copyOrDrag)
         #expect(card.fileKind == .file)
         #expect(card.autoDismissMs == 0)
@@ -77,9 +79,17 @@ struct HostWireTests {
             with: #""placement":{"kind":"inside","avoidRect":{"x":130,"y":650,"width":200,"height":14}},"targetWindowNumber":4211"#
         )
         guard case let .show(card) = try decode(line) else { Issue.record(); return }
-        #expect(card.anchoring == .inside(avoid: AnchorRect(x: 130, y: 650, width: 200, height: 14)))
+        #expect(card.placementSpec == .anchored(
+            anchorRect: AnchorRect(x: 120, y: 640, width: 520, height: 40),
+            placement: .inside(avoid: AnchorRect(x: 130, y: 650, width: 200, height: 14)),
+            targetWindowNumber: 4211
+        ))
         guard case let .show(chat) = try decode(show) else { Issue.record(); return }
-        #expect(chat.anchoring == .outside)
+        #expect(chat.placementSpec == .anchored(
+            anchorRect: AnchorRect(x: 120, y: 640, width: 520, height: 40),
+            placement: .outside,
+            targetWindowNumber: 4211
+        ))
         #expect(try decode(
             #"{"type":"reposition","cardId":"c1","anchorRect":{"x":1,"y":2,"width":3,"height":4},"placement":{"kind":"inside","avoidRect":null}}"#
         ) == .reposition(cardId: "c1", anchorRect: AnchorRect(x: 1, y: 2, width: 3, height: 4), anchoring: .inside(avoid: nil)))
@@ -97,8 +107,60 @@ struct HostWireTests {
         #expect(try decode(#"{"type":"quit"}"#) == .quit)
     }
 
+    @Test func windowCornerDecodesWithoutAnchorRectAndAnchoredStillRequiresAnchorRect() throws {
+        let cornerLine = #"""
+        {"type":"show","cardId":"wc1","fileName":"report.pdf","fileExtension":"PDF","fileKind":"file",
+         "filePath":"/Users/lin/Downloads/report.pdf","reason":"Ready to drop","actionMode":"copy_or_drag",
+         "primaryActionLabel":"Copy","placement":"windowCorner","appearance":"system"}
+        """#
+        guard case let .show(card) = try decode(cornerLine) else { Issue.record(); return }
+        #expect(card.placementSpec == .windowCorner)
+        #expect(card.canDrag)
+
+        let objectFormLine = cornerLine.replacingOccurrences(
+            of: #""placement":"windowCorner""#,
+            with: #""placement":{"kind":"windowCorner"}"#
+        )
+        guard case let .show(objCard) = try decode(objectFormLine) else { Issue.record(); return }
+        #expect(objCard.placementSpec == .windowCorner)
+
+        #expect(try decode(#"{"type":"reposition","cardId":"wc1","placement":"windowCorner"}"#)
+            == .reposition(cardId: "wc1", target: .windowCorner))
+
+        // Fail-closed: anchored show/reposition without anchorRect must fail to decode.
+        let missingAnchor = #"""
+        {"type":"show","cardId":"c3","fileName":"a.pdf","filePath":"/tmp/a.pdf",
+         "actionMode":"copy_or_drag","primaryActionLabel":"Copy"}
+        """#
+        #expect(throws: DecodingError.self) { try decode(missingAnchor) }
+        let insideMissingAnchor = #"""
+        {"type":"show","cardId":"c4","fileName":"a.pdf","filePath":"/tmp/a.pdf",
+         "actionMode":"copy_or_drag","primaryActionLabel":"Copy","placement":{"kind":"inside","avoidRect":null}}
+        """#
+        #expect(throws: DecodingError.self) { try decode(insideMissingAnchor) }
+        #expect(throws: DecodingError.self) { try decode(#"{"type":"reposition","cardId":"c1"}"#) }
+        #expect(throws: DecodingError.self) {
+            try decode(#"{"type":"reposition","cardId":"c1","placement":"bogus"}"#)
+        }
+    }
+
     @Test func anUnknownCommandIsRefused() {
         #expect(throws: DecodingError.self) { try decode(#"{"type":"paste","cardId":"c1"}"#) }
+    }
+
+    @Test func updateThumbnailDecodesValidBase64AndRejectsInvalid() throws {
+        let png = Data([0x89, 0x50, 0x4E, 0x47])
+        let ok = try decode(#"{"type":"updateThumbnail","cardId":"c1","thumbnailPngBase64":"\#(png.base64EncodedString())"}"#)
+        #expect(ok == .updateThumbnail(cardId: "c1", thumbnailPNG: png))
+        #expect(throws: DecodingError.self) {
+            try decode(#"{"type":"updateThumbnail","cardId":"c1","thumbnailPngBase64":"%%%"}"#)
+        }
+        #expect(throws: DecodingError.self) {
+            try decode(#"{"type":"updateThumbnail","cardId":"c1"}"#)
+        }
+        #expect(throws: DecodingError.self) {
+            try decode(#"{"type":"updateThumbnail","cardId":"","thumbnailPngBase64":"\#(png.base64EncodedString())"}"#)
+        }
     }
 
     @Test func eventsAreOneLineEachAsMainParsesThem() {

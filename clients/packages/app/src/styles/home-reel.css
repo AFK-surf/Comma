@@ -466,10 +466,6 @@
   transform: scale(0.9);
 }
 
-.comma-fp-card-ask-send:active {
-  transform: scale(0.95);
-}
-
 .comma-fp-card-ask-send svg {
   width: 16px;
   height: 16px;
@@ -713,10 +709,6 @@
   .comma-ig-reel-arrow:hover:not([aria-disabled="true"]) {
     background: rgb(255 255 255 / 0.3);
   }
-}
-
-.comma-ig-reel-arrow:active:not([aria-disabled="true"]) {
-  transform: translateY(-50%) scale(0.95);
 }
 
 .comma-ig-reel-arrow[aria-disabled="true"] {

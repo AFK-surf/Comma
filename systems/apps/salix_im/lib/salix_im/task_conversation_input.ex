@@ -48,6 +48,7 @@ defmodule SalixIM.TaskConversationInput do
          initial when is_map(initial) <- attrs["initial_message_attrs"],
          {:ok, group} <- GroupDirectory.get_group(group_id),
          :ok <- validate_model_input(published, group, attrs),
+         attrs <- apply_cua_default_model(published, group, attrs),
          {:ok, delegator} <-
            delegator_agent(delegator_agent_id, group_id, collaboration_attrs?(attrs)),
          {:ok, worker} <- worker_agent(worker_agent_id, group_id),
@@ -208,6 +209,23 @@ defmodule SalixIM.TaskConversationInput do
     do: SalixIM.TaskModelSelection.validate_explicit(group, attrs)
 
   defp validate_model_input(_published, _group, _attrs), do: :ok
+
+  # An `explicit` Group has already refused a CUA Task without a model.
+  defp apply_cua_default_model(nil, group, attrs) do
+    if SalixIM.TaskModelSelection.cua_task?(attrs) and is_nil(attrs["session_model"]) and
+         is_nil(attrs["runs_on"]) and not is_list(attrs["sessions"]) do
+      scope = %{tenant_id: group["tenant_id"], group_id: group["group_id"]}
+
+      case SalixIM.Ports.TaskCreate.voice_cua_task_model(scope) do
+        {:ok, %{} = model} -> Map.put(attrs, "session_model", model)
+        _ -> attrs
+      end
+    else
+      attrs
+    end
+  end
+
+  defp apply_cua_default_model(_published, _group, attrs), do: attrs
 
   defp configure_model(spec, nil, group, attrs, delegator_id, worker),
     do:
@@ -416,6 +434,12 @@ defmodule SalixIM.TaskConversationInput do
                  # requester directly (or as an organization chat's draft),
                  # never through the owner's Router.
                  Conversations.task_request_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
+                 # A Quick Control Computer direct Worker Task: its progress and result
+                 # push straight back to the live CallActor (`SalixIM.QuickCuaTask`),
+                 # never through the Group's Router.
+                 Conversations.quick_cua_task?(conversation) ->
                    %{"messages" => "none", "statuses" => "none"}
 
                  true ->

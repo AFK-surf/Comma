@@ -9,9 +9,16 @@
 // A two-way stream (`duplex`: `stations.duplex`, a screen's view) keeps its writing side open after the request: what
 // is given to it (`write`) goes in order, one write under way at a time (what came meanwhile goes as one), and its
 // writing side finishes only when asked (`close_write`), once all of it went. A write the station refused ends the
-// writing side (what is left is dropped); its answer is read on, and decides.
+// writing side (what is left is dropped); its answer is read on, and decides. What came meanwhile goes as one write of
+// at most `EX_MAX_WRITE` (the rest after it), and each write done is said by how much of what was given it carried
+// (`take_wrote`). A stream may be paced (`pace`): once so much of its body was handed on and not yet taken up
+// (`ack_read`), it reads no more until some is.
 
 import "json"
+
+///|
+/// The most one write of a two-way stream carries: what came meanwhile beyond it goes in the next.
+pub let EX_MAX_WRITE : Int = 1048576
 
 ///|
 /// What an operation of an exchange is for.
@@ -65,6 +72,15 @@ pub struct Exchange {
   mut writing : Bool
   mut out_closed : Bool
   mut out_over : Bool
+  // The request's own frame still first in `out`; what the write under way carries of what was given, and what the
+  // writes done carried since the last `take_wrote`.
+  mut payload_first : Bool
+  mut writing_given : Int
+  mut wrote : Int
+  // Paced (`window` > 0): its body handed on and not yet taken up, and whether a read waits for that to shrink.
+  mut window : Int
+  mut unacked : Int
+  mut read_held : Bool
   pub mut result : Option[Result[MeshResponse, MeshError]]
 }
 
@@ -86,7 +102,7 @@ pub fn Exchange::new(conn : Int64, request : MeshRequest, body : Bytes, max_byte
     Ok(f) => (f.concat(body), None)
     Err(e) => (Bytes::new(0), Some(Err(e)))
   }
-  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream || duplex, told: false, pieces: [], duplex, out: [], writing: false, out_closed: false, out_over: false, result: failed }
+  Exchange::{ conn, payload, max_bytes, stream: -1L, reader: MeshFrameReader::new(), status: 0, headers: [], body: Bytes::new(0), finished: false, ended: false, streaming: stream || duplex, told: false, pieces: [], duplex, out: [], writing: false, out_closed: false, out_over: false, payload_first: false, writing_given: 0, wrote: 0, window: 0, unacked: 0, read_held: false, result: failed }
 }
 
 ///|
@@ -106,10 +122,47 @@ pub fn Exchange::take(self : Exchange) -> (Option[(Int, Array[(String, String)])
 
 /// A stream's next piece of body, handed on; done at its end.
 fn Exchange::pour(self : Exchange, chunk : Bytes) -> Array[ExAsk] {
+  // (only a paced stream's answer counts: a refusal's words are read whole, whoever takes them up)
+  let paced = self.window > 0 && self.status == 200
   if chunk.length() > 0 {
     self.pieces.push(chunk)
+    if paced {
+      self.unacked = self.unacked + chunk.length()
+    }
   }
-  if self.ended { self.settle(Ok(MeshResponse::{ status: self.status, headers: self.headers, body: Bytes::new(0) })) } else { [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)] }
+  if self.ended {
+    return self.settle(Ok(MeshResponse::{ status: self.status, headers: self.headers, body: Bytes::new(0) }))
+  }
+  if paced && self.unacked >= self.window {
+    self.read_held = true
+    return []
+  }
+  [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+}
+
+///|
+/// Paces the stream: it reads no more once `window` bytes of its body were handed on and not taken up (0: never).
+pub fn Exchange::pace(self : Exchange, window : Int) -> Unit {
+  self.window = window
+}
+
+///|
+/// `n` bytes of its body taken up: a read held back goes once less than the window waits.
+pub fn Exchange::ack_read(self : Exchange, n : Int) -> Array[ExAsk] {
+  self.unacked = if n >= self.unacked { 0 } else { self.unacked - n }
+  if !self.read_held || self.done() || self.unacked >= self.window {
+    return []
+  }
+  self.read_held = false
+  [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
+}
+
+///|
+/// How much of what was given the writes done since the last take carried.
+pub fn Exchange::take_wrote(self : Exchange) -> Int {
+  let n = self.wrote
+  self.wrote = 0
+  n
 }
 
 pub fn Exchange::done(self : Exchange) -> Bool {
@@ -167,8 +220,9 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
         _ => return self.settle(Err(MeshError::new("protocol", "The mesh opened no stream.")))
       }
       if self.duplex {
-        // (the request and what was given before the stream opened, as one write)
+        // (the request first, then what was given before the stream opened)
         self.out.insert(0, self.payload)
+        self.payload_first = true
         let asks = [ex_ask(ExSlot::Read, "mesh.read", self.stream, None)]
         for q in self.pump_out() {
           asks.push(q)
@@ -186,6 +240,8 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
         self.out.clear()
         return []
       }
+      self.wrote = self.wrote + self.writing_given
+      self.writing_given = 0
       self.pump_out()
     } else if a.error == "" {
       [ex_ask(ExSlot::Finish, "mesh.finish", self.stream, None)]
@@ -249,18 +305,38 @@ pub fn Exchange::on(self : Exchange, slot : ExSlot, a : MeshAnswer) -> Array[ExA
   }
 }
 
-/// A two-way stream's next write: what is given and not yet written, as one; or its finish, once all of it went and
-/// it was asked. Nothing while the stream is not open, a write is under way, or its writing side is over.
+/// A two-way stream's next write: what is given and not yet written, as one of at most `EX_MAX_WRITE` (a larger piece
+/// alone), joined once; or its finish, once all of it went and it was asked. Nothing while the stream is not open, a
+/// write is under way, or its writing side is over.
 fn Exchange::pump_out(self : Exchange) -> Array[ExAsk] {
   if self.stream < 0L || self.writing || self.out_over || self.done() {
     return []
   }
   if self.out.length() > 0 {
-    let mut b = self.out[0]
-    for i in 1..<self.out.length() {
-      b = b.concat(self.out[i])
+    let mut n = 1
+    let mut total = self.out[0].length()
+    while n < self.out.length() && total + self.out[n].length() <= EX_MAX_WRITE {
+      total = total + self.out[n].length()
+      n = n + 1
+    }
+    let b = if n == 1 { self.out[0] } else { Bytes::new(total) }
+    if n > 1 {
+      let mut at = 0
+      for i in 0..<n {
+        self.out[i].blit_to(b, 0, at, self.out[i].length())
+        at = at + self.out[i].length()
+      }
+    }
+    let rest : Array[Bytes] = []
+    for i in n..<self.out.length() {
+      rest.push(self.out[i])
     }
     self.out.clear()
+    for r in rest {
+      self.out.push(r)
+    }
+    self.writing_given = if self.payload_first { total - self.payload.length() } else { total }
+    self.payload_first = false
     self.writing = true
     return [ex_ask(ExSlot::Write, "mesh.write", self.stream, Some(b))]
   }

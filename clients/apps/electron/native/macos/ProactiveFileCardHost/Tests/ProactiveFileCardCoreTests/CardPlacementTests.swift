@@ -91,4 +91,76 @@ struct CardPlacementTests {
             cardSize: card, box: CGRect(x: 100, y: 200, width: 640, height: 60), avoid: nil, screens: [laptop]
         ) == .failure(.noRoom))
     }
+
+    @Test func windowCornerPlacesInFocusedWindowBottomRightWithDockAndEdgeClamping() throws {
+        let inset = CardPlacementSolver.cornerInset
+        let docked = (frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                      visibleFrame: CGRect(x: 0, y: 70, width: 1512, height: 879))
+
+        // Normal focused window on docked display.
+        let win = CGRect(x: 100, y: 120, width: 900, height: 680)
+        let placed = try CardPlacementSolver.placeWindowCorner(
+            cardSize: card, windowFrame: win, pointerLocation: CGPoint(x: 500, y: 500), screens: [docked]
+        ).get()
+        #expect(placed.cardFrame == CGRect(x: win.maxX - inset - card.width, y: win.minY + inset, width: card.width, height: card.height))
+        #expect(!placed.opensUpward)
+
+        // Window extending under Dock and past right screen edge: clamped to visibleFrame inset 16pt.
+        let clippedWin = CGRect(x: 1100, y: 10, width: 700, height: 600)
+        let clamped = try CardPlacementSolver.placeWindowCorner(
+            cardSize: card, windowFrame: clippedWin, pointerLocation: CGPoint(x: 500, y: 500), screens: [docked]
+        ).get()
+        #expect(clamped.cardFrame == CGRect(
+            x: docked.visibleFrame.maxX - inset - card.width,
+            y: docked.visibleFrame.minY + inset,
+            width: card.width,
+            height: card.height
+        ))
+
+        // Visible intersection too small for card: falls back to screen.visibleFrame bottom-right.
+        let tinyOverlap = CGRect(x: 1400, y: 120, width: 400, height: 500)
+        let fallback = try CardPlacementSolver.placeWindowCorner(
+            cardSize: card, windowFrame: tinyOverlap, pointerLocation: CGPoint(x: 500, y: 500), screens: [docked]
+        ).get()
+        #expect(fallback.cardFrame == CGRect(
+            x: docked.visibleFrame.maxX - inset - card.width,
+            y: docked.visibleFrame.minY + inset,
+            width: card.width,
+            height: card.height
+        ))
+    }
+
+    @Test func windowCornerFollowsSecondaryDisplayAndPointerScreenFallback() throws {
+        let inset = CardPlacementSolver.cornerInset
+        let secondary = (frame: CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+                         visibleFrame: CGRect(x: 1512, y: 0, width: 1920, height: 1055))
+
+        // Focused window on secondary display.
+        let secondWin = CGRect(x: 1600, y: 100, width: 900, height: 700)
+        let onSecondary = try CardPlacementSolver.placeWindowCorner(
+            cardSize: card, windowFrame: secondWin, pointerLocation: CGPoint(x: 200, y: 200), screens: [laptop, secondary]
+        ).get()
+        #expect(onSecondary.cardFrame == CGRect(
+            x: secondWin.maxX - inset - card.width,
+            y: secondWin.minY + inset,
+            width: card.width,
+            height: card.height
+        ))
+
+        // No focused window (nil): lands on pointer's screen (secondary, NOT primary), including top-edge y == maxY.
+        let pointerFallback = try CardPlacementSolver.placeWindowCorner(
+            cardSize: card, windowFrame: nil, pointerLocation: CGPoint(x: 2200, y: 1080), screens: [laptop, secondary]
+        ).get()
+        #expect(pointerFallback.cardFrame == CGRect(
+            x: secondary.visibleFrame.maxX - inset - card.width,
+            y: secondary.visibleFrame.minY + inset,
+            width: card.width,
+            height: card.height
+        ))
+
+        // Empty screens fails with noScreen.
+        #expect(CardPlacementSolver.placeWindowCorner(
+            cardSize: card, windowFrame: nil, pointerLocation: .zero, screens: []
+        ) == .failure(.noScreen))
+    }
 }

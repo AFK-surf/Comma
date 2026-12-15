@@ -242,7 +242,10 @@ fn home_card_ask_node(
       .points(view::Live::By(has_words))
       .alpha(view::Live::By(fn() { show_k.shown(b) }))
       .scale(view::Live::By(fn() { if ui::reduced_motion() { 1.0 } else { 0.9 + 0.1 * show_k.shown(b) } }))
-      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_brand_solid })
+      // (a primary Button's hand: bg-brand-solid-hover under the pointer and held, held sunk as a lit Button's; a mouse's
+      // press is never a scale)
+      let hand = comma_ui::hand(b, on=has_words)
+      comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); hand.ground(c.bg_brand_solid, c.bg_brand_solid_hover, c.bg_brand_solid_hover) }, insets=fn() { hand.sink(surface=comma_ui::Surface::Lit) })
       comma_ui::press_scale(b, 0.95)
       let _ = comma_ui::icon_node(b, ic("ArrowUpIcon"), 16.0, fn() { 0xFFFFFFFFL })
     })

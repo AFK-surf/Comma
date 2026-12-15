@@ -1,0 +1,127 @@
+// A message's generated UI across the session's lease (dynamic-ui.ts and test/dynamic-ui.test.ts, #7796): a widget
+// asked while no lease is open is not read, stays Loading and is never failed for it; one whose read or retry was
+// under a lease that closed stays Loading too; the next lease of the same account reads each of them again, once.
+// No network, no sleep.
+
+let DL_PATH0 : String = "/v1/comma/groups/g_1/conversations/t1/messages/m1/attachments/0"
+let DL_PATH1 : String = "/v1/comma/groups/g_1/conversations/t1/messages/m1/attachments/1"
+let DL_UI : String = "{\"kind\":\"options\",\"data\":{\"title\":\"Trains\",\"items\":[{\"primary\":\"G1\"}]}}"
+
+fn dl_count(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == "GET" && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn dl_status(h : FakeHost, index : Int) -> String {
+  match h.core.dynamic_ui("g_1", "t1", "m1", index) {
+    DynamicUiStatus::Idle => "idle"
+    DynamicUiStatus::Loading => "loading"
+    DynamicUiStatus::Ready(_) => "ready"
+    DynamicUiStatus::Failed(kind, reason) => "failed:" + kind + ":" + reason
+  }
+}
+
+// (an account kept on this device, warm started: its lease open while the session's probe is under way)
+fn dl_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.core.lease().is_some(), "the lease open")
+  h
+}
+
+// (the probe refuses the session as it answers: the lease closes, the same account stays)
+fn dl_close_lease(h : FakeHost) -> Unit {
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_0\",\"token\":\"leaked\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "probe")
+  debug_assert(h.core.lease().is_none(), "the lease closed")
+}
+
+fn dl_reopen_lease(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_0\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "probe again")
+  debug_assert(h.core.lease().is_some(), "the lease open again")
+}
+
+test "dynamic UI: a widget asked while no lease is open waits Loading, unread, and is read once the same account's lease opens" {
+  let h = dl_host()
+  dl_close_lease(h)
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 0))
+  h.advance(100L)
+  debug_assert(dl_status(h, 0) == "loading", "loading, not failed: " + dl_status(h, 0))
+  debug_assert(dl_count(h, DL_PATH0) == 0, "not read without a lease")
+
+  // (the same account's lease opens: the widget waiting is read without being asked again)
+  dl_reopen_lease(h)
+  debug_assert(dl_count(h, DL_PATH0) == 1, "read once the lease opened: \{dl_count(h, DL_PATH0)}")
+  debug_assert(h.respond("GET", DL_PATH0, 200, DL_UI), "answered")
+  debug_assert(dl_status(h, 0) == "ready", "ready: " + dl_status(h, 0))
+}
+
+test "dynamic UI: a widget unsettled as a transient phase closes the lease is read again when it opens, its retry let go" {
+  let h = dl_host()
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 0))
+  debug_assert(h.respond("GET", DL_PATH0, 502, "{\"error\":\"upstream_unavailable\"}"), "first read 502")
+  h.advance(100L)
+  debug_assert(dl_status(h, 0) == "loading" && dl_count(h, DL_PATH0) == 1, "its retry waits")
+
+  // (the lease closes for the same account while the retry's timer waits: no read, no failure)
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 1))
+  debug_assert(dl_count(h, DL_PATH1) == 1, "a second widget read under the lease")
+  dl_close_lease(h)
+  h.advance(2500L)
+  debug_assert(dl_status(h, 0) == "loading", "still loading, not failed: " + dl_status(h, 0))
+  debug_assert(dl_count(h, DL_PATH0) == 1, "the retry not sent under no lease")
+  // (the read in flight as the lease closed is answered late: let go)
+  debug_assert(h.respond("GET", DL_PATH1, 200, DL_UI), "the old read's answer")
+  debug_assert(dl_status(h, 1) == "loading", "the old lease's answer let go: " + dl_status(h, 1))
+
+  // (the lease opens again: each read again from the start, once)
+  dl_reopen_lease(h)
+  debug_assert(dl_count(h, DL_PATH0) == 2 && dl_count(h, DL_PATH1) == 2, "both read again: \{dl_count(h, DL_PATH0)} \{dl_count(h, DL_PATH1)}")
+  debug_assert(h.respond("GET", DL_PATH0, 200, DL_UI) && h.respond("GET", DL_PATH1, 200, DL_UI), "answered")
+  debug_assert(dl_status(h, 0) == "ready" && dl_status(h, 1) == "ready", "ready: " + dl_status(h, 0) + " " + dl_status(h, 1))
+  h.advance(10000L)
+  debug_assert(dl_count(h, DL_PATH0) == 2 && dl_count(h, DL_PATH1) == 2, "no retry left over from the closed lease")
+}
+
+test "dynamic UI: a retry waiting for one account's read never reads for the next account's read of the same widget" {
+  let h = cp_host(user="u_1")
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 0))
+  debug_assert(h.respond("GET", DL_PATH0, 502, "{\"error\":\"upstream_unavailable\"}"), "the first account's read 502: its retry waits 2 s")
+  h.advance(500L)
+  // (another account before the retry is due, the same Task's widget asked again)
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  cp_login(h, "u_2")
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 0))
+  debug_assert(dl_count(h, DL_PATH0) == 2, "the next account's own read: \{dl_count(h, DL_PATH0)}")
+  h.advance(2500L)
+  debug_assert(dl_count(h, DL_PATH0) == 2, "the first account's retry let go, not taken for the next one's read: \{dl_count(h, DL_PATH0)}")
+  debug_assert(h.respond("GET", DL_PATH0, 200, DL_UI) && dl_status(h, 0) == "ready", "the next account's read answered")
+}
+
+test "dynamic UI: a retry waiting as the lease closes and opens again at once never reads besides the new lease's read" {
+  let h = dl_host()
+  h.cmd(CoreCmd::LoadDynamicUi("g_1", "t1", "m1", 0))
+  debug_assert(h.respond("GET", DL_PATH0, 502, "{\"error\":\"upstream_unavailable\"}"), "502: its retry waits 2 s")
+  h.advance(500L)
+  dl_close_lease(h)
+  dl_reopen_lease(h)
+  debug_assert(dl_count(h, DL_PATH0) == 2, "read again under the new lease: \{dl_count(h, DL_PATH0)}")
+  h.advance(2500L)
+  debug_assert(dl_count(h, DL_PATH0) == 2, "the old lease's retry let go: \{dl_count(h, DL_PATH0)}")
+}
+
+test "dynamic UI: a Task together the account joined reads its generated UI by the member's route" {
+  let h = tw_host()
+  h.cmd(CoreCmd::OpenTaskIn("g_h", "t9"))
+  debug_assert(h.respond("GET", "/v1/comma/collaborations?workspace_id=ws_1", 200, TW_MEMBERSHIPS), "the memberships read")
+  h.cmd(CoreCmd::LoadDynamicUi("g_h", "t9", "m1", 0))
+  debug_assert(dl_count(h, "/v1/comma/collaborations/g_h/t9/messages/m1/attachments/0") == 1, "by the member's route")
+  debug_assert(dl_count(h, "/v1/comma/groups/g_h/conversations/t9/messages/m1/attachments/0") == 0, "never the host's Group's")
+}

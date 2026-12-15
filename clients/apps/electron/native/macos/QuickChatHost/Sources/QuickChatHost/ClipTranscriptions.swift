@@ -43,6 +43,12 @@ final class ClipTranscriptions {
         startNext()
     }
 
+    /// Audio up to `end` that is not to be transcribed (no speech in it): the next clip starts there.
+    func skip(through end: Double) {
+        guard !cancelled, end.isFinite, end > through else { return }
+        through = end
+    }
+
     func finish(through end: Double, waitForSlot: Bool) async -> Bool {
         guard !cancelled else { return false }
         if waitForSlot, !sending {

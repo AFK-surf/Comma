@@ -288,10 +288,6 @@
   box-shadow: var(--shadow-focus-gray-shadow-xs);
 }
 
-.comma-fp-greeting-subtitle-button:active {
-  transform: scale(0.98);
-}
-
 /* The window's button over Router Chat while the greeting is folded away. */
 .comma-fp-deck-pill {
   position: absolute;
@@ -321,11 +317,6 @@
   .comma-fp-deck-pill:hover {
     background: var(--color-bg-secondary-hover);
   }
-}
-
-.comma-fp-deck-pill:active {
-  transform: scale(var(--motion-scale-pressed));
-  transition-duration: var(--motion-duration-press-travel);
 }
 
 .comma-fp-deck-pill-count {
@@ -575,11 +566,6 @@
   }
 }
 
-.comma-fp-daily-row:active:not(:disabled) {
-  transform: scale(0.985);
-  transition-duration: 90ms;
-}
-
 .comma-fp-daily-row-shell {
   position: relative;
 }
@@ -808,10 +794,6 @@
   box-shadow: var(--shadow-focus-gray-shadow-xs);
 }
 
-.comma-fp-daily-inline-connect:active {
-  transform: scale(0.97);
-}
-
 /* Connected apps: the column's foot, on its bottom edge however short the
    lists are. The whole bar is one button whose hover wash bleeds past both
    edges like `.comma-fp-daily-row`, bringing the greyscale logos back to colour. */
@@ -902,11 +884,6 @@
   filter: none;
 }
 
-.comma-fp-daily-footer-action:active {
-  transform: scale(0.985);
-  transition-duration: 90ms;
-}
-
 /* Before any app is connected: one quiet sheet under the greeting, the same
    material as a deck card (hairline ring, no fill of its own). */
 .comma-fp-daily-connect {
@@ -983,10 +960,6 @@
     var(--shadow-focus-gray-shadow-xs);
 }
 
-.comma-fp-daily-connect-btn:active {
-  transform: scale(0.97);
-}
-
 /* Trailing rail: Scrollable Editorial Decision Feed + Ambient Workers */
 
 .comma-fp-deck-hemisphere {
@@ -1051,12 +1024,6 @@
   box-shadow: 0 0 0 0.5px var(--color-border-primary);
   color: var(--color-text-primary);
   outline: none;
-}
-
-.comma-fp-refresh-btn:active:not(:disabled),
-.comma-fp-refresh-btn[data-pressed]:not(:disabled) {
-  transform: scale(var(--motion-scale-tactile-pressed));
-  transition-duration: var(--motion-duration-press-travel);
 }
 
 .comma-fp-refresh-btn:disabled {
@@ -2601,10 +2568,6 @@ ol.comma-fp-prose-list {
     var(--shadow-focus-gray-shadow-xs);
 }
 
-.comma-fp-brief-option-chip:active {
-  transform: scale(0.98);
-}
-
 /* The draft: a well in the card, edited where it stands. Hover rings it;
    focus lifts it to the card's own colour with a darker ring. Its box never
    changes size, so nothing moves when the caret lands. */
@@ -2657,14 +2620,6 @@ ol.comma-fp-prose-list {
     color 150ms ease;
 }
 
-:where(.comma-fp-desk, .comma-fp-deck-sheet)
-  .comma-fp-quiet-primary-btn:active:not(:disabled),
-:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-deck-action:active,
-:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button:active,
-:where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip:active {
-  transform: scale(var(--motion-scale-pressed));
-}
-
 @media (prefers-reduced-motion: reduce) {
   .comma-fp-settled-banner {
     transform: none;
@@ -2688,18 +2643,6 @@ ol.comma-fp-prose-list {
     animation-duration: 600ms;
   }
 
-  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-quiet-primary-btn:active,
-  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-fp-deck-action:active,
-  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-review-undo-button:active,
-  :where(.comma-fp-desk, .comma-fp-deck-sheet) .comma-proactive-anchor-chip:active,
-  .comma-fp-refresh-btn:active,
-  .comma-fp-deck-pill:active,
-  .comma-fp-greeting-subtitle-button:active,
-  .comma-fp-daily-row:active,
-  .comma-fp-daily-footer-action:active,
-  .comma-fp-daily-inline-connect:active,
-  .comma-fp-daily-connect-btn:active,
-  .comma-fp-brief-option-chip:active,
   .comma-fp-card-inline-open:hover .comma-fp-card-ref-arrow,
   .comma-fp-card-source-btn:hover .comma-fp-card-ref-arrow {
     transform: none;

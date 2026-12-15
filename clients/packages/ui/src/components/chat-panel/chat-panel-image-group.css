@@ -100,14 +100,6 @@
     }
   }
 
-  .chat-panel-image-group-toggle[data-pointer-pressed="true"] {
-    scale: var(--motion-scale-pressed);
-    transition:
-      background-color var(--motion-duration-state-change)
-        var(--motion-easing-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
-  }
-
   .chat-panel-image-group-toggle:focus-visible {
     box-shadow: var(--shadow-focus-gray-shadow-xs);
   }
@@ -219,16 +211,6 @@
      would run the same properties in parallel for nothing. */
   .chat-panel-image-group-card[data-flying="true"] {
     transition: none;
-  }
-
-  .chat-panel-image-group-card[data-pointer-pressed="true"] {
-    scale: var(--motion-scale-pressed);
-    transition:
-      transform var(--motion-duration-spatial-move)
-        var(--motion-easing-surface-smooth-out),
-      opacity var(--motion-duration-spatial-move)
-        var(--motion-easing-surface-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
   }
 
   .chat-panel-image-group-card:focus-visible {
@@ -489,13 +471,6 @@
   .chat-panel-image-group-cards[data-keyboard-focus-motion="instant"]
     .chat-panel-image-group-advance {
     transition: none !important;
-  }
-
-  .chat-panel-image-group-advance[data-pointer-pressed="true"] {
-    scale: var(--motion-scale-action-pressed);
-    transition:
-      opacity var(--motion-duration-feedback-in) var(--motion-easing-surface-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
   }
 
   .chat-panel-image-group-advance:focus-visible {

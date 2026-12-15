@@ -265,16 +265,41 @@ defmodule SalixIM.IMConnectIdentityLookupTest do
     assert message =~ "already used"
   end
 
-  test "oauth_state resolves its connect (exact match, previous-release semantics)",
+  test "oauth_state resolves via O(1) index without scanning ctl/im_connects/, and startup backfill indexes legacy connects",
        %{tenant: tenant, group_id: group_id} do
     connect = create_slack!(tenant, group_id, "A-OAUTH")
 
     {:ok, raw} = SalixStore.CasRecord.get(Keys.ctl_im_connect(group_id, connect["connect_id"]))
 
+    # New Slack connect resolves via ctl/im_slack_oauth_states/ with zero S3.list calls.
+    :ok =
+      SalixStore.S3.Fake.set_fault({
+        :fail,
+        503,
+        :list,
+        Keys.ctl_im_connects_all_prefix()
+      })
+
     assert {:ok, found} =
              SalixIM.ProviderConnects.find_slack_im_connect_by_oauth_state(raw["oauth_state"])
 
     assert found["connect_id"] == connect["connect_id"]
+
+    # Unknown oauth_state returns :not_found directly without listing ctl/im_connects/.
+    assert {:error, :not_found} =
+             SalixIM.ProviderConnects.find_slack_im_connect_by_oauth_state("unknown-state")
+
+    # Without an index entry (legacy connect), request path returns :not_found with zero S3.list.
+    :ok = SalixStore.S3.delete(Keys.ctl_im_slack_oauth_state(raw["oauth_state"]))
+
+    assert {:error, :not_found} =
+             SalixIM.ProviderConnects.find_slack_im_connect_by_oauth_state(raw["oauth_state"])
+
+    # Drain the unconsumed one-shot LIST fault, proving none of the lookups called S3.list.
+    assert {:error, _} = SalixStore.S3.list(Keys.ctl_im_connects_all_prefix())
+
+    # Startup backfill indexes the legacy Slack connect; afterwards O(1) lookup succeeds again.
+    assert :ok = SalixIM.ProviderConnects.index_slack_oauth_states()
 
     :ok =
       SalixStore.S3.Fake.set_fault({
@@ -284,8 +309,11 @@ defmodule SalixIM.IMConnectIdentityLookupTest do
         Keys.ctl_im_connects_all_prefix()
       })
 
-    assert {:error, _reason} =
+    assert {:ok, backfilled} =
              SalixIM.ProviderConnects.find_slack_im_connect_by_oauth_state(raw["oauth_state"])
+
+    assert backfilled["connect_id"] == connect["connect_id"]
+    assert {:error, _} = SalixStore.S3.list(Keys.ctl_im_connects_all_prefix())
   end
 
   # ---- duplicate eligibility: the scan preserves main's per-caller answer ----

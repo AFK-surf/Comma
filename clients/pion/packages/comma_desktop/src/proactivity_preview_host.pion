@@ -79,7 +79,7 @@ pub fn preview_window_ports(now_ms~ : () -> Int64 = fn() { clock_monotonic_us() 
       ui::window_shows(wid) is Some(_)
     },
     // (after the frame or event under way: the window may ask to close from its own handler)
-    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
     when_closed: fn(f : (Int) -> Unit) { ui::when_window_closed(f) },
     wake_at: fn(at : Int64) {
       let left = at - now_ms()
@@ -490,7 +490,7 @@ pub fn ProactivityHost::sync_undo_to_window(self : ProactivityHost) -> Unit {
   }
   match self.preview_manager.undo_banner() {
     Some(b) => {
-      let left = b.expires_at_ms - (self.now_ms)()
+      let left = b.expires_at_ms - (self.wall_ms)()
       let secs = if left > 0L { ((left + 999L) / 1000L).to_int() } else { 0 }
       self.preview_window_model.undo_state.set(Some(comma_app::ProactivePreviewUndoState::{ draft_id: b.draft_id, seconds_left: secs }))
       if left > 0L {
@@ -519,7 +519,12 @@ fn ProactivityHost::preview_act(self : ProactivityHost, kind : String, work : ((
   model.busy_action.set(kind)
   model.action_error.set("")
   let artifact = match self.preview_manager.shown() { Some(p) => Some(p.artifact_kind); None => None }
+  // (its answer is said in the window only while the same draft is shown: `preview_action_gen`)
+  let gen = self.preview_action_gen
   work(fn(ok : Bool, code : Option[String]) {
+    if self.preview_action_gen != gen {
+      return
+    }
     model.busy_action.set("")
     if !ok {
       model.action_error.set(preview_action_failure(kind, code, artifact))
@@ -565,47 +570,56 @@ pub fn ProactivityHost::preview_callbacks(self : ProactivityHost) -> comma_app::
         _ => ()
       }
     },
-    // (answered later: the folder the person picks fills the field once the system says it)
+    // (answered later: the folder the person picks fills the field once the system says it, only while the same
+    // choice is open on the same draft under the same account)
     on_pick_directory: fn() {
       let model = self.preview_window_model
+      // (a second pick lets the first go; the panel closed and opened again is another panel)
+      self.local_choice_gen += 1
+      let asked = (self.local_choice_gen, self.service.governance.auth_epoch, self.local_read_key, model.local_panel_gen.untracked())
       match (self.preview_ports.pick_folder)() {
         Some(look) =>
           self.folder_waits.push((look, fn(dir : Option[String]) {
+            let now = (self.local_choice_gen, self.service.governance.auth_epoch, self.local_read_key, model.local_panel_gen.untracked())
             match dir {
-              Some(d) => {
+              Some(d) if now == asked && model.local_panel_open.untracked() => {
                 model.picked_dir.set(d)
                 model.local_error.set("")
               }
-              None => ()
+              _ => ()
             }
           }))
         None => ()
       }
       None
     },
-    on_convert_to_task: fn(target : comma_app::ProactiveTaskTarget, dir : String) { self.convert_preview_to_task(target, dir) },
+    on_convert_to_task: fn(target : comma_app::ProactiveTaskTarget, dir : String, confirmed : Bool) { self.convert_preview_to_task(target, dir, confirmed~) },
   }
 }
 
 ///|
 /// The shown draft made a Task (`applyProposal` with the sandbox target, the Lane R row's own call), or run on this
-/// Mac through the local run (`runOnThisMac`). A Task made ends the preview (`ApplyTaskDone`, `drain`).
-pub fn ProactivityHost::convert_preview_to_task(self : ProactivityHost, target : comma_app::ProactiveTaskTarget, dir : String) -> Unit {
+/// Mac through the local run (`runOnThisMac`): the remembered tool and folder as remembered, any other only once the
+/// person confirmed it in the local panel (`confirmed`, `LocalCliConsentDialog`). A Task made ends the preview
+/// (`ApplyTaskDone`, `drain`).
+pub fn ProactivityHost::convert_preview_to_task(self : ProactivityHost, target : comma_app::ProactiveTaskTarget, dir : String, confirmed~ : Bool = false) -> Unit {
   let p = match self.preview_manager.shown() {
     Some(p) => p
     None => return
   }
   let ws = self.preview_workspace()
   match target {
-    comma_app::ProactiveTaskTarget::Sandbox =>
-      match self.api_worker {
-        Some(w) => {
+    comma_app::ProactiveTaskTarget::Sandbox => {
+      if self.preview_window_model.busy_action.untracked() != "" { return }
+      let d = LocalRunDraft::{ workspace_id: ws, draft_id: p.draft_id, draft_rev: p.draft_rev, mail_key: p.mail_key, intent_epoch: p.intent_epoch }
+      match self.send_preview_apply(d, None) {
+        Ok(_) => {
           self.preview_window_model.busy_action.set("convert")
           self.preview_window_model.action_error.set("")
-          let _ = w.send(ProactivityApiCmd::ApplyTask(ws, p.mail_key, ProposalLane::LaneR, Some(p.draft_id), Some(p.draft_rev), p.intent_epoch, self.service.governance.auth_epoch, false))
         }
-        None => self.preview_window_model.action_error.set(preview_action_failure("convert", None, Some(p.artifact_kind)))
+        Err(code) => self.preview_window_model.action_error.set(preview_action_failure("convert", if code == "unavailable" { None } else { Some(code) }, Some(p.artifact_kind)))
       }
+    }
     comma_app::ProactiveTaskTarget::Station(runtime) =>
       match self.local_run.state().run_scope {
         Some(v) => {
@@ -615,8 +629,23 @@ pub fn ProactivityHost::convert_preview_to_task(self : ProactivityHost, target :
             user_id: v.run_scope.user_id,
             scope_epoch: v.scope_epoch,
           }
+          let st = self.local_run.state()
+          // (a tool this computer no longer offers never runs: the panel opens)
+          let mut offered = false
+          for pr in st.preferences { if pr.runtime == runtime && pr.enabled && pr.available { offered = true } }
+          if !offered {
+            self.preview_window_model.set_local_panel_open(true)
+            return
+          }
+          let remembered = match st.choice { Some(c) => c.runtime == runtime && c.target_dir == dir; None => false }
+          // (another tool or folder never runs unconfirmed: the panel opens for the person to confirm it)
+          if !remembered && !confirmed {
+            self.preview_window_model.set_local_panel_open(true)
+            return
+          }
+          let mode = if remembered { LocalRunMode::Remembered } else { LocalRunMode::Confirmed }
           self.preview_act("convert", fn(done : (Bool, Option[String]) -> Unit) {
-            self.local_run.run_on_this_mac(origin, p.draft_id, p.draft_rev, runtime, dir, LocalRunMode::Remembered, done=fn(a : LocalRunAnswer) { done(a.ok, a.error_code) })
+            self.local_run.run_on_this_mac(origin, p.draft_id, p.draft_rev, runtime, dir, mode, revision=st.revision, done=fn(a : LocalRunAnswer) { done(a.ok, a.error_code) })
           })
         }
         None => self.preview_window_model.action_error.set(preview_action_failure("convert", Some("stale_workspace"), Some(p.artifact_kind)))
@@ -625,12 +654,12 @@ pub fn ProactivityHost::convert_preview_to_task(self : ProactivityHost, target :
 }
 
 // An Apply answered for the preview's draft (`ApplyTaskDone`): a Task made ends the preview; a failure is said.
-fn ProactivityHost::preview_apply_answered(self : ProactivityHost, mail_key : String, draft_rev : Option[Int], res : ApplyTaskResult) -> Unit {
+fn ProactivityHost::preview_apply_answered(self : ProactivityHost, mail_key : String, draft_rev : Option[Int], res : ApplyTaskResult, gen : Int) -> Unit {
   let p = match self.preview_manager.shown() {
     Some(p) => p
     None => return
   }
-  if p.mail_key != mail_key || (draft_rev is Some(_) && draft_rev != Some(p.draft_rev)) {
+  if p.mail_key != mail_key || (draft_rev is Some(_) && draft_rev != Some(p.draft_rev)) || gen != self.preview_action_gen {
     return
   }
   let model = self.preview_window_model
@@ -641,6 +670,6 @@ fn ProactivityHost::preview_apply_answered(self : ProactivityHost, mail_key : St
     ApplyTaskResult::Created(_, _, _, _) | ApplyTaskResult::AlreadyAccepted409(_, _, _) => {
       let _ = self.preview_manager.applied(p.draft_id, draft_rev=Some(p.draft_rev))
     }
-    ApplyTaskResult::Failed(code, _) => model.action_error.set(preview_action_failure("convert", Some(code), Some(p.artifact_kind)))
+    ApplyTaskResult::Failed(code, _, _) => model.action_error.set(preview_action_failure("convert", Some(code), Some(p.artifact_kind)))
   }
 }

@@ -76,7 +76,7 @@ pub struct SheetPorts {
 pub fn sheet_ports() -> SheetPorts {
   SheetPorts::{
     open: fn(spec : String) { ui::window_open_here(spec) },
-    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
     is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
     full: fn(wid : Int) { ui::screen_full_bounds(wid) },
     work: fn(wid : Int) { ui::screen_work_area(wid) },
@@ -378,6 +378,14 @@ pub fn OnboardingSheet::close_now(self : OnboardingSheet) -> Unit {
     clear_active_sheet_wid(0)
   }
   self.release_main()
+}
+
+///|
+/// The sheet closed as the app quits: the main window left hidden (the quit hides it), nothing over the desktop taking
+/// its clicks while the quit runs.
+pub fn OnboardingSheet::close_for_quit(self : OnboardingSheet) -> Unit {
+  self.held_main = false
+  self.close_now()
 }
 
 fn OnboardingSheet::release_main(self : OnboardingSheet) -> Unit {

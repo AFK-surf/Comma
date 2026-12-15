@@ -6,6 +6,7 @@ import { Effect, Layer } from "effect";
 import {
   BROWSER_CODE_ACT_HELP,
   COMPUTER_USE_CODE_ACT_HELP,
+  computerUseCodeActHelp,
   extractComputerUseSnapshotId,
   runBrowserCodeAct,
   runComputerUseCodeAct,
@@ -458,4 +459,50 @@ test("Computer Use Code-Act tracks snapshot_id, handles omitted optional args, r
   });
   assert.equal(blocked.ok, false);
   assert.match(String(blocked.error), /cannot be called from inside a Computer Use script/);
+});
+
+test("Computer Use Code-Act forwards cua.hover, cua.click options, and cua.scroll coordinate 4-way", async () => {
+  const invoked: Array<[string, Record<string, unknown>]> = [];
+  let seq = 0;
+  const { outcome } = await runComputerUseCodeAct({
+    code: `
+      await cua.getAppState("Finder");
+      await cua.hover(3);
+      await cua.hover({ x: 100, y: 200 }, { screenshot: true });
+      await cua.click(5, { button: "right", clicks: 2, modifiers: ["cmd", "shift"] });
+      await cua.click({ x: 50, y: 60 }, { modifiers: "opt" });
+      await cua.scroll({ x: 300, y: 400 }, "left", 2);
+      await cua.scroll({ x: 300, y: 400 }, "right", { full: true });
+      return { snap: cua.lastSnapshotId, hasHoverHelp: help().includes("cua.hover") };
+    `,
+    invoke: async (action, args) => {
+      invoked.push([action, args]);
+      seq++;
+      return { ok: true, text: `Computer Use state (ComputerUseNext Snapshot: s${seq})\n<app_state>` };
+    },
+  });
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(outcome.result, { snap: "s7", hasHoverHelp: true });
+  assert.deepEqual(invoked, [
+    ["get_app_state", { app: "Finder" }],
+    ["hover", { snapshot_id: "s1", element_index: 3 }],
+    ["hover", { snapshot_id: "s2", x: 100, y: 200, screenshot: true }],
+    ["click", { snapshot_id: "s3", element_index: 5, button: "right", clicks: 2, modifiers: ["cmd", "shift"] }],
+    ["click", { snapshot_id: "s4", x: 50, y: 60, modifiers: "opt" }],
+    ["scroll", { snapshot_id: "s5", x: 300, y: 400, direction: "left", pages: 2 }],
+    ["scroll", { snapshot_id: "s6", x: 300, y: 400, direction: "right", pages: 1, full: true }],
+  ]);
+});
+
+test("Computer Use Code-Act help names only what the platform's Computer Use can do", async () => {
+  assert.match(computerUseCodeActHelp("macos"), /cua\.hover/);
+  assert.match(computerUseCodeActHelp("macos"), /button\?, clicks\?, modifiers\?/);
+  assert.doesNotMatch(computerUseCodeActHelp("windows"), /cua\.hover|button\?|\{ x, y \}, dir/);
+  const { outcome } = await runComputerUseCodeAct({
+    os: "windows",
+    code: `return help().includes("cua.hover");`,
+    invoke: async () => ({ ok: true, text: "" }),
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.result, false);
 });

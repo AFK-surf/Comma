@@ -160,7 +160,7 @@ export interface TaskWorkspaceToolbarActionsProps {
  * (the Inbox rail) render the same control rather than a look-alike.
  */
 export const taskToolbarIconButtonClassName =
-  "relative inline-flex size-6 shrink-0 scale-100 items-center justify-center rounded-full border border-primary bg-fg-button text-markdown-icon-primary shadow-xs outline-none after:absolute after:left-1/2 after:top-1/2 after:size-10 after:-translate-x-1/2 after:-translate-y-1/2 transition-[scale,background-color,color] duration-[var(--motion-duration-feedback-out)] ease-[var(--motion-easing-smooth-out)] hover:bg-fg-button hover:text-markdown-icon-primary active:scale-[var(--motion-scale-tactile-pressed)] active:duration-[var(--motion-duration-feedback-in)] data-[pressed]:scale-[var(--motion-scale-tactile-pressed)] data-[pressed]:duration-[var(--motion-duration-feedback-in)] focus-visible:shadow-focus-gray-shadow-xs motion-reduce:transition-none motion-reduce:active:scale-100 motion-reduce:data-[pressed]:scale-100 [&_svg]:size-3";
+  "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-primary bg-fg-button text-markdown-icon-primary shadow-xs outline-none after:absolute after:left-1/2 after:top-1/2 after:size-10 after:-translate-x-1/2 after:-translate-y-1/2 transition-[background-color,color] duration-[var(--motion-duration-feedback-out)] ease-[var(--motion-easing-smooth-out)] hover:bg-fg-button hover:text-markdown-icon-primary focus-visible:shadow-focus-gray-shadow-xs motion-reduce:transition-none [&_svg]:size-3";
 
 function useDismissableNonModalPopover(
   isOpen: boolean,

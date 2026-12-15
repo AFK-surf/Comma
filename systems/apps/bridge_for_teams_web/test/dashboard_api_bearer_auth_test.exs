@@ -11,6 +11,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
   use SystemsClock.Test,
     scope: ["Elixir.SalixStore", "Elixir.BridgeForTeamsWeb", "Elixir.BridgeForTeams"]
 
+  import Ecto.Query
+
   alias BridgeForTeams.{Accounts, Memberships, Repo}
   alias BridgeForTeams.Auth.Sessions
   alias BridgeForTeams.CLI.Login, as: CLILogin
@@ -212,6 +214,61 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
       assert bearer(token)
              |> get("/dashboard/api/v1/orgs/#{encoded_slug}/overview")
              |> json_response(404)
+    end
+
+    test "an AI colleague's text is written only in a browser; reads and pause stay open",
+         %{user: user, org: org, token: token} do
+      {:ok, project} =
+        BridgeForTeams.Projects.create_project(org.id, %{"name" => "Ops"},
+          creator_user_id: user.id
+        )
+
+      base = "/dashboard/api/v1/orgs/#{org.slug}"
+      swarm = "#{base}/projects/#{project.id}"
+      hire = %{"name" => "Support", "role_template" => "custom", "charter" => "Answer tickets."}
+      change = %{"role_template" => "custom", "charter" => "Answer tickets."}
+      doc = %{"content" => "# Plan", "base_revision" => nil}
+
+      for {method, path, body} <- [
+            {:post, "#{base}/operators/hire", hire},
+            {:patch, "#{swarm}/operator", change},
+            {:put, "#{swarm}/operator/docs/plan", doc},
+            {:post, "#{base}/%6Fperators/hire", hire},
+            {:patch, "#{swarm}/%6Fperator", change},
+            {:put, "#{swarm}/operator/%64ocs/plan", doc}
+          ] do
+        conn = bearer(token) |> dispatch(@endpoint, method, path, body)
+
+        assert %{"error" => %{"code" => "cli_session_not_allowed"}} = json_response(conn, 403),
+               "#{method} #{path}"
+      end
+
+      assert [%{operator_role_template: nil}] =
+               Repo.all(from(p in BridgeForTeams.Schema.Project, where: p.org_id == ^org.id))
+
+      assert %{"data" => %{"members" => [_ | _]}} =
+               bearer(token) |> get("#{base}/operators/hire-options") |> json_response(200)
+
+      # Reached, not refused: this Swarm is no AI colleague.
+      assert %{"error" => %{"code" => "operator_not_found"}} =
+               bearer(token) |> get("#{swarm}/operator") |> json_response(404)
+
+      assert %{"error" => %{"code" => "operator_not_found"}} =
+               bearer(token)
+               |> post("#{swarm}/operator/pause", %{"paused" => true})
+               |> json_response(404)
+
+      # On an AI colleague they answer (a pause with the real Salix:
+      # DashboardAPIOperatorsTest).
+      {:ok, _} = BridgeForTeams.Operators.update_operator(org, project, user, change)
+
+      assert %{"data" => %{"operator" => %{"operator" => %{"role_template" => "custom"}}}} =
+               bearer(token) |> get("#{swarm}/operator") |> json_response(200)
+
+      assert %{"data" => %{"paused" => false}} =
+               bearer(token)
+               |> post("#{swarm}/operator/pause", %{"paused" => false})
+               |> json_response(200)
     end
 
     test "the org-scoped onboarding checklist stays open", %{org: org, token: token} do

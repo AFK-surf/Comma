@@ -1,4 +1,4 @@
-// The Chat Sidebar's web views' ground and Team partition cleanup (`browser_host.pion`).
+// The Chat Sidebar's web views' ground, Team partition cleanup and passkey bridge (`browser_host.pion`).
 
 import "comma_app_state"
 import "comma_bridge"
@@ -6,6 +6,8 @@ import "comma_core"
 import "comma_protocol"
 import "comma_ui"
 import "signals"
+import "ui"
+import "view"
 
 test "browser_background: a sidebar web view shows the sidebar's opaque main-panel-bg, light and dark, never clear" {
   comma_ui::set_dark(Some(false))
@@ -295,4 +297,47 @@ test "browser_tidy: legacy unattributed Team partitions are never deleted by B e
   browser_tidy(b)
   bh_sync(h, sigs, b)
   debug_assert(bh_kept_partitions(b) == legacy, "legacy unattributed partition preserved")
+}
+
+test "browser_view_at: a tab's web view runs the WebAuthn guard, its page's words told with its tab, the web view's origin and frame" {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  let heard : Array[(Int, String, String, Bool)] = []
+  // (no install's web views or tidy from a test before: its tidy would close a tab its own model never opened)
+  for hook in browser_tidy_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_tidy_hook.clear()
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  browser_passkey_said.clear()
+  browser_passkey_said.push(fn(tab, words, origin, main_frame) { heard.push((tab, words, origin, main_frame)) })
+  let files = BrowserDownloads::new(b, fn() { "/tmp" }, fn(_) { false }, fn(_, _) { () }, None)
+  let made : signals::Ref[Option[BrowserView]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    made.v = browser_view_at(b, 7, "https://login.example.com/", files)
+    match made.v {
+      Some(v) => {
+        let _ = ui::native(root, v.view).fill()
+      }
+      None => ()
+    }
+  }, w=320.0, h=240.0, platform=0)
+  let v = match made.v {
+    Some(v) => v
+    None => abort("no web view")
+  }
+  let id = v.view.id()
+  debug_assert(t.browser_preload(id) == Some(browser_passkey_preload(0)) && t.browser_bridged(id), "the guard and the bridge on macOS")
+  t.browser_page_says(id, "{\"type\":\"document\",\"document\":\"d\"}")
+  t.browser_page_says(id, "{}", origin="https://ads.example.org", main_frame=false)
+  t.frame()
+  debug_assert(heard.length() == 2 && heard[0] == (7, "{\"type\":\"document\",\"document\":\"d\"}", "https://login.example.com", true) && heard[1] == (7, "{}", "https://ads.example.org", false), "told with its tab and the web view's word: \{heard.length()}")
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  browser_passkey_said.clear()
+  t.dispose()
 }

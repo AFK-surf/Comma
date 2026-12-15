@@ -108,13 +108,19 @@ defmodule SalixWeb.VoiceSocketTest do
     )
   end
 
-  defp start_session(client, format \\ "pcmu_8k") do
-    VoiceWsClient.send_json(client, %{
-      "type" => "session.start",
-      "audio_format" => format,
-      "client" => "comma-voice/test",
-      "display_name" => "Ada"
-    })
+  defp start_session(client, format \\ "pcmu_8k", extra \\ %{}) do
+    VoiceWsClient.send_json(
+      client,
+      Map.merge(
+        %{
+          "type" => "session.start",
+          "audio_format" => format,
+          "client" => "comma-voice/test",
+          "display_name" => "Ada"
+        },
+        extra
+      )
+    )
 
     settle_receive({:ws, ^client, {:json, %{"type" => "session.started"} = started}})
     settle_receive({:fake_model, model, {:started, _opts}})
@@ -342,6 +348,93 @@ defmodule SalixWeb.VoiceSocketTest do
     )
 
     settle_receive({:ws_closed, ^late, {4404, _}})
+  end
+
+  test "a desktop session's local_device_id lets voice.present_file show call.file, also after a resume",
+       ctx do
+    {:ok, client} = open(ctx, nil, auto_played: true)
+    {started, _model} = start_session(client, "pcmu_8k", %{"local_device_id" => "dev_mac"})
+    call = SalixVoice.whereis(started["call_id"])
+    state = :sys.get_state(call)
+
+    request = %{
+      "group_id" => state.group_id,
+      "connect_id" => state.connect_id,
+      "caller_user_id" => "usr_lin",
+      "device_id" => "dev_mac",
+      "path" => "/Users/lin/Desktop/a.zip"
+    }
+
+    # This key was minted by the tenant, not a Comma user: a system key is refused.
+    assert {:error, :voice_device_access_denied} =
+             GenServer.call(call, {:voice_provider, :present_file, request})
+
+    :sys.replace_state(call, &%{&1 | principal: "api_key|#{ctx.key_id}|comma_user|usr_lin"})
+
+    assert {:ok, %{"presented" => "desktop_card", "delivery_id" => "vf_1"}} =
+             GenServer.call(call, {:voice_provider, :present_file, request})
+
+    file = %{
+      "type" => "call.file",
+      "id" => "vf_1",
+      "device_id" => "dev_mac",
+      "path" => "/Users/lin/Desktop/a.zip"
+    }
+
+    settle_receive({:ws, ^client, {:json, ^file}})
+
+    VoiceWsClient.drop(client)
+    assert settle_until(fn -> not SalixVoice.group_busy?(ctx.group_id) end)
+    {:ok, again} = open(ctx, nil, auto_played: true)
+
+    VoiceWsClient.send_json(again, %{
+      "type" => "session.resume",
+      "resume_token" => started["resume_token"],
+      "audio_format" => "pcmu_8k",
+      "client" => "comma-voice/test"
+    })
+
+    settle_receive({:ws, ^again, {:json, %{"type" => "session.started"}}})
+    settle_receive({:ws, ^again, {:json, ^file}})
+  end
+
+  test "a text-only session starts no voice model, outlives silence, and resumes text-only",
+       ctx do
+    SystemsRuntime.put_env(:salix_web, :voice_socket_timers, ping_ms: 50, idle_ms: 100)
+    {:ok, client} = open(ctx, nil, auto_played: true)
+
+    VoiceWsClient.send_json(client, %{
+      "type" => "session.start",
+      "audio_format" => "pcm16_24k",
+      "client" => "comma-desktop/test",
+      "text_only" => true
+    })
+
+    settle_receive({:ws, ^client, {:json, %{"type" => "session.started"} = started}})
+    call = SalixVoice.whereis(started["call_id"])
+    assert {:ok, %{text_only?: true}} = GenServer.call(call, :info)
+
+    # No caller audio for well past the idle limit: pings keep it, and no voice model ever starts.
+    settle_refute_receive({:ws_closed, ^client, _}, 500)
+    refute_received {:fake_model, _, {:started, _}}
+
+    VoiceWsClient.drop(client)
+    assert settle_until(fn -> not SalixVoice.group_busy?(ctx.group_id) end)
+    {:ok, again} = open(ctx, nil, auto_played: true)
+
+    VoiceWsClient.send_json(again, %{
+      "type" => "session.resume",
+      "resume_token" => started["resume_token"],
+      "audio_format" => "pcm16_24k",
+      "client" => "comma-desktop/test"
+    })
+
+    settle_receive({:ws, ^again, {:json, %{"type" => "session.started", "resumed" => true}}})
+    settle_refute_receive({:ws_closed, ^again, _}, 500)
+    refute_received {:fake_model, _, {:started, _}}
+
+    VoiceWsClient.send_json(again, %{"type" => "session.end"})
+    settle_receive({:ws_closed, ^again, {1000, _}})
   end
 
   test "a connection that stops answering pings closes with 4408 and may resume", ctx do

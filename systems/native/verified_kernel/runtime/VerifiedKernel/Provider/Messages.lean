@@ -221,8 +221,9 @@ later request keeps the user turn that the first request sent.
 Responses (`reminders := false`) converts only runtime messages. -/
 def syntheticRuntime (messages : List Term) (reminders : Bool := true) (system : Bool := false) :
     KernelM (List Term) := do
-  let leading := messages.takeWhile (fun m => member (openaiRole m) ["system", "summary", "runtime"])
-  let rest := messages.drop leading.length
+  let rawLeading := messages.takeWhile (fun m => member (openaiRole m) ["system", "summary", "runtime"])
+  let leading := if system then rawLeading.filter systemMessage else rawLeading
+  let rest := (if system then rawLeading.filter (fun m => !systemMessage m) else []) ++ messages.drop rawLeading.length
   let mut out := leading.reverse
   let mut queued : List Term := []
   let mut pending : List Term := []
@@ -247,8 +248,12 @@ def syntheticRuntime (messages : List Term) (reminders : Bool := true) (system :
           if systemMessage m && !(opened && (userTurn (shown.headD nil) || after)) then
             out := m :: placeholderUser :: out
             turn := true
-          else if untrusted m && after then out := m :: systemReply :: out
-          else out := m :: out
+          else if untrusted m && after then
+            out := m :: systemReply :: out
+            turn := true
+          else
+            out := m :: out
+            if untrusted m then turn := true
         else if untrusted m && systemMessage (queued.headD nil) then queued := m :: systemReply :: queued
         else queued := m :: queued
         continue
@@ -384,12 +389,31 @@ def adjacentAnthropic (tagged : List (Bool × Term)) : List (Bool × Term) := Id
         else []
   return (held ++ out).reverse
 
+/-- Whether `m` carries the static stored system prompt rather than per-generation
+or dynamic leading context (such as a handover preamble). -/
+def isStaticPrompt (m : Term) : Bool :=
+  field m "system_part" == b "static_prompt"
+
+/-- Build the Anthropic `system` payload from leading trusted system messages.
+When both static prompt text and other leading text (e.g. a handover preamble)
+are present, keep them as two blocks `[static, dynamic]` so prompt caching can
+pin the static prefix independently of warm handovers. -/
+def anthropicSystem (leading : List Term) : KernelM Term := do
+  let pairs ← leading.mapM fun m => do
+    return (isStaticPrompt m, ← Content.systemText m)
+  let nonEmpty := pairs.filter fun pair => pair.2 != b ""
+  let staticTexts := (nonEmpty.filter Prod.fst).map Prod.snd
+  let otherTexts := (nonEmpty.filter (fun pair => !pair.1)).map Prod.snd
+  if !staticTexts.isEmpty && !otherTexts.isEmpty then
+    return list [← join staticTexts "\n\n", ← join otherTexts "\n\n"]
+  let texts := nonEmpty.map Prod.snd
+  if texts.isEmpty then pure nil else join texts "\n\n"
+
 def anthropicParts (messages : List Term) (model : Term) : KernelM Term := do
   let messages ← syntheticRuntime messages true true
-  let leading := messages.takeWhile (fun m => member (openaiRole m) ["system", "summary", "runtime"])
+  let leading := messages.takeWhile systemMessage
   let rest := messages.drop leading.length
-  let texts := (← leading.mapM Content.systemText).filter (· != b "")
-  let system ← if texts.isEmpty then pure nil else join texts "\n\n"
+  let system ← anthropicSystem leading
   let tagged := adjacentAnthropic ((← rest.mapM (anthropicMessage · model)).flatten)
   let trailing := (tagged.reverse.takeWhile Prod.fst).length
   return .tuple [system, list (tagged.map Prod.snd), i trailing]

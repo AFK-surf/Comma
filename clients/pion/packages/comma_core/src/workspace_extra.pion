@@ -1293,6 +1293,7 @@ fn Core::forget_extra(self : Core) -> Unit {
   self.extra.workspace_epoch = ws_epoch + 1
   self.requests_forget_account()
   self.forget_settings_devices()
+  self.forget_compute()
 }
 
 // The lease closed: nothing is read or changed any more (an answer under it is dropped).
@@ -1308,6 +1309,7 @@ fn Core::close_extra(self : Core) -> Unit {
   self.extra.sessions_reading = false
   self.bump_extra()
   self.close_settings_devices()
+  self.close_compute()
   self.device_setup_cancel()
 }
 

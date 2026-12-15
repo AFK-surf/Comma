@@ -332,6 +332,8 @@ pub struct Shell {
   // What the desktop adds once it is up (attach): its desk, Quick Chat, its microphone.
   mut desk : Option[DeskHost]
   mut quick : Option[QuickChat]
+  // Quick Control Computer (quick_cua.pion), macOS.
+  pub mut cua : Option[QuickCuaHost]
   pub mut point_ask : Option[PointAskHost]
   mut audio : Option[AudioHost]
   // Settings › Voice's samples played on this Mac (voice_sample_host.pion; None where none plays them).
@@ -344,7 +346,9 @@ pub struct Shell {
   mut nearby : Option[NearbyHost]
   // (macOS NotchHost companion bridge: notch_host.pion)
   pub mut notch : Option[NotchHost]
-  // (macOS Proactivity core host: proactivity_host.pion)
+  // (macOS shared FileCardPresenter + Proactivity core host: file_card_presenter.pion, proactivity_host.pion)
+  pub mut file_card_presenter : Option[FileCardPresenter]
+  pub mut call_delivery : Option[CallDeliveryPresenter]
   pub mut proactivity : Option[ProactivityHost]
   // Where Downloads is (the last saved file is kept from it); "" none known.
   mut downloads : String
@@ -352,6 +356,8 @@ pub struct Shell {
   mut sounds : String
   // The global shortcuts as last registered (Open Comma's, Quick Chat's chord; "" none yet) and Quick Chat toggle.
   mut hotkeys : (String, String)
+  // Open Comma's let go of for the onboarding (not one this device keeps none of).
+  mut open_suspended : Bool
   mut point_ask_hotkey_seen : Option[String]
   pub mut point_ask_env_override : Bool
   mut quick_chat_enabled : Bool
@@ -385,12 +391,25 @@ pub struct Shell {
 }
 
 ///|
+/// The macOS menu bar's tray icon: the Electron app's `clients/apps/electron/build/icons/tray/CommaTemplate@2x.png`
+/// (36×36 pixels, 18 points at 2×, black on clear), its bytes as base64. A template: the menu bar tints it.
+let TRAY_ICON_PNG_B64 : String = "iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAACXBIWXMAAAPoAAAD6AG1e1JrAAADIklEQVR4nN2YXYhNURTHf/eOGcZHlJQoH3mTElGSzyJvHr1Q5EHKlGSYpykiefOAIikUL8qTkGEePAiJGrqpEXmQRpSPCc2cc4+21qp1t33uPffec1JW7fZp773W+u///u+zzz7wH1tJyj9L3gFMAMqB/rL0dRQNsiRJQjZJSsgKAVY2QbuAtcAJ4BowCLyRMihtrm8N0GkmE2KzLVa6gX3AayDJWIbFx/nmwlaH1BuAiiSpShmXEpm2yLRrm/N5IazamE0zU5LnPiCWwJF5zlJi8VHf3oAEMpmu95kWgdQDdsrL0dCU0l4JoPQnbRZdUve8PysoBbPJzCwPMBaUAlvv5fzLSmbAY7NUSc5FYz40OYN6UqR7CgSTeLF3pLGkCN2LbMgsV1JQ0dhPDZgallRcqwoGkhgt6YZZ6mH4Y+4wdHbUDExyFLF9SSZejj4PQw26yzkBilI0aN9nmuOcryO7dg/a1E/s+ToA34GfgXEK6G6aoN3nw9s2AMVm5jeB7cAyYDawCNgI9AOvDFhXvzOHbw2giXI6twIoNsHXhXaNsU45BcbEZwSYGgLk7L6HPmkCzLAwYfWwANgm77atwAyTb7f4vZRvrBrTABebFHVV6l/AChNrMnAc+OaNew/sNHkvAfdCjOqW628S0LjUZ00cV24b9vTsslt/r4xfCGwOAdJtv9wkqWZkJzbsODss7WOBGCqFT8D8EBBfR47uZxmFHRvt6C7pEk3U81cxHzSbKWiqo10ZhR1JPWBizAVGGzCsK3DBy5vKkqsfZQClfXdMjDlNADrfCJDtdELToGmBdUkqhnYn6OcNlkwB9RgfsoA6YJgIgaoaTSw2/j2mPU5h1eluprcydU133Wkzq9CMNcExM1s3oVsBlpSZUXMlyvyhb2+ah7yrTBxg6SuwxCSZApwEPgA/jM+I3PHsSrR0a92SclGMzDZ+Akw3TCGH6xfpvyKibwlMCFS3nEmVwPIpU0OGgXnADeA6sDLvO37ZiM/NfjVwRGY9ICL9CHwGrsp4x9YsL0YuYBCr9zvGbftpoVO7CCBpwNJ+WNlxTf3p+A2B0GniNQToEwAAAABJRU5ErkJggg=="
+
+// (the shown tray's head, up to its tooltip, `right` its secondary click's: on macOS Comma's own template icon, as
+// status-tray.ts's CommaTemplate.png, with no title beside it, the title the product's, said when the icon makes no
+// image and as the menu's name; elsewhere "Comma")
+fn tray_head(mac : Bool, product : String, right : String, tooltip : String) -> String {
+  let icon = if mac { ",\"icon_png\":" + quoted(TRAY_ICON_PNG_B64) + ",\"template\":true,\"show_title\":false" } else { "" }
+  "{\"title\":" + quoted(if mac { product } else { "Comma" }) + ",\"role\":\"tray\",\"left\":\"event\"," + right + "\"macos\":true" + icon + ",\"tooltip\":" + quoted(tooltip)
+}
+
+///|
 /// The app's menus as `hostapi::menu_setup` takes them: on the Mac the menu bar's App, File, Edit, View, Window and Help
 /// menus; with `icon`, the menu bar's (tray's) icon and its menu. Its words in the app's language. `open_keys`: Open
 /// Comma's global shortcut, shown on its row while the system holds it for Comma (status-tray.ts `shortcut(openCommaAccelerator)`;
 /// "" none). `shortcuts`: the app's shortcuts with this device's changes (`AppModel::shortcut_table`), shown on the
 /// menu bar's commands as application-menu.ts shows them (a chord as the item's keys, a sequence after its title).
-pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = []) -> String {
+pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_chat~ : Bool = false, quick_cua~ : Option[String] = None, open_keys~ : String = "", shortcuts~ : Array[(comma_app_state::Shortcut, comma_app_state::Binding)] = [], windows~ : Bool = false, product~ : String = "Comma", enabled~ : Array[String] = []) -> String {
   let item = fn(title : String, what : String) { "{\"title\":" + quoted(title) + ",\"action\":" + quoted(what) + "}" }
   // (an application menu command (`app_menu_action`): greyed while it cannot be done now, as `enabled` says)
   let command = fn(title : String, id : String) {
@@ -470,6 +489,11 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     if quick_chat {
       rows.push(item(comma_app::msg("electron_tray_quick_chat"), "quick_chat"))
     }
+    // (status-tray.ts `quick-cua`: macOS, while Quick CUA runs, with its keys while held)
+    match quick_cua {
+      Some(keys) if mac => rows.push("{\"title\":" + quoted(comma_app::msg("electron_tray_quick_control_computer")) + ",\"action\":\"quick_cua\"" + (if keys == "" { "" } else { ",\"keys\":" + quoted(accel_menu_keys(keys, mac)) }) + "}")
+      _ => ()
+    }
     if tasks.length() > 0 {
       rows.push(sep)
       for t in tasks {
@@ -487,7 +511,7 @@ pub fn menus_json(mac : Bool, icon : Bool, tasks~ : Array[TrayTask] = [], quick_
     // (either click opens the panel on macOS and Windows, as status-tray.ts's "Either click opens the menu"; Linux's
     // tray host shows `items` on a right click itself, as Electron's did)
     let right = if mac || windows { "\"right\":\"event\"," } else { "" }
-    menus.push("{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\"," + right + "\"macos\":true,\"tooltip\":" + quoted(product) + ",\"items\":[" + rows.join(",") + "]}")
+    menus.push(tray_head(mac, product, right, product) + ",\"items\":[" + rows.join(",") + "]}")
   } else if windows {
     // (Windows has no menu bar: when the tray icon is disabled, tell the host to suppress it even across Explorer
     // restarts and let closing the main window quit cleanly instead of minimizing to the taskbar; macOS omits the
@@ -637,7 +661,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -697,6 +721,8 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
       }
     } else if json.contains("\"" + point_ask_hotkey + "\"") {
       match sh.point_ask { Some(pa) => pa.enter_selection(); None => () }
+    } else if (match sh.cua { Some(c) => c.hotkey_said(json); None => false }) {
+      ()
     } else {
       // (the channel has one listener: Quick Chat's chord is handed on from here)
       match sh.quick {
@@ -756,6 +782,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
       sh.answer_documents()
     }
     sh.voice_call.poll()
+    match sh.call_delivery { Some(cd) => cd.poll(bridge.ports.core, fn() { comma_point_is_screen_locked() != 0 }, local_device=fn(ws) { bridge.voice_call_local_device(ws) }); None => () }
     sh.tray_tick()
   })
   // (the security check in the dialog's own web view)
@@ -766,6 +793,8 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   // (a document's own window: the file's preview, natively; and the custom-drawn system tray popover)
   comma_host::window_kind("document", fn(root : view::View, _wid : Int, what : String) { sh.document_window_tree(root, what) })
   comma_host::window_kind("tray", fn(root : view::View, _wid : Int, _what : String) { sh.tray_window_tree(root) })
+  // (the tray's panel closed by the system: forgotten at once, its id free for the next window opened)
+  ui::when_window_closed(fn(wid : Int) { sh.tray.host_closed(wid) })
   sh.say_menus()
   sh
 }
@@ -786,7 +815,7 @@ pub fn Shell::set_on_update_quit(self : Shell, f : (String) -> Unit) -> Unit {
 /// The tray menu JSON sent once shutdown starts (`enter_quitting`): keeps the single "Comma is quitting…" row when
 /// the tray icon is enabled, and preserves the disabled-tray policy (`visible: false`, `close_without_tray: "quit"` on
 /// Windows; empty on macOS/Linux) when the user turned the icon off so shutdown never resurrects a hidden icon.
-pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false) -> String {
+pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false, mac~ : Bool = false, product~ : String = "Comma") -> String {
   if !icon {
     return if windows {
       "[{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]"
@@ -796,14 +825,15 @@ pub fn quitting_menus_json(icon : Bool, windows~ : Bool = false) -> String {
   }
   let words = comma_app::msg("desktop_quitting")
   // (one row, its action answered by nothing while quitting: `Shell::menu`)
-  "[{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":" + quoted(words) + ",\"items\":[{\"title\":" + quoted(words) + ",\"action\":\"quitting\"}]}]"
+  // (the Mac's icon kept as it was shown, never the title in its place while quitting)
+  "[" + tray_head(mac, product, "", words) + ",\"items\":[{\"title\":" + quoted(words) + ",\"action\":\"quitting\"}]}]"
 }
 
 ///|
 /// The quit entered: the tray's panel closed, its menu one row saying the app is quitting (the tooltip too) when the
 /// tray icon is enabled or the hidden-tray policy preserved when disabled, and nothing after this brings a window back
 /// (the tray, its menu, the global shortcuts, a link).
-pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows) -> Unit {
+pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == DesktopOs::Windows, mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   self.quitting = true
   self.tray.close_panel((self.tray_mono_ms)())
   match self.notch {
@@ -814,8 +844,16 @@ pub fn Shell::enter_quitting(self : Shell, windows~ : Bool = desktop_os() == Des
     Some(ph) => ph.dispose()
     None => ()
   }
+  match self.call_delivery {
+    Some(cd) => cd.dispose()
+    None => ()
+  }
+  match self.file_card_presenter {
+    Some(fcp) => fcp.dispose()
+    None => ()
+  }
   let icon = signals::untracked(fn() { self.bridge.model.desktop.get().in_menu_bar })
-  let json = quitting_menus_json(icon, windows~)
+  let json = quitting_menus_json(icon, windows~, mac~, product=self.product)
   self.menus_said = json
   hostapi::menu_setup(json)
 }
@@ -846,9 +884,18 @@ fn Shell::tray_extras_now(self : Shell) -> comma_app::TrayMenuExtras {
     },
     quick_chat_enabled: quick_on,
     quick_chat_hint: quick_hint,
+    quick_cua: self.cua_row(),
     usage_refreshing: self.tray.usage.refreshing,
     usage_refresh_failed: self.tray.usage.failed,
     now_ms: self.wall_now(),
+  }
+}
+
+// Quick CUA's menu-bar row while it runs: its keys while held ("" none).
+fn Shell::cua_row(self : Shell) -> Option[String] {
+  match self.cua {
+    Some(c) if c.cua.enabled() => Some(c.chord)
+    _ => None
   }
 }
 
@@ -911,6 +958,10 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
         Some(pa) if pa.enabled() => { self.tray.hide(mono_ms); pa.enter_selection() }
         _ => ()
       }
+    }
+    comma_app::TrayMenuAction::QuickCua => {
+      self.tray.hide(mono_ms)
+      match self.cua { Some(c) => { let _ = c.cua.summon() }; None => () }
     }
     comma_app::TrayMenuAction::QuickChat => {
       self.tray.hide(mono_ms)
@@ -1194,7 +1245,7 @@ fn Shell::say_menus(self : Shell) -> Unit {
   let tasks = if signed_in { tray_tasks(signals::untracked(fn() { m.tasks.get() })) } else { [] }
   let open_keys = signals::untracked(fn() { tray_open_keys(m.pref("openCommaShortcutStatus", ""), m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default)) })
   let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
-  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }))
+  let json = menus_json(desktop_os() == DesktopOs::MacOS, signals::untracked(fn() { m.desktop.get().in_menu_bar }), tasks~, quick_chat=self.quick is Some(_) && signed_in && qc_on, quick_cua=self.cua_row(), open_keys~, shortcuts=signals::untracked(fn() { m.shortcut_table() }), windows=desktop_os() == DesktopOs::Windows, product=self.product, enabled=signals::untracked(fn() { app_menu_enabled(m) }))
   if json != self.menus_said {
     self.menus_said = json
     hostapi::menu_setup(json)
@@ -1210,6 +1261,10 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
   if action.starts_with(app_menu_action("")) {
     window_to_front()
     self.bridge.act(comma_app_state::AppAction::AppMenu(action.slice(app_menu_action("").length(), action.length()).to_string()))
+    return
+  }
+  if action == "quick_cua" {
+    match self.cua { Some(c) => { let _ = c.cua.summon() }; None => () }
     return
   }
   if action == "quick_chat" {
@@ -1254,7 +1309,11 @@ fn Shell::menu(self : Shell, action : String) -> Unit {
 /// `QuickChat::rebind`); one the system refuses is said under its row (`…ShortcutStatus` `unavailable`).
 pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
   let m = self.bridge.model
-  let open = signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) })
+  // (the onboarding's last step teaches Open Comma's shortcut: while the onboarding is open the system does not hold
+  // it, so its keys reach the onboarding's window; the one this device keeps is held again as the onboarding goes
+  // (open-comma-shortcut.ts `setSuspended`))
+  let suspended = signals::untracked(fn() { sheet_wanted(m.more.onboarding.get()) })
+  let open = if suspended { "" } else { signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) }
   let quick = signals::untracked(fn() { m.pref(comma_app_state::quick_chat_pref, "") })
   let point_ask = signals::untracked(fn() { m.pref(comma_app_state::point_to_ask_pref, comma_app_state::point_to_ask_default) })
   let qc_on = signals::untracked(fn() { m.pref_on("quickChatEnabled", true) })
@@ -1262,7 +1321,7 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
   let pa_hotkey_changed = self.point_ask is Some(_) && !self.point_ask_env_override && self.point_ask_hotkey_seen != Some(point_ask)
   let pa_changed = pa_hotkey_changed ||
     (self.point_ask is Some(_) && signals::untracked(fn() { m.pref("pointToAskShortcutStatus", "") }) != pa_status)
-  if (open, quick) == self.hotkeys && qc_on == self.quick_chat_enabled && !pa_changed {
+  if (open, quick) == self.hotkeys && suspended == self.open_suspended && qc_on == self.quick_chat_enabled && !pa_changed {
     return
   }
   let status = fn(key : String, ok : Bool) {
@@ -1271,14 +1330,18 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, now))))
     }
   }
-  if open != self.hotkeys.0 {
+  if open != self.hotkeys.0 || suspended != self.open_suspended {
     hostapi::hotkey_clear(hotkey_open)
-    // (none kept: nothing held, nothing refused (open-comma-shortcut.ts `set(null)`))
-    let ok = open == "" || hostapi::hotkey_set(hotkey_open, open)
-    if !ok {
-      hostapi::log("shell: the global shortcut " + open + " is not this system's to give")
+    // (let go of for the onboarding: what the system said of it before stands till the onboarding goes, then said
+    // anew of what is kept by then, none included)
+    if !suspended {
+      // (none kept: nothing held, nothing refused (open-comma-shortcut.ts `set(null)`))
+      let ok = open == "" || hostapi::hotkey_set(hotkey_open, open)
+      if !ok {
+        hostapi::log("shell: the global shortcut " + open + " is not this system's to give")
+      }
+      status("openCommaShortcutStatus", ok)
     }
-    status("openCommaShortcutStatus", ok)
   }
   if quick != self.hotkeys.1 || qc_on != self.quick_chat_enabled {
     match self.quick {
@@ -1303,6 +1366,7 @@ pub fn Shell::follow_hotkeys(self : Shell) -> Unit {
     }
   }
   self.hotkeys = (open, quick)
+  self.open_suspended = suspended
   self.quick_chat_enabled = qc_on
   // (the tray's Open Comma row shows the shortcut only while it is held)
   self.say_menus()

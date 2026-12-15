@@ -328,4 +328,40 @@ defmodule CommaWeb.ProactiveMailSourceTest do
     assert [%{"name" => "crash.log", "text" => "panic: nil pointer deref", "truncated" => false}] =
              mail["attachments"]
   end
+
+  test "normalize derives Gmail URL fragment from labels and guards non-map MIME bodies" do
+    for {labels, expected_fragment} <- [
+          {~w(INBOX UNREAD), "#inbox/m1"},
+          {~w(SPAM UNREAD), "#spam/m1"},
+          {~w(INBOX SPAM), "#spam/m1"},
+          {~w(SENT), "#sent/m1"},
+          {~w(UNREAD Label_Support), "#all/m1"}
+        ] do
+      msg = message("m1", "Hello", labels)
+
+      assert {:ok, res} =
+               Source.normalize(msg, %{"id" => "t1", "messages" => [msg]}, "owner@example.test")
+
+      assert res["url"] ==
+               "https://mail.google.com/mail/?authuser=owner%40example.test" <> expected_fragment
+    end
+
+    bad_body_msg = %{
+      "id" => "m-bad",
+      "threadId" => "t1",
+      "internalDate" => "1000",
+      "labelIds" => ~w(UNREAD),
+      "payload" => %{"mimeType" => "text/plain", "headers" => [], "body" => "bad"}
+    }
+
+    assert {:error, :invalid_mail_mime} = Source.text(bad_body_msg)
+    assert Source.quote_body(bad_body_msg) == nil
+
+    assert {:error, :invalid_mail_mime} =
+             Source.normalize(
+               bad_body_msg,
+               %{"id" => "t1", "messages" => [bad_body_msg]},
+               "owner@example.test"
+             )
+  end
 end

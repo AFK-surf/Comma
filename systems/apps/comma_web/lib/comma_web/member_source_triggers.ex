@@ -12,17 +12,26 @@ defmodule CommaWeb.MemberSourceTriggers do
   alias Comma.MemberSourceItems
   alias CommaWeb.MemberSourceIngest
 
-  # Sources whose new items have a Composio trigger. Other sources are read by
-  # the collection chain only.
+  # Sources whose new items have a Composio trigger, and whether that trigger
+  # covers every lane the collector reads. Triggers scoped only to `inbox` keep
+  # the source on the 15-minute fallback poll (`full_coverage?/1`).
   @slugs %{
     "gmail" => "GMAIL_NEW_GMAIL_MESSAGE",
     "outlook" => "OUTLOOK_MESSAGE_TRIGGER"
   }
+  @partial_coverage_toolkits MapSet.new(~w(outlook))
 
   # A signal reads its source at most once every 15 seconds after the previous
   # read: at most 240 signal reads an hour per source. Events in between join
   # the waiting read.
   @spacing_s 15
+
+  @doc """
+  Whether `toolkit`'s configured trigger covers every lane collected for it.
+  Partial-coverage triggers (such as `OUTLOOK_MESSAGE_TRIGGER`, which watches
+  `inbox` only and misses `Inbox` subfolders) stay on the shorter fallback poll.
+  """
+  def full_coverage?(toolkit), do: not MapSet.member?(@partial_coverage_toolkits, toolkit)
 
   @doc """
   Creates the missing trigger of each collected source that has one. Trigger

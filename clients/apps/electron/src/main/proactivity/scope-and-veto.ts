@@ -150,9 +150,14 @@ export function hardVeto(
   if (focus.window?.fullscreen && !allowsFullscreenBundleId(app.bundleId))
     return "fullscreen";
   const title = (focus.window?.title ?? "").toLowerCase();
+  const origin = (focus.window?.pageOrigin ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker)))
     return "private_window";
-  if (settings.blockedWindowPatterns.some((pattern) => windowExcluded(pattern, title)))
+  if (
+    settings.blockedWindowPatterns.some(
+      (pattern) => windowExcluded(pattern, title) || windowExcluded(pattern, origin)
+    )
+  )
     return "user_blocked_window";
   if ((element.markedTextLength ?? 0) > 0) return "ime_composing";
   if (
@@ -203,9 +208,10 @@ export function anchorVetoed(
   if (settings.blockedAppBundleIds.includes(app.bundleId)) return true;
   if (focus.window?.fullscreen && !allowsFullscreenBundleId(app.bundleId)) return true;
   const title = (focus.window?.title ?? "").toLowerCase();
+  const origin = (focus.window?.pageOrigin ?? "").toLowerCase();
   if (PRIVATE_WINDOW_MARKERS.some((marker) => title.includes(marker))) return true;
-  return settings.blockedWindowPatterns.some((pattern) =>
-    windowExcluded(pattern, title)
+  return settings.blockedWindowPatterns.some(
+    (pattern) => windowExcluded(pattern, title) || windowExcluded(pattern, origin)
   );
 }
 
@@ -272,8 +278,8 @@ export class ContextTracker {
     return this.#epoch;
   }
 
-  observe(focus: SensorFocus, threadKey?: string): boolean {
-    const identity = JSON.stringify([
+  #identityOf(focus: SensorFocus, threadKey?: string): string {
+    return JSON.stringify([
       threadKey,
       focus.focusChangeEpoch,
       focus.elementHash,
@@ -283,6 +289,17 @@ export class ContextTracker {
       focus.element?.subrole ?? null,
       normalizePeerOrTitle(focus.window?.title),
     ]);
+  }
+
+  matchesIdentity(focus: SensorFocus, threadKey?: string): boolean {
+    return (
+      this.#last !== undefined &&
+      this.#last.identity === this.#identityOf(focus, threadKey)
+    );
+  }
+
+  observe(focus: SensorFocus, threadKey?: string): boolean {
+    const identity = this.#identityOf(focus, threadKey);
     const text = focus.element?.value ?? "";
     const last = this.#last;
     this.#last = { identity, text };
@@ -358,6 +375,37 @@ export function hasSendOrFileCue(text: string) {
     SEND_OR_FILE_CUE.test(normalizeText(text)) ||
     parseFileMention(text).hasExplicitMention
   );
+}
+
+export function substance(text: string) {
+  return text.replace(/[\p{P}\p{Z}\s]/gu, "");
+}
+
+const BENIGN_APPEND_CLAUSE_BREAK = /[，。！？；,!?;\n]/u;
+const BENIGN_APPEND_MAX_CODE_POINTS = 12;
+
+export function isBenignAppend(prevText: string, nextText: string): boolean {
+  if (hasHardRefusal(nextText) || [...nextText.trim()].length > MAX_TEXT_CHARS)
+    return false;
+  const prevMention = parseFileMention(prevText);
+  const nextMention = parseFileMention(nextText);
+  if (
+    prevMention.hasExplicitMention !== nextMention.hasExplicitMention ||
+    prevMention.targets.length !== nextMention.targets.length ||
+    !prevMention.targets.every((t, i) => t.name === nextMention.targets[i]?.name)
+  )
+    return false;
+  if (hasSendOrFileCue(prevText) && !hasSendOrFileCue(nextText)) return false;
+  if (substance(nextText) === substance(prevText)) return true;
+  if (!nextText.startsWith(prevText) || prevText.trim().length === 0) return false;
+  const suffix = nextText.slice(prevText.length);
+  if (/[A-Za-z0-9_]$/.test(prevText) && /^[A-Za-z0-9_]/.test(suffix)) return false;
+  if (
+    BENIGN_APPEND_CLAUSE_BREAK.test(suffix) ||
+    [...suffix.trim()].length > BENIGN_APPEND_MAX_CODE_POINTS
+  )
+    return false;
+  return laneFEntry(nextText).kind === "evaluate";
 }
 
 export const MIN_TEXT_CHARS = 2;

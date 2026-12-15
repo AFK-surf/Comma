@@ -127,10 +127,6 @@
   box-shadow: var(--shadow-focus-gray);
 }
 
-.comma-upcoming-meeting-icon-btn:active:not(:disabled) {
-  transform: scale(var(--motion-scale-action-pressed));
-}
-
 .comma-upcoming-meeting-icon-btn:disabled {
   color: var(--color-text-disabled);
   opacity: var(--opacity-disabled);
@@ -458,7 +454,7 @@
 }
 
 .comma-upcoming-meeting-peek:active {
-  transform: translateY(var(--spacing-xxs)) scale(var(--motion-scale-pressed));
+  transform: translateY(var(--spacing-xxs));
 }
 
 .comma-upcoming-meeting-peek-title {

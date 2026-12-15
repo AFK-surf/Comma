@@ -12,67 +12,18 @@ defmodule SalixIM.MailInteraction do
   @automatic_stale_evict_ms 3 * 24 * 60 * 60 * 1000
   @max_reason_chars 200
 
-  # Two budgets per owner, each split into an ordinary pool and a reserve.
-  # Automatic handoffs wake the Router with evidence; their daily cap bounds
-  # its cost. Notifications are the Router's decisions to interrupt the owner
-  # about an automatic matter; they bound a Router that is wrong about what
-  # must be known now. A decision to stay quiet spends no notification.
-  # Replies and reminders the owner asked for are not automatic and are not
-  # limited.
+  # Proactive reminders have no daily pool caps or spacing budgets. Delivery
+  # throttling is handled by night quiet hours, active meeting deferral, 24h/7d
+  # repeat deduplication, and the owner's proactive switch (`enabled?/2`).
   #
-  # Only a reserve-eligible matter (`reserve_eligible?/2`) may spend the
-  # dedicated unspaced reserve pool directly without consuming ordinary quota
-  # or arming ordinary spacing. Eligibility is checked again at each spend from
-  # the stored assessment, never taken from the caller's `pool` alone, and an
-  # urgency label never grants it.
-  #
-  # A login or verification code (`"pool" => "code"`, with `code` true in the
-  # stored assessment) spends its own cap instead of the ordinary pools and
-  # the reserve: a code lapses in minutes, so it cannot wait for spacing, and
-  # a run of codes must not use up what other matters need that day.
-  #
-  # A high-signal proactive insight (`"pool" => "signal"`, with `signal` true
-  # in the stored assessment) spends its own strict cap (at most two
-  # notifications in 24 hours, spaced two hours apart) instead of the ordinary
-  # pools or the reserve, so non-obligation insights cannot spam or starve
-  # urgent reminders.
-  #
-  # Owner-initiated agent stops (`account_id` in `@agent_accounts`: Tasks and
-  # still.fail station chats) spend their own pools instead of the passive
-  # inbox budgets: `"agent"` for ordinary agent stops (high cap, no spacing)
-  # and `"agent_code"` (with `code` true in the stored assessment) for expiring
-  # interactive agent cards (login, vault/secret approval, sign-in, device
-  # grant) so active agent work neither starves nor is starved by external
-  # inbox mail/Slack/GitHub traffic or email OTP limits.
-  # A pre-meeting brief (`"pool" => "prep"`, with `prep` true in the stored
-  # assessment) spends its own unspaced pool so product insights in `signal`
-  # never starve meeting prep and back-to-back meetings can all receive briefs.
-  @window_ms 24 * 60 * 60 * 1000
-  # Short TTL for an in-flight automatic handoff reservation before the Router
-  # commits `notify`, `quiet`, `handled`, `snooze`, or `failed`.
-  @inflight_ttl_ms 90 * 1000
-  # Each entry specifies {persisted metadata field, minimum spacing in ms, daily cap}.
-  @budgets %{
-    ordinary: %{handoff: {"sent_at", 0, 16}, notification: {"notified_at", 10 * 60 * 1000, 8}},
-    reserve: %{handoff: {"reserve_sent_at", 0, 6}, notification: {"reserve_notified_at", 0, 4}},
-    code: %{handoff: {"code_sent_at", 0, 6}, notification: {"code_notified_at", 0, 6}},
-    prep: %{handoff: {"prep_sent_at", 0, 12}, notification: {"prep_notified_at", 0, 8}},
-    signal: %{
-      handoff: {"signal_sent_at", 0, 4},
-      notification: {"signal_notified_at", 2 * 60 * 60 * 1000, 2}
-    },
-    agent: %{handoff: {"agent_sent_at", 0, 120}, notification: {"agent_notified_at", 0, 30}},
-    agent_code: %{
-      handoff: {"agent_code_sent_at", 0, 40},
-      notification: {"agent_code_notified_at", 0, 40}
-    }
-  }
-  @agent_accounts ~w(station_task task)
+  # Pool classifications (`ordinary`, `reserve`, `code`, `prep`, `signal`,
+  # `agent`, `agent_code`) are retained as semantic priority and piercing
+  # classes (for example, `reserve_eligible?/2` determines urgent quiet-hours
+  # and active-meeting piercing as well as repeat-dedup overrides).
   @stillfail_notification_levels ~w(off action_needed issues all)
   @default_stillfail_notification_level "action_needed"
-  # The action window of the reserve:
-  # - Reversible costs: overdue by at most 2h to due within 6h (so loose next-day
-  #   or day-old reversible items stay in the ordinary spaced pool).
+  # The action window of `reserve_eligible?/2`:
+  # - Reversible costs: overdue by at most 2h to due within 6h.
   # - Irreversible costs: overdue by at most 24h to due within 72h, or undated
   #   irreversible threats (e.g. an unrecognized sign-in).
   @reserve_window_ms 6 * 60 * 60 * 1000
@@ -100,8 +51,33 @@ defmodule SalixIM.MailInteraction do
 
   def key(account, thread), do: Jason.encode!([account, thread])
 
-  # The owner's switch for automatic messages lives beside their budget. An
-  # absent preference is on; an explicit off stays until the owner turns it on.
+  @non_dismissible_card_accounts ~w(station_task task proactive_root)
+
+  @doc false
+  # Returns the owner ID for a non-station-task proactive Home question card, or `nil`
+  # for plain messages, station-task/task/T-R cards, or malformed metadata.
+  def proactive_card_owner(%{"actor_type" => "agent", "metadata" => metadata} = message)
+      when is_map(metadata) do
+    owner = metadata["proactive_owner"]
+    mail_source = metadata["mail_source"]
+
+    with true <- is_binary(owner) and owner not in ["", "current"],
+         true <- is_binary(mail_source) and mail_source != "",
+         true <- is_nil(metadata["station_task_question"]),
+         {:ok, [account, _thread]} when is_binary(account) and account != "" <-
+           Jason.decode(mail_source),
+         true <- account not in @non_dismissible_card_accounts,
+         %{} <- SalixIM.ConversationQuestion.question_block(message["content"]) do
+      owner
+    else
+      _ -> nil
+    end
+  end
+
+  def proactive_card_owner(_message), do: nil
+
+  # The owner's switch for automatic messages lives under `metadata.proactive`.
+  # An absent preference is on; an explicit off stays until the owner turns it on.
   def enabled?(conversation, owner),
     do: get_in(conversation, ["metadata", "proactive", owner, "enabled"]) != false
 
@@ -199,6 +175,7 @@ defmodule SalixIM.MailInteraction do
         Map.put(conversation["metadata"] || %{}, "proactive", Map.put(owners, owner, value))
       )
 
+  @pools [:ordinary, :reserve, :code, :prep, :signal, :agent, :agent_code]
   @pool_strings %{
     "ordinary" => :ordinary,
     "reserve" => :reserve,
@@ -208,104 +185,14 @@ defmodule SalixIM.MailInteraction do
     "agent" => :agent,
     "agent_code" => :agent_code
   }
-  @status_pools [:reserve, :prep, :signal, :agent, :agent_code]
 
-  @doc "All configured budget pools."
-  def pools, do: Map.keys(@budgets)
+  @doc "All configured proactive pool classifications."
+  def pools, do: @pools
 
-  @doc "Normalizes a pool atom or string to a known budget pool; unknown pools fall back to `:ordinary`."
-  def normalize_pool(pool) when is_atom(pool) and is_map_key(@budgets, pool), do: pool
+  @doc "Normalizes a pool atom or string to a known pool; unknown pools fall back to `:ordinary`."
+  def normalize_pool(pool) when is_atom(pool) and pool in @pools, do: pool
   def normalize_pool(pool) when is_binary(pool), do: Map.get(@pool_strings, pool, :ordinary)
   def normalize_pool(_pool), do: :ordinary
-
-  @doc """
-  Unified table-driven budget evaluator shared by pre-check, race re-read,
-  status projection, and admission.
-
-  Options:
-    * `:include_inflight` (boolean, default `false`) — when `kind == :notification`,
-      counts active short-TTL in-flight automatic handoffs (excluding `:exclude_key`).
-    * `:exclude_key` — matter key excluded from in-flight counting.
-    * `:standalone` (boolean, default `false`) — retained for caller compatibility;
-      every pool, including `:reserve`, is evaluated independently.
-  """
-  def pool_budget(conversation, owner, pool, kind, now, opts \\ [])
-      when kind in [:handoff, :notification] do
-    pool_atom = normalize_pool(pool)
-
-    if kind == :notification and Keyword.get(opts, :include_inflight, false) do
-      handoff_notification_selection(
-        conversation,
-        owner,
-        now,
-        pool_atom,
-        Keyword.get(opts, :exclude_key)
-      )
-      |> elem(1)
-    else
-      budget(conversation, owner, budget_for(pool_atom, kind), now)
-    end
-  end
-
-  @doc """
-  Projects all owner budget status maps directly from `@budgets` using `format/1`
-  for `HomeMail.status/3` so status keys never drift from the budget table.
-  """
-  def budget_status(conversation, owner, now, format) when is_function(format, 1) do
-    base = %{
-      "automatic_budget" => format.(pool_budget(conversation, owner, :ordinary, :handoff, now)),
-      "notification_budget" =>
-        format.(pool_budget(conversation, owner, :ordinary, :notification, now))
-    }
-
-    Enum.reduce(@status_pools, base, fn pool, acc ->
-      Map.put(acc, "#{pool}_budget", %{
-        "handoff" =>
-          format.(pool_budget(conversation, owner, pool, :handoff, now, standalone: true)),
-        "notification" =>
-          format.(pool_budget(conversation, owner, pool, :notification, now, standalone: true))
-      })
-    end)
-  end
-
-  def automatic_budget(conversation, owner, now, reserve \\ false),
-    do:
-      pool_budget(conversation, owner, if(reserve, do: :reserve, else: :ordinary), :handoff, now)
-
-  def notification_budget(conversation, owner, now, reserve \\ false),
-    do:
-      pool_budget(
-        conversation,
-        owner,
-        if(reserve, do: :reserve, else: :ordinary),
-        :notification,
-        now
-      )
-
-  def code_budget(conversation, owner, kind, now),
-    do: pool_budget(conversation, owner, :code, kind, now)
-
-  def prep_budget(conversation, owner, kind, now),
-    do: pool_budget(conversation, owner, :prep, kind, now)
-
-  def handoff_notification_budget(conversation, owner, pool, now, exclude_key \\ nil),
-    do:
-      pool_budget(conversation, owner, pool, :notification, now,
-        include_inflight: true,
-        exclude_key: exclude_key
-      )
-
-  def signal_budget(conversation, owner, kind, now),
-    do: pool_budget(conversation, owner, :signal, kind, now)
-
-  def agent_budget(conversation, owner, kind, now),
-    do: pool_budget(conversation, owner, :agent, kind, now)
-
-  def agent_code_budget(conversation, owner, kind, now),
-    do: pool_budget(conversation, owner, :agent_code, kind, now)
-
-  def reserve_budget(conversation, owner, kind, now),
-    do: pool_budget(conversation, owner, :reserve, kind, now, standalone: true)
 
   @doc """
   Whether an assessment makes its matter reserve-eligible at `now` (Unix
@@ -356,275 +243,28 @@ defmodule SalixIM.MailInteraction do
 
   def reserve_window_at(_assessment, _now), do: nil
 
-  defp budget_for(pool, :handoff), do: @budgets[pool].handoff
-  defp budget_for(pool, _kind), do: @budgets[pool].notification
-
-  defp budget_selection(conversation, owner, kind, now, pool) do
-    selected = budget_for(pool, kind)
-    {selected, budget(conversation, owner, selected, now)}
-  end
-
-  defp budget(conversation, owner, {field, spacing, limit}, now) do
-    case spends(conversation, owner, field, now) do
-      sent when length(sent) >= limit ->
-        {:closed, max(Enum.at(sent, limit - 1) + @window_ms, hd(sent) + spacing)}
-
-      [latest | _] when spacing > 0 and now - latest < spacing ->
-        {:closed, latest + spacing}
-
-      sent ->
-        {:open, limit - length(sent)}
-    end
-  end
-
-  defp handoff_notification_selection(conversation, owner, now, pool, exclude_key) do
-    selected = budget_for(pool, :notification)
-    {selected, budget_with_inflight(conversation, owner, selected, now, exclude_key)}
-  end
-
-  defp budget_with_inflight(
-         conversation,
-         owner,
-         {field, spacing, limit},
-         now,
-         exclude_key
-       ) do
-    persisted = spends(conversation, owner, field, now)
-    inflight = inflight_spends(conversation, owner, field, now, exclude_key)
-    total = length(persisted) + length(inflight)
-
-    cap_reopen =
-      if total >= limit do
-        (Enum.map(persisted, &(&1 + @window_ms)) ++ Enum.map(inflight, &(&1 + @inflight_ttl_ms)))
-        |> Enum.sort()
-        |> Enum.at(total - limit)
-      end
-
-    spacing_reopen =
-      if spacing > 0 do
-        persisted_until =
-          case persisted do
-            [latest | _] when now - latest < spacing -> latest + spacing
-            _ -> nil
-          end
-
-        inflight_until =
-          case inflight do
-            [latest | _] when now - latest < spacing ->
-              min(latest + spacing, latest + @inflight_ttl_ms)
-
-            _ ->
-              nil
-          end
-
-        max_present(persisted_until, inflight_until)
-      end
-
-    case max_present(cap_reopen, spacing_reopen) do
-      nil -> {:open, limit - total}
-      reopen_at -> {:closed, reopen_at}
-    end
-  end
-
-  defp max_present(nil, other), do: other
-  defp max_present(other, nil), do: other
-  defp max_present(a, b), do: max(a, b)
-
-  # Newest first, only active in-flight reservations inside `@inflight_ttl_ms`.
-  defp inflight_spends(conversation, owner, field, now, exclude_key) do
-    case get_in(conversation, ["metadata", "proactive", owner, "inflight", field]) do
-      %{} = map ->
-        for {k, ts} <- map,
-            k != exclude_key,
-            is_integer(ts) and now - ts < @inflight_ttl_ms do
-          ts
-        end
-        |> Enum.sort(:desc)
-
-      _ ->
-        []
-    end
-  end
-
-  # Newest first, only spends inside the window. Other owners' values stay.
-  defp spends(conversation, owner, field, now) do
-    (get_in(conversation, ["metadata", "proactive", owner, field]) || [])
-    |> Enum.filter(&(is_integer(&1) and now - &1 < @window_ms))
-    |> Enum.sort(:desc)
-  end
-
-  defp record_spend(conversation, owner, {field, _spacing, limit}, now) do
-    update_owner_proactive(conversation, owner, fn owner_map ->
-      sent = Enum.take([now | spends(conversation, owner, field, now)], limit)
-      Map.put(owner_map, field, sent)
-    end)
-  end
-
-  defp record_inflight(conversation, owner, {notif_field, _spacing, _limit}, key, now) do
-    update_owner_proactive(conversation, owner, fn owner_map ->
-      inflight =
-        owner_map
-        |> Map.get("inflight")
-        |> prune_inflight(now, key)
-        |> Map.update(notif_field, %{key => now}, &Map.put(&1, key, now))
-
-      Map.put(owner_map, "inflight", inflight)
-    end)
-  end
-
-  defp clear_inflight(conversation, owner, key, now) do
-    case get_in(conversation, ["metadata", "proactive", owner, "inflight"]) do
-      %{} = raw ->
-        pruned = prune_inflight(raw, now, key)
-
-        if pruned == raw do
-          conversation
-        else
-          update_owner_proactive(conversation, owner, fn owner_map ->
-            if map_size(pruned) == 0,
-              do: Map.delete(owner_map, "inflight"),
-              else: Map.put(owner_map, "inflight", pruned)
-          end)
-        end
-
-      _ ->
-        conversation
-    end
-  end
-
-  defp prune_inflight(%{} = inflight, now, drop_key) do
-    inflight
-    |> Enum.reduce(%{}, fn {field, entries}, acc ->
-      kept =
-        case entries do
-          %{} = map ->
-            for {k, ts} <- map,
-                k != drop_key,
-                is_integer(ts) and now - ts < @inflight_ttl_ms,
-                into: %{} do
-              {k, ts}
-            end
-
-          _ ->
-            %{}
-        end
-
-      if map_size(kept) == 0, do: acc, else: Map.put(acc, field, kept)
-    end)
-  end
-
-  defp prune_inflight(_other, _now, _drop_key), do: %{}
-
-  defp update_owner_proactive(conversation, owner, fun) do
-    owners = get_in(conversation, ["metadata", "proactive"]) || %{}
-
-    if map_size(owners) >= 16 and not Map.has_key?(owners, owner) do
-      {:error, :mail_tracking_capacity}
-    else
-      put_owner(conversation, owners, owner, fun.(owners[owner] || %{}))
-    end
-  end
-
   @doc """
-  Plans one command and stores its pending value in the conversation. A new
-  automatic message spends its budget in the same write.
+  Plans one command and stores its pending value in the conversation.
   """
   def reserve(conversation, owner, command, now, timestamp, opts \\ []) do
-    current = raw_mail_entries(conversation)[command["key"]]
-
     case plan(conversation, owner, command, now, opts) do
       {:ok, :unchanged} ->
         conversation
 
       {:ok, next} ->
-        with %{} = updated <- commit(conversation, command["key"], next, timestamp, now, opts) do
-          if next == current do
-            updated
-          else
-            apply_proactive_accounting(updated, conversation, owner, command, current, now)
-          end
-        end
+        commit(conversation, command["key"], next, timestamp, now, opts)
 
       error ->
         error
     end
   end
 
-  defp apply_proactive_accounting(updated, conversation, owner, command, current, now) do
-    key = command["key"]
-
-    case automatic_charge(conversation, owner, command, current, now) do
-      {:direct_home, selected, notif_selected} ->
-        with %{} = spent <- record_spend(updated, owner, selected, now),
-             %{} = spent <- record_spend(spent, owner, notif_selected, now) do
-          clear_inflight(spent, owner, key, now)
-        end
-
-      {:handoff, selected, _status, notif_selected} ->
-        with %{} = spent <- record_spend(updated, owner, selected, now) do
-          if is_tuple(notif_selected) do
-            record_inflight(spent, owner, notif_selected, key, now)
-          else
-            clear_inflight(spent, owner, key, now)
-          end
-        end
-
-      {:notification, selected, _status} ->
-        with %{} = spent <- record_spend(updated, owner, selected, now) do
-          clear_inflight(spent, owner, key, now)
-        end
-
-      nil ->
-        if command["action"] in ~w(quiet handled snooze failed close_advice present) do
-          clear_inflight(updated, owner, key, now)
-        else
-          updated
-        end
-    end
-  end
-
-  # The caller's pool asks for the reserve; the stored assessment must still
-  # earn it now.
-  defp reserve?(value, now),
-    do: value["pool"] == "reserve" and reserve_eligible?(value["assessment"], now)
-
-  # A code spends the code pool only when its stored assessment says it is one.
-  defp code?(value),
-    do: value["pool"] == "code" and get_in(value, ["assessment", "code"]) == true
-
-  # A pre-meeting brief spends the prep pool only when its stored assessment says it is one.
-  defp prep?(value),
-    do: value["pool"] == "prep" and get_in(value, ["assessment", "prep"]) == true
-
-  # A signal spends the signal pool only when its stored assessment says it is one.
-  defp signal?(value),
-    do: value["pool"] == "signal" and get_in(value, ["assessment", "signal"]) == true
-
-  # Agent pools are valid only for owner-initiated agent accounts (`station_task`
-  # and `task`), anchored to the stored `account_id` once a matter exists.
-  defp agent_account?(command, current) do
-    account = (is_map(current) and current["account_id"]) || command["account_id"]
-    account in @agent_accounts
-  end
-
-  defp agent?(value, current),
-    do: value["pool"] == "agent" and agent_account?(value, current)
-
-  defp agent_code?(value, current),
-    do:
-      value["pool"] == "agent_code" and agent_account?(value, current) and
-        get_in(value, ["assessment", "code"]) == true
-
   defp automatic_present?(command),
     do: command["automatic"] == true and command["action"] == "present"
 
-  # A notification is recorded once per observation. `notify` keeps the
-  # generation, so a retry under a new `request_id` (after an uncertain result)
-  # would otherwise spend the notification budget again. While the matter's
-  # latest command is that `notify` at the same generation, nothing changed
-  # since: the retry returns the recorded decision and spends nothing. A new
-  # handoff, observation or decision changes the latest command, so a later
-  # `notify` is a new notification.
+  # A notification is recorded once per observation. While the matter's latest
+  # command is that `notify` at the same generation, a retry under a new
+  # `request_id` returns the recorded decision cleanly.
   defp renotify?(command, current) do
     command["action"] == "notify" and is_map(current) and
       command["generation"] == current["generation"] and
@@ -633,93 +273,6 @@ defmodule SalixIM.MailInteraction do
           current["last_command"]["generation"] == current["generation"]) or
          (is_binary(current["home_message_id"]) and current["home_message_id"] != "" and
             current["state"] != "snoozed"))
-  end
-
-  # The stored matter, not the caller, says whether a notification is automatic.
-  defp automatic_notify?(command, current),
-    do: command["action"] == "notify" and is_map(current) and current["automatic"] == true
-
-  defp automatic_charge(conversation, owner, command, current, now) do
-    cond do
-      automatic_present?(command) ->
-        pool = budget_pool(command, current, now)
-        {selected, handoff_status} = budget_selection(conversation, owner, :handoff, now, pool)
-
-        cond do
-          is_map(command["direct_home"]) and pool in [:agent, :agent_code] ->
-            {:handoff, selected, handoff_status, nil}
-
-          is_map(command["direct_home"]) ->
-            {notif_selected, notif_status} =
-              handoff_notification_selection(conversation, owner, now, pool, command["key"])
-
-            case {handoff_status, notif_status} do
-              {{:closed, _}, _} ->
-                {:handoff, selected, handoff_status, nil}
-
-              {_, {:closed, _}} ->
-                {:notification, notif_selected, notif_status}
-
-              _ ->
-                {:direct_home, selected, notif_selected}
-            end
-
-          true ->
-            {notif_selected, notif_status} =
-              handoff_notification_selection(conversation, owner, now, pool, command["key"])
-
-            case {handoff_status, notif_status} do
-              {{:closed, _}, _} ->
-                {:handoff, selected, handoff_status, nil}
-
-              {_, {:closed, _}} ->
-                {:notification, notif_selected, notif_status}
-
-              _ ->
-                {:handoff, selected, handoff_status, notif_selected}
-            end
-        end
-
-      automatic_notify?(command, current) ->
-        {selected, status} =
-          budget_selection(
-            conversation,
-            owner,
-            :notification,
-            now,
-            budget_pool(current, current, now)
-          )
-
-        {:notification, selected, status}
-
-      true ->
-        nil
-    end
-  end
-
-  defp budget_pool(value, current, now) do
-    cond do
-      agent_code?(value, current) -> :agent_code
-      agent?(value, current) -> :agent
-      code?(value) -> :code
-      prep?(value) -> :prep
-      signal?(value) -> :signal
-      reserve?(value, now) -> :reserve
-      true -> :ordinary
-    end
-  end
-
-  defp automatic_budget_error(conversation, owner, command, current, now) do
-    case automatic_charge(conversation, owner, command, current, now) do
-      {:handoff, _selected, {:closed, _}, _notif} ->
-        {:error, :proactive_budget_exhausted}
-
-      {:notification, _selected, {:closed, _}} ->
-        {:error, :proactive_notification_budget_exhausted}
-
-      _ ->
-        nil
-    end
   end
 
   def plan(conversation, owner, command, now, opts \\ []) do
@@ -760,6 +313,10 @@ defmodule SalixIM.MailInteraction do
       automatic_present?(command) and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
+      command["action"] == "notify" and is_map(current) and current["automatic"] == true and
+          not enabled?(conversation, owner) ->
+        {:error, :proactive_disabled}
+
       command["action"] == "close_advice" and not enabled?(conversation, owner) ->
         {:error, :proactive_disabled}
 
@@ -778,9 +335,6 @@ defmodule SalixIM.MailInteraction do
       is_map(current) and current["state"] == "handled" and command["action"] in ~w(present track) and
           command["message_id"] == current["message_id"] ->
         {:error, :mail_source_handled}
-
-      budget_error = automatic_budget_error(conversation, owner, command, current, now) ->
-        budget_error
 
       is_nil(current) and map_size(values) >= @limit and
           evictable(values, now, protected_keys) == [] ->
@@ -935,16 +489,15 @@ defmodule SalixIM.MailInteraction do
           "schedule_id" => schedule_id,
           # When the matter last changed, for the owner's notebook.
           "changed_at" => now,
-          # Whether the latest handoff was automatic. The Router's decision on
-          # an automatic matter spends the notification budget.
+          # Whether the latest handoff was automatic.
           "automatic" => next_automatic,
           "urgency" =>
             if(action == "present",
               do: command["urgency"] || if(due_wakeup?, do: base["urgency"]),
               else: base["urgency"]
             ),
-          # The pool the latest automatic handoff may spend: the Router's
-          # notification on a reserve-eligible matter may use the reserve.
+          # The pool tag of the latest automatic handoff (used for quiet-hours
+          # piercing, meeting-deferral bypass, and routing priority).
           "pool" =>
             if(action == "present",
               do: command["pool"] || if(due_wakeup?, do: base["pool"]),
@@ -1329,6 +882,15 @@ defmodule SalixIM.MailInteraction do
 
   defp close_advice_eligible?(_current), do: false
 
+  @doc "Whether a `MailInteraction` resolution records an owner card dismissal or skip."
+  def dismissed_resolution?(%{"dismissed" => true}), do: true
+  def dismissed_resolution?(%{"advice_closed" => true}), do: false
+
+  def dismissed_resolution?(%{"kind" => kind}) when kind in ~w(card_dismissed card_skipped),
+    do: true
+
+  def dismissed_resolution?(_), do: false
+
   defp compact_resolution(%{} = resolution) do
     target =
       case resolution["target"] do
@@ -1371,6 +933,9 @@ defmodule SalixIM.MailInteraction do
     |> maybe_put_entry_field("target", target)
     |> then(fn map ->
       if resolution["advice_closed"] == true, do: Map.put(map, "advice_closed", true), else: map
+    end)
+    |> then(fn map ->
+      if dismissed_resolution?(resolution), do: Map.put(map, "dismissed", true), else: map
     end)
     |> maybe_put_entry_field(
       "closed_at",
@@ -1507,8 +1072,7 @@ defmodule SalixIM.MailInteraction do
   # conversation's metadata under `proactive_tr` (`tr_entries/1`), apart from
   # the Home matters (`mail_interactions`, `entries/1`): a T/R write never
   # reads, compacts or evicts a Home matter. It shares with Home only the
-  # owner's switch and `:ordinary` notification budget (`metadata.proactive`,
-  # spent in the same actor write) and night quiet (the sender's
+  # owner's switch (`metadata.proactive`) and night quiet (the sender's
   # `deliver_before_ms`, judged at the write). Three versions stay apart:
   #
   #   * `draft_rev`: the PRD revision the owner sees, kept only as the opaque
@@ -1531,6 +1095,7 @@ defmodule SalixIM.MailInteraction do
 
   @tr_max_reopens 1
   @tr_rewrites_per_window 2
+  @tr_window_ms 24 * 60 * 60 * 1000
   @tr_max_edges 4
   # `proactive_tr` holds at most this many proposals and bytes in all, and
   # per owner at most this many first-round proposals never shown
@@ -1631,15 +1196,14 @@ defmodule SalixIM.MailInteraction do
         {:error, :tr_delivery_expired}
 
       true ->
-        with {:ok, next, spend?} <- tr_transition(current, owner, command, now),
+        with {:ok, next} <- tr_transition(current, owner, command, now),
              next =
                next
                |> Map.put("generation", (next["generation"] || 0) + 1)
                |> Map.put("changed_at", now),
-             {:ok, values} <- tr_fit(conversation, owner, key, next, now),
-             %{} = updated <- tr_spend(conversation, owner, key, spend?, now) do
-          metadata = Map.put(updated["metadata"] || %{}, @tr_store, values)
-          updated |> Map.put("metadata", metadata) |> Map.put("updated_at", timestamp)
+             {:ok, values} <- tr_fit(conversation, owner, key, next, now) do
+          metadata = Map.put(conversation["metadata"] || %{}, @tr_store, values)
+          conversation |> Map.put("metadata", metadata) |> Map.put("updated_at", timestamp)
         end
     end
   end
@@ -1748,18 +1312,6 @@ defmodule SalixIM.MailInteraction do
 
   defp new_intent_epoch, do: "ep_" <> SalixStore.Ids.new_message_id()
 
-  # A delivered proposal (a T card, or the claim of a ready R draft) spends the
-  # owner's ordinary automatic notification budget once per intent epoch,
-  # counting in-flight reservations of automatic handoffs.
-  defp tr_spend(conversation, _owner, _key, false, _now), do: conversation
-
-  defp tr_spend(conversation, owner, key, true, now) do
-    case handoff_notification_selection(conversation, owner, now, :ordinary, key) do
-      {selected, {:open, _}} -> record_spend(conversation, owner, selected, now)
-      {_selected, {:closed, _}} -> {:error, :proactive_notification_budget_exhausted}
-    end
-  end
-
   defp tr_transition(nil, owner, %{"action" => "tr_observe"} = command, _now) do
     with {:ok, root_key} <- tr_text(command["root_key"], 160),
          {:ok, _anchor} <- tr_text(command["anchor"], tr_anchor_limit(command["anchor"], 256)) do
@@ -1780,7 +1332,7 @@ defmodule SalixIM.MailInteraction do
            %{"anchor" => command["anchor"], "rev" => command["evidence_rev"], "reopens" => 0}
            |> Map.put("edges", tr_edges(command["edges"]))
            |> tr_put_eval(command["eval"])
-       }, false}
+       }}
     end
   end
 
@@ -1821,7 +1373,7 @@ defmodule SalixIM.MailInteraction do
         Map.put(current, "tr", tr)
       end
 
-    {:ok, Map.put(next, "request_id", command["request_id"] || current["request_id"]), false}
+    {:ok, Map.put(next, "request_id", command["request_id"] || current["request_id"])}
   end
 
   defp tr_transition(current, _owner, %{"action" => action} = command, now) do
@@ -1840,7 +1392,7 @@ defmodule SalixIM.MailInteraction do
              receipt["draft_id"] == command["draft_id"] and
              receipt["draft_rev"] == command["draft_rev"] and receipt["lane"] == command["lane"] and
              receipt["target"] == command["target"],
-           do: {:ok, current, false},
+           do: {:ok, current},
            else: {:error, :tr_already_accepted}
 
       view["accepted"] ->
@@ -1848,7 +1400,7 @@ defmodule SalixIM.MailInteraction do
 
       action == "tr_dismiss" and command["intent_epoch"] != epoch ->
         # A late dismissal of an earlier epoch changes nothing.
-        {:ok, current, false}
+        {:ok, current}
 
       command["intent_epoch"] != epoch ->
         {:error, :mail_source_changed}
@@ -1857,7 +1409,7 @@ defmodule SalixIM.MailInteraction do
         {:ok,
          current
          |> Map.put("state", "handled")
-         |> Map.put("tr", tr |> Map.drop(~w(lane draft)) |> Map.put("dismissed", epoch)), false}
+         |> Map.put("tr", tr |> Map.drop(~w(lane draft)) |> Map.put("dismissed", epoch))}
 
       view["dismissed"] ->
         {:error, :mail_source_handled}
@@ -1868,15 +1420,14 @@ defmodule SalixIM.MailInteraction do
             {:error, :tr_already_delivered}
 
           true ->
-            {:ok, Map.put(current, "tr", Map.merge(tr, %{"lane" => "T", "delivered" => epoch})),
-             true}
+            {:ok, Map.put(current, "tr", Map.merge(tr, %{"lane" => "T", "delivered" => epoch}))}
         end
 
       action == "tr_draft" ->
         tr_draft(current, tr, command, now)
 
       action == "tr_draft_failed" ->
-        {:ok, Map.put(current, "tr", Map.put(tr, "r_failed", epoch)), false}
+        {:ok, Map.put(current, "tr", Map.put(tr, "r_failed", epoch))}
 
       # A ready draft whose evidence changed before delivery is withdrawn: the
       # epoch stays, and a later breakpoint may draft again within the rerun cap.
@@ -1888,8 +1439,8 @@ defmodule SalixIM.MailInteraction do
                current,
                "tr",
                Map.drop(tr, ~w(lane draft delivered delivered_rev delivered_device))
-             ), false},
-          else: {:ok, current, false}
+             )},
+          else: {:ok, current}
 
       # A draft revision of an epoch is shown proactively once, on one
       # device: no later claim (same device or another, lease or not) shows
@@ -1908,8 +1459,6 @@ defmodule SalixIM.MailInteraction do
             {:error, :tr_already_delivered}
 
           true ->
-            spend? = tr["delivered"] != epoch
-
             {:ok,
              Map.put(
                current,
@@ -1919,7 +1468,7 @@ defmodule SalixIM.MailInteraction do
                  "delivered_rev" => command["draft_rev"],
                  "delivered_device" => device
                })
-             ), spend?}
+             )}
         end
 
       action == "tr_accept" ->
@@ -1930,7 +1479,7 @@ defmodule SalixIM.MailInteraction do
           {:ok,
            current
            |> Map.put("state", "handled")
-           |> Map.put("tr", tr |> Map.drop(~w(lane draft)) |> Map.put("saved", epoch)), false}
+           |> Map.put("tr", tr |> Map.drop(~w(lane draft)) |> Map.put("saved", epoch))}
         else
           {:error, :tr_draft_changed}
         end
@@ -1945,12 +1494,12 @@ defmodule SalixIM.MailInteraction do
   defp tr_draft(current, tr, command, now) do
     with {:ok, draft_id} <- tr_text(command["draft_id"], 128),
          rev when is_integer(rev) and rev > 0 <- command["draft_rev"] do
-      drafted = Enum.filter(tr["drafted"] || [], &(is_integer(&1) and now - &1 < @window_ms))
+      drafted = Enum.filter(tr["drafted"] || [], &(is_integer(&1) and now - &1 < @tr_window_ms))
       same? = is_map(tr["draft"]) and tr["draft"]["draft_id"] == draft_id
 
       cond do
         same? and tr["draft"]["draft_rev"] == rev ->
-          {:ok, current, false}
+          {:ok, current}
 
         length(drafted) > @tr_rewrites_per_window ->
           {:error, :tr_rewrite_limit}
@@ -1974,7 +1523,7 @@ defmodule SalixIM.MailInteraction do
                "drafted" => [now | drafted]
              })
              |> Map.drop(~w(r_failed withdrawn))
-           ), false}
+           )}
       end
     else
       _ -> {:error, :invalid_mail_action}
@@ -2013,7 +1562,7 @@ defmodule SalixIM.MailInteraction do
               else: r
           end)
 
-        {:ok, Map.put(current, "acceptance_receipt", receipt), false}
+        {:ok, Map.put(current, "acceptance_receipt", receipt)}
 
       true ->
         {:error, :invalid_mail_action}
@@ -2051,7 +1600,7 @@ defmodule SalixIM.MailInteraction do
          current
          |> Map.put("task_id", task_id)
          |> Map.put("state", "handled")
-         |> Map.put("tr", Map.drop(tr, ~w(lane draft))), false}
+         |> Map.put("tr", Map.drop(tr, ~w(lane draft)))}
     end
   end
 

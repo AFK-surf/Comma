@@ -9,10 +9,12 @@ import "ui"
 // (the window opened on `st_gone`, kept from before; the roster says `st_lab` is online)
 fn kp_run(mesh : Bool) -> (Run, ui::Tester) {
   let hold = NtHold::{ on: false }
-  let r = nt_run(hold, [])
+  // (signed in on a host that reaches no station, so nothing is warmed before the test answers it; the mesh then as
+  // the test has it: the warming's reads are the window's)
+  let r = nt_run(hold, [], mesh=false)
+  hold.on = true
   r.app.host.core.set_station_mesh(mesh)
   let (t, _) = nt_window(r)
-  hold.on = true
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   r.b.act(comma_app_state::AppAction::NewTaskRestore("station:st_gone", ""))
   t.run_shown(300.0)
@@ -42,11 +44,11 @@ test "New task kept place: on a host that reaches no station, a computer kept gi
 
 test "New task kept place: on the desktop, the machines read late (the network up after a while), the computer kept stays until they come, then stays where it is reached" {
   let hold = NtHold::{ on: false }
-  let r = nt_run(hold, [])
+  let r = nt_run(hold, [], mesh=false)
+  hold.on = true
   // (the desktop says whether it reaches stations as it starts, by the mesh's library it carries, not by the network)
   r.app.host.core.set_station_mesh(true)
   let (t, _) = nt_window(r)
-  hold.on = true
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   r.b.act(comma_app_state::AppAction::NewTaskRestore("station:st_lab", ""))
   for _ in 0..<10 {

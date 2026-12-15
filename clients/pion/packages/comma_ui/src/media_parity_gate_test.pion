@@ -471,3 +471,155 @@ test "inline video: a 480 × 270 frame for 16:9, 3:4 at most 384 tall, narrowed 
   let _ = t.get(view::Role::Button, label="Full window")
   t.dispose()
 }
+
+// (a video opened in the Tester's fake host, paused: its native view's size as `set_player` says)
+fn opened_video(t : ui::Tester, m : player::Media, w : Double, h : Double) -> ui::NativeView {
+  m.open(player::MediaTrack::{ name: "clip.mp4", mime: "video/mp4", audio: false, read: fn(_o : Double, _l : Int, _a : (Bytes, Double, Bool) -> Unit) { fn() { () } }, direct: "" }, play=false)
+  let nv = match m.native() {
+    Some(v) => v
+    None => abort("no native view")
+  }
+  t.set_player(nv.id(), natural=(w, h))
+  t.run_shown(200.0)
+  nv
+}
+
+// (where the host shows native view `nv` now, in the window's points (x, y, w, h)), and how round its hole is drawn
+fn shown_at(t : ui::Tester, nv : ui::NativeView) -> (Double, Double, Double, Double) {
+  match t.view_stands(nv) {
+    Some((x0, y0, x1, y1, shown)) => {
+      debug_assert(shown, "the video is shown")
+      (x0, y0, x1 - x0, y1 - y0)
+    }
+    None => abort("the video was never placed")
+  }
+}
+
+fn hole_corner(t : ui::Tester, w : Double) -> Double {
+  let holes = t.holes()
+  let radii = t.hole_radii()
+  debug_assert(holes.length() == 1 && radii.length() == 1, "one hole: \{holes.length()}")
+  // (as round as in the window's points: the hole's radius over its width, the width in points)
+  radii[0] / holes[0].2 * w
+}
+
+// (the video's box `v` at the video's own ratio `vw` / `vh`, in the middle of stage `s`, filling it one way)
+fn contained(v : (Double, Double, Double, Double), s : (Double, Double, Double, Double), vw : Double, vh : Double, what : String) -> Unit {
+  debug_assert((v.2 / v.3 - vw / vh).abs() < 0.005, "\{what}: at the video's ratio \{vw / vh}, not stretched: \{r4(v)}")
+  debug_assert(near(v.0 - s.0, s.0 + s.2 - (v.0 + v.2)) && near(v.1 - s.1, s.1 + s.3 - (v.1 + v.3)), "\{what}: in the middle of the stage \{r4(s)}: \{r4(v)}")
+  debug_assert(near(v.2, s.2) || near(v.3, s.3), "\{what}: as wide or as tall as the stage \{r4(s)}: \{r4(v)}")
+  debug_assert(v.2 <= s.2 + 0.5 && v.3 <= s.3 + 0.5, "\{what}: within the stage \{r4(s)}: \{r4(v)}")
+}
+
+// (the stage's black ground drawn over `s`)
+fn stage_ground(t : ui::Tester, s : (Double, Double, Double, Double)) -> Bool {
+  drawn_in(t, (s.0 - 0.5, s.1 - 0.5, s.2 + 1.0, s.3 + 1.0), fn(d : view::Drawn) { d.ground == colors().markdown_sound_video_bg_preview && d.alpha > 0.999 && near(d.w, s.2) && near(d.h, s.3) }) is Some(_)
+}
+
+// React: chat-panel-media.css `.chat-panel-video-content` (`object-fit: contain`): the host fills the box it is given, so
+// the box is the video's own ratio within the frame's held one
+test "P-82 video_contain_size: the video's own ratio in the middle of any stage, bars where the ratios differ" {
+  // (9:16 in the message's frame held at 3:4: bars at its sides)
+  let (iw, ih) = inline_video_frame_size(1080.0, 1920.0, 820.0)
+  let (sw, sh) = (iw - comma_tokens::border_width_0_5 * 2.0, ih - comma_tokens::border_width_0_5 * 2.0)
+  let (w, h) = video_contain_size(sw, sh, 1080.0, 1920.0)
+  debug_assert(h == sh && (w / h - 9.0 / 16.0).abs() < 1.0e-9 && w < sw, "9:16 in 3:4: \{w}×\{h} in \{sw}×\{sh}")
+  // (32:9 in the frame held at 21:9: bars above and below)
+  let (fw, fh) = video_frame_size(3840.0, 1080.0, 820.0)
+  let (w, h) = video_contain_size(fw, fh, 3840.0, 1080.0)
+  debug_assert(w == fw && (w / h - 32.0 / 9.0).abs() < 1.0e-9 && h < fh, "32:9 in 21:9: \{w}×\{h} in \{fw}×\{fh}")
+  // (9:16 in a 16:9 window)
+  debug_assert(video_contain_size(1120.0, 630.0, 1080.0, 1920.0) == (354.375, 630.0), "9:16 in 16:9: \{video_contain_size(1120.0, 630.0, 1080.0, 1920.0).0}")
+  // (1:2 in the picture-in-picture window held at 9:16)
+  let (pw, ph) = video_pip_size(1000.0, 2000.0)
+  let (w, h) = video_contain_size(pw, ph, 1000.0, 2000.0)
+  debug_assert(h == ph && w == ph / 2.0 && w < pw, "1:2 in 9:16: \{w}×\{h} in \{pw}×\{ph}")
+  // (16:9 in 16:9: the whole stage)
+  debug_assert(video_contain_size(480.0, 270.0, 1920.0, 1080.0) == (480.0, 270.0), "16:9 fills 16:9")
+  // (its size not known yet: the whole stage; no stage: nothing)
+  debug_assert(video_contain_size(480.0, 270.0, 0.0, 0.0) == (480.0, 270.0), "0×0: the whole stage")
+  debug_assert(video_contain_size(0.0, 270.0, 1920.0, 1080.0) == (0.0, 0.0), "no stage")
+  // (its corners: the stage's where it fills it, less a narrow bar, square past the corner)
+  debug_assert(video_contain_corner(480.0, 270.0, 480.0, 269.8, 12.0) == 12.0, "fills: the stage's corner")
+  debug_assert(video_contain_corner(480.0, 270.0, 480.0, 264.0, 12.0) == 9.0, "a 3 pt bar: less 3")
+  debug_assert(video_contain_corner(287.0, 383.0, 215.4375, 383.0, 5.5) == 0.0, "wide bars: square")
+}
+
+test "P-82 inline video: a 9:16 video in its 3:4 frame at 9:16 in the middle on black, never stretched to the frame" {
+  let m = player::Media::new(key="gate-contain-inline")
+  let t = layered(fn(p : view::View, layer : Layer) {
+    let _ = p.box(fn(row : view::View) -> Unit {
+      let _ = row.width(view::Live::Is(Some(820.0)))
+      let _ = media_player_node(row, layer, m, label="tall.mp4", inline=true)
+    })
+  })
+  // (its size not known yet: a 16:9 frame, the video the whole stage, as round as the stage)
+  let nv = opened_video(t, m, 0.0, 0.0)
+  let b = comma_tokens::border_width_0_5
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Group, "tall.mp4")
+  let stage0 = (fx + b, fy + b, fw - b * 2.0, fh - b * 2.0)
+  debug_assert(near(fw, 480.0) && near(fh, 270.0), "16:9 till its size is known: \{fw}×\{fh}")
+  let v0 = shown_at(t, nv)
+  debug_assert(near(v0.0, stage0.0) && near(v0.1, stage0.1) && near(v0.2, stage0.2) && near(v0.3, stage0.3), "the whole stage: \{r4(v0)} in \{r4(stage0)}")
+  debug_assert(near(hole_corner(t, v0.2), comma_tokens::radius_md - b, by=0.1), "as round as the stage: \{hole_corner(t, v0.2)}")
+  // (its size known (1080 × 1920): the frame held at 3:4, the video narrowed to 9:16 in its middle, black at its sides)
+  t.set_player(nv.id(), natural=(1080.0, 1920.0))
+  t.run_shown(200.0)
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Group, "tall.mp4")
+  debug_assert(near(fw, 288.0) && near(fh, 384.0), "the frame held at 3:4: \{fw}×\{fh}")
+  let stage = (fx + b, fy + b, fw - b * 2.0, fh - b * 2.0)
+  let v = shown_at(t, nv)
+  contained(v, stage, 1080.0, 1920.0, "9:16 in 3:4")
+  debug_assert(near(v.3, stage.3) && v.2 < stage.2 - 60.0, "bars at its sides: \{r4(v)} in \{r4(stage)}")
+  debug_assert((v.2 / v.3 - stage.2 / stage.3).abs() > 0.1, "not the frame's ratio: \{v.2 / v.3}")
+  debug_assert(hole_corner(t, v.2) == 0.0, "square inside wide bars: \{hole_corner(t, v.2)}")
+  debug_assert(stage_ground(t, stage), "the stage black behind the bars")
+  t.dispose()
+}
+
+test "P-82 video: 32:9 in its 21:9 frame, picture in picture and the full window, each at its own ratio in the middle" {
+  let m = player::Media::new(key="gate-contain-wide")
+  let pip = signals::signal(false)
+  let t = video_case(m, 820.0, pip~)
+  let nv = opened_video(t, m, 3840.0, 1080.0)
+  // (in its frame: bars above and below)
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Group, "Media player")
+  let (ew, eh) = video_frame_size(3840.0, 1080.0, 820.0)
+  debug_assert(near(fw, ew) && near(fh, eh), "the frame held at 21:9: \{fw}×\{fh}")
+  let v = shown_at(t, nv)
+  contained(v, (fx, fy, fw, fh), 3840.0, 1080.0, "32:9 in 21:9")
+  debug_assert(near(v.2, fw) && v.3 < fh - 60.0, "bars above and below: \{r4(v)}")
+  debug_assert(stage_ground(t, (fx, fy, fw, fh)), "the stage black behind the bars")
+  // (the full window: its stage held at 21:9 too)
+  hover(t, (fx, fy, fw, fh))
+  t.click(view::Role::Button, label="Full window")
+  t.run_shown(600.0)
+  let s = rect_of(t, view::Role::Group, "Video")
+  let v = shown_at(t, nv)
+  contained(v, s, 3840.0, 1080.0, "32:9 in the full window")
+  debug_assert(v.3 < s.3 - 60.0, "bars above and below in the full window: \{r4(v)} in \{r4(s)}")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  // (a 1:2 one in picture in picture, its window held at 9:16: bars at its sides)
+  t.set_player(nv.id(), natural=(1000.0, 2000.0))
+  t.run_shown(200.0)
+  let (fx, fy, fw, fh) = rect_of(t, view::Role::Group, "Media player")
+  hover(t, (fx, fy, fw, fh))
+  t.click(view::Role::Button, label="Picture in picture")
+  t.run_shown(600.0)
+  debug_assert(pip.get(), "in picture in picture")
+  let s = rect_of(t, view::Role::Region, "Picture in picture")
+  let (pw, ph) = video_pip_size(1000.0, 2000.0)
+  debug_assert(near(s.2, pw) && near(s.3, ph), "the window held at 9:16: \{r4(s)}")
+  let v = shown_at(t, nv)
+  contained(v, s, 1000.0, 2000.0, "1:2 in picture in picture")
+  debug_assert(near(v.3, s.3) && v.2 < s.2 - 30.0, "bars at its sides: \{r4(v)} in \{r4(s)}")
+  // (a 9:16 one fills that window, as round as it)
+  t.set_player(nv.id(), natural=(1080.0, 1920.0))
+  t.run_shown(200.0)
+  let s = rect_of(t, view::Role::Region, "Picture in picture")
+  let v = shown_at(t, nv)
+  debug_assert(near(v.0, s.0) && near(v.1, s.1) && near(v.2, s.2) && near(v.3, s.3), "9:16 fills it: \{r4(v)} in \{r4(s)}")
+  debug_assert(near(hole_corner(t, v.2), comma_tokens::radius_xl, by=0.1), "as round as the window: \{hole_corner(t, v.2)}")
+  t.dispose()
+}

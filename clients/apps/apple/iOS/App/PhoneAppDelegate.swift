@@ -104,6 +104,13 @@ final class PhoneAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
                 await self.liveStatusActivity.settleRegistrations()
             }
             self.call = call
+            QuickControlComputerIntent.start = { [weak self, weak call] in
+                await self?.bootstrap()
+                guard let store = self?.store, await store.waitUntilReady(timeout: .seconds(8)),
+                      !Task.isCancelled else { return .unavailable }
+                if store.session != nil && store.workspace == nil { return .unavailable }
+                return await call?.startQuickControl() ?? .signedOut
+            }
             configurationError = nil
             PhonePairingBridge.shared.configure(store: value) { [weak self] in await self?.bootstrap() }
             bootstrapTask = Task { [weak self, weak value] in

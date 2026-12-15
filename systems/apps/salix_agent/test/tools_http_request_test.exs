@@ -54,7 +54,7 @@ defmodule SalixAgent.ToolsHttpRequestTest do
         "/fail" ->
           json(conn, 503, %{"error" => "down"})
 
-        "/slack/users.list" ->
+        "/api/users.list" ->
           json(conn, 200, %{"ok" => false, "error" => "token_revoked"})
 
         "/github/user" ->
@@ -374,7 +374,7 @@ defmodule SalixAgent.ToolsHttpRequestTest do
         })
 
       request = %{
-        "url" => base <> "/slack/users.list",
+        "url" => base <> "/api/users.list",
         "headers" => %{"Authorization" => "Bearer ${SLACK_TOKEN}"},
         "credential_env" => [
           %{
@@ -414,7 +414,7 @@ defmodule SalixAgent.ToolsHttpRequestTest do
       # Only GH_TOKEN is in the request; the Slack entry rides along unused.
       call(
         %{
-          "url" => base <> "/slack/users.list",
+          "url" => base <> "/api/users.list",
           "headers" => %{"Authorization" => "Bearer ${GH_TOKEN}"},
           "credential_env" => [@ref, slack]
         },
@@ -423,17 +423,19 @@ defmodule SalixAgent.ToolsHttpRequestTest do
 
       assert {:ok, %{"status" => "active"}} = SalixStore.OAuth.get("http-request-slack")
 
-      # The same answer from a host that is not Slack's API is not Slack's.
+      # A host that is not Slack's official API is refused by 2A host binding and leaves the connection active.
       SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{})
 
-      call(
-        %{
-          "url" => base <> "/slack/users.list",
-          "headers" => %{"Authorization" => "Bearer ${SLACK_TOKEN}"},
-          "credential_env" => [slack]
-        },
-        ctx
-      )
+      assert_raise RuntimeError, ~r/cannot be sent to host 127\.0\.0\.1/, fn ->
+        call(
+          %{
+            "url" => base <> "/api/users.list",
+            "headers" => %{"Authorization" => "Bearer ${SLACK_TOKEN}"},
+            "credential_env" => [slack]
+          },
+          ctx
+        )
+      end
 
       assert {:ok, %{"status" => "active"}} = SalixStore.OAuth.get("http-request-slack")
     end

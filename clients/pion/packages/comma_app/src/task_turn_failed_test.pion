@@ -33,6 +33,7 @@ fn ttf_detail(id : String, turn_failed : Option[(String, comma_app_state::TurnFa
     turn_failed,
     activity: [],
     activity_earlier: "",
+    live_milestone: "",
     files: [],
     files_status: "ready",
   }

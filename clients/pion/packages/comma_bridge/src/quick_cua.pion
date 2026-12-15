@@ -1,0 +1,2974 @@
+// Quick Control Computer (Quick CUA, macOS): what its overlay asks, carried to the Router through the desktop's call
+// (comma_core's voice_call.pion). Main's part is `quick-cua.ts`, the overlay's rules `QuickCuaModel.swift` and
+// `QuickCuaController.swift`; here the two are one object, Main's half telling the overlay's half directly.
+//
+// Listening (`QuickCuaController.swift`): each opening is a listening Quick CUA numbers (`epoch`), with the workspace in
+// focus then; a change of focus (or a summon in another workspace) ends it first, and nothing of an earlier listening
+// goes. The dictation's words come as pieces, each with its number (a sealed stream's or a clip's) and final or not. What
+// is said up to each pause in speech (`SpeechPause`, or words that stop changing for
+// `CUA_TEXT_PAUSE_MS` when no speech was heard) is a segment: it owns the pieces heard by then, and those that come
+// before speech begins again, so a later correction of them is still its own. It settles once all its pieces are final,
+// or after `CUA_SETTLE_MS` as they show then; segments go in the order said, empty ones not at all, and listening goes
+// on at once. Once all said went and no one speaks, the dictation starts anew. The words never show, and the overlay
+// never takes the keyboard. Words and speech of an earlier dictation (its number) are dropped.
+//
+// Requests: each segment is a request, kept until it ends (done, failed or stopped), whether the overlay shows or not.
+// It goes on the call of the listening's workspace, in that session: the call already up there, or one Quick
+// CUA dials, text only, in `cua` mode on this computer's device. A call of another workspace is never used: Quick CUA's
+// own is hung up first when nothing of it runs, and the person's own makes the request fail (`busy`). A request is bound
+// to its call (`call_gen`) and taken by the delegation Salix names it on (`client_request_id`, the request's id); it
+// fails when not taken in `CUA_TAKE_MS` (withdrawn if it still waits) or when its call ends first. What a request says
+// (taken, failed) shows only in the overlay of the opening and workspace it was said in.
+//
+// Stop asks every running request to stop, and the ask holds until it ends: one not sent never goes, one waiting is
+// withdrawn, one taken has its Task cancelled (`CancelTask`) as soon as the Task is known. A stopped request counts no
+// more and shows no step or title: the run ends on `done` at once. Each stop has its number; a Task is cancelled once
+// for the stops whose requests it runs, again for a later stop, and never while a request not stopped runs on it too.
+// A refused cancel runs its requests again. The stop button with something running stops it and listens on; with
+// nothing running it closes the overlay; Esc stops and closes.
+//
+// The capsule shows the title of the Task the newest running request of the overlay's workspace runs as (`task_id`,
+// `task_title` on the request's own delegation: its call, workspace and `client_request_id`), cut to `CUA_MAX_TITLE`
+// whole characters. No step or title repeats, whole or as its start, the words of a request of the same Task.
+//
+// A request that only opens one app installed on this Mac ("open Safari", "打开微信": `cua_asked_app`) is opened there
+// (`QuickCuaPorts::find_app`, `open_app`: `quick-cua-local.ts`), with no call; a name no app or more than one answers,
+// or none found in `CUA_MATCH_MS`, goes to the Router. Requests go one at a time while one is matched or opened here.
+// The overlay opening dials the call ahead (`prewarm`) when there is none: the requests for the Router go on it.
+//
+// The overlay shows at most `CUA_SHOWN_STEPS` steps, newest last; once nothing runs the run ends on a last step, which
+// stays until dismissed. Quick CUA hangs up only its own call: the text-only call of its number and workspace
+// (`EndMatching`), forgotten once another shows. One a request went on is hung up `CUA_LINGER_MS` after nothing of it
+// runs and the overlay is closed; one no request went on `CUA_UNUSED_LINGER_MS` after it is idle, overlay open or not,
+// and at once when the overlay closes. Turned off (or signed out, or another account), the overlay closes, nothing
+// more goes, and its own call is hung up at once.
+//
+// Bounds: one call; at most `CUA_MAX_STEPS` steps of `CUA_MAX_STEP` characters; one segment per pause, settling, of one
+// dictation, which starts anew once they went; one app matched or opened at a time; one deadline per request waiting to
+// be taken and per segment, one for the hang-up, one for the app matched or opened, one for the words' pause, one for
+// the listening source's age, all looked at by `tick`.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "text"
+
+let CUA_TAKE_MS : Int64 = 15000L
+
+let CUA_LINGER_MS : Int64 = 60000L
+
+let CUA_UNUSED_LINGER_MS : Int64 = 15000L
+
+// How long an app is looked for here before the request goes to the Router (a slow disk never holds the requests).
+let CUA_MATCH_MS : Int64 = 500L
+
+///|
+/// How long `open -a` may take; the request waits a second more for its answer.
+pub let CUA_OPEN_MS : Int64 = 5000L
+
+let CUA_ROTATE_MS : Int64 = 120000L
+
+let CUA_FAST_SETTLE_MS : Int64 = 180L
+
+// A segment's words settle in at most this long, then go as shown by then.
+let CUA_SETTLE_MS : Int64 = 3500L
+
+// Words shown that stop changing for this long end a segment, should the microphone hear no pause.
+let CUA_TEXT_PAUSE_MS : Int64 = 2500L
+
+let CUA_MAX_STEPS : Int = 6
+
+pub let CUA_SHOWN_STEPS : Int = 3
+
+let CUA_MAX_STEP : Int = 160
+
+let CUA_MAX_TITLE : Int = 120
+
+// A start of a request's words this long or longer, ending a word, is them again.
+let CUA_MIN_REPEAT : Int = 4
+
+///|
+/// What Quick CUA asks of the desktop: the time (ms), this computer's device in a workspace, the overlay's window
+/// (summoned or gone, animate dismissal; false: it could not be shown), live dictation (start one, its number given: its words come to
+/// `QuickCua::dictated`, its speech's edges to `speech`, each with that number; or stop it), a Task shown in the main
+/// window (workspace, task), and this Mac's installed apps: the one a request's names answer looked for (its id, the names: answered by
+/// `QuickCua::app_found`) and opened (its id, the app's path: answered by `QuickCua::app_opened`); false: not here.
+pub struct QuickCuaPorts {
+  pub now : () -> Int64
+  pub device_of : (String) -> Option[String]
+  pub window : (Bool, Bool) -> Bool
+  pub listen : (Int) -> Unit
+  pub finish_words : () -> Unit
+  pub stop_listening : () -> Unit
+  pub open_task : (String, String) -> Unit
+  pub find_app : (String, Array[String]) -> Bool
+  pub open_app : (String, String) -> Bool
+}
+
+#derive(Eq)
+enum CuaState {
+  // behind earlier ones; its app looked for here; handed to the core (which may hold it); gone on the call; a
+  // delegation has it; its app opens here; over
+  Queued
+  Matching
+  Sending
+  Sent
+  Taken
+  Opening
+  Over
+}
+
+// What was said up to a pause (`QuickCuaController.Segment`): the pieces it owns (their numbers), when it goes as they
+// show, its words once settled, and whether speech began after it (no later piece is its then).
+struct CuaSegment {
+  id : String
+  keys : Array[Int]
+  due : Int64
+  mut words : Option[String]
+  mut closed : Bool
+}
+
+struct CuaRequest {
+  id : String
+  text : String
+  // The listening's workspace and the session: it goes there, in that session, or not at all. The overlay's opening it
+  // was said in: only that one shows what it says.
+  workspace : String
+  session : Int
+  epoch : Int
+  mut state : CuaState
+  mut generation : Int
+  mut seen : Bool
+  mut delegation : String
+  // The stop that asked it to stop (0 none).
+  mut stop : Int
+  mut take_due : Int64
+  // Looked for here already: it goes to the Router.
+  mut tried : Bool
+}
+
+pub struct QuickCua {
+  bridge : Bridge
+  ports : QuickCuaPorts
+  pub overlay : signals::Signal[comma_app_state::QuickCuaOverlay]
+  mut enabled : Bool
+  // The call Quick CUA dialled (0 none) and its workspace, the call the last request went on, its requests, and the
+  // session's number.
+  mut own : Int
+  mut own_ws : String
+  mut used : Int
+  mut requests : Array[CuaRequest]
+  mut session : Int
+  mut account : String
+  mut voice_seen : Int
+  // The current call's Tasks: the stops a cancel going now is for, the stops a cancel done settled, and the words of
+  // each request that came to one (no step or title of it repeats them); the last stop's number.
+  mut tasks_for : Int
+  cancelling : Map[String, Array[Int]]
+  settled : Map[String, Array[Int]]
+  asked : Map[String, Array[String]]
+  mut stops : Int
+  // The run while the overlay is open (`#view`), of its workspace alone: its steps, each delegation's last step,
+  // stopped, taken.
+  mut view_open : Bool
+  mut view_ws : String
+  mut steps : Array[comma_app_state::QuickCuaStep]
+  shown : Map[String, String]
+  mut took : Bool
+  mut told : (Array[comma_app_state::QuickCuaStep], Int)
+  mut hang_due : Int64
+  // The request whose app is looked for or opened here ("" none), which, the app's name, and when it gives up.
+  mut local_id : String
+  mut local_opening : Bool
+  mut local_name : String
+  mut local_due : Int64
+  // The overlay (`QuickCuaModel`): its phase, Main's run (steps, running, the Task's title), failures before the Router
+  // took a request, a stop on its way, the person stopped the run, opened since it last closed (and how often).
+  mut phase : comma_app_state::QuickCuaPhase
+  mut run : (Array[comma_app_state::QuickCuaStep], Int, String)
+  mut failures : Array[comma_app_state::QuickCuaStep]
+  mut stopping : Bool
+  mut stopped : Bool
+  mut open : Bool
+  // The listening (`QuickCuaController`): its number and workspace, the microphone on, speech begun and not paused,
+  // the microphone failed; its dictation's number, that dictation's pieces (number, words, final) and the segment
+  // owning each; the segments settling, in the order said; the dictation to start anew.
+  mut epoch : Int
+  mut listen_ws : String
+  mut listening : Bool
+  mut speaking : Bool
+  mut speech_failed : Bool
+  mut heard_n : Int
+  mut pieces : Array[(Int, String, Bool)]
+  owner : Map[Int, String]
+  mut segments : Array[CuaSegment]
+  mut renew : Bool
+  mut level : Double
+  mut seq : Int
+  mut rotate_due : Int64
+  mut quiet_due : Int64
+}
+
+pub fn QuickCua::new(bridge : Bridge, ports : QuickCuaPorts) -> QuickCua {
+  QuickCua::{
+    bridge,
+    ports,
+    overlay: signals::signal(comma_app_state::quick_cua_closed),
+    enabled: false,
+    own: 0,
+    own_ws: "",
+    used: 0,
+    requests: [],
+    session: 0,
+    account: "",
+    voice_seen: -1,
+    tasks_for: 0,
+    cancelling: Map::new(),
+    settled: Map::new(),
+    asked: Map::new(),
+    stops: 0,
+    view_open: false,
+    view_ws: "",
+    steps: [],
+    shown: Map::new(),
+    took: false,
+    told: ([], -1),
+    hang_due: -1L,
+    local_id: "",
+    local_opening: false,
+    local_name: "",
+    local_due: -1L,
+    phase: comma_app_state::QuickCuaPhase::CuaIdle,
+    run: ([], 0, ""),
+    failures: [],
+    stopping: false,
+    stopped: false,
+    open: false,
+    epoch: 0,
+    listen_ws: "",
+    listening: false,
+    speaking: false,
+    speech_failed: false,
+    heard_n: 0,
+    pieces: [],
+    owner: Map::new(),
+    segments: [],
+    renew: false,
+    level: 0.0,
+    seq: 0,
+    rotate_due: -1L,
+    quiet_due: -1L,
+  }
+}
+
+///|
+/// This computer's device in `ws`, once resolved there (Settings › Devices' own); none while another workspace's is
+/// still the one known, or it is being resolved.
+pub fn Bridge::quick_cua_device(self : Bridge, ws : String) -> Option[String] {
+  let x = self.extra.devices
+  if x.local != "" && !x.local_resolving && x.verified_ws == ws && ws != "" && comma_protocol::voice_id_ok(x.local, 128) { Some(x.local) } else { None }
+}
+
+///|
+/// This computer's id in `ws`, in one step (`set_local_device`'s, and whether a source of `ws`'s own said it: only then
+/// is it Quick CUA's to send there).
+pub fn Bridge::set_local_device_in(self : Bridge, ws : String, id : String, own : Bool) -> Unit {
+  self.set_local_device(id)
+  self.extra.devices.verified_ws = if own && id != "" { ws } else { "" }
+  self.sync_voice_call_local_device(ws, if own && id != "" { Some(id) } else { None })
+}
+
+///|
+/// Shows a Task of the call's in the main window, in its workspace, the call going on.
+pub fn Bridge::open_call_task(self : Bridge, ws : String, task : String) -> Unit {
+  self.voice_call_cmd(comma_app_state::DesktopCallCmd::OpenDelegationTask(ws, task))
+}
+
+fn cua_step(text : String, said : String, state : comma_app_state::QuickCuaStepState, task_id : String, ws~ : String = "") -> comma_app_state::QuickCuaStep {
+  comma_app_state::QuickCuaStep::{ text, said, state, task_id, workspace_id: ws }
+}
+
+fn cua_tail[T](list : Array[T], n : Int) -> Array[T] {
+  let out : Array[T] = []
+  let from = if list.length() > n { list.length() - n } else { 0 }
+  for i in from..<list.length() {
+    out.push(list[i])
+  }
+  out
+}
+
+fn cua_running(d : comma_core::VoiceCallDelegation) -> Bool {
+  d.status == "started" || d.status == "progress"
+}
+
+/// One line, at most `max` characters, cut between whole characters as people see them (an emoji is never split).
+fn cua_line(text : String, max~ : Int = CUA_MAX_STEP) -> String {
+  let one = cua_spaced(text)
+  let mut at = 0
+  let mut n = 0
+  while at < one.length() && n < max - 1 {
+    at = text::next_grapheme_utf8(one, at)
+    n = n + 1
+  }
+  if at >= one.length() || text::next_grapheme_utf8(one, at) >= one.length() {
+    return one
+  }
+  one.slice(0, at).to_string().trim(" ").to_string() + "…"
+}
+
+// (one code point of UTF-8 `s` at byte `i`, and its length)
+fn cua_cp(s : String, i : Int) -> (Int, Int) {
+  let b = s.code_unit_at(i)
+  let n = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+  let mut cp = if n == 1 { b } else if n == 2 { b & 0x1F } else if n == 3 { b & 0x0F } else { b & 0x07 }
+  for k in 1..<n {
+    if i + k < s.length() {
+      cp = (cp << 6) | (s.code_unit_at(i + k) & 0x3F)
+    }
+  }
+  (cp, n)
+}
+
+fn cua_last_cp(s : String) -> Int {
+  let mut i = s.length() - 1
+  while i > 0 && (s.code_unit_at(i) & 0xC0) == 0x80 {
+    i = i - 1
+  }
+  cua_cp(s, i).0
+}
+
+// (punctuation, as `\p{P}` mostly: ASCII marks, Latin-1's, Armenian, Hebrew, Arabic, Devanagari, Thai, Ethiopic and
+// Khmer marks, general and supplemental punctuation, CJK, vertical, small and full-width forms)
+fn cua_mark(c : Int) -> Bool {
+  (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E) ||
+  c == 0xA1 || c == 0xA7 || c == 0xAB || c == 0xB6 || c == 0xB7 || c == 0xBB || c == 0xBF ||
+  (c >= 0x055A && c <= 0x055F) || c == 0x0589 || c == 0x058A || c == 0x05BE || c == 0x05C0 || c == 0x05C3 ||
+  c == 0x05C6 || c == 0x05F3 || c == 0x05F4 || c == 0x0609 || c == 0x060A || c == 0x060C || c == 0x060D ||
+  c == 0x061B || (c >= 0x061D && c <= 0x061F) || (c >= 0x066A && c <= 0x066D) || c == 0x06D4 ||
+  c == 0x0964 || c == 0x0965 || c == 0x0970 || c == 0x0E4F || c == 0x0E5A || c == 0x0E5B ||
+  (c >= 0x1361 && c <= 0x1368) || (c >= 0x17D4 && c <= 0x17D6) || (c >= 0x17D8 && c <= 0x17DA) ||
+  (c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E) || (c >= 0x2E00 && c <= 0x2E4F) ||
+  (c >= 0x3001 && c <= 0x3003) || (c >= 0x3008 && c <= 0x3011) || (c >= 0x3014 && c <= 0x301F) ||
+  (c >= 0xFE10 && c <= 0xFE19) || (c >= 0xFE30 && c <= 0xFE52) || (c >= 0xFE54 && c <= 0xFE61) ||
+  (c >= 0xFF01 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) || (c >= 0xFF3B && c <= 0xFF40) ||
+  (c >= 0xFF5B && c <= 0xFF65)
+}
+
+fn cua_blank(c : Int) -> Bool {
+  c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+  c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+// Writing with no spaces between its words: Han, Hiragana, Katakana, Thai, Lao, Khmer, Myanmar.
+fn cua_unspaced(c : Int) -> Bool {
+  (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) || (c >= 0x3400 && c <= 0x4DBF) ||
+  (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF66 && c <= 0xFF9F) ||
+  (c >= 0x20000 && c <= 0x3FFFF) || (c >= 0x0E00 && c <= 0x0EFF) || (c >= 0x1780 && c <= 0x17FF) ||
+  (c >= 0x1000 && c <= 0x109F)
+}
+
+// (spacing as one space, trimmed, lower case)
+fn cua_fold(t : String) -> String {
+  comma_protocol::unicode_lower(cua_spaced(t))
+}
+
+// (every run of spaces, Unicode's and line breaks among them, as one space; trimmed)
+fn cua_spaced(t : String) -> String {
+  let sb = StringBuilder::new()
+  let mut gap = false
+  let mut i = 0
+  while i < t.length() {
+    let (c, n) = cua_cp(t, i)
+    if cua_blank(c) {
+      gap = true
+    } else {
+      if gap && sb.to_string() != "" {
+        sb.write_string(" ")
+      }
+      gap = false
+      sb.write_string(t.slice(i, i + n).to_string())
+    }
+    i = i + n
+  }
+  sb.to_string()
+}
+
+// (a letter or a number, as `[\p{L}\p{N}]` mostly: not a mark, a space or a pictograph)
+fn cua_word_char(c : Int) -> Bool {
+  if c < 0x80 {
+    return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+  }
+  !cua_mark(c) && !cua_blank(c) && !(c >= 0x2190 && c <= 0x2BFF) && !(c >= 0x1F000 && c <= 0x1FAFF)
+}
+
+// (without its closing spaces and marks)
+fn cua_bare(t : String) -> String {
+  let mut end = t.length()
+  while end > 0 {
+    let mut i = end - 1
+    while i > 0 && (t.code_unit_at(i) & 0xC0) == 0x80 {
+      i = i - 1
+    }
+    let c = cua_cp(t, i).0
+    if !cua_mark(c) && !cua_blank(c) {
+      break
+    }
+    end = i
+  }
+  t.slice(0, end).to_string()
+}
+
+/// Whether `said` is `asked` again, letter case, spacing and closing marks aside: whole, its start cut short with an
+/// ellipsis (… or ...), or its start of at least `CUA_MIN_REPEAT` characters where a word ends: before a space or a
+/// mark, or next to writing with no spaces between words (`quick-cua.ts` `repeats`).
+fn cua_repeats(text : String, asked : String) -> Bool {
+  let said = cua_fold(text)
+  let words = cua_fold(asked)
+  if said == "" || words == "" {
+    return false
+  }
+  for e in ["…", "..."] {
+    if said.ends_with(e) {
+      let cut = said.slice(0, said.length() - e.length()).to_string().trim(CUA_SPACE).to_string()
+      return cut != "" && words.starts_with(cut)
+    }
+  }
+  let bare = cua_bare(said)
+  let whole = cua_bare(words)
+  if bare == "" || whole == "" {
+    return said == words
+  }
+  if bare == whole {
+    return true
+  }
+  if cua_graphemes(bare) < CUA_MIN_REPEAT || !whole.starts_with(bare) {
+    return false
+  }
+  let before = cua_last_cp(bare)
+  let after = cua_cp(whole, bare.length()).0
+  !cua_word_char(after) || cua_unspaced(before) || cua_unspaced(after)
+}
+
+// (characters as people see them)
+fn cua_graphemes(s : String) -> Int {
+  let mut at = 0
+  let mut n = 0
+  while at < s.length() {
+    at = text::next_grapheme_utf8(s, at)
+    n = n + 1
+  }
+  n
+}
+
+fn cua_repeats_any(text : String, asked : Array[String]) -> Bool {
+  for a in asked {
+    if cua_repeats(text, a) {
+      return true
+    }
+  }
+  false
+}
+
+/// When the person pauses: the microphone stayed near the room's noise floor for 0.3 s after speech (shorter than the
+/// quiet after a sentence, longer than most within one). The floor follows the quietest sound and rises slowly (2 dB a
+/// second), so a fan or a room's hum becomes the floor; speech is 12 dB over it. Loudness is RMS on a linear scale, the
+/// same rules as the decibels' (20 log10 of it).
+pub struct SpeechPause {
+  mut floor : Double
+  mut spoke : Bool
+  mut quiet : Double
+}
+
+pub fn SpeechPause::new() -> SpeechPause {
+  SpeechPause::{ floor: -1.0, spoke: false, quiet: 0.0 }
+}
+
+///|
+/// Speech was heard since the last pause.
+pub fn SpeechPause::speaking(self : SpeechPause) -> Bool {
+  self.spoke
+}
+
+///|
+/// One buffer of `seconds` of audio, `rms` loud: true for the buffer that completes a pause, once for each pause.
+pub fn SpeechPause::hear(self : SpeechPause, rms : Double, seconds : Double) -> Bool {
+  let level = if rms > 0.000001 { rms } else { 0.000001 }
+  let risen = if self.floor < 0.0 { level } else { self.floor * 10.0.pow(2.0 * seconds / 20.0) }
+  self.floor = if level < risen { level } else { risen }
+  // (12 dB: 10^(12 / 20) on this scale)
+  if level > self.floor * 3.981071705534973 {
+    self.spoke = true
+    self.quiet = 0.0
+    return false
+  }
+  self.quiet = self.quiet + seconds
+  if !self.spoke || self.quiet < 0.3 {
+    return false
+  }
+  self.spoke = false
+  true
+}
+
+// --- This Mac's installed apps (`quick-cua-local.ts`) ----------------------------------------------------------------
+
+// (JavaScript's `\s` and `trim`: every space requests are typed or dictated with)
+let CUA_SPACE : String = " \t\n\r\u{0B}\u{0C}\u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}"
+
+let CUA_VERBS : ImmArray[String] = ["open", "launch", "switch to"]
+
+let CUA_VERBS_ZH : ImmArray[String] = ["打开", "启动", "切换到", "切到"]
+
+// (more than one app's name: steps, links, paths, arguments or quotes)
+let CUA_MORE_WORDS : ImmArray[String] = ["and", "then", "to", "for"]
+
+let CUA_MORE : ImmArray[String] = [
+  "然后", "并", "再", "http:", "https:", ",", "，", "、", ";", "；", "?", "？", "/", "\\", "\"", "'", "“", "”", "‘", "’",
+]
+
+let CUA_ALIASES : ImmArray[(String, String)] = [
+  ("微信", "WeChat"),
+  ("终端", "Terminal"),
+  ("访达", "Finder"),
+  ("备忘录", "Notes"),
+  ("日历", "Calendar"),
+  ("系统设置", "System Settings"),
+  ("设置", "System Settings"),
+  ("活动监视器", "Activity Monitor"),
+  ("浏览器", "Google Chrome"),
+  ("谷歌浏览器", "Google Chrome"),
+  ("chrome", "Google Chrome"),
+  ("飞书", "Lark"),
+  ("钉钉", "DingTalk"),
+  ("企业微信", "WeCom"),
+  ("音乐", "Music"),
+  ("邮件", "Mail"),
+  ("照片", "Photos"),
+  ("计算器", "Calculator"),
+  ("预览", "Preview"),
+  ("信息", "Messages"),
+  ("短信", "Messages"),
+  ("地图", "Maps"),
+  ("提醒事项", "Reminders"),
+  ("vscode", "Visual Studio Code"),
+  ("vs code", "Visual Studio Code"),
+  ("cursor", "Cursor"),
+  ("slack", "Slack"),
+  ("spotify", "Spotify"),
+  ("figma", "Figma"),
+  ("notion", "Notion"),
+  ("linear", "Linear"),
+  ("arc", "Arc"),
+  ("safari", "Safari"),
+]
+
+fn cua_space_at(s : String, i : Int) -> Int {
+  for w in CUA_SPACE.split("") {
+    if i + w.length() <= s.length() && s.slice(i, i + w.length()).to_string() == w {
+      return w.length()
+    }
+  }
+  0
+}
+
+// (what follows the verb at `i`: none without the spaces `need` asks; a line end in it is no match, as `.` is not one)
+fn cua_after(s : String, i : Int, need : Bool) -> Option[String] {
+  let mut at = i
+  while at < s.length() && cua_space_at(s, at) > 0 {
+    at = at + cua_space_at(s, at)
+  }
+  let rest = s.slice(at, s.length()).to_string()
+  let ends = rest.contains("\n") || rest.contains("\r") || rest.contains("\u{2028}") || rest.contains("\u{2029}")
+  if (need && at == i) || rest == "" || ends { None } else { Some(rest) }
+}
+
+fn cua_more(asked : String) -> Bool {
+  let low = comma_protocol::ascii_lower(asked)
+  for m in CUA_MORE {
+    if low.contains(m) {
+      return true
+    }
+  }
+  // (`\b(?:and|then|to|for)\b`: a whole ASCII word)
+  let mut from = 0
+  let mut i = 0
+  while i <= low.length() {
+    let c = if i < low.length() { low.code_unit_at(i) } else { 0 }
+    if !((c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F) {
+      if i > from && CUA_MORE_WORDS.contains(low.slice(from, i).to_string()) {
+        return true
+      }
+      from = i + 1
+    }
+    i = i + 1
+  }
+  false
+}
+
+fn cua_alias(name : String) -> Option[String] {
+  let low = comma_protocol::ascii_lower(name)
+  for a in CUA_ALIASES {
+    if a.0 == low {
+      return Some(a.1)
+    }
+  }
+  None
+}
+
+fn cua_destination(text : String) -> Option[(String, String)] {
+  let t = text.trim(CUA_SPACE).to_string()
+  let low = comma_protocol::ascii_lower(t)
+  let mut rest : Option[String] = None
+  for v in CUA_VERBS {
+    if rest.is_none() && low.starts_with(v) {
+      rest = cua_after(t, v.length(), true)
+    }
+  }
+  for v in CUA_VERBS_ZH {
+    if rest.is_none() && t.starts_with(v) {
+      rest = cua_after(t, v.length(), false)
+    }
+  }
+  let asked = match rest {
+    Some(r) => r.trim(CUA_SPACE).to_string()
+    None => return None
+  }
+  let mut end = asked.length()
+  let mut cut = true
+  while cut {
+    cut = false
+    for m in [".", "。", "!", "！"] {
+      if end >= m.length() && asked.slice(end - m.length(), end).to_string() == m {
+        end = end - m.length()
+        cut = true
+      }
+    }
+  }
+  let bare = asked.slice(0, end).to_string().trim(CUA_SPACE).to_string()
+  Some((asked, bare))
+}
+
+fn cua_address(text : String) -> Option[(String, String)] {
+  match cua_destination(text) {
+    Some((_, bare)) => comma_protocol::cua_web_address(bare)
+    None => None
+  }
+}
+
+///|
+/// The names, lower case, of the one app `text` only asks to open ("open Safari", "打开微信"), or None.
+pub fn cua_asked_app(text : String) -> Option[Array[String]] {
+  let (asked, bare) = match cua_destination(text) {
+    Some(pair) => pair
+    None => return None
+  }
+  if asked == "" || bare == "" || cua_more(asked) {
+    return None
+  }
+  let names : Array[String] = []
+  for n in [Some(asked), Some(bare), cua_alias(asked), cua_alias(bare)] {
+    match n {
+      Some(x) => {
+        let app = comma_protocol::ascii_lower(x).ends_with(".app")
+        let name = comma_protocol::unicode_lower(if app { x.slice(0, x.length() - 4).to_string() } else { x })
+        if !names.contains(name) {
+          names.push(name)
+        }
+      }
+      None => ()
+    }
+  }
+  Some(names)
+}
+
+///|
+/// The one app the asked `names` answer among `bundles` (the `.app` directories found): its name and path, or None when
+/// none or more than one does.
+pub fn cua_pick_app(names : Array[String], bundles : Array[String]) -> Option[(String, String)] {
+  let paths : Array[String] = []
+  for path in bundles {
+    if !path.ends_with(".app") {
+      continue
+    }
+    let mut slash = -1
+    for i in 0..<path.length() {
+      if path.code_unit_at(i) == 0x2F {
+        slash = i
+      }
+    }
+    let name = comma_protocol::unicode_lower(path.slice(slash + 1, path.length() - 4).to_string())
+    if names.contains(name) && !paths.contains(path) {
+      paths.push(path)
+    }
+  }
+  if paths.length() != 1 {
+    return None
+  }
+  let path = paths[0]
+  let mut slash = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2F {
+      slash = i
+    }
+  }
+  Some((path.slice(slash + 1, path.length() - 4).to_string(), path))
+}
+
+// --- Turning on and off, sessions ------------------------------------------------------------------------------------
+
+///|
+/// Whether Quick CUA runs (`quickControlComputerEnabled`, Quick Chat running, macOS, signed in). Turned off: the overlay
+/// goes, nothing more goes, and the call it made is hung up now (never the person's).
+pub fn QuickCua::set_enabled(self : QuickCua, on : Bool) -> Unit {
+  if on == self.enabled {
+    return
+  }
+  self.enabled = on
+  if !on {
+    // (its own, up or being dialled, hung up now; never another call)
+    let own = self.own_call()
+    self.forget_own()
+    self.close()
+    self.session_ended()
+    match own {
+      Some(o) => self.hang_up(o)
+      None => ()
+    }
+  }
+}
+
+pub fn QuickCua::enabled(self : QuickCua) -> Bool {
+  self.enabled
+}
+
+/// The session changed: nothing of the last one goes, and the overlay is gone.
+fn QuickCua::session_ended(self : QuickCua) -> Unit {
+  self.session = self.session + 1
+  // (one waiting is withdrawn; none of the last session's is shown or counted again)
+  for r in self.requests.copy() {
+    if r.state == CuaState::Sending {
+      self.withdraw(r)
+    }
+    self.end(r)
+  }
+  self.close()
+}
+
+// --- Main: requests --------------------------------------------------------------------------------------------------
+
+/// The overlay listens in `ws`: it shows that workspace's run, the one it showed if it was there already.
+fn QuickCua::view(self : QuickCua, ws : String) -> Unit {
+  let fresh = !self.view_open || self.view_ws != ws
+  if fresh {
+    self.steps = []
+    self.shown.clear()
+    self.took = false
+  }
+  self.view_open = true
+  self.view_ws = ws
+  // A reopened window needs the current step even if the call has not changed since it closed.
+  if fresh {
+    for r in self.requests {
+      if self.in_view(r) && r.stop == 0 && r.state == CuaState::Taken {
+        self.took = true
+        match self.delegation_of(r) {
+          Some(d) => self.show(d, r)
+          None => ()
+        }
+      }
+    }
+  }
+  self.told = ([], -1)
+}
+
+/// A request's words are ready: they go to the Router after the requests before it. A run over: this one starts the
+/// next, with nothing of the last one's steps.
+fn QuickCua::submit_request(self : QuickCua, id : String, text : String, workspace : String, session : Int) -> Unit {
+  if !self.view_open || self.view_ws != workspace {
+    self.view(workspace)
+  } else if self.running_count() == 0 {
+    self.steps = []
+    self.shown.clear()
+    self.took = false
+  }
+  let r = CuaRequest::{
+    id,
+    text,
+    workspace,
+    session,
+    epoch: self.epoch,
+    state: CuaState::Queued,
+    generation: 0,
+    seen: false,
+    delegation: "",
+    stop: 0,
+    take_due: (self.ports.now)() + CUA_TAKE_MS,
+    tried: false,
+  }
+  self.requests.push(r)
+  self.changed(false)
+  self.pump()
+}
+
+/// Sends the waiting requests in the order said, none while an earlier one's app is looked for or opened here.
+fn QuickCua::pump(self : QuickCua) -> Unit {
+  while self.local_id == "" {
+    let mut next : Option[CuaRequest] = None
+    for r in self.requests {
+      if next.is_none() && r.state == CuaState::Queued {
+        next = Some(r)
+      }
+    }
+    match next {
+      Some(r) => self.send(r)
+      None => return
+    }
+  }
+}
+
+/// Sends one request: its app opened here when that is all it asks, else on the focused workspace's call, dialled if
+/// there is none.
+fn QuickCua::send(self : QuickCua, r : CuaRequest) -> Unit {
+  if r.state != CuaState::Queued {
+    return
+  }
+  let core = self.bridge.ports.core
+  // The session or the workspace in focus changed since it was said: it does not go.
+  let moved = r.session != self.session || core.current_workspace() != Some(r.workspace)
+  if !moved && !r.tried && self.look_for_app(r) {
+    return
+  }
+  if r.workspace == "" {
+    return self.fail(r, "quick_control_computer_unavailable")
+  }
+  if moved {
+    return self.fail(r, "quick_control_computer_moved")
+  }
+  // (past its wait, before `tick` saw it: it never goes)
+  if r.take_due >= 0L && (self.ports.now)() >= r.take_due {
+    return self.fail(r, "quick_control_computer_not_taken")
+  }
+  let device = (self.ports.device_of)(r.workspace)
+  let gen = self.call_for(r.workspace, device)
+  if gen == -1 {
+    return self.fail(r, "quick_control_computer_busy")
+  }
+  if gen == 0 {
+    return self.fail(r, "quick_control_computer_unavailable")
+  }
+  r.state = CuaState::Sending
+  r.generation = gen
+  r.seen = true
+  self.used = gen
+  // (it may wait for the call no longer than it may wait to be taken: never sent once given up)
+  let left = r.take_due - (self.ports.now)()
+  if left <= 0L {
+    return self.fail(r, "quick_control_computer_not_taken")
+  }
+  (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::SendCommand(r.text, device, Some(r.id), gen, left)))
+  self.follow()
+}
+
+/// The call for `workspace`: Quick CUA's own text-only call up there or being dialled, or a new one (0: refused).
+/// Never borrows a non-text-only voice call (preempts it instead). Another workspace's own text-only call is hung up
+/// when nothing of it runs; otherwise the request cannot go now (-1).
+fn QuickCua::call_for(self : QuickCua, workspace : String, device : Option[String]) -> Int {
+  let core = self.bridge.ports.core
+  let call = core.voice_call()
+  let live = call.phase != comma_core::VoiceCallPhase::Idle
+  if live && call.text_only && call.workspace == Some(workspace) {
+    return call.call_gen
+  }
+  if live && call.text_only {
+    match self.own_call() {
+      Some(o) if !self.running_on(o.0) => self.hang_up(o)
+      _ => return -1
+    }
+  }
+  (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::StartCua(workspace, device)))
+  if self.bridge.ports.platform != comma_app_state::Platform::MacOS {
+    self.bridge.sync_voice_call_local_device(workspace, None)
+  }
+  let made = core.voice_call()
+  if made.phase == comma_core::VoiceCallPhase::Idle || !made.text_only || made.call_gen == call.call_gen {
+    return 0
+  }
+  self.own = made.call_gen
+  self.own_ws = workspace
+  made.call_gen
+}
+
+/// The overlay opened: the focused workspace's call is dialled when no text-only call is up. If it cannot, a request
+/// dials.
+fn QuickCua::prewarm(self : QuickCua) -> Unit {
+  let core = self.bridge.ports.core
+  let ws = core.current_workspace().unwrap_or("")
+  let device = if ws == "" { None } else { (self.ports.device_of)(ws) }
+  let call = core.voice_call()
+  if ws == "" || device.is_none() || (call.phase != comma_core::VoiceCallPhase::Idle && call.text_only) {
+    return
+  }
+  let _ = self.call_for(ws, device)
+  self.sync_hang_up()
+}
+
+// --- Main: an app opened here ----------------------------------------------------------------------------------------
+
+/// Looks for the one installed app `r` only asks to open: true while it is looked for (or was answered at once).
+fn QuickCua::look_for_app(self : QuickCua, r : CuaRequest) -> Bool {
+  r.tried = true
+  let names = cua_asked_app(r.text).unwrap_or([])
+  if names.length() == 0 && cua_address(r.text) is None { return false }
+  r.state = CuaState::Matching
+  self.local_id = r.id
+  self.local_opening = false
+  self.local_due = (self.ports.now)() + CUA_MATCH_MS
+  if names.length() == 0 {
+    self.app_found(r.id, "", "")
+    return true
+  }
+  if (self.ports.find_app)(r.id, names) {
+    return true
+  }
+  // (nothing to look with here: the Router's)
+  self.local_id = ""
+  self.local_due = -1L
+  r.state = CuaState::Queued
+  false
+}
+
+///|
+/// The app request `id` asked for: its name and path, or "" (none, or more than one): it goes to the Router.
+pub fn QuickCua::app_found(self : QuickCua, id : String, name : String, path : String) -> Unit {
+  // (the account as it is now, whether or not this frame's `tick` ran)
+  self.follow_account()
+  if id == "" || self.local_id != id || self.local_opening {
+    return
+  }
+  // (past `CUA_MATCH_MS`: not found, as `tick` would have said)
+  let late = (self.ports.now)() >= self.local_due
+  let path = if late { "" } else { path }
+  self.local_id = ""
+  self.local_due = -1L
+  for r in self.requests.copy() {
+    // (stopped meanwhile, or its session gone: it never goes)
+    if r.id != id || r.state != CuaState::Matching {
+      continue
+    }
+    r.state = CuaState::Queued
+    let (name, path) = if path == "" && !late {
+      cua_address(r.text).unwrap_or(("", ""))
+    } else {
+      (name, path)
+    }
+    if path == "" { continue }
+    let core = self.bridge.ports.core
+    if !self.enabled || r.session != self.session || core.current_workspace() != Some(r.workspace) {
+      self.fail(r, "quick_control_computer_moved")
+      continue
+    }
+    r.state = CuaState::Opening
+    r.take_due = -1L
+    self.local_id = id
+    self.local_opening = true
+    self.local_name = name
+    self.local_due = (self.ports.now)() + CUA_OPEN_MS + 1000L
+    let said = comma_app::msg("quick_control_computer_opening", args=[("app", name)])
+    if self.in_view(r) {
+      self.push(cua_step(cua_line(said), "", comma_app_state::QuickCuaStepState::CuaWorking, ""))
+    }
+    self.changed(false)
+    if !(self.ports.open_app)(id, path) {
+      return self.app_opened(id, false)
+    }
+    return
+  }
+  self.pump()
+}
+
+///|
+/// Whether request `id`'s app opened. Stopped or its session ended meanwhile: the run shows that instead; a failure
+/// ends the run on its failed step.
+pub fn QuickCua::app_opened(self : QuickCua, id : String, ok : Bool) -> Unit {
+  self.follow_account()
+  if id == "" || self.local_id != id || !self.local_opening {
+    return
+  }
+  let ok = ok && (self.ports.now)() < self.local_due
+  self.local_id = ""
+  self.local_due = -1L
+  for r in self.requests.copy() {
+    if r.id == id && r.state == CuaState::Opening {
+      if ok && self.in_view(r) {
+        let said = comma_app::msg("quick_control_computer_opened", args=[("app", self.local_name)])
+        self.push(cua_step(cua_line(said), "", comma_app_state::QuickCuaStepState::CuaDone, ""))
+      }
+      self.end(r)
+    }
+  }
+  self.pump()
+}
+
+fn QuickCua::command_status(self : QuickCua, r : CuaRequest) -> String {
+  let mut out = ""
+  for c in self.bridge.ports.core.voice_call().commands {
+    if c.id == r.id && c.generation == r.generation {
+      out = c.status
+    }
+  }
+  out
+}
+
+fn QuickCua::withdraw(self : QuickCua, r : CuaRequest) -> Unit {
+  if self.command_status(r) == "waiting" {
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::WithdrawCommand(r.id, r.generation)))
+    self.end(r)
+  }
+}
+
+/// The overlay's stop button or Esc: every request of the listening's workspace running now stops, overlay or not;
+/// another workspace's go on, and a listening with no workspace stops nothing. The overlay's run ends on `done` at once;
+/// what waits is withdrawn and what was taken has its Task cancelled after.
+fn QuickCua::stop_requests(self : QuickCua) -> Unit {
+  let ws = self.listen_ws
+  if ws == "" {
+    return
+  }
+  self.stops = self.stops + 1
+  let mut ended = false
+  for r in self.requests.copy() {
+    // (one an earlier stop asked to stop stays that stop's)
+    if r.workspace != ws || r.state == CuaState::Over || r.stop != 0 {
+      continue
+    }
+    r.stop = self.stops
+    ended = ended || self.in_view(r)
+    if r.state == CuaState::Queued || r.state == CuaState::Matching || r.state == CuaState::Opening {
+      self.end(r)
+    } else if r.state == CuaState::Sending {
+      self.withdraw(r)
+    }
+  }
+  if self.view_open && ended {
+    self.push(cua_step("", "quick_control_computer_done", comma_app_state::QuickCuaStepState::CuaDone, ""))
+  }
+  self.changed(false)
+  self.cancel_tasks()
+}
+
+/// Cancels the Task of each taken request a stop asked to stop, once for the stops whose requests it runs, unless a
+/// request not stopped runs on it too; a request of a stop that a cancel done settled is over.
+fn QuickCua::cancel_tasks(self : QuickCua) -> Unit {
+  let call = self.bridge.ports.core.voice_call()
+  if call.phase == comma_core::VoiceCallPhase::Idle || call.call_gen != self.tasks_for {
+    return
+  }
+  for r in self.requests.copy() {
+    let task = if r.state == CuaState::Taken && r.stop != 0 { self.task_of(r) } else { "" }
+    if task == "" || self.cancelling.contains(task) || self.goes_on(task) {
+      continue
+    }
+    if self.settled.get(task).unwrap_or([]).contains(r.stop) {
+      self.released(r, task)
+      self.end(r)
+      continue
+    }
+    let stops : Array[Int] = []
+    for x in self.requests {
+      if x.state == CuaState::Taken && x.stop != 0 && !stops.contains(x.stop) && self.task_of(x) == task {
+        stops.push(x.stop)
+      }
+    }
+    let mut group = ""
+    for w in self.bridge.ports.core.workspaces() {
+      if w.id == r.workspace {
+        group = w.group_id
+      }
+    }
+    self.cancelling.set(task, stops)
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::CancelTask(group, task)))
+  }
+}
+
+/// Tells the call that `r`'s delegation ran `task`, now cancelled: Salix ends it and frees its place.
+fn QuickCua::released(self : QuickCua, r : CuaRequest, task : String) -> Unit {
+  if r.delegation != "" {
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::TaskCancelled(r.delegation, task, r.generation)))
+  }
+}
+
+/// A request no stop asked to stop runs on `task` too: the Task is its, and goes on.
+fn QuickCua::goes_on(self : QuickCua, task : String) -> Bool {
+  for r in self.requests {
+    if r.stop == 0 && r.state == CuaState::Taken && self.task_of(r) == task {
+      return true
+    }
+  }
+  false
+}
+
+/// The request's delegation: on its call (workspace and number), naming the request.
+fn QuickCua::delegation_of(self : QuickCua, r : CuaRequest) -> Option[comma_core::VoiceCallDelegation] {
+  let call = self.bridge.ports.core.voice_call()
+  if r.delegation == "" || call.call_gen != r.generation || call.workspace != Some(r.workspace) {
+    return None
+  }
+  for d in call.delegations {
+    if d.id == r.delegation && d.request_id == Some(r.id) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn QuickCua::task_of(self : QuickCua, r : CuaRequest) -> String {
+  match self.delegation_of(r) {
+    Some(d) => d.task_id.unwrap_or("")
+    None => ""
+  }
+}
+
+fn QuickCua::running_on(self : QuickCua, gen : Int) -> Bool {
+  for r in self.requests {
+    if r.state != CuaState::Over && r.generation == gen {
+      return true
+    }
+  }
+  false
+}
+
+// --- Main: the call --------------------------------------------------------------------------------------------------
+
+/// Follows the call: a delegation takes the request it names; a request whose call ended is over; steps and ends.
+fn QuickCua::follow(self : QuickCua) -> Unit {
+  let core = self.bridge.ports.core
+  self.voice_seen = core.version_voice_call()
+  let call = core.voice_call()
+  // Phone call preempted Quick CUA: drop ownership & queued requests, close overlay & stop dictation.
+  // Never cancel already-dispatched cloud Worker Tasks.
+  if call.phase != comma_core::VoiceCallPhase::Idle && !call.text_only {
+    self.forget_own()
+    if self.local_id != "" && !self.local_opening {
+      self.local_id = ""
+      self.local_due = -1L
+    }
+    for r in self.requests.copy() {
+      if r.state == CuaState::Queued || r.state == CuaState::Matching {
+        self.end(r)
+      }
+    }
+    self.close()
+    self.view_open = false
+    self.told = ([], -1)
+  }
+  // Another call took its own's place: its own is forgotten.
+  if self.own != 0 && call.phase != comma_core::VoiceCallPhase::Idle && self.own_call().is_none() {
+    self.forget_own()
+  }
+  if call.call_gen != self.tasks_for {
+    self.tasks_for = call.call_gen
+    self.cancelling.clear()
+    self.settled.clear()
+    self.asked.clear()
+  }
+  for d in call.delegations {
+    match d.request_id {
+      Some(rid) => {
+        for r in self.requests {
+          if r.id == rid && r.generation == call.call_gen && call.workspace == Some(r.workspace) &&
+            (r.state == CuaState::Sending || r.state == CuaState::Sent) {
+            r.state = CuaState::Taken
+            r.delegation = d.id
+            r.take_due = -1L
+            if self.in_view(r) {
+              self.took = true
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  // Cancels answered: a Task cancelled ends the requests of its stops; one refused runs them again, to stop again.
+  for c in call.cancels {
+    let stops = match self.cancelling.get(c.0) {
+      Some(x) if c.1 != "cancelling" => x
+      _ => continue
+    }
+    self.cancelling.remove(c.0)
+    let ours = fn(r : CuaRequest) { r.stop != 0 && stops.contains(r.stop) && self.task_of(r) == c.0 }
+    if c.1 == "cancelled" {
+      let done = self.settled.get(c.0).unwrap_or([])
+      for x in stops {
+        done.push(x)
+      }
+      self.settled.set(c.0, done)
+      // (over, whatever the Router says after, and their places on the call freed)
+      for r in self.requests.copy() {
+        if ours(r) {
+          self.released(r, c.0)
+          self.end(r)
+        }
+      }
+    } else {
+      let mut visible = false
+      for r in self.requests {
+        if ours(r) {
+          r.stop = 0
+          visible = visible || self.in_view(r)
+        }
+      }
+      if visible {
+        self.push(cua_step("", "quick_control_computer_stop_failed", comma_app_state::QuickCuaStepState::CuaFailed, ""))
+      }
+      self.told = ([], -1)
+    }
+  }
+  for r in self.requests.copy() {
+    if r.state == CuaState::Over || r.generation == 0 {
+      continue
+    }
+    if r.state == CuaState::Sending {
+      let st = self.command_status(r)
+      if st == "sent" {
+        r.state = CuaState::Sent
+      } else if st == "failed" || (st == "" && call.call_gen == r.generation) {
+        self.fail(r, "quick_control_computer_not_taken")
+        continue
+      }
+    }
+    // Its call ended: what was not over never will be.
+    if r.generation != call.call_gen || call.phase == comma_core::VoiceCallPhase::Idle {
+      if r.stop != 0 { self.end(r) } else { self.fail(r, "quick_control_computer_not_taken") }
+      continue
+    }
+    // (first every request's words go with its Task, then steps show: no step repeats words of this same call)
+    match self.delegation_of(r) {
+      Some(d) =>
+        match d.task_id {
+          Some(t) => {
+            let words = self.asked.get(t).unwrap_or([])
+            if !words.contains(r.text) {
+              words.push(r.text)
+            }
+            self.asked.set(t, words)
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+  for r in self.requests.copy() {
+    match self.delegation_of(r) {
+      Some(d) => {
+        if r.stop == 0 {
+          self.show(d, r)
+        }
+        if !cua_running(d) {
+          self.end(r)
+        }
+      }
+      None => ()
+    }
+  }
+  self.changed(false)
+  self.cancel_tasks()
+}
+
+/// A delegation's latest step, once per change of its words, state or Task, in the overlay's workspace: the person's
+/// own words are none (`started`, and a summary or title that repeats a request of its Task).
+fn QuickCua::show(self : QuickCua, d : comma_core::VoiceCallDelegation, r : CuaRequest) -> Unit {
+  if !self.in_view(r) {
+    return
+  }
+  let words = self.words_of(r, d)
+  let mut said : Option[String] = None
+  for t in [d.summary, d.task_title] {
+    match t {
+      Some(x) if said.is_none() && x != "" && !cua_repeats_any(x, words) => said = Some(x)
+      _ => ()
+    }
+  }
+  let task = d.task_id.unwrap_or("")
+  // (the workspace its request went to: a click opens the Task there, whatever is in focus by then)
+  let ws = r.workspace
+  let step = match (d.status, said) {
+    ("progress", Some(s)) => cua_step(cua_line(s), "", comma_app_state::QuickCuaStepState::CuaWorking, task, ws~)
+    ("done", Some(s)) => cua_step(cua_line(s), "", comma_app_state::QuickCuaStepState::CuaDone, task, ws~)
+    ("done", None) => cua_step("", "quick_control_computer_done", comma_app_state::QuickCuaStepState::CuaDone, task, ws~)
+    ("failed", Some(s)) => cua_step(cua_line(s), "", comma_app_state::QuickCuaStepState::CuaFailed, task, ws~)
+    ("failed", None) => cua_step("", "quick_control_computer_failed", comma_app_state::QuickCuaStepState::CuaFailed, task, ws~)
+    _ => return
+  }
+  let key = step.text + "|" + step.said + "|" + d.status + "|" + task
+  if self.shown.get(d.id) == Some(key) {
+    return
+  }
+  self.shown.set(d.id, key)
+  self.push(step)
+}
+
+/// A new step: an earlier working one is behind it now.
+fn QuickCua::push(self : QuickCua, step : comma_app_state::QuickCuaStep) -> Unit {
+  if !self.view_open {
+    return
+  }
+  let next : Array[comma_app_state::QuickCuaStep] = []
+  for s in self.steps {
+    next.push(if s.state == comma_app_state::QuickCuaStepState::CuaWorking { comma_app_state::QuickCuaStep::{ ..s, state: comma_app_state::QuickCuaStepState::CuaPast } } else { s })
+  }
+  next.push(step)
+  self.steps = cua_tail(next, CUA_MAX_STEPS)
+}
+
+/// What a step or title of `r`'s delegation `d` may not repeat: its words, and those of its Task's requests.
+fn QuickCua::words_of(self : QuickCua, r : CuaRequest, d : comma_core::VoiceCallDelegation) -> Array[String] {
+  let out = [r.text]
+  match d.task_id {
+    Some(t) => {
+      for w in self.asked.get(t).unwrap_or([]) {
+        out.push(w)
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+/// Running Tasks belong to the workspace, even when the capsule was closed and reopened.
+fn QuickCua::in_view(self : QuickCua, r : CuaRequest) -> Bool {
+  self.view_open && r.workspace == self.view_ws
+}
+
+/// A failure before the Router took the request belongs only to the opening that sent it.
+fn QuickCua::in_opening(self : QuickCua, r : CuaRequest) -> Bool {
+  self.in_view(r) && r.epoch == self.epoch
+}
+
+fn QuickCua::running_count(self : QuickCua) -> Int {
+  let mut n = 0
+  for r in self.requests {
+    if r.state != CuaState::Over && r.stop == 0 && self.in_view(r) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// The title of the Task the newest running request of the overlay's workspace runs as, once its delegation names the
+/// Task; never the words of a request of that Task ("" none).
+fn QuickCua::task_title(self : QuickCua) -> String {
+  let mut i = self.requests.length()
+  while i > 0 {
+    i = i - 1
+    let r = self.requests[i]
+    if r.state == CuaState::Over || r.stop != 0 || !self.in_view(r) {
+      continue
+    }
+    match self.delegation_of(r) {
+      Some(d) if d.task_id is Some(_) => {
+        let title = cua_line(d.task_title.unwrap_or(""), max=CUA_MAX_TITLE)
+        if title != "" && !cua_repeats_any(title, self.words_of(r, d)) {
+          return title
+        }
+      }
+      _ => ()
+    }
+  }
+  ""
+}
+
+/// After any change: the hang-up follows, and the overlay hears its run when it changed. Once nothing runs, the run
+/// ends on a last step: what the Router said, or that it stopped or could not finish.
+fn QuickCua::changed(self : QuickCua, force : Bool) -> Unit {
+  self.sync_hang_up()
+  if !self.view_open {
+    return
+  }
+  let running = self.running_count()
+  let ended = self.steps.length() > 0 && self.steps[self.steps.length() - 1].is_last()
+  if running == 0 && !ended && (self.took || self.steps.length() > 0) {
+    self.push(cua_step("", "quick_control_computer_failed", comma_app_state::QuickCuaStepState::CuaFailed, ""))
+  }
+  let title = self.task_title()
+  if !force && self.told == (self.steps, running) && self.run.2 == title {
+    return
+  }
+  self.told = (self.steps, running)
+  self.receive(self.steps, running, title)
+}
+
+/// Hangs up Quick CUA's own call `CUA_LINGER_MS` (unused: `CUA_UNUSED_LINGER_MS`, or at once with the overlay closed)
+/// after it is idle: the wait starts once and is not started again by changes that leave it so.
+fn QuickCua::sync_hang_up(self : QuickCua) -> Unit {
+  match self.idle_own() {
+    None => self.hang_due = -1L
+    Some(o) =>
+      if !self.used_own() && self.phase == comma_app_state::QuickCuaPhase::CuaIdle {
+        self.hang_due = -1L
+        self.hang_up(o)
+      } else if self.hang_due < 0L {
+        self.hang_due = (self.ports.now)() + (if self.used_own() { CUA_LINGER_MS } else { CUA_UNUSED_LINGER_MS })
+      }
+  }
+}
+
+/// Quick CUA's own call, when it is up: its number and workspace, and text only (never the person's voice call).
+fn QuickCua::own_call(self : QuickCua) -> Option[(Int, String)] {
+  let call = self.bridge.ports.core.voice_call()
+  if self.own != 0 && call.phase != comma_core::VoiceCallPhase::Idle && call.call_gen == self.own &&
+    call.workspace == Some(self.own_ws) && call.text_only {
+    Some((self.own, self.own_ws))
+  } else {
+    None
+  }
+}
+
+/// Quick CUA's own call, when nothing of it runs or waits to go (words still finishing too), and once used, the overlay
+/// is closed.
+fn QuickCua::idle_own(self : QuickCua) -> Option[(Int, String)] {
+  let o = match self.own_call() {
+    Some(o) => o
+    None => return None
+  }
+  if self.used_own() && self.view_open || self.running_on(o.0) || self.segments.length() > 0 {
+    return None
+  }
+  for r in self.requests {
+    if r.state == CuaState::Queued || r.state == CuaState::Matching {
+      return None
+    }
+  }
+  for d in self.bridge.ports.core.voice_call().delegations {
+    if cua_running(d) && (!self.settled.contains(d.task_id.unwrap_or("\u{0}")) || self.held_by(d)) {
+      return None
+    }
+  }
+  Some(o)
+}
+
+/// A request still running has `d` (one whose stop cancelled the Task is over).
+fn QuickCua::held_by(self : QuickCua, d : comma_core::VoiceCallDelegation) -> Bool {
+  for r in self.requests {
+    if r.state == CuaState::Taken && r.delegation == d.id {
+      return true
+    }
+  }
+  false
+}
+
+/// A request went on Quick CUA's own call.
+fn QuickCua::used_own(self : QuickCua) -> Bool {
+  self.used != 0 && self.used == self.own
+}
+
+/// Hangs up a text-only call Quick CUA made, only that one (the core checks), and forgets it.
+fn QuickCua::hang_up(self : QuickCua, o : (Int, String)) -> Unit {
+  self.forget_own()
+  (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::EndMatching(o.0, true, o.1)))
+}
+
+fn QuickCua::forget_own(self : QuickCua) -> Unit {
+  self.own = 0
+  self.own_ws = ""
+  self.used = 0
+  self.hang_due = -1L
+}
+
+fn QuickCua::fail(self : QuickCua, r : CuaRequest, said : String) -> Unit {
+  if r.state == CuaState::Over {
+    return
+  }
+  let taken = r.state == CuaState::Taken
+  self.end(r)
+  // (shown only in the overlay it was said in: never another workspace's or a later opening's)
+  if !taken && self.in_opening(r) {
+    self.result(r.id, said)
+  }
+}
+
+fn QuickCua::end(self : QuickCua, r : CuaRequest) -> Unit {
+  if r.state == CuaState::Over {
+    return
+  }
+  r.state = CuaState::Over
+  r.take_due = -1L
+  let rest : Array[CuaRequest] = []
+  for x in self.requests {
+    if x.id != r.id {
+      rest.push(x)
+    }
+  }
+  self.requests = rest
+  self.changed(false)
+}
+
+/// Another account (or signed out): a new session.
+fn QuickCua::follow_account(self : QuickCua) -> Unit {
+  let account = if self.bridge.signed_in { signals::untracked(fn() { self.bridge.model.user_id.get() }) } else { "" }
+  if account != self.account {
+    self.account = account
+    self.session_ended()
+  }
+}
+
+///|
+/// The time passed: requests not taken in time, the hang-up, the microphone's age; a new session; the
+/// call's changes.
+pub fn QuickCua::tick(self : QuickCua) -> Unit {
+  let now = (self.ports.now)()
+  self.follow_account()
+  // (all said went and no one speaks: the dictation starts anew, its words from nothing)
+  if self.renew || (self.listening && now >= self.rotate_due) {
+    self.renew = false
+    if self.can_rotate() {
+      self.stop_listening()
+      self.listen()
+    }
+  }
+  if self.bridge.ports.core.version_voice_call() != self.voice_seen {
+    self.follow()
+  }
+  for r in self.requests.copy() {
+    if r.take_due >= 0L && now >= r.take_due {
+      let waiting = self.command_status(r) == "waiting"
+      self.fail(r, "quick_control_computer_not_taken")
+      if waiting {
+        (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::WithdrawCommand(r.id, r.generation)))
+      }
+    }
+  }
+  if self.hang_due >= 0L && now >= self.hang_due {
+    self.hang_due = -1L
+    match self.idle_own() {
+      Some(o) => self.hang_up(o)
+      None => self.sync_hang_up()
+    }
+  }
+  // (an app not found in time goes to the Router; one whose opening never answered failed)
+  if self.local_id != "" && self.local_due >= 0L && now >= self.local_due {
+    let id = self.local_id
+    if self.local_opening { self.app_opened(id, false) } else { self.app_found(id, "", "") }
+  }
+  // (the focus left the listening's workspace: the overlay goes)
+  if self.phase != comma_app_state::QuickCuaPhase::CuaIdle && self.bridge.ports.core.current_workspace() != Some(self.listen_ws) {
+    self.close()
+  }
+  if self.quiet_due >= 0L && now >= self.quiet_due {
+    self.quiet_due = -1L
+    (self.ports.finish_words)()
+    self.paused()
+  }
+  let mut due = false
+  for g in self.segments {
+    if g.words is None && now >= g.due {
+      g.words = Some(self.words_of_keys(g.keys))
+      due = true
+    }
+  }
+  if due {
+    self.deliver()
+  }
+}
+
+///|
+/// When `tick` has something to do next (ms on `now`, -1 nothing).
+pub fn QuickCua::next_due(self : QuickCua) -> Int64 {
+  let all = [self.hang_due, self.local_due, self.quiet_due]
+  if self.can_rotate() { all.push(self.rotate_due) }
+  for r in self.requests {
+    all.push(r.take_due)
+  }
+  for g in self.segments {
+    if g.words is None {
+      all.push(g.due)
+    }
+  }
+  let mut due = -1L
+  for t in all {
+    if t >= 0L && (due < 0L || t < due) {
+      due = t
+    }
+  }
+  due
+}
+
+// --- The overlay ------------------------------------------------------------------------------------------------------
+
+fn QuickCua::shown_steps(self : QuickCua) -> Array[comma_app_state::QuickCuaStep] {
+  let all = self.run.0.copy()
+  for f in self.failures {
+    all.push(f)
+  }
+  cua_tail(all, CUA_SHOWN_STEPS)
+}
+
+/// Something asked is with Main.
+fn QuickCua::at_main(self : QuickCua) -> Bool {
+  self.run.1 > 0
+}
+
+fn QuickCua::is_running(self : QuickCua) -> Bool {
+  self.at_main() || self.segments.length() > 0
+}
+
+/// Everything asked is over: the last step shows for a moment, then the overlay goes.
+fn QuickCua::finished(self : QuickCua) -> Bool {
+  let steps = self.shown_steps()
+  !self.is_running() && steps.length() > 0 && steps[steps.length() - 1].is_last()
+}
+
+fn QuickCua::failed(self : QuickCua, step : comma_app_state::QuickCuaStep) -> Unit {
+  let all = self.failures.copy()
+  all.push(step)
+  self.failures = cua_tail(all, CUA_SHOWN_STEPS)
+}
+
+/// Main's run. While a stop is on its way, a run that still counts what it stops is not the overlay's.
+fn QuickCua::receive(self : QuickCua, steps : Array[comma_app_state::QuickCuaStep], running : Int, title : String) -> Unit {
+  if self.stopping && running > 0 {
+    return
+  }
+  self.run = (steps, running, title)
+  self.stopping = false
+  self.publish()
+}
+
+/// Main's answer for a request that failed before the Router took it.
+fn QuickCua::result(self : QuickCua, _id : String, said : String) -> Unit {
+  self.failed(cua_step("", said, comma_app_state::QuickCuaStepState::CuaFailed, ""))
+  self.publish()
+}
+
+///|
+/// The shortcut or the menu-bar row: a new listening, in the workspace in focus. Closed, the overlay opens with nothing
+/// of an earlier opening; open, it goes on as this listening, words still settling too, unless the focus is in another
+/// workspace now: then the overlay closes first, nothing of its listening going, and opens anew there. False while
+/// Quick CUA is off.
+pub fn QuickCua::summon(self : QuickCua) -> Bool {
+  if !self.enabled {
+    return false
+  }
+  let core = self.bridge.ports.core
+  let target_ws = core.current_workspace().unwrap_or("")
+  if !core.voice_call_allowed(target_ws) {
+    if self.phase != comma_app_state::QuickCuaPhase::CuaIdle {
+      self.close()
+    }
+    return false
+  }
+  if self.phase != comma_app_state::QuickCuaPhase::CuaIdle && target_ws != self.listen_ws {
+    self.close()
+  }
+  // Every summon brings the pointer to this display, keeping a live microphone.
+  if !(self.ports.window)(true, false) {
+    self.close()
+    return false
+  }
+  // Opening Quick CUA strictly preempts any active non-text-only voice call before taking the microphone.
+  let call = self.bridge.ports.core.voice_call()
+  if call.phase != comma_core::VoiceCallPhase::Idle && !call.text_only {
+    let end_cmd = match call.workspace {
+      Some(ws) => comma_core::VoiceCallCmd::EndMatching(call.call_gen, false, ws)
+      None => comma_core::VoiceCallCmd::End(call.call_gen)
+    }
+    (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(end_cmd))
+    self.follow()
+  }
+  self.listen_ws = self.bridge.ports.core.current_workspace().unwrap_or("")
+  // (a stop of an earlier listening never reaches this one: its runs count again)
+  self.stopping = false
+  if self.phase == comma_app_state::QuickCuaPhase::CuaIdle {
+    self.phase = comma_app_state::QuickCuaPhase::CuaComposing
+    self.open = true
+    self.epoch = self.epoch + 1
+  }
+  self.view(self.listen_ws)
+  if !self.listening {
+    self.listen()
+  }
+  self.changed(true)
+  self.prewarm()
+  self.publish()
+  true
+}
+
+pub fn QuickCua::epoch(self : QuickCua) -> Int {
+  self.epoch
+}
+
+// One age deadline for the open microphone. While words are in flight the next
+// speech or settlement event re-arms it, so an expired timer never spins.
+fn QuickCua::can_rotate(self : QuickCua) -> Bool {
+  self.listening && !self.speaking && self.segments.length() == 0 && self.open_words() == ""
+}
+
+/// The microphone on, a new dictation: nothing of the last one's words is left.
+fn QuickCua::listen(self : QuickCua) -> Unit {
+  self.speech_failed = false
+  self.rotate_due = (self.ports.now)() + CUA_ROTATE_MS
+  self.listening = true
+  self.renew = false
+  self.speaking = false
+  self.heard_n = self.heard_n + 1
+  self.pieces = []
+  self.owner.clear()
+  self.segments = []
+  self.quiet_due = -1L
+  (self.ports.listen)(self.heard_n)
+}
+
+fn QuickCua::stop_listening(self : QuickCua) -> Unit {
+  if self.listening {
+    self.listening = false
+    (self.ports.stop_listening)()
+  }
+  self.speaking = false
+  self.quiet_due = -1L
+  self.level = 0.0
+}
+
+fn QuickCua::piece(self : QuickCua, k : Int) -> Option[(String, Bool)] {
+  for p in self.pieces {
+    if p.0 == k {
+      return Some((p.1, p.2))
+    }
+  }
+  None
+}
+
+// (pieces' words in order, as one text)
+fn QuickCua::words_of_keys(self : QuickCua, keys : Array[Int]) -> String {
+  let mut out = ""
+  for p in self.pieces {
+    if keys.contains(p.0) && p.1.trim(CUA_SPACE).to_string() != "" {
+      out = comma_protocol::speech_join(out, p.1.trim(CUA_SPACE).to_string())
+    }
+  }
+  comma_protocol::speech_normalize(out).trim(CUA_SPACE).to_string()
+}
+
+// (what is being said: the pieces no segment owns)
+fn QuickCua::open_words(self : QuickCua) -> String {
+  let keys : Array[Int] = []
+  for p in self.pieces {
+    if !self.owner.contains(p.0) {
+      keys.push(p.0)
+    }
+  }
+  self.words_of_keys(keys)
+}
+
+///|
+/// Dictation `n`'s words so far, all of them since it began, as its pieces (number, words, final) in order. A piece
+/// new while no one speaks after a pause is that pause's segment's, if it still settles.
+pub fn QuickCua::dictated(self : QuickCua, n : Int, pieces : Array[(Int, String, Bool)]) -> Unit {
+  if !self.listening || n != self.heard_n || pieces == self.pieces {
+    return
+  }
+  let before = self.open_words()
+  let last = if self.segments.length() > 0 { Some(self.segments[self.segments.length() - 1]) } else { None }
+  for p in pieces {
+    match last {
+      Some(g) if !self.speaking && !g.closed && g.words is None && self.piece(p.0) is None && !self.owner.contains(p.0) => {
+        g.keys.push(p.0)
+        self.owner.set(p.0, g.id)
+      }
+      _ => ()
+    }
+  }
+  self.pieces = pieces
+  let now_words = self.open_words()
+  // (only with no speech heard: speech heard ends at its own pause, however slow its words come)
+  if now_words != before {
+    self.quiet_due = if !self.speaking && now_words != "" { (self.ports.now)() + CUA_TEXT_PAUSE_MS } else { -1L }
+  }
+  self.settle()
+}
+
+///|
+/// Dictation `n`'s speech began (`began`), or paused (`SpeechPause`): what was said up to the pause
+/// becomes a segment, and the next words are heard at once; speech that begins again leaves the segment before it to
+/// settle with the pieces it has.
+pub fn QuickCua::speech(self : QuickCua, n : Int, began : Bool) -> Unit {
+  if !self.listening || n != self.heard_n {
+    return
+  }
+  if began {
+    self.speaking = true
+    self.quiet_due = -1L
+    if self.segments.length() > 0 {
+      self.segments[self.segments.length() - 1].closed = true
+    }
+    self.settle()
+  } else {
+    self.paused()
+  }
+}
+
+fn QuickCua::paused(self : QuickCua) -> Unit {
+  self.speaking = false
+  self.quiet_due = -1L
+  if !self.listening {
+    return
+  }
+  self.seq = self.seq + 1
+  let id = "qcc-" + self.session.to_string() + "-" + self.epoch.to_string() + "-" + self.seq.to_string()
+  let keys : Array[Int] = []
+  for p in self.pieces {
+    if !self.owner.contains(p.0) {
+      keys.push(p.0)
+      self.owner.set(p.0, id)
+    }
+  }
+  let limit = if self.words_of_keys(keys) == "" { CUA_SETTLE_MS } else { CUA_FAST_SETTLE_MS }
+  self.segments.push(CuaSegment::{ id, keys, due: (self.ports.now)() + limit, words: None, closed: false })
+  self.settle()
+  self.publish()
+}
+
+/// Segments whose pieces are all final settle; then they go.
+fn QuickCua::settle(self : QuickCua) -> Unit {
+  let mut any = false
+  for g in self.segments {
+    if g.words is Some(_) {
+      continue
+    }
+    if g.keys.is_empty() && g.closed {
+      g.words = Some("")
+      any = true
+      continue
+    }
+    let mut final_ = g.keys.length() > 0
+    for k in g.keys {
+      match self.piece(k) {
+        Some((_, true)) => ()
+        _ => final_ = false
+      }
+    }
+    if final_ {
+      g.words = Some(self.words_of_keys(g.keys))
+      any = true
+    }
+  }
+  if any {
+    self.deliver()
+  }
+}
+
+/// Settled segments go in the order said, until one still settles (`QuickCuaController.deliver`).
+fn QuickCua::deliver(self : QuickCua) -> Unit {
+  let mut went = false
+  while self.segments.length() > 0 {
+    let g = self.segments[0]
+    match g.words {
+      Some(w) => {
+        let _ = self.segments.remove(0)
+        went = true
+        if w != "" {
+          self.send_words(g.id, w)
+        }
+      }
+      None => break
+    }
+  }
+  self.renew = self.renew || went && self.segments.length() == 0
+  self.publish()
+}
+
+/// The words go to Main, in the listening's workspace and this session. A new run starts after a finished one.
+fn QuickCua::send_words(self : QuickCua, id : String, words : String) -> Unit {
+  if self.finished() {
+    self.run = ([], 0, "")
+    self.failures = []
+  }
+  self.stopping = false
+  self.stopped = false
+  self.phase = comma_app_state::QuickCuaPhase::CuaRunning
+  // (the focus left the listening's workspace: nothing of it goes)
+  if self.bridge.ports.core.current_workspace() != Some(self.listen_ws) {
+    return self.result(id, "quick_control_computer_moved")
+  }
+  self.submit_request(id, words, self.listen_ws, self.session)
+}
+
+///|
+/// The microphone was refused or there is none: the capsule says speech is unavailable.
+pub fn QuickCua::mic_failed(self : QuickCua) -> Unit {
+  self.listening = false
+  self.speaking = false
+  self.speech_failed = true
+  self.publish()
+}
+
+pub fn QuickCua::heard(self : QuickCua, loudness : Double) -> Unit {
+  if self.listening {
+    self.level = self.level + (loudness - self.level) * (if loudness > self.level { 0.5 } else { 0.12 })
+    self.publish()
+  }
+}
+
+///|
+/// What the person does in the overlay.
+pub fn QuickCua::ui(self : QuickCua) -> comma_app_state::QuickCuaUi {
+  comma_app_state::QuickCuaUi::{
+    stop: fn() { self.press() },
+    escape: fn() { self.escape() },
+    open_task: fn(task : String, ws : String) {
+      if ws != "" && task != "" {
+        (self.ports.open_task)(ws, task)
+      }
+    },
+  }
+}
+
+/// The stop button or Esc (`QuickCuaModel.stop`): whether Main is asked to stop. Words still settling never go; with
+/// nothing at Main the run ends at once on `stopped`; what Main ran is the stop's now, its count and title gone.
+fn QuickCua::stop(self : QuickCua) -> Bool {
+  if !self.is_running() || self.stopping {
+    return false
+  }
+  self.segments = []
+  self.stopped = true
+  if !self.at_main() {
+    self.failed(cua_step("", "quick_control_computer_stopped", comma_app_state::QuickCuaStepState::CuaStopped, ""))
+    return self.open
+  }
+  self.run = (self.run.0, 0, "")
+  self.stopping = true
+  true
+}
+
+/// The button. With something at Main, Main stops the run, and the overlay listens again for what comes next, words
+/// still settling and words being said dropped. With nothing at Main, it closes, as Esc.
+fn QuickCua::press(self : QuickCua) -> Unit {
+  if self.phase == comma_app_state::QuickCuaPhase::CuaIdle {
+    return
+  }
+  if !self.at_main() || self.stopping {
+    return self.escape()
+  }
+  if self.stop() {
+    self.stop_requests()
+  }
+  self.stop_listening()
+  self.listen()
+  self.publish()
+}
+
+/// Esc: closes at once, stopping the run.
+fn QuickCua::escape(self : QuickCua) -> Unit {
+  if self.phase == comma_app_state::QuickCuaPhase::CuaIdle {
+    return
+  }
+  if self.stop() {
+    self.stop_requests()
+  }
+  self.close(fly=true)
+}
+
+///|
+/// The overlay goes (Quick Chat opened, the focus moved, or Quick CUA turned off), its requests going on to their ends.
+pub fn QuickCua::close(self : QuickCua, fly~ : Bool = false) -> Unit {
+  if self.phase == comma_app_state::QuickCuaPhase::CuaIdle {
+    return
+  }
+  self.segments = []
+  self.stop_listening()
+  let told = self.open
+  self.phase = comma_app_state::QuickCuaPhase::CuaIdle
+  self.run = ([], 0, "")
+  self.failures = []
+  self.stopping = false
+  self.stopped = false
+  self.open = false
+  self.speech_failed = false
+  self.publish()
+  let _ = (self.ports.window)(false, fly)
+  // Main may hang up the call it made for it.
+  if told {
+    self.view_open = false
+    self.told = ([], -1)
+  }
+  self.sync_hang_up()
+}
+
+fn QuickCua::overlay_now(self : QuickCua) -> comma_app_state::QuickCuaOverlay {
+  let steps = self.shown_steps()
+  let shown = if steps.length() == 0 && self.at_main() {
+    [cua_step("", "quick_control_computer_working", comma_app_state::QuickCuaStepState::CuaWorking, "")]
+  } else {
+    steps
+  }
+  comma_app_state::QuickCuaOverlay::{
+    phase: self.phase,
+    level: self.level,
+    words: if self.speech_failed { "quick_chat_speech_unavailable" } else { "quick_chat_listening" },
+    // (the Task the run is in now: none once nothing runs, while it stops, or while speech fails)
+    title: if self.run.1 > 0 && !self.stopping && !self.speech_failed { self.run.2 } else { "" },
+    steps: shown,
+  }
+}
+
+fn QuickCua::publish(self : QuickCua) -> Unit {
+  // (words that settled or were dropped may leave its own call idle)
+  self.sync_hang_up()
+  let next = self.overlay_now()
+  if signals::untracked(fn() { self.overlay.get() }) != next {
+    self.overlay.set(next)
+  }
+}
+
+// --- Tests (`quick-cua.test.ts`, `QuickCuaControllerTests.swift`, `QuickCuaModelTests.swift`) -------------------------
+
+struct CuaRig {
+  host : comma_core::FakeHost
+  sigs : comma_core::CoreSignals
+  b : Bridge
+  q : QuickCua
+  clock : Array[Int64]
+  windows : Array[Bool]
+  opened : Array[(String, String)]
+  // Listenings started and stopped.
+  listens : Array[Int]
+  stops : Array[Int]
+  // What the window answers.
+  window_ok : Array[Bool]
+  // This Mac's apps: whether they can be looked for here, what was looked for and opened (answered by the test).
+  local_on : Array[Bool]
+  finds : Array[(String, Array[String])]
+  opens : Array[(String, String)]
+}
+
+fn cua_rig(team~ : Bool = false) -> CuaRig {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "darwin", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 5L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = Bridge::new(BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  host.seed_credential("tok-q", "s-1", "u-1", "lin@example.com")
+  host.start()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let wss = "{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"},{\"id\":\"ws-2\",\"name\":\"Side\",\"kind\":\"standard\",\"group_id\":\"g-2\"}"
+  let team_ws = if team { ",{\"id\":\"ws-t\",\"name\":\"Acme\",\"kind\":\"team\",\"group_id\":\"g-t\"}" } else { "" }
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[" + wss + team_ws + "]}")
+  sigs.apply(host.core)
+  b.sync()
+  let clock = [1000L]
+  let windows : Array[Bool] = []
+  let opened : Array[(String, String)] = []
+  let listens : Array[Int] = []
+  let stops : Array[Int] = []
+  let window_ok = [true]
+  let local_on = [false]
+  let finds : Array[(String, Array[String])] = []
+  let opens : Array[(String, String)] = []
+  b.set_local_device_in("ws-1", "dev-1", true)
+  let q = QuickCua::new(b, QuickCuaPorts::{
+    now: fn() { clock[0] },
+    device_of: fn(ws : String) { b.quick_cua_device(ws) },
+    window: fn(on : Bool, _fly : Bool) { windows.push(on); window_ok[0] || !on },
+    listen: fn(n : Int) { listens.push(n) },
+    finish_words: fn() { () },
+    stop_listening: fn() { stops.push(listens.length()) },
+    open_task: fn(ws : String, task : String) { opened.push((ws, task)) },
+    find_app: fn(id : String, names : Array[String]) { if local_on[0] { finds.push((id, names)) }; local_on[0] },
+    open_app: fn(id : String, path : String) { if local_on[0] { opens.push((id, path)) }; local_on[0] },
+  })
+  q.set_enabled(true)
+  q.tick()
+  CuaRig::{ host, sigs, b, q, clock, windows, opened, listens, stops, window_ok, local_on, finds, opens }
+}
+
+// Speaks `text` and pauses: its segment, its words then final, goes. Opens the overlay (as the shortcut) if it is closed.
+fn CuaRig::say(self : CuaRig, text : String) -> Unit {
+  self.q.tick()
+  if self.over().phase == comma_app_state::QuickCuaPhase::CuaIdle {
+    let _ = self.q.summon()
+  }
+  let k = self.q.pieces.length()
+  let said = self.q.pieces.copy()
+  said.push((k, text, false))
+  self.speech(true)
+  self.heard(said)
+  self.speech(false)
+  let done = said.copy()
+  done[k] = (k, text, true)
+  self.heard(done)
+}
+
+// The current dictation's words now, as its pieces (number, words, final); its speech beginning or pausing.
+fn CuaRig::heard(self : CuaRig, pieces : Array[(Int, String, Bool)]) -> Unit {
+  self.q.dictated(self.q.heard_n, pieces)
+}
+
+fn CuaRig::speech(self : CuaRig, began : Bool) -> Unit {
+  self.q.speech(self.q.heard_n, began)
+}
+
+fn CuaRig::over(self : CuaRig) -> comma_app_state::QuickCuaOverlay {
+  signals::untracked(fn() { self.q.overlay.get() })
+}
+
+// The call Quick CUA dialled answers as a Router call; its socket's id.
+fn CuaRig::answer(self : CuaRig, ws~ : String = "ws-1") -> Int {
+  let _ = self.host.respond(
+    "POST",
+    "/v1/comma/workspaces/" + ws + "/voice-api-keys",
+    200,
+    "{\"key_id\":\"vk-1\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"k\",\"sessions_url\":\"wss://voice.example.com/s\"}",
+  )
+  let cid = self.host.voice_opens[self.host.voice_opens.length() - 1].0
+  self.host.voice_open(cid)
+  self.host.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"router_call\":true}")
+  self.q.tick()
+  cid
+}
+
+fn CuaRig::said(self : CuaRig, cid : Int, frame : String) -> Unit {
+  self.host.voice_msg(cid, frame)
+  self.q.tick()
+}
+
+fn CuaRig::later(self : CuaRig, ms : Int64) -> Unit {
+  self.clock[0] = self.clock[0] + ms
+  self.host.advance(ms)
+  self.q.tick()
+}
+
+fn CuaRig::steps(self : CuaRig) -> Array[String] {
+  let out : Array[String] = []
+  for s in self.over().steps {
+    out.push(if s.said != "" { s.said } else { s.text })
+  }
+  out
+}
+
+fn CuaRig::commands(self : CuaRig) -> Array[String] {
+  let out : Array[String] = []
+  for s in self.host.voice_sends {
+    if s.1.contains("call.command") {
+      out.push(s.1)
+    }
+  }
+  out
+}
+
+fn CuaRig::cancels(self : CuaRig) -> Array[String] {
+  let asked : Array[String] = []
+  for req in self.host.sent {
+    if req.req.path.contains("/cancel") {
+      asked.push(req.req.path)
+    }
+  }
+  asked
+}
+
+// A delegation of the request sent `n`th (from 0), as Salix says it.
+fn CuaRig::delegation(self : CuaRig, cid : Int, n : Int, id : String, status : String, more : String) -> Unit {
+  let rid = self.host.core.voice_call().commands[n].id
+  self.said(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"" + id + "\",\"status\":\"" + status + "\"" + more + ",\"client_request_id\":\"" + rid + "\"}")
+}
+
+test "quick cua: a segment dials a text-only cua call, goes once it is the Router's, its steps show, the call hangs up 60 s after" {
+  let r = cua_rig()
+  r.say("open my mail")
+  debug_assert(r.host.core.voice_call().text_only, "a text-only call")
+  let cid = r.answer()
+  debug_assert(r.host.voice_opens_text_only == [true], "opened text only")
+  debug_assert(r.commands().length() == 1 && r.commands()[0].contains("\"client_request_id\":\"qcc-"), "sent with its id")
+  // A delegation of the person's speech (no id) takes nothing; the one naming the request takes it.
+  r.said(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d-0\",\"status\":\"started\",\"task_id\":\"t-0\"}")
+  r.delegation(cid, 0, "d-1", "started", ",\"task_id\":\"t-1\"")
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"summary\":\"Opening   Mail\\n now\"")
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"summary\":\"Reading the inbox\"")
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"summary\":\"Sorting\"")
+  r.delegation(cid, 0, "d-1", "done", ",\"task_id\":\"t-1\",\"summary\":\"3 new mails\"")
+  // At most three steps, newest last; a click on one opens its Task in the call's workspace.
+  debug_assert(r.steps() == ["Reading the inbox", "Sorting", "3 new mails"], "three newest steps: " + r.steps().join(","))
+  let step = r.over().steps[2]
+  (r.q.ui().open_task)(step.task_id, step.workspace_id)
+  debug_assert(r.opened == [("ws-1", "t-1")], "opens its Task")
+  // The last step stays until dismissed; the call it dialled hangs up 60 s after.
+  r.later(3500L)
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaRunning, "the last step stays")
+  r.q.close()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle, "overlay gone")
+  r.said(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d-0\",\"status\":\"done\"}")
+  r.later(59000L)
+  debug_assert(r.host.core.voice_call().phase != comma_core::VoiceCallPhase::Idle, "not before 60 s")
+  r.later(1000L)
+  debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Idle, "hung up its own call")
+}
+
+test "quick cua: not taken in 15 s is withdrawn and fails; never on another workspace's call; a team workspace refuses" {
+  let r = cua_rig(team=true)
+  r.say("first")
+  r.later(15000L)
+  debug_assert(r.host.core.voice_call().commands[0].status == "withdrawn", "withdrawn while waiting")
+  debug_assert(r.steps() == ["quick_control_computer_not_taken"], "said: " + r.steps().join(","))
+  // Cross-workspace voice call in ws-2: Quick CUA in ws-1 preempts it cleanly (never returns busy).
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::End(r.host.core.voice_call().call_gen)))
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-2")))
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-1"))
+  let theirs = r.host.core.voice_call().call_gen
+  r.say("second")
+  debug_assert(r.host.core.voice_call().call_gen != theirs && r.host.core.voice_call().text_only, "preempted voice call across workspace")
+  debug_assert(r.host.core.voice_call().workspace == Some("ws-1"), "dialled in ws-1")
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp))
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-t"))
+  debug_assert(!r.q.summon(), "summon refused in a team workspace")
+  r.q.submit_request("r-team", "third", "ws-t", r.q.session)
+  debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Idle, "no call in a team workspace")
+  debug_assert(r.steps()[r.steps().length() - 1] == "quick_control_computer_unavailable", "unavailable: " + r.steps().join(","))
+}
+
+test "quick cua (P-113): the stop button ends the run on done at once and listens again; it cancels the Task once; with nothing running it closes" {
+  let r = cua_rig()
+  r.say("and empty the trash")
+  let cid = r.answer()
+  r.delegation(cid, 0, "d-3", "started", ",\"task_id\":\"t-3\",\"task_title\":\"Trash cleanup\"")
+  debug_assert(r.over().title == "Trash cleanup", "the Task's title: " + r.over().title)
+  let heard = r.listens.length()
+  let stops = r.stops.length()
+  (r.q.ui().stop)()
+  let o = r.over()
+  debug_assert(o.phase != comma_app_state::QuickCuaPhase::CuaIdle && o.title == "", "open, its title gone")
+  debug_assert(r.steps()[r.steps().length() - 1] == "quick_control_computer_done", "ends on done: " + r.steps().join(","))
+  debug_assert(r.listens.length() == heard + 1 && r.stops.length() == stops + 1 && r.q.pieces.length() == 0, "listens again, nothing of the last words")
+  debug_assert(r.cancels() == ["/v1/comma/groups/g-1/conversations/t-3/cancel"], "cancelled: " + r.cancels().join(","))
+  // A stopped request shows no step or title, even as the Router goes on before the cancel's answer.
+  r.delegation(cid, 0, "d-3", "progress", ",\"task_id\":\"t-3\",\"task_title\":\"Trash cleanup\",\"summary\":\"Still emptying\"")
+  debug_assert(!r.steps().contains("Still emptying") && r.over().title == "", "nothing of it shows")
+  let _ = r.host.respond("POST", "/v1/comma/groups/g-1/conversations/t-3/cancel", 200, "{}")
+  r.q.tick()
+  debug_assert(r.host.core.voice_call().cancels == [("t-3", "cancelled")], "t-3 cancelled")
+  // Stopped, it waits for what comes next: never closing by itself after the run, still after 30 s of nothing.
+  r.later(3500L)
+  debug_assert(r.over().phase != comma_app_state::QuickCuaPhase::CuaIdle, "not closed after a stop")
+  // With nothing running, the button closes the overlay, and nothing more is cancelled.
+  (r.q.ui().stop)()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle && r.cancels().length() == 1, "closed, one cancel")
+}
+
+test "quick cua (P-113): Esc stops the run and closes at once; a refused cancel runs the Task again, to stop again" {
+  let r = cua_rig()
+  r.say("rename the screenshots")
+  let cid = r.answer()
+  r.delegation(cid, 0, "d-1", "started", ",\"task_id\":\"t-1\"")
+  (r.q.ui().stop)()
+  let _ = r.host.respond("POST", "/v1/comma/groups/g-1/conversations/t-1/cancel", 500, "{}")
+  r.q.tick()
+  debug_assert(r.steps()[r.steps().length() - 1] == "quick_control_computer_stop_failed", "refused: " + r.steps().join(","))
+  debug_assert(r.q.run.1 == 1, "it runs again")
+  // Esc: stops (a cancel of its own) and closes at once.
+  (r.q.ui().escape)()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle && r.windows[r.windows.length() - 1] == false, "closed")
+  debug_assert(r.cancels().length() == 2, "cancelled again: " + r.cancels().join(","))
+}
+
+test "quick cua (#7798): stop reaches only the listening's workspace; a cancelled Task frees its delegation on the call" {
+  let r = cua_rig()
+  r.b.set_local_device_in("ws-2", "dev-2", true)
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.say("sort the downloads")
+  let _ = r.answer(ws="ws-2")
+  debug_assert(r.commands().length() == 1, "sent in ws-2")
+  // The focus moves; a listening in ws-1 stops nothing of ws-2's.
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-1"))
+  r.q.tick()
+  let _ = r.q.summon()
+  r.q.stop_requests()
+  let mut stopped = 0
+  for x in r.q.requests {
+    if x.stop != 0 {
+      stopped = stopped + 1
+    }
+  }
+  debug_assert(r.q.requests.length() == 1 && stopped == 0, "ws-2's request goes on")
+  // In its own workspace: the cancel done tells the call its delegation's Task was cancelled.
+  let s = cua_rig()
+  s.say("empty the trash")
+  let cid = s.answer()
+  s.delegation(cid, 0, "d-7", "started", ",\"task_id\":\"t-7\"")
+  (s.q.ui().stop)()
+  let _ = s.host.respond("POST", "/v1/comma/groups/g-1/conversations/t-7/cancel", 200, "{}")
+  s.q.tick()
+  let mut told = false
+  for f in s.host.voice_sends {
+    if f.1.contains("call.task_cancelled") && f.1.contains("\"delegation_id\":\"d-7\"") && f.1.contains("\"task_id\":\"t-7\"") {
+      told = true
+    }
+  }
+  debug_assert(told, "call.task_cancelled sent")
+}
+
+test "quick cua (P-113): the title is the newest running request's Task's, cut at whole characters, never a request's words" {
+  let r = cua_rig()
+  r.say("book a table for two")
+  let cid = r.answer()
+  // A title that repeats the request, whole or its start cut short, never shows; neither does such a step.
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"task_title\":\"Book a table for two.\",\"summary\":\"book a table…\"")
+  debug_assert(r.over().title == "" && r.steps() == ["quick_control_computer_working"], "no repeat: " + r.over().title + " / " + r.steps().join(","))
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"task_title\":\"Dinner reservation\",\"summary\":\"Opening the booking site\"")
+  debug_assert(r.over().title == "Dinner reservation" && r.steps() == ["Opening the booking site"], "title and step")
+  // A newer request with a Task of its own: its title shows; a long one is cut at 120 characters, an emoji whole.
+  r.say("and send the invite")
+  let xs = StringBuilder::new()
+  for _i in 0..<130 {
+    xs.write_string("x")
+  }
+  let long = "📅" + xs.to_string()
+  r.delegation(cid, 1, "d-2", "progress", ",\"task_id\":\"t-2\",\"task_title\":\"" + long + "\"")
+  let t = r.over().title
+  debug_assert(t.starts_with("📅x") && t.ends_with("…") && cua_graphemes(t) == 120, "cut: " + t)
+  // Once it is over, the earlier one's shows again; once nothing runs, none.
+  r.delegation(cid, 1, "d-2", "done", ",\"task_id\":\"t-2\"")
+  debug_assert(r.over().title == "Dinner reservation", "the earlier one's: " + r.over().title)
+  r.delegation(cid, 0, "d-1", "done", ",\"task_id\":\"t-1\"")
+  debug_assert(r.over().title == "", "none: " + r.over().title)
+}
+
+test "quick cua: a delegation is a request's only on its call and naming it" {
+  let r = cua_rig()
+  r.say("archive the newsletters")
+  let cid = r.answer()
+  let rid = r.host.core.voice_call().commands[0].id
+  // Another request's id: not this one's.
+  r.said(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d-9\",\"status\":\"progress\",\"task_id\":\"t-9\",\"task_title\":\"Other\",\"summary\":\"Other step\",\"client_request_id\":\"qcc-x\"}")
+  debug_assert(r.over().title == "" && !r.steps().contains("Other step"), "not its delegation")
+  r.said(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d-1\",\"status\":\"progress\",\"task_id\":\"t-1\",\"task_title\":\"Inbox tidy\",\"summary\":\"Archiving\",\"client_request_id\":\"" + rid + "\"}")
+  debug_assert(r.over().title == "Inbox tidy" && r.steps() == ["Archiving"], "its own")
+}
+
+test "quick cua: repeats of the person's words, whole, cut short or as a start that ends a word" {
+  debug_assert(cua_repeats("Book a table for two.", "book a  table for two"), "whole, case and marks aside")
+  debug_assert(cua_repeats("Book a tab…", "book a table for two") && cua_repeats("book a table...", "Book a table for two"), "cut short")
+  debug_assert(cua_repeats("book a table", "book a table for two"), "a start ending a word")
+  debug_assert(!cua_repeats("book a tab", "book a table for two"), "not ending a word")
+  debug_assert(!cua_repeats("boo", "boo hoo"), "shorter than four characters")
+  debug_assert(cua_repeats("帮我订一张", "帮我订一张明天的机票"), "no spaces between words")
+  debug_assert(!cua_repeats("Dinner reservation", "book a table for two"), "other words")
+  debug_assert(cua_line("a\n\n b", max=10) == "a b" && cua_line("abcdef", max=4) == "abc…" && cua_line("abcd", max=4) == "abcd", "one line, cut")
+  // (R2 P2) Unicode's spaces as spaces (\s), Unicode's marks as marks (\p{P}).
+  debug_assert(cua_line("a\u{2028}b\u{2029}\u{A0}c\u{3000}d", max=20) == "a b c d", "every space one")
+  debug_assert(cua_repeats("Book\u{A0}a\u{2028}table\u{3000}for two", "book a table for two"), "Unicode spaces")
+  debug_assert(cua_repeats("احجز طاولة لشخصين؟", "احجز طاولة لشخصين"), "Arabic, its question mark aside")
+  debug_assert(cua_repeats("احجز طاولة،", "احجز طاولة لشخصين"), "an Arabic start, its comma aside")
+  debug_assert(!cua_repeats("حجز فندق", "احجز طاولة لشخصين"), "other Arabic words")
+}
+
+test "speech pause: after speech, 0.3 s near the floor is one pause; a hum becomes the floor" {
+  let p = SpeechPause::new()
+  for _i in 0..<50 {
+    debug_assert(!p.hear(0.01, 0.02), "a room's hum")
+  }
+  debug_assert(!p.hear(0.2, 0.02) && p.speaking(), "speech")
+  let mut paused = 0
+  for _i in 0..<14 {
+    if p.hear(0.01, 0.02) { paused = paused + 1 }
+  }
+  debug_assert(paused == 0, "not before 0.3 s")
+  debug_assert(p.hear(0.01, 0.02) && !p.speaking(), "a pause")
+  debug_assert(!p.hear(0.01, 0.02), "once for each pause")
+}
+
+test "quick cua: each pause is a segment and listening goes on; segments go in the order said, empty ones not at all" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  debug_assert(r.listens.length() == 1, "listening")
+  r.speech(true)
+  r.heard([(0, "open mail", false)])
+  r.speech(false)
+  debug_assert(r.commands().length() == 0 && r.q.segments.length() == 1, "settling")
+  // Speech again before the first settled: the microphone stays on; each goes once final, in the order said.
+  r.speech(true)
+  r.heard([(0, "open mail", false), (1, "archive spam", false)])
+  r.speech(false)
+  debug_assert(r.q.segments.length() == 2 && r.listens.length() == 1 && r.stops.length() == 0, "two settling, one listening")
+  r.heard([(0, "open mail", true), (1, "archive spam", true)])
+  let _ = r.answer()
+  let sent = r.commands()
+  debug_assert(sent.length() == 2 && sent[0].contains("\"open mail\"") && sent[1].contains("\"archive spam\""), "in order: " + sent.join(" | "))
+  // All said went and no one speaks: the dictation starts anew.
+  r.q.tick()
+  debug_assert(r.listens == [1, 2] && r.stops.length() == 1 && r.q.pieces.length() == 0, "a new dictation")
+  // A pause with no words: nothing goes.
+  r.speech(true)
+  r.speech(false)
+  r.speech(true)
+  r.later(5000L)
+  debug_assert(r.commands().length() == 2 && r.q.segments.length() == 0, "empty: nothing")
+}
+
+test "quick cua (R2 P1): a segment owns its pieces; a correction after the next words began still goes first, as corrected" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  r.speech(true)
+  r.heard([(0, "open mail", false)])
+  r.speech(false)
+  r.later(179L)
+  // The next words begin before the first are final: nothing goes, the first's words are not cut off.
+  r.speech(true)
+  r.heard([(0, "open mail", false), (1, "then archive", false)])
+  debug_assert(r.commands().length() == 0 && r.host.core.voice_call().commands.length() == 0, "nothing yet")
+  r.speech(false)
+  // The second is final first, then the first is corrected: the first goes first, as corrected, then the second.
+  r.heard([(0, "open mail", false), (1, "then archive spam", true)])
+  debug_assert(r.host.core.voice_call().commands.length() == 0, "the second waits for the first")
+  r.heard([(0, "open maps", true), (1, "then archive spam", true)])
+  let _ = r.answer()
+  let sent = r.commands()
+  debug_assert(sent.length() == 2 && sent[0].contains("\"open maps\"") && sent[1].contains("\"then archive spam\""), "as said, corrected: " + sent.join(" | "))
+  for c in sent {
+    debug_assert(!c.contains("open mail"), "the words before the correction never go")
+  }
+  // A piece that comes after a pause, before speech begins again, is that pause's.
+  r.q.tick()
+  r.speech(true)
+  r.heard([(0, "check the", false)])
+  r.speech(false)
+  r.heard([(0, "check the", true), (1, "weather", true)])
+  r.later(5000L)
+  debug_assert(r.commands().length() == 3 && r.commands()[2].contains("\"check the weather\""), "its late words: " + r.commands().join(" | "))
+}
+
+test "quick cua: a segment settles in at most 180 ms with live words, as shown then, the next going after it; with no speech heard, words that rest 2.5 s end one" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  r.speech(true)
+  r.heard([(0, "check the", false)])
+  r.speech(false)
+  r.heard([(0, "check the weather", false)])
+  r.speech(true)
+  r.heard([(0, "check the weather", false), (1, "and my calendar", false)])
+  r.speech(false)
+  r.heard([(0, "check the weather", false), (1, "and my calendar", true)])
+  r.later(179L)
+  debug_assert(r.host.core.voice_call().commands.length() == 0, "not before 180 ms, and the second waits for the first")
+  r.later(1L)
+  let _ = r.answer()
+  let sent = r.commands()
+  debug_assert(sent.length() == 2 && sent[0].contains("\"check the weather\"") && sent[1].contains("\"and my calendar\""), "the first as shown by then, then the second: " + sent.join(" | "))
+  // No speech heard (the microphone's level never rose): the words alone end a segment once they rest 2.5 s.
+  r.q.tick()
+  r.heard([(0, "and my notes", false)])
+  r.later(2499L)
+  debug_assert(r.q.segments.length() == 0, "not before 2.5 s")
+  r.later(1L)
+  r.heard([(0, "and my notes", true)])
+  debug_assert(r.commands().length() == 3 && r.commands()[2].contains("\"and my notes\""), "the rest: " + r.commands().join(" | "))
+}
+
+test "quick cua: a change of focus closes the overlay; words of that listening never go; a new listening is numbered" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  let first = r.q.epoch()
+  let n = r.q.heard_n
+  r.speech(true)
+  r.heard([(0, "delete the drafts", false)])
+  r.speech(false)
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.q.tick()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle && r.stops.length() == 1, "closed, the microphone off")
+  // Late words of that listening go nowhere.
+  r.q.dictated(n, [(0, "delete the drafts now", true)])
+  r.later(5000L)
+  debug_assert(r.commands().length() == 0 && r.host.core.voice_call().commands.length() == 0, "nothing sent")
+  let _ = r.q.summon()
+  debug_assert(r.q.epoch() == first + 1, "a new listening")
+}
+
+test "quick cua (R2 P1): summoned in another workspace before a tick, the earlier listening ends: none of its words go there" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  let n = r.q.heard_n
+  r.speech(true)
+  r.heard([(0, "delete the drafts", false)])
+  r.speech(false)
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.sigs.apply(r.host.core)
+  // (no tick between: the shortcut again at once)
+  debug_assert(r.q.summon(), "summoned")
+  debug_assert(r.stops.length() == 1 && r.listens.length() == 2 && r.q.segments.length() == 0, "the earlier listening ended")
+  // Its words, final now, and its speech's edges are another dictation's: dropped.
+  r.q.dictated(n, [(0, "delete the drafts", true)])
+  r.q.speech(n, false)
+  r.later(5000L)
+  debug_assert(r.host.core.voice_call().commands.length() == 0 && r.q.segments.length() == 0, "nothing goes to ws-2: " + r.commands().join(" | "))
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaComposing, "listening in ws-2")
+}
+
+test "quick cua (R2 P1): a request of another workspace taken late or failing never shows in this overlay nor closes it" {
+  let r = cua_rig()
+  r.say("check my flights")
+  let cid = r.answer()
+  r.say("and the hotel")
+  debug_assert(r.host.core.voice_call().commands.length() == 2, "both sent in ws-1")
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.sigs.apply(r.host.core)
+  r.q.tick()
+  debug_assert(r.q.summon(), "open in ws-2")
+  // ws-1's first request taken late: nothing of it here.
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"task_title\":\"Trip\",\"summary\":\"Searching flights\"")
+  debug_assert(r.steps().length() == 0 && r.over().title == "", "not this overlay's: " + r.steps().join(","))
+  // Its second never taken: it fails, and this overlay neither shows it nor ends on it.
+  r.later(15000L)
+  debug_assert(r.steps().length() == 0, "no failure here: " + r.steps().join(","))
+  r.later(4000L)
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaComposing, "still open")
+  r.delegation(cid, 0, "d-1", "done", ",\"task_id\":\"t-1\"")
+  r.later(4000L)
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaComposing && r.steps().length() == 0, "still open, empty")
+}
+
+test "quick cua: reopening the workspace restores the running Task and its step, and Stop or Esc cancels it" {
+  for esc in [false, true] {
+    let r = cua_rig()
+    r.say("check my flights")
+    let cid = r.answer()
+    r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"task_title\":\"Trip\",\"summary\":\"Searching flights\"")
+    r.q.close()
+    let _ = r.q.summon()
+    debug_assert(r.over().title == "Trip" && r.steps() == ["Searching flights"], "restored without another server message")
+    r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"task_title\":\"Trip\",\"summary\":\"Checking fares\"")
+    debug_assert(r.steps() == ["Searching flights", "Checking fares"], "new steps still show")
+    if esc { (r.q.ui().escape)() } else { (r.q.ui().stop)() }
+    debug_assert(r.cancels() == ["/v1/comma/groups/g-1/conversations/t-1/cancel"], "cancelled once")
+    debug_assert((r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle) == esc, "only Esc closes")
+  }
+}
+
+test "quick cua: an untaken request timing out after reopening the same workspace cannot show a failure or close it" {
+  let r = cua_rig()
+  r.say("check my flights")
+  let _ = r.answer()
+  r.q.close()
+  let _ = r.q.summon()
+  r.later(15000L)
+  debug_assert(r.steps().is_empty(), "no stale failure")
+  r.later(4000L)
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaComposing, "still listening")
+}
+
+test "quick cua: closing while matching leaves the local app and the request queued behind it in their workspace" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open Calculator")
+  r.say("check the weather")
+  let first = r.finds[0].0
+  r.q.close()
+  r.q.app_found(first, "Calculator", "/A/Calculator.app")
+  debug_assert(r.opens == [(first, "/A/Calculator.app")], "the match still opens")
+  r.q.app_opened(first, true)
+  let _ = r.answer()
+  debug_assert(r.commands().length() == 1 && r.commands()[0].contains("check the weather"), "the queued request follows")
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle, "stays closed")
+}
+
+test "quick cua: a pause without pieces stops blocking as soon as the next speech begins" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  r.speech(true)
+  r.speech(false)
+  r.speech(true)
+  r.heard([(1, "check the weather", true)])
+  r.speech(false)
+  let _ = r.answer()
+  debug_assert(r.commands().length() == 1 && r.commands()[0].contains("check the weather"), "sent without waiting five seconds")
+}
+
+test "quick cua: turned off closes the overlay and hangs up its own call at once; off it refuses; signed out nothing goes" {
+  let r = cua_rig()
+  r.say("check the calendar")
+  let _ = r.answer()
+  r.q.set_enabled(false)
+  debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Idle, "its call hung up")
+  debug_assert(r.windows[r.windows.length() - 1] == false, "overlay closed")
+  debug_assert(!r.q.summon(), "off: not summoned")
+  // Signed out with a segment settling: nothing of that session goes.
+  r.q.set_enabled(true)
+  let _ = r.q.summon()
+  r.speech(true)
+  r.heard([(0, "look up flights", false)])
+  r.speech(false)
+  r.host.cmd(comma_core::CoreCmd::SignOut)
+  r.sigs.apply(r.host.core)
+  r.b.sync()
+  r.q.tick()
+  r.heard([(0, "look up flights", true)])
+  debug_assert(r.commands().length() == 1, "nothing more sent")
+}
+
+test "quick cua: no window, no microphone; silence rotates the microphone and keeps the window" {
+  let r = cua_rig()
+  r.window_ok[0] = false
+  debug_assert(!r.q.summon(), "no window: not summoned")
+  debug_assert(r.listens.length() == 0, "no window: no microphone")
+  r.window_ok[0] = true
+  let _ = r.q.summon()
+  debug_assert(r.listens.length() == 1, "it listens")
+  r.later(119999L)
+  r.windows.clear()
+  debug_assert(r.q.summon() && r.windows == [true] && r.listens.length() == 1, "pointer recalled, microphone kept")
+  debug_assert(r.over().phase != comma_app_state::QuickCuaPhase::CuaIdle, "resident")
+  r.later(1L)
+  debug_assert(r.listens.length() == 2 && r.q.open, "rotated at 120 s")
+  r.speech(true)
+  r.later(120000L)
+  debug_assert(r.listens.length() == 2, "never rotate mid-speech")
+  r.speech(false)
+  r.later(3499L)
+  debug_assert(r.listens.length() == 2, "waiting for first words")
+  r.later(1L)
+  r.q.tick()
+  debug_assert(r.listens.length() == 3, "rotated once quiet")
+}
+
+test "quick cua (R1 P1): another workspace's device id is never sent while this one's resolves" {
+  let r = cua_rig()
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.b.set_local_device_resolving(true)
+  r.say("list my files")
+  let _ = r.answer(ws="ws-2")
+  for s in r.host.voice_sends {
+    debug_assert(!s.1.contains("dev-1"), "no device of ws-1: " + s.1)
+  }
+  // Resolved for ws-2 (its own id): it goes with it.
+  r.b.set_local_device_in("ws-2", "dev-2", true)
+  debug_assert(r.b.quick_cua_device("ws-2") == Some("dev-2") && r.b.quick_cua_device("ws-1") == None, "bound to its workspace")
+}
+
+test "quick cua (R2 P1): a device id only a shared legacy file says is never sent; a live id while resolving stays bound to its workspace" {
+  let r = cua_rig()
+  // (a) The legacy file every workspace shares names an id: it proves no workspace.
+  r.b.set_local_device_in("ws-1", "dev-legacy", false)
+  debug_assert(r.b.quick_cua_device("ws-1") == None, "unproven id not sent")
+  // (b) Switched to ws-2: its station's live id comes before the disk read.
+  r.b.set_local_device_resolving(true)
+  r.b.set_local_device_in("ws-2", "dev-b", true)
+  debug_assert(r.b.quick_cua_device("ws-2") == Some("dev-b") && r.b.quick_cua_device("ws-1") == None, "live id bound to ws-2")
+  // Back to ws-1: nothing of ws-2's is read as ws-1's while ws-1 resolves, nor after an unproven answer.
+  r.b.set_local_device_resolving(true)
+  debug_assert(r.b.quick_cua_device("ws-1") == None && r.b.quick_cua_device("ws-2") == None, "none while resolving")
+  r.b.set_local_device_in("ws-1", "dev-b", false)
+  debug_assert(r.b.quick_cua_device("ws-1") == None, "ws-2's id never ws-1's")
+  r.b.set_local_device_in("ws-1", "dev-a", true)
+  debug_assert(r.b.quick_cua_device("ws-1") == Some("dev-a"), "its own")
+}
+
+test "quick cua (R1 P2): a step opens its Task in the workspace it came from; a refused microphone says so" {
+  let r = cua_rig()
+  r.say("draft a reply")
+  let cid = r.answer()
+  r.delegation(cid, 0, "d-1", "done", ",\"task_id\":\"t-1\",\"summary\":\"Drafted\"")
+  let step = r.over().steps[0]
+  (r.q.ui().open_task)(step.task_id, step.workspace_id)
+  debug_assert(r.opened == [("ws-1", "t-1")], "opened in ws-1")
+  r.q.mic_failed()
+  debug_assert(r.over().words == "quick_chat_speech_unavailable", "no speech said")
+}
+
+test "quick cua: phone call preempts open QCC overlay without cancelling dispatched cloud Tasks" {
+  let r = cua_rig()
+  r.say("tidy the desktop")
+  let cid = r.answer()
+  r.delegation(cid, 0, "d-1", "progress", ",\"task_id\":\"t-1\",\"summary\":\"Working\"")
+  // User starts a real phone call while QCC is open with a running cloud Task.
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1")))
+  r.q.tick()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle, "QCC overlay closed")
+  debug_assert(r.windows[r.windows.length() - 1] == false, "overlay window hidden")
+  debug_assert(!r.host.core.voice_call().text_only && r.host.core.voice_call().last_end == None, "phone started cleanly with no error toast")
+  debug_assert(r.cancels().length() == 0, "dispatched cloud QCC Task is never cancelled")
+}
+
+// --- Dialled ahead, and apps opened here (`quick-cua.test.ts`, `quick-cua-local.test.ts`) ------------------------------
+
+fn CuaRig::phase(self : CuaRig) -> comma_core::VoiceCallPhase {
+  self.host.core.voice_call().phase
+}
+
+fn CuaRig::idle(self : CuaRig) -> Bool {
+  self.phase() == comma_core::VoiceCallPhase::Idle
+}
+
+test "quick cua: names of the one app a request only asks to open" {
+  debug_assert(cua_asked_app("open Safari") == Some(["safari"]), "open")
+  debug_assert(cua_asked_app("  Launch   Xcode.app ") == Some(["xcode"]), "launch, .app")
+  debug_assert(cua_asked_app("switch to Terminal!") == Some(["terminal!", "terminal"]), "switch to, its last mark")
+  debug_assert(cua_asked_app("打开微信") == Some(["微信", "wechat"]), "打开, an alias")
+  debug_assert(cua_asked_app("切到 终端。") == Some(["终端。", "终端", "terminal"]), "切到, an alias without its mark")
+  debug_assert(cua_asked_app("Open System Settings") == Some(["system settings"]), "two words, one name")
+  for more in ["open Safari and search flights", "open Mail then archive", "open https://example.com", "open a/b", "打开微信然后发消息", "打开微信，发消息", "open \"Notes\"", "switch to Safari to read", "open", "打开", "open Safari\nnow", "opening Safari", "please open Safari", "open 。"] {
+    debug_assert(cua_asked_app(more) is None, "not only one app: " + more)
+  }
+}
+
+test "quick cua: the one installed app the names answer; none or more than one goes to the Router" {
+  let apps = ["/Applications/Safari.app", "/System/Applications/Notes.app", "/Users/lin/Applications/Notes.app", "/System/Library/CoreServices/Finder.app", "/Applications/WeChat.app"]
+  debug_assert(cua_pick_app(["safari"], apps) == Some(("Safari", "/Applications/Safari.app")), "one")
+  debug_assert(cua_pick_app(["访达", "finder"], apps) == Some(("Finder", "/System/Library/CoreServices/Finder.app")), "an alias")
+  debug_assert(cua_pick_app(["微信", "wechat"], apps) == Some(("WeChat", "/Applications/WeChat.app")), "微信")
+  debug_assert(cua_pick_app(["notes"], apps) is None, "two Notes: ambiguous")
+  debug_assert(cua_pick_app(["mail"], apps) is None, "none")
+  debug_assert(cua_pick_app(["safari"], ["/Applications/Safari.txt"]) is None, "only .app")
+}
+
+test "quick cua: the overlay dials ahead; a segment goes on that call; closed unused it hangs up at once, left open in 15 s" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  debug_assert(!r.idle() && r.host.core.voice_call().text_only, "dialled ahead, text only")
+  let gen = r.host.core.voice_call().call_gen
+  r.say("check the calendar")
+  let _ = r.answer()
+  debug_assert(r.host.voice_opens.length() == 1 && r.commands().length() == 1, "one call, the request on it")
+  debug_assert(r.host.core.voice_call().commands[0].generation == gen, "on the call dialled ahead")
+  // Closed with nothing asked: hung up at once.
+  let c = cua_rig()
+  let _ = c.q.summon()
+  debug_assert(!c.idle(), "dialled")
+  (c.q.ui().escape)()
+  debug_assert(c.idle(), "closed unused: hung up at once")
+  // Left open with nothing asked: hung up after 15 s.
+  let o = cua_rig()
+  let _ = o.q.summon()
+  o.later(14999L)
+  debug_assert(!o.idle(), "not before 15 s")
+  o.later(1L)
+  debug_assert(o.idle(), "hung up 15 s on, overlay open")
+}
+
+test "quick cua: summon preempts active voice call and dials cua (never borrows); no device skips prewarm" {
+  let r = cua_rig()
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1")))
+  let theirs = r.host.core.voice_call().call_gen
+  let _ = r.q.summon()
+  debug_assert(r.host.core.voice_call().call_gen != theirs && r.host.core.voice_call().text_only, "preempted voice call and dialled cua")
+  debug_assert(r.host.core.voice_call().last_end == None, "no error toast on preemption")
+  (r.q.ui().escape)()
+  debug_assert(r.idle(), "unused cua call hung up on close")
+  let n = cua_rig()
+  n.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  let _ = n.q.summon()
+  debug_assert(n.idle(), "no device in ws-2: nothing dialled")
+}
+
+test "quick cua: a call dialled ahead in one workspace is hung up for a request in another; turned off hangs up the newer" {
+  let r = cua_rig()
+  let _ = r.q.summon()
+  let first = r.host.core.voice_call().call_gen
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.say("book a table")
+  let call = r.host.core.voice_call()
+  debug_assert(call.call_gen != first && call.workspace == Some("ws-2"), "its own in ws-1 hung up, ws-2 dialled")
+  r.q.set_enabled(false)
+  debug_assert(r.idle(), "the newer hung up when turned off")
+}
+
+test "quick cua: an app installed here opens with no call; anything more goes to the Router" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.say("open Calculator")
+  debug_assert(r.idle(), "no call")
+  debug_assert(r.finds.length() == 1 && r.finds[0].1 == ["calculator"], "looked for")
+  r.q.app_found(r.finds[0].0, "Calculator", "/System/Applications/Calculator.app")
+  debug_assert(r.opens == [(r.finds[0].0, "/System/Applications/Calculator.app")], "opened by its path")
+  debug_assert(r.steps() == ["Opening Calculator"], "opening: " + r.steps().join(","))
+  r.q.app_opened(r.finds[0].0, true)
+  debug_assert(r.steps() == ["Opening Calculator", "Opened Calculator"], "opened: " + r.steps().join(","))
+  debug_assert(r.idle() && r.commands().length() == 0, "still no call")
+  // Steps, links, more than one app: the Router's, never looked for.
+  r.say("open Safari and search flights")
+  debug_assert(r.finds.length() == 1 && !r.idle(), "to the Router")
+  // The app no one or more than one answers: the Router's.
+  r.say("open my mail")
+  r.q.app_found(r.finds[1].0, "", "")
+  let _ = r.answer(ws="ws-2")
+  debug_assert(r.commands().length() == 2 && r.opens.length() == 1, "both went to the Router")
+}
+
+test "quick cua: an app that does not open ends the run failed; not found in 500 ms goes to the Router, a late answer opens nothing" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open Calculator")
+  r.q.app_found(r.finds[0].0, "Calculator", "/x/Calculator.app")
+  r.q.app_opened(r.finds[0].0, false)
+  debug_assert(r.steps() == ["Opening Calculator", "quick_control_computer_failed"], "failed: " + r.steps().join(","))
+  // Not found in time: the Router's.
+  let s = cua_rig()
+  s.local_on[0] = true
+  s.say("open Calculator")
+  s.later(499L)
+  debug_assert(s.host.core.voice_call().commands.length() == 0, "waits for the answer")
+  s.later(1L)
+  debug_assert(s.host.core.voice_call().commands.length() == 1, "then the Router's")
+  s.q.app_found(s.finds[0].0, "Calculator", "/x/Calculator.app")
+  debug_assert(s.opens.length() == 0, "a late answer opens nothing")
+  // Never answered opening: failed after its time, the next request goes.
+  let t = cua_rig()
+  t.local_on[0] = true
+  t.say("open Calculator")
+  t.q.app_found(t.finds[0].0, "Calculator", "/x/Calculator.app")
+  t.later(CUA_OPEN_MS + 1000L)
+  debug_assert(t.steps()[t.steps().length() - 1] == "quick_control_computer_failed", "failed: " + t.steps().join(","))
+}
+
+test "quick cua: one app at a time; requests behind it wait in the order said; stopped ones never open" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open Calculator")
+  let first = r.finds[0].0
+  r.say("check the weather")
+  r.say("open Notes")
+  debug_assert(r.finds.length() == 1 && r.host.core.voice_call().commands.length() == 0, "behind the one looked for")
+  r.q.app_found(first, "Calculator", "/A/Calculator.app")
+  debug_assert(r.host.core.voice_call().commands.length() == 0 && r.finds.length() == 1, "behind the one opening")
+  r.q.app_opened(first, true)
+  debug_assert(r.host.core.voice_call().commands.length() == 1 && r.finds.length() == 2, "the next ones go in order")
+  // Stop while it is looked for: it never opens.
+  (r.q.ui().stop)()
+  r.q.app_found(r.finds[1].0, "Notes", "/A/Notes.app")
+  debug_assert(r.opens.length() == 1, "stopped: never opened")
+}
+
+test "quick cua: stopped, its session ended, turned off or moved while its app is looked for or opens: nothing shown or opened late" {
+  // Stopped while opening: no late `opened` step, nothing runs.
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open Calculator")
+  r.q.app_found(r.finds[0].0, "Calculator", "/A/Calculator.app")
+  (r.q.ui().stop)()
+  r.q.app_opened(r.finds[0].0, true)
+  debug_assert(!r.steps().contains("Opened Calculator"), "nothing late: " + r.steps().join(","))
+  debug_assert(r.q.run.1 == 0 && r.over().title == "", "nothing runs")
+  // Turned off while looked for: never opened, its own call hung up.
+  let o = cua_rig()
+  o.local_on[0] = true
+  o.say("open Calculator")
+  debug_assert(!o.idle(), "dialled ahead")
+  o.q.set_enabled(false)
+  o.q.app_found(o.finds[0].0, "Calculator", "/A/Calculator.app")
+  debug_assert(o.opens.length() == 0 && o.idle(), "off: nothing opened, its call hung up")
+  // Another account while it opens: nothing late.
+  let a = cua_rig()
+  a.local_on[0] = true
+  a.say("open Calculator")
+  a.q.app_found(a.finds[0].0, "Calculator", "/A/Calculator.app")
+  a.host.cmd(comma_core::CoreCmd::SignOut)
+  a.sigs.apply(a.host.core)
+  a.b.sync()
+  a.q.tick()
+  a.q.app_opened(a.finds[0].0, true)
+  debug_assert(a.over().phase == comma_app_state::QuickCuaPhase::CuaIdle, "closed with its session")
+  // Moved to another workspace while looked for: it fails, nothing opened.
+  let m = cua_rig()
+  m.local_on[0] = true
+  m.say("open Calculator")
+  m.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  m.q.app_found(m.finds[0].0, "Calculator", "/A/Calculator.app")
+  debug_assert(m.opens.length() == 0 && m.steps() == ["quick_control_computer_moved"], "moved: " + m.steps().join(","))
+}
+
+test "quick cua: a call dialled ahead that only an app opened here followed is hung up as the overlay closes" {
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open Calculator")
+  r.q.app_found(r.finds[0].0, "Calculator", "/A/Calculator.app")
+  r.q.app_opened(r.finds[0].0, true)
+  r.later(3500L)
+  debug_assert(!r.idle(), "the overlay still shows the last step")
+  r.q.close()
+  debug_assert(r.over().phase == comma_app_state::QuickCuaPhase::CuaIdle && r.idle(), "closed: hung up at once")
+}
+
+test "quick cua (R1 P1): an answer before `tick` runs: past 500 ms it opens nothing; a request past its wait is never sent; another account opens nothing" {
+  // Found after its 500 ms, the frame's tick not run yet: the Router's, nothing opened.
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open Calculator")
+  r.clock[0] = r.clock[0] + 600L
+  r.q.app_found(r.finds[0].0, "Calculator", "/A/Calculator.app")
+  debug_assert(r.opens.length() == 0 && r.host.core.voice_call().commands.length() == 1, "late: to the Router, nothing opened")
+  // Past its 15 s wait: failed, never handed to the core (no 1 ms wait).
+  let e = cua_rig()
+  e.local_on[0] = true
+  e.say("open my mail")
+  e.clock[0] = e.clock[0] + 15000L
+  e.q.app_found(e.finds[0].0, "", "")
+  debug_assert(e.host.core.voice_call().commands.length() == 0, "expired: never sent")
+  debug_assert(e.steps()[e.steps().length() - 1] == "quick_control_computer_not_taken", "failed: " + e.steps().join(","))
+  // Another account before the frame's tick: nothing of the last one opens.
+  let a = cua_rig()
+  a.local_on[0] = true
+  a.say("open Calculator")
+  a.host.cmd(comma_core::CoreCmd::SignOut)
+  a.sigs.apply(a.host.core)
+  a.b.sync()
+  a.q.app_found(a.finds[0].0, "Calculator", "/A/Calculator.app")
+  debug_assert(a.opens.length() == 0, "another account: nothing opened")
+  // Opened after its time, tick not run: no late `opened` step.
+  let o = cua_rig()
+  o.local_on[0] = true
+  o.say("open Calculator")
+  o.q.app_found(o.finds[0].0, "Calculator", "/A/Calculator.app")
+  o.clock[0] = o.clock[0] + CUA_OPEN_MS + 1000L
+  o.q.app_opened(o.finds[0].0, true)
+  debug_assert(!o.steps().contains("Opened Calculator"), "late: " + o.steps().join(","))
+}
+
+test "quick cua (R1 P2): every JavaScript space separates the verb" {
+  debug_assert(cua_asked_app("open\u{202F}Safari") == Some(["safari"]), "U+202F")
+  debug_assert(cua_asked_app("open\u{A0}Safari\u{2009}") == Some(["safari"]), "U+00A0, U+2009")
+  debug_assert(cua_asked_app("\u{1680}launch\u{205F}Notes") == Some(["notes"]), "U+1680, U+205F")
+}
+
+test "quick cua: team workspace StartCua rejection never hijacks an active personal voice call" {
+  let r = cua_rig(team=true)
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1")))
+  let _ = r.answer()
+  let voice_gen = r.host.core.voice_call().call_gen
+  debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Connected && !r.host.core.voice_call().text_only, "personal voice call connected")
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-t"))
+  r.q.submit_request("r1", "open notes", "ws-t", r.q.session)
+  let after = r.host.core.voice_call()
+  debug_assert(after.call_gen == voice_gen && after.phase == comma_core::VoiceCallPhase::Connected && !after.text_only, "personal voice call stays connected")
+  debug_assert(r.q.own == 0, "QuickCua must not adopt personal voice call as own")
+  debug_assert(after.commands.length() == 0, "no SendCommand dispatched to personal voice call")
+}
+
+
+test "quick cua: local web addresses use only a single credential-free HTTP address; an installed app wins" {
+  debug_assert(cua_asked_app("open VS Code") == Some(["vs code", "visual studio code"]), "alias")
+  debug_assert(cua_address("打开Example.org/Case。") == Some(("example.org", "https://example.org/Case")), "bare")
+  debug_assert(cua_address("open HTTP://example.org:8080/a?q=B") == Some(("example.org", "http://example.org:8080/a?q=B")), "explicit")
+  for bad in ["ftp://example.org", "https://a:b@example.org", "example.org?", "localhost", "a.b", "example.org and stop", "x..org", "https://example.org/再"] {
+    debug_assert(cua_address("open " + bad) is None, bad)
+  }
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.say("open example.org")
+  r.q.app_found(r.finds[0].0, "example.org", "/Applications/example.org.app")
+  debug_assert(r.opens[0].1 == "/Applications/example.org.app", "installed first")
+  r.q.app_opened(r.finds[0].0, true)
+  r.say("open https://example.org/Case")
+  debug_assert(r.opens[1].1 == "https://example.org/Case", "URL without app lookup")
+}

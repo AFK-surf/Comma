@@ -166,11 +166,6 @@
     margin-inline: calc(var(--spacing-xs) * -1);
   }
 
-  .chat-panel-image-compare-divider:active > .chat-panel-image-compare-knob {
-    scale: var(--motion-scale-pressed);
-    transition: scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
-  }
-
   .chat-panel-image-compare-divider:focus-visible > .chat-panel-image-compare-knob {
     box-shadow:
       inset 0 0 0 var(--border-width-0-5) var(--color-alpha-black-10),

@@ -294,20 +294,33 @@ defmodule CommaWeb.RecommendationRuntime do
   defp author_cards(_workspace, _profile, _run, _context, draft, _evidence, metadata),
     do: {draft, %{}, metadata}
 
-  defp undismissed(profile, evidence, facts) do
+  @doc false
+  def undismissed(profile, evidence, facts) do
     updated_at_by_source =
       Map.new(facts || [], fn fact ->
         {fact["sourceId"], fact["itemUpdatedAtMs"] || %{}}
       end)
 
+    prior_urls_by_source =
+      Map.new(facts || [], fn fact ->
+        {fact["sourceId"], fact["priorUrls"] || %{}}
+      end)
+
     Map.new(evidence || %{}, fn {source_id, urls} ->
       item_timestamps = Map.get(updated_at_by_source, source_id, %{})
+      prior_by_url = Map.get(prior_urls_by_source, source_id, %{})
 
       {source_id,
-       Enum.reject(
-         urls,
-         &Recommendations.dismissed?(profile, source_id, &1, Map.get(item_timestamps, &1))
-       )}
+       Enum.reject(urls, fn url ->
+         ts = Map.get(item_timestamps, url)
+
+         Recommendations.dismissed_any?(
+           profile,
+           source_id,
+           [url | Map.get(prior_by_url, url, [])],
+           ts
+         )
+       end)}
     end)
   end
 

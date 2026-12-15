@@ -116,14 +116,17 @@ pub fn StationWorkerState::new(
   inherit~ : Bool = false,
   synch_bin~ : String = "",
   drive_grants~ : Mutex[Array[String]] = Mutex::new([]),
+  computer_use_env~ : String = "",
+  darwin_major~ : Option[Int] = None,
 ) -> StationWorkerState {
   let station_data = data_dir + "/station"
   // (the package's resources: `app_dir` is the station release's directory, which an inheriting Windows build keeps
-  // apart from them, `packaged_station_dir`)
+  // apart from them, `packaged_station_dir`; on macOS keep `resources` verbatim so dev builds stay `""` for env_override)
   let cu_helper = if computer_use_helper_app != "" {
     computer_use_helper_app
   } else {
-    resolve_bundled_computer_use_helper(if resources != "" { resources } else { app_dir }, os, ls_fs_exists, inherit~)
+    let cu_res = if os == DesktopOs::MacOS { resources } else if resources != "" { resources } else { app_dir }
+    resolve_bundled_computer_use_helper(cu_res, os, ls_fs_exists, env_override=computer_use_env, inherit~, darwin_major~)
   }
   StationWorkerState::{
     station: LocalStation::new(app_dir, station_data, os, bin_override~),
@@ -890,7 +893,10 @@ fn LocalStationHost::on_event(self : LocalStationHost, ev : StationEv) -> Unit {
     }
     StationEv::LocalDeviceUpdated(ws, device_id) =>
       if ws == signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() }) {
-        self.bridge.set_local_device(device_id)
+        // (the station's token for `ws` names it: this workspace's own)
+        self.bridge.set_local_device_in(ws, device_id, true)
+      } else {
+        self.bridge.sync_voice_call_local_device(ws, Some(device_id))
       }
     StationEv::LocalFilesReadinessChanged(ws, ready) =>
       if ws != "" {

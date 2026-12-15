@@ -41,6 +41,18 @@ Universal Links: entitlements associate `app.comma.surf` and `app-staging.comma.
 3. Confirm the signed application identifier matches the AASA entry (update AASA for a custom bundle or prefix).
 4. On a physical device verify cold and warm opens, sign-in continuation, revoked links, and the web fallback.
 
+## Quick Control Computer
+
+Off by default: Settings › Advanced › Debug turns it on (`comma.debug.quick-control-computer`, the desktop's `quickControlComputerEnabled`). Off, the call page has no Computer button and the Quick Control Computer shortcut refuses.
+When enabled, a long press on Call or the `QuickControlComputerIntent` shortcut starts or opens a call. Shortcuts, Siri, Spotlight and the Action Button use this shortcut. After startup, the shortcut waits up to eight seconds for the session and Workspace.
+The phone refuses a call that is ending or belongs to another account or Workspace. It also refuses a request if the account or Workspace changes while the call starts. The phone opens the first online computer's screen from the first complete device list for the call's Workspace. If no computer is online or the Workspace changes, the voice call continues without a screen.
+The command bar accepts text only for an online computer in the current Workspace of a confirmed Router call. Other calls keep their audio.
+The call asks for `call.mode` `cua` only while a screen is open on a named computer, and `voice` otherwise. The session says the last mode again after each `session.started` (resumes included) and, at most twice per change, when Salix reports another mode. Commands are never sent again.
+Typed requests go as `call.command` to the open computer with a `client_request_id` ([messaging-voice](../../../docs/messaging-voice.md#websocket-voice-api)); words the server would refuse (over 4,096 bytes, or a frame over 16 KiB) stay unsent. One request waits at a time. It counts as taken when Salix names its id on a delegation, and its work then shows in the stage's task bar with Stop. Not sent, or not taken in 15 s, its words come back to the field; a timed-out one may still run, so the bar says to check the Tasks first, and a late take removes the unedited words. Switching or losing the computer, or closing the screen, drops the request.
+After a successful stop, the phone sends `call.task_cancelled` for each active typed command of that Task. On resume, it sends unconfirmed stops again before new commands. Each terminal delegation update clears the corresponding stop.
+Turning the setting off during a call closes the screen and returns the call to `voice`; the call continues.
+Minimized, the call's bubble shows the open screen live, with the call's duration and its first Task. The screen streams only while the app is active. While another account is signed in, the screen stops and shows nothing of the computer, and the bubble shows only the call.
+
 ## Watch voice calls
 
 The Watch uses HTTPS voice (iOS keeps WebSocket) and never CallKit (mainland China App Store). `comma://call` holds no credentials. Logs (`surf.comma.watch`) carry no media, key, or transcript.

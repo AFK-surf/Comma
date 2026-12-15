@@ -70,6 +70,12 @@ defmodule SalixAgent.AgentActor.SessionCommand do
     args = %{"path" => path, "size" => byte_size(content)}
 
     archived(ctx, "fs.write_file", args, fn ->
+      # Checked on the path before any bytes are stored.
+      SalixAgent.TriageWriteGuard.authorize_events!(
+        [%{"type" => "vfs_write", "path" => path}],
+        ctx
+      )
+
       with :ok <- inspector_allows(ctx, "fs.write_file", %{"path" => path}),
            {:ok, event} <- SalixAgent.FileBackend.prepare_write(ctx, path, content) do
         commit_external_write(agent_id, path, event)
@@ -132,6 +138,7 @@ defmodule SalixAgent.AgentActor.SessionCommand do
       role: record["role"],
       inspector_policy: record["inspector_policy"],
       source_message_ids: Keyword.get(opts, :source_message_ids, []),
+      source_message_ids_truncated: Keyword.get(opts, :source_message_ids_truncated, false),
       billing_context: %{"salix_tenant_id" => record["tenant_id"]}
     }
   end

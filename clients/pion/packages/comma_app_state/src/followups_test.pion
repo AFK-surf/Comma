@@ -41,19 +41,122 @@ test "suggestions: Home's Router chat and the open Task each keep their own; cho
   debug_assert(m.suggestions_of("t1").length() == 0, "a thread no longer shown has none")
 }
 
-test "reply target: the next send of its thread goes as the reply, once; another thread's send is plain" {
+test "reply target: the next send of its thread goes as the reply, once; where its thread shows it stays open; another thread's send is plain" {
   let m = fu_model()
   let _ = m.dispatch(AppAction::Navigate(Route::Chat("t1")))
   let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
   debug_assert(m.dispatch(AppAction::SendTo("t1", "Friday")) == [Effect::SendReply("t1", "Friday", "m9")], "sent as a reply")
   debug_assert(m.reply_target.get() == None, "used once")
   debug_assert(m.dispatch(AppAction::SendTo("t1", "Again")) == [Effect::SendMessage("t1", "Again")], "plain afterwards")
+  // (where the conversation shows its reply thread, the thread stays open: later sends answer its newest committed
+  // message, its root where it holds none, till it is closed)
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("t1", true))
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Friday")) == [Effect::SendReply("t1", "Friday", "m9")], "sent as a reply")
+  debug_assert(m.reply_target.get() == None && m.reply_thread_root("t1") == Some("m9"), "the pick taken, the thread open")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Again")) == [Effect::SendReply("t1", "Again", "m9")], "a later send answers the thread")
+  let _ = m.dispatch(AppAction::ClearReplyTarget)
+  debug_assert(m.reply_thread.get() == None, "closed")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Plain")) == [Effect::SendMessage("t1", "Plain")], "plain once it is closed")
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("t1", false))
   let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t2", from: "", excerpt: "" }))
   debug_assert(m.dispatch(AppAction::SendTo("t1", "Here")) == [Effect::SendMessage("t1", "Here")], "another thread's target not used")
   let _ = m.dispatch(AppAction::ClearReplyTarget)
   debug_assert(m.reply_target.get() == None, "cleared")
   let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "", thread: "t1", from: "", excerpt: "" }))
   debug_assert(m.reply_target.get() == None, "a target without a message is refused")
+}
+
+test "reply thread: it and its pick go as another conversation is shown in its place, and as the last place showing it goes; back there a send is plain" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t1")), tasks=[], threads=[], unread=[])
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("t1", true))
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Friday")) == [Effect::SendReply("t1", "Friday", "m9")], "sent as a reply")
+  debug_assert(m.reply_thread_root("t1") == Some("m9"), "the thread open after its first reply")
+  // (another Task selected: the thread of the one left is closed; back on it a send is plain)
+  let _ = m.dispatch(AppAction::SelectTask(Some("t2")))
+  debug_assert(m.reply_thread.get() == None && m.reply_target.get() == None, "another Task selected closes the thread left")
+  let _ = m.dispatch(AppAction::SelectTask(Some("t1")))
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Later")) == [Effect::SendMessage("t1", "Later")], "back on it a send is plain")
+  // (a pick not yet sent goes the same way, by Back as by a Task selected)
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
+  let _ = m.dispatch(AppAction::Back)
+  debug_assert(m.reply_thread.get() == None && m.reply_target.get() == None, "Back to another conversation closes it")
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("t1", false))
+  // (a thread shown where the route never showed its conversation (a preview, a sidebar's tab): it goes as the last
+  // place showing it does, never left to answer for a conversation no one sees)
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("c9", true))
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("c9", true))
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "x1", thread: "c9", from: "", excerpt: "" }))
+  debug_assert(m.dispatch(AppAction::SendTo("c9", "One")) == [Effect::SendReply("c9", "One", "x1")], "sent as a reply")
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("c9", false))
+  debug_assert(m.reply_thread_root("c9") == Some("x1"), "one place still shows it: open")
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("c9", false))
+  debug_assert(m.reply_thread.get() == None, "the last place showing it gone: closed")
+  debug_assert(m.dispatch(AppAction::SendTo("c9", "Two")) == [Effect::SendMessage("c9", "Two")], "a send after it is plain")
+}
+
+test "reply thread: a reply chosen in another conversation shown beside the route's is that one's, not let go as the route's thread gives way" {
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t1")), tasks=[], threads=[], unread=[])
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("t1", true))
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("c9", true))
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
+  debug_assert(m.reply_thread_root("t1") == Some("m9"), "the route's thread open")
+  // (a preview beside it, shown too: a reply chosen there)
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "x1", thread: "c9", from: "", excerpt: "" }))
+  debug_assert(m.reply_thread_root("c9") == Some("x1"), "the thread chosen in the other conversation is the one open")
+  debug_assert(m.dispatch(AppAction::SendTo("c9", "One")) == [Effect::SendReply("c9", "One", "x1")], "its first send answers the message picked there")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Plain")) == [Effect::SendMessage("t1", "Plain")], "the route's conversation, its thread given way, sends plain")
+}
+
+test "reply target: only a committed message is one to reply to; the stream, a send not yet taken and a failed one are refused" {
+  let m = fu_model()
+  let pick = fn(id : String) -> Bool {
+    let _ = m.dispatch(AppAction::ClearReplyTarget)
+    let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: id, thread: "t1", from: "", excerpt: "" }))
+    m.reply_target.get() != None
+  }
+  let _ = m.dispatch(AppAction::SentRows("t1", [("m-sent", "crid-0", 1), ("crid-1", "crid-1", 2)]))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplyJoins([ReplyLink::{ message: "crid-2", reply_to: "m1", thread_root: "" }]))))
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::Change("send:crid-3", "failed:network"))))
+  debug_assert(pick("m1") && pick("m-sent"), "a committed message, and one this device sent once the owner took it")
+  debug_assert(!pick("draft:d1"), "the reply streaming in")
+  debug_assert(!pick("crid-1"), "a send not yet taken (its row under its own client_request_id)")
+  debug_assert(!pick("crid-2"), "a reply not yet taken, joined to its thread by what it answers")
+  debug_assert(!pick("crid-3"), "a send that failed")
+  debug_assert(!pick(""), "no message")
+}
+
+test "reply thread: its root, every reply in it, and what joins by its parent before the owner roots it; another thread's and a plain send not" {
+  let said = fn(id : String) -> Message { Message::{ id, from: "", at_ms: 0L, parts: [Part::Said(id)] } }
+  let messages = [said("m1"), said("m2"), said("m3"), said("m4"), said("m5"), said("crid-1"), said("crid-2"), said("draft:d1"), said("draft:d2")]
+  let replies = [
+    ReplyLink::{ message: "m2", reply_to: "m1", thread_root: "m1" },
+    ReplyLink::{ message: "m4", reply_to: "m3", thread_root: "m3" },
+    ReplyLink::{ message: "m5", reply_to: "m2", thread_root: "m1" },
+  ]
+  // (the bridge's word of a message's root stands before its link's; a send not yet taken roots itself there)
+  let senders = [
+    ChatSender::{ message: "m3", role: "self", actor: "", participant: "", name: "", platform: false, root: "m3" },
+    ChatSender::{ message: "crid-1", role: "self", actor: "", participant: "", name: "", platform: false, root: "crid-1" },
+    ChatSender::{ message: "crid-2", role: "self", actor: "", participant: "", name: "", platform: false, root: "crid-2" },
+  ]
+  let joins = [
+    ReplyLink::{ message: "crid-1", reply_to: "m5", thread_root: "" },
+    ReplyLink::{ message: "draft:d1", reply_to: "crid-1", thread_root: "" },
+    ReplyLink::{ message: "draft:d2", reply_to: "m4", thread_root: "" },
+  ]
+  let ids = fn(root : String) -> Array[String] {
+    let out : Array[String] = []
+    for x in reply_thread_members(messages, reply_roots(replies, senders), joins, root) {
+      out.push(x.id)
+    }
+    out
+  }
+  debug_assert(ids("m1") == ["m1", "m2", "m5", "crid-1", "draft:d1"], "m1's thread: " + ids("m1").join(","))
+  debug_assert(ids("m3") == ["m3", "m4", "draft:d2"], "m3's thread: " + ids("m3").join(","))
+  debug_assert(ids("crid-2") == ["crid-2"], "a message none replied to is its own thread")
+  debug_assert(ids("") == [], "no root, no thread")
 }
 
 fn routine(id : String, src : String) -> RoutineItem {
@@ -180,4 +283,27 @@ test "return links read what they changed again; a sign-out forgets the stations
   debug_assert(m.station_for(dev) == "st_2", "remembered")
   let _ = m.dispatch(AppAction::SignedOut)
   debug_assert(m.station_for(dev) == "st_1", "another account starts from the device's own")
+}
+
+test "reply thread: its root is the picked message's as the conversation says it now; said anew, later sends answer in that thread" {
+  let said = fn(id : String) -> Message { Message::{ id, from: "Kai", at_ms: 0L, parts: [Part::Said(id)] } }
+  let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, Some("t1")), tasks=[], threads=[("t1", [said("m5"), said("m7"), said("m9"), said("m10")])], unread=[])
+  let _ = m.dispatch(AppAction::ReplyThreadLayer("t1", true))
+  // (`m9` answers `m7`, all that is known of its thread; `m10` is in another)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([ReplyLink::{ message: "m9", reply_to: "m7", thread_root: "m7" }]))))
+  let _ = m.dispatch(AppAction::SetReplyTarget(ReplyTarget::{ message_id: "m9", thread: "t1", from: "Kai", excerpt: "When?" }))
+  debug_assert(m.reply_thread_root("t1") == Some("m7"), "the root as said when it opened")
+  // (history come: `m7` answers `m5`, and `m10` is in that thread too)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([
+    ReplyLink::{ message: "m7", reply_to: "m5", thread_root: "m5" },
+    ReplyLink::{ message: "m9", reply_to: "m7", thread_root: "m5" },
+    ReplyLink::{ message: "m10", reply_to: "m5", thread_root: "m5" },
+  ]))))
+  debug_assert(m.reply_thread_root("t1") == Some("m5"), "the root as the conversation says it now")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "One")) == [Effect::SendReply("t1", "One", "m9")], "the first send answers the message picked")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Two")) == [Effect::SendReply("t1", "Two", "m10")], "a later send answers the newest of the thread as it is now")
+  // (a root no message held has, and nothing committed after the pick: the message picked, never a name not held)
+  let _ = m.dispatch(AppAction::More(MoreAct::Fed(MoreFeed::ChatReplies([ReplyLink::{ message: "m9", reply_to: "gone", thread_root: "gone" }]))))
+  debug_assert(m.reply_thread_root("t1") == Some("gone"), "a root not held")
+  debug_assert(m.dispatch(AppAction::SendTo("t1", "Three")) == [Effect::SendReply("t1", "Three", "m9")], "answers the message it was opened from")
 }

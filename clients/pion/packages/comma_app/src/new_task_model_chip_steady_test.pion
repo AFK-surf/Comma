@@ -1,0 +1,66 @@
+// The New task window's model chip never says a model it then takes back (P-96): no cloud model while the place waits
+// on the account's machines (`chosen === undefined`), and a computer's run kept shown while its station's runs are read
+// again as the window reopens; Create still waits for them. Made-up data.
+
+import "comma_app_state"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn steady_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "anthropic/claude-opus-4-6", name: "Opus 4.6", vendor: "anthropic", family: "Claude", efforts: [], explicit: true, default: true },
+  ]))
+  m
+}
+
+fn steady_run(model : String) -> comma_app_state::NewTaskComputerRun {
+  comma_app_state::NewTaskComputerRun::{ key: "p\t" + model, profile: "p", profile_name: "P", runtime: "codex", model }
+}
+
+test "New task model chip: no cloud model while the place waits on the machines, then the computer's run at once" {
+  let m = steady_model()
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  // (nothing kept for the workspace: the first station reached, once the machines are known)
+  m.act(comma_app_state::AppAction::NewTaskRestore("", ""))
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="new_task_model_chip_steady:waiting")
+  t.run_for(300.0)
+  debug_assert(m.new_task_place_now() == comma_app_state::NewTaskPlaceNow::PlaceWaiting, "waiting on the machines")
+  debug_assert(t.query(view::Role::Button, label="Opus 4.6") is None, "the cloud's model is not said before the place settles")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_model")).disabled, "Model, disabled, while it waits")
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_mac", true)]), true))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: false, failed: "", runs: [steady_run("gpt-5")] }))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Button, label="Opus 4.6") is None && !t.get(view::Role::Button, label="gpt-5").disabled, "the computer's run, the cloud's never shown")
+  t.dispose()
+}
+
+test "New task model chip: a computer's run stays shown while its station's runs are read again as the window reopens" {
+  let m = steady_model()
+  m.act(comma_app_state::AppAction::NewTaskPlacesKnown(Some([("st_mac", true)]), true))
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskRestore("station:st_mac", ""))
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: false, failed: "", runs: [steady_run("gpt-5")] }))
+  m.act(comma_app_state::AppAction::CloseNewTask)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  m.act(comma_app_state::AppAction::NewTaskRestore("station:st_mac", ""))
+  // (the core keeps the runs it read while it reads them again: `loading` with the runs said before)
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: true, failed: "", runs: [steady_run("gpt-5")] }))
+  let t = ui::Tester::tree(fn(r : view::View) { app_root(r, m) }, w=1280.0, h=800.0, theme=comma_ui::ui_theme, platform=0, loc="new_task_model_chip_steady:reopen")
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::NewTaskType("Run the tests"))
+  t.run_for(100.0)
+  debug_assert(!t.get(view::Role::Button, label="gpt-5").disabled && t.query(view::Role::Button, label=msg("station_task_model")) is None, "the run said before, not Model, while read again")
+  debug_assert(task_model_vendor(m) == "openai", "its mark kept")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled && m.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "Create waits for the runs said again")
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: false, failed: "", runs: [steady_run("gpt-5")] }))
+  t.run_for(100.0)
+  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "said again: Create")
+  // (read again and gone offline: what was said before is not shown)
+  m.act(comma_app_state::AppAction::NewTaskComputerRunsLoaded(comma_app_state::NewTaskComputerRuns::{ station: "st_mac", loading: false, failed: "machine_offline", runs: [steady_run("gpt-5")] }))
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Button, label="gpt-5") is None && t.get(view::Role::Button, label=msg("station_task_model")).disabled, "offline: Model, disabled")
+  debug_assert(m.dispatch(comma_app_state::AppAction::NewTaskSubmit) == [], "offline: no Task")
+  t.dispose()
+}

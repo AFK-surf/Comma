@@ -1,0 +1,27 @@
+// A screen's selection staged through the bridge (comma_app screen_send_to_chat): a picture the bridge does not take
+// stages no note and opens nothing; one it takes is staged with its note; signed out, the notes go.
+
+import "comma_app"
+import "comma_app_state"
+
+test "screen to chat over the bridge: a picture past what it keeps stages no note and opens nothing; one taken, its note; signed out, none" {
+  let (h, sigs, b) = ctw_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, ctw_probe("s_1", "u_1", "lin@example.com")), "session ok")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, ctw_page([ctw_ws("ws_p", "Personal", "standard")])), "workspaces ok")
+  ctw_sync(h, sigs, b)
+  let m = b.model
+  m.sidebar.host.set("place:drive")
+  // (another thread's file keeps 127 MiB of the 128 the bridge keeps)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach("t-other", [("big", "big.bin", Bytes::new(127 * 1048576))], false))))
+  let route = m.route.get()
+  debug_assert(m.pasted_for("t-other").items.length() == 1 && m.more.attachments_bridged, "the other thread's file taken, told back")
+  debug_assert(!comma_app::screen_send_to_chat(m, Bytes::new(2 * 1048576), "why", ("dev_1", "display", "Desktop")), "past what it keeps: not staged")
+  debug_assert(m.more.screen_notes.get().length() == 0 && m.pasted_for("home").items.length() == 0 && m.route.get() == route, "no note, no file, Home not opened")
+  debug_assert(comma_app::screen_send_to_chat(m, Bytes::new(1024), "why", ("dev_1", "display", "Desktop")), "one that fits: staged")
+  let notes = m.more.screen_notes.get()
+  debug_assert(notes.length() == 1 && notes[0].thread == "home" && notes[0].note == "why" && m.pasted_for("home").items.length() == 1, "its note with its file")
+  m.act(comma_app_state::AppAction::SignedOut)
+  debug_assert(m.more.screen_notes.get().length() == 0, "signed out: no notes")
+}

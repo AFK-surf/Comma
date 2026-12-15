@@ -538,6 +538,22 @@
   font-weight: 500;
 }
 
+/* Under the pointer and held, as a secondary-gray button: never a scale. */
+@media (hover: hover) {
+  .comma-chat-new-pill:hover {
+    background: var(--color-bg-secondary);
+    color: var(--color-text-primary);
+  }
+}
+
+.comma-chat-new-pill:active {
+  background: var(--color-bg-tertiary);
+  color: var(--color-text-primary);
+  box-shadow:
+    inset 0 1px 1.5px 0 rgb(0 0 0 / 0.06),
+    var(--shadow-sm);
+}
+
 @media (hover: none) {
   .comma-chat-message-actions {
     opacity: 1;

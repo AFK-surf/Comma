@@ -4,6 +4,7 @@
 // while it was read is let go unsent.
 
 import "comma_app_state"
+import "comma_ui"
 import "hostapi"
 import "signals"
 import "ui"
@@ -120,4 +121,38 @@ test "dropped_files: folders left out, at most `most`, every held file let go an
   debug_assert(too_large == "big", "the first held named: \{too_large}")
   let released = hostapi::test_picked_release_calls()
   debug_assert(released == [7, 9], "both held let go: \{released.length()}")
+}
+
+// (a Task surface taking drops (`drop_on_surface`, for thread `task-b`, 400x300) holding an old view hosted by the
+// tree (`ui::old`, at (0, 60) 200x80) whose own box takes taps and no files, and a plain box beside it)
+fn dr_surface_round_old(m : comma_app_state::AppModel) -> ui::Tester {
+  let held = signals::signal(false)
+  ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = root.box(fn(s : view::View) -> Unit {
+      let _ = s.over_xy(0.0, 0.0).size(400.0, 300.0)
+      let _ = drop_on_surface(s, m, "task-b", held)
+      let _ = s.box(fn(p : view::View) -> Unit { let _ = p.over_xy(240.0, 0.0).size(100.0, 40.0).ground(0x336699FFL) })
+      let _ = ui::old(s, fn(c : ui::Ctx) {
+        let id = c.id("old zone")
+        let _ = c.box(id=id, w=ui::Size::Px(200.0), h=ui::Size::Px(80.0), taps=true, bg=0x445566FFL, fn() { () })
+      }).over_xy(0.0, 60.0).size(200.0, 80.0)
+    })
+  }, w=600.0, h=400.0, theme=comma_ui::ui_theme, platform=0)
+}
+
+test "drop routing: files let go over an old view hosted in a Task surface go to the surface's thread" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  m.ui.workspace_id.set("ws-1")
+  let fx = effects_of(m)
+  let t = dr_surface_round_old(m)
+  t.run_for(100.0)
+  // (over the hosted old view, which takes no files: the surface round it takes them)
+  t.drop_files(100.0, 100.0, [("plan.md", "# plan".to_bytes())])
+  t.run_for(300.0)
+  // (beside it, on the surface itself, as before)
+  t.drop_files(300.0, 200.0, [("notes.txt", "n".to_bytes())])
+  t.run_for(300.0)
+  let got = dr_attached(fx)
+  debug_assert(got == ["task-b:plan.md:6", "task-b:notes.txt:1"], "the surface's, over the old view and beside it: \{joined(got)}")
+  t.dispose()
 }

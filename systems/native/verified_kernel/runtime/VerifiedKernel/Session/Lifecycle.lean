@@ -36,7 +36,7 @@ def defaults : List (String × Term) :=
    ("runaway_unsettled_streak", nil), ("repeated_tool_result_streak", nil), ("input_round_streak", nil),
    ("active_source_message_ids", list []), ("last_compaction_recovery", nil),
    ("compact_results", empty), ("fork_request_id", nil), ("model", nil), ("handover", nil),
-   ("handover_cold_cache", nil)]
+   ("handover_cold_cache", nil), ("clear_floor", i 0), ("clear_seq", i 0)]
 
 /-- `%State{}` with every default. -/
 def blank : Term :=
@@ -356,7 +356,14 @@ def fillDefaults (state : Term) : Term :=
 
 /-- `State.normalize/1`. -/
 def normalize (state : Term) : KernelM Term := do
+  let rawClearFloor := state.get (a "clear_floor")
+  let rawClearSeq := state.get (a "clear_seq")
   let state := fillDefaults state
+  let rawHandover := optionalMap (state.get (a "handover"))
+  let clearHandover := rawHandover.isMap &&
+    (rawHandover.get (b "mode") == b "clear" || rawHandover.get (a "mode") == b "clear")
+  let initThrough := (state.get (a "compacted_through")).default (i 0)
+  let initSeq := (state.get (a "compacted_seq")).default (i 0)
   let migration ← migrationStates state
   let ack := (← field state "queue_ack_id").default (i 0)
   let queue ← pruneQueue (← field state "input_queue") ack
@@ -406,7 +413,11 @@ def normalize (state : Term) : KernelM Term := do
      ("last_compaction_recovery", optionalMap (← field state "last_compaction_recovery")),
      ("compact_results", (← field state "compact_results").default empty),
      ("fork_request_id", ← field state "fork_request_id"),
-     ("handover", optionalMap (← field state "handover"))]
+     ("handover", optionalMap (← field state "handover")),
+     ("clear_floor", if rawClearFloor == nil && clearHandover && initThrough.isInteger then initThrough
+       else (state.get (a "clear_floor")).default (i 0)),
+     ("clear_seq", if rawClearSeq == nil && clearHandover && initSeq.isInteger then initSeq
+       else (state.get (a "clear_seq")).default (i 0))]
   let normalized ← write normalized [("activity_status", ← activity normalized)]
   let providers ← retainedProviderStates normalized migration
   let normalized ← write normalized [("context_provider_states", providers)]

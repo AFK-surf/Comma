@@ -1,6 +1,7 @@
 // The macOS host renders cards and proposal rows. Only its receipt can charge a display.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { dirname } from "node:path";
+import log from "electron-log/main";
 import { z } from "zod";
 import type { AnchorType } from "./anchor-trigger";
 
@@ -13,9 +14,14 @@ export interface FileCardRect {
 
 export type FileCardActionMode = "attach" | "copy_or_drag";
 
-export type FileCardPlacement = { kind: "inside"; avoidRect: FileCardRect | null };
+export type FileCardAnchoredPlacement = {
+  kind: "inside";
+  avoidRect: FileCardRect | null;
+};
 
-export interface FileCardShow {
+export type FileCardPlacement = FileCardAnchoredPlacement | "windowCorner";
+
+interface FileCardShowBase {
   type: "show";
   cardId: string;
   fileName: string;
@@ -28,14 +34,28 @@ export interface FileCardShow {
   thumbnailPngBase64: string | null;
   actionMode: FileCardActionMode;
   primaryActionLabel: string;
-  anchorRect: FileCardRect;
-  placement?: FileCardPlacement;
-  targetWindowNumber: number;
   appearance: "system" | "light" | "dark";
   preview?: boolean;
   dismissLabel?: string;
   autoDismissMs?: number;
 }
+
+export interface FileCardShowAnchored extends FileCardShowBase {
+  anchorRect: FileCardRect;
+  placement?: FileCardAnchoredPlacement | undefined;
+  targetWindowNumber: number;
+}
+
+export interface FileCardShowWindowCorner extends FileCardShowBase {
+  placement: "windowCorner";
+  anchorRect?: never;
+  targetWindowNumber?: never;
+}
+
+export type FileCardShow = FileCardShowAnchored | FileCardShowWindowCorner;
+export type FileCardShowInput =
+  | Omit<FileCardShowAnchored, "type">
+  | Omit<FileCardShowWindowCorner, "type">;
 export interface ProactiveProposalFloatItem {
   id: string;
   mailKey: string;
@@ -87,11 +107,17 @@ export type MainToFileCardHost =
       primaryActionLabel: string;
       notice: string;
     }
+  | { type: "updateThumbnail"; cardId: string; thumbnailPngBase64: string }
   | {
       type: "reposition";
       cardId: string;
       anchorRect: FileCardRect;
-      placement?: FileCardPlacement;
+      placement?: FileCardAnchoredPlacement | undefined;
+    }
+  | {
+      type: "reposition";
+      cardId: string;
+      placement: "windowCorner";
     }
   | { type: "hide"; cardId: string; immediate?: boolean }
   | { type: "ocrImage"; requestId: string; path: string }
@@ -102,7 +128,14 @@ export const fileCardHostMessageSchema = z.union([
   z.strictObject({
     type: z.literal("action"),
     cardId: z.string().min(1).max(128),
-    action: z.enum(["attach", "copy", "drag_started", "dismiss"]),
+    action: z.enum([
+      "attach",
+      "copy",
+      "drag_started",
+      "drag_completed",
+      "drag_cancelled",
+      "dismiss",
+    ]),
   }),
   z.strictObject({ type: z.literal("shown"), cardId: z.string().min(1).max(128) }),
   z.strictObject({
@@ -190,7 +223,19 @@ export function spawnFileCardHostProcess(executablePath: string): FileCardHostPr
     }
     if (buffer.length > 64 * 1024) buffer = "";
   });
-  child.stderr.resume();
+  let stderrBuf = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderrBuf += chunk;
+    let nl = stderrBuf.indexOf("\n");
+    while (nl >= 0) {
+      const line = stderrBuf.slice(0, nl).trim();
+      stderrBuf = stderrBuf.slice(nl + 1);
+      if (line.startsWith("[windowCorner]")) log.info("[file-card-host]", line);
+      nl = stderrBuf.indexOf("\n");
+    }
+    if (stderrBuf.length > 4096) stderrBuf = "";
+  });
   child.stdin.on("error", () => undefined);
   child.on("error", () => undefined);
   return {
@@ -245,8 +290,17 @@ export class FileCardHostBridge {
     return this.#process !== undefined;
   }
 
-  show(card: Omit<FileCardShow, "type">, options?: { deadlineMonoMs?: number }) {
+  prewarm() {
+    void this.#ensure();
+  }
+
+  show(card: FileCardShowInput, options?: { deadlineMonoMs?: number }) {
     this.#send({ type: "show", ...card }, options?.deadlineMonoMs);
+  }
+
+  updateThumbnail(cardId: string, thumbnailPngBase64: string) {
+    if (!this.#process) return;
+    this.#send({ type: "updateThumbnail", cardId, thumbnailPngBase64 });
   }
 
   updateMode(cardId: string, primaryActionLabel: string, notice: string) {
@@ -259,7 +313,11 @@ export class FileCardHostBridge {
     });
   }
 
-  reposition(cardId: string, anchorRect: FileCardRect, placement?: FileCardPlacement) {
+  reposition(
+    cardId: string,
+    anchorRect: FileCardRect,
+    placement?: FileCardAnchoredPlacement
+  ) {
     if (!this.#process) return;
     this.#send({
       type: "reposition",
@@ -309,6 +367,10 @@ export class FileCardHostBridge {
     }
     if (this.#ready) process.write(line);
     else this.#queuedOcr.push(line);
+  }
+
+  dropPendingOcr() {
+    this.#queuedOcr = [];
   }
 
   quit() {

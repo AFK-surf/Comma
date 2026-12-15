@@ -115,7 +115,6 @@ defmodule Salix.Bindings.AgentMeeting do
   @impl true
   def summary_materials(group_id, params, ctx) do
     with :ok <- require_router(group_id, ctx),
-         :ok <- Salix.Bindings.RouterMeetingSummary.authorize(group_id, params, ctx),
          {:ok, result, _state} <- SalixMeet.RouterSummary.read(group_id, params) do
       {:ok, result}
     end
@@ -123,8 +122,7 @@ defmodule Salix.Bindings.AgentMeeting do
 
   @impl true
   def submit_summary(group_id, params, ctx) do
-    with :ok <- require_router(group_id, ctx),
-         :ok <- Salix.Bindings.RouterMeetingSummary.authorize(group_id, params, ctx) do
+    with :ok <- require_router(group_id, ctx) do
       SalixMeet.RouterSummary.submit(group_id, params)
     end
   end

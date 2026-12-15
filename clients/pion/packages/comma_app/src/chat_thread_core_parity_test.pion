@@ -123,7 +123,10 @@ test "Chat P1-006 P1-011: a long message with a Task in it wraps in a bubble at 
   debug_assert(words.h > comma_tokens::type_small.line * 3.0, "wrapped on several lines: \{ctc_r(words)}")
   // (the long one folded at 480 under Show more)
   let folded = bubbles[bubbles.length() - 1]
-  debug_assert((folded.w - chat_user_bubble_max_width).abs() <= 1.0, "500 wide: \{ctc_r(folded)}")
+  // (wrapped words hug their widest line (Invar `1798431`, SwiftUI's Text): the bubble is its words' widest line and
+  // its padding, at most 500)
+  let essay_words = match ctc_words(t, "The quarterly review covers") { Some(d) => d; None => { debug_assert(false, "the essay's words drawn"); return } }
+  debug_assert(folded.w <= chat_user_bubble_max_width + 0.5 && (folded.w - (essay_words.w + user_bubble_pad_x * 2.0)).abs() <= 2.0, "at most 500, hugging its words: \{ctc_r(folded)} words \{ctc_r(essay_words)}")
   debug_assert((folded.h - 480.0).abs() <= 1.0, "folded at 480: \{ctc_r(folded)}")
   let more = t.get(view::Role::Button, label=msg("chat_message_expand"))
   debug_assert(more.rect.1 + more.rect.3 <= folded.y + folded.h + 0.5 && more.rect.1 >= folded.y + folded.h - 40.0, "Show more over its foot: \{more.rect.1}")

@@ -79,11 +79,6 @@
     box-shadow var(--motion-duration-state-change) ease;
 }
 
-.comma-custom-theme-studio [data-slot="studio-press"]:active,
-.comma-custom-theme-studio-panel [data-slot="studio-press"]:active {
-  transform: scale(var(--motion-scale-tactile-pressed));
-}
-
 .comma-custom-theme-studio__stage {
   display: flex;
   flex-direction: column;
@@ -252,10 +247,6 @@
     0 0 0 3.5px var(--color-border-brand);
 }
 
-.comma-custom-theme-studio__swatch:active .comma-custom-theme-studio__swatch-chip {
-  transform: scale(var(--motion-scale-tactile-pressed));
-}
-
 .comma-custom-theme-studio__chunk {
   opacity: 1;
   transform: none;
@@ -295,12 +286,6 @@
     filter: none;
     transform: none;
     transition: opacity 200ms ease;
-  }
-
-  .comma-custom-theme-studio [data-slot="studio-press"]:active,
-  .comma-custom-theme-studio-panel [data-slot="studio-press"]:active,
-  .comma-custom-theme-studio__swatch:active .comma-custom-theme-studio__swatch-chip {
-    transform: none;
   }
 
   .comma-custom-theme-studio__channel-fill,

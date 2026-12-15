@@ -404,19 +404,8 @@ defmodule SalixMeet.SlackProvider do
 
     with {:ok, requested_url} <- requested_meet_url(params, ignored) do
       cond do
-        requested_url != "" and requested_url in current_urls ->
-          {:ok, router_request(requested_url, [text], "message")}
-
         requested_url != "" ->
-          case resolve_thread_request(connect, channel_id(event), thread_ts(event)) do
-            {:ok, request} ->
-              if trim(request["meet_url"]) == requested_url,
-                do: {:ok, Map.put(request, "source", "thread")},
-                else: {:error, :meet_url_not_in_current_source}
-
-            {:error, _reason} ->
-              {:error, :meet_url_not_in_current_source}
-          end
+          {:ok, router_request(requested_url, [text], "message")}
 
         length(current_urls) > 1 ->
           {:error, :ambiguous_meet_urls}

@@ -408,3 +408,85 @@ test "page: while this account's state is not read yet, what the page offers is 
   compute_dismissed()
   set_compute_port(None)
 }
+
+test "page: Recover with nothing bound looks for this Mac's earlier connections; the one chosen goes, and the page returns" {
+  set_locale(comma_i18n::Locale::En)
+  let asked : Array[ComputeAction] = []
+  let did : Array[String] = []
+  let page : signals::Signal[Option[ComputeRecoveryPage]] = signals::signal(None)
+  let pick = signals::signal("")
+  set_compute_recovery_port(Some(ComputeRecoveryPort::{
+    page, pick, pending: signals::signal(false), error: signals::signal(""),
+    discover: fn(ws, c) { did.push("discover " + ws + c) }, recover: fn(k, c) { did.push("recover " + k + " " + c) },
+    forget: fn() { did.push("forget"); page.set(None); pick.set("") },
+  }))
+  let t = panel(port(Some(node("action_required", action="recover", bound="")), Some(host()), asked))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_recovery_title"))
+  t.run_for(300.0)
+  debug_assert(did == ["discover ws-1"] && asked.length() == 0 && shows(t, msg("compute_recovery_explanation")), "looked for; nothing asked of the node")
+  let rows = [ComputeRecoveryCandidate::{ key: "k1", label: "33334444", workspace_id: "ws-1" }]
+  page.set(Some(ComputeRecoveryPage::{ workspace_id: "ws-1", confirmation_id: "s1", account: "lin@example.com", candidates: rows.to_imm(), next_cursor: "c2", first: true }))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_recovery_candidate", args=[("id", "33334444")])) && shows(t, msg("compute_recovery_next")), "the page's candidates and its next page")
+  t.click(view::Role::Button, label=msg("compute_recovery_select"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "lin@example.com") && shows(t, msg("compute_ui_service")), "the chosen one's facts")
+  t.click(view::Role::Button, label=msg("compute_recovery_title"))
+  debug_assert(did.length() == 2 && did[1] == "recover k1 s1", "recovered under the page's confirmation: " + did.join(" | "))
+  // (the host says it went through: recovery leaves for the overview)
+  compute_recovery_closed(true)
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("compute_recovery_explanation")) && shows(t, msg("compute_capability_title")), "back on the overview")
+  t.dispose()
+  set_compute_port(None)
+  set_compute_recovery_port(None)
+}
+
+test "page: recovery asked for one workspace is let go once the page acts on another, and never comes back with it" {
+  set_locale(comma_i18n::Locale::En)
+  let did : Array[String] = []
+  let page : signals::Signal[Option[ComputeRecoveryPage]] = signals::signal(None)
+  let pick = signals::signal("")
+  set_compute_recovery_port(Some(ComputeRecoveryPort::{
+    page, pick, pending: signals::signal(false), error: signals::signal(""),
+    discover: fn(ws, _c) { did.push("discover " + ws) }, recover: fn(_k, _c) { () },
+    forget: fn() { did.push("forget"); page.set(None); pick.set("") },
+  }))
+  let p1 = port(Some(node("action_required", action="recover", bound="")), Some(host()), [])
+  let t = panel(p1)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_recovery_title"))
+  page.set(Some(ComputeRecoveryPage::{ workspace_id: "ws-1", confirmation_id: "s1", account: "", candidates: [ComputeRecoveryCandidate::{ key: "k1", label: "1", workspace_id: "ws-1" }].to_imm(), next_cursor: "", first: true }))
+  pick.set("k1")
+  t.dispose()
+  // (WS1 to WS2: let go; back to WS1: nothing of it is there)
+  let t2 = panel({ ..p1, workspace_id: "ws-2" })
+  t2.run_for(300.0)
+  t2.dispose()
+  let t3 = panel(p1)
+  t3.run_for(300.0)
+  debug_assert(did == ["discover ws-1", "forget"] && page.get().is_none() && pick.get() == "" && !shows(t3, msg("compute_recovery_explanation")), "let go once: " + did.join(" | "))
+  t3.dispose()
+  set_compute_port(None)
+  set_compute_recovery_port(None)
+}
+
+test "page: leaving recovery lets it go: what it found or asked never comes back" {
+  set_locale(comma_i18n::Locale::En)
+  let did : Array[String] = []
+  set_compute_recovery_port(Some(ComputeRecoveryPort::{
+    page: signals::signal(None), pick: signals::signal(""), pending: signals::signal(false), error: signals::signal(""),
+    discover: fn(ws, _c) { did.push("discover " + ws) }, recover: fn(_k, _c) { () }, forget: fn() { did.push("forget") },
+  }))
+  let t = panel(port(Some(node("action_required", action="recover", bound="")), Some(host()), []))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_recovery_title"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("compute_back"))
+  t.run_for(300.0)
+  debug_assert(did == ["discover ws-1", "forget"] && !shows(t, msg("compute_recovery_explanation")), "let go: " + did.join(" | "))
+  t.dispose()
+  set_compute_port(None)
+  set_compute_recovery_port(None)
+}

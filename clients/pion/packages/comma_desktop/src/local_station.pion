@@ -5,6 +5,7 @@
 // Zero daemon business logic lives here: this module only launches/supervises the bundled `comma-station`
 // binary and speaks authenticated HTTP/1.1 over its local Unix Domain Socket / Windows Named Pipe.
 
+import "base64"
 import "comma_app_state"
 import "comma_protocol"
 import "comma_tls"
@@ -740,6 +741,38 @@ pub fn LocalStationAdmin::request(
   body~ : Option[String] = None,
   timeout_ms~ : Int = 0,
 ) -> Result[json::Json, String] {
+  let (status, body_text) = self.request_raw(method, path, body~, timeout_ms~)?
+  if status == 409 {
+    return Err(LOCAL_STATION_CONFLICT)
+  }
+  if status < 200 || status >= 300 {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  if body_text.trim(" \t\r\n").to_string() == "" {
+    return Ok(comma_protocol::jobj([]))
+  }
+  match json::parse(body_text) {
+    Ok(v) => Ok(v)
+    Err(_) => Err(LOCAL_STATION_UNAVAILABLE)
+  }
+}
+
+///|
+/// One request's status and body, whatever the status (`#request`): `headers` sent beside the token, and `gate` asked
+/// once the token and address are read, right before the connection is made (`canSend` and the deadline): its Err
+/// is the answer and nothing is sent. Err(LOCAL_STATION_UNAVAILABLE) when the station does not answer in time.
+pub fn LocalStationAdmin::request_raw(
+  self : LocalStationAdmin,
+  method : String,
+  path : String,
+  body~ : Option[String] = None,
+  timeout_ms~ : Int = 0,
+  headers~ : Array[(String, String)] = [],
+  gate~ : () -> Result[Unit, String] = fn() { Ok(()) },
+) -> Result[(Int, String), String] {
+  // (one deadline from the call on: reading the token and address within it)
+  let effective_timeout = if timeout_ms > 0 { timeout_ms } else { self.timeout_ms }
+  let deadline = ls_clock_now_ms() + effective_timeout.to_int64()
   let token_path = self.data_dir + "/local-admin.token"
   let addr_path = self.data_dir + "/run/local-admin.address"
   let token = match ls_fs_read_text(token_path) {
@@ -753,11 +786,22 @@ pub fn LocalStationAdmin::request(
   if token == "" || addr == "" {
     return Err(LOCAL_STATION_UNAVAILABLE)
   }
-  let effective_timeout = if timeout_ms > 0 { timeout_ms } else { self.timeout_ms }
-  let deadline = ls_clock_now_ms() + effective_timeout.to_int64()
-  let conn = match comma_tls::local_ipc_connect(addr, effective_timeout) {
+  let rem_c = (deadline - ls_clock_now_ms()).to_int()
+  if rem_c <= 0 {
+    return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  gate()?
+  let conn = match comma_tls::local_ipc_connect(addr, rem_c) {
     Ok(c) => c
     Err(_) => return Err(LOCAL_STATION_UNAVAILABLE)
+  }
+  // (asked again once connected, right before a byte is written)
+  match gate() {
+    Ok(_) => ()
+    Err(e) => {
+      conn.close()
+      return Err(e)
+    }
   }
   let payload = body.unwrap_or("")
   let payload_bytes = payload.to_bytes()
@@ -767,6 +811,9 @@ pub fn LocalStationAdmin::request(
   req.write_string("Authorization: Bearer " + token + "\r\n")
   req.write_string("Accept: application/json\r\n")
   req.write_string("Connection: close\r\n")
+  for h in headers {
+    req.write_string(h.0 + ": " + h.1 + "\r\n")
+  }
   if body.is_some() {
     req.write_string("Content-Type: application/json\r\n")
     req.write_string("Content-Length: " + payload_bytes.length().to_string() + "\r\n")
@@ -835,12 +882,6 @@ pub fn LocalStationAdmin::request(
   }
   let hdrs = bytes_slice_to_string(raw, 0, header_end)
   let status = parse_http_status(hdrs)
-  if status == 409 {
-    return Err(LOCAL_STATION_CONFLICT)
-  }
-  if status < 200 || status >= 300 {
-    return Err(LOCAL_STATION_UNAVAILABLE)
-  }
   let body_start = header_end + 4
   let body_end = match content_len {
     Some(cl) if body_start + cl <= raw.length() => body_start + cl
@@ -858,13 +899,7 @@ pub fn LocalStationAdmin::request(
   } else {
     body_raw
   }
-  if body_text.trim(" \t\r\n").to_string() == "" {
-    return Ok(comma_protocol::jobj([]))
-  }
-  match json::parse(body_text) {
-    Ok(v) => Ok(v)
-    Err(_) => Err(LOCAL_STATION_UNAVAILABLE)
-  }
+  Ok((status, body_text))
 }
 
 fn decode_local_endpoint(v : json::Json) -> Option[LocalEndpoint] {
@@ -1171,7 +1206,215 @@ fn windows_absolute(p : String) -> Bool {
   letter && p.code_unit_at(1) == 0x3A && (p.code_unit_at(2) == 0x5C || p.code_unit_at(2) == 0x2F)
 }
 
+extern "C" fn comma_proactivity_stat(path : Ptr, out_dev : Ptr, out_ino : Ptr, out_mtime_ms : Ptr, out_size : Ptr) -> Int
+extern "C" fn comma_proactivity_watch_start(dl_dir : Ptr, ss_dir : Ptr) -> Int
+extern "C" fn comma_proactivity_watch_stop() -> Unit
+extern "C" fn comma_proactivity_watch_has_events() -> Int
+extern "C" fn comma_proactivity_watch_drain(out_len : Ptr) -> Ptr
+extern "C" fn comma_proactivity_watch_wait() -> Int
+extern "C" fn comma_proactivity_watch_shutdown() -> Unit
+extern "C" fn comma_proactivity_thumbnail_png(path : Ptr, max_px : Int, out_len : Ptr) -> Ptr
+
+pub fn ls_proactivity_stat(path : String) -> Option[HotFileStat] {
+  if path == "" { return None }
+  let buf = ptr_alloc(32L)
+  let ok = comma_proactivity_stat(path.as_cstr(), buf, ptr_offset(buf, 8L), ptr_offset(buf, 16L), ptr_offset(buf, 24L))
+  let _ = path.length()
+  let res = if ok == 1 { Some(HotFileStat::{ inode_key: ptr_read_i64(buf, 0L).to_string() + ":" + ptr_read_i64(buf, 8L).to_string(), mtime_ms: ptr_read_i64(buf, 16L), size_bytes: ptr_read_i64(buf, 24L) }) } else { None }
+  ptr_free(buf); res
+}
+extern "C" fn comma_proactivity_doc_lstat(path : Ptr, out : Ptr) -> Int
+extern "C" fn comma_proactivity_realpath(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_proactivity_doc_read(path : Ptr, size : Int64, out : Ptr, out_len : Ptr) -> Ptr
+
+fn ls_doc_stat(b : Ptr) -> LocalDocStat {
+  let kind = ptr_read_i64(b, 0L)
+  LocalDocStat::{ is_file: kind == 1L, is_dir: kind == 2L, nlink: ptr_read_i64(b, 8L), blocks: ptr_read_i64(b, 16L), size: ptr_read_i64(b, 24L), mtime_ms: ptr_read_i64(b, 32L), dev: ptr_read_i64(b, 40L), ino: ptr_read_i64(b, 48L), ctime_ns: ptr_read_i64(b, 56L) }
+}
+///| A path made real (`realpath(3)`), none where it cannot be.
+pub fn ls_realpath(path : String) -> Option[String] {
+  if path == "" { return None }
+  let lb = ptr_alloc(8L); let p = comma_proactivity_realpath(path.as_cstr(), lb); let _ = path.length(); let n = ptr_read_i64(lb, 0L); ptr_free(lb)
+  if ptr_is_null(p) { return None }
+  let res = if n > 0L { Some(bytes_from_ptr(p, n.to_int()).to_string()) } else { None }
+  comma_browser_free(p); res
+}
+///| The file system as Lane R's document read asks it (`LocalDocFsPort`), run on the proactivity fs worker only.
+pub fn ls_local_doc_fs_port() -> LocalDocFsPort {
+  LocalDocFsPort::{
+    realpath: ls_realpath,
+    lstat: fn(path : String) {
+      let b = ptr_alloc(64L); let ok = comma_proactivity_doc_lstat(path.as_cstr(), b) == 1; let _ = path.length()
+      let res = if ok { Some(ls_doc_stat(b)) } else { None }
+      ptr_free(b); res
+    },
+    read_utf8_no_follow: fn(path : String, size : Int64) {
+      let b = ptr_alloc(64L); let lb = ptr_alloc(8L); ptr_write_i64(lb, 0L, 0L)
+      let p = comma_proactivity_doc_read(path.as_cstr(), size, b, lb); let _ = path.length(); let n = ptr_read_i64(lb, 0L)
+      let res = if ptr_is_null(p) { None } else { Some((ls_doc_stat(b), if n > 0L { bytes_from_ptr(p, n.to_int()).to_string() } else { "" })) }
+      if !ptr_is_null(p) { comma_browser_free(p) }
+      ptr_free(b); ptr_free(lb); res
+    },
+  }
+}
+pub fn ls_proactivity_watch_start(dl_dir : String, ss_dir : String) -> Bool { let ok = comma_proactivity_watch_start(dl_dir.as_cstr(), ss_dir.as_cstr()) == 1; let _ = dl_dir.length(); let _ = ss_dir.length(); ok }
+pub fn ls_proactivity_watch_stop() -> Unit { comma_proactivity_watch_stop() }
+pub fn ls_proactivity_watch_has_events() -> Bool { comma_proactivity_watch_has_events() != 0 }
+pub fn ls_proactivity_watch_wait() -> Bool { comma_proactivity_watch_wait() != 0 }
+pub fn ls_proactivity_watch_shutdown() -> Unit { comma_proactivity_watch_shutdown() }
+pub fn ls_proactivity_watch_drain() -> Array[(String, String)] {
+  let lb = ptr_alloc(8L); ptr_write_i64(lb, 0L, 0L); let p = comma_proactivity_watch_drain(lb); let n = ptr_read_i64(lb, 0L); ptr_free(lb)
+  let out : Array[(String, String)] = []
+  if ptr_is_null(p) { return out }
+  if n <= 0L { comma_browser_free(p); return out }
+  let raw = bytes_from_ptr(p, n.to_int()).to_string(); comma_browser_free(p)
+  for line in raw.split("\n") { if line.length() >= 3 && line.code_unit_at(1) == 9 { out.push((line.slice(0, 1).to_string(), line.slice(2, line.length()).to_string())) } }
+  out
+}
+pub fn ls_proactivity_thumbnail_png(path : String, _timeout_ms : Int64) -> Option[String] {
+  if path == "" { return None }
+  let lb = ptr_alloc(8L); ptr_write_i64(lb, 0L, 0L); let p = comma_proactivity_thumbnail_png(path.as_cstr(), 144, lb)
+  let _ = path.length(); let n = ptr_read_i64(lb, 0L); ptr_free(lb)
+  if ptr_is_null(p) { return None }
+  let res = if n > 0L { Some(base64::encode(bytes_from_ptr(p, n.to_int()))) } else { None }
+  comma_browser_free(p); res
+}
+
 ///| The person's home on this computer (`pick_user_home`).
 pub fn user_home(w : World) -> String {
   pick_user_home(desktop_os(), env_get(w, "HOME").unwrap_or(""), system_user_home)
+}
+
+// --- REQ-GOV-05's local half: the station's proactive-cli calls (`proactiveLocalCli()`) -----------------------------
+// Each is one `request_raw` with `x-comma-open-runtimes: 1`; every answer, a refusal too, carries the scope's whole state.
+
+fn local_cli_who_pairs(who : LocalCliWho) -> Array[(String, json::Json)] {
+  [("user_id", comma_protocol::jstr(who.user_id)), ("workspace_id", comma_protocol::jstr(who.workspace_id)), ("device_id", comma_protocol::jstr(who.device_id))]
+}
+
+// (`query({ ...who })`)
+fn local_cli_query(who : LocalCliWho) -> String {
+  "user_id=" + ipc_url_encode_segment(who.user_id) + "&workspace_id=" + ipc_url_encode_segment(who.workspace_id) +
+  "&device_id=" + ipc_url_encode_segment(who.device_id)
+}
+
+///|
+/// `(method, path, body)` of each call (`state`, `setPreference`, `setChoice`, `clearChoice`, `recordConfirmation`).
+pub fn local_cli_state_call(who : LocalCliWho) -> (String, String, Option[String]) {
+  ("GET", "/local/proactive-cli/preferences?" + local_cli_query(who), None)
+}
+
+pub fn local_cli_set_preference_call(i : LocalCliSetPrefInput) -> (String, String, Option[String]) {
+  let pairs = local_cli_who_pairs(i.who)
+  pairs.push(("runtime", comma_protocol::jstr(i.runtime)))
+  pairs.push(("enabled", json::Json::Bool(i.enabled)))
+  if i.enabled && i.revision is Some(r) {
+    pairs.push(("revision", json::Json::Int(r.to_int64())))
+  }
+  ("PUT", "/local/proactive-cli/preferences", Some(comma_protocol::encode(comma_protocol::jobj(pairs))))
+}
+
+pub fn local_cli_set_choice_call(i : LocalCliSetChoiceInput) -> (String, String, Option[String]) {
+  let pairs = local_cli_who_pairs(i.who)
+  pairs.push(("runtime", comma_protocol::jstr(i.runtime)))
+  pairs.push(("target_dir", comma_protocol::jstr(i.target_dir)))
+  pairs.push(("revision", json::Json::Int(i.revision.to_int64())))
+  ("PUT", "/local/proactive-cli/choice", Some(comma_protocol::encode(comma_protocol::jobj(pairs))))
+}
+
+pub fn local_cli_clear_choice_call(who : LocalCliWho) -> (String, String, Option[String]) {
+  ("DELETE", "/local/proactive-cli/choice?" + local_cli_query(who), None)
+}
+
+pub fn local_cli_confirmation_call(i : LocalCliConfirmationInput) -> (String, String, Option[String]) {
+  let binding = local_cli_who_pairs(i.who)
+  binding.push(("runtime", comma_protocol::jstr(i.runtime)))
+  binding.push(("target_dir", comma_protocol::jstr(i.target_dir)))
+  let pairs : Array[(String, json::Json)] = [
+    ("action_generation", comma_protocol::jstr(i.action_generation)),
+    ("expires_at_ms", json::Json::Int(i.expires_at_ms)),
+    ("binding", comma_protocol::jobj(binding)),
+  ]
+  if i.remembered {
+    pairs.push(("remembered", json::Json::Bool(true)))
+  }
+  ("POST", "/local/proactive-cli/confirmations", Some(comma_protocol::encode(comma_protocol::jobj(pairs))))
+}
+
+fn local_cli_runtime_ok(r : String) -> Bool {
+  if r.length() < 1 || r.length() > 64 { return false }
+  let bytes = r.to_bytes()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    if !((b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2D) { return false }
+  }
+  true
+}
+
+fn local_cli_count(v : Option[json::Json]) -> Option[Int64] {
+  match v {
+    Some(json::Json::Int(n)) if n >= 0L => Some(n)
+    _ => None
+  }
+}
+
+fn local_cli_preference_of(v : json::Json) -> Option[LocalCliPreference] {
+  let runtime = match v.get("runtime") { Some(json::Json::Str(r)) if local_cli_runtime_ok(r) => r; _ => return None }
+  let enabled = match v.get("enabled") { Some(json::Json::Bool(b)) => b; _ => return None }
+  // (`available` and `account_source`: a station from before says neither)
+  let available = match v.get("available") { None => true; Some(json::Json::Bool(b)) => b; _ => return None }
+  let account_source = match v.get("account_source") {
+    None => None
+    Some(json::Json::Null) => None
+    Some(json::Json::Str(a)) if a == "workspace" => Some(LocalCliAccountSource::Workspace)
+    Some(json::Json::Str(a)) if a == "local_cli" => Some(LocalCliAccountSource::LocalCli)
+    Some(json::Json::Str(a)) if a == "local_model" => Some(LocalCliAccountSource::LocalModel)
+    Some(json::Json::Str(a)) if a == "mixed" => Some(LocalCliAccountSource::Mixed)
+    _ => return None
+  }
+  let updated_at_ms = match local_cli_count(v.get("updated_at_ms")) { Some(n) => n; None => return None }
+  Some(LocalCliPreference::{ runtime, enabled, available, account_source, updated_at_ms })
+}
+
+///|
+/// The scope's state as `localCliStateAnswer` reads it: None unless it is whole (at most 16 preferences).
+pub fn local_cli_state_of(v : json::Json) -> Option[LocalCliStationState] {
+  let prefs = match v.get("preferences") { Some(json::Json::Array(a)) if a.length() <= 16 => a; _ => return None }
+  let preferences : Array[LocalCliPreference] = []
+  for p in prefs {
+    match local_cli_preference_of(p) { Some(x) => preferences.push(x); None => return None }
+  }
+  let choice = match v.get("choice") {
+    Some(json::Json::Null) => None
+    Some(c) =>
+      match (c.get("runtime"), c.get("target_dir")) {
+        (Some(json::Json::Str(r)), Some(json::Json::Str(d))) if local_cli_runtime_ok(r) && d.length() >= 1 && d.length() <= 4096 =>
+          Some(LocalCliChoice::{ runtime: r, target_dir: d })
+        _ => return None
+      }
+    None => return None
+  }
+  let revision = match local_cli_count(v.get("revision")) { Some(n) => n; None => return None }
+  Some(LocalCliStationState::{ preferences, choice, revision: revision.to_int() })
+}
+
+///|
+/// A call's answer (`answer`): 200 with the state, else the station's `error` (at most 64 characters) with the state
+/// when it carries one; `station_unavailable` when it did not answer or said nothing readable, `aborted` when not sent.
+pub fn local_cli_answer(raw : Result[(Int, String), String]) -> Result[LocalCliStationState, LocalCliStationError] {
+  let unavailable = LocalCliStationError::{ code: "station_unavailable", state: None }
+  let (status, body) = match raw {
+    Ok(r) => r
+    Err(code) => return Err(if code == "aborted" { LocalCliStationError::{ code, state: None } } else { unavailable })
+  }
+  let v = match json::parse(body) { Ok(v) => v; Err(_) => return Err(unavailable) }
+  let state = match v.get("state") { Some(s) => local_cli_state_of(s); None => None }
+  if status != 200 {
+    let code = match v.get("error") {
+      Some(json::Json::Str(e)) => if e.length() > 64 { e.slice(0, 64).to_string() } else { e }
+      _ => "station_unavailable"
+    }
+    return Err(LocalCliStationError::{ code, state })
+  }
+  match state { Some(st) => Ok(st); None => Err(unavailable) }
 }

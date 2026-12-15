@@ -522,61 +522,37 @@ defmodule SalixIM.ConversationsTest do
     assert recovered["metadata"]["desktop_meeting"]["phase"] == "dismissed"
   end
 
-  test "generic create cannot persist product-owned meeting activation refs", %{
+  test "generic create cannot persist product-owned source refs", %{
     group_id: group_id
   } do
-    connect_id = "conn_create_authz"
-    signing_key = "conversation-create-authorization-key"
-
-    assert {:ok, activation_ref} =
-             SalixIM.Provider.Feishu.MeetingActivationRef.encode(
-               SalixIM.Provider.Feishu.MeetingActivationAuthorization.ref_scope(
-                 group_id,
-                 connect_id
-               ),
-               signing_key,
-               %{
-                 "meeting_id" => "meeting-create-authz",
-                 "expires_at" => SystemsClock.system_time(:second) + 3_600,
-                 "target" => %{
-                   "message_id" => "om_create_authz",
-                   "chat_id" => "oc_create_authz",
-                   "chat_type" => "group",
-                   "thread_id" => "omt_create_authz",
-                   "reply_in_thread" => true
-                 },
-                 "allowed_mentions" => []
-               }
-             )
-
-    protected_refs = [%{"connect_id" => connect_id, "ref" => activation_ref}]
+    protected_ref = "task-protected-authz"
 
     case SalixIM.ConversationInput.create_group_conversation(group_id, %{
            "title" => "Reject protected source refs",
-           "source_refs" => %{"meeting_activation_refs" => protected_refs}
+           "source_refs" => %{"parent_task_id" => protected_ref}
          }) do
-      {:error, {:bad_request, "meeting_activation_refs are product-owned"}} ->
+      {:error, {:bad_request, "parent_task_id are product-owned"}} ->
         :ok
 
       {:ok, %{"conversation_id" => conversation_id}} ->
         assert {:ok, persisted} =
                  Conversations.get_group_conversation(group_id, conversation_id)
 
-        assert persisted["source_refs"]["meeting_activation_refs"] == protected_refs
+        assert persisted["source_refs"]["parent_task_id"] == protected_ref
 
-        flunk("generic conversation create persisted product-owned meeting_activation_refs")
+        flunk("generic conversation create persisted product-owned parent_task_id")
 
       other ->
         flunk("generic conversation create returned unexpected result: #{inspect(other)}")
     end
 
-    assert {:error, {:bad_request, "meeting_activation_refs are product-owned"}} =
+    assert {:error, {:bad_request, "parent_task_id are product-owned"}} =
              SalixIM.ConversationInput.create_group_conversation_with_id(
                group_id,
                Ids.new_conversation_id(),
                %{
                  "title" => "Reject protected source refs with id",
-                 "source_refs" => %{"meeting_activation_refs" => protected_refs}
+                 "source_refs" => %{"parent_task_id" => protected_ref}
                }
              )
   end
@@ -2152,7 +2128,6 @@ defmodule SalixIM.ConversationsTest do
     worker_id: worker_id
   } do
     owner_user_id = "owner-user-1"
-    trusted_activation_refs = [%{"ref" => "trusted-task-activation"}]
 
     assert {:ok, %{"conversation_id" => parent_conversation_id}} =
              SalixIM.ConversationInput.create_group_conversation(group_id, %{
@@ -2169,8 +2144,7 @@ defmodule SalixIM.ConversationsTest do
                %{
                  "content" => "check creator metadata",
                  "source_refs" => %{
-                   "parent_conversation_id" => parent_conversation_id,
-                   "meeting_activation_refs" => trusted_activation_refs
+                   "parent_conversation_id" => parent_conversation_id
                  }
                }
              )
@@ -2186,7 +2160,6 @@ defmodule SalixIM.ConversationsTest do
     assert conversation["owner_user_id"] == owner_user_id
     refute Map.has_key?(conversation, "created_by_user_id")
     assert conversation["source_refs"]["parent_conversation_id"] == parent_conversation_id
-    assert conversation["source_refs"]["meeting_activation_refs"] == trusted_activation_refs
 
     assert {:ok, %{"participants" => participants}} =
              Conversations.list_group_conversation_participants(group_id, conversation_id)

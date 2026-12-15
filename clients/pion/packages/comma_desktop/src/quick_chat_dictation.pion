@@ -248,7 +248,7 @@ pub enum QcWsCmd {
 /// Command sent to the Quick Chat microphone worker thread (`qc_dict_step`).
 pub enum QcDictCmd {
   // (session_id, capture_gen, device_name, scripted_frames, ctl_atomic, has_audio_atomic, ticket_queue, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr)
-  // ctl (single-writer UI): 0 = running, 2 = finish (flush final & release mic), 3 = cancel/abort immediately
+  // ctl (single-writer UI): 0 = running, 1 = seal live CUA words after text quiet, 2 = finish (flush final & release mic), 3 = cancel/abort immediately
   // has_audio (single-writer mic worker): 0 = no PCM buffered yet, 1 = PCM buffered in `pcm_q`
   Start(
     Int,
@@ -287,6 +287,19 @@ pub enum QcDictEv {
   MicUnavailable(Int, Int)
   MicReleased(Int, Int)
   Stopped(Int, Int)
+  // Speech began (true) or paused (false): Quick Control Computer's own `comma_bridge::SpeechPause` (`qc_hear_pauses`).
+  Speech(Int, Int, Bool)
+}
+
+///|
+/// One buffer's loudness (`rms` linear, `smooth` the level's 0…1 smoothing) to the two pause detectors, each with its own
+/// state, in their own units: Quick Control Computer's on the raw RMS (its speech's edge: 1 began, -1 paused, 0 none),
+/// and in clip mode (`clips`) Quick Chat's clips' on the smoothed level (true: cut a clip here).
+pub fn qc_hear_pauses(cua : comma_bridge::SpeechPause, clip : comma_protocol::SpeechPause, rms : Double, smooth : Double, seconds : Double, clips : Bool) -> (Int, Bool) {
+  let spoke = cua.speaking()
+  let edge = if cua.hear(rms, seconds) { -1 } else if !spoke && cua.speaking() { 1 } else { 0 }
+  let cut = clips && clip.hear(if smooth <= 0.001 { -60.0 } else { -60.0 + smooth * 60.0 }, seconds)
+  (edge, cut)
 }
 
 fn qc_bytes_to_imm(b : Bytes) -> ImmArray[Byte] {
@@ -645,8 +658,13 @@ fn qc_run_dictation(
   // Chunked O(1) PCM queue holding `[0 .. total_pcm_bytes]` during live mode (NEVER evicts byte 0 in live mode!).
   // Reaching `QC_LIVE_FALLBACK_MAX_BYTES` proactively switches to clips BEFORE discarding a single byte of PCM.
   let pcm_q = QcPcmQueue::new()
+  let cua = sid >= quick_cua_sid_base
+  // The first utterance goes live. Once sealed, keep its own audio only until the socket
+  // finishes or needs a retry as clip zero. Later utterances have their own clips from byte one.
+  let mut sealed : Option[Bytes] = None
   let mut clip_seq = 0
   let pause = comma_protocol::SpeechPause::new()
+  let cua_pause = comma_bridge::SpeechPause::new()
   let mut smooth_level = 0.0
   let mut since_level_ms = 0.0
   let mut fed = 0
@@ -728,6 +746,17 @@ fn qc_run_dictation(
       switch_to_clips()
     }
 
+    match sealed {
+      Some(pcm) if ws_dead.load() != 0 => {
+        sealed = None
+        match comma_protocol::m4a_of_pcm16(pcm, WAV_TARGET_RATE, 1) {
+          Some(m4a) => emit(QcDictEv::ClipReady(sid, gen, 0, qc_bytes_to_imm(m4a), false))
+          None => ()
+        }
+      }
+      Some(_) if ws_done.load() != 0 => sealed = None
+      _ => ()
+    }
     // Read audio frames from OS microphone or scripted test tone.
     let frames : Array[Double] = if scripted > 0 {
       if fed >= scripted {
@@ -759,7 +788,7 @@ fn qc_run_dictation(
     }
 
     let now_us = clock_monotonic_us()
-    let dt_s = if now_us > last_us { (now_us - last_us).to_double() / 1000000.0 } else { 0.02 }
+    let dt_s = if cua { frames.length().to_double() / (cur_rate * cur_channels).to_double() } else if now_us > last_us { (now_us - last_us).to_double() / 1000000.0 } else { 0.02 }
     last_us = now_us
 
     if frames.length() > 0 {
@@ -782,7 +811,15 @@ fn qc_run_dictation(
           None => ()
         }
       }
-
+      let (edge, cut) = qc_hear_pauses(cua_pause, pause, raw_lvl, smooth_level, dt_s, mode == 2 && added > 0)
+      // LiveDictation.speechRunUp: keep only half a second before speech in
+      // the clip fallback. Silence alone never becomes a transcription.
+      if cua && edge == 0 && !cua_pause.speaking() && pcm_q.len() > WAV_TARGET_RATE {
+        let _ = pcm_q.take_prefix(pcm_q.len() - WAV_TARGET_RATE)
+      }
+      if cua && edge < 0 && mode == 0 {
+        switch_to_clips()
+      }
       if mode == 0 || mode == 1 {
         for b in frame_pcm {
           pcm_ws_acc.push(b)
@@ -812,15 +849,33 @@ fn qc_run_dictation(
         }
         // NEVER evict unsealed live audio: if the 60s chunked buffer reaches capacity in live mode,
         // proactively hand off 100% of `[0..total_pcm_bytes]` to clips BEFORE discarding a single byte!
-        if mode != 2 && qc_live_should_handoff(pcm_q.len()) {
+        if mode != 2 && (qc_live_should_handoff(pcm_q.len()) || (cua && pcm_q.len() >= QC_CLIP_MAX_BYTES)) {
           switch_to_clips()
         }
       } else if mode == 2 && added > 0 {
-        let db = if smooth_level <= 0.001 { -60.0 } else { -60.0 + smooth_level * 60.0 }
-        let paused = pause.hear(db, dt_s)
-        if (paused && pcm_q.len() >= QC_CLIP_MIN_BYTES) || pcm_q.len() >= QC_CLIP_MAX_BYTES {
+        if (!cua && cut && pcm_q.len() >= QC_CLIP_MIN_BYTES) || pcm_q.len() >= QC_CLIP_MAX_BYTES {
           emit_clip(false)
         }
+      }
+      if cua && (edge < 0 || (mode == 1 && c == 1)) {
+        if mode == 1 {
+          // Seal the live stream before capturing another syllable. The WS worker drains
+          // finals independently while this microphone keeps recording the next utterance.
+          if pcm_ws_acc.length() > 0 {
+            let tail = qc_bytes_to_imm(qc_arr_to_bytes(pcm_ws_acc))
+            pcm_ws_acc.clear()
+            let _ = ws_queued_bytes.fetch_add(tail.length())
+            ws_out_q.emit(QcWsOut::Chunk(tail))
+          }
+          sealed = Some(pcm_q.take_prefix(pcm_q.len()))
+          ws_out_q.emit(QcWsOut::Finish)
+          mode = 2
+        } else {
+          emit_clip(false)
+        }
+      }
+      if cua && edge != 0 {
+        emit(QcDictEv::Speech(sid, gen, edge > 0))
       }
     }
   }
@@ -926,6 +981,13 @@ pub struct QuickChatDictation {
   api_base : String
   scripted : Int
   mut on_new_words : () -> Unit
+  // Who else listens with it (Quick Control Computer): what it says of a session that one claims goes there alone.
+  mut divert : (comma_app_state::QuickChatAct) -> Bool
+  // Where the speech's edges go (session, began), and the session whose words or their finality changed, for who
+  // listens with it.
+  mut on_speech : (Int, Bool) -> Unit
+  mut on_heard : (Int) -> Unit
+  mut cua_live_done : Bool
   pub mut active_sid : Int
   pub mut active_gen : Int
   pub mut finishing_sid : Int
@@ -994,6 +1056,10 @@ pub fn QuickChatDictation::new(
     api_base,
     scripted,
     on_new_words: fn() { () },
+    divert: fn(_a : comma_app_state::QuickChatAct) { false },
+    on_speech: fn(_sid : Int, _began : Bool) { () },
+    on_heard: fn(_sid : Int) { () },
+    cua_live_done: false,
     active_sid: 0,
     active_gen: 0,
     finishing_sid: 0,
@@ -1036,6 +1102,80 @@ pub fn QuickChatDictation::new(
     mic_releases: 0,
     last_finish_timed_out: false,
   }
+}
+
+///|
+/// Lets another overlay listen with this dictation: what it says of a session `divert` claims goes there, not to Quick
+/// Chat.
+pub fn QuickChatDictation::set_divert(self : QuickChatDictation, f : (comma_app_state::QuickChatAct) -> Bool) -> Unit {
+  self.divert = f
+}
+
+fn QuickChatDictation::tell(self : QuickChatDictation, a : comma_app_state::QuickChatAct) -> Unit {
+  if !(self.divert)(a) {
+    self.bridge.act(comma_app_state::AppAction::QuickChat(a))
+  }
+}
+
+///|
+/// Where the speech's edges of a session go (session, began).
+pub fn QuickChatDictation::set_on_speech(self : QuickChatDictation, f : (Int, Bool) -> Unit) -> Unit {
+  self.on_speech = f
+}
+
+///|
+/// Where the session whose words or their finality changed goes, for who listens with it.
+pub fn QuickChatDictation::set_on_heard(self : QuickChatDictation, f : (Int) -> Unit) -> Unit {
+  self.on_heard = f
+}
+
+///|
+/// The live utterance and subsequent clips in order, each with its key, words and finality.
+pub fn QuickChatDictation::pieces(self : QuickChatDictation, sid : Int) -> Array[(Int, String, Bool)] {
+  let out : Array[(Int, String, Bool)] = []
+  if sid == 0 || sid != self.active_sid {
+    return out
+  }
+  // All server-side subdivisions of the sealed live stream belong to the same utterance.
+  // Reserve its key even before the first partial. A retry as clip zero replaces it in place.
+  let live_key = self.active_gen * 100000
+  let mut live = ""
+  for k in qc_sorted_int_keys(self.segments) {
+    let w = comma_protocol::speech_without_fillers(self.segments.get(k).unwrap_or("")).trim().to_string()
+    if w != "" { live = comma_protocol::speech_join(live, w) }
+  }
+  let clips : Array[(Int, String, Bool)] = []
+  for c in self.clip_words {
+    clips.push((c.0, c.1, true))
+  }
+  let waiting : Array[Int] = []
+  for k in self.inflight_seqs.keys() {
+    waiting.push(k)
+  }
+  for i in self.clip_queue_head..<self.clip_queue.length() {
+    let (q_sid, gen, seq, _, _) = self.clip_queue[i]
+    if q_sid == sid {
+      waiting.push(gen * 100000 + seq)
+    }
+  }
+  for k in waiting {
+    // (in order of their numbers: each before the first with a larger one)
+    let mut at = clips.length()
+    for j, c in clips {
+      if at == clips.length() && c.0 > k {
+        at = j
+      }
+    }
+    clips.insert(at, (k, if k == live_key { live } else { "" }, false))
+  }
+  if !self.in_clip_mode && (live != "" || sid >= quick_cua_sid_base) &&
+    (clips.is_empty() || clips[0].0 != live_key) {
+    out.push((live_key, live, self.cua_live_done))
+  }
+  for c in clips {
+    out.push(c)
+  }
+  out
 }
 
 ///|
@@ -1097,20 +1237,21 @@ fn QuickChatDictation::recoverable_draft(self : QuickChatDictation) -> String {
 }
 
 fn QuickChatDictation::publish_text(self : QuickChatDictation, sid : Int) -> Unit {
+  (self.on_heard)(sid)
   let next = self.compose_text()
   if self.edit_finishing && self.finishing_sid == sid {
     if next != self.editor_words && next != "" {
       let prev = self.editor_words
       self.editor_words = next
       self.last_composed = next
-      self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::EditTailUpdated(sid, prev, next)))
+      self.tell(comma_app_state::QuickChatAct::EditTailUpdated(sid, prev, next))
     }
     return
   }
   if next != self.last_composed {
     self.last_composed = next
     if next != "" {
-      self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, next)))
+      self.tell(comma_app_state::QuickChatAct::TranscriptUpdated(sid, next))
       (self.on_new_words)()
     }
   }
@@ -1168,19 +1309,19 @@ fn QuickChatDictation::complete_finish(self : QuickChatDictation, sid : Int, tim
       } else {
         (cur_text, false)
       }
-      self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid, merged)))
+      self.tell(comma_app_state::QuickChatAct::SubmitClip(sid, merged))
     } else {
       if best_words != "" && best_words != prev_editor_words && (!incomplete || best_words.length() > prev_editor_words.length()) {
-        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::EditTailUpdated(sid, prev_editor_words, best_words)))
+        self.tell(comma_app_state::QuickChatAct::EditTailUpdated(sid, prev_editor_words, best_words))
       }
-      self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, false)))
+      self.tell(comma_app_state::QuickChatAct::SetEditFinishing(sid, false))
     }
     return
   }
   if incomplete {
-    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FailClip(sid, recovery_words, "quick_chat_send_failed")))
+    self.tell(comma_app_state::QuickChatAct::FailClip(sid, recovery_words, "quick_chat_send_failed"))
   } else {
-    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid, send_words)))
+    self.tell(comma_app_state::QuickChatAct::SubmitClip(sid, send_words))
   }
 }
 
@@ -1214,7 +1355,7 @@ fn QuickChatDictation::dispatch_clip(
     match words_opt {
       Some(words) => {
         let clean = comma_protocol::speech_without_fillers(words).trim().to_string()
-        if clean != "" {
+        if clean != "" || sid >= quick_cua_sid_base {
           qc_insert_clip_word(self.clip_words, global_seq, clean)
           self.publish_text(sid)
         }
@@ -1224,6 +1365,9 @@ fn QuickChatDictation::dispatch_clip(
           // Another app dictation held a Core slot: never drop this clip — wait for a Core slot instead.
           self.dispatch_clip(sid, gen, seq, m4a, is_final, true)
           return
+        } else if sid >= quick_cua_sid_base {
+          qc_insert_clip_word(self.clip_words, global_seq, "")
+          (self.on_heard)(sid)
         } else if self.clip_failed_err == "" {
           self.clip_failed_err = if err == "" { "transcribe_failed" } else { err }
         }
@@ -1268,6 +1412,7 @@ pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_
   let ws_done = AtomicInt::new(0)
   let ws_dead = AtomicInt::new(0)
   self.active_sid = sid
+  self.cua_live_done = false
   self.active_gen = gen
   self.finishing_sid = 0
   self.finishing_gen = 0
@@ -1311,7 +1456,7 @@ pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_
     }
     match ticket_opt {
       Some(ticket) => {
-        let url = comma_protocol::dictation_socket_url(ticket)
+        let url = comma_protocol::dictation_socket_url(ticket) + (if sid >= quick_cua_sid_base { "&fast=1" } else { "" })
         // nosem: javascript.lang.security.detect-insecure-websocket -- the server builds this URL from its own origin (https gives wss://)
         if url.starts_with("ws://") || url.starts_with("wss://") {
           self.live_connects = self.live_connects + 1
@@ -1350,7 +1495,7 @@ pub fn QuickChatDictation::finish_for_edit(
     return
   }
   if self.active_sid != sid || sid == 0 || self.active_gen == 0 {
-    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, false)))
+    self.tell(comma_app_state::QuickChatAct::SetEditFinishing(sid, false))
     return
   }
   let ws_conn = match self.active_ws_connected {
@@ -1366,7 +1511,7 @@ pub fn QuickChatDictation::finish_for_edit(
     // Mic opened but neither live WS nor clip capture has started yet (e.g. user immediately typed):
     // stop immediately so Enter/Send never waits on an unconnected stream.
     self.stop(finish=false)
-    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, false)))
+    self.tell(comma_app_state::QuickChatAct::SetEditFinishing(sid, false))
     return
   }
   self.finishes = self.finishes + 1
@@ -1382,7 +1527,7 @@ pub fn QuickChatDictation::finish_for_edit(
     Some(c) => c.store(2)
     None => ()
   }
-  self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, true)))
+  self.tell(comma_app_state::QuickChatAct::SetEditFinishing(sid, true))
 }
 
 ///|
@@ -1409,7 +1554,7 @@ pub fn QuickChatDictation::finish_for_send(
     let model_txt = signals::untracked(fn() { self.bridge.model.quick_chat.state.get().text })
     let txt = if model_txt != "" { model_txt } else { self.compose_text() }
     self.last_finish_timed_out = false
-    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid, txt)))
+    self.tell(comma_app_state::QuickChatAct::SubmitClip(sid, txt))
     return
   }
   self.finishing_sid = sid
@@ -1488,7 +1633,7 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
     QcDictEv::ModeLive(sid, gen) =>
       if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 && !self.in_clip_mode {
         self.in_live_mode = true
-        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive)))
+        self.tell(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive))
       }
     QcDictEv::ModeClips(sid, gen) =>
       if sid == self.active_sid && gen == self.active_gen && !self.in_clip_mode {
@@ -1504,12 +1649,12 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
         self.segments.clear()
         self.final_segs.clear()
         if self.finishing_gen == 0 {
-          self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicClips)))
+          self.tell(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicClips))
         }
       }
     QcDictEv::VoiceLevel(sid, gen, lvl) =>
       if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 {
-        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetVoiceLevel(sid, lvl)))
+        self.tell(comma_app_state::QuickChatAct::SetVoiceLevel(sid, lvl))
       }
     QcDictEv::LivePartial(sid, gen, seg, words) =>
       if sid == self.active_sid && gen == self.active_gen && !self.in_clip_mode {
@@ -1523,7 +1668,10 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
         self.publish_text(sid)
       }
     QcDictEv::LiveDone(sid, gen) =>
-      if sid == self.finishing_sid && gen == self.finishing_gen {
+      if sid >= quick_cua_sid_base && sid == self.active_sid && gen == self.active_gen {
+        self.cua_live_done = true
+        (self.on_heard)(sid)
+      } else if sid == self.finishing_sid && gen == self.finishing_gen {
         self.live_transport_dropped = false
         self.finish_stream_ended = true
         self.maybe_complete_finish(sid, gen)
@@ -1549,6 +1697,7 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
         m4a[i] = raw_imm[i]
       }
       self.clip_queue.push((sid, gen, seq, m4a, is_final))
+      (self.on_heard)(sid)
       self.drain_clip_queue()
     }
     QcDictEv::MicDenied(sid, gen) =>
@@ -1571,10 +1720,10 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
         self.clear_clip_queue()
         self.clear_active_handles()
         if was_edit && !was_edit_send {
-          self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, false)))
+          self.tell(comma_app_state::QuickChatAct::SetEditFinishing(sid, false))
         }
         // SetMicStatus in comma_app_state settles QcSending immediately (sends existing draft or FailPreparation).
-        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicDenied)))
+        self.tell(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicDenied))
       }
     QcDictEv::MicUnavailable(sid, gen) =>
       if sid == self.active_sid && gen == self.active_gen {
@@ -1596,11 +1745,16 @@ fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Un
         self.clear_clip_queue()
         self.clear_active_handles()
         if was_edit && !was_edit_send {
-          self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetEditFinishing(sid, false)))
+          self.tell(comma_app_state::QuickChatAct::SetEditFinishing(sid, false))
         }
-        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicUnavailable)))
+        self.tell(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicUnavailable))
       }
     QcDictEv::MicReleased(_, _) => self.mic_releases = self.mic_releases + 1
+    QcDictEv::Speech(sid, gen, began) =>
+      if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 {
+        if !began { (self.on_heard)(sid) }
+        (self.on_speech)(sid, began)
+      }
     QcDictEv::Stopped(sid, gen) =>
       // If mic worker exited while finishing after an unrecovered live transport drop (no `ModeClips` handoff),
       // fail closed to editor draft immediately rather than sending a partial or hanging until deadline.

@@ -1,0 +1,275 @@
+// The computer-use session a chat's Worker has open, and what of the app follows it (`computerUseSession.ts`,
+// WorkerComputerUseScreen.tsx's `FocusComputerUseScreen`): read from the Worker's Session history, only while the
+// Debug switch `computerUseScreenEnabled` is on (off by default: no history read for it, no card).
+//
+// The card's history is read and followed apart from the History panel's (`MoreCmd::LoadComputerUseHistory`, the
+// core's second `HistorySlot`): neither lets go of the other's.
+
+///|
+/// A Worker's open computer-use session (`ComputerUseSession`): the computer it drives, the apps it named (none: the
+/// frontmost app), and the computer's device it leased (`android:<serial>`, `simulator:<udid>`; "" none).
+#derive(Eq)
+pub struct ComputerUseSession {
+  pub device : String
+  pub apps : Array[String]
+  pub screen : String
+}
+
+///|
+/// What tells one session's card from the next (WorkerComputerUseScreen.tsx `key`): a card closed stays closed for it.
+pub fn ComputerUseSession::key(self : ComputerUseSession) -> String {
+  self.device + "\n" + self.apps.join("\n") + "\n" + self.screen
+}
+
+let cu_computer_use : String = "env.computer_use"
+
+// (what each device tool leases, by its target's prefix: `LEASED`)
+fn cu_leased(tool : String) -> String {
+  match tool {
+    "env.android" => "android:"
+    "env.screen" => "simulator:"
+    _ => ""
+  }
+}
+
+// (actions a Worker may take with no session open: `PASSIVE_ACTIONS`; the listings name no app, and a `start` that
+// names one usually follows: the screen shows that app only)
+fn cu_passive(action : String) -> Bool {
+  match action {
+    "help" | "mode_help" | "status" | "permissions_status" | "open_permission_flow" | "read_image" | "list_apps" | "list_applications" | "list_windows" => true
+    _ => false
+  }
+}
+
+fn cu_obj(v : json::Json) -> json::Json {
+  let d = match v {
+    json::Json::Str(s) if s.length() <= 128000 => match json::parse(s) { Ok(p) => p; Err(_) => v }
+    _ => v
+  }
+  match d {
+    json::Json::Object(_) => d
+    _ => json::Json::obj([])
+  }
+}
+
+// (`-` read as `_`: `get-app-state` is `get_app_state`)
+fn cu_underscored(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 45 { sb.write_char('_') } else { sb.write_string(s.view(i, i + 1).to_string()) }
+  }
+  sb.to_string()
+}
+
+fn cu_str(v : json::Json, k : String) -> String {
+  match v.get(k) { Some(json::Json::Str(s)) => s; _ => "" }
+}
+
+// (a call's arguments as sessionToolCalls reads them: `args`, `arguments` or `function.arguments`, a `call` unwrapped
+// to its `params`)
+fn cu_call_args(call : json::Json) -> json::Json {
+  let f = cu_obj(call.get("function").unwrap_or(json::Json::Null))
+  let raw = match call.get("args") {
+    Some(a) => a
+    None => match call.get("arguments") { Some(a) => a; None => f.get("arguments").unwrap_or(json::Json::Null) }
+  }
+  let args = cu_obj(raw)
+  let name = { let n = cu_str(call, "name"); if n != "" { n } else { cu_str(f, "name") } }
+  if name == "call" && cu_str(args, "tool") != "" { cu_obj(args.get("params").unwrap_or(json::Json::Null)) } else { args }
+}
+
+///|
+/// A tool entry's arguments (workerProgress.ts `entryArguments`): its call's, over the last echo of them its results
+/// carry (`input`, `arguments` or its result's `input`), read from the records' JSON.
+pub fn computer_use_entry_args(e : SessionHistoryEntry) -> json::Json {
+  let call_id = if e.id.starts_with("tool:") { e.id.view(5, e.id.length()).to_string() } else { "" }
+  let mut echoed : Array[(String, json::Json)] = []
+  let mut called : Array[(String, json::Json)] = []
+  for r in e.debug_records {
+    let v = cu_obj(json::Json::Str(r.raw_json))
+    if r.kind == "assistant" {
+      match cu_obj(v.get("content").unwrap_or(json::Json::Null)).get("tool_calls") {
+        Some(json::Json::Array(calls)) => {
+          for c in calls {
+            if cu_str(c, "id") == call_id {
+              called = cu_pairs(cu_call_args(c))
+            }
+          }
+        }
+        _ => ()
+      }
+      continue
+    }
+    let data = cu_obj(v.get("content").unwrap_or(json::Json::Null))
+    let input = match data.get("input") {
+      Some(i) => cu_obj(i)
+      None => match data.get("arguments") { Some(a) => cu_obj(a); None => cu_obj(cu_obj(data.get("result").unwrap_or(json::Json::Null)).get("input").unwrap_or(json::Json::Null)) }
+    }
+    let given = cu_pairs(input)
+    if given.length() > 0 {
+      echoed = given
+    }
+  }
+  let out = echoed.copy()
+  for f in called {
+    let mut put = false
+    for i, g in out {
+      if g.0 == f.0 {
+        out[i] = f
+        put = true
+        break
+      }
+    }
+    if !put {
+      out.push(f)
+    }
+  }
+  json::Json::obj(out)
+}
+
+fn cu_pairs(o : json::Json) -> Array[(String, json::Json)] {
+  let out : Array[(String, json::Json)] = []
+  match o {
+    json::Json::Object(m) => {
+      for k in m.keys() {
+        match o.get(k) { Some(v) => out.push((k, v)); None => () }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// The computer-use session the loaded steps leave open, if any (`openComputerUseSession`): `start` opens it, `end` or
+/// `stop` closes it; `get_app_state` names the app where `start` named none or was not loaded; a later action without
+/// a loaded `start` (it left the bounded page) still shows which computer is driven. A device tool's `start` with a
+/// target it leases opens that device's screen until its `end`. A failed step changes nothing.
+pub fn open_computer_use_session(entries : Array[SessionHistoryEntry]) -> Option[ComputerUseSession] {
+  let mut session : Option[ComputerUseSession] = None
+  for e in entries {
+    if !e.tool || e.tools.length() == 0 {
+      continue
+    }
+    let tool = e.tools[0]
+    let leased = cu_leased(tool)
+    if leased != "" {
+      if e.kind == "error" {
+        continue
+      }
+      let args = computer_use_entry_args(e)
+      let action = cu_str(args, "action").trim(" \t\r\n").to_string()
+      let device = cu_str(args, "device_id")
+      // (a top-level `target` string, even empty, is the target: `args.target` only where there is none)
+      let target = match args.get("target") { Some(json::Json::Str(t)) => t; _ => cu_str(cu_obj(args.get("args").unwrap_or(json::Json::Null)), "target") }
+      if action == "end" {
+        session = None
+      } else if action == "start" && device != "" && target.starts_with(leased) {
+        session = Some(ComputerUseSession::{ device, apps: [], screen: target })
+      }
+      continue
+    }
+    if tool != cu_computer_use || e.kind == "error" {
+      continue
+    }
+    let args = computer_use_entry_args(e)
+    let action = cu_underscored(cu_str(args, "action").trim(" \t\r\n").to_string())
+    if action == "end" || action == "stop" {
+      session = None
+      continue
+    }
+    let device = cu_str(args, "device_id")
+    if device == "" {
+      continue
+    }
+    let inner = cu_obj(args.get("args").unwrap_or(json::Json::Null))
+    let same = match session { Some(s) => s.device == device; None => false }
+    if action == "start" {
+      let apps : Array[String] = []
+      match inner.get("apps") {
+        Some(json::Json::Array(xs)) => {
+          for a in xs {
+            match a { json::Json::Str(x) if x != "" => apps.push(x); _ => () }
+          }
+        }
+        _ => ()
+      }
+      session = Some(ComputerUseSession::{ device, apps, screen: "" })
+    } else if action == "get_app_state" && (!same || (match session { Some(s) => s.apps.length() == 0; None => true })) {
+      let app = cu_str(inner, "app").trim(" \t\r\n").to_string()
+      session = Some(ComputerUseSession::{ device, apps: if app != "" { [app] } else { [] }, screen: "" })
+    } else if !same && !cu_passive(action) {
+      session = Some(ComputerUseSession::{ device, apps: [], screen: "" })
+    }
+  }
+  session
+}
+
+///|
+/// Whether the person turned on the computer-use card (Settings' Debug: `computerUseScreenEnabled`, off by default).
+pub fn AppModel::computer_use_on(self : AppModel) -> Bool {
+  self.pref_on("computerUseScreenEnabled", false)
+}
+
+///|
+/// The Session history the card reads (ConversationView.tsx: the open chat's participant while it works), while it is
+/// on and a chat with a working Worker is open: its conversation and participant.
+pub fn AppModel::computer_use_history(self : AppModel) -> Option[(String, String)] {
+  if !self.computer_use_on() || self.user_id.get() == "" {
+    return None
+  }
+  let thread = match self.route.get() {
+    Route::Chat(id) | Route::Tasks(_, _, Some(id)) | Route::InboxOpen(id) => id
+    _ => return None
+  }
+  match self.more.participant_status.get() {
+    Some(p) if p.thread == thread && p.state == "active" && p.participant_id != "" => Some((thread, p.participant_id))
+    _ => None
+  }
+}
+
+///|
+/// The open session of that history, once it is read (None: off, none open, the history is another's, or it was
+/// refused for good).
+pub fn AppModel::computer_use_session(self : AppModel) -> Option[ComputerUseSession] {
+  match (self.computer_use_history(), self.more.computer_use_history_rich.get()) {
+    // (refused for good, closed with why: no session shown, its card and its view let go)
+    (Some((conv, part)), Some(h)) if h.conversation == conv && h.participant == part && !(h.stream_status == "closed" && h.error != "") =>
+      open_computer_use_session(project_session_history_entries(session_effective_records(h.records, h.live_records, h.stream_status == "live")))
+    _ => None
+  }
+}
+
+///|
+/// Whether the open Chat Sidebar has the tab of `device`'s `apps` (ChatSidebarContext.tsx `screenPageId`: that app
+/// page, not the computer's display): the screen lives there, shown or not, and has no card.
+pub fn AppModel::screen_in_sidebar(self : AppModel, device : String, apps : Array[String]) -> Bool {
+  if !self.right_sidebar_open.get() {
+    return false
+  }
+  for it in self.sidebar_view().items {
+    match it {
+      SidebarItem::SideMore(SideTab::Screen(s)) if s.device == device && s.screen == "app" && s.apps == apps && s.task == "" => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+// (the card's history followed as it is wanted now: another one read, or the one read let go; as it is, nothing)
+fn AppModel::computer_use_read(self : AppModel) -> Array[Effect] {
+  let want = signals::untracked(fn() { self.computer_use_history() })
+  let now = signals::untracked(fn() { self.more.computer_use_following.get() })
+  if want == now {
+    return []
+  }
+  self.more.computer_use_following.set(want)
+  match want {
+    Some((conv, part)) => self.apply_more(MoreAct::Do(MoreCmd::LoadComputerUseHistory(conv, part)))
+    None => {
+      self.more.computer_use_history_rich.set(None)
+      self.apply_more(MoreAct::Do(MoreCmd::StopComputerUseHistory))
+    }
+  }
+}

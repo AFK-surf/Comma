@@ -6,7 +6,7 @@ defmodule Comma.Data.PersonalIMSendAudit do
   use Ecto.Schema
   import Ecto.Changeset
 
-  @providers ~w(feishu lark)
+  @providers ~w(feishu lark slack)
   @target_types ~w(chat_id open_id)
   @approval_modes ~w(card allowlist)
   @statuses ~w(sent declined failed)

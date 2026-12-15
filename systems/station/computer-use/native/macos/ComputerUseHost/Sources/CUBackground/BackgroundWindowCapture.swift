@@ -5,11 +5,16 @@ import Foundation
 @preconcurrency import ScreenCaptureKit
 
 enum BackgroundWindowCapture {
-    static func captureWindowScreenshot(windowID: Int) -> (url: URL, size: CGSize)? {
-        if let screenCaptureKitResult = captureWithScreenCaptureKit(windowID: windowID) {
-            return screenCaptureKitResult
-        }
-        return captureWithCGWindowList(windowID: windowID)
+    static func captureWindowScreenshot(
+        windowID: Int,
+        capture: (Int) -> (url: URL, size: CGSize)? = {
+            captureWithScreenCaptureKit(windowID: $0) ?? captureWithCGWindowList(windowID: $0)
+        },
+        preflight: () -> Bool = CGPreflightScreenCaptureAccess
+    ) throws -> (url: URL, size: CGSize)? {
+        let image = capture(windowID)
+        if image == nil, !preflight() { throw ComputerUseError.screenRecordingPermissionRequired }
+        return image
     }
 
     @available(macOS 14.0, *)
@@ -19,7 +24,7 @@ enum BackgroundWindowCapture {
 
         Task.detached {
             let result: (url: URL, size: CGSize)? = if let image = await captureWindowImage(windowID: CGWindowID(windowID)),
-                                                       let url = writePNG(image, prefix: "sckit-capture")
+                                                       let url = writeJPEG(image, prefix: "sckit-capture")
             {
                 (url: url, size: CGSize(width: image.width, height: image.height))
             } else {
@@ -46,7 +51,7 @@ enum BackgroundWindowCapture {
         }
 
         let fitted = fitToImageLimits(image)
-        return writePNG(fitted, prefix: "capture").map {
+        return writeJPEG(fitted, prefix: "capture").map {
             (url: $0, size: CGSize(width: fitted.width, height: fitted.height))
         }
     }
@@ -54,7 +59,8 @@ enum BackgroundWindowCapture {
     @available(macOS 14.0, *)
     private static func captureWindowImage(windowID: CGWindowID) async -> CGImage? {
         do {
-            let content = try await SCShareableContent.current
+            // The desktop's own windows (wallpaper, icons) are never asked for: they are not listed.
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
                 return nil
             }
@@ -99,6 +105,44 @@ enum BackgroundWindowCapture {
         return context.makeImage() ?? image
     }
 
+    internal static let maxJPEGBytes = 512 * 1024
+    internal static let jpegQualitySteps: [CGFloat] = [0.85, 0.72, 0.58]
+
+    internal static func encodeJPEGData(_ image: CGImage, maxBytes: Int = maxJPEGBytes) -> Data? {
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        var lastEncoded: Data?
+        for quality in jpegQualitySteps {
+            guard let data = bitmap.representation(
+                using: .jpeg,
+                properties: [.compressionFactor: quality]
+            ) else {
+                continue
+            }
+            lastEncoded = data
+            if data.count <= maxBytes {
+                return data
+            }
+        }
+        return lastEncoded
+    }
+
+    private static func writeJPEG(_ image: CGImage, prefix: String) -> URL? {
+        guard let data = encodeJPEGData(image) else {
+            return writePNG(image, prefix: prefix)
+        }
+
+        do {
+            try ComputerUseSnapshotStore.ensureRootDirectory()
+            let url = ComputerUseSnapshotStore.rootURL.appendingPathComponent(
+                "\(prefix)-\(UUID().uuidString.lowercased()).jpg"
+            )
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
     private static func writePNG(_ image: CGImage, prefix: String) -> URL? {
         let bitmap = NSBitmapImageRep(cgImage: image)
         guard let data = bitmap.representation(using: .png, properties: [:]) else {
@@ -118,22 +162,31 @@ enum BackgroundWindowCapture {
     }
 
     private static func scaleFactor(for frame: CGRect) -> CGFloat {
-        var bestScreen: NSScreen?
+        scaleFactor(for: frame, screens: NSScreen.screens.map { ($0.frame, $0.backingScaleFactor) })
+            ?? NSScreen.main?.backingScaleFactor ?? 1
+    }
+
+    static func scaleFactor(for frame: CGRect, screens: [(frame: CGRect, scale: CGFloat)]) -> CGFloat? {
+        guard let primary = screens.first else { return nil }
+        // SCWindow uses Quartz coordinates. Flip the window around the primary display's top edge.
+        var appKitFrame = frame
+        appKitFrame.origin.y = primary.frame.maxY - frame.maxY
+        var bestScale: CGFloat?
         var bestArea: CGFloat = 0
 
-        for screen in NSScreen.screens {
-            let intersection = screen.frame.intersection(frame)
+        for screen in screens {
+            let intersection = screen.frame.intersection(appKitFrame)
             guard !intersection.isNull else {
                 continue
             }
             let area = intersection.width * intersection.height
             if area > bestArea {
                 bestArea = area
-                bestScreen = screen
+                bestScale = screen.scale
             }
         }
 
-        return (bestScreen ?? NSScreen.main)?.backingScaleFactor ?? 1
+        return bestScale
     }
 }
 

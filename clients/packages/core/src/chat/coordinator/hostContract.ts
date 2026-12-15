@@ -58,6 +58,7 @@ export type ChatCoordinatorOptions = {
     messages: readonly ChatMessage[];
     target: ChatTarget;
   }) => void;
+  onInitialCanonicalSnapshot?: ChatCoordinatorOptions["onCanonicalMessagesAppended"];
   onLocalFilesCommitted?: (
     files: readonly CommaLocalFileRef[],
     committedAtMs: number | undefined

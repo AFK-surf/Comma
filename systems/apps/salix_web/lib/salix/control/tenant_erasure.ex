@@ -566,7 +566,7 @@ defmodule Salix.Control.TenantErasure do
             Path.basename(key, ".json")
           end
 
-        with {:ok, next_rem} <- delete_connect_s3_state_bounded(connect_id, remaining),
+        with {:ok, next_rem} <- delete_connect_s3_state_bounded(connect_id, rec, remaining),
              :ok <- delete_s3_key_checked(key) do
           Repo.query!("DELETE FROM im_chat_presence_connects WHERE connect_id = $1", [connect_id])
           {:cont, {:ok, next_rem}}
@@ -615,22 +615,36 @@ defmodule Salix.Control.TenantErasure do
     end)
   end
 
-  defp delete_connect_s3_state_bounded("", remaining), do: {:ok, remaining}
+  defp delete_connect_s3_state_bounded("", _rec, remaining), do: {:ok, remaining}
 
-  defp delete_connect_s3_state_bounded(connect_id, budget) do
+  defp delete_connect_s3_state_bounded(connect_id, rec, budget) do
     hex_id = Crypto.hex(connect_id)
 
-    single_keys = [
-      Keys.ctl_im_socket_connect(connect_id),
-      Keys.ctl_im_wecom_connect(connect_id),
-      Keys.ctl_im_slack_router_status_window(connect_id),
-      Keys.ctl_im_wechat_poll_lease(connect_id),
-      Keys.ctl_im_telegram_poll_lease(connect_id),
-      Keys.ctl_im_feishu_directory(connect_id),
-      Keys.ctl_im_feishu_emojis(connect_id),
-      Keys.ctl_im_lark_directory(connect_id),
-      Keys.ctl_im_lark_emojis(connect_id)
-    ]
+    oauth_state_keys =
+      case rec do
+        %{"oauth_state" => state} when is_binary(state) ->
+          case String.trim(state) do
+            "" -> []
+            trimmed -> [Keys.ctl_im_slack_oauth_state(trimmed)]
+          end
+
+        _ ->
+          []
+      end
+
+    single_keys =
+      [
+        Keys.ctl_im_socket_connect(connect_id),
+        Keys.ctl_im_wecom_connect(connect_id),
+        Keys.ctl_im_polled_connect(connect_id),
+        Keys.ctl_im_slack_router_status_window(connect_id),
+        Keys.ctl_im_wechat_poll_lease(connect_id),
+        Keys.ctl_im_telegram_poll_lease(connect_id),
+        Keys.ctl_im_feishu_directory(connect_id),
+        Keys.ctl_im_feishu_emojis(connect_id),
+        Keys.ctl_im_lark_directory(connect_id),
+        Keys.ctl_im_lark_emojis(connect_id)
+      ] ++ oauth_state_keys
 
     prefixes = [
       "ctl/im_slack_command_threads/#{connect_id}/",

@@ -132,7 +132,7 @@ defmodule SalixIM.TaskModelSelection do
       api,
       "description",
       &(&1 <>
-          " For internal Tasks without an explicit model, the Group policy selects the model. Omit model to use it. Supply runs_on as usual. Station tasks and explicit models keep their normal rules. Do not call decide for model selection.")
+          " For internal Tasks without an explicit model, the Group policy selects the model. Omit model to use it. Supply runs_on as usual. Station tasks and explicit models keep their normal rules. Do not call decide for model selection. Computer-use Tasks (computer_use: true or Quick CUA) skip Group/platform automatic selection and default to gpt-6.1-terra (low) when allowed and served.")
     )
   end
 
@@ -264,10 +264,26 @@ defmodule SalixIM.TaskModelSelection do
       when not is_nil(place), do: {:ok, spec}
 
   def configure_spec(spec, group, attrs, delegator_id, task_model) do
-    case effective(group["task_model_selection"]) do
-      nil -> configure_platform(spec, group, attrs, delegator_id, task_model)
-      policy -> configure_internal(spec, policy, group, attrs, delegator_id)
+    case {effective(group["task_model_selection"]), cua_task?(attrs)} do
+      {%{"mode" => "explicit"} = policy, _cua} ->
+        configure_internal(spec, policy, group, attrs, delegator_id)
+
+      # A CUA Task keeps its Terra or static default model; it is never routed.
+      {_policy, true} ->
+        {:ok, spec}
+
+      {nil, false} ->
+        configure_platform(spec, group, attrs, delegator_id, task_model)
+
+      {policy, false} ->
+        configure_internal(spec, policy, group, attrs, delegator_id)
     end
+  end
+
+  @doc "Whether a Task declares computer use: a Quick CUA call or `task.create` `computer_use`."
+  def cua_task?(attrs) do
+    get_in(attrs, ["conversation_metadata", "voice_cua_mode"]) == true or
+      get_in(attrs, ["conversation_metadata", "computer_use"]) == true
   end
 
   @doc "Comma's built-in model: the platform's `worker` tier, which the platform routes."
@@ -282,7 +298,7 @@ defmodule SalixIM.TaskModelSelection do
   """
   def configure_ingress(spec, group, task_model, content) do
     with nil <- effective(group["task_model_selection"]),
-         @builtin <- task_model,
+         true <- task_model == @builtin,
          %{} = policy <- platform_policy() do
       worker =
         Enum.find(
@@ -309,7 +325,8 @@ defmodule SalixIM.TaskModelSelection do
     end
   end
 
-  defp configure_platform(spec, group, attrs, delegator_id, @builtin) do
+  defp configure_platform(spec, group, attrs, delegator_id, task_model)
+       when task_model == @builtin do
     case platform_policy() do
       nil ->
         {:ok, spec}

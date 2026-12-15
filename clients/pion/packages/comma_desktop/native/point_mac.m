@@ -1564,7 +1564,7 @@ static char *pt_region_abort(BOOL prot, const char *reason, long long *len) {
   }
   return pt_dup(@{@"aborted":@YES, @"protected":@(prot)}, len);
 }
-char *comma_point_read_region(int gen, double rx, double ry, double rw, double rh, long long *len) {
+char *comma_point_read_region(int gen, unsigned int expected, double rx, double ry, double rw, double rh, long long *len) {
   @autoreleasepool {
     *len = 0;
     pt_clear_fill_target();
@@ -1597,6 +1597,7 @@ char *comma_point_read_region(int gen, double rx, double ry, double rw, double r
     NSDictionary *win = rows[(NSUInteger)idx];
     pid_t pid = [win[@"pid"] intValue];
     CGWindowID wid = [win[@"window_id"] unsignedIntValue];
+    if (expected && wid != expected) { free(layers); return pt_region_abort(NO, "target_changed", len); }
     NSString *bid = bids[(NSUInteger)idx];
     NSString *name = names[(NSUInteger)idx];
     NSString *title = pt_utf8(win[@"title"], 256);
@@ -1648,6 +1649,7 @@ char *comma_point_read_region(int gen, double rx, double ry, double rw, double r
     return pt_dup(@{
       @"aborted": @NO,
       @"protected": @NO,
+      @"window_id": @(wid),
       @"screen_context": sc,
       @"screenshot_png_base64": png,
       @"icon": pt_icon(pid, bid),
@@ -2109,3 +2111,17 @@ char *comma_point_fill_back(int gen, int pid_in, unsigned int wid_in,
   }
 }
 void comma_point_free(void *p) { free(p); }
+
+// Global AX coordinates have their origin at the primary display's top left.
+int comma_point_display(double x, double y, double *out) {
+  NSArray<NSScreen *> *screens = [NSScreen screens];
+  CGFloat top = NSMaxY([[screens firstObject] frame]);
+  for (NSScreen *screen in screens) {
+    NSRect f = screen.frame, v = screen.visibleFrame;
+    if (!CGRectContainsPoint(CGRectMake(f.origin.x, top-NSMaxY(f), f.size.width, f.size.height), CGPointMake(x,y))) continue;
+    out[0]=f.origin.x; out[1]=top-NSMaxY(f); out[2]=f.size.width; out[3]=f.size.height;
+    out[4]=v.origin.x; out[5]=top-NSMaxY(v); out[6]=v.size.width; out[7]=v.size.height;
+    return 1;
+  }
+  return 0;
+}

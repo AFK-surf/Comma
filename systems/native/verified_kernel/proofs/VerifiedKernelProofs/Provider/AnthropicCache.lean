@@ -215,21 +215,29 @@ theorem cache_marked (system tools enabled marker : Term) (hen : (enabled == a "
     ∃ system' tools', ∀ (msgs : List Term) (trailing : Term), ∃ out,
       Request.cache system tools (list msgs) enabled trailing marker = .tuple [system', tools', list out] ∧
       CacheMarked (cacheDurable msgs trailing) 0 msgs out := by
-  by_cases hs : nonempty system = true
-  · refine ⟨list [Request.mark marker (obj [("type", b "text"), ("text", system)])], tools,
-      fun msgs trailing => ?_⟩
-    simp only [Request.cache, hen, hs, items_list, Bool.false_eq_true, ↓reduceIte]
+  cases hp : Request.systemBlocks system with
+  | cons first rest =>
+    refine ⟨list (Request.mark marker (obj [("type", b "text"), ("text", first)]) ::
+      rest.map fun t => obj [("type", b "text"), ("text", t)]), tools, fun msgs trailing => ?_⟩
+    simp only [Request.cache, hen, hp, items_list, Bool.false_eq_true, ↓reduceIte]
     refine ⟨_, rfl, loop_marked ?_ msgs⟩
     cache_step
-  · by_cases ht : (!(items tools).isEmpty) = true
-    · refine ⟨system, list (Request.markLast marker (items tools)), fun msgs trailing => ?_⟩
-      simp only [Request.cache, hen, hs, ht, items_list, Bool.false_eq_true, ↓reduceIte]
+  | nil =>
+    by_cases hs : nonempty system = true
+    · refine ⟨list [Request.mark marker (obj [("type", b "text"), ("text", system)])], tools,
+        fun msgs trailing => ?_⟩
+      simp only [Request.cache, hen, hp, hs, items_list, Bool.false_eq_true, ↓reduceIte]
       refine ⟨_, rfl, loop_marked ?_ msgs⟩
       cache_step
-    · refine ⟨system, tools, fun msgs trailing => ?_⟩
-      simp only [Request.cache, hen, hs, ht, items_list, Bool.false_eq_true, ↓reduceIte]
-      refine ⟨_, rfl, loop_marked ?_ msgs⟩
-      cache_step
+    · by_cases ht : (!(items tools).isEmpty) = true
+      · refine ⟨system, list (Request.markLast marker (items tools)), fun msgs trailing => ?_⟩
+        simp only [Request.cache, hen, hp, hs, ht, items_list, Bool.false_eq_true, ↓reduceIte]
+        refine ⟨_, rfl, loop_marked ?_ msgs⟩
+        cache_step
+      · refine ⟨system, tools, fun msgs trailing => ?_⟩
+        simp only [Request.cache, hen, hp, hs, ht, items_list, Bool.false_eq_true, ↓reduceIte]
+        refine ⟨_, rfl, loop_marked ?_ msgs⟩
+        cache_step
 
 /-- Cache markers change no message after erasure, and the system text and tools that `cache`
 returns do not depend on the messages. -/
@@ -243,12 +251,15 @@ theorem cache_erase (system tools : Term) (msgs : List Term) (enabled trailing m
       (∀ (i : Nat) (n : Int), trailing = .integer n → out[i]? ≠ msgs[i]? →
         (i : Int) < (msgs.length : Int) - max n 0) := by
   by_cases hen : (enabled == a "false") = true
-  · have run : ∀ (ms : List Term) (t : Term),
-        Request.cache system tools (list ms) enabled t marker = .tuple [system, tools, list ms] := by
+  · let parts := Request.systemBlocks system
+    let system' := if parts.isEmpty then system
+      else list (parts.map fun t => obj [("type", b "text"), ("text", t)])
+    have run : ∀ (ms : List Term) (t : Term),
+        Request.cache system tools (list ms) enabled t marker = .tuple [system', tools, list ms] := by
       intro ms t
-      simp only [Request.cache, hen, ↓reduceIte]
+      simp only [Request.cache, hen, ↓reduceIte, parts, system']
       rfl
-    exact ⟨system, tools, msgs, run msgs trailing, rfl, rfl,
+    exact ⟨system', tools, msgs, run msgs trailing, rfl, rfl,
       fun msgs₂ trailing₂ => ⟨msgs₂, run msgs₂ trailing₂⟩, fun _ _ _ hne => absurd rfl hne⟩
   · obtain ⟨system', tools', h⟩ := cache_marked system tools enabled marker (by simpa using hen)
     obtain ⟨out, hout, hm⟩ := h msgs trailing
@@ -259,5 +270,25 @@ theorem cache_erase (system tools : Term) (msgs : List Term) (enabled trailing m
     · have lt := hm.index i hne
       subst ht
       simpa [cacheDurable] using lt
+
+/-- The marking loop places at most 3 breakpoints on messages (leaving room for the 1
+static system breakpoint under Anthropic's 4-breakpoint cap). -/
+theorem cache_split_static_stable {staticText dyn₁ dyn₂ tools₁ tools₂ enabled marker tr₁ tr₂ : Term}
+    {msgs₁ msgs₂ : List Term}
+    (hstatic : nonempty staticText = true) (hd₁ : nonempty dyn₁ = true) (hd₂ : nonempty dyn₂ = true)
+    (hen : (enabled == a "false") = false) :
+    let block0 := Request.mark marker (obj [("type", b "text"), ("text", staticText)])
+    ∃ out₁ out₂,
+      Request.cache (list [staticText, dyn₁]) tools₁ (list msgs₁) enabled tr₁ marker =
+        .tuple [list [block0, obj [("type", b "text"), ("text", dyn₁)]], tools₁, list out₁] ∧
+      Request.cache (list [staticText, dyn₂]) tools₂ (list msgs₂) enabled tr₂ marker =
+        .tuple [list [block0, obj [("type", b "text"), ("text", dyn₂)]], tools₂, list out₂] := by
+  have hp₁ : Request.systemBlocks (list [staticText, dyn₁]) = [staticText, dyn₁] := by
+    simp [Request.systemBlocks, list, hstatic, hd₁]
+  have hp₂ : Request.systemBlocks (list [staticText, dyn₂]) = [staticText, dyn₂] := by
+    simp [Request.systemBlocks, list, hstatic, hd₂]
+  simp only [Request.cache, hen, hp₁, hp₂, items_list, Bool.false_eq_true, ↓reduceIte,
+    List.map_cons, List.map_nil]
+  exact ⟨_, _, rfl, rfl⟩
 
 end VerifiedKernel.ProviderLoop

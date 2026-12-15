@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import ImageIO
 @testable import CommaComputerUseDaemon
 @testable import CUBackground
 @testable import CUShared
@@ -705,4 +706,165 @@ func notchViewModelPauseResumeAndAwaitingUserChatTransitions() {
     #expect(vm.pauseState == .running)
     #expect(!vm.awaitingUserChat)
     #expect(vm.isShowingActiveSpinner)
+}
+
+@Test
+func anthropicImageLimitsCapsWideScreenshotLongEdgeAt1536() {
+    #expect(AnthropicImageLimits.maxLongEdgePixels == 1536)
+    #expect(AnthropicImageLimits.maxPixelArea == 629_145)
+
+    let wide = AnthropicImageLimits.fittedSize(width: 3200, height: 600)
+    #expect(wide.width == 1536)
+    #expect(wide.height == 288)
+    #expect(wide.width * wide.height <= AnthropicImageLimits.maxPixelArea)
+
+    let exact = AnthropicImageLimits.fittedSize(width: 1536, height: 300)
+    #expect(exact == (1536, 300))
+}
+
+@Test
+func backgroundWindowCaptureEncodesBoundedJPEGWithValidMagicAndQualityStepDown() throws {
+    let width = 800
+    let height = 400
+    var pixels = [UInt8](repeating: 0, count: width * height * 4)
+    var state: UInt32 = 0x1234_5678
+    for i in stride(from: 0, to: pixels.count, by: 4) {
+        state = state &* 1_664_525 &+ 1_013_904_223
+        pixels[i] = UInt8((state >> 16) & 0xFF)
+        pixels[i + 1] = UInt8((state >> 8) & 0xFF)
+        pixels[i + 2] = UInt8(state & 0xFF)
+        pixels[i + 3] = 0xFF
+    }
+    let image: CGImage = try pixels.withUnsafeMutableBytes { buf in
+        guard let context = CGContext(
+            data: buf.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let cgImage = context.makeImage() else {
+            throw ComputerUseError.invalidArgument("failed to build synthetic CGImage")
+        }
+        return cgImage
+    }
+
+    let highQuality = try #require(BackgroundWindowCapture.encodeJPEGData(image, maxBytes: 512 * 1024))
+    #expect(highQuality.prefix(3).elementsEqual([0xFF, 0xD8, 0xFF]))
+    #expect(highQuality.count <= 512 * 1024)
+
+    let steppedDown = try #require(BackgroundWindowCapture.encodeJPEGData(image, maxBytes: 1))
+    #expect(steppedDown.prefix(3).elementsEqual([0xFF, 0xD8, 0xFF]))
+    #expect(steppedDown.count < highQuality.count)
+
+    for encoded in [highQuality, steppedDown] {
+        let source = try #require(CGImageSourceCreateWithData(encoded as CFData, nil))
+        let props = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])
+        #expect((props[kCGImagePropertyPixelWidth] as? Int) == width)
+        #expect((props[kCGImagePropertyPixelHeight] as? Int) == height)
+    }
+}
+
+@Test
+func snapshotStoreIsAllowedScreenshotPathAllowsJpgJpegPngAndRejectsTraversal() {
+    let root = ComputerUseSnapshotStore.rootURL
+    #expect(ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("a.png").path))
+    #expect(ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("a.jpg").path))
+    #expect(ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("a.jpeg").path))
+    #expect(ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("a.JPG").path))
+
+    #expect(!ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("../escape.jpg").path))
+    #expect(!ComputerUseSnapshotStore.isAllowedScreenshotPath("/etc/hosts"))
+    #expect(!ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("a.txt").path))
+    #expect(!ComputerUseSnapshotStore.isAllowedScreenshotPath(root.appendingPathComponent("a.gif").path))
+    #expect(!ComputerUseSnapshotStore.isAllowedScreenshotPath(""))
+}
+
+@Test
+func daemonResponseRecognizesJPEGAndPNGAndRejectsSpoofedExtensions() throws {
+    try FileManager.default.createDirectory(
+        at: ComputerUseSnapshotStore.rootURL,
+        withIntermediateDirectories: true
+    )
+    let id = UUID().uuidString.lowercased()
+    let realJpgURL = ComputerUseSnapshotStore.rootURL.appendingPathComponent("test-real-\(id).jpg")
+    let realPngURL = ComputerUseSnapshotStore.rootURL.appendingPathComponent("test-real-\(id).png")
+    let pngAsJpgURL = ComputerUseSnapshotStore.rootURL.appendingPathComponent("test-spoof-png-\(id).jpg")
+    let jpgAsPngURL = ComputerUseSnapshotStore.rootURL.appendingPathComponent("test-spoof-jpg-\(id).png")
+    let garbageJpgURL = ComputerUseSnapshotStore.rootURL.appendingPathComponent("test-garbage-\(id).jpg")
+    var savedMetaID: String?
+    var savedShotPath: String?
+    defer {
+        for url in [realJpgURL, realPngURL, pngAsJpgURL, jpgAsPngURL, garbageJpgURL] {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if let savedMetaID {
+            try? FileManager.default.removeItem(at: ComputerUseSnapshotStore.metadataURL(for: savedMetaID))
+        }
+        if let savedShotPath {
+            try? FileManager.default.removeItem(atPath: savedShotPath)
+        }
+    }
+
+    let jpgBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46])
+    let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+    try jpgBytes.write(to: realJpgURL)
+    try pngBytes.write(to: realPngURL)
+    try pngBytes.write(to: pngAsJpgURL)
+    try jpgBytes.write(to: jpgAsPngURL)
+    try Data("not-a-jpeg".utf8).write(to: garbageJpgURL)
+
+    // SnapshotStore.save preserves .jpg extension for JPEG source screenshots.
+    let app = NSRunningApplication.current
+    let root = AXUIElementCreateSystemWide()
+    let snap = RuntimeAppSnapshot(
+        app: app,
+        appElement: root,
+        windowElement: root,
+        windowID: 55,
+        windowLayer: 0,
+        windowTitle: "JPEG Window",
+        windowFrame: CGRect(x: 0, y: 0, width: 800, height: 600),
+        nodes: [],
+        focusedElementIndex: nil,
+        selectedText: nil,
+        screenshotURL: realJpgURL,
+        screenshotSize: CGSize(width: 800, height: 600),
+        fingerprint: "fp-jpg"
+    )
+    let saved = try ComputerUseSnapshotStore.save(snapshot: snap)
+    savedMetaID = saved.id
+    savedShotPath = saved.screenshotPath
+    #expect(saved.screenshotPath?.hasSuffix(".jpg") == true)
+
+    // Structured fromDaemonResponse accepts JPEG and PNG with accurate imageContentType.
+    let jpgText = "Computer Use state (s)\nScreenshot: \(realJpgURL.path)\nScreenshotSize: 800x600"
+    let jpgResp = CommaComputerUseResponse.fromDaemonResponse(
+        DaemonResponse.success(jpgText, screenshotPath: realJpgURL.path, screenshotWidth: 800, screenshotHeight: 600)
+    )
+    #expect(jpgResp.imageData == jpgBytes)
+    #expect(jpgResp.imageContentType == "image/jpeg")
+
+    let jpgFromText = CommaComputerUseResponse.fromDaemonText(jpgText)
+    #expect(jpgFromText.imageData == jpgBytes)
+    #expect(jpgFromText.imageContentType == "image/jpeg")
+
+    let pngText = "Computer Use state (s)\nScreenshot: \(realPngURL.path)\nScreenshotSize: 800x600"
+    let pngResp = CommaComputerUseResponse.fromDaemonResponse(
+        DaemonResponse.success(pngText, screenshotPath: realPngURL.path, screenshotWidth: 800, screenshotHeight: 600)
+    )
+    #expect(pngResp.imageData == pngBytes)
+    #expect(pngResp.imageContentType == "image/png")
+
+    // Spoofed extension/magic mismatches and invalid bytes are rejected.
+    #expect(CommaComputerUseResponse.fromDaemonResponse(
+        DaemonResponse.success("Computer Use state (s)", screenshotPath: pngAsJpgURL.path)
+    ).imageData == nil)
+    #expect(CommaComputerUseResponse.fromDaemonResponse(
+        DaemonResponse.success("Computer Use state (s)", screenshotPath: jpgAsPngURL.path)
+    ).imageData == nil)
+    #expect(CommaComputerUseResponse.fromDaemonResponse(
+        DaemonResponse.success("Computer Use state (s)", screenshotPath: garbageJpgURL.path)
+    ).imageData == nil)
 }

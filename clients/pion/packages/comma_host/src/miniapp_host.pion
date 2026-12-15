@@ -509,7 +509,7 @@ pub fn MiniAppHost::close_window(self : MiniAppHost, id : String) -> Unit {
     self.windows.remove(w)
     self.drop_pages(id)
     self.bridge.set_app_windowed(id, false)
-    ui::after_frame(fn() { ui::window_close_here(w) })
+    close_aux_window(w)
   }
 }
 
@@ -530,7 +530,7 @@ pub fn MiniAppHost::close_all_windows(self : MiniAppHost) -> Unit {
       }
       None => ()
     }
-    ui::after_frame(fn() { ui::window_close_here(w) })
+    close_aux_window(w)
   }
 }
 
@@ -774,7 +774,7 @@ fn page_loader(parent : view::View, label : String) -> Unit {
   let _ = parent.box(fn(l : view::View) -> Unit {
     let _ = l.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Status, label=label))))
     let icon = comma_ui::icon_node(l, comma_app::ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary })
-    let _ = icon.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * icon.cycle(1000.0) } }))
+    ui::cycle_spin(icon, 1000.0)
   })
 }
 

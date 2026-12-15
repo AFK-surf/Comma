@@ -86,12 +86,6 @@ defmodule Salix.App do
     SystemsRuntime.put_env(:salix_agent, :calendar_mod, Salix.Bindings.AgentCalendar)
     SystemsRuntime.put_env(:salix_agent, :meeting_mod, Salix.Bindings.AgentMeeting)
 
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :meeting_activation_provenance_mod,
-      Salix.Bindings.MeetingActivationProvenance
-    )
-
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, Salix.Bindings.AgentIMProvider)
     SystemsRuntime.put_env(:salix_agent, :visible_reply_mod, Salix.Bindings.AgentVisibleReply)
     SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, SalixMCP.Provider)

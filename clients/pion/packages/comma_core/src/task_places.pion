@@ -70,6 +70,10 @@ struct DevicesState {
   mut machines_ws : String
   mut computers : Option[Array[comma_protocol::WorkspaceComputer]]
   mut machines_out : Int
+  mut machines_epoch : Int
+  // Whether each list has answered since entering the workspace.
+  mut computers_live : Bool
+  mut stations_live : Bool
 }
 
 fn new_devices_state() -> DevicesState {
@@ -107,6 +111,9 @@ fn new_devices_state() -> DevicesState {
     machines_ws: "",
     computers: None,
     machines_out: 0,
+    machines_epoch: 0,
+    computers_live: false,
+    stations_live: false,
   }
 }
 
@@ -1375,10 +1382,36 @@ fn at_ms_of(at : Option[Double]) -> Int64 {
 }
 
 ///|
+/// Task `conv`'s Activity and latest unsettled milestone, cached per chat message/history revision.
+pub fn Core::task_activity_and_live(self : Core, conv : String) -> (Array[TaskActivityGroup], String) {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return ([], "") }
+  if c.activity_cache_rev == c.activity_data_rev {
+    match c.activity_cache {
+      Some(cached) => return cached
+      None => ()
+    }
+  }
+  let res = self.read_task_activity(conv)
+  c.activity_cache = Some(res)
+  c.activity_cache_rev = c.activity_data_rev
+  res
+}
+
+///|
 /// Task `conv`'s Activity (taskActivity.ts `readActivity`, without the Loop's runs): its milestones in order, grouped
 /// under what each followed; a group with no milestone left out, but the brief's. Empty while the Task has none.
 pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGroup] {
-  let c = match self.chats.get(conv) { Some(c) => c; None => return [] }
+  self.task_activity_and_live(conv).0
+}
+
+///|
+/// The latest unsettled milestone title for the current round of Task `conv` (taskActivity.ts `liveMilestone`).
+pub fn Core::task_live_milestone(self : Core, conv : String) -> String {
+  self.task_activity_and_live(conv).1
+}
+
+fn Core::read_task_activity(self : Core, conv : String) -> (Array[TaskActivityGroup], String) {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return ([], "") }
   let groups : Array[TaskActivityGroup] = []
   let mut any = false
   // (taskActivity.ts `readActivity`: the last message the transcript shows, and the milestones whose Agent has not
@@ -1388,6 +1421,16 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
   // (the history read for it before what the transcript holds, then what it holds (conversationChannel.ts
   // `withActivityHistory`))
   for m in with_activity_history(c) {
+    let is_loop_wake = m.actor_type == "system" && (match m.raw.get("agent_input") {
+      Some(ai) => match ai.get("trusted_origin") {
+        Some(to) => to.get_str("provider") == Some("loop")
+        None => false
+      }
+      None => false
+    })
+    if is_loop_wake {
+      awaiting.clear()
+    }
     // (no message of the conversation's: a runtime notice, a Worker's input)
     if m.is_runtime_hidden() {
       continue
@@ -1444,7 +1487,13 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
     }
   }
   if !any {
-    return []
+    return ([], "")
+  }
+  let live_milestone = if awaiting.length() > 0 {
+    let (gi, ei, _, _) = awaiting[awaiting.length() - 1]
+    groups[gi].entries[ei].0
+  } else {
+    ""
   }
   let kept : Array[TaskActivityGroup] = []
   for g in groups {
@@ -1452,5 +1501,5 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
       kept.push(g)
     }
   }
-  kept
+  (kept, live_milestone)
 }

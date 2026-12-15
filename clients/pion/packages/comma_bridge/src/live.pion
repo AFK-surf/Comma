@@ -307,19 +307,26 @@ fn Bridge::inbox_from_model(self : Bridge) -> Unit {
 
 // `part` added to the message `id` of `msgs` (a message of its own at the end when none has that id).
 fn attach(msgs : Array[comma_app_state::Message], id : String, part : comma_app_state::Part) -> Unit {
+  attach_all(msgs, id, [part])
+}
+
+// `more` added in order to the message `id` of `msgs`, or all in one message of its own at the end.
+fn attach_all(msgs : Array[comma_app_state::Message], id : String, more : Array[comma_app_state::Part]) -> Unit {
   for i, m in msgs {
     if m.id == id && id != "" {
       let parts : Array[comma_app_state::Part] = []
       for p in m.parts {
         parts.push(p)
       }
-      parts.push(part)
+      for p in more {
+        parts.push(p)
+      }
       msgs[i] = comma_app_state::Message::{ ..m, parts }
       return
     }
   }
   let at = if msgs.length() > 0 { msgs[msgs.length() - 1].at_ms } else { 0L }
-  msgs.push(comma_app_state::Message::{ id: "card:" + id, from: "Comma", at_ms: at, parts: [part] })
+  msgs.push(comma_app_state::Message::{ id: "card:" + id, from: "Comma", at_ms: at, parts: more })
 }
 
 // A chat's thread with its cards: each question card and generated UI in its message, each Agent request in the
@@ -380,18 +387,24 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
       (self.ports.dispatch)(comma_core::CoreCmd::LoadDynamicUi(group, conv, d.message_id, d.index))
     }
     let id = "ui:" + key
-    let part = match core.dynamic_ui(group, conv, d.message_id, d.index) {
+    let parts = match core.dynamic_ui(group, conv, d.message_id, d.index) {
       comma_core::DynamicUiStatus::Ready(v) =>
       match ui_card(id, d.title.unwrap_or(""), v) {
         Some(card) => {
           refs.set(id, CardRef::UiRef)
-          comma_app_state::Part::Card(card)
+          [comma_app_state::Part::Card(card)]
         }
-        None => comma_app_state::Part::Markdown(ui_summary(d))
+        None => [comma_app_state::Part::Markdown(ui_summary(d))]
       }
-      _ => comma_app_state::Part::Markdown(ui_summary(d))
+      // (failed: its summary, and the notice with Retry under it (DynamicUiWidget.tsx `WidgetFailureNotice`), never
+      // the summary alone as if it were still coming; both in one message, its own or one made for them)
+      comma_core::DynamicUiStatus::Failed(kind, _) => {
+        refs.set(id, CardRef::UiRetry(group, conv, d.message_id, d.index))
+        [comma_app_state::Part::Markdown(ui_summary(d)), comma_app_state::Part::Card(comma_app_state::Card::UiFailed(id, kind))]
+      }
+      _ => [comma_app_state::Part::Markdown(ui_summary(d))]
     }
-    attach(msgs, d.message_id, part)
+    attach_all(msgs, d.message_id, parts)
   }
   self.attach_requests(msgs, group, conv, cards, refs)
   msgs
@@ -635,8 +648,15 @@ fn Bridge::request_card(self : Bridge, r : comma_protocol::AgentRequest, cards :
         message_id: s.message_id.unwrap_or(""),
         error: s.error.unwrap_or(""),
       }
+      let im_title_key = if s.provider == "slack" {
+        "agent_request_personal_im_title_slack"
+      } else if s.provider == "lark" {
+        "agent_request_personal_im_title_lark"
+      } else {
+        "agent_request_personal_im_title_feishu"
+      }
       comma_app_state::AgentAsk::{
-        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPersonalIm(im), comma_app::msg(if s.provider == "lark" { "agent_request_personal_im_title_lark" } else { "agent_request_personal_im_title_feishu" })),
+        ..comma_app_state::agent_ask(id, comma_app_state::AskKind::AskPersonalIm(im), comma_app::msg(im_title_key)),
         brand: s.provider,
         icon: "GlobeIcon",
         name: provider_name(s.provider),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs Gradle on Linux CI. If memory or disk runs low, it prints the largest
+# Runs Gradle on CI. On Linux, if memory or disk runs low, it prints the largest
 # processes and stops the build, so the job fails with a log instead of the
 # runner losing contact with GitHub and taking the log with it.
 set -euo pipefail
@@ -18,9 +18,36 @@ report() {
 # would download mid-build (minutes from Google, on every run) fails instead.
 gradle_args=(--no-daemon --max-workers=2 --console=plain --build-cache -Pandroid.builder.sdkDownload=false)
 
-# The watch reads Linux's /proc; elsewhere (the macOS unit test runner) Gradle
-# runs unwatched.
+# Digit limits keep Bash arithmetic and Gradle's int parsing from overflowing.
+is_small_count() { [[ "$1" =~ ^[1-9][0-9]{0,8}$ ]]; }
+is_bytes() { [[ "$1" =~ ^[1-9][0-9]{0,17}$ ]]; }
+is_pos_int() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
+
+# The watch reads Linux's /proc; elsewhere (the macOS Tartelet VMs) Gradle
+# runs unwatched. The 2 workers above are for the 2-core Linux containers:
+# a macOS VM with at least 4 cores and 12 GB runs 4 workers and the projects
+# in parallel. CI_GRADLE_MAX_WORKERS sets the count, at most the core count.
 if [[ "$(uname)" != Linux ]]; then
+  ncpu="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+  is_small_count "$ncpu" || ncpu=2
+  memsize="$(sysctl -n hw.memsize 2>/dev/null || true)"
+  is_bytes "$memsize" || memsize=0
+  mem_gb=$((memsize / 1073741824))
+  workers=2
+  if ((mem_gb >= 12 && ncpu >= 4)); then workers=4; fi
+  if is_small_count "${CI_GRADLE_MAX_WORKERS:-}"; then
+    workers=$CI_GRADLE_MAX_WORKERS
+  elif is_pos_int "${CI_GRADLE_MAX_WORKERS:-}"; then
+    workers=$ncpu
+  fi
+  if ((workers > ncpu)); then workers=$ncpu; fi
+  parallel=false
+  gradle_args=("${gradle_args[@]/#--max-workers=2/--max-workers=$workers}")
+  if ((workers > 2)); then
+    parallel=true
+    gradle_args+=(--parallel)
+  fi
+  echo "[ci-gradle] darwin: ncpu=${ncpu} mem=${mem_gb}GB max-workers=${workers} parallel=${parallel}"
   exec ./gradlew "${gradle_args[@]}" "$@"
 fi
 

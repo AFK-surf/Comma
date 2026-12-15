@@ -86,6 +86,7 @@ def text (handover : Term) : String :=
 
 /-- The preamble as the first context message of its generation. -/
 def message (handover : Term) : Term :=
-  .map [(a "id", i 0), (a "role", b "summary"), (a "content", b (text handover))]
+  .map [(a "id", i 0), (a "role", b "summary"), (a "content", b (text handover)),
+    (a "system_part", b "handover_preamble")]
 
 end VerifiedKernel.Session.HandoverQuery

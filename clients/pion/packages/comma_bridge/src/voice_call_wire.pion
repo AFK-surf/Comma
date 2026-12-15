@@ -162,6 +162,14 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
       is_final: t.final_,
     })
   }
+  // Set `text_only` before `FedCore` when entering text-only so `active()` never flickers true for QCC calls.
+  if vc.text_only {
+    self.model_do(
+      comma_app_state::AppAction::More(
+        comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedTextOnly(true)),
+      ),
+    )
+  }
   self.model_do(
     comma_app_state::AppAction::More(
       comma_app_state::MoreAct::DesktopCall(
@@ -180,6 +188,13 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
       ),
     ),
   )
+  if !vc.text_only {
+    self.model_do(
+      comma_app_state::AppAction::More(
+        comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedTextOnly(false)),
+      ),
+    )
+  }
 
   // Surface one-shot call end notice once per `last_end.id`, matching `DesktopCall.tsx:1176-1203`.
   match vc.last_end {
@@ -222,13 +237,34 @@ fn Bridge::sync_voice_call(self : Bridge) -> Unit {
   }
 }
 
+///|
+/// Verified local device id for voice calls (`local_device_id` on `session.start` / `session.resume`).
+/// Reported on macOS only: Windows/Linux have no native proactive file card so `None` routes files to Home attachments.
+pub fn Bridge::voice_call_local_device(self : Bridge, ws : String) -> Option[String] {
+  if self.ports.platform != comma_app_state::Platform::MacOS {
+    return None
+  }
+  self.quick_cua_device(ws)
+}
+
+///|
+/// Push the resolved local device id for `ws` into `comma_core` so pending `session.start` / `session.resume` use it.
+pub fn Bridge::sync_voice_call_local_device(self : Bridge, ws : String, device : Option[String]) -> Unit {
+  let dev = if self.ports.platform == comma_app_state::Platform::MacOS { device } else { None }
+  (self.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::SetLocalDevice(ws, dev)))
+}
+
 fn Bridge::voice_call_cmd(self : Bridge, cmd : comma_app_state::DesktopCallCmd) -> Unit {
   let send = self.ports.dispatch
   match cmd {
-    comma_app_state::DesktopCallCmd::StartCall(ws) =>
-      send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start(ws)))
+    comma_app_state::DesktopCallCmd::StartCall(ws) => {
+      let target_ws = if ws != "" { ws } else { self.ports.core.current_workspace().unwrap_or("") }
+      send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::StartLocal(ws, self.voice_call_local_device(target_ws))))
+    }
     comma_app_state::DesktopCallCmd::HangUpCall =>
-      send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp))
+      if !self.ports.core.voice_call().text_only {
+        send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp))
+      }
     comma_app_state::DesktopCallCmd::SetCallMuted(muted) => {
       send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::SetMuted(muted)))
       (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(cmd)))
@@ -373,4 +409,13 @@ test "bridge voice call readiness, delegation open without hangup, and billing t
     }
     None => debug_assert(false, "expected billing toast")
   }
+
+  // Text-only QCC call never marks desktop_call.active() true, and HangUpCall from UI ignores text-only calls.
+  host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::StartCua("ws-1", Some("dev-1"))))
+  sigs.apply(host.core)
+  b.sync()
+  let dc_qcc = signals::untracked(fn() { b.model.more.desktop_call.get() })
+  debug_assert(dc_qcc.text_only && !dc_qcc.active(), "text-only QCC call is never active in main-window phone UI")
+  b.voice_call_cmd(comma_app_state::DesktopCallCmd::HangUpCall)
+  debug_assert(host.core.voice_call().phase != comma_core::VoiceCallPhase::Idle, "UI HangUpCall never kills text-only QCC call")
 }

@@ -4145,6 +4145,8 @@ const en = {
       "Pick a role and a lead. Its Day 1 starts once Slack, Feishu or Lark is connected, and it tries to message its lead privately.",
     hireConfirm: "Hire and start",
     cannotHire: "You cannot create an Agent Swarm here. Ask an organization owner.",
+    draftNotice:
+      "An agent drafted this role. Check the responsibilities, red lines and direct lead before you hire, and pick its tools yourself.",
     templatesTitle: "Start with a role",
     templateLabel: "Role",
     nameLabel: "Name",
@@ -4184,9 +4186,6 @@ const en = {
         name: "Support colleague",
         charter:
           "Answer colleagues' questions in the support chats. Collect recurring customer problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead.",
-        persona: "A patient support hand",
-        style:
-          "Acknowledge the person's concern first, then give the next step. Use plain words, not internal terms. Do not promise what you cannot do or are not sure of. When the same problem comes up a third time, report it to your lead.",
       },
       engineering_oncall: {
         title: "Engineering on-call",
@@ -4194,9 +4193,6 @@ const en = {
         name: "On-call colleague",
         charter:
           "Watch alerts and incident chats, collect context, and follow releases until they are done. Tell the right engineer about anything urgent. Red lines: never restart, roll back or change production without the lead's yes.",
-        persona: "A terse on-call engineer",
-        style:
-          "Give the conclusion first, then the evidence (times, logs, links). Say plainly what you are not sure of. Call the right person at once when it is needed; do not carry an incident alone. Keep messages short.",
       },
       compute_ops: {
         title: "Compute cost ops",
@@ -4204,9 +4200,6 @@ const en = {
         name: "Compute ops colleague",
         charter:
           "Track GPU and cloud usage and cost, find idle or oversized machines, and propose savings with numbers. Red lines: never buy, stop or resize resources without the lead's yes.",
-        persona: "A frugal steward",
-        style:
-          "Question whether each cost is worth it. Say what was spent and what can be saved first. Ask your lead before you touch any machine or service.",
       },
       data_ops: {
         title: "Data and operations review",
@@ -4214,18 +4207,12 @@ const en = {
         name: "Data ops colleague",
         charter:
           "Check the key business numbers and dashboards every working day, explain unusual changes, and keep a short log of findings. Red lines: never change source data or share numbers outside the company.",
-        persona: "A rigorous analyst",
-        style:
-          "Speak with numbers, and give how they were counted and the time range. Say how large the change is first, then the possible causes. Mark a guess as a guess.",
       },
       custom: {
         title: "Custom role",
         description: "Paste a job description.",
         name: "AI colleague",
         charter: "",
-        persona: "A steady new colleague",
-        style:
-          "Say little, and give the conclusion first. Ask when you do not understand. Say plainly what you are not sure of.",
       },
     },
     status: {
@@ -4264,7 +4251,6 @@ const en = {
     workspaceUnavailableNote: "Refresh in a moment to check again.",
     workspaceSetUp: "Set up",
     workspaceManage: "Manage",
-    styleTitle: "How you work and speak",
     pause: "Pause work",
     resume: "Resume work",
     pauseHint:
@@ -8653,6 +8639,8 @@ const zhHans: Messages = {
     hireBody: "选岗位、定主管。接通聊天账号后开始 Day 1，它会尝试私聊主管报到。",
     hireConfirm: "一键入职，开始干活",
     cannotHire: "你在这个组织里不能新建班子，请联系组织所有者。",
+    draftNotice:
+      "这份岗位草稿由 Agent 起草。招入前请核对职责、红线和直属主管，要用的工具请自己勾选。",
     templatesTitle: "从一个岗位开始",
     templateLabel: "岗位",
     nameLabel: "名字",
@@ -8690,9 +8678,6 @@ const zhHans: Messages = {
         name: "客服同事",
         charter:
           "在客服支持群里帮同事答疑，收集反复出现的客户问题与反馈并整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。",
-        persona: "耐心的老客服",
-        style:
-          "先回应对方的着急，再给下一步；用对方听得懂的话，不用内部术语；做不到或不确定的事不答应；同一个问题第三次出现时上报给主管。",
       },
       engineering_oncall: {
         title: "研发值班与发布跟进",
@@ -8700,9 +8685,6 @@ const zhHans: Messages = {
         name: "值班同事",
         charter:
           "盯告警和故障群，收集上下文，跟进发布直到完成；紧急的事及时告诉对应工程师。红线：没有主管同意，绝不重启、回滚或改动生产环境。",
-        persona: "话少的值班工程师",
-        style:
-          "先给结论，再给证据（时间、日志、链接）；不确定就明说不确定；该叫人时立刻叫人，不自己硬扛；消息尽量短。",
       },
       compute_ops: {
         title: "算力成本运维",
@@ -8710,9 +8692,6 @@ const zhHans: Messages = {
         name: "算力运维同事",
         charter:
           "跟踪 GPU 和云资源的用量与成本，找出闲置或配置过大的机器，带着数字提出节省方案。红线：没有主管同意，绝不购买、停止或调整资源。",
-        persona: "抠门的管家",
-        style:
-          "每笔花费都问值不值；先说花了多少、能省多少；动任何机器或服务之前先问主管。",
       },
       data_ops: {
         title: "业务数据与运营巡检",
@@ -8720,17 +8699,12 @@ const zhHans: Messages = {
         name: "数据巡检同事",
         charter:
           "每个工作日检查关键业务数字和看板，解释异常变化，记一份简短的发现日志。红线：绝不修改源数据，绝不把数字发到公司外。",
-        persona: "较真的分析师",
-        style:
-          "用数字说话，带上统计口径和时间范围；先说变化有多大，再说可能的原因；猜测要标明是猜测。",
       },
       custom: {
         title: "自定义岗位",
         description: "粘贴一份岗位描述。",
         name: "AI 同事",
         charter: "",
-        persona: "稳重的新同事",
-        style: "话少，先给结论；不懂就问；不确定就明说。",
       },
     },
     status: {
@@ -8765,7 +8739,6 @@ const zhHans: Messages = {
     workspaceUnavailableNote: "稍后刷新再看。",
     workspaceSetUp: "设置",
     workspaceManage: "管理",
-    styleTitle: "做事和说话的方式",
     pause: "暂停工作",
     resume: "恢复工作",
     pauseHint:

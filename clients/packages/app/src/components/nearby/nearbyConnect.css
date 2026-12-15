@@ -67,10 +67,6 @@
     var(--motion-easing-smooth-out);
 }
 
-.comma-nearby__close:active {
-  transform: scale(0.92);
-}
-
 .comma-nearby__close svg {
   width: 14px;
   height: 14px;

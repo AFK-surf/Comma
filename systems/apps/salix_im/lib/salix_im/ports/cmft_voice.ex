@@ -6,8 +6,7 @@ defmodule SalixIM.Ports.CmftVoice do
   A Swarm whose Router runs on CMFT (`execution_mode: "cmft"`, not
   `workers_only`) has one public voice: that Router. Slack Triage effects and
   group triage hand their work to the Router there instead of answering in
-  the chat. An AI colleague (`:operator`; `:lead` from a CFT node of an
-  earlier release during a rollout, handled the same) speaks only through
+  the chat. An AI colleague (`:operator`) speaks only through
   its Router and wakes only for batches
   whose senders prove `:internal_only` (`SalixIM.OperatorAudience` — on
   Slack, human senders plus live-verified workspace root bots/apps with a
@@ -28,14 +27,14 @@ defmodule SalixIM.Ports.CmftVoice do
   """
 
   @callback triage_voice(group_id :: String.t()) ::
-              {:ok, :router | :triage | :lead | :operator | :paused} | {:error, term()}
+              {:ok, :router | :triage | :operator | :paused} | {:error, term()}
 
   @callback swarm_paused?(group_id :: String.t()) :: {:ok, boolean()} | {:error, term()}
 
   @optional_callbacks swarm_paused?: 1
 
   @spec triage_voice(String.t()) ::
-          {:ok, :router | :triage | :lead | :operator | :paused} | {:error, term()}
+          {:ok, :router | :triage | :operator | :paused} | {:error, term()}
   def triage_voice(group_id) when is_binary(group_id) and group_id != "" do
     impl().triage_voice(group_id)
   rescue

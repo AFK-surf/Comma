@@ -1,0 +1,109 @@
+// Where a find lands (P-112, 0.1.359: "searched, the content under a fixed header and date moved 1px ~100ms after
+// landing"): from the frame the match is brought into sight, nothing in the thread moves against the page's header,
+// whether the find's own search answers in the open Task or a palette hit opens it; light, as reported.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn fl_msgs() -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  for i in 0..<40 {
+    // (six hours apart: the thread's date line sticks over it)
+    let at = comma_app_state::fixture_now_ms - (40 - i).to_int64() * 6L * 3600000L
+    let w = if i == 10 || i == 25 { "Invoice 1287 at step \{i} is filed." } else { "Step \{i}: the download goes on.\n\nThe checks ran on every platform and the notes are drafted for review." }
+    out.push(comma_app_state::Message::{ id: "a-\{i}", from: "Worker", at_ms: at, parts: [comma_app_state::Part::Markdown(w)] })
+  }
+  out
+}
+
+// (the topmost drawing of `w`: the page's header, over the board's card and the thread's words)
+fn fl_top(t : ui::Tester, w : String) -> Double {
+  let mut y = -1.0
+  for d in t.drawn() {
+    if d.words.contains(w) && d.alpha > 0.5 && d.w > 0.0 && d.h > 0.0 && (y < 0.0 || d.y < y) {
+      y = d.y
+    }
+  }
+  y
+}
+
+// (the match's top, the row over it and the header's title, frame by frame: every one must move with the header)
+fn fl_track(t : ui::Tester, frames : Int, header : String, at_frame : Int, act : () -> Unit) -> Array[(Double, Double, Double)] {
+  let out : Array[(Double, Double, Double)] = []
+  for i in 0..<frames {
+    if i == at_frame {
+      act()
+    }
+    t.run_shown(16.0)
+    let y = match ux_word_rect(t, "Invoice 1287 at step 10") { Some(r) => r.1; None => -1.0 }
+    let y9 = match ux_word_rect(t, "Step 9: the download") { Some(r) => r.1; None => -1.0 }
+    let hd = fl_top(t, header)
+    out.push((y, y9, hd))
+  }
+  out
+}
+
+fn fl_still(seen : Array[(Double, Double, Double)], how : String, from~ : Int = 0) -> Unit {
+  let mut first = -1
+  for i, s in seen {
+    if i >= from && s.0 >= 0.0 && first < 0 {
+      first = i
+    }
+  }
+  debug_assert(first >= 0, "\{how}: the match in sight")
+  let (y0, r0, h0) = seen[first]
+  debug_assert(y0 >= 0.0 && r0 >= 0.0 && h0 >= 0.0, "\{how}: the match, the row over it and the header in sight")
+  for i, s in seen {
+    if i >= first {
+      debug_assert(s.0 >= 0.0 && s.1 >= 0.0 && s.2 >= 0.0, "\{how}, frame \{i}: the match, the row over it and the header in sight")
+      // (to a hundredth of a point: float sums of one move, far under the half point a 2x pixel is)
+      debug_assert((s.0 - s.2 - (y0 - h0)).abs() < 0.01 && (s.1 - s.2 - (r0 - h0)).abs() < 0.01, "\{how}, frame \{i}: the thread moved against the header: \{s.0 - s.2} / \{s.1 - s.2} after \{y0 - h0} / \{r0 - h0}")
+    }
+  }
+}
+
+test "find landing: the find's answer brings its match into sight once, nothing moving after it against the header" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")), tasks=[prv_task("t-q4", "Quarterly invoices", "")], threads=[("t-q4", fl_msgs())])
+  let t = page(m)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchOpen("t-q4")))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::SearchType("1287")))
+  t.run_for(300.0)
+  let seen = fl_track(t, 40, "Quarterly invoices", 0, fn() {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-q4", query: "1287", hits: ["a-10", "a-25"], at: 0, status: "ready" })))))
+  })
+  fl_still(seen, "the find's answer")
+  debug_assert(seen[0].0 >= 0.0, "in sight the frame it answers")
+  t.dispose()
+}
+
+test "find landing: a palette hit opens its Task at the match, the thread never moving against the header as the find answers" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = comma_app_state::AppModel::new(tasks=[prv_task("t-pv", "Download the video", "")], threads=[("t-pv", fl_msgs())])
+  let t = ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0, words_over_held=false)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::OpenPalette)
+  t.run_for(800.0)
+  m.act(comma_app_state::AppAction::PaletteType("1287"))
+  let hit = comma_app_state::TaskHit::{ id: "t-pv", title: "Download the video", title_marks: [], excerpt: "1287", excerpt_marks: [(8, 12)], message: "a-10", updated_ms: comma_app_state::fixture_now_ms }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PaletteFound(Some(comma_app_state::PaletteFound::{ query: "1287", status: "ready", hits: [hit], files: [] })))))
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::PaletteChoose(comma_app_state::PaletteEntry::PaletteHit("t-pv")))
+  // (the find's own search answers ~100 ms after it lands, its first match another Message)
+  let seen = fl_track(t, 45, "Download the video", 6, fn() {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Search(Some(comma_app_state::SearchFeed::{ thread: "t-pv", query: "1287", hits: ["a-25", "a-10"], at: 0, status: "ready" })))))
+  })
+  // (its first frame the palette's own preview, fading over the page, is what holds these words: the page's from the
+  // next)
+  fl_still(seen, "the palette hit", from=1)
+  for i in 1..<6 {
+    debug_assert(seen[i].0 >= 0.0, "frame \{i}: landed at the match before the find's search answers")
+  }
+  t.dispose()
+}

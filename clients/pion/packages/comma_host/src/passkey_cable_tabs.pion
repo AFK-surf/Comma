@@ -100,8 +100,9 @@ fn BrowserPasskeys::run_of(self : BrowserPasskeys, tab : Int) -> Option[CableRun
 
 ///|
 /// A page's request: the document that asked (`document`, its request `id`), the origin it said (`asked_origin`) and
-/// the tab's top document's origin now (`page_origin`), its options (`raw`: `{"kind", "options"}`), whether the page
-/// also takes a security key, and whether the tab can show a dialog now (`can_prompt`: shown, not closing).
+/// the tab's top document's origin now as its web view gives it (`page_origin`; "" or "null": none to trust, refused),
+/// its options (`raw`: `{"kind", "options"}`), whether the page also takes a security key, and whether the tab can show
+/// a dialog now (`can_prompt`: shown, not closing).
 pub fn BrowserPasskeys::ask(self : BrowserPasskeys, tab : Int, document : String, id : Int, asked_origin : String, page_origin : String, raw : String, security_key : Bool, can_prompt : Bool) -> Unit {
   let t = self.tab(tab)
   let settle = fn(o : PasskeyOutcome) { self.settled.push(PasskeySettled::{ tab, document, id, outcome: o }) }
@@ -111,7 +112,9 @@ pub fn BrowserPasskeys::ask(self : BrowserPasskeys, tab : Int, document : String
   let parsed = cable_request(raw)
   let why = match parsed {
     CableAsk::Invalid(fields) => "invalid options (" + fields + ")"
-    _ if page_origin == "" || page_origin != asked_origin => "the page changed"
+    // (a frame whose origin its web view gives none to trust: never a page's own word of it)
+    _ if page_origin == "" || page_origin == "null" => "the frame's origin is not known"
+    _ if page_origin != asked_origin => "the page changed"
     _ if !can_prompt => "the tab is in the background"
     _ => ""
   }

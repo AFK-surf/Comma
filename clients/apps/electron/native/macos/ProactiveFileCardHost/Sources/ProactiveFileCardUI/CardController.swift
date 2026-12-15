@@ -71,6 +71,7 @@ package final class CardController {
     private var lastPrimaryPress: TimeInterval = -.infinity
     /// Main hid the suggestion while its file was being dragged out: it leaves once the drag ends.
     private var leavesAfterDrag: CardCloseReason?
+    private var pendingWindowCornerReposition = false
     private var dismissTimer: CardTimer?
     private var dismissRemaining: TimeInterval = 0
     private var dismissStartedAt: TimeInterval?
@@ -85,17 +86,54 @@ package final class CardController {
     private var currentMasks: FieldMetrics.Masks?
     /// Waits for the first frame of a new card before saying it is shown.
     private var shownTicker: CardTimer?
+    package struct PreparedDragImages {
+        package let icon: NSImage
+        package let label: NSImage
+        package let iconPadding: CGFloat
+        package let labelInset: CGSize
+        package let scale: CGFloat
+        package let isDark: Bool
+        package let increasedContrast: Bool
+    }
+    private struct DragImageCacheKey: Equatable {
+        let cardId: String
+        let fileName: String
+        let fileExtension: String
+        let fileKind: FileKind
+        let shownName: String
+        let thumbnailPNG: Data?
+        let dark: Bool
+        let increasedContrast: Bool
+        let scale: CGFloat
+    }
+    private(set) var preparedDragImages: PreparedDragImages?
+    private var dragImageCacheKey: DragImageCacheKey?
+    private(set) var dragImageRenderCount = 0
+    nonisolated(unsafe) private var accessibilityObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var appActivationObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var activeSpaceObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
 
     /// Screens, for placing a suggestion. Tests replace it.
     var screens: () -> [(frame: CGRect, visibleFrame: CGRect)] = {
         NSScreen.screens.map { ($0.frame, $0.visibleFrame) }
     }
-    var primaryScreenHeight: () -> CGFloat = { NSScreen.screens.first?.frame.height ?? 0 }
+    var primaryScreenHeight: () -> CGFloat = {
+        (NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first)?.frame.height ?? 0
+    }
     var reduceMotion: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     var reduceTransparency: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
     var increaseContrast: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast }
+    /// Backing scale override for drag image rendering; nil uses `panel.backingScaleFactor`.
+    var backingScale: (() -> CGFloat)?
     /// Where the pointer is, in screen coordinates. Tests replace it.
     var pointerLocation: () -> NSPoint = { NSEvent.mouseLocation }
+    /// Optional test override for frontmost window bounds; nil uses `defaultFrontmostWindowBounds`.
+    var frontmostWindowBounds: (() -> CGRect?)?
+    /// Zero-PII diagnostic sink for `.windowCorner` placement. Tests may override.
+    var logWindowCornerDiagnostic: (String) -> Void = { line in
+        FileHandle.standardError.write(Data("\(line)\n".utf8))
+    }
     /// The mouse buttons held down anywhere. Tests replace it.
     var pressedMouseButtons: () -> Int = { NSEvent.pressedMouseButtons }
     /// How long a moving box must be still before the suggestion shows again there.
@@ -128,6 +166,8 @@ package final class CardController {
     }
     /// Looks up an in-process AppKit window by its window number. Tests may override.
     var windowForNumber: (Int) -> NSWindow? = { NSApp.window(withWindowNumber: $0) }
+    /// Raises the panel without activating the host app. Tests may override to observe ordering calls.
+    var orderFrontPanel: (NSWindow) -> Void = { $0.orderFrontRegardless() }
     /// Hands a scroll the panel caught on to the window below it, once.
     /// Tests replace it.
     var repostScroll: (NSEvent) -> Void = { event in
@@ -159,6 +199,21 @@ package final class CardController {
         model.activate = { [weak self] target in self?.activate(target) }
     }
 
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let observer = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let observer = activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     var isShowing: Bool { model.content != nil && !isExiting }
     /// Showing and taking the pointer: not while it moves with a window.
     private var isInteractive: Bool { isShowing && !relocating }
@@ -167,14 +222,19 @@ package final class CardController {
         switch command {
         case let .show(content):
             show(content)
-        case let .reposition(cardId, anchorRect, anchoring):
-            reposition(cardId: cardId, anchorRect: anchorRect, anchoring: anchoring)
+        case let .reposition(cardId, target):
+            reposition(cardId: cardId, target: target)
         case let .updateMode(cardId, actionMode, primaryActionLabel, notice):
             guard model.content?.cardId == cardId, !isExiting else { return }
             model.actionMode = actionMode
             model.primaryActionLabel = primaryActionLabel
             model.notice = notice
             widenForNewWords()
+            prepareDragImages()
+        case let .updateThumbnail(cardId, png):
+            guard model.content?.cardId == cardId, !isExiting else { return }
+            model.updateThumbnail(png)
+            prepareDragImages()
         case let .hide(cardId, immediate):
             guard model.content?.cardId == cardId else { return }
             if immediate { closeNow(.hidden) } else { beginLeaving(.hidden) }
@@ -187,9 +247,17 @@ package final class CardController {
 
     func show(_ content: CardContent) {
         let width = CardMetrics.width(for: content)
-        let placed = place(
-            cardSize: CardMetrics.contentSize(width: width), anchorRect: content.anchorRect, anchoring: content.anchoring
-        )
+        let placed = place(cardSize: CardMetrics.contentSize(width: width), placementSpec: content.placementSpec)
+        let targetWindowNumber: Int
+        let isWindowCorner: Bool
+        switch content.placementSpec {
+        case let .anchored(_, _, winNo):
+            targetWindowNumber = winNo
+            isWindowCorner = false
+        case .windowCorner:
+            targetWindowNumber = 0
+            isWindowCorner = true
+        }
         let placement: CardPlacement
         switch placed {
         case let .success(found):
@@ -214,12 +282,14 @@ package final class CardController {
         exitReason = nil
         isDragging = false
         leavesAfterDrag = nil
+        pendingWindowCornerReposition = false
         scrollPassThrough = false
         scrollTimer?.cancel()
         scrollTimer = nil
         // A new card's first press is never taken for a repeat of the last card's.
         if !sameCard { lastPrimaryPress = -.infinity }
         panel.appearance = Self.appearance(content.appearance)
+        panel.configureWindowStyle(floating: isWindowCorner)
         model.reduceMotion = reduceMotion()
         model.increasedContrast = increaseContrast()
         let restyled = useFieldStyle(reduceTransparency() || model.increasedContrast ? .plate : .backdrop)
@@ -236,7 +306,7 @@ package final class CardController {
             // A field made anew for another style starts gone: it is there at once.
             if restyled { setPresented(true) }
             panel.setFrame(panelFrame(placement), display: true)
-            orderAbove(content.targetWindowNumber)
+            orderAbove(targetWindowNumber, forceFront: isWindowCorner)
             guard canGuaranteeScrollPassThrough() else {
                 panel.ignoresMouseEvents = true
                 if shownCardId == content.cardId {
@@ -259,7 +329,7 @@ package final class CardController {
             layoutField()
             setPresented(false)
             panel.setFrame(panelFrame(placement), display: false)
-            orderAbove(content.targetWindowNumber)
+            orderAbove(targetWindowNumber, forceFront: isWindowCorner)
             guard panel.isVisible else {
                 // Nothing reached the screen.
                 emit(.skipped(cardId: content.cardId, reason: .noScreen))
@@ -274,11 +344,14 @@ package final class CardController {
             }
             animatePresented(true, duration: CardMotion.enterDuration, curve: CardMotion.enterCurve)
         }
+        prepareDragImages()
+        startPointerWatch()
+        startAccessibilityWatch()
+        if isWindowCorner { startWindowCornerWatch() } else { stopWindowCornerWatch() }
+        syncPointerPassThrough(at: pointerLocation())
         if shownCardId != content.cardId {
             confirmShown(content)
         }
-        startPointerWatch()
-        syncPointerPassThrough(at: pointerLocation())
     }
 
     /// Says `shown` on the display's first refresh callback only if the card is
@@ -365,13 +438,25 @@ package final class CardController {
     /// The box moved or grew: the suggestion follows on a critically damped
     /// spring from wherever it is, however often the box moves. Nothing
     /// enters again and nothing is announced.
-    func reposition(cardId: String, anchorRect: AnchorRect, anchoring: CardAnchoring? = nil) {
+    func reposition(cardId: String, target: CardRepositionTarget) {
         guard let content = model.content, content.cardId == cardId, !isExiting else { return }
+        switch target {
+        case .windowCorner:
+            repositionForWindowCornerEvent()
+        case let .anchored(anchorRect, anchoring):
+            repositionAnchored(content: content, anchorRect: anchorRect, anchoring: anchoring)
+        }
+    }
+
+    private func repositionAnchored(content: CardContent, anchorRect: AnchorRect, anchoring: AnchorPlacement?) {
+        guard case let .anchored(_, currentPlacement, winNo) = content.placementSpec else { return }
         let anchor = anchorFrame(anchorRect)
         // A frame that cannot be a box is a glitch in what was read: stay put.
         guard anchor.width > 0, anchor.height > 0, anchor.minX.isFinite, anchor.minY.isFinite else { return }
-        if let anchoring, anchoring != content.anchoring { model.updateAnchoring(anchoring) }
-        switch place(cardSize: model.contentSize, anchorRect: anchorRect, anchoring: anchoring ?? content.anchoring) {
+        let nextPlacement = anchoring ?? currentPlacement
+        if nextPlacement != currentPlacement { model.updateAnchoring(nextPlacement) }
+        let spec: CardPlacementSpec = .anchored(anchorRect: anchorRect, placement: nextPlacement, targetWindowNumber: winNo)
+        switch place(cardSize: model.contentSize, placementSpec: spec) {
         case let .failure(reason):
             beginLeaving(CardCloseReason(reason))
         case let .success(placement):
@@ -432,6 +517,9 @@ package final class CardController {
         relocating = false
         relocationTarget = nil
         panel.setFrame(target, display: true)
+        if case .windowCorner = model.content?.placementSpec {
+            orderFrontPanel(panel)
+        }
         animatePresented(true, duration: CardMotion.enterDuration, curve: CardMotion.enterCurve)
         syncPointerPassThrough(at: pointerLocation())
     }
@@ -520,11 +608,14 @@ package final class CardController {
             return
         }
         if isDragging {
-            // The file is still on its way out; the suggestion goes once the drag ends.
+            // The file is still on its way out; drop controller's cached bitmaps now
+            // (the live NSDraggingSession already holds its components) and leave once the drag ends.
+            clearPreparedDragImages()
             leavesAfterDrag = reason
             panel.ignoresMouseEvents = true
             return
         }
+        clearPreparedDragImages()
         isExiting = true
         exitReason = reason
         generation += 1
@@ -571,6 +662,7 @@ package final class CardController {
         generation += 1
         isExiting = false
         exitReason = nil
+        prepareDragImages()
         animatePresented(true, duration: CardMotion.enterDuration, curve: CardMotion.enterCurve)
         startAutoDismiss(content.autoDismissMs)
     }
@@ -580,6 +672,8 @@ package final class CardController {
         shownTicker?.cancel()
         shownTicker = nil
         stopPointerWatch()
+        stopAccessibilityWatch()
+        stopWindowCornerWatch()
         stopFollowing()
         stopRelocating()
         stopAutoDismiss()
@@ -588,11 +682,13 @@ package final class CardController {
         panel.ignoresMouseEvents = true
         panel.orderOut(nil)
         model.clear()
+        clearPreparedDragImages()
         placement = nil
         isExiting = false
         exitReason = nil
         isDragging = false
         leavesAfterDrag = nil
+        pendingWindowCornerReposition = false
         shownCardId = nil
     }
 
@@ -672,16 +768,89 @@ package final class CardController {
     }
 
     private func place(
-        cardSize: CGSize, anchorRect: AnchorRect, anchoring: CardAnchoring
+        cardSize: CGSize, placementSpec: CardPlacementSpec, windowCornerTrigger: String = "show"
     ) -> Result<CardPlacement, CardSkipReason> {
-        switch anchoring {
-        case .outside:
+        switch placementSpec {
+        case let .anchored(anchorRect, .outside, _):
             CardPlacementSolver.place(cardSize: cardSize, anchor: anchorFrame(anchorRect), screens: screens())
-        case let .inside(avoid):
+        case let .anchored(anchorRect, .inside(avoid), _):
             CardPlacementSolver.placeInside(
                 cardSize: cardSize, box: anchorFrame(anchorRect), avoid: avoid.map(anchorFrame), screens: screens()
             )
+        case .windowCorner:
+            placeWindowCorner(cardSize: cardSize, trigger: windowCornerTrigger)
         }
+    }
+
+    private func placeWindowCorner(cardSize: CGSize, trigger: String) -> Result<CardPlacement, CardSkipReason> {
+        let currentScreens = screens()
+        let windowFrame = frontmostWindowBounds.map { $0() }
+            ?? Self.defaultFrontmostWindowBounds(
+                primaryScreenHeight: primaryScreenHeight(),
+                minSize: CardPlacementSolver.minimumWindowSize(for: cardSize),
+                screens: currentScreens
+            )
+        let result = CardPlacementSolver.placeWindowCorner(
+            cardSize: cardSize, windowFrame: windowFrame, pointerLocation: pointerLocation(), screens: currentScreens
+        )
+        if case let .success(placed) = result {
+            let app = NSWorkspace.shared.frontmostApplication
+            let winDesc = windowFrame.map {
+                "\(Int($0.width.rounded()))x\(Int($0.height.rounded()))@\(Int($0.origin.x.rounded())),\(Int($0.origin.y.rounded()))"
+            } ?? "none"
+            logWindowCornerDiagnostic(
+                "[windowCorner] trigger=\(trigger) frontmost=\(app?.bundleIdentifier ?? "none") pid=\(app?.processIdentifier ?? 0)"
+                    + " match=\(windowFrame != nil ? "layer0" : "screen") win=\(winDesc)"
+                    + " card=\(Int(placed.cardFrame.origin.x.rounded())),\(Int(placed.cardFrame.origin.y.rounded())) screens=\(currentScreens.count)"
+            )
+        }
+        return result
+    }
+
+    /// Queries the frontmost other application's top normal on-screen window in AppKit screen coordinates.
+    /// Zero polling, zero AX, zero Screen Recording permission: reads only PID, layer, alpha, and bounds
+    /// (never `kCGWindowName`).
+    static func defaultFrontmostWindowBounds(
+        primaryScreenHeight: CGFloat,
+        minSize: CGSize = CGSize(width: 120, height: 80),
+        screens: [(frame: CGRect, visibleFrame: CGRect)] = []
+    ) -> CGRect? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != ProcessInfo.processInfo.processIdentifier,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        return firstMatchingWindowBounds(in: list, ownerPID: pid, primaryScreenHeight: primaryScreenHeight, minSize: minSize, screens: screens)
+    }
+
+    static func firstMatchingWindowBounds(
+        in list: [[String: Any]], ownerPID: pid_t, primaryScreenHeight: CGFloat,
+        minSize: CGSize = CGSize(width: 120, height: 80),
+        screens: [(frame: CGRect, visibleFrame: CGRect)] = []
+    ) -> CGRect? {
+        for entry in list {
+            guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == ownerPID,
+                  (entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  ((entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 0) > 0,
+                  let dict = entry[kCGWindowBounds as String] as? NSDictionary,
+                  let b = CGRect(dictionaryRepresentation: dict),
+                  b.width >= minSize.width, b.height >= minSize.height,
+                  b.origin.x.isFinite, b.origin.y.isFinite, b.width.isFinite, b.height.isFinite
+            else { continue }
+            let rect = CGRect(x: b.origin.x, y: primaryScreenHeight - (b.origin.y + b.height), width: b.width, height: b.height)
+            if !screens.isEmpty {
+                guard let best = screens
+                    .compactMap({ s -> (CGRect, CGFloat)? in
+                        let i = s.frame.intersection(rect)
+                        return (!i.isNull && i.width > 0 && i.height > 0) ? (s.visibleFrame, i.width * i.height) : nil
+                    })
+                    .max(by: { $0.1 < $1.1 })?.0
+                else { continue }
+                let vis = rect.intersection(best)
+                guard !vis.isNull, vis.width >= minSize.width, vis.height >= minSize.height else { continue }
+            }
+            return rect
+        }
+        return nil
     }
 
     private func anchorFrame(_ rect: AnchorRect) -> CGRect {
@@ -690,10 +859,14 @@ package final class CardController {
 
     /// Just above the window the message box is in, so a window brought over
     /// that one covers the suggestion too; ordered again on each show.
-    private func orderAbove(_ windowNumber: Int) {
-        if windowNumber > 0 { panel.order(.above, relativeTo: windowNumber) }
-        // No window to stand above (or it is gone): in front, still without activating.
-        if !panel.isVisible { panel.orderFrontRegardless() }
+    private func orderAbove(_ windowNumber: Int, forceFront: Bool = false) {
+        if forceFront {
+            orderFrontPanel(panel)
+        } else {
+            if windowNumber > 0 { panel.order(.above, relativeTo: windowNumber) }
+            // No window to stand above (or it is gone): in front, still without activating.
+            if !panel.isVisible { orderFrontPanel(panel) }
+        }
         panel.ensureScrollMaskedIfInteractive()
     }
 
@@ -776,8 +949,20 @@ package final class CardController {
         if let primary = model.regions[.primary], reach(primary, left: slop, right: half).contains(point) { return .primary }
         if let dismiss = model.regions[.dismiss], reach(dismiss, left: half, right: slop).contains(point) { return .dismiss }
         // A file that cannot be dragged is no control: the pointer goes through it.
-        if model.canDrag, let visual = model.regions[.visual], reach(visual, left: slop, right: slop).contains(point) {
-            return .visual
+        if model.canDrag {
+            let visualBridge = CardMetrics.visualGap / 2
+            if let visual = model.regions[.visual], reach(visual, left: slop, right: visualBridge).contains(point) {
+                return .visual
+            }
+            if let title = model.regions[.title] {
+                let titleHit = CGRect(
+                    x: title.minX - visualBridge,
+                    y: title.minY - slop,
+                    width: title.width + visualBridge + min(slop, CardMetrics.textGap / 2),
+                    height: title.height + slop
+                )
+                if titleHit.contains(point) { return .visual }
+            }
         }
         return nil
     }
@@ -830,7 +1015,7 @@ package final class CardController {
 
     /// A finished press on a control, by the pointer or by assistive tech.
     func activate(_ target: CardTarget, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-        guard !isExiting, let content = model.content else { return }
+        guard !isExiting, !isDragging, leavesAfterDrag == nil, let content = model.content else { return }
         switch target {
         case .primary:
             // One press is one action, however quickly it is repeated.
@@ -852,23 +1037,118 @@ package final class CardController {
         return visual.offsetBy(dx: model.insets.left, dy: model.insets.top)
     }
 
-    func dragImage() -> NSImage {
-        let renderer = ImageRenderer(content: dragPreview())
-        renderer.scale = panel.backingScaleFactor
-        return renderer.nsImage ?? NSImage(size: NSSize(width: CardMetrics.thumbnail, height: CardMetrics.thumbnail))
+    /// Union of `.visual` and `.title` in `CardHostingView` coordinates (falls back to `.visual` when `.title` is absent).
+    func dragHandleFrameInView() -> CGRect? {
+        guard let visual = model.regions[.visual] else { return nil }
+        let union = model.regions[.title].map { visual.union($0) } ?? visual
+        return union.offsetBy(dx: model.insets.left, dy: model.insets.top)
     }
 
-    private func dragPreview() -> some View {
-        Group {
-            if let content = model.content {
-                CardVisual(content: content, thumbnail: model.thumbnail)
-                    .environment(\.colorScheme, panel.effectiveAppearance.isDark ? .dark : .light)
-            }
+    func refreshDragImagesIfNeeded() {
+        prepareDragImages()
+    }
+
+    func prepareDragImages() {
+        guard !isExiting, leavesAfterDrag == nil, let content = model.content, content.canDrag else {
+            clearPreparedDragImages()
+            return
         }
-        .frame(
-            width: model.content.map(CardMetrics.visualWidth) ?? CardMetrics.thumbnail,
-            height: CardMetrics.thumbnail
+        let dark = (panel.appearance ?? hostingView.effectiveAppearance).isDark
+        let scale = max(backingScale?() ?? panel.backingScaleFactor, 1)
+        let key = DragImageCacheKey(
+            cardId: content.cardId,
+            fileName: content.fileName,
+            fileExtension: content.fileExtension,
+            fileKind: content.fileKind,
+            shownName: model.shownName,
+            thumbnailPNG: content.thumbnailPNG,
+            dark: dark,
+            increasedContrast: model.increasedContrast,
+            scale: scale
         )
+        if dragImageCacheKey == key, preparedDragImages != nil { return }
+        let scheme: ColorScheme = dark ? .dark : .light
+        guard let icon = renderDragImage(
+            CardDragIcon(content: content, thumbnail: model.thumbnail).environment(\.colorScheme, scheme),
+            scale: scale
+        ),
+            let label = renderDragImage(
+                CardDragLabel(name: model.shownName, increasedContrast: model.increasedContrast)
+                    .environment(\.colorScheme, scheme),
+                scale: scale
+            )
+        else {
+            clearPreparedDragImages()
+            return
+        }
+        preparedDragImages = PreparedDragImages(
+            icon: icon,
+            label: label,
+            iconPadding: CardDragIcon.padding,
+            labelInset: CardDragLabel.inset,
+            scale: scale,
+            isDark: dark,
+            increasedContrast: model.increasedContrast
+        )
+        dragImageCacheKey = key
+        dragImageRenderCount += 1
+    }
+
+    private func clearPreparedDragImages() {
+        preparedDragImages = nil
+        dragImageCacheKey = nil
+    }
+
+    private func renderDragImage<V: View>(_ view: V, scale: CGFloat) -> NSImage? {
+        let renderer = ImageRenderer(content: view.environment(\.displayScale, scale))
+        renderer.scale = scale
+        renderer.isOpaque = false
+        guard let cg = renderer.cgImage else { return nil }
+        return NSImage(
+            cgImage: cg,
+            size: NSSize(width: CGFloat(cg.width) / scale, height: CGFloat(cg.height) / scale)
+        )
+    }
+
+    func dragImageComponents() -> [NSDraggingImageComponent] {
+        guard let content = model.content, content.canDrag,
+              let visual = model.regions[.visual],
+              let handleFrame = dragHandleFrameInView(),
+              let prepared = preparedDragImages
+        else { return [] }
+        let insets = model.insets
+        let flipped = hostingView.isFlipped
+        func localBase(_ region: CGRect) -> CGRect {
+            let inView = region.offsetBy(dx: insets.left, dy: insets.top)
+            let x = inView.minX - handleFrame.minX
+            let y = flipped ? handleFrame.maxY - inView.maxY : inView.minY - handleFrame.minY
+            return CGRect(x: x, y: y, width: inView.width, height: inView.height)
+        }
+        var components: [NSDraggingImageComponent] = []
+        let iconBase = localBase(visual)
+        let icon = NSDraggingImageComponent(key: .icon)
+        icon.contents = prepared.icon
+        icon.frame = CGRect(
+            x: iconBase.midX - prepared.icon.size.width / 2,
+            y: iconBase.midY - prepared.icon.size.height / 2,
+            width: prepared.icon.size.width,
+            height: prepared.icon.size.height
+        )
+        components.append(icon)
+
+        if let title = model.regions[.title], !model.shownName.isEmpty {
+            let titleBase = localBase(title)
+            let label = NSDraggingImageComponent(key: .label)
+            label.contents = prepared.label
+            label.frame = CGRect(
+                x: titleBase.minX - prepared.labelInset.width,
+                y: titleBase.midY - prepared.label.size.height / 2,
+                width: prepared.label.size.width,
+                height: prepared.label.size.height
+            )
+            components.append(label)
+        }
+        return components
     }
 
     func dragBegan() {
@@ -880,14 +1160,24 @@ package final class CardController {
         emit(.action(cardId: content.cardId, action: .dragStarted))
     }
 
-    func dragEnded() {
+    func dragEnded(completed: Bool = false) {
+        guard isDragging else { return }
+        let cardId = model.content?.cardId
         isDragging = false
         model.dragging = false
+        if let cardId {
+            emit(.action(cardId: cardId, action: completed ? .dragCompleted : .dragCancelled))
+        }
         if let reason = leavesAfterDrag {
             leavesAfterDrag = nil
             beginLeaving(reason)
             return
         }
+        if pendingWindowCornerReposition {
+            pendingWindowCornerReposition = false
+            repositionForWindowCornerEvent()
+        }
+        updateAutoDismiss()
         syncPointerPassThrough(at: pointerLocation())
     }
 
@@ -1038,10 +1328,133 @@ package final class CardController {
         monitors.removeAll()
     }
 
+    private func startAccessibilityWatch() {
+        guard accessibilityObserver == nil else { return }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.accessibilityDisplayOptionsDidChange() }
+        }
+    }
+
+    private func stopAccessibilityWatch() {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            accessibilityObserver = nil
+        }
+    }
+
+    func accessibilityDisplayOptionsDidChange() {
+        guard isShowing else { return }
+        model.reduceMotion = reduceMotion()
+        model.increasedContrast = increaseContrast()
+        let restyled = useFieldStyle(reduceTransparency() || model.increasedContrast ? .plate : .backdrop)
+        layoutField()
+        if restyled, !relocating { setPresented(true) }
+        prepareDragImages()
+    }
+
+    private func startWindowCornerWatch() {
+        if appActivationObserver == nil {
+            appActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repositionForWindowCornerEvent() }
+            }
+        }
+        if activeSpaceObserver == nil {
+            activeSpaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repositionForWindowCornerEvent() }
+            }
+        }
+        if screenParametersObserver == nil {
+            screenParametersObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.repositionForWindowCornerEvent() }
+            }
+        }
+    }
+
+    private func stopWindowCornerWatch() {
+        if let observer = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            appActivationObserver = nil
+        }
+        if let observer = activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            activeSpaceObserver = nil
+        }
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParametersObserver = nil
+        }
+    }
+
+    private func orderWindowCornerFront() {
+        orderFrontPanel(panel)
+        let current = generation
+        let raise: @MainActor () -> Void = { [weak self] in
+            guard let self, self.generation == current, self.isShowing,
+                  case .windowCorner = self.model.content?.placementSpec
+            else { return }
+            self.orderFrontPanel(self.panel)
+        }
+        if let afterFirstFrame {
+            afterFirstFrame(raise)
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated(raise) }
+        }
+    }
+
+    func repositionForWindowCornerEvent() {
+        guard isShowing,
+              let content = model.content,
+              case .windowCorner = content.placementSpec
+        else { return }
+        if isDragging {
+            pendingWindowCornerReposition = true
+            return
+        }
+        pendingWindowCornerReposition = false
+        guard case let .success(next) = place(
+            cardSize: model.contentSize, placementSpec: .windowCorner, windowCornerTrigger: "event"
+        ) else {
+            return
+        }
+        guard next.cardFrame != placement?.cardFrame else {
+            orderWindowCornerFront()
+            return
+        }
+        let target = panelFrame(next)
+        if model.reduceMotion {
+            stopFollowing()
+            stopRelocating()
+            panel.setFrame(target, display: true)
+            orderWindowCornerFront()
+        } else {
+            relocate(to: target)
+        }
+        self.placement = next
+        syncPointerPassThrough(at: pointerLocation())
+    }
+
     /// For tests: whether anything is left running.
     var isIdle: Bool {
-        monitors.isEmpty && dismissTimer == nil && scrollTimer == nil && ticker == nil && shownTicker == nil
-            && settleTimer == nil
+        monitors.isEmpty && accessibilityObserver == nil
+            && appActivationObserver == nil && activeSpaceObserver == nil && screenParametersObserver == nil
+            && dismissTimer == nil && scrollTimer == nil
+            && ticker == nil && shownTicker == nil && settleTimer == nil
     }
 }
 

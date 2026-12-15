@@ -23,7 +23,7 @@ extern "C" fn comma_point_end_session() -> Unit
 extern "C" fn comma_point_generation(gen : Int) -> Unit
 extern "C" fn comma_point_read(gen : Int, x : Double, y : Double, mode : Int, pid : Int, wid : Int,
   bx : Double, by : Double, bw : Double, bh : Double, len : Ptr) -> Ptr
-extern "C" fn comma_point_read_region(gen : Int, rx : Double, ry : Double, rw : Double, rh : Double, len : Ptr) -> Ptr
+extern "C" fn comma_point_read_region(gen : Int, expected : Int, rx : Double, ry : Double, rw : Double, rh : Double, len : Ptr) -> Ptr
 extern "C" fn comma_point_fill_back(gen : Int, pid : Int, wid : Int, bx : Double, by : Double, bw : Double, bh : Double,
   text : Ptr, text_len : Int64, len : Ptr) -> Ptr
 extern "C" fn comma_point_app_icon(bundle_id : Ptr, len : Ptr) -> Ptr
@@ -51,7 +51,7 @@ pub struct PointEv { gen : Int; picking : Bool; region : Bool; fill_back : Bool;
 
 fn pa_win_spec(what : String, role : String, rect : (Double, Double, Double, Double), hidden~ : Bool = false) -> String {
   let (x, y, w, h) = rect; let n = fn(d : Double) { d.to_string() }
-  (if hidden { "{\"visible\":false," } else { "{" }) + "\"what\":\"" + what + "\",\"role\":\"" + role + "\",\"title\":\"" + comma_app::msg("electron_tray_point_to_ask") + "\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  (if hidden { "{\"visible\":false," } else { "{" }) + "\"what\":\"" + what + "\",\"role\":\"" + role + "\",\"title\":\"" + comma_app::msg("electron_tray_point_to_ask") + "\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":" + (if hidden { "true" } else { "false" }) + ",\"excludeFromCapture\":true,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 pub fn point_ask_overlay_spec(full : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_overlay_what, "point-ask-overlay", full) }
 pub fn point_ask_panel_spec(rect : (Double, Double, Double, Double)) -> String { pa_win_spec(point_ask_panel_what, "point-ask-panel", rect) }
@@ -135,7 +135,7 @@ pub fn run_point_worker(ctx : ui::WorkerCtx[PointCmd, PointEv], latest : AtomicI
     let (x,y,w,h) = cmd.rect
     let len = ptr_alloc(8L)
     let p = if cmd.mode == 3 {
-      comma_point_read_region(cmd.gen, x, y, w, h, len)
+      comma_point_read_region(cmd.gen, cmd.wid, x, y, w, h, len)
     } else {
       comma_point_read(cmd.gen, cmd.x, cmd.y, cmd.mode, cmd.pid, cmd.wid, x, y, w, h, len)
     }
@@ -169,7 +169,9 @@ pub struct PointAskHost {
   mut schedule_auto_close : (Int64) -> Unit
   mut prepare_screenshot : (String, Bytes, (Result[comma_protocol::LocalFileBlock, String]) -> Unit) -> Unit
   state : signals::Signal[comma_app::PointAskUiState]
-  mut warm : Int; mut overlay : Int; mut panel : Int; mut picking : Bool; mut selecting_region : Bool; mut hit : (Int, Int)
+  // (`warm` and `kept`: the panel and the overlay kept hidden, letting every click through, for the next selection of
+  // `kept_for`'s account; `ended` told to their views as a selection ends, so none keeps its words or drag)
+  mut warm : Int; mut kept : Int; mut kept_for : String; ended : signals::Signal[Int]; mut overlay : Int; mut panel : Int; mut picking : Bool; mut selecting_region : Bool; mut hit : (Int, Int)
   mut fill_target : Option[(Int, Int, Double, Double, Double, Double)]
   fill : comma_core::PointFillState
   mut answer_id : String
@@ -184,6 +186,12 @@ pub struct PointAskHost {
   mut account : String; mut ws : String; mut home : String; mut request : String
   mut turn : Option[comma_core::PointTurn]; ids : Array[String]; mut parent : Option[String]
   mut seen : (Int, Int, Int)
+  mut endpoint : Option[PointBridge]
+  mut driving : Option[PointJob]
+  mut last_point : Option[(Double,Double)]
+  mut driven_work : Option[(Double,Double,Double,Double)]
+  mut messages : Int
+  mut before_submit : Option[comma_app::PointAskUiState]
   icon_tried : Map[String, Bool]
 }
 
@@ -200,14 +208,16 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
     },
     schedule_auto_close: fn(delay_ms) { ui::wake_after(delay_ms.to_double()) },
     prepare_screenshot: fn(_, _, done) { done(Err("station_unavailable")) },
-    state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, overlay: 0, panel: 0,
+    state: signals::signal(comma_app::point_ask_closed_ui), warm: 0, kept: 0, kept_for: "", ended: signals::signal(0), overlay: 0, panel: 0,
     picking: false, selecting_region: false, hit: (0,0), fill_target: None, fill: comma_core::PointFillState::new(), answer_id: "",
     notice_until_ms: 0L, prev_region_bundle_id: "", context: None, region_png: None, region_file: None, region_preparing: false, region_required: false, region_gen: 0,
     account: "", ws: "", home: "", request: "", turn: None,
-    ids: [], parent: None, seen: (-1,-1,-1), icon_tried: Map::new() }
+    ids: [], parent: None, seen: (-1,-1,-1), endpoint:None, driving:None, last_point:None, driven_work:None, messages:0, before_submit:None, icon_tried: Map::new() }
+  // (read by the overlay's and the panel's trees, each a window of its own)
+  host.state.set_broadcast(true); host.ended.set_broadcast(true)
   comma_host::window_kind("point-ask-overlay", fn(root, _, _) {
     comma_app::point_ask_overlay_node(root, host.state, fn() { host.read(false) }, fn() { host.read(true) }, fn() { host.cancel() },
-      on_select_region=fn(rect) { host.select_region(rect) })
+      on_select_region=fn(rect) { host.select_region(rect) }, ended=host.ended)
   })
   comma_host::window_kind("point-ask-panel", fn(root, wid, _) {
     comma_app::point_ask_panel_node(root, host.state, fn(text) { host.submit(text) }, fn() {
@@ -221,10 +231,11 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
       }
     }, model=Some(bridge.model), on_voice_guard=fn() {
       host.panel > 0 && host.valid() && !(host.revoked)() && !(host.locked)()
-    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) })
+    }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) }, ended=host.ended)
   })
   ui::when_window_closed(fn(wid) {
     if wid == host.warm { host.warm = 0 }
+    if wid == host.kept { host.kept = 0 }
     if wid > 0 && (wid == host.panel || wid == host.overlay) {
       if wid == host.panel { host.panel = 0 } else { host.overlay = 0 }
       host.cancel()
@@ -239,6 +250,7 @@ pub fn PointAskHost::attach_station_host(self : PointAskHost, station : LocalSta
 
 fn PointAskHost::on_screenshot_prepared(self : PointAskHost, gen : Int, res : Result[comma_protocol::LocalFileBlock, String]) -> Unit {
   if gen != self.region_gen || self.panel <= 0 || !self.valid() || (self.revoked)() { return }
+  if self.expire_drive() { return }
   self.region_preparing = false
   match res {
     Ok(block) => {
@@ -250,7 +262,7 @@ fn PointAskHost::on_screenshot_prepared(self : PointAskHost, gen : Int, res : Re
     }
     Err(_) => {
       self.region_file = None
-      if self.region_required {
+      if self.region_required || self.driving.is_some() {
         if self.state.untracked().awaiting { self.fail() } else { self.cancel() }
       } else {
         // Point clicks already carry full AX ScreenContext; degrade cleanly to text-only if screenshot upload fails.
@@ -317,7 +329,18 @@ pub fn PointAskHost::enter_selection(self : PointAskHost) -> Unit {
   if !self.valid() || (self.revoked)() { self.cancel(); return }
   let full = (self.full)()
   self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: full.0, oy: full.1 })
-  self.overlay = ui::window_open_here(point_ask_overlay_spec(full))
+  if self.kept_for != self.account { self.close_kept() }
+  self.kept_for = self.account
+  if point_kept(self.kept, point_ask_overlay_what) {
+    // (the overlay kept from the last selection, moved to this cursor's screen, taking its clicks again)
+    self.overlay = self.kept; self.kept = 0
+    hostapi::window_set_frame(self.overlay, full.0, full.1, full.2, full.3)
+    hostapi::window_set_visible(self.overlay, true)
+    comma_host::aux_window_mouse(self.overlay, false)
+  } else {
+    self.kept = 0
+    self.overlay = ui::window_open_here(point_ask_overlay_spec(full))
+  }
   if self.overlay <= 0 { self.cancel(); return }
   let _ = ui::window_front_here(self.overlay, activate=false)
   self.read(false)
@@ -325,17 +348,20 @@ pub fn PointAskHost::enter_selection(self : PointAskHost) -> Unit {
 
 fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiState) -> Unit {
   comma_point_drop_preview()
-  ui::window_set_ignores_mouse(self.overlay,true)
-  self.work = ui::screen_work_area_at_cursor()
+  comma_host::aux_window_mouse(self.overlay,true)
+  self.work = self.driven_work.unwrap_or(ui::screen_work_area_at_cursor())
   let frame = self.frame(comma_app::point_input_height())
   self.state.set(comma_app::PointAskUiState::{ ..st, input_top: Some(frame.1+comma_app::point_shadow_insets.1-st.oy) })
-  if self.warm > 0 {
+  if point_kept(self.warm, point_ask_panel_what) {
     self.panel = self.warm; self.warm = 0
     hostapi::window_set_frame(self.panel,frame.0,frame.1,frame.2,frame.3)
     let (side,top,bottom) = comma_app::point_shadow_insets
     ui::window_set_hit_rects(self.panel,[(side,top,frame.2-2.0*side,frame.3-top-bottom)])
     hostapi::window_set_visible(self.panel,true)
+    // (the warm panel was made letting every click through while hidden: it takes its own from now)
+    comma_host::aux_window_mouse(self.panel,false)
   } else {
+    self.warm = 0
     self.panel = ui::window_open_here(point_ask_panel_spec(frame))
     if self.panel <= 0 { self.cancel(); return }
   }
@@ -345,11 +371,18 @@ fn PointAskHost::open_panel_for(self : PointAskHost, st : comma_app::PointAskUiS
 }
 
 fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
-  if self.panel > 0 || self.overlay <= 0 || self.picking || self.selecting_region { return }
+  if self.driving.is_some() || self.panel > 0 || self.overlay <= 0 || self.picking || self.selecting_region { return }
   if !self.valid() || (self.revoked)() { self.cancel(); return }
   let st = self.state.untracked()
   if pick && (self.hit.0 <= 0 || st.bw <= 0.0 || st.protected_target) { return }
   let (x,y) = match (self.cursor)() { Some(p) => p; None => { self.cancel(); return } }
+  self.driven_work = None
+  self.read_at(pick,x,y)
+}
+
+fn PointAskHost::read_at(self : PointAskHost, pick : Bool, x : Double, y : Double) -> Unit {
+  let st = self.state.untracked()
+  if !pick { self.last_point = Some((x,y)) }
   self.picking = pick
   let mode = if !pick { 0 } else if st.window_only { 2 } else { 1 }
   let cmd = PointCmd::{ gen: self.advance(), mode, x, y, pid: self.hit.0, wid: self.hit.1, rect: (st.bx,st.by,st.bw,st.bh), bundle_id: "", text: "", fill_msg_id: "" }
@@ -360,20 +393,25 @@ fn PointAskHost::read(self : PointAskHost, pick : Bool) -> Unit {
   self.fill.clear()
   let cleared = comma_app::PointAskUiState::{ ..st, region_notice: "", editable_mode: "", fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" }
   self.state.set(cleared)
-  self.open_panel_for(cleared)
+  if self.driving.is_none() { self.open_panel_for(cleared) }
 }
 
 pub fn PointAskHost::select_region(self : PointAskHost, rect : (Double, Double, Double, Double)) -> Unit {
+  if self.driving.is_some() || rect.2 < 12.0 || rect.3 < 12.0 { return }
+  self.driven_work = None
+  self.region_at(rect,0)
+}
+
+fn PointAskHost::region_at(self : PointAskHost, rect : (Double,Double,Double,Double), expected : Int) -> Unit {
   if self.panel > 0 || self.overlay <= 0 || self.picking || self.selecting_region { return }
   if !self.valid() || (self.revoked)() { self.cancel(); return }
-  if rect.2 < 12.0 || rect.3 < 12.0 { return }
   self.selecting_region = true
   self.picking = true
   self.notice_until_ms = 0L
   let st = self.state.untracked()
   self.prev_region_bundle_id = st.bundle_id
   self.state.set(comma_app::PointAskUiState::{ ..st, drag_preview: Some(rect), committing_region: true, region_notice: "" })
-  let cmd = PointCmd::{ gen: self.advance(), mode: 3, x: rect.0, y: rect.1, pid: 0, wid: 0, rect, bundle_id: "", text: "", fill_msg_id: "" }
+  let cmd = PointCmd::{ gen: self.advance(), mode: 3, x: rect.0, y: rect.1, pid: 0, wid: expected, rect, bundle_id: "", text: "", fill_msg_id: "" }
   if !self.worker.send(cmd) { self.cancel() }
 }
 
@@ -438,17 +476,25 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
   if ev.region {
     if self.overlay <= 0 || self.panel > 0 { return }
   } else if ev.picking {
-    if self.panel <= 0 { return }
+    if self.panel <= 0 && self.driving.is_none() { return }
   } else if self.overlay <= 0 || self.panel > 0 {
     return
   }
   if !self.valid() || (self.revoked)() || (ev.picking && (self.locked)()) { self.cancel(); return }
+  if self.expire_drive() { return }
   self.picking = false
   self.selecting_region = false
   let st = self.state.untracked()
   let v = json::parse(ev.raw).unwrap_or(json::Json::Null)
   if ev.region {
-    let aborted = v.get_bool("aborted").unwrap_or(true)
+    let expected = match self.driving { Some(job) => job.command.expected; None => 0 }
+    if v.get_str("abortReason") == Some("target_changed") ||
+       (expected != 0 && v.get_i64("window_id").unwrap_or(expected.to_int64()).to_int() != expected) {
+      self.state.set(comma_app::PointAskUiState::{ ..st, drag_preview:None, committing_region:false })
+      self.changed_target()
+      return
+    }
+    let aborted = v.get_bool("aborted").unwrap_or(true) || v.get_bool("stale").unwrap_or(false)
     let prot = v.get_bool("protected").unwrap_or(false)
     let png_b64 = v.get_str("screenshot_png_base64").unwrap_or("")
     let png_bytes = if png_b64 != "" { match base64::decode(png_b64) { Ok(bs) if bs.length() > 0 => Some(bs); _ => None } } else { None }
@@ -509,17 +555,26 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
     self.notice_until_ms = (self.now_ms)() + 3000L
     self.hit = (0, 0); self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false
     self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, protected_target: prot, region_notice: notice })
+    self.drive_done("region_aborted","Region selection aborted (" + notice + ").")
     return
   }
   if ev.picking {
+    if v.get_bool("protected").unwrap_or(false) || v.get_bool("stale").unwrap_or(false) ||
+       v.get_bool("aborted").unwrap_or(false) || v.get_bool("window_only").unwrap_or(st.window_only) != st.window_only {
+      self.cancel(); return
+    }
     self.context = point_context(v)
     if self.context.is_none() { self.cancel(); return }
+    if self.driving.is_some() {
+      self.open_panel_for(st)
+      if self.panel <= 0 { return }
+    }
     let editable = v.get_bool("editable").unwrap_or(false)
     let has_sel = v.get_bool("has_selection").unwrap_or(false)
     if !st.window_only && !st.protected_target && editable && self.hit.0 > 0 && self.hit.1 != 0 {
       self.fill_target = Some((self.hit.0, self.hit.1, st.bx, st.by, st.bw, st.bh))
       self.fill.set_editable(true, has_sel)
-      self.state.set(comma_app::PointAskUiState::{ ..st, editable_mode: self.fill.mode_str() })
+      self.state.set(comma_app::PointAskUiState::{ ..self.state.untracked(), editable_mode: self.fill.mode_str() })
     } else {
       self.fill_target = None
       self.fill.set_editable(false, false)
@@ -551,19 +606,46 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
       app_icon: point_icon(v,st.app_icon), bundle_id: v.get_str("bundle_id").unwrap_or(""), app_name: v.get_str("app_name").unwrap_or(""), summary: v.get_str("summary").unwrap_or(""),
       bx: b.x, by: b.y, bw: b.w, bh: b.h, window_only: v.get_bool("window_only").unwrap_or(true),
       protected_target: v.get_bool("protected").unwrap_or(true), region_notice: keep_notice }
-    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, region_notice: keep_notice }
+    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, protected_target:v.get_bool("protected").unwrap_or(false), region_notice: keep_notice }
   }
   if next != st { self.state.set(next) }
-  // One hidden panel per selection. Never retain a field or its text across sessions.
-  if self.warm == 0 && next.bw > 0.0 && !next.protected_target {
+  if self.driving.is_some() { self.after_hover(); return }
+  // One hidden panel, letting every click through till it shows, kept for the selections after; its field emptied as each ends.
+  if !point_kept(self.warm, point_ask_panel_what) && next.bw > 0.0 && !next.protected_target {
     self.work = ui::screen_work_area_at_cursor()
     self.warm = ui::window_open_here(pa_win_spec(point_ask_panel_what,"point-ask-panel",self.frame(comma_app::point_input_height()),hidden=true))
   }
 }
 
+// Whether `wid` is still open and still Point to Ask's `what`: never a window the system gave its id to since.
+fn point_kept(wid : Int, what : String) -> Bool {
+  wid > 0 && (match ui::window_shows(wid) { Some(s) => comma_host::spec_what(s) == what; None => false })
+}
+
+// Hidden, letting every click through, and kept open for the next selection (`point-to-ask.ts` #7435).
+fn point_hide(wid : Int) -> Unit {
+  if wid > 0 {
+    comma_host::aux_window_mouse(wid, true)
+    hostapi::window_set_visible(wid, false)
+  }
+}
+
 fn PointAskHost::clear_overlay(self : PointAskHost) -> Unit {
   let old = self.overlay; self.overlay = 0
-  if old > 0 { ui::after_frame(fn() { ui::window_close_here(old) }) }
+  if point_kept(old, point_ask_overlay_what) { point_hide(old); self.kept = old }
+}
+
+// Both windows really closed: Point to Ask turned off, the account changed or gone, the app reset or quit.
+fn PointAskHost::close_kept(self : PointAskHost) -> Unit {
+  let (o, p) = (self.kept, self.warm)
+  self.kept = 0; self.warm = 0; self.kept_for = ""
+  if point_kept(o, point_ask_overlay_what) { comma_host::close_aux_window(o) }
+  if point_kept(p, point_ask_panel_what) { comma_host::close_aux_window(p) }
+}
+
+pub fn PointAskHost::close_windows(self : PointAskHost) -> Unit {
+  self.cancel()
+  self.close_kept()
 }
 
 pub fn PointAskHost::on_blur(self : PointAskHost, wid : Int) -> Unit {
@@ -574,18 +656,26 @@ pub fn PointAskHost::on_blur(self : PointAskHost, wid : Int) -> Unit {
 
 pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
   let _ = self.advance()
+  self.last_point = None; self.driven_work = None; self.messages = 0
   self.clear_overlay()
   comma_point_end_session()
   let w = if self.panel > 0 { self.panel } else { self.warm }
-  self.warm = 0; self.panel = 0; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.answer_id = ""; self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
-  if w > 0 { ui::after_frame(fn() { ui::window_close_here(w) }) }
+  self.warm = if point_kept(w, point_ask_panel_what) { point_hide(w); w } else { 0 }
+  self.panel = 0; self.hit = (0,0); self.fill_target = None; self.fill.clear(); self.answer_id = ""; self.picking = false; self.selecting_region = false; self.notice_until_ms = 0L; self.prev_region_bundle_id = ""
   if self.request != "" { self.core.drop_point_request(self.request) }
   self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false; self.region_gen = 0
   self.account = ""; self.ws = ""; self.home = ""; self.request = ""
   self.seen = (-1,-1,-1); self.turn = None; self.ids.clear(); self.parent = None; self.state.set(comma_app::point_ask_closed_ui)
+  self.ended.set(self.ended.untracked() + 1)
+  match self.driving {
+    Some(job) if job.command.op == "submit" || job.command.op == "hover" => self.drive_done("session_closed","Point to Ask session closed.")
+    _ => self.drive_done("capture_failed","Point to Ask session closed.")
+  }
 }
 
 pub fn PointAskHost::shutdown(self : PointAskHost) -> Unit {
+  match self.endpoint { Some(ep) => { ep.stop(); ep.supervisor.close() }; None => () }
+  self.endpoint = None
   self.shortcut = "off"
   self.disable()
   self.worker.close()
@@ -593,7 +683,7 @@ pub fn PointAskHost::shutdown(self : PointAskHost) -> Unit {
 
 fn PointAskHost::disable(self : PointAskHost) -> Unit {
   self.active = false
-  self.cancel()
+  self.close_windows()
   if self.hotkey { hostapi::hotkey_clear(point_ask_hotkey); self.hotkey = false }
 }
 
@@ -607,7 +697,12 @@ fn PointAskHost::submit(self : PointAskHost, text : String) -> Unit {
   let st = self.state.untracked()
   if st.awaiting || text.trim() == "" || self.panel <= 0 { return }
   if !self.valid() || (self.locked)() { self.cancel(); return }
-  self.clear_overlay()
+  match self.driving {
+    Some(job) if job.command.op == "submit" => self.before_submit = Some(st)
+    Some(_) => return
+    None => self.clear_overlay()
+  }
+  self.messages = self.messages + 1
   self.fill.on_new_question()
   self.answer_id = ""
   self.state.set(comma_app::PointAskUiState::{ ..st, question: text, awaiting: true, mixed_pending: false, failed: false, answer: "", answer_id: "", draft_text: "", activity_summary: None, notice: None, fill_back_msg_id: "", fill_back_status: "", fill_back_error: "" })
@@ -620,6 +715,13 @@ fn PointAskHost::submit(self : PointAskHost, text : String) -> Unit {
 }
 
 pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
+  let _ = self.expire_drive()
+  self.sync_selection()
+  self.drive_progress()
+  match self.endpoint { Some(ep) => ep.sync(self); None => () }
+}
+
+fn PointAskHost::sync_selection(self : PointAskHost) -> Unit {
   if !self.enabled() {
     if self.active || self.account != "" { self.disable() }
   } else if !self.active {
@@ -629,6 +731,8 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
       hostapi::log("point_ask: the global shortcut " + self.shortcut + " is not this system's to give")
     }
   }
+  // (windows kept for another account than the one now in use: closed at once, never waiting for a selection)
+  if self.kept_for != "" && self.kept_for != self.core.account_key() { self.close_windows() }
   self.worker.drain(fn(ev) { self.accept(ev) })
   // Non-blocking enqueue of native OS app-icon reads on the background worker (bounded to 128 bundle IDs, zero UI-thread IO).
   if self.bridge.model.platform == comma_app_state::Platform::MacOS {
@@ -636,7 +740,7 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
       let bid = src.screen_app_bundle_id
       if bid != "" && src.platform == "" && self.icon_tried.get(bid).is_none() && self.icon_tried.length() < 128 {
         self.icon_tried.set(bid, true)
-        let _ = self.worker.send(PointCmd::{ gen: 0, mode: 4, x: 0.0, y: 0.0, pid: 0, wid: 0, rect: (0.0,0.0,0.0,0.0), bundle_id: bid, text: "", fill_msg_id: "" })
+        if !self.worker.send(PointCmd::{ gen: 0, mode: 4, x: 0.0, y: 0.0, pid: 0, wid: 0, rect: (0.0,0.0,0.0,0.0), bundle_id: bid, text: "", fill_msg_id: "" }) { self.icon_tried.remove(bid) }
       }
     }
   }
@@ -671,6 +775,13 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
         None => []
       }
       if !c.point_ask_bind(self.account, self.ws, self.home, id, st.question, sc, self.parent, local_files~) { self.fail(); return }
+      match self.driving {
+        Some(job) if job.command.op == "submit" && !job.live((self.now_ms)(),dispatch=true) => {
+          c.drop_point_request(id); let _ = self.expire_drive(); return
+        }
+        _ => ()
+      }
+      if self.before_submit.is_some() { self.clear_overlay(); self.before_submit = None }
       self.request = id; self.turn = Some(comma_core::PointTurn::new(cv.rows))
       (self.dispatch)(comma_core::CoreCmd::QuickChatSend(self.ws, id, st.question))
       return
@@ -695,6 +806,165 @@ pub fn PointAskHost::sync_from_core(self : PointAskHost) -> Unit {
     comma_core::PointAnswer::Mixed => comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, answer: "", draft_text: "", activity_summary: None, notice: Some(true) }
     comma_core::PointAnswer::Unknown => comma_app::PointAskUiState::{ ..st, awaiting: false, mixed_pending: false, answer: "", draft_text: "", activity_summary: None, notice: Some(false) }
   }
-  if !next.awaiting { self.turn = None }
+  if !next.awaiting { self.turn = None; if next.answer_id != "" { self.messages = self.messages + 1 } }
   if next != st { self.state.set(next) }
+}
+
+// PointToAskBridgeClient consumes only this projection, never the capture or message text.
+fn PointAskHost::drive_status(self : PointAskHost) -> String {
+  let st = self.state.untracked()
+  if st.failed { "error" }
+  else if st.mixed_pending { "mixed_pending" }
+  else if st.awaiting { if st.draft_text != "" || st.activity_summary.is_some() { "streaming" } else { "sending" } }
+  else if st.notice == Some(true) { "mixed_done" }
+  else if st.notice == Some(false) { "missing_source" }
+  else if st.answer_id != "" { "answered" }
+  else { "ready" }
+}
+
+fn PointAskHost::drive_state(self : PointAskHost) -> json::Json {
+  let active = self.panel > 0 || self.overlay > 0
+  let fields : Array[(String,json::Json)] = [
+    ("active",json::Json::Bool(active)),("enabled",json::Json::Bool(self.enabled())),
+    ("messagesCount",json::Json::Int(self.messages.to_int64()))]
+  if active {
+    let st = self.state.untracked()
+    fields.push(("mode",comma_protocol::jstr(if self.panel > 0 { "panel" } else { "picking" })))
+    fields.push(("status",comma_protocol::jstr(self.drive_status())))
+    fields.push(("appName",comma_protocol::jstr(st.app_name)))
+    fields.push(("bundleId",comma_protocol::jstr(st.bundle_id)))
+    fields.push(("summary",comma_protocol::jstr(if st.window_only { "" } else { st.summary })))
+    fields.push(("protectedTarget",json::Json::Bool(st.protected_target)))
+    if self.last_point.is_some() { fields.push(("found",json::Json::Bool(self.hit.0 > 0))) }
+    if st.bw > 0.0 {
+      fields.push(("bounds",comma_protocol::jobj([("x",json::Json::Float(st.bx)),("y",json::Json::Float(st.by)),
+        ("w",json::Json::Float(st.bw)),("h",json::Json::Float(st.bh))])))
+    }
+    if st.editable_mode != "" { fields.push(("editableTarget",comma_protocol::jobj([("mode",comma_protocol::jstr(st.editable_mode))]))) }
+    if st.region_notice != "" { fields.push(("regionNotice",comma_protocol::jstr(st.region_notice))) }
+  }
+  comma_protocol::jobj(fields)
+}
+
+fn PointAskHost::respond_drive(self : PointAskHost, job : PointJob, code : String, message : String) -> Unit {
+  let fields : Array[(String,json::Json)] = [("ok",json::Json::Bool(code == "")),("state",self.drive_state())]
+  if code != "" {
+    fields.push(("error",comma_protocol::jstr(code)))
+    fields.push(("message",comma_protocol::jstr(message)))
+  }
+  job.finish(comma_protocol::encode(comma_protocol::jobj(fields)))
+}
+
+fn PointAskHost::drive_done(self : PointAskHost, code : String, message : String) -> Unit {
+  let job = match self.driving { Some(j) => j; None => return }
+  self.driving = None; self.before_submit = None
+  self.respond_drive(job,code,message)
+}
+
+fn PointAskHost::expire_drive(self : PointAskHost) -> Bool {
+  let job = match self.driving { Some(j) => j; None => return false }
+  if job.live((self.now_ms)()) { return false }
+  self.driving = None
+  match self.before_submit {
+    Some(st) => {
+      self.before_submit = None
+      self.messages = self.messages - 1
+      self.answer_id = st.answer_id
+      self.state.set(st)
+    }
+    None => if !job.outcome.with_lock(fn(o : PointOutcome) { o.dispatched }) { self.cancel() }
+  }
+  true
+}
+
+fn PointAskHost::drive_progress(self : PointAskHost) -> Unit {
+  let job = match self.driving { Some(j) => j; None => return }
+  if self.expire_drive() { return }
+  if job.command.op == "submit" {
+    if self.state.untracked().failed { self.drive_done("send_failed","Failed to send Point to Ask question.") }
+    else if self.request == "" && job.outcome.with_lock(fn(o : PointOutcome) { o.dispatched }) { self.drive_done("","") }
+  } else if self.panel > 0 && self.core.point_home_failed() { self.cancel() }
+  else if self.panel > 0 && !self.picking && !self.region_preparing && self.context.is_some() && self.core.point_ready() {
+    self.drive_done("","")
+  }
+}
+
+extern "C" fn comma_point_display(x : Double, y : Double, out : Ptr) -> Int
+
+fn PointAskHost::move_to_point(self : PointAskHost, x : Double, y : Double) -> Unit {
+  let p = ptr_alloc(64L)
+  if comma_point_display(x,y,p) != 0 {
+    let ox = ptr_read_f64(p,0L); let oy = ptr_read_f64(p,8L)
+    self.driven_work = Some((ptr_read_f64(p,32L),ptr_read_f64(p,40L),ptr_read_f64(p,48L),ptr_read_f64(p,56L)))
+    let st = self.state.untracked()
+    if st.ox != ox || st.oy != oy {
+      hostapi::window_set_frame(self.overlay,ox,oy,ptr_read_f64(p,16L),ptr_read_f64(p,24L))
+      self.state.set(comma_app::PointAskUiState::{..st,ox,oy})
+    }
+  }
+  ptr_free(p)
+}
+
+fn PointAskHost::changed_target(self : PointAskHost) -> Unit {
+  self.drive_done("target_changed","Target window is occluded or no longer matches the snapshot window.")
+}
+
+fn PointAskHost::after_hover(self : PointAskHost) -> Unit {
+  let cmd = match self.driving { Some(j) => j.command; None => return }
+  let st = self.state.untracked()
+  if cmd.op == "select" {
+    if st.protected_target { self.drive_done("protected_target","The target is protected and cannot be selected."); return }
+    if self.hit.0 <= 0 || self.hit.1 == 0 || st.bw <= 0.0 {
+      self.drive_done("no_target","No selectable UI target at the given coordinates."); return
+    }
+  }
+  if cmd.expected != 0 && (self.hit.1 != cmd.expected || (cmd.op == "select_region" && st.protected_target)) {
+    self.changed_target(); return
+  }
+  if cmd.op == "hover" { self.drive_done("",""); return }
+  if cmd.op == "select_region" {
+    self.region_at((cmd.x.unwrap_or(0.0),cmd.y,cmd.w,cmd.h),cmd.expected)
+    return
+  }
+  let (x,y) = self.last_point.unwrap_or((st.bx+st.bw/2.0,st.by+st.bh/2.0))
+  self.move_to_point(x,y)
+  self.read_at(true,x,y)
+}
+
+// Enter through the same window, AX, screenshot and QuickChat paths as a click.
+// Only one asynchronous command owns the current selection at a time.
+fn PointAskHost::drive(self : PointAskHost, job : PointJob) -> Unit {
+  if !job.live((self.now_ms)()) { return }
+  let _ = self.expire_drive()
+  let cmd = job.command
+  let reply = fn(code : String,msg : String) { self.respond_drive(job,code,msg) }
+  if cmd.op == "state" { reply("",""); return }
+  if cmd.op == "cancel" { self.cancel(); reply("",""); return }
+  if self.driving.is_some() { reply("not_ready","Point to Ask is busy."); return }
+  if cmd.op == "submit" {
+    if self.panel <= 0 { reply("not_in_panel","Point to Ask is not in panel mode; select a target first."); return }
+    let status = self.drive_status()
+    if status != "ready" && status != "answered" {
+      reply("not_ready","Point to Ask panel is not ready (status: " + status + ")."); return
+    }
+    if !self.valid() || (self.revoked)() || (self.locked)() { self.cancel(); reply("session_closed","Point to Ask session closed."); return }
+    self.driving = Some(job)
+    self.submit(cmd.text)
+    return
+  }
+  if !self.enabled() { reply("point_to_ask_disabled","Point to Ask is disabled."); return }
+  if self.core.current_workspace().is_none() { reply("no_workspace","No active workspace is available for Point to Ask."); return }
+  if cmd.op == "open" || self.overlay <= 0 || self.panel > 0 { self.enter_selection() }
+  if self.overlay <= 0 { reply("unavailable","Could not open Point to Ask overlay."); return }
+  if cmd.op == "open" { reply("",""); return }
+  if self.picking || !self.valid() || (self.locked)() || (self.revoked)() {
+    reply("not_picking","Point to Ask is not in picking mode."); return
+  }
+  self.driving = Some(job)
+  if cmd.x.is_none() { self.after_hover(); return }
+  let region = cmd.op == "select_region"
+  let x = cmd.x.unwrap_or(0.0) + (if region { cmd.w/2.0 } else { 0.0 })
+  let y = cmd.y + (if region { cmd.h/2.0 } else { 0.0 })
+  self.move_to_point(x,y)
+  if region && cmd.expected == 0 { self.after_hover() } else { self.read_at(false,x,y) }
 }

@@ -476,6 +476,70 @@ test("stream bytes go as base64 to a Salix that does not take binary frames", ()
     }),
   ));
 
+test("read_stream sends 1 MiB in 4x256 KiB ACKed chunks and aborts immediately on an error ACK", () =>
+  run(
+    Effect.gen(function* () {
+      const salix = yield* memorySockets();
+      const root = tempDir();
+      const oneMiB = Buffer.from(Array.from({ length: 1024 * 1024 }, (_, i) => i % 251));
+      writeFileSync(join(root, "one-mib.bin"), oneMiB);
+      const c = makeConnector({ ...isolated, server: "https://salix.test", token: "t", name: "laptop", root, testClock: true }, salix.layer);
+      const session = yield* Effect.forkChild(c.runRemoteOnce);
+      const peer = yield* Queue.take(salix.accepted);
+      yield* peer.receive;
+      yield* peer.send({ type: "connected", connector_run_id: "run-1", binary_streams: true });
+      const reply = (id: string) =>
+        Effect.gen(function* () {
+          for (;;) {
+            const frame = yield* peer.receive;
+            if (frame.id === id) return frame;
+          }
+        });
+
+      const waitBinary = (count: number) =>
+        Effect.gen(function* () {
+          for (let i = 0; i < 50 && peer.binaries().length < count; i++) {
+            yield* settle;
+          }
+          assert.ok(peer.binaries().length >= count, `expected at least ${count} binary frames, got ${peer.binaries().length}`);
+          return peer.binaries()[count - 1]!;
+        });
+
+      yield* peer.send({ id: "r1", type: "request", method: "read_stream", params: { path: "one-mib.bin" } });
+      const got: Buffer[] = [];
+      let ackRounds = 0;
+      for (let seq = 1; got.reduce((n, b) => n + b.length, 0) < oneMiB.length; seq++) {
+        const raw = yield* waitBinary(seq);
+        const frame = readBinaryStreamFrame(raw)!;
+        assert.deepEqual([frame.id, frame.stream!.seq], ["r1", seq]);
+        const chunk = frame.stream!.data as Buffer;
+        assert.equal(chunk.length, 256 * 1024);
+        assert.equal(Boolean(frame.stream!.eof), seq === 4);
+        got.push(chunk);
+        ackRounds++;
+        yield* peer.send({ id: "r1", type: "stream", stream: { channel: "ack", seq } });
+      }
+      assert.equal(ackRounds, 4);
+      assert.deepEqual(Buffer.concat(got), oneMiB);
+      assert.deepEqual((yield* reply("r1")).result, { size: oneMiB.length });
+
+      // Mid-stream error ACK aborts immediately without sending remaining chunks.
+      const beforeAbort = peer.binaries().length;
+      yield* peer.send({ id: "r2", type: "request", method: "read_stream", params: { path: "one-mib.bin" } });
+      yield* waitBinary(beforeAbort + 1);
+      yield* peer.send({ id: "r2", type: "stream", error: "caller_cancelled", stream: { channel: "ack", seq: 1 } });
+      const errReply = yield* reply("r2");
+      assert.equal(errReply.type, "error");
+      assert.match(errReply.error ?? "", /caller_cancelled/);
+      yield* settle;
+      assert.equal(peer.binaries().length, beforeAbort + 1);
+
+      yield* peer.close;
+      yield* Fiber.await(session);
+      yield* c.close();
+    }),
+  ));
+
 // The station's Task index: once Salix has its endpoint id, the station asks what Salix holds of it, sends all of it to
 // a Salix that holds another epoch, drops tombstones Salix holds, and sends what changed after the station's writes.
 test("the station keeps Salix's copy of its Task index current over the connection", () =>

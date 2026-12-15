@@ -55,6 +55,7 @@ defmodule SalixAgent.Tools.SchemasTest do
       "fs.read_file" => "missing required params: path",
       "fs.stat_file" => "missing required params: path",
       "web.search" => "missing required params: query",
+      "device.find_files" => "missing required params: device_id",
       "env.exec" => "missing required params: device_id",
       "env.copy" => "missing required params: src_environment",
       "oauth.request_authorization" => "missing required params: provider",
@@ -70,6 +71,14 @@ defmodule SalixAgent.Tools.SchemasTest do
 
       assert content =~ expected, "#{tool}: expected #{inspect(expected)} in #{inspect(content)}"
     end
+  end
+
+  test "device.find_files accepts a known device without an environment" do
+    assert :ok =
+             Tools.validate_schema(
+               %{"device_id" => "device-laptop"},
+               Schemas.schema("device.find_files")
+             )
   end
 
   test "web.http_request accepts its tailnet and Tailcat arguments through the dispatcher" do

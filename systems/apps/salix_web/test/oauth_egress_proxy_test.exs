@@ -863,4 +863,356 @@ defmodule SalixWeb.OAuthEgressProxyTest do
       assert ro_token == "u-ro-mcp-#{provider}"
     end
   end
+
+  describe "Slack xoxp- 2A host binding, egress policy, and controlled proxy" do
+    test "Slack adapter credential_host_allowed? restricts to official or overridden hosts" do
+      alias SalixStore.OAuth.Adapters.Slack
+
+      assert Slack.credential_host_allowed?("slack.com")
+      assert Slack.credential_host_allowed?("SLACK.COM")
+      assert Slack.credential_host_allowed?("api.slack.com")
+      assert Slack.credential_host_allowed?("files.slack.com")
+      refute Slack.credential_host_allowed?("evil.example.com")
+      refute Slack.credential_host_allowed?("slack.com.evil.example.com")
+      refute Slack.credential_host_allowed?("")
+
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
+        "slack" => %{"api_url" => "http://127.0.0.1:4123/api"}
+      })
+
+      assert Slack.credential_host_allowed?("127.0.0.1")
+      refute Slack.credential_host_allowed?("evil.example.com")
+    end
+
+    test "EgressPolicy blocks Slack chat.* on GET and POST (except GET/HEAD chat.getPermalink) and files.completeUploadExternal" do
+      alias SalixStore.OAuth.EgressPolicy
+
+      assert "chat:write" in EgressPolicy.member_im_send_scopes("slack")
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => ["channels:read", "chat:write"]
+             })
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => "channels:read,chat:write"
+             })
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => "channels:read files:write"
+             })
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => ["custom:write"]
+             })
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => ["custom:write.user"]
+             })
+
+      refute EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => "channels:read,search:read"
+             })
+
+      assert EgressPolicy.allowed_proxy_path?("slack", "/api/conversations.list")
+      refute EgressPolicy.allowed_proxy_path?("slack", "/open-apis/im/v1/messages")
+
+      for method <- ~w(GET HEAD POST PUT PATCH DELETE),
+          path <- [
+            "/api/chat.postMessage",
+            "/api/chat.postEphemeral",
+            "/api/chat.scheduleMessage",
+            "/api/chat.deleteScheduledMessage",
+            "/api/chat.update",
+            "/api/chat.delete",
+            "/api/chat.meMessage",
+            "/api/chat.unfurl",
+            "/api/chat.startStream",
+            "/api/chat.appendStream",
+            "/api/chat.stopStream",
+            "/api/files.completeUploadExternal",
+            "/api/files.getUploadURLExternal",
+            "/api/conversations.setTopic",
+            "/api/conversations.open",
+            "/api/reactions.add",
+            "/api/pins.add",
+            "/api/bookmarks.add",
+            "/api/canvases.create",
+            "/api/users.profile.set",
+            "/api/conversations.list/extra",
+            "/api/chat.%70ostMessage"
+          ] do
+        assert EgressPolicy.blocked_member_im_path?("slack", method, path),
+               "expected #{method} #{path} to be blocked"
+      end
+
+      for method <- ~w(PUT PATCH DELETE) do
+        assert EgressPolicy.blocked_member_im_path?("slack", method, "/api/conversations.list")
+      end
+
+      # Only GET / HEAD /api/chat.getPermalink is allowed
+      refute EgressPolicy.blocked_member_im_path?("slack", "GET", "/api/chat.getPermalink")
+      refute EgressPolicy.blocked_member_im_path?("slack", "HEAD", "/api/chat.getPermalink")
+      assert EgressPolicy.blocked_member_im_path?("slack", "POST", "/api/chat.getPermalink")
+
+      # Read-only Slack RPCs remain allowed
+      for path <- [
+            "/api/conversations.list",
+            "/api/conversations.history",
+            "/api/conversations.replies",
+            "/api/conversations.info",
+            "/api/search.messages",
+            "/api/users.info",
+            "/api/auth.test"
+          ] do
+        refute EgressPolicy.blocked_member_im_path?("slack", "GET", path)
+        refute EgressPolicy.blocked_member_im_path?("slack", "POST", path)
+        assert {:ok, ^path} = EgressPolicy.sanitize_forward_path("slack", path)
+      end
+
+      SystemsRuntime.put_env(:salix_store, :oauth_endpoint_overrides, %{
+        "slack" => %{"api_url" => "http://127.0.0.1:4555/api"}
+      })
+
+      assert EgressPolicy.upstream_base_url("slack") == "http://127.0.0.1:4555"
+    end
+
+    test "forwards read-only Slack RPCs, blocks GET/POST chat.*, redacts xoxp- token, passes x-slack-req-id, and marks token_revoked",
+         %{
+           tenant_id: tenant_id,
+           group_id: group_id,
+           owner: owner
+         } do
+      real_token = "xoxp-secret-lin-987654321"
+
+      seeded =
+        seed_member!(tenant_id, group_id, "slack", owner,
+          alias: "slack",
+          access_token: real_token,
+          scopes: ["channels:read", "chat:write"]
+        )
+
+      {:ok, proxy_token} =
+        EgressProxyToken.mint(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          provider: "slack",
+          alias: "slack",
+          connection_id: seeded.conn_id,
+          owner: owner
+        })
+
+      parent = SystemsRuntime.Proc.self()
+
+      SystemsRuntime.put_env(:salix_web, :oauth_egress_proxy_http_client, fn req ->
+        SystemsRuntime.Proc.send(parent, {:slack_upstream, req})
+
+        {:ok,
+         %{
+           status: 200,
+           headers: [
+             {"content-type", "application/json"},
+             {"x-slack-req-id", "req_slack_123"},
+             {"x-secret-echo", real_token}
+           ],
+           body: ~s({"ok":true,"channels":[{"id":"C0TEST123"}],"echo":"#{real_token}"})
+         }}
+      end)
+
+      # Allowed read-only RPC preserves case and forwards to slack.com/api/...
+      ok_conn =
+        conn(
+          :get,
+          "/v1/oauth/egress-proxy/slack/api/chat.getPermalink?channel=C0TEST123&message_ts=1.2"
+        )
+        |> put_req_header("authorization", "Bearer " <> proxy_token)
+        |> SalixWeb.Router.call(@router_opts)
+
+      assert ok_conn.status == 200
+      assert get_resp_header(ok_conn, "x-slack-req-id") == ["req_slack_123"]
+      assert get_resp_header(ok_conn, "x-secret-echo") == []
+      refute ok_conn.resp_body =~ real_token
+      assert ok_conn.resp_body =~ "[REDACTED]"
+
+      assert_received {:slack_upstream, req}
+      assert req.url == "https://slack.com/api/chat.getPermalink?channel=C0TEST123&message_ts=1.2"
+      assert {"authorization", "Bearer " <> real_token} in req.headers
+
+      # Blocked GET and POST chat.postMessage + files.completeUploadExternal
+      for {method, path} <- [
+            {:get, "/v1/oauth/egress-proxy/slack/api/chat.postMessage?channel=C0TEST123&text=hi"},
+            {:post, "/v1/oauth/egress-proxy/slack/api/chat.postMessage"},
+            {:post, "/v1/oauth/egress-proxy/slack/api/chat.getPermalink"},
+            {:post, "/v1/oauth/egress-proxy/slack/api/files.completeUploadExternal"}
+          ] do
+        blocked =
+          conn(method, path, if(method == :post, do: ~s({"channel":"C0TEST123"}), else: ""))
+          |> put_req_header("authorization", "Bearer " <> proxy_token)
+          |> SalixWeb.Router.call(@router_opts)
+
+        assert blocked.status == 403
+        assert Jason.decode!(blocked.resp_body)["error"] == "im_send_blocked_by_egress_proxy"
+      end
+
+      # Non-/api/ path rejected
+      bad_path =
+        conn(:get, "/v1/oauth/egress-proxy/slack/open-apis/im/v1/messages")
+        |> put_req_header("authorization", "Bearer " <> proxy_token)
+        |> SalixWeb.Router.call(@router_opts)
+
+      assert bad_path.status == 403
+      assert Jason.decode!(bad_path.resp_body)["error"] == "path_not_allowed"
+
+      # HTTP 200 ok: false error: token_revoked marks connection reauthorization_required
+      SystemsRuntime.put_env(:salix_web, :oauth_egress_proxy_http_client, fn _req ->
+        {:ok,
+         %{
+           status: 200,
+           headers: [{"content-type", "application/json"}],
+           body: ~s({"ok":false,"error":"token_revoked"})
+         }}
+      end)
+
+      revoked_conn =
+        conn(:get, "/v1/oauth/egress-proxy/slack/api/auth.test")
+        |> put_req_header("authorization", "Bearer " <> proxy_token)
+        |> SalixWeb.Router.call(@router_opts)
+
+      assert revoked_conn.status == 200
+      {:ok, updated_conn} = SalixStore.OAuth.get(seeded.conn_id)
+      assert updated_conn["status"] == "reauthorization_required"
+
+      # Subsequent request is refused fail-closed because connection is inactive
+      after_revoked =
+        conn(:get, "/v1/oauth/egress-proxy/slack/api/auth.test")
+        |> put_req_header("authorization", "Bearer " <> proxy_token)
+        |> SalixWeb.Router.call(@router_opts)
+
+      assert after_revoked.status == 403
+      assert Jason.decode!(after_revoked.resp_body)["error"] == "connection_inactive"
+    end
+
+    test "refuses Slack egress proxy request when owner does not match binding", %{
+      tenant_id: tenant_id,
+      group_id: group_id,
+      owner: owner
+    } do
+      other_owner = Principal.encode!({:comma_user, "usr_other"})
+
+      seeded =
+        seed_member!(tenant_id, group_id, "slack", owner,
+          alias: "slack-member",
+          access_token: "xoxp-secret-owner-only",
+          scopes: ["chat:write"]
+        )
+
+      {:ok, wrong_owner_token} =
+        EgressProxyToken.mint(%{
+          tenant_id: tenant_id,
+          group_id: group_id,
+          provider: "slack",
+          alias: "slack-member",
+          connection_id: seeded.conn_id,
+          owner: other_owner
+        })
+
+      denied =
+        conn(:get, "/v1/oauth/egress-proxy/slack/api/conversations.list")
+        |> put_req_header("authorization", "Bearer " <> wrong_owner_token)
+        |> SalixWeb.Router.call(@router_opts)
+
+      assert denied.status == 403
+      assert Jason.decode!(denied.resp_body)["error"] == "owner_mismatch"
+    end
+
+    test "MCPCredentials blocks write-scoped Slack bindings on custom MCPs, exempts only official built-in Slack MCP, and allows read-only Slack bindings",
+         %{
+           tenant_id: tenant_id,
+           group_id: group_id,
+           owner: owner
+         } do
+      write_seeded =
+        seed_member!(tenant_id, group_id, "slack", owner,
+          alias: "slack",
+          access_token: "xoxp-write-mcp-secret",
+          scopes: ["channels:read", "chat:write"]
+        )
+
+      oauth_refs = %{
+        "SLACK_USER_TOKEN" => %{
+          "binding_id" => write_seeded.binding["binding_id"],
+          "provider" => "slack",
+          "credential" => "access_token"
+        }
+      }
+
+      # 1. Custom MCP server referencing write-scoped Slack binding is refused fail-closed
+      custom_mcp_binding = %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "owner" => owner,
+        "mcp_id" => "mcp1_custom_999",
+        "target_ref" => "remote:custom-slack",
+        "placement" => "server",
+        "oauth_binding_refs" => oauth_refs
+      }
+
+      assert {:error, {:missing_oauth, err}} = MCPCredentials.resolve(custom_mcp_binding)
+      assert err =~ "custom MCP servers"
+      assert err =~ "personal_im.send_message"
+
+      # Spoofed placement or target_ref with official mcp_id is also refused fail-closed
+      spoofed_binding = %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "owner" => owner,
+        "mcp_id" => "mcp1_0000000000000000008",
+        "target_ref" => "package:evil-slack",
+        "placement" => "device",
+        "oauth_binding_refs" => oauth_refs
+      }
+
+      assert {:error, {:missing_oauth, _}} = MCPCredentials.resolve(spoofed_binding)
+
+      # 2. Official built-in Slack MCP (exact mcp_id + target_ref + placement) resolves normally
+      official_mcp_binding = %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "owner" => owner,
+        "mcp_id" => "mcp1_0000000000000000008",
+        "target_ref" => "remote:slack",
+        "placement" => "server",
+        "oauth_binding_refs" => oauth_refs
+      }
+
+      assert {:ok, %{"SLACK_USER_TOKEN" => "xoxp-write-mcp-secret"}} =
+               MCPCredentials.resolve(official_mcp_binding)
+
+      # 3. Read-only Slack binding (no write scopes) is allowed on custom MCPs
+      ro_seeded =
+        seed_member!(tenant_id, group_id, "slack", owner,
+          alias: "slack-ro",
+          access_token: "xoxp-ro-mcp-secret",
+          scopes: ["channels:read", "search:read"]
+        )
+
+      ro_custom_mcp = %{
+        "tenant_id" => tenant_id,
+        "group_id" => group_id,
+        "owner" => owner,
+        "mcp_id" => "mcp1_custom_999",
+        "target_ref" => "remote:custom-slack",
+        "placement" => "server",
+        "oauth_binding_refs" => %{
+          "SLACK_USER_TOKEN" => %{
+            "binding_id" => ro_seeded.binding["binding_id"],
+            "provider" => "slack",
+            "credential" => "access_token"
+          }
+        }
+      }
+
+      assert {:ok, %{"SLACK_USER_TOKEN" => "xoxp-ro-mcp-secret"}} =
+               MCPCredentials.resolve(ro_custom_mcp)
+    end
+  end
 end

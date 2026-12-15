@@ -43,8 +43,9 @@ public extension CursorAnchor {
     }
 }
 
-public enum ActionOverlayKind: Sendable {
-    case click(button: MouseButton)
+public enum ActionOverlayKind: Equatable, Sendable {
+    case click(button: MouseButton, clicks: Int = 1)
+    case hover
     case drag(button: MouseButton)
     case scroll(direction: String)
     case accessibilityAction
@@ -53,15 +54,6 @@ public enum ActionOverlayKind: Sendable {
 
     public var usesApproachAnimation: Bool {
         true
-    }
-
-    public var emitsClickRipple: Bool {
-        switch self {
-        case .click, .accessibilityAction, .secondaryAction:
-            true
-        case .drag, .scroll, .focusElement:
-            false
-        }
     }
 }
 
@@ -204,31 +196,132 @@ final class ActionOverlayCursorView: NSView {
         return image
     }()
 
+    /// The arrow is a layer drawn once: turning, gliding and pressing move or transform it on the GPU and never
+    /// redraw it. `tipLayer` sits on the hotspot and turns; `spriteLayer` hangs from it by its tip and scales about it.
+    private let tipLayer = CALayer()
+    let spriteLayer = CALayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.isOpaque = false
+        let size = ActionOverlayCursorGeometry.renderSize
+        let hotspot = ActionOverlayCursorGeometry.hotspot
+        spriteLayer.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+        spriteLayer.anchorPoint = CGPoint(x: hotspot.x, y: 1 - hotspot.y)
+        spriteLayer.position = .zero
+        spriteLayer.contents = Self.spriteImage
+        spriteLayer.contentsGravity = .resize
+        tipLayer.addSublayer(spriteLayer)
+        layer?.addSublayer(tipLayer)
+        placeTip()
+        applyRotation()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        placeTip()
+    }
+
     /// Canvas-style heading (radians, y-down CCW), matching the demo's
     /// convention. At rest, callers set `canvasTheta = cursorDockHeading`
     /// so the applied rotation below becomes zero — the sprite is drawn in
     /// its natural un-rotated orientation.
     var canvasTheta: CGFloat = ActionOverlayApproachConstants.cursorDockHeading {
-        didSet { needsDisplay = true }
+        didSet {
+            if canvasTheta != oldValue { applyRotation() }
+        }
+    }
+
+    /// Below 1 while the agent holds a button down: the arrow is pushed in toward its tip.
+    var pressScale: CGFloat = 1 {
+        didSet {
+            spriteLayer.removeAnimation(forKey: "press")
+            withoutActions { spriteLayer.transform = CATransform3DMakeScale(pressScale, pressScale, 1) }
+        }
+    }
+
+    /// Plays one tip press per time (seconds from now), as `CursorActionEffect.pressKeyframes` describe.
+    func press(at times: [TimeInterval]) {
+        guard let first = times.first else { return }
+        let keyframes = CursorActionEffect.pressKeyframes
+        let duration = CursorActionEffect.pressDuration
+        var values: [CGFloat] = []
+        var keyTimes: [NSNumber] = []
+        // One animation over all presses: each press's keyframes at its own time, cut where the next press begins
+        // (as `CursorActionEffect.pressScale(at:times:)` reads them).
+        let span = (times.last! - first) + duration
+        for (index, time) in times.enumerated() {
+            let next = index + 1 < times.count ? times[index + 1] : .infinity
+            for frame in keyframes where time + frame.time < next {
+                values.append(frame.scale)
+                keyTimes.append(NSNumber(value: (time - first + frame.time) / span))
+            }
+        }
+        let animation = CAKeyframeAnimation(keyPath: "transform.scale")
+        animation.values = values
+        animation.keyTimes = keyTimes
+        animation.duration = span
+        animation.beginTime = CACurrentMediaTime() + first
+        animation.fillMode = .backwards
+        spriteLayer.add(animation, forKey: "press")
     }
 
     override var isFlipped: Bool {
         false
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard let ctx = NSGraphicsContext.current?.cgContext else {
-            return
-        }
+    private func placeTip() {
+        withoutActions { tipLayer.position = CGPoint(x: bounds.midX, y: bounds.midY) }
+    }
 
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+    private func applyRotation() {
+        let angle = -(canvasTheta + ActionOverlayApproachConstants.cursorBaseRotation)
+        withoutActions { tipLayer.setAffineTransform(CGAffineTransform(rotationAngle: angle)) }
+    }
+
+    private func withoutActions(_ body: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body()
+        CATransaction.commit()
+    }
+
+    /// The arrow, rendered once at 4x.
+    private static let spriteImage: CGImage? = {
+        let side = Int((ActionOverlayCursorGeometry.renderSize * 4).rounded())
+        guard let ctx = CGContext(
+            data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: side, height: side)
+        if let image = cursorImage {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            drawVectorFallback(in: ctx, rect: rect)
+        }
+        return ctx.makeImage()
+    }()
+
+    /// Draws the agent cursor with its tip at `center` into the current `NSGraphicsContext`, whose
+    /// CGContext is `ctx`; shared by the live panel and offscreen previews.
+    static func drawCursor(in ctx: CGContext, hotspotAt center: CGPoint, canvasTheta: CGFloat, pressScale: CGFloat = 1) {
         let size = ActionOverlayCursorGeometry.renderSize
         let hotspot = ActionOverlayCursorGeometry.hotspot
         let baseRot = ActionOverlayApproachConstants.cursorBaseRotation
 
         ctx.saveGState()
         ctx.translateBy(x: center.x, y: center.y)
+        ctx.scaleBy(x: pressScale, y: pressScale)
         ctx.rotate(by: -(canvasTheta + baseRot))
         let drawRect = CGRect(
             x: -hotspot.x * size,
@@ -236,7 +329,7 @@ final class ActionOverlayCursorView: NSView {
             width: size,
             height: size
         )
-        if let image = Self.cursorImage {
+        if let image = cursorImage {
             image.draw(
                 in: drawRect,
                 from: .zero,
@@ -244,7 +337,7 @@ final class ActionOverlayCursorView: NSView {
                 fraction: 1
             )
         } else {
-            Self.drawVectorFallback(in: ctx, rect: drawRect)
+            drawVectorFallback(in: ctx, rect: drawRect)
         }
         ctx.restoreGState()
     }
@@ -296,8 +389,9 @@ public enum ActionOverlayCursorGeometry {
     /// they share this single geometry constant through
     /// `ActionOverlayCursorView` / `DaemonCursor`.
     /// `hotspot` is normalized against the rendered rect, so clicks still
-    /// land where the sprite's tip is after the scale change.
-    public static let renderSize: CGFloat = 28
+    /// land where the sprite's tip is after the scale change. Then 10% larger
+    /// (30.8pt), as Quick Control Computer's standing pointer.
+    public static let renderSize: CGFloat = 30.8
 }
 
 public func overlayOrigin(for screenPoint: CGPoint, size: CGSize) -> CGPoint {

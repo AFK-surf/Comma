@@ -1,0 +1,72 @@
+// Quick CUA's installed apps read here (`quick-cua-local.test.ts`): a folder or a `.app` link that cannot be read fails
+// the whole read (no name is answered from what was left), while one not there is nothing.
+
+import "comma_protocol"
+import "comma_bridge"
+
+test "quick cua apps: an unreadable folder or .app link fails the whole read; missing ones are nothing" (w : World) {
+  let root = "/tmp/comma-cua-" + os_random_hex(8)
+  let sh = fn(script : String) { compute_run(w, "/bin/sh", ["-c", "mkdir -p \"$0\"; " + script, root], "", 10000) }
+  let made = sh(
+    "set -e; cd \"$0\"; mkdir -p A/Same.app B C locked/Same.app shut; ln -s \"$0/locked/Same.app\" B/Same.app; " +
+    "ln -s \"$0/nowhere\" C/Gone.app; ln -s \"$0/A/Same.app\" C/Link.app; chmod 000 locked shut; id -u",
+  )
+  match made {
+    Ok(uid) =>
+      // (root reads anything: nothing to find there)
+      if uid.trim().to_string() != "0" {
+        let a = root + "/A"
+        debug_assert(cua_bundles(w, [a], []) == Some([a + "/Same.app"]), "one folder")
+        debug_assert(cua_bundles(w, [a, root + "/missing", root + "/C"], []) == Some([a + "/Same.app", root + "/C/Link.app"]), "a missing folder and a dangling link are nothing")
+        debug_assert(cua_bundles(w, [a, root + "/B"], []) is None, "a .app link that cannot be read fails it")
+        debug_assert(cua_bundles(w, [a, root + "/shut"], []) is None, "a folder that cannot be read fails it")
+      }
+    Err(_) => debug_assert(false, "fixture")
+  }
+  let _ = sh("chmod 755 \"$0/locked\" \"$0/shut\" 2>/dev/null; rm -rf \"$0\"")
+}
+
+// (R2 P1) Each detector its own state, each in its own units: Quick Control Computer's speech edges on the raw RMS, Quick
+// Chat's clips cut on the smoothed level in clip mode, from one frame sequence as the microphone's loop feeds them.
+test "quick cua dictation: the speech edges and the clips' cuts each come from their own detector, a room's hum aside" {
+  let cua = comma_bridge::SpeechPause::new()
+  let clip = comma_protocol::SpeechPause::new()
+  let mut smooth = 0.0
+  let edges : Array[Int] = []
+  let mut cuts = 0
+  let mut cut_after_quiet = false
+  // (1 s of a room's hum, 0.5 s of speech, 1 s of hum again: 20 ms buffers)
+  let frames : Array[Double] = []
+  for _i in 0..<50 { frames.push(0.005) }
+  for _i in 0..<25 { frames.push(0.3) }
+  for _i in 0..<50 { frames.push(0.005) }
+  for i, rms in frames {
+    let scaled = if rms * 3.2 > 1.0 { 1.0 } else { rms * 3.2 }
+    smooth = smooth * 0.65 + scaled * 0.35
+    let (edge, cut) = qc_hear_pauses(cua, clip, rms, smooth, 0.02, true)
+    if edge != 0 { edges.push(edge) }
+    if cut {
+      cuts += 1
+      cut_after_quiet = i >= 75 + 30
+    }
+  }
+  debug_assert(edges == [1, -1], "speech began once and paused once: " + edges.length().to_string())
+  debug_assert(cuts == 1 && cut_after_quiet, "one clip cut, after 0.6 s of hum: " + cuts.to_string())
+  // Live (no clips): the edges alone.
+  let cua2 = comma_bridge::SpeechPause::new()
+  let clip2 = comma_protocol::SpeechPause::new()
+  let mut cuts2 = 0
+  let mut edges2 = 0
+  for rms in frames {
+    let (edge, cut) = qc_hear_pauses(cua2, clip2, rms, 0.5, 0.02, false)
+    if edge != 0 { edges2 += 1 }
+    if cut { cuts2 += 1 }
+  }
+  debug_assert(edges2 == 2 && cuts2 == 0, "live: edges, no cuts")
+}
+
+test "quick cua: Esc is held only once its window is up; a window that never came holds none" {
+  let held : Array[Int] = []
+  debug_assert(!cua_window_up(fn() { false }, fn() { held.push(1) }) && held.length() == 0, "no window: no Esc")
+  debug_assert(cua_window_up(fn() { true }, fn() { held.push(1) }) && held.length() == 1, "its window: Esc held")
+}

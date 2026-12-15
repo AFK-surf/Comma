@@ -1,0 +1,31 @@
+// The Bluetooth LE scan a phone passkey request listens with (Electron's `CableScanner` / `CableScanListener`,
+// browser-sidebar/hybrid/index.ts), as the desktop's passkey host (passkey_host.pion) carries it: started when a
+// request shows its QR code and stopped when none does, what it heard drained before a frame. Here: its port, and the
+// scanner of a computer without one (off macOS: the request says Bluetooth is unsupported, as before). The macOS one
+// is passkey_scanner_mac.pion's.
+
+import "comma_app"
+
+///|
+/// What the scan heard: a 20-byte caBLE advert (other phones' too), or Bluetooth's state.
+#derive(Eq)
+pub enum CableScanEv {
+  Advert(Bytes)
+  State(comma_app::BrowserPasskeyBluetooth)
+}
+
+///|
+/// A scanner: whether there is one (`here`), its start (again: it starts over) and stop (what was not drained let go),
+/// and the oldest thing it heard (None nothing).
+pub struct CableScanPort {
+  here : Bool
+  start : () -> Unit
+  stop : () -> Unit
+  poll : () -> Option[CableScanEv]
+}
+
+///|
+/// No scanner here: nothing is started, nothing heard.
+pub fn cable_scan_none() -> CableScanPort {
+  CableScanPort::{ here: false, start: fn() {}, stop: fn() {}, poll: fn() { None } }
+}

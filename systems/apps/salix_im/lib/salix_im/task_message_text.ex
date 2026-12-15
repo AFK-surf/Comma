@@ -2,13 +2,12 @@ defmodule SalixIM.TaskMessageText do
   @moduledoc false
 
   alias SalixIM.{Conversations, ConversationSourceIdentity, Provider, TaskParentReplyTarget}
-  alias SalixIM.Provider.Feishu.MeetingActivationAuthorization
   alias SalixStore.Ids
 
   @refusal "Use task_message_text only for a complete Worker message in this Task's current delivery to its original Comma chat."
 
   def expand(_scope, _destination, params) when not is_map_key(params, "task_message_text"),
-    do: {:ok, params["content"], nil, %{}}
+    do: {:ok, params["content"], nil}
 
   def expand(
         %{group_id: group_id, agent_id: router_id, agent: %{"role" => "router"}},
@@ -24,18 +23,17 @@ defmodule SalixIM.TaskMessageText do
          true <- is_list(blocks) and position in 0..length(blocks),
          true <- Enum.all?(blocks, &reply_block?/1),
          %{
-           "origin" =>
-             %{
-               "provider" => "internal",
-               "agent_group_id" => ^group_id,
-               "conversation_kind" => "agent_task",
-               "source_actor_type" => "agent",
-               "message_id" => ^message_id,
-               "source_message_id" => source_id,
-               "conversation_id" => task_id,
-               "participant_id" => delegator_id,
-               "source_participant_id" => worker_id
-             } = origin,
+           "origin" => %{
+             "provider" => "internal",
+             "agent_group_id" => ^group_id,
+             "conversation_kind" => "agent_task",
+             "source_actor_type" => "agent",
+             "message_id" => ^message_id,
+             "source_message_id" => source_id,
+             "conversation_id" => task_id,
+             "participant_id" => delegator_id,
+             "source_participant_id" => worker_id
+           },
            "text" => text
          } <- context["task_text_input"],
          {:ok, %{participant_id: ^delegator_id, message_id: ^message_id}} <-
@@ -59,14 +57,9 @@ defmodule SalixIM.TaskMessageText do
          {:ok, ^text} <- plain_text(content),
          parent_message_id when is_binary(parent_message_id) <-
            TaskParentReplyTarget.resolve_for_message(group_id, task, home_id, message_id),
-         true <- Map.get(params, "reply_to_message_id", parent_message_id) == parent_message_id,
-         {:ok, provenance} <-
-           MeetingActivationAuthorization.provenance_for_tool_context(group_id, %{
-             "source_message_ids" => [source_id],
-             "trusted_origins" => [origin]
-           }) do
+         true <- Map.get(params, "reply_to_message_id", parent_message_id) == parent_message_id do
       content = List.insert_at(blocks, position, %{"type" => "text", "text" => text})
-      {:ok, content, {"reply_to_message_id", parent_message_id}, provenance}
+      {:ok, content, {"reply_to_message_id", parent_message_id}}
     else
       _ -> {:error, @refusal}
     end

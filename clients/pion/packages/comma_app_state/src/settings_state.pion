@@ -2385,6 +2385,10 @@ pub let point_to_ask_pref : String = "pointToAskShortcut"
 
 pub let quick_chat_pref : String = "quickChatShortcut"
 
+///|
+/// Quick Control Computer (`quickControlComputerEnabled`, Settings › Debug, macOS): off unless turned on.
+pub let quick_cua_pref : String = "quickControlComputerEnabled"
+
 pub let open_comma_default : String = "Alt+,"
 
 pub let point_to_ask_default : String = "Alt+Cmd+Space"

@@ -316,6 +316,16 @@ fn FileCardHostState::ensure_running(self : FileCardHostState, out : Array[FileC
 }
 
 ///|
+pub fn FileCardHostState::prewarm(self : FileCardHostState) -> Array[FileCardBridgeEffect] {
+  let out : Array[FileCardBridgeEffect] = []; let _ = self.ensure_running(out); out
+}
+
+///|
+pub fn FileCardHostState::drop_pending_ocr(self : FileCardHostState) -> Unit {
+  self.queued_ocr.clear()
+}
+
+///|
 pub fn FileCardHostState::send(self : FileCardHostState, cmd : MainToFileCardHost) -> Array[FileCardBridgeEffect] {
   let out : Array[FileCardBridgeEffect] = []
   match cmd {
@@ -384,7 +394,7 @@ pub fn FileCardHostState::send(self : FileCardHostState, cmd : MainToFileCardHos
       }
       return out
     }
-    MainToFileCardHost::Reposition(_, _, _) => {
+    MainToFileCardHost::Reposition(_, _, _) | MainToFileCardHost::UpdateThumbnail(_, _) => {
       if !self.running {
         return out
       }
@@ -504,7 +514,9 @@ pub enum ApplyTaskResult {
   Created(String, String, Option[String], Bool)
   /// HTTP 409 `already_accepted` with existing task coordinates: recover and open existing task.
   AlreadyAccepted409(String, String, String)
-  Failed(String, Bool)
+  /// (code, retryable, no_effect): `no_effect` only where the server itself refused (a 4xx with its own `error`), so the
+  /// request certainly made no Task (`proactive-api.ts`' `noEffect`).
+  Failed(String, Bool, Bool)
 }
 
 ///|
@@ -528,30 +540,20 @@ pub struct ProactivityDiag {
   pub reason : Option[String]
 }
 
-///|
-/// Privacy-safe live trigger diagnostics (`ProactivityState.diagnostics`, #7536): the last focus's app, role, veto and
-/// eligibility, the hot pool's sizes, and Lane F's last decision. Never user text, paths, titles or URLs; cleared when
-/// the context resets (a new auth epoch).
-#derive(Eq)
-pub struct ProactivityDiagnostics {
-  pub last_focus_bundle_id : Option[String]
-  pub last_focus_role : Option[String]
-  pub last_focus_veto : Option[String]
-  pub last_focus_eligible : Bool
-  pub pool_t0_count : Int
-  pub pool_total_count : Int
-  pub last_eval_decision : Option[String]
-  pub last_eval_reason : Option[String]
-  pub last_eval_at_ms : Option[Int64]
-}
-
 // --- Sensor restarts (`proactivity-service.ts` `MAX_SENSOR_RESTARTS`, `SENSOR_RESTART_DELAY_MS`, `SENSOR_STABLE_MS`) ---
 
 ///|
-pub let MAX_SENSOR_RESTARTS : Int = 3
+pub let SENSOR_RESTART_DELAY_MS : Int64 = 5_000L
 
 ///|
-pub let SENSOR_RESTART_DELAY_MS : Int64 = 5_000L
+pub let SENSOR_RESTART_MAX_DELAY_MS : Int64 = 300_000L
+
+///|
+pub fn sensor_restart_delay_ms(attempt : Int) -> Int64 {
+  let shift = if attempt < 0 { 0 } else if attempt > 10 { 10 } else { attempt }
+  let delay = SENSOR_RESTART_DELAY_MS << shift
+  if delay > SENSOR_RESTART_MAX_DELAY_MS { SENSOR_RESTART_MAX_DELAY_MS } else { delay }
+}
 
 ///|
 /// Only a sensor that stays up this long clears the restart count, so one that dies at once cannot restart forever.
@@ -564,7 +566,7 @@ pub enum ProactivityEffect {
   StopSensor
   SendSensor(MainToSensor)
   SendFileCardHost(MainToFileCardHost)
-  ResolveSlackChannel(String, String, String)
+  ResolveSlackChannel(String, String, String, Int, Option[Int])
   CallAnchorTrigger(String, AnchorType, String, BreakpointKind, Int)
   CallClaimProposal(String, AnchorType, String, Int)
   CallApplyTask(String, String, ProposalLane, Option[String], Option[Int], String)
@@ -678,9 +680,12 @@ pub struct ProactivityService {
   mut sensor_admitted_at_ms : Option[Int64]
   mut restart_token : Int
   mut restart_pending : Bool
-  // What the last focus left for Lane F's file card (`ProactivityHost::lane_f_take_focus`): Held while a Slack link
-  // is still unresolved, else the focus as `#onFocus` reads it past the Slack step.
+  mut last_focus_eligible : Bool
   mut lane_f_note : Option[LaneFFocusNote]
+  // Lane R's companions (`tr-orchestrator.ts` `#history`: the strong anchors that made a breakpoint lately) and the
+  // privacy vetoes so far (a trigger waiting on its documents goes once one comes: `#breakpointAbort`).
+  pub companion_history : CompanionHistory
+  mut privacy_epoch : Int
 }
 
 ///|
@@ -697,14 +702,25 @@ pub struct LaneFFocusSeen {
 }
 
 ///|
+pub enum ImePending {
+  None
+  Debounce
+  FreshEvidence
+}
+
+///|
 pub enum LaneFFocusNote {
-  // (a Slack link not resolved yet: the moment is not judged, the card goes)
-  Held
+  ImeComposing(SensorFocus)
   Seen(LaneFFocusSeen)
 }
 
 ///|
-pub fn ProactivityService::new(supported : Bool, now_ms : Int64) -> ProactivityService {
+pub fn ProactivityService::new(
+  supported : Bool,
+  now_ms : Int64,
+  arbiter~ : Option[ActiveProposalArbiter] = None,
+  file_card_host~ : Option[FileCardHostState] = None,
+) -> ProactivityService {
   ProactivityService::{
     supported,
     cfg: default_proactivity_config(),
@@ -717,11 +733,11 @@ pub fn ProactivityService::new(supported : Bool, now_ms : Int64) -> ProactivityS
     last_focus_diag: None,
     pending_slack: None,
     governance: ProactivityGovernance::new(now_ms),
-    arbiter: ActiveProposalArbiter::new(),
+    arbiter: arbiter.unwrap_or(ActiveProposalArbiter::new()),
     tracker: ContextTracker::new(),
     presence: AnchorPresence::new(),
     slack_cache: SlackResolveCache::new(),
-    file_card_host: FileCardHostState::new(),
+    file_card_host: file_card_host.unwrap_or(FileCardHostState::new()),
     shown: [],
     shown_history: [],
     in_flight_applies: [],
@@ -737,7 +753,10 @@ pub fn ProactivityService::new(supported : Bool, now_ms : Int64) -> ProactivityS
     sensor_admitted_at_ms: None,
     restart_token: 0,
     restart_pending: false,
+    last_focus_eligible: false,
     lane_f_note: None,
+    companion_history: CompanionHistory::new(),
+    privacy_epoch: 0,
   }
 }
 
@@ -807,7 +826,7 @@ fn ProactivityService::sensor_configure_msg(self : ProactivityService) -> MainTo
     allowed_browser_origin_hosts: [],
     blocked_window_patterns: self.cfg.blocked_window_patterns,
     web_area_composer_bundle_ids: web_area_composer_bundle_ids(),
-    allow_all_apps: None,
+    allow_all_apps: Some(true),
   })
 }
 
@@ -819,6 +838,7 @@ fn ProactivityService::revoke(self : ProactivityService, out : Array[Proactivity
   self.pending_slack = None
   self.last_focus_diag_key = ""
   self.last_focus_diag = None
+  self.last_focus_eligible = false
   self.tracker.reset()
   self.presence.reset()
   self.slack_cache.clear()
@@ -853,6 +873,7 @@ pub fn ProactivityService::sync_config(self : ProactivityService, next : Proacti
     out.push(ProactivityEffect::StartSensor)
   } else if was_wanting && !now_wanting {
     self.sensor_running = false
+    self.environment = environment_unreported()
     self.cancel_sensor_restart()
     self.revoke(out)
     out.push(ProactivityEffect::StopSensor)
@@ -871,6 +892,7 @@ pub fn ProactivityService::on_sensor_admitted(self : ProactivityService, now_ms 
     return out
   }
   self.sensor_running = true
+  self.environment = environment_unreported()
   self.sensor_admitted_at_ms = Some(now_ms)
   out.push(ProactivityEffect::SendSensor(self.sensor_configure_msg()))
   out
@@ -898,14 +920,16 @@ pub fn ProactivityService::on_sensor_closed(self : ProactivityService, now_ms : 
   }
   self.sensor_admitted_at_ms = None
   self.sensor_running = false
+  self.environment = environment_unreported()
   self.revoke(out)
-  if !self.want_sensor() || self.sensor_restarts >= MAX_SENSOR_RESTARTS {
+  if !self.want_sensor() {
     return out
   }
+  let delay = sensor_restart_delay_ms(self.sensor_restarts)
   self.sensor_restarts = self.sensor_restarts + 1
   self.restart_token = self.restart_token + 1
   self.restart_pending = true
-  out.push(ProactivityEffect::ScheduleSensorRestart(self.restart_token, SENSOR_RESTART_DELAY_MS))
+  out.push(ProactivityEffect::ScheduleSensorRestart(self.restart_token, delay))
   out
 }
 
@@ -981,6 +1005,9 @@ pub fn ProactivityService::on_sensor_event(self : ProactivityService, ev : Senso
 
 fn ProactivityService::apply_privacy_veto(self : ProactivityService, now_ms : Int64, out : Array[ProactivityEffect]) -> Unit {
   self.privacy_vetoed = true
+  self.privacy_epoch += 1
+  self.companion_history.clear()
+  self.pending_slack = None
   self.visit_epoch = self.visit_epoch + 1
   self.follow_up = None
   self.presence.interrupt(now_ms)
@@ -994,6 +1021,16 @@ fn diag_clip_opt(s : Option[String], max : Int) -> Option[String] {
     Some(x) => Some(proactivity_diag_clip(x, max))
     None => None
   }
+}
+
+fn ProactivityService::is_ime_pause_focus(self : ProactivityService, raw_in : SensorFocus) -> Bool {
+  if !self.last_focus_eligible || evaluate_scope(raw_in, self.environment, self.veto_settings()) != Some(VetoReason::FromSensor(SensorVeto::ImeComposing)) || anchor_vetoed(raw_in, self.environment, self.veto_settings()) { return false }
+  let url = match raw_in.window { Some(w) => w.anchor_url; None => None }
+  let key = match url {
+    Some(u) => match slack_thread(u) { Some(t) => Some("slack-web:" + t.team + "/" + t.channel + "/" + t.ts); None => if self.cfg.file_cloud_rank_enabled { match readable_thread(Some(u)) { Some(t) => Some(t.key); None => None } } else { None } }
+    None => None
+  }
+  self.tracker.matches_identity(without_content(raw_in), thread_key=key)
 }
 
 fn ProactivityService::handle_focus(self : ProactivityService, raw_in : SensorFocus, now_ms : Int64, out : Array[ProactivityEffect]) -> Unit {
@@ -1035,38 +1072,42 @@ fn ProactivityService::handle_focus(self : ProactivityService, raw_in : SensorFo
 
   // Slack web thread URL resolution with 403 (60s) / failure (30s) TTL cache
   let anchor_url = match raw.window { Some(w) => w.anchor_url; None => None }
+  let mut local_slack_key : Option[String] = None
   if !privacy {
     match anchor_url {
       Some(u) => match slack_thread(u) {
         Some(tref) => {
+          local_slack_key = Some("slack-web:" + tref.team + "/" + tref.channel + "/" + tref.ts)
           let skey = tref.team + "/" + tref.channel
-          match self.slack_cache.lookup(skey, now_ms) {
+          let resolved = match self.slack_cache.lookup(skey, now_ms) {
             Some(SlackCacheEntry::Resolved(info)) => {
               match (raw.window, slack_archive(u, info)) {
                 (Some(win), Some(arch)) => {
                   raw = SensorFocus::{ ..raw, window: Some(SensorWindow::{ ..win, anchor_url: Some(arch) }) }
+                  true
                 }
-                _ => ()
+                _ => false
               }
             }
             Some(SlackCacheEntry::Pending) => {
               self.pending_slack = Some((skey, raw))
-              self.lane_f_note = Some(LaneFFocusNote::Held)
-              return
+              false
             }
-            Some(SlackCacheEntry::BackoffUntil(_)) => {
-              // Still within 403 (60s) or failure (30s) negative TTL: do not re-query.
-              self.lane_f_note = Some(LaneFFocusNote::Held)
-              return
-            }
+            Some(SlackCacheEntry::BackoffUntil(_)) => false
             None => {
               if self.cfg.workspace_id != "" && self.cfg.proactivity_enabled && (self.cfg.file_cloud_rank_enabled || self.proposals_enabled()) {
                 self.slack_cache.put(skey, SlackCacheEntry::Pending)
                 self.pending_slack = Some((skey, raw))
-                out.push(ProactivityEffect::ResolveSlackChannel(self.cfg.workspace_id, tref.team, tref.channel))
+                let origin_wid = match raw.window { Some(w) => w.window_id; None => None }
+                out.push(ProactivityEffect::ResolveSlackChannel(self.cfg.workspace_id, tref.team, tref.channel, self.governance.auth_epoch, origin_wid))
               }
-              self.lane_f_note = Some(LaneFFocusNote::Held)
-              return
+              false
+            }
+          }
+          if !resolved {
+            match raw.window {
+              Some(win) => raw = SensorFocus::{ ..raw, window: Some(SensorWindow::{ ..win, anchor_url: None }) }
+              None => ()
             }
           }
         }
@@ -1076,13 +1117,18 @@ fn ProactivityService::handle_focus(self : ProactivityService, raw_in : SensorFo
     }
   }
 
-  // (the context as `#onFocus` tracks it: past the Slack step, with the readable thread's key)
   let thread_anchor = if !privacy && self.cfg.file_cloud_rank_enabled {
     readable_thread(match raw.window { Some(w) => w.anchor_url; None => None })
   } else {
     None
   }
-  let context_changed = self.tracker.observe(focus, thread_key=match thread_anchor { Some(t) => Some(t.key); None => None })
+  let tracker_key = match local_slack_key { Some(_) => local_slack_key; None => match thread_anchor { Some(t) => Some(t.key); None => None } }
+  if veto == Some(VetoReason::FromSensor(SensorVeto::ImeComposing)) && !privacy && self.last_focus_eligible && self.tracker.matches_identity(focus, thread_key=tracker_key) {
+    self.lane_f_note = Some(LaneFFocusNote::ImeComposing(focus))
+    return
+  }
+  self.last_focus_eligible = eligible
+  let context_changed = self.tracker.observe(focus, thread_key=tracker_key)
   self.lane_f_note = Some(LaneFFocusNote::Seen(LaneFFocusSeen::{ raw, focus, veto, privacy, thread_anchor, context_changed }))
 
   if privacy {
@@ -1138,14 +1184,19 @@ pub fn ProactivityService::on_slack_resolved(
   channel : String,
   res : SlackResolveResult,
   now_ms : Int64,
+  auth_epoch~ : Int = -1,
+  origin_window_id~ : Option[Int] = None,
 ) -> Array[ProactivityEffect] {
   let out : Array[ProactivityEffect] = []
+  if auth_epoch >= 0 && auth_epoch != self.governance.auth_epoch {
+    return out
+  }
   let skey = team + "/" + channel
   match res {
     SlackResolveResult::Ok(info) => {
       self.slack_cache.put(skey, SlackCacheEntry::Resolved(info))
       match self.pending_slack {
-        Some((pk, raw)) if pk == skey => {
+        Some((pk, raw)) if pk == skey && origin_window_id.is_some() && origin_window_id == (match raw.window { Some(w) => w.window_id; None => None }) => {
           self.pending_slack = None
           self.handle_focus(raw, now_ms, out)
         }
@@ -1175,6 +1226,7 @@ fn ProactivityService::on_breakpoint(self : ProactivityService, bp : Breakpoint,
     return
   }
   let anchor = bp.anchor
+  self.companion_history.visit(anchor.anchor_type.to_wire(), anchor.key, anchor.document_edge, now_ms)
   // Claim on idle_pause at non-document anchor first.
   if !anchor.document_edge && bp.kind == BreakpointKind::IdlePause {
     if take_cooldown_map(self.claimed_cooldowns, anchor.key, CLAIM_COOLDOWN_MS, now_ms) {
@@ -1196,6 +1248,7 @@ pub fn ProactivityService::on_trigger_answer(
   auth_epoch : Int,
   answer : TriggerAnswer,
   now_ms : Int64,
+  wall_ms~ : Int64 = -1L,
 ) -> Array[ProactivityEffect] {
   let out : Array[ProactivityEffect] = []
   if auth_epoch != self.governance.auth_epoch || !self.proposals_enabled() || self.privacy_vetoed {
@@ -1224,7 +1277,7 @@ pub fn ProactivityService::on_trigger_answer(
     return out
   }
   match answer.proposal {
-    Some(prop) if answer.ok => self.receive_proposal(prop, anchor, auth_epoch, now_ms, out)
+    Some(prop) if answer.ok => self.receive_proposal(prop, anchor, auth_epoch, now_ms, out, wall_ms~)
     _ => ()
   }
   out
@@ -1336,11 +1389,13 @@ fn ProactivityService::receive_proposal(
   auth_epoch : Int,
   now_ms : Int64,
   out : Array[ProactivityEffect],
+  wall_ms~ : Int64 = -1L,
 ) -> Unit {
   if auth_epoch != self.governance.auth_epoch || !self.proposals_enabled() || self.privacy_vetoed {
     return
   }
-  if prop.expires_at_ms <= now_ms {
+  let wall = if wall_ms >= 0L { wall_ms } else { now_ms }
+  if prop.expires_at_ms <= wall {
     return
   }
   if prop.lane == ProposalLane::LaneT {
@@ -1381,7 +1436,7 @@ fn ProactivityService::receive_proposal(
   while self.shown_history.length() > 512 {
     let _ = self.shown_history.remove(0)
   }
-  let rem = prop.expires_at_ms - now_ms
+  let rem = prop.expires_at_ms - wall
   let hold_ms = if rem < PROPOSAL_GLANCE_WINDOW_MS { rem } else { PROPOSAL_GLANCE_WINDOW_MS }
   let source_kind = match prop.source_kind {
     Some(sk) => sk.to_wire()
@@ -1464,6 +1519,11 @@ fn ProactivityService::hide_overlay(self : ProactivityService, immediate : Bool,
   self.last_overlay_wire = None
   out.push(ProactivityEffect::SendFileCardHost(MainToFileCardHost::HideProposals(immediate)))
 }
+
+///|
+pub fn ProactivityService::preempt_proposals(self : ProactivityService, out : Array[ProactivityEffect]) -> Unit { self.shown.clear(); self.undo_banner = None; self.hide_overlay(true, out) }
+///|
+pub fn ProactivityService::on_file_card_host_exited(self : ProactivityService) -> Unit { self.shown.clear(); self.undo_banner = None; self.placement_rect = None; self.placement_window = 0; self.last_overlay_wire = None; self.arbiter.set_proposal_float_visible(false) }
 
 fn ProactivityService::publish_slot(self : ProactivityService, now_ms : Int64, out : Array[ProactivityEffect]) -> Unit {
   if self.privacy_vetoed || self.arbiter.request_proposal_float() == ArbiterVerdict::Suppressed {
@@ -1694,7 +1754,7 @@ pub fn ProactivityService::on_apply_task_result(
       group_id: Some(group_id),
       conversation_id: conv_id,
     })
-    ApplyTaskResult::Failed(err_code, _) => {
+    ApplyTaskResult::Failed(err_code, _, _) => {
       let labels = proposal_labels(self.cfg.locale)
       for s in self.shown {
         if s.item.mail_key == mail_key {
@@ -1867,6 +1927,27 @@ pub enum FileCardWorkerCmd {
 pub enum FileCardWorkerEv {
   Line(Int, String)
   Exited(Int, Int)
+  // (a `[windowCorner]` line the host wrote on stderr: its placement's zero-PII diagnostics)
+  Diag(Int, String)
+}
+
+///|
+/// The host's stderr as `file-card-host-bridge.ts` reads it: whole lines only, trimmed, and only those that start
+/// `[windowCorner]` kept (every other line is dropped unread); what is held of an unfinished line is dropped past
+/// 4096 characters. Gives what is held now and the lines kept.
+pub fn file_card_stderr_lines(held : String, chunk : String) -> (String, Array[String]) {
+  let out : Array[String] = []
+  let mut buf = held + chunk
+  let mut nl = buf.index_of("\n")
+  while nl >= 0 {
+    let line = buf.slice(0, nl).trim().to_string()
+    buf = buf.slice(nl + 1, buf.length()).to_string()
+    if line.starts_with("[windowCorner]") {
+      out.push(line)
+    }
+    nl = buf.index_of("\n")
+  }
+  (if buf.length() > 4096 { "" } else { buf }, out)
 }
 
 ///|
@@ -1895,6 +1976,7 @@ fn file_card_run_child(
     }
   }
   let mut held = ""
+  let mut err_held = ""
   let mut stopping = false
   let mut stopped_at = 0L
   let mut done = false
@@ -1911,7 +1993,7 @@ fn file_card_run_child(
     if stopping && clock_now_ms(w) - stopped_at > 2000L {
       let _ = proc::child_kill_tree(w, child)
     }
-    let _ = proc::child_read_stderr_timeout(w, child, 4096, 0)
+    err_held = file_card_drain_stderr(w, child, gen, err_held, 0, emit)
     match proc::child_read_stdout_timeout(w, child, 65536, 50) {
       Ok(proc::ReadChunk::Data(b)) => {
         held = held + b.to_string()
@@ -1936,12 +2018,30 @@ fn file_card_run_child(
   if tail != "" && tail.length() <= SENSOR_MAX_LINE_BYTES {
     emit(FileCardWorkerEv::Line(gen, tail))
   }
+  // (what it wrote on stderr before it ended, read to its end)
+  let _ = file_card_drain_stderr(w, child, gen, err_held, 50, emit)
   let code = match proc::child_wait(w, child) {
     Ok(proc::ExitStatus::Exited(c)) => c
     _ => -2
   }
   proc::child_close(w, child)
   emit(FileCardWorkerEv::Exited(gen, code))
+}
+
+// (the stderr there is now, at most 16 reads: its `[windowCorner]` lines told; gives what is held of an unfinished line)
+fn file_card_drain_stderr(w : World, child : proc::Child, gen : Int, held : String, wait_ms : Int, emit : (FileCardWorkerEv) -> Unit) -> String {
+  let mut h = held
+  for _ in 0..<16 {
+    match proc::child_read_stderr_timeout(w, child, 4096, wait_ms) {
+      Ok(proc::ReadChunk::Data(e)) => {
+        let (rest, lines) = file_card_stderr_lines(h, e.to_string())
+        h = rest
+        for l in lines { emit(FileCardWorkerEv::Diag(gen, l)) }
+      }
+      _ => break
+    }
+  }
+  h
 }
 
 extern "C" fn comma_fs_mkdtemp_private(prefix : Ptr, out_buf : Ptr, out_cap : Int64) -> Int
@@ -2117,7 +2217,7 @@ pub fn sensor_wake_wait(
   delay_ms : Int64,
   cancel : ProactivityChildLink,
   sleep~ : (Int) -> Unit = ls_sleep_ms,
-  now_ms~ : () -> Int64 = ls_clock_now_ms,
+  now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
 ) -> Bool {
   let until = now_ms() + delay_ms
   while cancel.stop.load() == 0 {
@@ -2296,20 +2396,268 @@ fn sensor_run_session(
   emit(SensorWorkerEv::Closed(gen))
 }
 
+// --- Off-UI-Thread Proactivity FS Worker (stat batch + FSEvents Downloads/Screenshot watch) --------------------
+pub let STAT_BATCH_DEADLINE_MS : Int64 = 200L
+
+// (the documents a trigger waits for at most: `withDeadline(clock, 200, this.#docs(signal), [])`)
+pub let LOCAL_DOCS_DEADLINE_MS : Int64 = 200L
+
+///|
+/// What the render thread holds now, as the proactivity workers read it before they read a document, run a Spotlight
+/// query or post a trigger (`#breakpointAbort`, the auth fence, `allowed()`): the account's auth epoch, the privacy
+/// vetoes so far, the workspace, whether suggestions may be asked, the document folders that may be read with a
+/// generation every change of them moves (a folder taken back and given again included), the Spotlight query still
+/// wanted (0: none), and whether the host is gone.
+pub struct ProactivityLiveGate {
+  mut auth_epoch : Int
+  mut privacy_epoch : Int
+  mut workspace_id : String
+  mut proposals_enabled : Bool
+  mut roots_gen : Int
+  roots : Array[String]
+  mut spotlight_id : Int
+  mut closed : Bool
+  // (the local run's station calls: their generation, moved when the scope moves or the host ends, and those whose
+  // `canSend` no longer stands: `ProactivityHost::cli_ask`)
+  mut cli_gen : Int
+  cli_vetoed : Array[Int]
+}
+
+///|
+pub fn proactivity_live_gate() -> Mutex[ProactivityLiveGate] {
+  Mutex::new(ProactivityLiveGate::{ auth_epoch: 0, privacy_epoch: 0, workspace_id: "", proposals_enabled: false, roots_gen: 0, roots: [], spotlight_id: 0, closed: false, cli_gen: 0, cli_vetoed: [] })
+}
+
+///|
+/// What held when a trigger or its document read was asked: `roots_gen` only when it carries documents.
+#derive(Eq)
+pub struct LiveStamp {
+  // (the account it was asked for: `proactivity_session_id`)
+  pub session_id : String
+  pub auth_epoch : Int
+  pub privacy_epoch : Int
+  pub workspace_id : String
+  pub roots_gen : Option[Int]
+}
+
+///|
+/// Whether what `st` was asked under still holds.
+pub fn live_admits(live : Mutex[ProactivityLiveGate], st : LiveStamp) -> Bool {
+  live.with_lock(fn(g : ProactivityLiveGate) -> Bool {
+    !g.closed && g.proposals_enabled && g.auth_epoch == st.auth_epoch && g.privacy_epoch == st.privacy_epoch &&
+    g.workspace_id == st.workspace_id && (match st.roots_gen { Some(r) => r == g.roots_gen; None => true })
+  })
+}
+
+fn live_roots(live : Mutex[ProactivityLiveGate]) -> Array[String] {
+  let out : Array[String] = []
+  live.with_lock(fn(g : ProactivityLiveGate) -> Unit { for r in g.roots { out.push(r) } })
+  out
+}
+
+///|
+/// Whether the API worker may post `cmd` now: a trigger only while what it was asked under holds, and never one that
+/// does not say what that was.
+pub fn proactivity_api_admits(live : Mutex[ProactivityLiveGate], cmd : ProactivityApiCmd) -> Bool {
+  match (cmd, trigger_stamp(cmd)) {
+    // (an Apply: under the account, workspace and auth epoch it was asked in, while the host runs)
+    (ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _, _), Some(Some(st))) =>
+      live.with_lock(fn(g : ProactivityLiveGate) -> Bool { !g.closed && g.auth_epoch == st.auth_epoch && g.workspace_id == st.workspace_id })
+    (_, Some(Some(st))) => live_admits(live, st)
+    (_, Some(None)) => false
+    (_, None) => true
+  }
+}
+
+// (a trigger's or an Apply's stamp, `Some(None)` for one without; `None` for any other call)
+fn trigger_stamp(cmd : ProactivityApiCmd) -> Option[Option[LiveStamp]] {
+  match cmd {
+    ProactivityApiCmd::AnchorTrigger(_, _, _, _, _, _, _, ctx) | ProactivityApiCmd::DesktopNoteTrigger(_, _, _, _, _, _, ctx) => Some(ctx.live)
+    ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _, call) => Some(call.live)
+    _ => None
+  }
+}
+
+// (a call let go unsent: an Apply's caller is told it went nowhere, `aborted`, so nothing waits on it)
+fn proactivity_api_dropped(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) -> Unit {
+  if cmd is ProactivityApiCmd::ApplyTask(_, mail_key, _, _, draft_rev, _, auth_epoch, from_row, call) {
+    emit(ProactivityApiEv::ApplyTaskDone(mail_key, draft_rev, auth_epoch, from_row, ApplyTaskResult::Failed("aborted", false, true), call.req_id))
+  }
+}
+
+// CollectDocs: (id, the pool's files, wall ms, the monotonic deadline, what it was asked under); Spotlight: (id, home,
+// query, the monotonic deadline). ScreenshotPrefix: the name the person gave screenshots (`com.apple.screencapture`
+// `name`), told only when there is one.
+pub enum ProactivityFsCmd { StatBatch(Int, ImmArray[String]); WatchStart(Int, String, String, Int64); WatchDrain(Int, String, String); WatchStop; StatScreenshot(Int, String, AdmissionStamp); Thumbnail(String, String, Int64); CollectDocs(Int, ImmArray[LocalDocCandidate], Int64, Int64, LiveStamp); Spotlight(Int, String, String, Int64); Realpath(Int, String) }
+pub enum ProactivityFsEv { StatBatchResult(Int, ImmArray[Option[HotFileStat]]); DownloadsEntry(Int, String, String, Option[HotFileStat], Bool); ScreenshotEntry(Int, String, String, Option[HotFileStat]); ScreenshotRetryResult(Int, String, AdmissionStamp, Option[HotFileStat]); WatchDrainDone(Int); WatchStartFailed(Int); ThumbnailResult(String, Option[String]); ScreenshotPrefix(Int, String); DocsResult(Int, ImmArray[LocalDoc]); SpotlightResult(Int, ImmArray[String], Bool); Realpath(Int, String, Bool) }
+
+pub struct ProactivityFsState { mut watch_gen : Int; mut started_wall_ms : Int64; home : String; live : Mutex[ProactivityLiveGate]; mut shot_dir : String; mut shot_prefix : Option[String] }
+pub fn ProactivityFsState::new(home~ : String = "", live~ : Mutex[ProactivityLiveGate] = proactivity_live_gate()) -> ProactivityFsState { ProactivityFsState::{ watch_gen: 0, started_wall_ms: 0L, home, live, shot_dir: "", shot_prefix: None } }
+
+pub fn proactivity_fs_step(st : ProactivityFsState, cmd : ProactivityFsCmd, emit : (ProactivityFsEv) -> Unit, stat_probe~ : (String) -> Option[HotFileStat], thumbnail_probe~ : (String, Int64) -> Option[String] = fn(_p, _ms) { None }, watch_start~ : (String, String) -> Bool = fn(_d, _s) { true }, watch_stop~ : () -> Unit = fn() { () }, watch_drain~ : () -> Array[(String, String)] = fn() { [] }, mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, screencapture~ : (String) -> Option[String] = fn(_k) { None }, is_dir~ : (String) -> Bool = fn(_p) { false }, doc_fs~ : Option[LocalDocFsPort] = None, spotlight~ : (String, String) -> LaneFSpotlightResult = fn(_h, _q) { LaneFSpotlightResult::{ paths: [], truncated: false } }, realpath~ : (String) -> Option[String] = fn(p) { Some(p) }) -> Unit {
+  match cmd {
+    ProactivityFsCmd::StatBatch(id, paths) => {
+      let deadline = mono_ms() + STAT_BATCH_DEADLINE_MS; let out : Array[Option[HotFileStat]] = []
+      for i in 0..<paths.length() { if mono_ms() >= deadline { break }; let res = stat_probe(paths[i]); if res.is_none() && mono_ms() >= deadline { break }; out.push(res) }
+      emit(ProactivityFsEv::StatBatchResult(id, ImmArray::from_array(out)))
+    }
+    ProactivityFsCmd::WatchStart(gen, dl, ss, wall_ms) => {
+      st.watch_gen = gen; st.started_wall_ms = wall_ms
+      let (dir0, prefix) = screenshot_folder(screencapture("location"), screencapture("name"), st.home, ss, is_dir)
+      let dir = realpath(dir0).unwrap_or(dir0)
+      st.shot_dir = dir; st.shot_prefix = prefix
+      if prefix is Some(p) { emit(ProactivityFsEv::ScreenshotPrefix(gen, p)) }
+      if !watch_start(dl, dir) { emit(ProactivityFsEv::WatchStartFailed(gen)) }
+    }
+    ProactivityFsCmd::WatchStop => { st.watch_gen = 0; watch_stop() }
+    ProactivityFsCmd::WatchDrain(gen, dl, ss0) => {
+      let ss = if st.shot_dir != "" { st.shot_dir } else { ss0 }
+      if gen == st.watch_gen {
+        for ev in watch_drain() {
+          if ev.0 == "S" && ss != "" && is_screenshot_file_name(ev.1, custom_prefix=st.shot_prefix) {
+            let s = stat_probe(ss + "/" + ev.1)
+            // (`#admit`'s realpath: a file there enters under its real path, one that cannot be resolved never)
+            match s {
+              Some(v) if v.mtime_ms < st.started_wall_ms => ()
+              Some(_) => if realpath(ss + "/" + ev.1) is Some(c) { emit(ProactivityFsEv::ScreenshotEntry(gen, proactivity_dirname(c), proactivity_basename(c), s)) }
+              None => emit(ProactivityFsEv::ScreenshotEntry(gen, ss, ev.1, s))
+            }
+          } else if ev.0 == "D" && dl != "" {
+            let s = stat_probe(dl + "/" + ev.1)
+            // (with whether it is its own real path: `#admit`'s `directPath`)
+            if s is Some(v) && v.mtime_ms >= st.started_wall_ms { emit(ProactivityFsEv::DownloadsEntry(gen, dl, ev.1, s, realpath(dl + "/" + ev.1) == Some(dl + "/" + ev.1))) }
+          }
+        }
+      }
+      emit(ProactivityFsEv::WatchDrainDone(gen))
+    }
+    ProactivityFsCmd::StatScreenshot(gen, p, stamp) => if gen == st.watch_gen {
+      match (stat_probe(p), realpath(p)) {
+        (Some(v), Some(c)) if v.mtime_ms >= st.started_wall_ms => emit(ProactivityFsEv::ScreenshotRetryResult(gen, c, stamp, Some(v)))
+        _ => emit(ProactivityFsEv::ScreenshotRetryResult(gen, p, stamp, None))
+      }
+    }
+    ProactivityFsCmd::Thumbnail(card_id, path, timeout_ms) => {
+      let t0 = mono_ms(); let png = thumbnail_probe(path, timeout_ms)
+      emit(ProactivityFsEv::ThumbnailResult(card_id, if mono_ms() - t0 > timeout_ms { None } else { png }))
+    }
+    ProactivityFsCmd::CollectDocs(id, files, now_ms, deadline, stamp) => {
+      // (the folders read live, every check: none once the deadline passed or what it was asked under moved)
+      let stale = fn() { mono_ms() >= deadline || !live_admits(st.live, stamp) }
+      let roots = fn() { if stale() { [] } else { live_roots(st.live) } }
+      let fl : Array[LocalDocCandidate] = []; for i in 0..<files.length() { fl.push(files[i]) }
+      let docs = match doc_fs { Some(fs) if !stale() => collect_authorized_local_docs(fl, roots, now_ms, stale, fs); _ => [] }
+      emit(ProactivityFsEv::DocsResult(id, ImmArray::from_array(docs)))
+    }
+    ProactivityFsCmd::Spotlight(id, home, query, deadline) => {
+      // (`#spotlightCandidates`: the paths found, each made real; one that cannot be is left out. A query no longer
+      // wanted, or past its deadline, is not run on and answers nothing.)
+      let wanted = fn() { mono_ms() < deadline && st.live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.spotlight_id == id }) }
+      if !wanted() { return }
+      let res = spotlight(home, query); let out : Array[String] = []
+      for p in res.paths { if !wanted() { return }; if realpath(p) is Some(c) { out.push(c) } }
+      emit(ProactivityFsEv::SpotlightResult(id, ImmArray::from_array(out), res.truncated))
+    }
+    // (`entry.directPath = path === canonical`: whether a file entered the pool under its own real path)
+    ProactivityFsCmd::Realpath(seq, p) => emit(ProactivityFsEv::Realpath(seq, p, realpath(p) == Some(p)))
+  }
+}
+
+pub fn proactivity_fs_prod_step(w : World, st : ProactivityFsState, cmd : ProactivityFsCmd, emit : (ProactivityFsEv) -> Unit) -> Unit { proactivity_fs_step(st, cmd, emit, stat_probe=fn(p) { proactivity_stat(w, p) }, thumbnail_probe=ls_proactivity_thumbnail_png, watch_start=ls_proactivity_watch_start, watch_stop=ls_proactivity_watch_stop, watch_drain=ls_proactivity_watch_drain, screencapture=fn(k) { macos_read_screencapture_default(w, k) }, is_dir=fn(p) { ls_fs_kind(p) == "dir" }, doc_fs=Some(ls_local_doc_fs_port()), spotlight=fn(h, q) { macos_spotlight_probe(w, h, q) }, realpath=ls_realpath) }
+pub fn proactivity_fs_worker_run(w : World, ctx : ui::WorkerCtx[ProactivityFsCmd, ProactivityFsEv], live : Mutex[ProactivityLiveGate]) -> Unit { let st = ProactivityFsState::new(home=user_home(w), live~); ctx.run_loop(fn(cmd, emit) { proactivity_fs_prod_step(w, st, cmd, emit) }) }
+
 // --- Off-UI-Thread Proactivity HTTP API Worker (`proactive-api.ts`) ---------------------------------------------
 
 ///|
 pub let PROACTIVE_API_PREFIX : String = "/v1/comma/proactive"
 
 ///|
+/// What a trigger takes beside its anchor (`anchorTriggerBody`'s `companion_anchors` and `local_docs`).
+#derive(Eq)
+pub struct TriggerContext {
+  pub companions : ImmArray[CompanionAnchor]
+  pub docs : ImmArray[LocalDoc]
+  // (what it was asked under, checked by the API worker as it posts: `proactivity_api_admits`)
+  pub live : Option[LiveStamp]
+}
+
+///|
+pub fn trigger_context(companions : Array[CompanionAnchor], docs : Array[LocalDoc], live~ : Option[LiveStamp] = None) -> TriggerContext {
+  TriggerContext::{ companions: ImmArray::from_array(companions), docs: ImmArray::from_array(docs), live }
+}
+
+///|
+/// `POST /anchor-trigger`'s body as `anchorTriggerBody` makes it, keys in its order: at most 3 companions and the
+/// documents `bounded_docs` keeps, each left out when there are none, the note's writing, then the claim's fields.
+pub fn anchor_trigger_json(
+  ws_id : String,
+  atype : AnchorType,
+  akey : String,
+  dev_id : String,
+  auth_epoch : Int,
+  client_ts : Int64,
+  bp_kind : BreakpointKind,
+  ctx : TriggerContext,
+  lw : Option[LocalWritingPayload],
+) -> String {
+  let pairs : Array[(String, json::Json)] = []
+  let companions : Array[json::Json] = []
+  for i in 0..<ctx.companions.length() {
+    if i < COMPANION_MAX_RETURN {
+      companions.push(comma_protocol::jobj([("anchor_type", comma_protocol::jstr(ctx.companions[i].anchor_type)), ("anchor_key", comma_protocol::jstr(ctx.companions[i].anchor_key))]))
+    }
+  }
+  if companions.length() > 0 { pairs.push(("companion_anchors", json::Json::Array(companions))) }
+  let raw_docs : Array[LocalDoc] = []
+  for i in 0..<ctx.docs.length() { raw_docs.push(ctx.docs[i]) }
+  let docs : Array[json::Json] = []
+  for d in bounded_docs(raw_docs) { docs.push(comma_protocol::jobj([("name", comma_protocol::jstr(d.name)), ("excerpt", comma_protocol::jstr(d.excerpt))])) }
+  if docs.length() > 0 { pairs.push(("local_docs", json::Json::Array(docs))) }
+  if lw is Some(w) {
+    let lw_pairs : Array[(String, json::Json)] = [("app_name", comma_protocol::jstr(w.app_name))]
+    if w.title is Some(t) && t != "" { lw_pairs.push(("title", comma_protocol::jstr(t))) }
+    lw_pairs.push(("text", comma_protocol::jstr(w.text)))
+    pairs.push(("local_writing", comma_protocol::jobj(lw_pairs)))
+  }
+  pairs.push(("workspace_id", comma_protocol::jstr(ws_id)))
+  pairs.push(("anchor_type", comma_protocol::jstr(atype.to_wire())))
+  pairs.push(("anchor_key", comma_protocol::jstr(akey)))
+  pairs.push(("device_id", comma_protocol::jstr(dev_id)))
+  pairs.push(("auth_epoch", json::Json::Int(auth_epoch.to_int64())))
+  pairs.push(("client_ts", json::Json::Int(client_ts)))
+  pairs.push(("breakpoint_kind", comma_protocol::jstr(bp_kind.to_wire())))
+  comma_protocol::encode(comma_protocol::jobj(pairs))
+}
+
+///|
+/// One Apply as it is sent: its own request id (its answer goes back to its caller alone), the Task's place on this
+/// computer if it runs here, and what it was asked under (the API worker sends it only while that holds).
+#derive(Eq)
+pub struct ApplyCall {
+  req_id : Int
+  station : Option[ApplyStationTarget]
+  live : Option[LiveStamp]
+}
+
+///|
+/// A Task run on this computer (`ApplyTargetWire`'s `station`).
+#derive(Eq)
+pub struct ApplyStationTarget {
+  device_id : String
+  runtime : String
+  target_dir : String
+  action_generation : String
+}
+
+///|
 #derive(Eq)
 pub enum ProactivityApiCmd {
-  ResolveSlack(String, String, String)
-  AnchorTrigger(String, AnchorType, String, BreakpointKind, String, Int, Int64)
-  DesktopNoteTrigger(String, String, String, Int, Int64, LocalWritingPayload)
+  ResolveSlack(String, String, String, Int, Option[Int])
+  AnchorTrigger(String, AnchorType, String, BreakpointKind, String, Int, Int64, TriggerContext)
+  DesktopNoteTrigger(String, String, String, Int, Int64, LocalWritingPayload, TriggerContext)
   FileDecide(String, Int, String)
   ClaimProposal(String, AnchorType, String, String, Int, Int64)
-  ApplyTask(String, String, ProposalLane, Option[String], Option[Int], String, Int, Bool)
+  ApplyTask(String, String, ProposalLane, Option[String], Option[Int], String, Int, Bool, ApplyCall)
   DismissProposal(String, String, String, Option[String])
   DiscardDraft(String, String, Int)
   UndoDiscard(String, String, Option[Int], Int)
@@ -2332,10 +2680,11 @@ pub enum ProactivityApiCmd {
 ///|
 #derive(Eq)
 pub enum ProactivityApiEv {
-  SlackResolved(String, String, SlackResolveResult)
+  SlackResolved(String, String, Int, Option[Int], SlackResolveResult)
   TriggerResult(StrongAnchor, BreakpointKind, Int, TriggerAnswer)
   FileDecideResult(String, Int, Option[FileDecideResponse])
-  ApplyTaskDone(String, Option[Int], Int, Bool, ApplyTaskResult)
+  // (mail_key, draft_rev, auth_epoch, from_row, result, the Apply's request id)
+  ApplyTaskDone(String, Option[Int], Int, Bool, ApplyTaskResult, Int)
   DiscardDone(String, Int, Int, Int64)
   UndoDiscardDone(String, Option[Int], Bool)
   PreviewDone(Int, Result[ProactiveDraftPreview, PreviewApiError])
@@ -2353,7 +2702,7 @@ pub enum ProactivityApiEv {
 /// Builds `(method, path, body_json)` for a `ProactivityApiCmd`, 1:1 with `proactive-api.ts`.
 pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, String, String) {
   match cmd {
-    ProactivityApiCmd::ResolveSlack(ws_id, team, channel) => (
+    ProactivityApiCmd::ResolveSlack(ws_id, team, channel, _, _) => (
       "POST",
       PROACTIVE_API_PREFIX + "/slack-channel",
       comma_protocol::encode(comma_protocol::jobj([
@@ -2362,43 +2711,10 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
         ("channel", comma_protocol::jstr(channel)),
       ])),
     )
-    ProactivityApiCmd::AnchorTrigger(ws_id, atype, akey, bp_kind, dev_id, auth_epoch, now_ms) => (
-      "POST",
-      PROACTIVE_API_PREFIX + "/anchor-trigger",
-      comma_protocol::encode(comma_protocol::jobj([
-        ("workspace_id", comma_protocol::jstr(ws_id)),
-        ("anchor_type", comma_protocol::jstr(atype.to_wire())),
-        ("anchor_key", comma_protocol::jstr(akey)),
-        ("device_id", comma_protocol::jstr(dev_id)),
-        ("auth_epoch", json::Json::Int(auth_epoch.to_int64())),
-        ("client_ts", json::Json::Int(now_ms)),
-        ("breakpoint_kind", comma_protocol::jstr(bp_kind.to_wire())),
-      ])),
-    )
-    ProactivityApiCmd::DesktopNoteTrigger(ws_id, akey, dev_id, auth_epoch, now_ms, lw) => {
-      let lw_pairs : Array[(String, json::Json)] = [
-        ("app_name", comma_protocol::jstr(lw.app_name)),
-      ]
-      match lw.title {
-        Some(t) if t != "" => lw_pairs.push(("title", comma_protocol::jstr(t)))
-        _ => ()
-      }
-      lw_pairs.push(("text", comma_protocol::jstr(lw.text)))
-      (
-        "POST",
-        PROACTIVE_API_PREFIX + "/anchor-trigger",
-        comma_protocol::encode(comma_protocol::jobj([
-          ("workspace_id", comma_protocol::jstr(ws_id)),
-          ("anchor_type", comma_protocol::jstr(AnchorType::DesktopNote.to_wire())),
-          ("anchor_key", comma_protocol::jstr(akey)),
-          ("device_id", comma_protocol::jstr(dev_id)),
-          ("auth_epoch", json::Json::Int(auth_epoch.to_int64())),
-          ("client_ts", json::Json::Int(now_ms)),
-          ("breakpoint_kind", comma_protocol::jstr(BreakpointKind::IdlePause.to_wire())),
-          ("local_writing", comma_protocol::jobj(lw_pairs)),
-        ])),
-      )
-    }
+    ProactivityApiCmd::AnchorTrigger(ws_id, atype, akey, bp_kind, dev_id, auth_epoch, now_ms, ctx) =>
+      ("POST", PROACTIVE_API_PREFIX + "/anchor-trigger", anchor_trigger_json(ws_id, atype, akey, dev_id, auth_epoch, now_ms, bp_kind, ctx, None))
+    ProactivityApiCmd::DesktopNoteTrigger(ws_id, akey, dev_id, auth_epoch, now_ms, lw, ctx) =>
+      ("POST", PROACTIVE_API_PREFIX + "/anchor-trigger", anchor_trigger_json(ws_id, AnchorType::DesktopNote, akey, dev_id, auth_epoch, now_ms, BreakpointKind::IdlePause, ctx, Some(lw)))
     ProactivityApiCmd::FileDecide(_, _, body_json) => (
       "POST",
       PROACTIVE_API_PREFIX + "/file-decide",
@@ -2416,7 +2732,7 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
         ("client_ts", json::Json::Int(now_ms)),
       ])),
     )
-    ProactivityApiCmd::ApplyTask(ws_id, mail_key, lane, draft_id, draft_rev, intent_epoch, _, _) => {
+    ProactivityApiCmd::ApplyTask(ws_id, mail_key, lane, draft_id, draft_rev, intent_epoch, _, _, call) => {
       let pairs : Array[(String, json::Json)] = [
         ("workspace_id", comma_protocol::jstr(ws_id)),
         ("lane", comma_protocol::jstr(lane.to_wire())),
@@ -2431,7 +2747,17 @@ pub fn encode_proactivity_api_request(cmd : ProactivityApiCmd) -> (String, Strin
       }
       pairs.push(("intent_epoch", comma_protocol::jstr(intent_epoch)))
       pairs.push(("mode", comma_protocol::jstr("task")))
-      pairs.push(("target", comma_protocol::jobj([("kind", comma_protocol::jstr("sandbox"))])))
+      pairs.push(("target", match call.station {
+        None => comma_protocol::jobj([("kind", comma_protocol::jstr("sandbox"))])
+        Some(t) =>
+          comma_protocol::jobj([
+            ("kind", comma_protocol::jstr("station")),
+            ("device_id", comma_protocol::jstr(t.device_id)),
+            ("runtime", comma_protocol::jstr(t.runtime)),
+            ("target_dir", comma_protocol::jstr(t.target_dir)),
+            ("action_generation", comma_protocol::jstr(t.action_generation)),
+          ])
+      }))
       (
         "POST",
         PROACTIVE_API_PREFIX + "/proposals/" + ipc_url_encode_segment(mail_key) + "/apply",
@@ -2742,30 +3068,51 @@ pub fn parse_trigger_answer_json(status : Int, body : String) -> TriggerAnswer {
 pub fn parse_apply_task_result_json(status : Int, body : String) -> ApplyTaskResult {
   let v = match json::parse(body) {
     Ok(x) => x
-    Err(_) => return ApplyTaskResult::Failed(if status > 0 { "http_" + status.to_string() } else { "network" }, status == 0 || status >= 500)
+    Err(_) => return ApplyTaskResult::Failed(if status > 0 { "http_" + status.to_string() } else { "network" }, status == 0 || status >= 500, false)
   }
   if status >= 200 && status < 300 {
     let ok = match v.get("ok") { Some(json::Json::Bool(b)) => b; _ => false }
     if ok {
-      let tid = v.get_str("task_id").unwrap_or("")
-      let cid = v.get_str("conversation_id").unwrap_or("")
-      let gid = match v.get("group_id") { Some(json::Json::Str(s)) if s != "" => Some(s); _ => None }
-      let rec = match v.get("recovered") { Some(json::Json::Bool(b)) => b; _ => false }
+      // (`applyTaskSchema`: an id and a conversation of 1 to 256 characters, a `group_id` and `recovered` only of their
+      // own kinds when said; anything else is no answer, and the Task may still have been made)
+      let bad = ApplyTaskResult::Failed("bad_answer", false, false)
+      let tid = match v.get("task_id") { Some(json::Json::Str(s)) if s.length() >= 1 && s.length() <= 256 => s; _ => return bad }
+      let cid = match v.get("conversation_id") { Some(json::Json::Str(s)) if s.length() >= 1 && s.length() <= 256 => s; _ => return bad }
+      let gid = match v.get("group_id") { None => None; Some(json::Json::Str(s)) if s.length() >= 1 && s.length() <= 256 => Some(s); _ => return bad }
+      let rec = match v.get("recovered") { None => false; Some(json::Json::Bool(b)) => b; _ => return bad }
       return ApplyTaskResult::Created(tid, cid, gid, rec)
     }
-    return ApplyTaskResult::Failed("bad_answer", false)
+    return ApplyTaskResult::Failed("bad_answer", false, false)
   }
   if status == 409 && v.get_str("error") == Some("already_accepted") {
     let tid = v.get_str("task_id").unwrap_or("")
     let gid = v.get_str("group_id").unwrap_or("")
     let cid = v.get_str("conversation_id").unwrap_or("")
-    if tid != "" && gid != "" && cid != "" && tid != "." && tid != ".." && gid != "." && gid != ".." && cid != "." && cid != ".." {
+    if existing_task_id_ok(tid) && existing_task_id_ok(gid) && existing_task_id_ok(cid) {
       return ApplyTaskResult::AlreadyAccepted409(tid, gid, cid)
     }
   }
-  let err_code = v.get_str("error").unwrap_or("http_" + status.to_string())
-  let retryable = match v.get("retryable") { Some(json::Json::Bool(b)) => b; _ => status >= 500 }
-  ApplyTaskResult::Failed(err_code, retryable)
+  // (`errorSchema`: the server's own refusal has an `error` of 1 to 64 characters and, if any, a boolean `retryable`;
+  // anything else is no refusal of its own and may have had an effect)
+  let said = match v.get("error") { Some(json::Json::Str(e)) if e.length() >= 1 && e.length() <= 64 => Some(e); _ => None }
+  let (retryable, well_formed) = match v.get("retryable") {
+    Some(json::Json::Bool(b)) => (b, said.is_some())
+    None => (status >= 500, said.is_some())
+    _ => (status >= 500, false)
+  }
+  let code = if well_formed { said.unwrap_or("") } else { "http_" + status.to_string() }
+  ApplyTaskResult::Failed(code, retryable, well_formed && status >= 400 && status < 500)
+}
+
+// (`existingTaskIdSchema`: 1 to 256 of `[A-Za-z0-9._:-]`, never `.` or `..`)
+fn existing_task_id_ok(s : String) -> Bool {
+  if s.length() < 1 || s.length() > 256 || s == "." || s == ".." { return false }
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if !((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2E || c == 0x5F || c == 0x3A || c == 0x2D) { return false }
+  }
+  true
 }
 
 ///|
@@ -2789,14 +3136,14 @@ pub fn parse_slack_resolve_json(status : Int, body : String) -> SlackResolveResu
 /// Pure HTTP response interpreter turning `(cmd, http_status, body)` into an optional `ProactivityApiEv`.
 pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int, body : String) -> Option[ProactivityApiEv] {
   match cmd {
-    ProactivityApiCmd::ResolveSlack(_, team, channel) => {
-      Some(ProactivityApiEv::SlackResolved(team, channel, parse_slack_resolve_json(status, body)))
+    ProactivityApiCmd::ResolveSlack(_, team, channel, auth_epoch, origin_wid) => {
+      Some(ProactivityApiEv::SlackResolved(team, channel, auth_epoch, origin_wid, parse_slack_resolve_json(status, body)))
     }
-    ProactivityApiCmd::AnchorTrigger(_, atype, akey, bp_kind, _, auth_epoch, _) => {
+    ProactivityApiCmd::AnchorTrigger(_, atype, akey, bp_kind, _, auth_epoch, _, _) => {
       let anchor = StrongAnchor::{ anchor_type: atype, key: akey, document_edge: atype == AnchorType::Notion || atype == AnchorType::Drive }
       Some(ProactivityApiEv::TriggerResult(anchor, bp_kind, auth_epoch, parse_trigger_answer_json(status, body)))
     }
-    ProactivityApiCmd::DesktopNoteTrigger(_, akey, _, auth_epoch, _, _) => {
+    ProactivityApiCmd::DesktopNoteTrigger(_, akey, _, auth_epoch, _, _, _) => {
       let anchor = StrongAnchor::{ anchor_type: AnchorType::DesktopNote, key: akey, document_edge: false }
       Some(ProactivityApiEv::TriggerResult(anchor, BreakpointKind::IdlePause, auth_epoch, parse_trigger_answer_json(status, body)))
     }
@@ -2812,8 +3159,8 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
       let anchor = StrongAnchor::{ anchor_type: atype, key: akey, document_edge: atype == AnchorType::Notion || atype == AnchorType::Drive }
       Some(ProactivityApiEv::TriggerResult(anchor, BreakpointKind::IdlePause, auth_epoch, parse_trigger_answer_json(status, body)))
     }
-    ProactivityApiCmd::ApplyTask(_, mail_key, _, _, draft_rev, _, auth_epoch, from_row) => {
-      Some(ProactivityApiEv::ApplyTaskDone(mail_key, draft_rev, auth_epoch, from_row, parse_apply_task_result_json(status, body)))
+    ProactivityApiCmd::ApplyTask(_, mail_key, _, _, draft_rev, _, auth_epoch, from_row, call) => {
+      Some(ProactivityApiEv::ApplyTaskDone(mail_key, draft_rev, auth_epoch, from_row, parse_apply_task_result_json(status, body), call.req_id))
     }
     ProactivityApiCmd::DismissProposal(_, _, _, _) => None
     ProactivityApiCmd::DiscardDraft(_, draft_id, draft_rev) => {
@@ -2876,12 +3223,17 @@ pub fn interpret_proactivity_api_response(cmd : ProactivityApiCmd, status : Int,
 }
 
 fn read_vault_active_bearer(place : comma_host::Place) -> Option[String] {
+  match read_vault_active_identity(place) { Some((tok, _, _)) => Some(tok); None => None }
+}
+
+// (the vault's active credential as (bearer, user_id, email), the identity as the vault book writes it)
+fn read_vault_active_identity(place : comma_host::Place) -> Option[(String, String, String)] {
   let secrets = comma_host::open_secret_store(place)
   match secrets.get(comma_net::VAULT_KEY) {
     Ok(Some(text)) => match json::parse(text) {
       Ok(doc) => match doc.get("active") {
         Some(active) => match active.get_str("token") {
-          Some(tok) if tok != "" => Some(tok)
+          Some(tok) if tok != "" => Some((tok, active.get_str("user_id").unwrap_or(""), active.get_str("email").unwrap_or("")))
           _ => None
         }
         None => None
@@ -2921,6 +3273,9 @@ pub fn proactivity_api_step(
   place : comma_host::Place,
   cmd : ProactivityApiCmd,
   emit : (ProactivityApiEv) -> Unit,
+  live : Mutex[ProactivityLiveGate],
+  read_identity~ : Option[() -> Option[(String, String, String)]] = None,
+  transport~ : Option[(comma_net::Origin, String, (comma_net::ResponseEvent) -> Bool) -> Unit] = None,
 ) -> Unit {
   match cmd {
     ProactivityApiCmd::RequestAccessibility(helper_path) => {
@@ -2929,6 +3284,9 @@ pub fn proactivity_api_step(
     }
     _ => ()
   }
+  // (a trigger or an Apply queued behind another call is dropped, unsent, once what it was asked under moved: before
+  // the secret store is read, and again just before it is posted)
+  if !proactivity_api_admits(live, cmd) { return proactivity_api_dropped(cmd, emit) }
   if api_base == "" {
     match interpret_proactivity_api_response(cmd, 0, "") {
       Some(ev) => emit(ev)
@@ -2936,8 +3294,9 @@ pub fn proactivity_api_step(
     }
     return
   }
-  let bearer = match read_vault_active_bearer(place) {
-    Some(t) => t
+  let identity = match read_identity { Some(f) => f(); None => read_vault_active_identity(place) }
+  let bearer = match identity {
+    Some((t, _, _)) => t
     None => {
       match interpret_proactivity_api_response(cmd, 401, "{\"error\":\"signed_out\"}") {
         Some(ev) => emit(ev)
@@ -2945,6 +3304,12 @@ pub fn proactivity_api_step(
       }
       return
     }
+  }
+  // (a trigger carries what was read on this Mac: it goes only under the very account it was asked for, both the
+  // vault's and the stamp's named; an account not known on either side posts nothing)
+  match (identity, trigger_stamp(cmd)) {
+    (Some((_, uid, email)), Some(Some(st))) if (uid == "" && email == "") || st.session_id == "" || st.session_id == "active" || proactivity_session_id(true, uid, email) != st.session_id => return proactivity_api_dropped(cmd, emit)
+    _ => ()
   }
   let origin = match comma_net::parse_origin(api_base) {
     Ok(o) => o
@@ -2968,11 +3333,12 @@ pub fn proactivity_api_step(
   }
   // (`MAX_PREVIEW_ANSWER_BYTES` for a draft preview, which may carry an image; 256 KiB for the rest)
   let cap = match cmd { ProactivityApiCmd::PreviewDraft(_, _, _, _) => 3_355_443; _ => 262144 }
+  if !proactivity_api_admits(live, cmd) { return proactivity_api_dropped(cmd, emit) }
   let mut status = 0
   let resp_body = StringBuilder::new()
   let mut resp_bytes = 0
   let mut resp_overflow = false
-  let _ = comma_net::exchange_pooled(w, origin, req_bytes, comma_tls::Interrupt::new(), fn(ev : comma_net::ResponseEvent) -> Bool {
+  let on_response = fn(ev : comma_net::ResponseEvent) -> Bool {
     match ev {
       comma_net::ResponseEvent::Head(st, _) => status = st
       comma_net::ResponseEvent::Body(b) => {
@@ -2986,7 +3352,11 @@ pub fn proactivity_api_step(
       comma_net::ResponseEvent::End => ()
     }
     true
-  })
+  }
+  match transport {
+    Some(send) => send(origin, req_bytes, on_response)
+    None => { let _ = comma_net::exchange_pooled(w, origin, req_bytes, comma_tls::Interrupt::new(), on_response) }
+  }
   // (an answer over the cap is never read in part: the call sees no body and fails closed)
   match interpret_proactivity_api_response(cmd, status, if resp_overflow { "" } else { resp_body.to_string() }) {
     Some(ev) => emit(ev)
@@ -3000,9 +3370,10 @@ pub fn proactivity_api_worker_run(
   ctx : ui::WorkerCtx[ProactivityApiCmd, ProactivityApiEv],
   api_base : String,
   place : comma_host::Place,
+  live : Mutex[ProactivityLiveGate],
 ) -> Unit {
   ctx.run_loop(fn(cmd : ProactivityApiCmd, emit : (ProactivityApiEv) -> Unit) {
-    proactivity_api_step(w, api_base, place, cmd, emit)
+    proactivity_api_step(w, api_base, place, cmd, emit, live)
   })
 }
 
@@ -3100,10 +3471,14 @@ pub fn PreviewCalls::answer(self : PreviewCalls, ev : ProactivityApiEv) -> Bool 
 /// On Windows and Linux, `supported` is `false` and workers are `None`: zero threads, zero warnings, clean no-op.
 pub struct ProactivityHost {
   pub service : ProactivityService
+  pub file_card_presenter : FileCardPresenter
+  owns_presenter : Bool
   pub hot_pool : HotFilePool
+  pub recall_pool : HotFilePool
   pub working_set : WorkingSet
   pub lane_f : LaneFEngine
   pub downloads_tracker : DownloadsIntentTracker
+  pub mut screenshot_watch : ScreenshotIntentWatch
   pub companion_history : CompanionHistory
   pub desktop_note : DesktopNoteTrigger
   pub admission_gate : AdmissionEpochGate
@@ -3125,14 +3500,23 @@ pub struct ProactivityHost {
   folder_waits : Array[(() -> Option[Option[String]], (Option[String]) -> Unit)]
   mut save_wait : Option[(PreviewSaveAsk, (Result[Option[String], String]) -> Unit)]
   mut undo_tick : Option[() -> Unit]
-  file_card_worker : Option[ui::Worker[FileCardWorkerCmd, FileCardWorkerEv]]
   sensor_worker : Option[ui::Worker[SensorWorkerCmd, SensorWorkerEv]]
   api_worker : Option[ui::Worker[ProactivityApiCmd, ProactivityApiEv]]
+  fs_worker : Option[ui::Worker[ProactivityFsCmd, ProactivityFsEv]]
   now_ms : () -> Int64
+  wall_ms : () -> Int64
+  downloads_dir : String
+  screenshot_dir : String
+  watch_has_events : () -> Bool
+  mut stat_worker_busy_id : Option[Int]
+  mut stat_active_cb : Option[(Int, (Option[Array[Option[HotFileStat]]]) -> Unit)]
+  mut stat_pending : Option[(Int, Array[String], (Option[Array[Option[HotFileStat]]]) -> Unit)]
+  mut stat_batch_seq : Int
+  mut fs_watch_gen : Int
+  mut fs_watch_active : Bool
+  mut watch_drain_in_flight : Option[Int]
   random_hex : (Int) -> String
-  mut file_card_prog : String
   mut sensor_prog : String
-  mut active_file_card : Option[(Int, ProactivityChildLink)]
   mut active_sensor : Option[(Int, ProactivityChildLink, SensorSessionState)]
   // (the pending restart delay's cancel handle on the sensor worker)
   mut pending_wake : Option[ProactivityChildLink]
@@ -3155,8 +3539,15 @@ pub struct ProactivityHost {
   charged : Array[(String, Int64)]
   mut decision_seq : Int
   mut lane_f_policy_epoch : Int
+  mut lane_f_last_focus_policy_epoch : Int
   mut cancel_debounce : Option[() -> Unit]
   mut lane_f_eligible : Bool
+  mut ime_composing : Bool
+  mut ime_pending : ImePending
+  mut deferred_ime_show : Option[() -> Unit]
+  funnel : Map[String, Int]
+  mut last_funnel_summary : String
+  mut last_funnel_emit_ms : Int64
   mut lane_f_last_focus : Option[SensorFocus]
   mut lane_f_last_text : String
   mut lane_f_last_change_at_ms : Int64
@@ -3169,6 +3560,7 @@ pub struct ProactivityHost {
   // (#7559: the decision being judged now, the moment a card was last shown for (context epoch, text hash), and the
   // last focus's readable thread, for judging a moment again on fresh evidence)
   mut active_eval_seq : Option[Int]
+  mut active_eval_start_text : Option[String]
   mut shown_moment : Option[(Int, String)]
   mut lane_f_last_thread_anchor : Option[ThreadAnchor]
   // (#7581 `#pendingOcrReeval`: a screenshot's text read while a decision was in flight, as (auth epoch, context epoch,
@@ -3188,33 +3580,110 @@ pub struct ProactivityHost {
   // (a PNG thumbnail of an image file, base64, within the ms given (`ThumbnailProbe`'s `timeoutMs`, #7559); none
   // where the host has no way to make one)
   thumbnail_probe : (String, Int64) -> Option[String]
+  // (#7449: the document folders the person allowed (`authorizedDocRoots`) and the triggers waiting on their documents;
+  // #7278: Lane F's Spotlight query waiting on the fs worker, as (id, its answer, its deadline's cancel); #7512: the
+  // name prefix of the person's screenshots)
+  mut doc_roots : Array[String]
+  doc_waits : Array[DocWait]
+  mut doc_seq : Int
+  // (id, its answer, its monotonic deadline, its deadline timer's cancel)
+  mut spotlight_wait : Option[(Int, (Option[LaneFSpotlightResult]) -> Unit, Int64, () -> Unit)]
+  mut spotlight_seq : Int
+  mut screenshot_prefix : Option[String]
+  // (what the workers check as they work: `ProactivityLiveGate`, kept by `sync_live`)
+  pub live : Mutex[ProactivityLiveGate]
+  // (the last realpath ask for each path: `resolve_direct`)
+  direct_asks : Map[String, Int]
+  mut direct_seq : Int
+  // (the local run's station calls on their worker, those waiting on it, and its scope's parts: this computer's name,
+  // the account's id and name and the workspace's name; the Task runs here waiting on their Apply, and the draft
+  // whose tools were last read again: proactivity_local_run.pion)
+  cli_worker : Option[ui::Worker[LocalCliCmd, LocalCliEv]]
+  cli_waits : Array[LocalCliWait]
+  mut cli_seq : Int
+  mut device_name : String
+  mut run_identity : (String, String, String)
+  mut run_scope : Option[LocalRunScope]
+  launch_waits : Array[LocalLaunchWait]
+  mut local_read_key : String
+  // (the Applies' request ids, each Apply out by its id with what it was sent as: (mail_key, draft_rev, auth_epoch,
+  // from_row): `apply_call`; and the preview's local choices' generation: `reset_local_choice`)
+  mut apply_seq : Int
+  // (… and the preview's action generation it was sent in)
+  apply_reqs : Map[Int, (String, Option[Int], Int, Bool, Int)]
+  mut local_choice_gen : Int
+  // (the preview's actions: one generation per draft shown; an answer from another says nothing in the window)
+  mut preview_action_gen : Int
+  mut preview_action_key : String
+}
+
+// A trigger waiting on its documents: what it sends, given them, what it was asked under, and its monotonic deadline.
+struct DocWait {
+  id : Int
+  key : String
+  make : (TriggerContext, Int64) -> ProactivityApiCmd
+  stamp : LiveStamp
+  deadline : Int64
+  cancel : () -> Unit
 }
 
 ///|
 pub fn ProactivityHost::new(
   file_card_worker : Option[ui::Worker[FileCardWorkerCmd, FileCardWorkerEv]],
   sensor_worker : Option[ui::Worker[SensorWorkerCmd, SensorWorkerEv]],
+  presenter~ : Option[FileCardPresenter] = None,
   api_worker~ : Option[ui::Worker[ProactivityApiCmd, ProactivityApiEv]] = None,
+  fs_worker~ : Option[ui::Worker[ProactivityFsCmd, ProactivityFsEv]] = None,
   supported~ : Bool = desktop_os() == DesktopOs::MacOS,
   now_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L },
+  wall_ms~ : Option[() -> Int64] = None,
+  mono_ms~ : Option[() -> Int64] = None,
   random_hex~ : (Int) -> String = os_random_hex,
   home_directory~ : String = "/Users/default",
+  downloads_dir~ : String = "",
+  screenshot_dir~ : String = "",
+  watch_has_events~ : () -> Bool = fn() { false },
   stat_probe~ : (String) -> Option[HotFileStat] = fn(_p) { None },
   preview_ports~ : PreviewWindowPorts = preview_window_ports(),
   thumbnail_probe~ : (String, Int64) -> Option[String] = fn(_p, _ms) { None },
+  live~ : Mutex[ProactivityLiveGate] = proactivity_live_gate(),
+  local_cli_worker~ : Option[ui::Worker[LocalCliCmd, LocalCliEv]] = None,
 ) -> ProactivityHost {
-  let service = ProactivityService::new(supported, now_ms())
-  let hot_pool = HotFilePool::new(now_ms, home_directory)
-  let working_set = WorkingSet::new(now_ms)
+  let wall = wall_ms.unwrap_or(now_ms)
+  let mono = mono_ms.unwrap_or(now_ms)
+  let dl_dir = if downloads_dir != "" { downloads_dir } else { home_directory + "/Downloads" }
+  let ss_dir = if screenshot_dir != "" { screenshot_dir } else { home_directory + "/Desktop" }
+  let active_fs_worker = if supported { fs_worker } else { None }
+  let (file_card_presenter, owns_presenter) = match presenter {
+    Some(p) => (p, false)
+    None => (FileCardPresenter::new(if supported { file_card_worker } else { None }, supported~, sans_io=file_card_worker.is_none()), true)
+  }
+  let service = ProactivityService::new(
+    supported,
+    wall(),
+    arbiter=Some(file_card_presenter.arbiter),
+    file_card_host=Some(file_card_presenter.host_state),
+  )
+  let hot_pool = HotFilePool::new(wall, home_directory)
+  let recall_pool = HotFilePool::new(wall, home_directory, max_entries=800, max_bytes=1_048_576)
+  let working_set = WorkingSet::new(wall)
   // (the host itself, for the deps below: set once it is made)
   let me : signals::Ref[Option[ProactivityHost]] = signals::ref_new(None)
-  let card_timers = PreviewTimers::new(now_ms, preview_ports.wake_at)
+  let card_timers = PreviewTimers::new(mono, preview_ports.wake_at)
+  let verify_batch = if active_fs_worker.is_some() {
+    Some(fn(paths : Array[String], k : (Option[Array[Option[HotFileStat]]]) -> Unit) { match me.v { Some(h) => h.ask_stat_batch(paths, k); None => k(None) } })
+  } else { None }
+  let spotlight_async = if active_fs_worker.is_some() {
+    Some(fn(q : String, k : (Option[LaneFSpotlightResult]) -> Unit) -> () -> Unit { match me.v { Some(h) => h.ask_spotlight(q, k); None => { k(None); fn() { () } } } })
+  } else { None }
   let lane_f = LaneFEngine::new(
-    now_ms,
-    now_ms,
+    wall,
+    mono,
     hot_pool,
     home_directory,
     stat_probe,
+    verify_batch~,
+    spotlight_async~,
     file_decide=Some(fn(req : FileDecideRequest, k : (Option[FileDecideResponse]) -> Unit) {
       match me.v {
         Some(h) => h.ask_file_decide(req, k)
@@ -3222,16 +3691,23 @@ pub fn ProactivityHost::new(
       }
     }),
     set_timer=fn(ms : Int64, run : () -> Unit) { card_timers.set(ms, run) },
-    take_t1_call=fn() { service.governance.take_t1_call(now_ms()) },
+    take_t1_call=fn() { service.governance.take_t1_call(wall()) },
+    on_funnel=fn(stage : String) {
+      match me.v {
+        Some(h) => h.record_funnel(stage)
+        None => ()
+      }
+    },
+    recall_pool=Some(recall_pool),
     working_set=Some(working_set),
   )
   let auth_epoch = service.governance.auth_epoch
   let preview_auth_fence = PreviewAuthFence::new(epoch=auth_epoch)
   let preview_window_model = comma_app::ProactivePreviewWindowModel::new(status=comma_app::ProactivePreviewStatus::Unavailable)
   let preview_calls = PreviewCalls::new(if supported { api_worker } else { None })
-  let preview_timers = PreviewTimers::new(now_ms, preview_ports.wake_at)
+  let preview_timers = PreviewTimers::new(mono, preview_ports.wake_at)
   let preview_mgr = EphemeralPreviewManager::new(EphemeralPreviewDeps::{
-    clock: PreviewClock::{ now: now_ms, set_timer: fn(ms : Int64, cb : () -> Unit) { preview_timers.set(ms, cb) } },
+    clock: PreviewClock::{ now: wall, set_timer: fn(ms : Int64, cb : () -> Unit) { preview_timers.set(ms, cb) } },
     api: preview_calls.api(),
     fence: preview_auth_fence,
     is_current_workspace: fn(ws : String) { service.cfg.workspace_id == "" || service.cfg.workspace_id == ws },
@@ -3249,27 +3725,24 @@ pub fn ProactivityHost::new(
     fs: preview_ports.fs,
     temp_suffix: fn() { random_hex(6) },
   })
+  // (each station call goes to the local run's worker: `cli_ask`)
+  let cli = fn(call : (String, String, Option[String]), can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit, must_deliver : Bool) {
+    match me.v {
+      Some(h) => h.cli_ask(call, can, k, must_deliver~)
+      None => k(local_cli_answer(Err(LOCAL_STATION_UNAVAILABLE)))
+    }
+  }
   let default_local_run = LocalRunDomain::new(LocalRunDeps::{
-    now: now_ms,
-    // (no station binding yet: each call answers `station_unavailable` at once)
+    // (a confirmation's expiry is the station's wall time: `clock.now()`)
+    now: wall,
     station: LocalCliStationPort::{
-      state: fn(_who : LocalCliWho, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
-        k(Err(LocalCliStationError::{ code: "station_unavailable", state: None }))
-      },
-      set_preference: fn(_in : LocalCliSetPrefInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
-        k(Err(LocalCliStationError::{ code: "station_unavailable", state: None }))
-      },
-      set_choice: fn(_in : LocalCliSetChoiceInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
-        k(Err(LocalCliStationError::{ code: "station_unavailable", state: None }))
-      },
-      clear_choice: fn(_who : LocalCliWho, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
-        k(Err(LocalCliStationError::{ code: "station_unavailable", state: None }))
-      },
-      record_confirmation: fn(_in : LocalCliConfirmationInput, _can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) {
-        k(Err(LocalCliStationError::{ code: "station_unavailable", state: None }))
-      },
+      state: fn(who : LocalCliWho, can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) { cli(local_cli_state_call(who), can, k, false) },
+      set_preference: fn(i : LocalCliSetPrefInput, can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) { cli(local_cli_set_preference_call(i), can, k, !i.enabled) },
+      set_choice: fn(i : LocalCliSetChoiceInput, can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) { cli(local_cli_set_choice_call(i), can, k, false) },
+      clear_choice: fn(who : LocalCliWho, can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) { cli(local_cli_clear_choice_call(who), can, k, false) },
+      record_confirmation: fn(i : LocalCliConfirmationInput, can : () -> Bool, k : (Result[LocalCliStationState, LocalCliStationError]) -> Unit) { cli(local_cli_confirmation_call(i), can, k, false) },
     },
-    get_scope: fn() { None },
+    get_scope: fn() { match me.v { Some(h) => h.run_scope; None => None } },
     // (the draft the preview shows, as a run on this Mac takes it)
     preview_draft: fn() {
       match me.v {
@@ -3282,18 +3755,23 @@ pub fn ProactivityHost::new(
         None => None
       }
     },
-    launch: fn(_l : LocalRunLaunch, k : (LocalRunAnswer) -> Unit) { k(LocalRunAnswer::{ ok: false, error_code: Some("station_unavailable") }) },
-    publish: fn(_st : ProactiveLocalRunState) { () },
+    launch: fn(l : LocalRunLaunch, k : (LocalRunAnswer) -> Unit) { match me.v { Some(h) => h.launch_here(l, k); None => k(local_run_failed("unavailable")) } },
+    publish: fn(st : ProactiveLocalRunState) { match me.v { Some(h) => h.sync_local_run_to_window(st); None => () } },
+    // (the folder is picked through the preview's and Settings' own panels, answered later: `folder_waits`)
     choose_directory: None,
     new_action_generation: fn() { "lcg_" + random_hex(16) },
   })
   let ph = ProactivityHost::{
     service,
+    file_card_presenter,
+    owns_presenter,
     hot_pool,
+    recall_pool,
     working_set,
     lane_f,
     downloads_tracker: DownloadsIntentTracker::new(),
-    companion_history: CompanionHistory::new(),
+    screenshot_watch: ScreenshotIntentWatch::new(fn(ms : Int64, cb : () -> Unit) { card_timers.set(ms, cb) }),
+    companion_history: service.companion_history,
     desktop_note: DesktopNoteTrigger::new(),
     admission_gate: AdmissionEpochGate::new(),
     ocr: OcrCoordinator::new(),
@@ -3311,14 +3789,23 @@ pub fn ProactivityHost::new(
     folder_waits: [],
     save_wait: None,
     undo_tick: None,
-    file_card_worker: if supported { file_card_worker } else { None },
     sensor_worker: if supported { sensor_worker } else { None },
     api_worker: if supported { api_worker } else { None },
-    now_ms,
+    fs_worker: active_fs_worker,
+    now_ms: mono,
+    wall_ms: wall,
+    downloads_dir: dl_dir,
+    screenshot_dir: ss_dir,
+    watch_has_events,
+    stat_worker_busy_id: None,
+    stat_active_cb: None,
+    stat_pending: None,
+    stat_batch_seq: 0,
+    fs_watch_gen: 0,
+    fs_watch_active: false,
+    watch_drain_in_flight: None,
     random_hex,
-    file_card_prog: "",
     sensor_prog: "",
-    active_file_card: None,
     active_sensor: None,
     pending_wake: None,
     sensor_gen: 0,
@@ -3337,8 +3824,15 @@ pub fn ProactivityHost::new(
     charged: [],
     decision_seq: 0,
     lane_f_policy_epoch: 0,
+    lane_f_last_focus_policy_epoch: -1,
     cancel_debounce: None,
     lane_f_eligible: false,
+    ime_composing: false,
+    ime_pending: ImePending::None,
+    deferred_ime_show: None,
+    funnel: Map::new(),
+    last_funnel_summary: "",
+    last_funnel_emit_ms: -1L,
     lane_f_last_focus: None,
     lane_f_last_text: "",
     lane_f_last_change_at_ms: 0L,
@@ -3349,6 +3843,7 @@ pub fn ProactivityHost::new(
     file_decide_seq: 0,
     ax_granted: true,
     active_eval_seq: None,
+    active_eval_start_text: None,
     shown_moment: None,
     pending_ocr_reeval: None,
     lane_f_last_thread_anchor: None,
@@ -3361,8 +3856,37 @@ pub fn ProactivityHost::new(
     runtime_said: None,
     home_directory,
     thumbnail_probe,
+    doc_roots: [],
+    doc_waits: [],
+    doc_seq: 0,
+    spotlight_wait: None,
+    spotlight_seq: 0,
+    screenshot_prefix: None,
+    live,
+    direct_asks: Map::new(),
+    direct_seq: 0,
+    cli_worker: if supported { local_cli_worker } else { None },
+    cli_waits: [],
+    cli_seq: 0,
+    device_name: "",
+    run_identity: ("", "", ""),
+    run_scope: None,
+    launch_waits: [],
+    local_read_key: "",
+    apply_seq: 0,
+    apply_reqs: Map::new(),
+    local_choice_gen: 0,
+    preview_action_gen: 0,
+    preview_action_key: "",
   }
   me.v = Some(ph)
+  file_card_presenter.attach_proactivity(
+    fn(reason) { if me.v is Some(h) { h.hide_card(reason) } },
+    fn() { if me.v is Some(h) { let out : Array[ProactivityEffect] = []; h.service.preempt_proposals(out); h.apply_service_effects(out) } },
+    fn(msg) { if me.v is Some(h) { h.apply_service_effects(h.service.on_file_card_host_event(msg, (h.now_ms)())) } },
+    fn(req_id, text_opt) { if me.v is Some(h) { let _ = h.handle_ocr_result_event(req_id, text_opt) } },
+    fn() { if me.v is Some(h) { h.clear_pending_ocr(); h.service.on_file_card_host_exited() } },
+  )
   ph
 }
 
@@ -3377,17 +3901,213 @@ pub fn ProactivityHost::set_on_desktop_note_fired(self : ProactivityHost, cb : (
 }
 
 fn ProactivityHost::reset_wave3b_state(self : ProactivityHost) -> Unit {
+  self.sync_live()
   self.admission_gate.invalidate_all()
   self.hot_pool.clear()
+  self.recall_pool.clear()
   self.working_set.clear()
   self.lane_f.reset()
   self.downloads_tracker.reset()
+  self.stop_fs_watch()
+  self.cancel_stat_batches()
   self.companion_history.clear()
+  for w in self.doc_waits { (w.cancel)() }
+  self.doc_waits.clear()
+  self.settle_spotlight(None)
   self.desktop_note.reset()
   self.service.set_active_local_writing_anchor(None)
   self.clear_pending_ocr()
   self.sensor_pid = None
   self.last_focus_eligible = false
+  // (realpath asks of the old account: their answers mark nothing; `direct_seq` only goes up)
+  self.direct_asks.clear()
+}
+
+fn ProactivityHost::file_watch_allowed(self : ProactivityHost) -> Bool { self.policy_allows_admission() && self.ax_granted && (self.service.cfg.file_local_match_enabled || self.service.cfg.file_cloud_rank_enabled) }
+fn ProactivityHost::dispatch_stat_batch(self : ProactivityHost, id : Int, paths : Array[String], k : (Option[Array[Option[HotFileStat]]]) -> Unit) -> Unit {
+  if self.fs_worker is Some(w) { self.stat_worker_busy_id = Some(id); self.stat_active_cb = Some((id, k)); if !w.send(ProactivityFsCmd::StatBatch(id, ImmArray::from_array(paths))) { self.stat_worker_busy_id = None; self.stat_active_cb = None; k(None) } } else { k(None) }
+}
+fn ProactivityHost::ask_stat_batch(self : ProactivityHost, paths : Array[String], k : (Option[Array[Option[HotFileStat]]]) -> Unit) -> Unit {
+  self.cancel_stat_batches(); self.stat_batch_seq += 1; let id = self.stat_batch_seq
+  if self.stat_worker_busy_id.is_some() { self.stat_pending = Some((id, paths, k)) } else { self.dispatch_stat_batch(id, paths, k) }
+}
+fn ProactivityHost::answer_stat_batch(self : ProactivityHost, id : Int, stats : Array[Option[HotFileStat]]) -> Unit {
+  if self.stat_worker_busy_id == Some(id) { self.stat_worker_busy_id = None }
+  if self.stat_active_cb is Some((cid, cb)) && cid == id { self.stat_active_cb = None; cb(Some(stats)) }
+  if self.stat_worker_busy_id.is_none() && self.stat_pending is Some((pid, paths, pcb)) { self.stat_pending = None; self.dispatch_stat_batch(pid, paths, pcb) }
+}
+fn ProactivityHost::cancel_stat_batches(self : ProactivityHost) -> Unit {
+  if self.stat_active_cb is Some((_, cb)) { self.stat_active_cb = None; cb(None) }
+  if self.stat_pending is Some((_, _, cb)) { self.stat_pending = None; cb(None) }
+}
+fn ProactivityHost::start_fs_watch(self : ProactivityHost) -> Unit {
+  if !self.file_watch_allowed() { return }
+  self.fs_watch_gen += 1; let gen = self.fs_watch_gen; self.fs_watch_active = true; self.watch_drain_in_flight = None
+  self.screenshot_watch.stop(); self.screenshot_watch = ScreenshotIntentWatch::new(fn(ms, cb) { self.card_timers.set(ms, cb) })
+  self.screenshot_prefix = None
+  if self.fs_worker is Some(w) { let _ = w.send(ProactivityFsCmd::WatchStart(gen, self.downloads_dir, self.screenshot_dir, (self.wall_ms)())) }
+}
+fn ProactivityHost::sync_file_watch_gate(self : ProactivityHost, invalidate_admission~ : Bool = false) -> Unit {
+  if !self.file_watch_allowed() {
+    if self.fs_watch_active || invalidate_admission {
+      self.admission_gate.invalidate_all(); self.downloads_tracker.reset(); self.clear_pending_ocr(); self.stop_fs_watch(); self.cancel_stat_batches()
+    }
+  } else if self.active_sensor.is_some() && !self.fs_watch_active { self.start_fs_watch() }
+}
+fn ProactivityHost::stop_fs_watch(self : ProactivityHost) -> Unit {
+  self.fs_watch_gen += 1; self.fs_watch_active = false; self.watch_drain_in_flight = None
+  self.screenshot_watch.stop(); if self.fs_worker is Some(w) { let _ = w.send(ProactivityFsCmd::WatchStop) }
+}
+pub fn ProactivityHost::prewarm_card_host(self : ProactivityHost) -> Unit {
+  if self.file_watch_allowed() { self.file_card_presenter.prewarm() }
+}
+
+///|
+/// The document folders the person allowed (Settings' `proactivityDocRoots`). Every change moves their generation, so a
+/// read asked before it never counts, even for a folder taken back and given again.
+pub fn ProactivityHost::set_doc_roots(self : ProactivityHost, roots : Array[String]) -> Unit {
+  self.doc_roots = roots
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.roots_gen += 1 })
+  self.sync_live()
+}
+
+// (the folders a trigger may read now: `allowedDocRoot`'s, and none while files may not enter the pool)
+fn ProactivityHost::doc_roots_now(self : ProactivityHost) -> Array[String] {
+  let out : Array[String] = []
+  if self.policy_allows_admission() { for r in self.doc_roots { if allowed_doc_root(r, self.home_directory) { out.push(r) } } }
+  out
+}
+
+// What the workers check (`ProactivityLiveGate`), told what the render thread holds now.
+fn ProactivityHost::sync_live(self : ProactivityHost) -> Unit {
+  let s = self.service
+  let roots = self.doc_roots_now()
+  let (auth, privacy, ws, on) = (s.governance.auth_epoch, s.privacy_epoch, s.cfg.workspace_id, s.proposals_enabled() && !s.privacy_vetoed)
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit {
+    g.auth_epoch = auth; g.privacy_epoch = privacy; g.workspace_id = ws; g.proposals_enabled = on
+    if g.roots != roots { g.roots_gen += 1; g.roots.clear(); for r in roots { g.roots.push(r) } }
+  })
+}
+
+fn ProactivityHost::live_stamp(self : ProactivityHost, docs : Bool) -> LiveStamp {
+  let s = self.service
+  let gen = if docs { Some(self.live.with_lock(fn(g : ProactivityLiveGate) -> Int { g.roots_gen })) } else { None }
+  LiveStamp::{ session_id: s.cfg.session_id, auth_epoch: s.governance.auth_epoch, privacy_epoch: s.privacy_epoch, workspace_id: s.cfg.workspace_id, roots_gen: gen }
+}
+
+// `#onBreakpoint`'s trigger: its documents read on the fs worker first (at most `LOCAL_DOCS_DEADLINE_MS`) when a folder
+// is allowed, then sent with the anchors visited lately. A worker that takes nothing sends it without documents.
+fn ProactivityHost::call_trigger(self : ProactivityHost, key : String, make : (TriggerContext, Int64) -> ProactivityApiCmd) -> Unit {
+  self.sync_live()
+  if self.fs_worker is Some(fs) && self.api_worker.is_some() && self.doc_roots_now().length() > 0 {
+    let files : Array[LocalDocCandidate] = []
+    // (`file.directPath`: only what entered the pool under its own real path)
+    for f in self.hot_pool.entries() { if f.direct_path { files.push(local_doc_candidate(f)) } }
+    for f in self.recall_pool.entries() { if f.direct_path { files.push(local_doc_candidate(f)) } }
+    self.doc_seq += 1
+    let id = self.doc_seq
+    let stamp = self.live_stamp(true)
+    let deadline = (self.now_ms)() + LOCAL_DOCS_DEADLINE_MS
+    if files.length() > 0 && fs.send(ProactivityFsCmd::CollectDocs(id, ImmArray::from_array(files), (self.wall_ms)(), deadline, stamp)) {
+      let cancel = self.card_timers.set(LOCAL_DOCS_DEADLINE_MS, fn() { self.docs_ready(id, []) })
+      self.doc_waits.push(DocWait::{ id, key, make, stamp, deadline, cancel })
+      return
+    }
+  }
+  self.send_trigger(key, make, [])
+}
+
+fn ProactivityHost::send_trigger(self : ProactivityHost, key : String, make : (TriggerContext, Int64) -> ProactivityApiCmd, docs : Array[LocalDoc]) -> Unit {
+  if self.api_worker is Some(w) {
+    self.sync_live()
+    let live = Some(self.live_stamp(docs.length() > 0))
+    let _ = w.send(make(trigger_context(self.companion_history.recent(key, (self.now_ms)()), docs, live~), (self.now_ms)()))
+  }
+}
+
+// The documents of trigger `id` (none past its deadline, even when they came in the same frame): it goes if the
+// account, workspace, a privacy veto or the service's eligibility moved meanwhile; the documents go if the folders
+// moved (any change of them, `roots_gen`) or files may not enter now.
+fn ProactivityHost::docs_ready(self : ProactivityHost, id : Int, docs : Array[LocalDoc]) -> Unit {
+  let mut at = -1
+  for i in 0..<self.doc_waits.length() { if self.doc_waits[i].id == id { at = i; break } }
+  if at < 0 { return }
+  let w = self.doc_waits.remove(at)
+  (w.cancel)()
+  self.sync_live()
+  if !live_admits(self.live, LiveStamp::{ ..w.stamp, roots_gen: None }) { return }
+  let kept = (self.now_ms)() < w.deadline && live_admits(self.live, w.stamp)
+  self.send_trigger(w.key, w.make, if kept { docs } else { [] })
+}
+
+// Lane F's Spotlight query (#7278) on the fs worker: one at a time (a newer one answers the older none), answered
+// `None` past `SPOTLIGHT_TIMEOUT_MS` + `STAT_PROBE_TIMEOUT_MS` (`mdfind`'s deadline, then the realpaths'), even when its
+// answer came in the same frame. The worker skips a query no longer wanted (`spotlight_id`).
+fn ProactivityHost::ask_spotlight(self : ProactivityHost, query : String, k : (Option[LaneFSpotlightResult]) -> Unit) -> () -> Unit {
+  self.settle_spotlight(None)
+  self.spotlight_seq += 1
+  let id = self.spotlight_seq
+  match self.fs_worker {
+    Some(w) => {
+      let ms = SPOTLIGHT_TIMEOUT_MS + STAT_PROBE_TIMEOUT_MS
+      self.spotlight_wait = Some((id, k, (self.now_ms)() + ms, self.card_timers.set(ms, fn() { if self.spotlight_wait is Some((wid, _, _, _)) && wid == id { self.settle_spotlight(None) } })))
+      self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.spotlight_id = id })
+      if !w.send(ProactivityFsCmd::Spotlight(id, self.home_directory, query, (self.now_ms)() + ms)) { self.settle_spotlight(None) }
+    }
+    None => k(None)
+  }
+  // (Lane F letting the decision go lets the query go: the worker skips it)
+  fn() { if self.spotlight_wait is Some((wid, _, _, _)) && wid == id { self.settle_spotlight(None) } }
+}
+
+fn ProactivityHost::settle_spotlight(self : ProactivityHost, res : Option[LaneFSpotlightResult]) -> Unit {
+  if self.spotlight_wait is Some((_, k, deadline, cancel)) {
+    self.spotlight_wait = None
+    cancel()
+    self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.spotlight_id = 0 })
+    k(if (self.now_ms)() < deadline { res } else { None })
+  }
+}
+
+// (whether `path` entered the pool under its own real path, asked of the fs worker: `#admit`'s `directPath`; only the
+// answer to the last ask for a path counts, so an older one never marks a newer entry)
+fn ProactivityHost::resolve_direct(self : ProactivityHost, path : String) -> Unit {
+  self.direct_seq += 1
+  self.direct_asks.set(path, self.direct_seq)
+  match self.fs_worker { Some(w) if w.send(ProactivityFsCmd::Realpath(self.direct_seq, path)) => (); _ => self.direct_asks.remove(path) }
+}
+
+fn ProactivityHost::admit_watched_file(self : ProactivityHost, full_path : String, source : HotFileSource, stamp : AdmissionStamp, stat_opt : Option[HotFileStat], direct~ : Bool = false) -> Unit {
+  if !self.admission_gate.is_stamp_current(stamp, self.service.governance.auth_epoch, self.file_watch_allowed()) { return }
+  // (`#admit`, proactivity-service.ts: a screenshot on disk is read, and labelled with the window in front, only when
+  // the last focus was under no veto)
+  let unvetoed = match self.lane_f_last_focus {
+    Some(f) if source is HotFileSource::Screenshot => !self.service.privacy_vetoed && !anchor_vetoed(f, self.service.environment, self.service.veto_settings())
+    _ => false
+  }
+  let label = match self.lane_f_last_focus {
+    Some(f) if unvetoed => format_screenshot_context([match f.app { Some(a) => a.name; None => "" }, match f.window { Some(w) => w.title.unwrap_or(""); None => "" }])
+    _ => None
+  }
+  if self.hot_pool.admit(HotFileAdmission::new(full_path, source, context=label)) is HotFileAdmitResult::Admitted(_) {
+    // (an older realpath ask never overwrites what this admission said)
+    if self.hot_pool.get(full_path) is Some(f) { f.direct_path = direct; self.direct_asks.remove(full_path) }
+    if stat_opt is Some(_) { self.hot_pool.set_stat(full_path, stat_opt) }
+    if unvetoed { self.request_ocr(full_path, stamp.auth_epoch, label) }
+    if tier_of_source(source) == HotFileTier::T0 { self.prewarm_card_host() }
+    self.lane_f_fresh_evidence()
+  }
+}
+fn ProactivityHost::handle_downloads_entry(self : ProactivityHost, dir : String, name : String, stat_opt : Option[HotFileStat], direct~ : Bool = false) -> Unit {
+  let stamp = self.admission_gate.stamp(self.service.governance.auth_epoch, self.file_watch_allowed())
+  if self.downloads_tracker.on_event(dir, name, (self.now_ms)(), stamp, fn(_p) { stat_opt }) is Some((full, source, res_stamp)) { self.admit_watched_file(full, source, res_stamp, stat_opt, direct~) }
+}
+fn ProactivityHost::handle_screenshot_entry(self : ProactivityHost, dir : String, name : String, stat_opt : Option[HotFileStat]) -> Unit {
+  let stamp = match self.admission_gate.stamp(self.service.governance.auth_epoch, self.file_watch_allowed()) { Some(s) => s; None => return }
+  let gen = self.fs_watch_gen; let mut first = true
+  self.screenshot_watch.on_event(dir, name, self.screenshot_prefix, fn(full) {
+    if first { first = false; stat_opt } else { if self.fs_worker is Some(w) { let _ = w.send(ProactivityFsCmd::StatScreenshot(gen, full, stamp)) }; None }
+  }, fn(full) { self.admit_watched_file(full, HotFileSource::Screenshot, stamp, stat_opt) })
 }
 
 fn ProactivityHost::reset_wave3c_state(self : ProactivityHost) -> Unit {
@@ -3397,11 +4117,17 @@ fn ProactivityHost::reset_wave3c_state(self : ProactivityHost) -> Unit {
   self.preview_auth_fence.epoch = self.service.governance.auth_epoch
   self.preview_manager.reset()
   self.local_run.scope_changed()
+  // (a Task run here may already be starting: told so, its answer never told)
+  self.end_launches()
+  self.apply_reqs.clear()
+  self.local_choice_gen += 1
+  self.preview_action_gen += 1
+  self.preview_action_key = ""
   self.preview_window_open = false
   self.preview_window_model.status.set(comma_app::ProactivePreviewStatus::Unavailable)
   self.preview_window_model.draft.set(None)
   self.preview_window_model.undo_state.set(None)
-  self.preview_window_model.local_panel_open.set(false)
+  self.preview_window_model.set_local_panel_open(false)
   self.preview_window_model.busy_action.set("")
   self.preview_window_model.action_error.set("")
 }
@@ -3420,11 +4146,17 @@ fn ProactivityHost::sync_auth_epoch_if_changed(self : ProactivityHost) -> Unit {
 
 fn ProactivityHost::policy_allows_admission(self : ProactivityHost) -> Bool {
   self.service.supported &&
+  self.service.sensor_running &&
   self.service.want_sensor() &&
   !self.service.privacy_vetoed &&
   !self.service.environment.locked &&
   self.service.environment.session_active &&
   !self.service.environment.screen_sharing
+}
+
+pub fn ProactivityHost::attach_governance_store(self : ProactivityHost, raw_json : String, persist : (PersistedGovernance) -> Unit) -> Unit {
+  if parse_persisted_governance(raw_json) is Some(g) { self.service.governance.restore(g, (self.wall_ms)()) }
+  self.on_persist_governance = Some(persist)
 }
 
 ///|
@@ -3455,6 +4187,7 @@ pub fn ProactivityHost::handle_sensor_admitted(self : ProactivityHost, pid : Int
   self.sensor_pid = Some(pid)
   self.admission_gate.invalidate_all()
   self.apply_service_effects(self.service.on_sensor_admitted((self.now_ms)()))
+  self.sync_file_watch_gate()
 }
 
 ///|
@@ -3468,10 +4201,8 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
     SensorToMain::Environment(locked, session_active, screen_sharing, ax, computer_use) => {
       let prev = self.service.environment
       let changed = locked != prev.locked || session_active != prev.session_active || screen_sharing != prev.screen_sharing
-      if changed {
-        self.admission_gate.invalidate_all()
-      }
       if locked || !session_active || screen_sharing {
+        self.recall_pool.clear()
         self.companion_history.clear()
         self.desktop_note.cancel(clear_anchor=true)
         self.service.set_active_local_writing_anchor(None)
@@ -3481,10 +4212,9 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
       // new state does not allow (locked, away, sharing the screen) goes at once.
       let lane_f_changed = changed || ax != self.ax_granted
       self.ax_granted = ax
-      let (hide_for_surface, _) = self.service.arbiter.set_explicit("computer_use", computer_use)
-      if hide_for_surface {
-        self.hide_card("explicit_surface")
-      }
+      if lane_f_changed { self.admission_gate.invalidate_all() }
+      self.sync_file_watch_gate(invalidate_admission=lane_f_changed || locked || !session_active || screen_sharing || !ax)
+      self.file_card_presenter.set_explicit_surface("computer_use", computer_use)
       if lane_f_changed {
         self.lane_f_invalidate()
       }
@@ -3493,14 +4223,10 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
       }
     }
     SensorToMain::Focus(f) => {
-      let veto = evaluate_scope(f, self.service.environment, self.service.veto_settings())
-      let privacy = anchor_vetoed(f, self.service.environment, self.service.veto_settings())
-      let eligible = veto.is_none()
-      // Decoupled AdmissionEpochGate (#7496/#7512): focus transition bumps policy_epoch only.
-      if self.last_focus_eligible && !eligible {
-        self.admission_gate.invalidate_policy_only()
+      if self.service.is_ime_pause_focus(f) {
+        self.desktop_note.cancel(clear_anchor=false); self.apply_service_effects(self.service.on_sensor_event(ev, now_ms)); self.lane_f_take_focus(now_ms); return
       }
-      self.last_focus_eligible = eligible
+      let privacy = anchor_vetoed(f, self.service.environment, self.service.veto_settings())
       if privacy {
         self.companion_history.clear()
         self.desktop_note.cancel(clear_anchor=true)
@@ -3523,21 +4249,11 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
         }
         match f.window {
           Some(w) =>
-            match w.document_path {
-              Some(doc_path) if doc_path != "" => {
-                self.working_set.observe_front(Some(WorkingSetResource::File(doc_path)), app_bundle_id=bid)
-                if self.policy_allows_admission() {
-                  let _ = self.hot_pool.admit(HotFileAdmission::new(doc_path, HotFileSource::AxDocument, source_edge=bid))
-                }
+            if !(w.document_path is Some(dp) && dp != "") {
+              match strong_anchor {
+                Some(a) => self.working_set.observe_front(Some(WorkingSetResource::Anchor(a.key)), app_bundle_id=bid)
+                None => ()
               }
-              _ =>
-                match strong_anchor {
-                  Some(a) => {
-                    self.working_set.observe_front(Some(WorkingSetResource::Anchor(a.key)), app_bundle_id=bid)
-                    self.companion_history.visit(a.anchor_type.to_wire(), a.key, a.document_edge, now_ms)
-                  }
-                  None => ()
-                }
             }
           None => ()
         }
@@ -3565,29 +4281,41 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
         self.service.set_active_local_writing_anchor(self.desktop_note.active_anchor_key)
       }
       self.apply_service_effects(self.service.on_sensor_event(ev, now_ms))
+      self.sync_file_watch_gate(invalidate_admission=privacy)
+      if !privacy && self.file_watch_allowed() && f.window is Some(w) && w.document_path is Some(doc_path) && doc_path != "" {
+        let bid = match f.app { Some(a) => Some(a.bundle_id); None => None }
+        self.working_set.observe_front(Some(WorkingSetResource::File(doc_path)), app_bundle_id=bid)
+        let target = if evaluate_scope(f, self.service.environment, self.service.veto_settings()).is_some() { self.recall_pool } else { self.hot_pool }
+        if target.admit(HotFileAdmission::new(doc_path, HotFileSource::AxDocument, source_edge=bid)) is HotFileAdmitResult::Admitted(_) { self.resolve_direct(doc_path) }
+      }
+      if self.last_focus_eligible && !self.service.last_focus_eligible { self.admission_gate.invalidate_policy_only() }
+      self.last_focus_eligible = self.service.last_focus_eligible
       self.lane_f_take_focus(now_ms)
     }
     SensorToMain::FocusMoved(epoch) => {
+      self.last_focus_eligible = false
       self.lane_f_focus_moved(epoch)
       self.apply_service_effects(self.service.on_sensor_event(ev, now_ms))
     }
     SensorToMain::Clipboard(_, paths) => {
-      if self.policy_allows_admission() {
+      if self.file_watch_allowed() {
         let mut admitted = false
         for p in paths {
           if self.hot_pool.admit(HotFileAdmission::new(p, HotFileSource::ClipboardFileUrl)) is HotFileAdmitResult::Admitted(_) {
             admitted = true
+            self.resolve_direct(p)
           }
           self.working_set.note_clipboard(p)
         }
         if admitted {
+          self.prewarm_card_host()
           self.lane_f_fresh_evidence()
         }
       }
       self.apply_service_effects(self.service.on_sensor_event(ev, now_ms))
     }
     SensorToMain::ClipboardScreenshot(path, _, bid, app_name, window_title) => {
-      if self.policy_allows_admission() &&
+      if self.file_watch_allowed() &&
         !screenshot_blocked(bid, window_title, self.service.cfg.blocked_app_bundle_ids, self.service.cfg.blocked_window_patterns) &&
         is_allowed_clip_shot_path(path, self.sensor_pid) {
         let label = format_screenshot_context([app_name.unwrap_or(""), window_title.unwrap_or("")])
@@ -3600,12 +4328,9 @@ pub fn ProactivityHost::handle_sensor_event(self : ProactivityHost, ev : SensorT
           allowed_temp_dir=Some(clip_dir),
         )) {
           HotFileAdmitResult::Admitted(_) => {
-            match self.ocr.request_ocr(path, self.service.governance.auth_epoch, label, now_ms) {
-              Some((req_id, _)) =>
-                self.apply_service_effects([ProactivityEffect::SendFileCardHost(MainToFileCardHost::OcrImage(req_id, path))])
-              None => ()
-            }
+            self.request_ocr(path, self.service.governance.auth_epoch, label)
             // (#7559: a T0 file entered the pool)
+            self.prewarm_card_host()
             self.lane_f_fresh_evidence()
           }
           HotFileAdmitResult::Rejected(_) => ()
@@ -3631,15 +4356,15 @@ pub fn ProactivityHost::handle_ocr_result_event(self : ProactivityHost, req_id :
   let set = self.ocr.handle_ocr_result_line(line, self.service.governance.auth_epoch, self.policy_allows_admission(), self.hot_pool)
   // (#7559: a screenshot's on-device text landed in the pool; #7581: while a decision is in flight for a moment
   // worth judging, it is judged again once that decision settles instead)
-  if set {
-    let text = self.lane_f_last_text
-    if self.active_eval_seq.is_some() && text != "" && self.card.is_none() && lane_f_entry(text) == LaneFEntry::Evaluate {
-      self.pending_ocr_reeval = Some((self.service.governance.auth_epoch, self.service.tracker.current_epoch(), input_text_hash(text)))
-    } else {
-      self.lane_f_fresh_evidence()
-    }
-  }
+  if set { self.lane_f_fresh_evidence() }
   set
+}
+
+// (`#triggerOcr`: at most 4 read at once, one path once; the request goes to the file card host)
+fn ProactivityHost::request_ocr(self : ProactivityHost, path : String, auth_epoch : Int, label : Option[String]) -> Unit {
+  if self.ocr.request_ocr(path, auth_epoch, label, (self.now_ms)()) is Some((req_id, _)) {
+    self.apply_service_effects([ProactivityEffect::SendFileCardHost(MainToFileCardHost::OcrImage(req_id, path))])
+  }
 }
 
 // (`#clearPendingOcr`: the screenshots still being read are let go, and a judgement waiting on one with them)
@@ -3667,19 +4392,8 @@ pub fn ProactivityHost::tick_wave3b(self : ProactivityHost, now_ms : Int64) -> O
         Some(cb) => cb(fired)
         None => ()
       }
-      match self.api_worker {
-        Some(w) => {
-          let _ = w.send(ProactivityApiCmd::DesktopNoteTrigger(
-            self.service.cfg.workspace_id,
-            fired.anchor_key,
-            self.service.cfg.device_id,
-            self.service.governance.auth_epoch,
-            now_ms,
-            fired.payload,
-          ))
-        }
-        None => ()
-      }
+      let (ws, dev, auth) = (self.service.cfg.workspace_id, self.service.cfg.device_id, self.service.governance.auth_epoch)
+      self.call_trigger(fired.anchor_key, fn(ctx, ts) { ProactivityApiCmd::DesktopNoteTrigger(ws, fired.anchor_key, dev, auth, ts, fired.payload, ctx) })
       Some(fired)
     }
     None => None
@@ -3722,9 +4436,21 @@ pub fn ProactivityHost::sync_preview_state_to_window(
   self : ProactivityHost,
   st : ProactiveDraftPreviewState,
 ) -> Unit {
+  // (a local run waiting on the draft shown is let go at once, not at the next frame)
+  self.sync_cli_vetoes()
+  // (another draft or revision shown, or none: a new generation of the preview's actions, none of them busy)
+  let key = match st { ProactiveDraftPreviewState::Open(_, _, _, p, _) => p.draft_id + "#" + p.draft_rev.to_string(); _ => "" }
+  if key != self.preview_action_key {
+    self.preview_action_key = key
+    self.preview_action_gen += 1
+    self.preview_window_model.busy_action.set("")
+    self.preview_window_model.action_error.set("")
+  }
   match st {
     ProactiveDraftPreviewState::None => {
       self.preview_window_open = false
+      self.local_read_key = ""
+      self.reset_local_choice()
       self.preview_window_model.status.set(comma_app::ProactivePreviewStatus::Unavailable)
       self.preview_window_model.draft.set(None)
       self.preview_window_model.action_error.set("")
@@ -3736,6 +4462,7 @@ pub fn ProactivityHost::sync_preview_state_to_window(
     }
     ProactiveDraftPreviewState::Open(_, _, _, preview, _) => {
       self.preview_window_open = true
+      self.read_local_run_for(preview.draft_id, preview.draft_rev)
       let sources : Array[comma_app::ProactivePreviewSourceItem] = []
       for s in preview.contributing_sources {
         sources.push(comma_app::ProactivePreviewSourceItem::{
@@ -3834,11 +4561,7 @@ pub fn ProactivityHost::apply_file_paste(
     _ => return done(AttachOutcome::Downgraded([LivenessFailure::NoSample]))
   }
   let hide = fn() {
-    let _ = self.service.file_card_host.send(MainToFileCardHost::Hide(card.card_id, true))
-    match self.active_file_card {
-      Some((_, fc)) => fc.write(encode_main_to_file_card_host(MainToFileCardHost::Hide(card.card_id, true)) + "\n")
-      None => ()
-    }
+    let _ = self.file_card_presenter.hide_file(FileCardOwner::Proactivity, card.card_id, immediate=true)
     on_posted()
   }
   link.submit_paste(self.safe_paster.begin(card, adapter, context_epoch, link.paste_cancel.load(), hide, done))
@@ -3856,11 +4579,11 @@ fn ProactivityHost::cancel_pastes(self : ProactivityHost, failure : LivenessFail
 ///|
 /// The live trigger diagnostics snapshot (`ProactivityService.state().diagnostics`, #7536): status only, never user
 /// text, paths, titles or URLs; empty again after the context resets.
-pub fn ProactivityHost::diagnostics(self : ProactivityHost) -> ProactivityDiagnostics {
+pub fn ProactivityHost::diagnostics(self : ProactivityHost) -> comma_app_state::ProactivityDiagnosticsView {
   let focus = self.service.last_focus_diagnostics()
   let eval = self.lane_f.last_eval
   let t0 = self.hot_pool.entries().length()
-  ProactivityDiagnostics::{
+  comma_app_state::ProactivityDiagnosticsView::{
     last_focus_bundle_id: match focus { Some(f) => f.bundle_id; None => None },
     last_focus_role: match focus { Some(f) => f.role; None => None },
     last_focus_veto: match focus { Some(f) => f.veto; None => None },
@@ -3883,7 +4606,7 @@ pub fn ProactivityHost::set_helper_paths(self : ProactivityHost, file_card_prog 
   if !self.service.supported {
     return
   }
-  self.file_card_prog = file_card_prog
+  self.file_card_presenter.set_helper_path(file_card_prog)
   self.sensor_prog = sensor_prog
   // If config already enabled proactivity before helpers finished probing, start sensor now.
   if self.service.want_sensor() && self.active_sensor.is_none() && self.sensor_prog != "" {
@@ -3915,6 +4638,7 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
   if !self.service.supported {
     return
   }
+  self.live.with_lock(fn(g : ProactivityLiveGate) -> Unit { g.closed = true })
   self.reset_wave3b_state()
   self.reset_wave3c_state()
   self.close_preview_window()
@@ -3924,6 +4648,7 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
   self.lane_f_reset_context()
   self.card_timers.clear()
   self.cancel_pending_wake()
+  self.service.cancel_sensor_restart()
   match self.active_sensor {
     Some((_, link, sess)) => {
       let _ = sess.close()
@@ -3932,18 +4657,11 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
     }
     None => ()
   }
-  match self.active_file_card {
-    Some((_, link)) => {
-      link.write(encode_main_to_file_card_host(MainToFileCardHost::Quit) + "\n")
-      link.end()
-      self.active_file_card = None
-    }
-    None => ()
-  }
-  let _ = self.service.file_card_host.send(MainToFileCardHost::Quit)
-  match self.file_card_worker {
-    Some(w) => w.close()
-    None => ()
+  self.file_card_presenter.set_explicit_surface("computer_use", false)
+  self.file_card_presenter.release_proactivity()
+  self.file_card_presenter.detach_proactivity()
+  if self.owns_presenter {
+    self.file_card_presenter.dispose()
   }
   match self.sensor_worker {
     Some(w) => w.close()
@@ -3953,6 +4671,9 @@ pub fn ProactivityHost::dispose(self : ProactivityHost) -> Unit {
     Some(w) => w.close()
     None => ()
   }
+  if self.fs_worker is Some(w) { w.close() }
+  self.end_local_cli()
+  if self.cli_worker is Some(w) { w.close() }
 }
 
 fn ProactivityHost::cancel_pending_wake(self : ProactivityHost) -> Unit {
@@ -3966,74 +4687,19 @@ fn ProactivityHost::cancel_pending_wake(self : ProactivityHost) -> Unit {
 }
 
 fn ProactivityHost::apply_file_card_effects(self : ProactivityHost, effects : Array[FileCardBridgeEffect]) -> Unit {
-  let now = (self.now_ms)()
-  for ef in effects {
-    match ef {
-      FileCardBridgeEffect::SpawnHost(gen) => {
-        if self.file_card_prog != "" {
-          match self.file_card_worker {
-            Some(worker) => {
-              let link = ProactivityChildLink::new([])
-              self.active_file_card = Some((gen, link))
-              let _ = worker.send(FileCardWorkerCmd::Run(gen, self.file_card_prog, link))
-            }
-            None => ()
-          }
-        }
-      }
-      FileCardBridgeEffect::WriteLine(gen, line) => {
-        match self.active_file_card {
-          Some((active_gen, link)) if active_gen == gen => link.write(line)
-          _ => ()
-        }
-      }
-      FileCardBridgeEffect::KillHost(gen) => {
-        match self.active_file_card {
-          Some((active_gen, link)) if active_gen == gen => {
-            link.end()
-            self.active_file_card = None
-          }
-          _ => ()
-        }
-      }
-      FileCardBridgeEffect::DeliverEvent(msg) => {
-        match msg {
-          FileCardHostMessage::OcrResult(req_id, text_opt) => {
-            let _ = self.handle_ocr_result_event(req_id, text_opt)
-          }
-          FileCardHostMessage::Shown(_) | FileCardHostMessage::Closed(_, _) | FileCardHostMessage::Action(_, _) =>
-            self.on_card_host_event(msg)
-          FileCardHostMessage::Skipped(_, _) => {
-            self.on_card_host_event(msg)
-            self.apply_service_effects(self.service.on_file_card_host_event(msg, now))
-          }
-          _ => {
-            let next_fx = self.service.on_file_card_host_event(msg, now)
-            self.apply_service_effects(next_fx)
-          }
-        }
-      }
-      FileCardBridgeEffect::HostExited => {
-        self.active_file_card = None
-        self.clear_pending_ocr()
-        match self.card {
-          Some(card) => self.forget_card(card, "host_exited")
-          None => ()
-        }
-      }
-    }
-  }
+  self.file_card_presenter.apply_effects(effects)
 }
 
 ///|
 pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : Array[ProactivityEffect]) -> Unit {
+  // (what moved is told to the workers first, before anything is let go)
+  self.sync_live()
   self.sync_auth_epoch_if_changed()
   let now = (self.now_ms)()
   for ef in effects {
     match ef {
       ProactivityEffect::SendFileCardHost(cmd) => {
-        let fc_fx = self.service.file_card_host.send(cmd)
-        self.apply_file_card_effects(fc_fx)
+        self.file_card_presenter.send_host(cmd)
       }
       ProactivityEffect::SendSensor(msg) => {
         match self.active_sensor {
@@ -4045,7 +4711,9 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
         }
       }
       ProactivityEffect::StopSensor => {
+        self.stop_fs_watch()
         self.lane_f_stop("sensor_off")
+        self.file_card_presenter.set_explicit_surface("computer_use", false)
         self.cancel_pending_wake()
         match self.active_sensor {
           Some((_, link, sess)) => {
@@ -4064,35 +4732,27 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
       }
       ProactivityEffect::StartSensor => {
         self.sensor_closed_seen = false
-        if self.sensor_prog != "" && self.active_sensor.is_none() {
-          match self.sensor_worker {
-            Some(worker) => {
-              // Fail-closed: require true OS CSPRNG 256-bit token.
-              let token = (self.random_hex)(32)
-              if token.length() >= 64 {
-                self.sensor_gen = self.sensor_gen + 1
-                let gen = self.sensor_gen
-                let link = ProactivityChildLink::new([])
-                let sess = SensorSessionState::new(token, now)
-                self.active_sensor = Some((gen, link, sess))
-                let _ = worker.send(SensorWorkerCmd::Start(gen, self.sensor_prog, token, link))
-              }
-            }
-            None => ()
+        if self.sensor_prog != "" && self.active_sensor.is_none() && self.sensor_worker is Some(worker) {
+          let token = (self.random_hex)(32)
+          let mut started = false
+          if token.length() >= 64 {
+            self.sensor_gen += 1
+            let link = ProactivityChildLink::new([])
+            self.active_sensor = Some((self.sensor_gen, link, SensorSessionState::new(token, now)))
+            started = worker.send(SensorWorkerCmd::Start(self.sensor_gen, self.sensor_prog, token, link))
           }
+          if !started { self.active_sensor = None; self.apply_service_effects(self.service.on_sensor_closed(now)) }
         }
       }
-      ProactivityEffect::ResolveSlackChannel(ws_id, team, channel) => {
+      ProactivityEffect::ResolveSlackChannel(ws_id, team, channel, auth_epoch, origin_wid) => {
         match self.api_worker {
-          Some(w) => { let _ = w.send(ProactivityApiCmd::ResolveSlack(ws_id, team, channel)) }
+          Some(w) => { let _ = w.send(ProactivityApiCmd::ResolveSlack(ws_id, team, channel, auth_epoch, origin_wid)) }
           None => ()
         }
       }
       ProactivityEffect::CallAnchorTrigger(ws_id, atype, akey, bp_kind, auth_epoch) => {
-        match self.api_worker {
-          Some(w) => { let _ = w.send(ProactivityApiCmd::AnchorTrigger(ws_id, atype, akey, bp_kind, self.service.cfg.device_id, auth_epoch, now)) }
-          None => ()
-        }
+        let dev = self.service.cfg.device_id
+        self.call_trigger(akey, fn(ctx, ts) { ProactivityApiCmd::AnchorTrigger(ws_id, atype, akey, bp_kind, dev, auth_epoch, ts, ctx) })
       }
       ProactivityEffect::CallClaimProposal(ws_id, atype, akey, auth_epoch) => {
         match self.api_worker {
@@ -4102,7 +4762,10 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
       }
       ProactivityEffect::CallApplyTask(ws_id, mail_key, lane, draft_id, draft_rev, intent_epoch) => {
         match self.api_worker {
-          Some(w) => { let _ = w.send(ProactivityApiCmd::ApplyTask(ws_id, mail_key, lane, draft_id, draft_rev, intent_epoch, self.service.governance.auth_epoch, true)) }
+          Some(w) => {
+            let call = self.apply_call(None, mail_key, draft_rev, true)
+            if !w.send(ProactivityApiCmd::ApplyTask(ws_id, mail_key, lane, draft_id, draft_rev, intent_epoch, self.service.governance.auth_epoch, true, call)) { self.apply_reqs.remove(call.req_id) }
+          }
           None => ()
         }
       }
@@ -4151,17 +4814,15 @@ pub fn ProactivityHost::apply_service_effects(self : ProactivityHost, effects : 
       }
       ProactivityEffect::ScheduleSensorRestart(token, delay_ms) => {
         self.cancel_pending_wake()
-        match self.sensor_worker {
-          Some(worker) => {
-            let cancel = ProactivityChildLink::new([])
-            self.pending_wake = Some(cancel)
-            let _ = worker.send(SensorWorkerCmd::Wake(token, delay_ms, cancel))
-          }
-          None => ()
+        if self.sensor_worker is Some(worker) {
+          let cancel = ProactivityChildLink::new([])
+          self.pending_wake = Some(cancel)
+          if !worker.send(SensorWorkerCmd::Wake(token, delay_ms, cancel)) { self.pending_wake = None; self.service.cancel_sensor_restart() }
         }
       }
     }
   }
+  self.sync_live()
 }
 
 ///|
@@ -4171,23 +4832,8 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
     return
   }
   let now = (self.now_ms)()
-  match self.file_card_worker {
-    Some(worker) => {
-      let _ = worker.drain(fn(ev : FileCardWorkerEv) {
-        match ev {
-          FileCardWorkerEv::Line(gen, line) => {
-            let fx = self.service.file_card_host.on_stdout_line(gen, line)
-            self.apply_file_card_effects(fx)
-          }
-          FileCardWorkerEv::Exited(gen, _) => {
-            let fx = self.service.file_card_host.on_exited(gen)
-            self.apply_file_card_effects(fx)
-          }
-        }
-      })
-    }
-    None => ()
-  }
+  self.file_card_presenter.drain()
+  self.drain_local_cli()
   match self.sensor_worker {
     Some(worker) => {
       let _ = worker.drain(fn(ev : SensorWorkerEv) {
@@ -4239,6 +4885,7 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
             match self.active_sensor {
               Some((active_gen, _, _)) if active_gen == gen => {
                 self.active_sensor = None
+                self.stop_fs_watch()
                 self.sensor_closed_seen = true
                 self.lane_f_stop("sensor_closed")
                 self.safe_paster.abandon(LivenessFailure::NoSample)
@@ -4266,12 +4913,22 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
           return
         }
         match ev {
-          ProactivityApiEv::SlackResolved(team, channel, res) => {
-            self.apply_service_effects(self.service.on_slack_resolved(team, channel, res, now))
-            self.lane_f_take_focus(now)
+          ProactivityApiEv::SlackResolved(team, channel, auth_epoch, origin_wid, res) => {
+            if self.ime_composing && auth_epoch == self.service.governance.auth_epoch && res is SlackResolveResult::Ok(info) {
+              let skey = team + "/" + channel
+              self.service.slack_cache.put(skey, SlackCacheEntry::Resolved(info))
+              if self.service.pending_slack is Some((pk, raw)) && pk == skey && origin_wid.is_some() && origin_wid == (match raw.window { Some(w) => w.window_id; None => None }) {
+                self.service.pending_slack = None
+                if self.service.cfg.file_cloud_rank_enabled && self.lane_f_last_thread_anchor.is_none() && readable_thread(slack_archive(match raw.window { Some(w) => w.anchor_url.unwrap_or(""); None => "" }, info)) is Some(anchor) {
+                  self.lane_f_last_thread_anchor = Some(anchor); if self.ime_pending is ImePending::None { self.ime_pending = ImePending::FreshEvidence }
+                }
+              }
+            } else {
+              self.apply_service_effects(self.service.on_slack_resolved(team, channel, res, now, auth_epoch~, origin_window_id=origin_wid)); self.lane_f_take_focus(now)
+            }
           }
           ProactivityApiEv::TriggerResult(anchor, bp_kind, auth_epoch, answer) => {
-            self.apply_service_effects(self.service.on_trigger_answer(anchor, bp_kind, auth_epoch, answer, now))
+            self.apply_service_effects(self.service.on_trigger_answer(anchor, bp_kind, auth_epoch, answer, now, wall_ms=(self.wall_ms)()))
           }
           ProactivityApiEv::FileDecideResult(req_id, auth_epoch, resp) => {
             if auth_epoch == self.service.governance.auth_epoch {
@@ -4284,12 +4941,20 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
               self.answer_file_decide(req_id, None)
             }
           }
-          ProactivityApiEv::ApplyTaskDone(mail_key, draft_rev, auth_epoch, from_row, res) => {
-            self.apply_service_effects(self.service.on_apply_task_result(mail_key, draft_rev, auth_epoch, from_row, res, now))
-            if !from_row && auth_epoch == self.service.governance.auth_epoch {
-              self.preview_apply_answered(mail_key, draft_rev, res)
+          // (an answer is taken only as the very Apply it says it is, under this account, before anything else: any
+          // other is dropped with no effect)
+          ProactivityApiEv::ApplyTaskDone(mail_key, draft_rev, auth_epoch, from_row, res, req_id) =>
+            match self.apply_reqs.get(req_id) {
+              Some((mk, rev, epoch, row, gen)) if mk == mail_key && rev == draft_rev && epoch == auth_epoch && row == from_row && auth_epoch == self.service.governance.auth_epoch => {
+                self.apply_reqs.remove(req_id)
+                self.apply_service_effects(self.service.on_apply_task_result(mail_key, draft_rev, auth_epoch, from_row, res, now))
+                if !from_row {
+                  self.launch_answered(req_id, res)
+                  self.preview_apply_answered(mail_key, draft_rev, res, gen)
+                }
+              }
+              _ => ()
             }
-          }
           ProactivityApiEv::DiscardDone(draft_id, draft_rev, row_gen, undo_ms) => {
             self.apply_service_effects(self.service.on_draft_discarded(draft_id, draft_rev, row_gen, undo_ms, now))
           }
@@ -4306,6 +4971,40 @@ pub fn ProactivityHost::drain(self : ProactivityHost) -> Unit {
       })
     }
     None => ()
+  }
+  if self.fs_worker is Some(worker) {
+    let _ = worker.drain(fn(ev : ProactivityFsEv) {
+      match ev {
+        ProactivityFsEv::StatBatchResult(id, stats) => { let out : Array[Option[HotFileStat]] = []; for i in 0..<stats.length() { out.push(stats[i]) }; self.answer_stat_batch(id, out) }
+        ProactivityFsEv::DownloadsEntry(gen, dir, name, st, direct) => if gen == self.fs_watch_gen { self.handle_downloads_entry(dir, name, st, direct~) }
+        ProactivityFsEv::ScreenshotEntry(gen, dir, name, st) => if gen == self.fs_watch_gen { self.handle_screenshot_entry(dir, name, st) }
+        ProactivityFsEv::ScreenshotRetryResult(gen, full, stamp, st) => if gen == self.fs_watch_gen && self.file_watch_allowed() && st is Some(s) && s.size_bytes != 0L { self.admit_watched_file(full, HotFileSource::Screenshot, stamp, st) }
+        ProactivityFsEv::WatchDrainDone(gen) => if self.watch_drain_in_flight == Some(gen) { self.watch_drain_in_flight = None }
+        ProactivityFsEv::WatchStartFailed(gen) => if gen == self.fs_watch_gen { self.fs_watch_active = false }
+        ProactivityFsEv::ThumbnailResult(card_id, Some(png)) =>
+          if self.card is Some(c) && c.binding.card_id == card_id && self.file_watch_allowed() {
+            self.file_card_presenter.update_thumbnail(FileCardOwner::Proactivity, card_id, png)
+          }
+        ProactivityFsEv::ThumbnailResult(_, None) => ()
+        ProactivityFsEv::ScreenshotPrefix(gen, prefix) => if gen == self.fs_watch_gen { self.screenshot_prefix = Some(prefix) }
+        ProactivityFsEv::DocsResult(id, docs) => { let out : Array[LocalDoc] = []; for i in 0..<docs.length() { out.push(docs[i]) }; self.docs_ready(id, out) }
+        ProactivityFsEv::Realpath(seq, p, direct) =>
+          if self.direct_asks.get(p) == Some(seq) {
+            self.direct_asks.remove(p)
+            for pool in [self.hot_pool, self.recall_pool] { if pool.get(p) is Some(f) { f.direct_path = direct } }
+          }
+        ProactivityFsEv::SpotlightResult(id, paths, truncated) =>
+          if self.spotlight_wait is Some((wid, _, _, _)) && wid == id {
+            let out : Array[String] = []; for i in 0..<paths.length() { out.push(paths[i]) }
+            self.settle_spotlight(Some(LaneFSpotlightResult::{ paths: out, truncated }))
+          }
+      }
+    })
+    if self.fs_watch_active && self.watch_drain_in_flight.is_none() && self.file_watch_allowed() && (self.watch_has_events)() {
+      let g = self.fs_watch_gen
+      self.watch_drain_in_flight = Some(g)
+      if !worker.send(ProactivityFsCmd::WatchDrain(g, self.downloads_dir, self.screenshot_dir)) { self.watch_drain_in_flight = None }
+    }
   }
   // (the preview's lease, expiry and undo timers, the folders the person picked and where they chose to save)
   let _ = self.preview_timers.fire_due()
@@ -4441,6 +5140,9 @@ pub fn proactivity_follow(
       appearance,
     }
     ph.apply_config(next)
+    // (the local run's scope: the account's name (`displayName ?? email`) and the workspace's)
+    let acct = signals::untracked(fn() { m.account.get() })
+    ph.set_run_identity(if signed_in { user_id } else { "" }, if acct.name != "" { acct.name } else { acct.email }, acct.workspace)
   }
   root.reacts(fn() {
     let f = m.settings_feed.get()
@@ -4451,7 +5153,7 @@ pub fn proactivity_follow(
       m.ui.workspace_id.get(),
       m.route.get(),
       m.user_id.get(),
-      m.account.get().email,
+      m.account.get(),
       m.devices.get().local,
       m.theme.get(),
       m.pref_on("proactivitySensorEnabled", false),
@@ -4462,6 +5164,7 @@ pub fn proactivity_follow(
       m.pref("proactivityBlockedWindows", ""),
     )
   }, fn(_x) { sync_now() })
+  root.reacts(fn() { m.pref(comma_app_state::proactivity_doc_roots_pref, "") }, fn(raw : String) { ph.set_doc_roots(parse_proactivity_list_pref(raw)) })
   // Reactive helper observation (`d.helpers.get()`): never misses probes completed before `proactivity_follow`.
   match desk {
     Some(d) => {

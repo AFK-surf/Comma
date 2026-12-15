@@ -133,24 +133,8 @@ test "sensors: CompanionHistory, bounded_docs and authorized local docs security
   // collect_authorized_local_docs: redaction, hardlink, cloud placeholder, sensitive CSV
   let now = 5000000L
   let root = "/Users/lin/Notes"
-  let make_file = fn(p : String) -> HotFile {
-    HotFile::{
-      direct_path: true,
-      path: p,
-      file_name: proactivity_basename(p),
-      ext: "md",
-      tier: HotFileTier::T1,
-      sources: [HotFileSource::AxDocument],
-      first_seen_ms: now,
-      last_seen_ms: now,
-      t0_seen_ms: None,
-      source_edges: [],
-      stat: None,
-      recommended: false,
-      opened_at_ms: Some(now),
-      modified_at_ms: Some(now),
-      context: None,
-    }
+  let make_file = fn(p : String) -> LocalDocCandidate {
+    LocalDocCandidate::{ path: p, last_seen_ms: now, opened_at_ms: Some(now), t0_seen_ms: None }
   }
   let good_path = root + "/design.md"
   let hardlink_path = root + "/hardlink.md"
@@ -553,7 +537,7 @@ test "wiring E2E 2: ProactivityHost desktop_note 2s pause -> DesktopNoteTrigger 
 
   // Feed DesktopNoteTrigger API request/response through existing T/R chain
   let auth_ep = host.service.governance.auth_epoch
-  let dn_cmd = ProactivityApiCmd::DesktopNoteTrigger("ws-1", fired.anchor_key, "dev-1", auth_ep, now + 2000L, fired.payload)
+  let dn_cmd = ProactivityApiCmd::DesktopNoteTrigger("ws-1", fired.anchor_key, "dev-1", auth_ep, now + 2000L, fired.payload, trigger_context([], []))
   let (m, p, b) = encode_proactivity_api_request(dn_cmd)
   debug_assert(m == "POST" && p == "/v1/comma/proactive/anchor-trigger", "desktop_note posts to anchor-trigger")
   debug_assert(b.contains("\"anchor_type\":\"desktop_note\"") && b.contains("\"local_writing\""), "local_writing encoded")

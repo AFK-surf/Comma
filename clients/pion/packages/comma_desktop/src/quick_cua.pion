@@ -1,0 +1,415 @@
+// Quick Control Computer on this Mac (comma_bridge's `QuickCua`, `main.swift`'s wiring): its overlay in a window of
+// its own (a non-activating panel above the Dock that screen captures leave out, which never takes the keyboard and
+// goes once the capsule drew in), its shortcut ⌥Space while it is free, Esc while its window is up, and Quick Chat's live
+// dictation, which it listens with: its words as pieces, and its speech's pauses (`qc_hear_pauses`), each of the
+// dictation it started last alone. It runs while Quick Chat does, on macOS, and only once turned
+// on (Settings › Debug, `quickControlComputerEnabled`); one opens over the other only after the other closed. A
+// request that only opens one installed app (`comma_bridge::cua_asked_app`) is looked for and opened on a thread of its
+// own (`quick-cua-local.ts`): the folders are read and `open -a` runs there, one at a time, never holding a frame.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "fs"
+import "hostapi"
+import "proc"
+import "signals"
+import "ui"
+import "view"
+
+extern "C" fn comma_cua_cursor_start() -> Unit
+extern "C" fn comma_cua_cursor_show() -> Unit
+extern "C" fn comma_cua_cursor_close(fly : Int) -> Unit
+extern "C" fn comma_cua_cursor_shutdown() -> Unit
+
+let quick_cua_hotkey : String = "quick-cua"
+
+let quick_cua_what : String = "quick-cua:main"
+
+let quick_cua_esc : String = "quick-cua-esc"
+
+// (the capsule drawing in, before the window goes: `QuickCuaController.closing`)
+let quick_cua_closing_ms : Int64 = 400L
+
+// (`index.ts` `followQuickCuaShortcut`)
+let quick_cua_chord : String = "Alt+Space"
+
+// Its dictation sessions, apart from Quick Chat's.
+let quick_cua_sid_base : Int = 1000000
+
+///|
+/// What the apps' thread is asked: the installed apps, for a request (its id), or `open -a` on one (its id, the app's
+/// path).
+pub enum CuaAppCmd {
+  Find(String)
+  Open(String, String)
+}
+
+///|
+/// What it says: the apps found for the request (its id, and whether every folder could be read), or whether it opened.
+pub enum CuaAppEv {
+  Found(String, Bool, ImmArray[String])
+  Opened(String, Bool)
+}
+
+let cua_app_dirs : ImmArray[String] = ["/Applications", "/System/Applications", "/System/Applications/Utilities"]
+
+let cua_finder : String = "/System/Library/CoreServices/Finder.app"
+
+// (an error that says the path is not there: ENOENT, ENOTDIR, ELOOP (62 on macOS, 40 on Linux); any other one (no
+// permission, I/O) fails the whole read, as `quick-cua-local.ts` `absent` has it)
+fn cua_absent(code : Int) -> Bool {
+  code == 2 || code == 20 || code == (if desktop_os() == DesktopOs::MacOS { 62 } else { 40 })
+}
+
+///|
+/// The `.app` directories, or links to one, in `dirs` (one level) and `extra`; None when a folder or a `.app` there
+/// cannot be read: then no name is answered here.
+pub fn cua_bundles(w : World, dirs : Array[String], extra : Array[String]) -> Option[Array[String]] {
+  let listed : Array[String] = []
+  for d in dirs {
+    match fs::read_dir(w, d) {
+      Ok(entries) => {
+        for e in entries {
+          if e.name.ends_with(".app") {
+            listed.push(d + "/" + e.name)
+          }
+        }
+      }
+      Err(e) => if !cua_absent(e.code) { return None }
+    }
+  }
+  for x in extra {
+    listed.push(x)
+  }
+  let found : Array[String] = []
+  for p in listed {
+    match fs::stat(w, p) {
+      Ok(m) => {
+        match m.kind {
+          fs::FileKind::Dir => found.push(p)
+          _ => ()
+        }
+      }
+      Err(e) => if !cua_absent(e.code) { return None }
+    }
+  }
+  Some(found)
+}
+
+// (`open -a` on the app, within `CUA_OPEN_MS`: past it the `open` process is killed and reaped)
+fn cua_open(w : World, path : String) -> Bool {
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), stdin: proc::Stdio::Null, stdout: proc::Stdio::Null, stderr: proc::Stdio::Null }
+  let ch = match proc::start(w, ["/usr/bin/open", if path.starts_with("http://") || path.starts_with("https://") { "-u" } else { "-a" }, path], opts) {
+    Ok(c) => c
+    Err(_) => return false
+  }
+  let ended = match proc::child_wait_timeout(w, ch, comma_bridge::CUA_OPEN_MS.to_int()) {
+    Ok(Some(st)) => Some(st.success())
+    _ => None
+  }
+  if ended is None {
+    let _ = proc::child_signal_tree(w, ch, 9)
+    let _ = proc::child_wait_timeout(w, ch, 1000)
+  }
+  proc::child_close(w, ch)
+  ended == Some(true)
+}
+
+///|
+/// The apps' thread's step: `home` the person's home (its `Applications` read too); once `stop` is set (the app quits)
+/// what is still asked is dropped, never read or opened.
+pub fn quick_cua_apps_step(w : World, home : String, stop : AtomicInt, cmd : CuaAppCmd, emit : (CuaAppEv) -> Unit) -> Unit {
+  if stop.load() != 0 {
+    return
+  }
+  match cmd {
+    CuaAppCmd::Find(id) => {
+      let dirs = cua_app_dirs.to_array()
+      if home != "" {
+        dirs.push(home + "/Applications")
+      }
+      match cua_bundles(w, dirs, [cua_finder]) {
+        Some(b) => emit(CuaAppEv::Found(id, true, ImmArray::from_array(b)))
+        None => emit(CuaAppEv::Found(id, false, ImmArray::new()))
+      }
+    }
+    CuaAppCmd::Open(id, path) => emit(CuaAppEv::Opened(id, cua_open(w, path)))
+  }
+}
+
+pub struct QuickCuaHost {
+  pub cua : comma_bridge::QuickCua
+  bridge : comma_bridge::Bridge
+  ports : QuickChatOverlayPorts
+  mut wid : Int
+  // ⌥Space asked for (`wanted`) and held for it (`chord`, "" none: the menu-bar row alone starts it).
+  mut wanted : String
+  pub mut chord : String
+  mut sid : Int
+  // The number Quick CUA gave the dictation of `sid`.
+  mut heard_n : Int
+  // When the window goes (-1 not going).
+  mut close_at : Int64
+  mut dictation : Option[QuickChatDictation]
+  // Its deadlines wake the frames whether a window draws or not.
+  wake : WakeClock
+  mut wake_asked : Int64
+  // What the apps' thread said, handed to Quick CUA in `follow` once it is turned on or off and its time looked at.
+  apps_said : () -> Unit
+}
+
+///|
+/// Quick CUA, before `ui::run`: its window's kind, its dictation and its apps' thread (`apps`, used on macOS only); off
+/// until `follow` turns it on.
+pub fn install_quick_cua(bridge : comma_bridge::Bridge, book : comma_host::WindowBook, quick : QuickChat, wake : WakeClock, apps : ui::Worker[CuaAppCmd, CuaAppEv]) -> QuickCuaHost {
+  let _ = book
+  let cell : signals::Ref[Option[QuickCuaHost]] = signals::ref_new(None)
+  let with = fn(f : (QuickCuaHost) -> Bool) { match cell.v { Some(h) => f(h); None => false } }
+  let ports = quick_chat_overlay_ports()
+  // (the names a request asked while its apps are read: the one app they answer is picked here, on this thread; at
+  // most one read and one `open` asked at a time (the thread's queue has no bound): another goes to the Router)
+  let asked : Map[String, Array[String]] = Map::new()
+  let busy = [false, false]
+  let said : Array[CuaAppEv] = []
+  let cua = comma_bridge::QuickCua::new(bridge, comma_bridge::QuickCuaPorts::{
+    now: fn() { qc_mono_ms() },
+    device_of: fn(ws : String) { bridge.quick_cua_device(ws) },
+    window: fn(on : Bool, fly : Bool) {
+      with(fn(h) {
+        if on {
+          if !h.open() { return false }
+          comma_cua_cursor_show()
+        } else {
+          comma_cua_cursor_close(if fly { 1 } else { 0 })
+          h.close_window()
+        }
+        true
+      })
+    },
+    listen: fn(n : Int) { let _ = with(fn(h) { h.listen(n); true }) },
+    finish_words: fn() { let _ = with(fn(h) {
+      match h.dictation {
+        Some(d) if d.active_sid == h.sid => match d.active_ctl {
+          Some(c) if c.load() == 0 => c.store(1)
+          _ => ()
+        }
+        _ => ()
+      }
+      true
+    }) },
+    stop_listening: fn() { let _ = with(fn(h) { h.stop_listening(); true }) },
+    open_task: fn(ws : String, task : String) {
+      window_to_front()
+      bridge.open_call_task(ws, task)
+    },
+    find_app: fn(id : String, names : Array[String]) {
+      if desktop_os() != DesktopOs::MacOS || busy[0] || !apps.send(CuaAppCmd::Find(id)) {
+        return false
+      }
+      busy[0] = true
+      asked.clear()
+      asked.set(id, names)
+      true
+    },
+    open_app: fn(id : String, path : String) {
+      if desktop_os() != DesktopOs::MacOS || busy[1] || !apps.send(CuaAppCmd::Open(id, path)) {
+        return false
+      }
+      busy[1] = true
+      true
+    },
+  })
+  apps.bind(fn(ev : CuaAppEv) {
+    said.push(ev)
+    ui::wake_now()
+  })
+  let apps_said = fn() {
+    while said.length() > 0 {
+      match said.remove(0) {
+        CuaAppEv::Found(id, read, bundles) => {
+          busy[0] = false
+          let names = asked.get(id).unwrap_or([])
+          asked.remove(id)
+          let app = if read { comma_bridge::cua_pick_app(names, bundles.to_array()) } else { None }
+          match app {
+            Some((name, path)) => cua.app_found(id, name, path)
+            None => cua.app_found(id, "", "")
+          }
+        }
+        CuaAppEv::Opened(id, ok) => {
+          busy[1] = false
+          cua.app_opened(id, ok)
+        }
+      }
+    }
+  }
+  comma_cua_cursor_start()
+  let h = QuickCuaHost::{ cua, bridge, ports, wid: 0, wanted: "", chord: "", sid: quick_cua_sid_base, heard_n: 0, close_at: -1L, dictation: None, wake, wake_asked: -1L, apps_said }
+  cell.v = Some(h)
+  comma_host::window_kind("quick-cua", fn(root : view::View, _wid : Int, _what : String) {
+    let _ = root.over(view::Live::Is(true))
+    comma_app::quick_cua_node(root, fn() { cua.overlay.get() }, cua.ui())
+  })
+  ui::when_window_closed(fn(wid : Int) { if wid != 0 && wid == h.wid { h.wid = 0; h.close_at = -1L; h.cua.close() } })
+  // (Quick Chat opens: the overlay goes, its run going on)
+  quick.before_open = fn() { h.cua.close() }
+  h
+}
+
+///|
+/// Listens with Quick Chat's dictation: what it says of Quick CUA's sessions comes here.
+pub fn QuickCuaHost::attach_dictation(self : QuickCuaHost, d : QuickChatDictation) -> Unit {
+  self.dictation = Some(d)
+  let mine = fn(sid : Int) { sid == self.sid && sid >= quick_cua_sid_base }
+  d.set_on_speech(fn(sid : Int, began : Bool) { if mine(sid) { self.cua.speech(self.heard_n, began) } })
+  d.set_on_heard(fn(sid : Int) { if mine(sid) { self.cua.dictated(self.heard_n, d.pieces(sid)) } })
+  d.set_divert(fn(a : comma_app_state::QuickChatAct) -> Bool {
+    match a {
+      comma_app_state::QuickChatAct::TranscriptUpdated(sid, _) => mine(sid)
+      comma_app_state::QuickChatAct::SetVoiceLevel(sid, l) => if mine(sid) { self.cua.heard(l); true } else { false }
+      comma_app_state::QuickChatAct::SetMicStatus(sid, st) =>
+        if mine(sid) {
+          if st == comma_app_state::QuickChatMicStatus::QcMicDenied || st == comma_app_state::QuickChatMicStatus::QcMicUnavailable {
+            self.cua.mic_failed()
+          }
+          true
+        } else {
+          false
+        }
+      // (its words go as segments, never as Quick Chat's clips)
+      comma_app_state::QuickChatAct::SubmitClip(sid, _) |
+      comma_app_state::QuickChatAct::FailClip(sid, _, _) |
+      comma_app_state::QuickChatAct::SetEditFinishing(sid, _) |
+      comma_app_state::QuickChatAct::EditTailUpdated(sid, _, _) => mine(sid)
+      _ => false
+    }
+  })
+}
+
+///|
+/// Quick Chat lets its dictation go, unless it listens for Quick CUA.
+pub fn QuickChatDictation::stop_unless_cua(self : QuickChatDictation) -> Unit {
+  if self.active_sid < quick_cua_sid_base && self.finishing_sid < quick_cua_sid_base {
+    self.stop(finish=false)
+  }
+}
+
+// The overlay's window up (`up`), and only then Esc held for it (`hold`): none held for a window that never came.
+fn cua_window_up(up : () -> Bool, hold : () -> Unit) -> Bool {
+  if !up() {
+    return false
+  }
+  hold()
+  true
+}
+
+fn QuickCuaHost::open(self : QuickCuaHost) -> Bool {
+  if self.close_at < 0L && self.wid != 0 && (self.ports.is_open)(self.wid) { return true }
+  self.close_at = -1L
+  // (Esc is the overlay's while it shows; held elsewhere, the button alone stops it)
+  cua_window_up(fn() { self.open_window() }, fn() { let _ = hostapi::hotkey_set(quick_cua_esc, "Escape") })
+}
+
+fn QuickCuaHost::open_window(self : QuickCuaHost) -> Bool {
+  if self.wid != 0 && (self.ports.is_open)(self.wid) {
+    return true
+  }
+  let (w, h) = comma_app::quick_cua_size()
+  let (wx, wy, ww, wh) = (self.ports.work_at_cursor)()
+  // (above the Dock, centred on the display under the pointer: QuickCuaController.swift `present`)
+  let n = fn(d : Double) { d.to_string() }
+  let spec = "{\"what\":\"" + quick_cua_what + "\",\"role\":\"quick-cua\",\"title\":\"Quick Control Computer\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" +
+    n(wx + (ww - w) * 0.5) + ",\"y\":" + n(wy + wh - h - 4.0) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  let wid = (self.ports.open)(spec)
+  self.wid = if wid > 0 { wid } else { 0 }
+  self.wid > 0
+}
+
+// The window goes once the capsule drew in; a summon meanwhile keeps it.
+fn QuickCuaHost::close_window(self : QuickCuaHost) -> Unit {
+  hostapi::hotkey_clear(quick_cua_esc)
+  if self.wid != 0 && self.close_at < 0L {
+    self.close_at = qc_mono_ms() + quick_cua_closing_ms
+  }
+}
+
+fn QuickCuaHost::listen(self : QuickCuaHost, n : Int) -> Unit {
+  match self.dictation {
+    Some(d) => {
+      self.sid = self.sid + 1
+      self.heard_n = n
+      // (Quick Chat's listening, if any, ends: one opens over the other only after it closed)
+      self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+      d.start(self.sid)
+    }
+    None => ()
+  }
+}
+
+fn QuickCuaHost::stop_listening(self : QuickCuaHost) -> Unit {
+  match self.dictation {
+    Some(d) => if d.active_sid == self.sid { d.stop() }
+    None => ()
+  }
+}
+
+///|
+/// Each frame: whether it runs (Quick Chat running, macOS, signed in, turned on), its shortcut while it runs, and its
+/// deadlines; then what the apps' thread said, so an answer never reads a state this frame has not brought up to date.
+pub fn QuickCuaHost::follow(self : QuickCuaHost, quick_on : Bool) -> Unit {
+  let m = self.bridge.model
+  let on = quick_on && desktop_os() == DesktopOs::MacOS &&
+    signals::untracked(fn() { m.route.get() != comma_app_state::Route::Login && m.pref_on(comma_app_state::quick_cua_pref, false) })
+  self.cua.set_enabled(on)
+  let want = if on { quick_cua_chord } else { "" }
+  if want != self.wanted {
+    self.wanted = want
+    hostapi::hotkey_clear(quick_cua_hotkey)
+    // (held already, by another app or by Quick Chat's own chord: Quick CUA keeps only its menu-bar row)
+    self.chord = if want != "" && hostapi::hotkey_set(quick_cua_hotkey, want) { want } else { "" }
+    if want != "" && self.chord == "" {
+      hostapi::log("quick cua: " + want + " is held elsewhere; its menu-bar row starts it")
+    }
+  }
+  self.cua.tick()
+  (self.apps_said)()
+  if self.close_at >= 0L && qc_mono_ms() >= self.close_at {
+    self.close_at = -1L
+    let wid = self.wid
+    self.wid = 0
+    if wid != 0 {
+      (self.ports.close)(wid)
+    }
+  }
+  let due = if self.close_at >= 0L && (self.cua.next_due() < 0L || self.close_at < self.cua.next_due()) { self.close_at } else { self.cua.next_due() }
+  if due >= 0L && due != self.wake_asked {
+    self.wake_asked = due
+    self.wake.wake_at(due)
+  }
+}
+
+///|
+/// A global shortcut: true when it was Quick CUA's.
+pub fn QuickCuaHost::hotkey_said(self : QuickCuaHost, json : String) -> Bool {
+  if json.contains("\"" + quick_cua_esc + "\"") {
+    (self.cua.ui().escape)()
+    return true
+  }
+  if !json.contains("\"" + quick_cua_hotkey + "\"") {
+    return false
+  }
+  let _ = self.cua.summon()
+  true
+}
+
+pub fn QuickCuaHost::shutdown(self : QuickCuaHost) -> Unit {
+  self.cua.set_enabled(false)
+  comma_cua_cursor_shutdown()
+  hostapi::hotkey_clear(quick_cua_hotkey)
+  hostapi::hotkey_clear(quick_cua_esc)
+  self.wanted = ""
+  self.chord = ""
+  self.wake.stop()
+}

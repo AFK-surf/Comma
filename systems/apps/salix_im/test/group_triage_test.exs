@@ -96,13 +96,6 @@ defmodule SalixIM.GroupTriageTest do
     end
   end
 
-  # An AI colleague as a CFT node of an earlier release (with a probation)
-  # still answers during a rollout.
-  defmodule LeadVoice do
-    @moduledoc false
-    def triage_voice(_group_id), do: {:ok, :lead}
-  end
-
   # An AI colleague.
   defmodule OperatorVoice do
     @moduledoc false
@@ -585,7 +578,7 @@ defmodule SalixIM.GroupTriageTest do
 
       opts =
         [
-          voice_port: LeadVoice,
+          voice_port: OperatorVoice,
           provider_call: inside,
           router_handoff: colleague_handoff(),
           task_delegator: Delegator
@@ -657,7 +650,7 @@ defmodule SalixIM.GroupTriageTest do
 
       assert [{id, "applied"}] =
                run(
-                 voice_port: LeadVoice,
+                 voice_port: OperatorVoice,
                  provider_call: inside,
                  router_handoff: colleague_handoff()
                )
@@ -764,7 +757,7 @@ defmodule SalixIM.GroupTriageTest do
     decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
 
     for {later, reason} <- [triage: "voice_changed", paused: "paused", router: "cmft_router"] do
-      voices([:lead, later])
+      voices([:operator, later])
       deliver("lark", connect, envelope("om_#{later}", thread: "omt_#{later}", at: at))
 
       assert [{id, "stale"}] =
@@ -881,37 +874,6 @@ defmodule SalixIM.GroupTriageTest do
     [_header, messages | _rest] = String.split(content, "\n", parts: 2) ++ [""]
     [messages | _] = String.split(messages, "\n\n")
     assert byte_size(messages) <= 8_000
-  end
-
-  # During a rollout a CFT node of an earlier release may answer `:lead` (an
-  # AI colleague it still reads as on probation), at the start or at the
-  # hand-off: the Router hears the same wake-up as from `:operator`.
-  test "a wake-up is the same whether a CFT node answers :lead or :operator",
-       %{connects: connects} do
-    connect = connects["lark"]
-    at = Integer.to_string(SystemsClock.system_time(:millisecond))
-    inside = colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
-    decide(fn _request, _identity -> {:ok, %{"kind" => "wake"}} end)
-
-    contents =
-      for turn <- [[:operator, :operator], [:operator, :lead], [:lead, :operator], [:lead, :lead]] do
-        voices(turn)
-        name = Enum.map_join(turn, "_", &Atom.to_string/1)
-        deliver("lark", connect, envelope("om_#{name}", thread: "omt_#{name}", at: at))
-
-        assert [{id, "applied"}] =
-                 run(
-                   voice_port: TurningVoice,
-                   provider_call: inside,
-                   router_handoff: colleague_handoff()
-                 )
-
-        assert row(id) == ["applied", "delegate", "operator_wake"]
-        assert_received {:router_handoff, _group, content, _metadata, _source, [assigned: false]}
-        String.replace(content, name, "voice")
-      end
-
-    assert [_one] = Enum.uniq(contents)
   end
 
   test "a target message too long alone is cut and marked, and the wake-up stays within 8,000 bytes",
@@ -2206,7 +2168,7 @@ defmodule SalixIM.GroupTriageTest do
 
       [{id, _}] =
         run(
-          voice_port: LeadVoice,
+          voice_port: OperatorVoice,
           provider_call:
             colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
           router_handoff: colleague_handoff()
@@ -2226,7 +2188,7 @@ defmodule SalixIM.GroupTriageTest do
 
     [{id, "retry"}] =
       run(
-        voice_port: LeadVoice,
+        voice_port: OperatorVoice,
         provider_call: colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
         router_handoff: colleague_handoff()
       )
@@ -2238,7 +2200,7 @@ defmodule SalixIM.GroupTriageTest do
     [{^id, "failed"}] =
       run(
         now: DateTime.add(SystemsClock.utc_now(), 190, :second),
-        voice_port: LeadVoice,
+        voice_port: OperatorVoice,
         provider_call: colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
         router_handoff: colleague_handoff()
       )
@@ -2351,7 +2313,7 @@ defmodule SalixIM.GroupTriageTest do
       {[{op_id, "retry"}], op_retry_log} =
         with_log(fn ->
           run(
-            voice_port: LeadVoice,
+            voice_port: OperatorVoice,
             provider_call:
               colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
             router_handoff: colleague_handoff()
@@ -2379,7 +2341,7 @@ defmodule SalixIM.GroupTriageTest do
       [{^op_id, "applied"}] =
         run(
           now: DateTime.add(SystemsClock.utc_now(), 190, :second),
-          voice_port: LeadVoice,
+          voice_port: OperatorVoice,
           provider_call:
             colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}}),
           router_handoff: colleague_handoff()
@@ -2388,7 +2350,10 @@ defmodule SalixIM.GroupTriageTest do
       assert_received {:router_handoff, _, _, _, _, _}
       refute_received {:router_handoff, _, _, _, _, _}
 
-      assert run(now: DateTime.add(SystemsClock.utc_now(), 320, :second), voice_port: LeadVoice) ==
+      assert run(
+               now: DateTime.add(SystemsClock.utc_now(), 320, :second),
+               voice_port: OperatorVoice
+             ) ==
                []
     end
 
@@ -2402,14 +2367,14 @@ defmodule SalixIM.GroupTriageTest do
       cases = [
         {"triage", nil, {:error, :invalid_model_answer}, :invalid_model_answer,
          "invalid_decision"},
-        {"operator_wake", LeadVoice, {:error, :invalid_model_answer}, :invalid_model_answer,
+        {"operator_wake", OperatorVoice, {:error, :invalid_model_answer}, :invalid_model_answer,
          "invalid_decision"},
         {"triage", nil, {:error, :evaluator_unconfigured}, :evaluator_unconfigured,
          "evaluation_failed"},
-        {"operator_wake", LeadVoice, {:error, :evaluator_unconfigured}, :evaluator_unconfigured,
-         "evaluation_failed"},
+        {"operator_wake", OperatorVoice, {:error, :evaluator_unconfigured},
+         :evaluator_unconfigured, "evaluation_failed"},
         {"triage", nil, {:ok, %{"kind" => "bogus"}}, :invalid_decision, "invalid_decision"},
-        {"operator_wake", LeadVoice, {:ok, %{"kind" => "reply", "text" => "no"}},
+        {"operator_wake", OperatorVoice, {:ok, %{"kind" => "reply", "text" => "no"}},
          :invalid_decision, "invalid_decision"}
       ]
 
@@ -2468,7 +2433,7 @@ defmodule SalixIM.GroupTriageTest do
         with_log(fn ->
           GroupTriage.process_batch(batch,
             evaluator: Evaluator,
-            voice_port: LeadVoice,
+            voice_port: OperatorVoice,
             provider_call:
               colleague_platform(at, {:ok, %{"chat_id" => @chat, "external" => false}})
           )
@@ -2496,7 +2461,7 @@ defmodule SalixIM.GroupTriageTest do
       base_now = SystemsClock.utc_now()
       at = Integer.to_string(DateTime.to_unix(base_now, :millisecond))
 
-      for {mode, voice_port, idx} <- [{"triage", nil, 1}, {"operator_wake", LeadVoice, 2}] do
+      for {mode, voice_port, idx} <- [{"triage", nil, 1}, {"operator_wake", OperatorVoice, 2}] do
         calls = :atomics.new(1, signed: false)
 
         decide(fn _request, _identity ->

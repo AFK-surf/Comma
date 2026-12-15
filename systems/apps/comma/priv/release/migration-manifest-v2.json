@@ -8539,6 +8539,17 @@
       "postconditions": [
         "bridge_for_teams.migration-ledger/20261214150000=applied-and-schema-ready"
       ]
+    },
+    {
+      "id": "comma-20261215120000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261215120000,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261215120000_add_lane_baselines_to_member_source_states.exs",
+      "checksum": "sha256:e326acc028f2920ea62edf3608a75900ee7d51ffb6a3f106ceb0a01bda277fa1",
+      "postconditions": [
+        "postgres.column/comma_member_source_states.lane_baselines=present-not-null"
+      ]
     }
   ],
   "orderingConstraints": [

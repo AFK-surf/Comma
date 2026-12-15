@@ -121,11 +121,6 @@
   );
 }
 
-.comma-chat-suggestion[data-pressed] {
-  scale: var(--motion-scale-tactile-pressed);
-  transition-duration: var(--motion-duration-feedback-in);
-}
-
 .comma-chat-suggestion[data-focus-visible] {
   outline: none;
   box-shadow: var(--shadow-focus-gray);

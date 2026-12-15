@@ -18,6 +18,7 @@ final class CommaComputerUseSocketServer {
     private var ownershipTimer: DispatchSourceTimer?
     private let ownershipInterval: DispatchTimeInterval
 
+    var freshPermission: (PermissionPane) -> Bool? = PermissionStatusProbe.fresh
     var onRequest: (@MainActor (CommaComputerUseRequest) async -> CommaComputerUseResponse)?
     /// Synchronous handler invoked directly on the socket queue for `user-hold`
     /// control messages so remote takeover can abort in-flight `@MainActor`
@@ -303,10 +304,14 @@ final class CommaComputerUseSocketServer {
             }
         }
 
-        sendStreamMessage(.final(resultStateQueue.sync { response }), to: clientSocket)
-        if request.isShutdownControl {
+        var reply = resultStateQueue.sync { response }
+        // Probe off the main thread. Release the path before the station sees the restart.
+        if reply.deniedPermission == .screenRecording, freshPermission(.screenRecording) == true {
             beginProcessShutdown(excluding: clientSocket)
+            reply.error = "Screen Recording granted. Computer Use will restart. Call get_app_state to check the current state."
         }
+        reply.deniedPermission = nil
+        sendStreamMessage(.final(reply), to: clientSocket)
     }
 
     private func sendStreamMessage(_ message: CommaComputerUseStreamMessage, to clientSocket: Int32) {
@@ -508,6 +513,7 @@ struct CommaComputerUsePermissionInfo: Codable {
 }
 
 struct CommaComputerUseResponse: Codable {
+    var deniedPermission: PermissionPane?
     var ok: Bool
     var error: String?
     var interrupted: Bool?
@@ -579,24 +585,40 @@ struct CommaComputerUseResponse: Codable {
     }
 
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    private static let jpegSignature: [UInt8] = [0xFF, 0xD8, 0xFF]
 
     private static func hasPNGSignature(_ data: Data) -> Bool {
         data.count >= pngSignature.count && data.prefix(pngSignature.count).elementsEqual(pngSignature)
     }
 
-    private static func readValidatedSnapshotScreenshot(at path: String) -> Data? {
+    private static func hasJPEGSignature(_ data: Data) -> Bool {
+        data.count >= jpegSignature.count && data.prefix(jpegSignature.count).elementsEqual(jpegSignature)
+    }
+
+    private static func readValidatedSnapshotScreenshot(at path: String) -> (data: Data, contentType: String)? {
         guard ComputerUseSnapshotStore.isAllowedScreenshotPath(path),
-              let data = FileManager.default.contents(atPath: path),
-              hasPNGSignature(data)
+              let data = FileManager.default.contents(atPath: path)
         else {
             return nil
         }
-        return data
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        if ext == "png", hasPNGSignature(data) {
+            return (data, "image/png")
+        }
+        if (ext == "jpg" || ext == "jpeg"), hasJPEGSignature(data) {
+            return (data, "image/jpeg")
+        }
+        return nil
     }
 
     /// Converts a structured `DaemonResponse` into a socket response without
     /// scraping untrusted `Screenshot:` lines from accessibility text.
     static func fromDaemonResponse(_ response: DaemonResponse) -> CommaComputerUseResponse {
+        guard response.ok else {
+            var failure = Self.failure(response.error ?? response.text ?? "computer_use failed")
+            failure.deniedPermission = response.deniedPermission
+            return failure
+        }
         guard let text = response.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .success()
         }
@@ -604,7 +626,7 @@ struct CommaComputerUseResponse: Codable {
             return image
         }
         if let path = response.screenshotPath,
-           let imageData = readValidatedSnapshotScreenshot(at: path)
+           let screenshot = readValidatedSnapshotScreenshot(at: path)
         {
             let screenshotLine = "Screenshot: \(path)"
             let kept = text
@@ -613,8 +635,8 @@ struct CommaComputerUseResponse: Codable {
             return CommaComputerUseResponse(
                 ok: true,
                 text: kept.joined(separator: "\n"),
-                imageData: imageData,
-                imageContentType: "image/png",
+                imageData: screenshot.data,
+                imageContentType: screenshot.contentType,
                 imageWidth: response.screenshotWidth,
                 imageHeight: response.screenshotHeight
             )
@@ -636,7 +658,7 @@ struct CommaComputerUseResponse: Codable {
     }
 
     /// Legacy text-only fallback retained for direct callers; strictly enforces
-    /// snapshot directory containment and PNG signature verification.
+    /// snapshot directory containment and PNG/JPEG signature verification.
     static func backgroundStateResponse(from text: String) -> CommaComputerUseResponse? {
         guard text.hasPrefix("Computer Use state (") else { return nil }
         var path: String?
@@ -657,14 +679,14 @@ struct CommaComputerUseResponse: Codable {
             }
             kept.append(line)
         }
-        guard let path, let imageData = readValidatedSnapshotScreenshot(at: path) else {
+        guard let path, let screenshot = readValidatedSnapshotScreenshot(at: path) else {
             return nil
         }
         return CommaComputerUseResponse(
             ok: true,
             text: kept.joined(separator: "\n"),
-            imageData: imageData,
-            imageContentType: "image/png",
+            imageData: screenshot.data,
+            imageContentType: screenshot.contentType,
             imageWidth: width,
             imageHeight: height
         )

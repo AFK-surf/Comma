@@ -95,8 +95,10 @@ test "router onboarding: the computer's opening; the week's scan shimmer, then r
   debug_assert(shows(t, msg("router_onboarding_computer", args=[("device", "Lin-Mac")])) && shows(t, msg("router_onboarding_computer_pick")), "the computer's two lines")
   // (a platform connected: the week's scan started; while it refreshes, the shimmer with the platforms' marks. The
   // shimmer's row comes and goes at once and the rows change in place, as RouterOnboardingThread.tsx's do: the centred
-  // column moves by them in one frame)
+  // column moves by them in one frame; the two bubbles' words, changed in place, hug their widest lines (Invar
+  // `1798431`): their widths step across with them in that frame too)
   ui::sizes_steady_known([("", 4)])
+  ui::sizes_across_known([("", 2)])
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "ws_1", state: "refreshing" }))
   t.run_shown(600.0)
   debug_assert(t.query(view::Role::Status, label=msg("router_onboarding_weekly_scanning")) is Some(_), "the scan's shimmer")

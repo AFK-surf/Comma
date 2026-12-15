@@ -213,3 +213,13 @@ test "resize settle & paused surface: quiet period, host settled, pointer down, 
   let (back2, sel2) = back.show()
   debug_assert(back2 == surface_seen && sel2 == None, "double show returns None")
 }
+
+test "B6 Settings chord while editing keeps text and sequences private" {
+  for platform in [Platform::MacOS, Platform::Linux, Platform::Windows] {
+    let mods = if platform == Platform::MacOS { "cmd" } else { "ctrl" }
+    debug_assert(key_step(keys_idle, key("Comma", mods~), 0.0, platform, typing=true).0 == Some(Shortcut::GoSettings), "settings while typing")
+    for code in ["Comma", "KeyG", "KeyD"] {
+      debug_assert(key_step(keys_idle, key(code), 0.0, platform, typing=true) == (None, keys_idle), "editing starts no sequence")
+    }
+  }
+}

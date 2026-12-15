@@ -109,6 +109,9 @@ struct FollowLink {
   mut computer_asked : String
   mut computer_seen : comma_app_state::NewTaskComputerRuns
   mut devices_of_seen : Array[(String, String)]
+  // The workspace whose computer was warmed for the window ("" none yet), and the one whose stations the warming holds.
+  mut warm_ws : String
+  mut warm_held : String
   // The account's stations, each reached or not (None while its machines are read), and whether the devices are known,
   // as last told the window.
   mut reached_seen : (Option[Array[(String, Bool)]], Bool)
@@ -169,6 +172,8 @@ fn FollowLink::new() -> FollowLink {
     computer_asked: "",
     computer_seen: comma_app_state::new_task_computer_none,
     devices_of_seen: [],
+    warm_ws: "",
+    warm_held: "",
     reached_seen: (None, false),
     places_ver: -1,
     places_rev: signals::signal(0),
@@ -219,6 +224,7 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.computer_asked = ""
   self.computer_seen = comma_app_state::new_task_computer_none
   self.devices_of_seen = []
+  self.warm_ws = ""
   self.reached_seen = (None, false)
   self.places_ver = -1
   self.places_rev.set(self.places_rev.untracked() + 1)
@@ -554,19 +560,21 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
   // mesh knows at once that it reaches none (`known` where the workspace has no local computers))
   let machines = core.task_machines()
   let mesh = core.station_mesh()
+  let preview = self.warm_new_task_computer(machines, mesh)
   let devices : Array[(String, String)] = []
   let roster : Array[(String, Bool)] = []
   for s in machines.stations {
-    if s.device_id != "" {
+    if machines.live && s.device_id != "" {
       devices.push((s.id, s.device_id))
     }
-    roster.push((s.id, s.online && mesh))
+    roster.push((s.id, s.online && mesh && machines.verified))
   }
   if devices != f.devices_of_seen {
     f.devices_of_seen = devices
     self.model_do(comma_app_state::AppAction::NewTaskComputerDevices(devices))
   }
-  let known = (if machines.known { Some(roster) } else if !mesh { Some([]) } else { None }, core.task_devices().known)
+  // (only on stations read from the server: a place is never settled on the list kept from before, which may be stale)
+  let known = (if machines.live { Some(roster) } else if !mesh { Some([]) } else { None }, core.task_devices().known)
   if known != f.reached_seen {
     f.reached_seen = known
     self.model_do(comma_app_state::AppAction::NewTaskPlacesKnown(known.0, known.1))
@@ -578,6 +586,7 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
     steps = steps + 1
     let station = match signals::untracked(fn() { self.model.new_task_place_now() }) {
       comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
+      comma_app_state::NewTaskPlaceNow::PlaceWaiting if f.new_task_open => preview
       _ => ""
     }
     // (a Team Workspace's computer runs its Task in the cloud: its station's runs are not asked, #7034)
@@ -590,7 +599,13 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
       f.computer_asked = station
       (self.ports.dispatch)(comma_core::CoreCmd::ReadStationProfiles("", station))
     }
-    let runs = computer_runs(station, core.station_profiles_here(station))
+    let read = computer_runs(station, core.station_profiles_here(station))
+    // A mesh reply may beat the HTTP roster. Only a live online station can accept the draft.
+    let runs = if roster.contains((station, true)) || (machines.live && (read.failed != "" || read.runs.length() == 0)) {
+      read
+    } else {
+      comma_app_state::NewTaskComputerRuns::{ ..read, loading: true }
+    }
     if runs != f.computer_seen {
       f.computer_seen = runs
       self.model_do(comma_app_state::AppAction::NewTaskComputerRunsLoaded(runs))
@@ -598,12 +613,90 @@ fn Bridge::new_task_places_from_core(self : Bridge) -> Unit {
         comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(s)) => s
         _ => ""
       }
-      if after != station {
+      if after != "" && after != station {
         continue
       }
     }
     return
   }
+}
+
+// Warm one online station in parallel with the machines read when a roster was restored.
+// Its id is only a display hint until the live roster settles the place.
+fn Bridge::warm_new_task_computer(self : Bridge, machines : comma_core::TaskMachinesView, mesh : Bool) -> String {
+  let f = self.follow
+  let core = self.ports.core
+  let send = self.ports.dispatch
+  let ws = core.current_workspace().unwrap_or("")
+  let wanted = ws != "" && mesh && core.workspace_local_computers(ws) && !comma_workspace::is_team(core.workspace_kind(ws))
+  if f.warm_held != "" && (f.warm_held != ws || !wanted) {
+    send(comma_core::CoreCmd::HoldStations(f.warm_held, "new_task_warm", false))
+    f.warm_held = ""
+  }
+  if !wanted {
+    return ""
+  }
+  let start = f.warm_ws != ws && !f.new_task_open
+  if start {
+    f.warm_ws = ws
+    f.warm_held = ws
+    send(comma_core::CoreCmd::HoldStations(ws, "new_task_warm", true))
+    send(comma_core::CoreCmd::ReadTaskMachines)
+  }
+  let done = f.warm_held != "" && machines.settled
+  if !start && !done && (!f.new_task_open || machines.live) {
+    return ""
+  }
+  let station = new_task_station(core, machines)
+  if station != "" && (start || done) {
+    // A restored preview is loading too. The core coalesces an actual request already in flight.
+    let needs_read = match core.station_profiles_here(station) { Some(v) => v.loading; None => true }
+    if (start && !machines.live) || (done && needs_read) {
+      send(comma_core::CoreCmd::ReadStationProfiles("", station))
+    }
+  }
+  if done {
+    send(comma_core::CoreCmd::HoldStations(f.warm_held, "new_task_warm", false))
+    f.warm_held = ""
+  }
+  if machines.live { "" } else { station }
+}
+
+fn new_task_station(core : comma_core::Core, machines : comma_core::TaskMachinesView) -> String {
+  if !machines.known || (machines.live && !machines.verified) {
+    return ""
+  }
+  let kept = match core.new_task_choice("") {
+    None => ""
+    Some((place, _)) => {
+      if !place.starts_with("station:") {
+        return ""
+      }
+      place.slice(8, place.length())
+    }
+  }
+  let mut first = ""
+  for s in machines.stations {
+    if s.online {
+      if s.id == kept {
+        return kept
+      }
+      if first == "" {
+        first = s.id
+      }
+    }
+  }
+  first
+}
+
+// The account or the workspace changes: the warming's hold let go at once (the core holds again, for the next
+// account, what is still held), and what the follow-ups saw forgotten.
+fn Bridge::forget_follow(self : Bridge) -> Unit {
+  if self.follow.warm_held != "" {
+    (self.ports.dispatch)(comma_core::CoreCmd::HoldStations(self.follow.warm_held, "new_task_warm", false))
+    self.follow.warm_held = ""
+  }
+  self.follow.forget()
 }
 
 // A station's profiles as the window's runs (`runsOf`): each profile that runs something, with each model it offers,
@@ -827,6 +920,7 @@ fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -
     f.repos_asked = false
     f.branches_asked = ""
     f.default_pending = true
+    self.again = true
   }
   let draft_key = match draft { Some(d) => d.key; None => "" }
   if !open || draft_key != f.new_task_draft_key {

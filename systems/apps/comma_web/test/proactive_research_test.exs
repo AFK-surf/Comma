@@ -1433,6 +1433,7 @@ defmodule CommaWeb.ProactiveResearchTest do
       :crypto.hash(:sha256, ["ca-gmail", 0, handled_url]) |> Base.url_encode64(padding: false)
 
     profile = %Comma.Data.RecommendationProfile{
+      user_id: "usr-kai",
       dismissed_items: %{
         dismissed_key => now_ms - hour_ms,
         handled_key => %{"at" => now_ms - 30 * 60 * 1000, "reason" => "handled"}
@@ -1528,6 +1529,7 @@ defmodule CommaWeb.ProactiveResearchTest do
 
     mail_interactions = %{
       "k1" => %{
+        "owner_id" => "usr-kai",
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
@@ -1540,6 +1542,7 @@ defmodule CommaWeb.ProactiveResearchTest do
         "changed_at" => now_ms - 60 * hour_ms
       },
       "k2" => %{
+        "owner_id" => "usr-kai",
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
@@ -1552,6 +1555,7 @@ defmodule CommaWeb.ProactiveResearchTest do
         "changed_at" => now_ms - 55 * hour_ms
       },
       "k2b" => %{
+        "owner_id" => "usr-kai",
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
@@ -1565,6 +1569,7 @@ defmodule CommaWeb.ProactiveResearchTest do
       },
       # Isolated single ignored mention must NOT appear in feedbackSignals.
       "k3" => %{
+        "owner_id" => "usr-kai",
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
@@ -1578,6 +1583,7 @@ defmodule CommaWeb.ProactiveResearchTest do
       },
       # Closed proactive question card attributed via home_message_id.
       "k4" => %{
+        "owner_id" => "usr-kai",
         "automatic" => true,
         "account_id" => "ca-slack",
         "state" => "active",
@@ -1592,6 +1598,7 @@ defmodule CommaWeb.ProactiveResearchTest do
       },
       # Agent tasks and OTP codes are excluded.
       "k5" => %{
+        "owner_id" => "usr-kai",
         "automatic" => true,
         "account_id" => "task",
         "state" => "active",
@@ -1602,14 +1609,37 @@ defmodule CommaWeb.ProactiveResearchTest do
     }
 
     home_messages = [
-      %{"id" => "msg_agent_4", "kind" => "message", "actor_type" => "agent", "content" => []},
       %{
-        "id" => "msg_user_4",
+        "message_id" => "msg_agent_4",
+        "kind" => "message",
+        "actor_type" => "agent",
+        "content" => [
+          %{
+            "type" => "question",
+            "prompt" => "Join lunch?",
+            "skip_behavior" => "dismiss",
+            "choices" => [
+              %{"id" => "action_1", "label" => "Reply"},
+              %{"id" => "dismiss", "label" => "Dismiss", "action" => "close"}
+            ]
+          }
+        ]
+      },
+      %{
+        "message_id" => "msg_user_4",
         "kind" => "message",
         "actor_type" => "user",
+        "user_id" => "usr-kai",
+        "owner_comma_interaction_v1" => true,
         "reply_to_message_id" => "msg_agent_4",
         "metadata" => %{"message_type" => "text"},
-        "content" => [%{"type" => "question_answer", "action" => "close"}]
+        "content" => [
+          %{
+            "type" => "question_answer",
+            "question_message_id" => "msg_agent_4",
+            "choice_ids" => ["dismiss"]
+          }
+        ]
       }
     ]
 
@@ -2196,5 +2226,867 @@ defmodule CommaWeb.ProactiveResearchTest do
       )
 
     assert Enum.any?(matches, &(&1["source"] == "memory" and &1["excerpt"] =~ "Live2D"))
+  end
+
+  test "ProactiveResearch normalizes slack_search queries and enforces trust/source limits" do
+    long_query = String.duplicate("a", 180)
+
+    normalized =
+      ProactiveResearch.normalize_queries([
+        %{"source" => "slack_search", "query" => "  in:#comma-app-alerts\tDeepSeek\n余额不足  "},
+        %{"source" => "slack_search", "query" => "  \x00\x07\n  "},
+        %{"source" => "slack_search", "query" => long_query}
+      ])
+
+    assert normalized == [
+             %{"source" => "slack_search", "query" => "in:#comma-app-alerts DeepSeek 余额不足"},
+             %{"source" => "slack_search", "query" => String.duplicate("a", 140)}
+           ]
+
+    # Untrusted items only receive memory/pool and must drop slack_search.
+    assert [] ==
+             ProactiveResearch.normalize_queries(
+               [%{"source" => "slack_search", "query" => "DeepSeek"}],
+               allowed_sources: ~w(memory pool)
+             )
+
+    trusted_enum =
+      CommaWeb.RecommendationRenderer.attention_schema(allow_investigate: true)
+      |> get_in(["properties", "queries", "items", "properties", "source", "enum"])
+
+    assert "slack_search" in trusted_enum
+
+    untrusted_enum =
+      CommaWeb.RecommendationRenderer.attention_schema(
+        allow_investigate: true,
+        allowed_research_sources: ~w(memory pool)
+      )
+      |> get_in(["properties", "queries", "items", "properties", "source", "enum"])
+
+    refute "slack_search" in untrusted_enum
+  end
+
+  test "ProactiveResearch from_replay slack_search extracts attachments, neighbor replies, filters exclude_url, and hides raw Slack IDs" do
+    candidate_url =
+      "https://afk-ai.slack.com/archives/C0BJ1699HSN/p1797210300000100?thread_ts=1797210300.000100"
+
+    kase = %{
+      "slack_search" => [
+        %{
+          "match" => ["deepseek", "余额"],
+          "matches" => [
+            # Exact candidate message (same channel + ts without query params) must be excluded.
+            %{
+              "text" => "Duplicate candidate message",
+              "ts" => "1797210300.000100",
+              "username" => "cue_alerts",
+              "permalink" => "https://afk-ai.slack.com/archives/C0BJ1699HSN/p1797210300000100",
+              "channel" => %{"id" => "C0BJ1699HSN", "name" => "comma-app-alerts"}
+            },
+            # Bot alert with empty text and payload inside attachments.
+            %{
+              "text" => "",
+              "ts" => "1797210360.000200",
+              "username" => "Google Cloud Monitoring",
+              "permalink" => "https://afk-ai.slack.com/archives/C0BJ1699HSN/p1797210360000200",
+              "channel" => %{"id" => "C0BJ1699HSN", "name" => "comma-app-alerts"},
+              "attachments" => [
+                %{
+                  "title" => "Alert open: [P2][PROD] 平台模型账户余额不足",
+                  "text" => "DeepSeek balance dropped to 994.8 CNY (< 1000 CNY)"
+                }
+              ]
+            },
+            # Human message whose short follow-up ("充了") lives in Slack's `next` neighbor.
+            %{
+              "text" => "DeepSeek 更新了，我们这个能充上钱用用吗？",
+              "ts" => "1797221940.000300",
+              "username" => "zuozijian",
+              "permalink" => "https://afk-ai.slack.com/archives/C0WATER/p1797221940000300",
+              "channel" => %{"id" => "C0WATER", "name" => "watercooler"},
+              "next" => %{
+                "username" => "heyang",
+                "text" => "充了",
+                "ts" => "1797222420.000400"
+              }
+            },
+            # DM with raw user ID as channel name and raw user ID as username must never leak IDs.
+            %{
+              "text" => "Checked DeepSeek key in <#C0BJ1699HSN|comma-app-alerts>",
+              "ts" => "1797222500.000500",
+              "user" => "U09LYKJ382U",
+              "username" => "U09LYKJ382U",
+              "permalink" => "https://afk-ai.slack.com/archives/D09DM1234/p1797222500000500",
+              "channel" => %{"id" => "D09DM1234", "name" => "U09LYKJ382U", "is_im" => true}
+            }
+          ]
+        }
+      ],
+      "slack" => %{
+        "search" => [
+          %{
+            "query" => "in:#comma-app-alerts",
+            "matches" => [
+              %{
+                "text" => "",
+                "ts" => "1797210000.000100",
+                "username" => "cue_alerts",
+                "permalink" => "https://afk-ai.slack.com/archives/C0BJ1699HSN/p1797210000000100",
+                "channel" => %{"id" => "C0BJ1699HSN", "name" => "comma-app-alerts"},
+                "blocks" => [
+                  %{"type" => "header", "text" => %{"text" => "Alert open: Redis latency"}}
+                ]
+              },
+              %{
+                "text" => "",
+                "ts" => "1797230000.000200",
+                "username" => "cue_alerts",
+                "permalink" => "https://afk-ai.slack.com/archives/C0BJ1699HSN/p1797230000000200",
+                "channel" => %{"id" => "C0BJ1699HSN", "name" => "comma-app-alerts"},
+                "attachments" => [
+                  %{"fallback" => "Alert closed: Redis latency recovered"}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+    env = ProactiveResearch.from_replay(kase, candidate_url)
+
+    [%{"source" => "slack_search", "matches" => matches}] =
+      ProactiveResearch.run([%{"source" => "slack_search", "query" => "DeepSeek 余额"}], env)
+
+    assert length(matches) == 3
+
+    refute Enum.any?(
+             matches,
+             &(&1["url"] == "https://afk-ai.slack.com/archives/C0BJ1699HSN/p1797210300000100")
+           )
+
+    [dm_match, chat_match, alert_match] = matches
+
+    assert alert_match["channel"] == "#comma-app-alerts"
+    assert alert_match["author"] == "Google Cloud Monitoring"
+    assert alert_match["text"] =~ "Alert open: [P2][PROD] 平台模型账户余额不足"
+    assert alert_match["text"] =~ "994.8 CNY"
+    assert alert_match["at"] =~ ~r/^\d{4}-\d{2}-\d{2}T/
+
+    assert chat_match["channel"] == "#watercooler"
+    assert chat_match["author"] == "zuozijian"
+    assert chat_match["context"] == ["[next] heyang: 充了"]
+
+    assert dm_match["channel"] == "DM"
+    refute Map.has_key?(dm_match, "author")
+    assert dm_match["text"] == "Checked DeepSeek key in #comma-app-alerts"
+
+    # Fallback corpus search supports channel-only `in:#channel` sorted newest-first.
+    [%{"source" => "slack_search", "matches" => channel_matches}] =
+      ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "in:#comma-app-alerts"}],
+        env
+      )
+
+    assert [newest, older] = channel_matches
+    assert newest["text"] =~ "Alert closed: Redis latency recovered"
+    assert older["text"] =~ "Alert open: Redis latency"
+  end
+
+  test "ProactiveResearch slack_search neutralizes cold-cache and bare raw IDs, excludes candidate matches/neighbors by channel+ts, and allowlists only verified Slack permalinks" do
+    candidate_url =
+      "https://afk-ai.slack.com/archives/C0ALERTS1/p1797210300000100?thread_ts=1797210300.000100"
+
+    kase = %{
+      "slack_search" => [
+        %{
+          "match" => ["deepseek"],
+          "matches" => [
+            # Candidate without permalink, matched solely via {channel.id, ts}: must be excluded.
+            %{
+              "text" => "Candidate without permalink",
+              "ts" => "1797210300.000100",
+              "username" => "cue_alerts",
+              "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"}
+            },
+            # Non-Slack spoofed permalink + raw IDs everywhere (including letter-2nd-char ID and
+            # embedded ID in author) + uppercase alert words preserved + candidate echoed in `previous`.
+            %{
+              "text" =>
+                "CRITICAL DOWNTIME: Ping <@U09COLDUSER>, UAB12CD34EF, <@U09RAWLBL|U09RAWLBL> in <#C0UNLABELED>, <#C0RAWLBL|C0RAWLBL>, #C0BARECHAN, D09BAREDM1, see <https://afk-ai.slack.com/archives/C0ALERTS1/p1797210400000200|alert>",
+              "ts" => "1797210400.000200",
+              "username" => "Ops (U09AUTHORID)",
+              "permalink" => "https://evil.example/archives/C0ALERTS1/p1797210400000200",
+              "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"},
+              "previous" => %{
+                "ts" => "1797210300.000100",
+                "username" => "cue_alerts",
+                "text" => "Candidate echoed as previous neighbor must be excluded"
+              },
+              "next" => %{
+                "ts" => "1797210450.000300",
+                "username" => "Oncall (U09NEIGHBOR)",
+                "text" => "cc <@U09NEIGHBOR> in <#C0OTHERCH>"
+              }
+            },
+            # Userinfo spoofed Slack URL must NOT be promoted to structured `url`.
+            %{
+              "text" => "DeepSeek follow-up with userinfo url",
+              "ts" => "1797210500.000400",
+              "username" => "ops",
+              "permalink" =>
+                "https://user:pass@afk-ai.slack.com/archives/C0ALERTS1/p1797210500000400",
+              "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"}
+            }
+          ]
+        }
+      ]
+    }
+
+    env = ProactiveResearch.from_replay(kase, candidate_url)
+
+    [%{"source" => "slack_search", "query" => displayed_query, "matches" => _}] =
+      ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "in:#C0ALERTS1 DeepSeek"}],
+        env
+      )
+
+    refute displayed_query =~ "C0ALERTS1"
+    assert displayed_query == "in:#channel DeepSeek"
+
+    [%{"source" => "slack_search", "matches" => matches}] =
+      ProactiveResearch.run([%{"source" => "slack_search", "query" => "DeepSeek"}], env)
+
+    assert [userinfo_match, sanitized_match] = matches
+
+    refute Map.has_key?(userinfo_match, "url")
+    refute Map.has_key?(sanitized_match, "url")
+    assert sanitized_match["author"] == "Ops (@teammate)"
+
+    # No raw Slack IDs leak outside the preserved Slack permalink URL, while uppercase words stay intact.
+    text = sanitized_match["text"]
+    assert text =~ "CRITICAL DOWNTIME"
+    assert text =~ "https://afk-ai.slack.com/archives/C0ALERTS1/p1797210400000200"
+
+    for leaked <-
+          ~w(U09COLDUSER UAB12CD34EF U09RAWLBL C0UNLABELED C0RAWLBL C0BARECHAN D09BAREDM1 U09NEIGHBOR C0OTHERCH U09AUTHORID) do
+      refute text =~ leaked
+      refute (sanitized_match["author"] || "") =~ leaked
+      refute Enum.any?(sanitized_match["context"] || [], &(&1 =~ leaked))
+    end
+
+    # Candidate echoed in `previous` neighbor (without channel/permalink) was excluded.
+    assert sanitized_match["context"] == ["[next] Oncall (@teammate): cc @teammate in #channel"]
+
+    # Non-Slack spoofed permalink is never allowlisted by ProactiveCheck.decide.
+    gmail_candidate = %{
+      "id" => "g1",
+      "toolkit" => "gmail",
+      "relationship" => "mentioned_you",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/alert1",
+      "title" => "[ALERT - Error] DeepSeek balance low",
+      "excerpt" => "DeepSeek balance 994.8 CNY",
+      "facts" => %{},
+      "arrivedAt" => ~U[2026-12-15 02:47:00Z]
+    }
+
+    {:ok, {:handoff, _item, msg}} =
+      CommaWeb.ProactiveCheck.decide(
+        %{
+          "id" => "g1",
+          "repeats" => false,
+          "code" => false,
+          "role" => "act",
+          "link" => "account",
+          "cost" => "DeepSeek API outage if exhausted",
+          "due" => nil,
+          "reversible" => false,
+          "decision" => "interrupt",
+          "quietReason" => nil,
+          "reason" => "Alert still open.",
+          "message" =>
+            "DeepSeek alert is still active [bad](https://evil.example/archives/C0ALERTS1/p1797210400000200). Want me to check?"
+        },
+        gmail_candidate,
+        ~U[2026-12-15 02:47:00Z],
+        [],
+        research: [%{"source" => "slack_search", "query" => "DeepSeek", "matches" => matches}]
+      )
+
+    refute msg =~ "evil.example"
+  end
+
+  test "ProactiveResearch from_replay enforces now cutoff, honors explicit empty recordings, handles punctuation in in:#channel, sorts keyword hits newest-first, merges blocks with text, and survives malformed payloads" do
+    now = ~U[2026-12-15 03:05:00Z]
+    now_s = DateTime.to_unix(now, :second)
+
+    # Non-map `slack` section must never crash from_replay.
+    env_bad = ProactiveResearch.from_replay(%{"slack" => "corrupt"}, nil, now: now)
+
+    assert [%{"source" => "slack_search", "matches" => []}] =
+             ProactiveResearch.run(
+               [%{"source" => "slack_search", "query" => "DeepSeek"}],
+               env_bad
+             )
+
+    kase = %{
+      "now" => DateTime.to_iso8601(now),
+      "slack_search" => [
+        %{
+          "match" => ["explicit_empty_probe"],
+          "matches" => []
+        },
+        %{
+          "match" => ["channel_filtered_recorded"],
+          "matches" => [
+            %{
+              "text" => "Recorded hit in watercooler",
+              "ts" => "#{now_s - 60}.000100",
+              "username" => "alice",
+              "permalink" => "https://afk-ai.slack.com/archives/C0WATER1/p#{now_s - 60}000100",
+              "channel" => %{"id" => "C0WATER1", "name" => "watercooler"}
+            },
+            %{
+              "text" => "Recorded hit in alerts",
+              "ts" => "#{now_s - 30}.000200",
+              "username" => "cue_alerts",
+              "permalink" => "https://afk-ai.slack.com/archives/C0ALERTS1/p#{now_s - 30}000200",
+              "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"}
+            }
+          ]
+        }
+      ],
+      "slack" => %{
+        "search" => [
+          %{
+            "query" => "in:#comma-app-alerts",
+            "matches" => [
+              # Future message (+120s after now) MUST be excluded by scenario `now`.
+              %{
+                "text" => "Future Alert closed for DeepSeek",
+                "ts" => "#{now_s + 120}.000100",
+                "username" => "cue_alerts",
+                "permalink" =>
+                  "https://afk-ai.slack.com/archives/C0ALERTS1/p#{now_s + 120}000100",
+                "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"}
+              },
+              # Older match with higher keyword repetition ("DeepSeek DeepSeek DeepSeek").
+              %{
+                "text" => "DeepSeek DeepSeek DeepSeek older notice",
+                "ts" => "#{now_s - 300}.000100",
+                "username" => "cue_alerts",
+                "permalink" =>
+                  "https://afk-ai.slack.com/archives/C0ALERTS1/p#{now_s - 300}000100",
+                "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"}
+              },
+              # Newer match with generic text + recovery details inside blocks + future `next` neighbor.
+              %{
+                "text" => "DeepSeek notification",
+                "ts" => "#{now_s - 60}.000200",
+                "username" => "cue_alerts",
+                "permalink" => "https://afk-ai.slack.com/archives/C0ALERTS1/p#{now_s - 60}000200",
+                "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"},
+                "blocks" => [
+                  %{
+                    "type" => "section",
+                    "text" => %{"text" => "Alert closed: DeepSeek recovered"}
+                  },
+                  %{"type" => "section", "text" => 12345}
+                ],
+                "next" => %{
+                  "ts" => "#{now_s + 90}.000300",
+                  "username" => "future_user",
+                  "text" => "Future neighbor must not leak"
+                }
+              },
+              # Malformed channel + out-of-range ts must degrade gracefully without dropping healthy peers.
+              %{
+                "text" => "DeepSeek malformed peer",
+                "ts" => "999999999999999999",
+                "channel" => "not-a-map",
+                "blocks" => "not-a-list"
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+    env = ProactiveResearch.from_replay(kase, nil, now: now)
+
+    # Explicit empty recording returns [] instead of falling back to corpus.
+    [%{"source" => "slack_search", "matches" => []}] =
+      ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "explicit_empty_probe DeepSeek"}],
+        env
+      )
+
+    # Recorded trigger hit respects `in:#channel` filter.
+    [%{"source" => "slack_search", "matches" => [recorded_alert]}] =
+      ProactiveResearch.run(
+        [
+          %{
+            "source" => "slack_search",
+            "query" => "in:#comma-app-alerts channel_filtered_recorded"
+          }
+        ],
+        env
+      )
+
+    assert recorded_alert["channel"] == "#comma-app-alerts"
+    assert recorded_alert["text"] == "Recorded hit in alerts"
+
+    # Trailing punctuation after `in:#channel,` is stripped, future matches/neighbors are cut off,
+    # keyword hits sort newest-first (ts desc), and `blocks` merge alongside non-empty `text`.
+    [%{"source" => "slack_search", "matches" => [newer, older]}] =
+      ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "in:#comma-app-alerts, DeepSeek"}],
+        env
+      )
+
+    assert newer["text"] =~ "DeepSeek notification"
+    assert newer["text"] =~ "Alert closed: DeepSeek recovered"
+    refute Map.has_key?(newer, "context")
+    assert older["text"] =~ "older notice"
+    refute Enum.any?([newer, older], &(&1["text"] =~ "Future Alert closed"))
+
+    # Short/numeric/CJK keywords (`429`, `DB`, `充了`) must NOT silently degrade to channel browsing,
+    # ISO `ts` and `at`-only items follow `now` cutoff + timestamp sorting, and explicit `now: %Date{}`
+    # preserves episode freshness precedence over `kase["now"]`.
+    iso_kase = %{
+      "now" => "2026-12-15T03:05:00Z",
+      "memory" => [
+        %{"path" => "/memory/episodes/2026-11-25.md", "text" => "Episode from Nov 25"}
+      ],
+      "slack" => %{
+        "search" => [
+          %{
+            "query" => "in:#ops",
+            "matches" => [
+              %{
+                "text" => "Future ISO ts must be excluded",
+                "ts" => "2026-12-15T03:10:00Z",
+                "username" => "ops",
+                "channel" => %{"id" => "C0OPS1111", "name" => "ops"}
+              },
+              %{
+                "text" => "HTTP 429 rate limit spike on gateway",
+                "at" => "2026-12-15T03:04:00Z",
+                "username" => "ops",
+                "channel" => %{"id" => "C0OPS1111", "name" => "ops"}
+              },
+              %{
+                "text" => "Unrelated lunch chatter",
+                "at" => "2026-12-15T03:04:30Z",
+                "username" => "alice",
+                "channel" => %{"id" => "C0OPS1111", "name" => "ops"}
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+    env_iso = ProactiveResearch.from_replay(iso_kase, nil, now: ~D[2026-11-26])
+
+    # Explicit `%Date{}` kept the Nov 25 episode fresh even though `kase["now"]` is Dec 15.
+    [%{"source" => "memory", "matches" => [%{"path" => "/memory/episodes/2026-11-25.md"}]}] =
+      ProactiveResearch.run([%{"source" => "memory", "query" => "Nov 25"}], env_iso)
+
+    # `in:#ops 429` matches ONLY the 429 message (never unrelated newer lunch chatter);
+    # `in:#ops 503` returns empty (never falls back to channel browsing).
+    [%{"source" => "slack_search", "matches" => [only_429]}] =
+      ProactiveResearch.run([%{"source" => "slack_search", "query" => "in:#ops 429"}], env_iso)
+
+    assert only_429["text"] =~ "HTTP 429"
+
+    [%{"source" => "slack_search", "matches" => []}] =
+      ProactiveResearch.run([%{"source" => "slack_search", "query" => "in:#ops 503"}], env_iso)
+
+    # Channel-only browse excludes future ISO ts and sorts `at`-only items newest-first.
+    [%{"source" => "slack_search", "matches" => [newest_at, older_at]}] =
+      ProactiveResearch.run([%{"source" => "slack_search", "query" => "in:#ops"}], env_iso)
+
+    assert newest_at["text"] =~ "Unrelated lunch chatter"
+    assert older_at["text"] =~ "HTTP 429"
+  end
+
+  test "paired multi-round replay delivers Slack research to forced terminal round, routes interrupt vs resolved, and forwards untrusted schema bounds" do
+    now = ~U[2026-12-15 03:05:00Z]
+    now_s = DateTime.to_unix(now, :second)
+
+    alert_mail = %{
+      "id" => "msg-alert-1",
+      "conversationId" => "c-msg-alert-1",
+      "subject" => "[ALERT - Error] [P2][PROD] 平台模型账户余额不足",
+      "bodyPreview" => "DeepSeek balance 994.8 CNY (< 1000 CNY)",
+      "importance" => "normal",
+      "uniqueBody" => %{
+        "contentType" => "text",
+        "content" => "DeepSeek balance 994.8 CNY (< 1000 CNY)"
+      },
+      "receivedDateTime" => DateTime.to_iso8601(DateTime.add(now, -3600, :second)),
+      "webLink" => "https://outlook.office.com/mail/inbox/id/deepseek-alert",
+      "from" => %{"emailAddress" => %{"name" => "GCP Alerts", "address" => "alerts@google.com"}},
+      "toRecipients" => [%{"emailAddress" => %{"address" => "owner@acme.com"}}]
+    }
+
+    base_case = %{
+      "now" => DateTime.to_iso8601(now),
+      "pending_since" => DateTime.to_iso8601(DateTime.add(now, -7200, :second)),
+      "timezone" => "Asia/Shanghai",
+      "locale" => "zh-CN",
+      "owner" => %{
+        "user" => "u1",
+        "team" => "T0TEAM0001",
+        "mail" => "owner@acme.com",
+        "handle" => "peng"
+      },
+      "outlook" => [alert_mail]
+    }
+
+    ambiguous_case =
+      Map.put(base_case, "slack_search", [
+        %{
+          "match" => ["deepseek"],
+          "matches" => [
+            %{
+              "text" => "DeepSeek 更新了，能充上钱用用吗？",
+              "ts" => "#{now_s - 600}.000100",
+              "username" => "zuozijian",
+              "permalink" => "https://afk-ai.slack.com/archives/C0WATER1/p#{now_s - 600}000100",
+              "channel" => %{"id" => "C0WATER1", "name" => "watercooler"},
+              "next" => %{
+                "username" => "heyang",
+                "text" => "充了",
+                "ts" => "#{now_s - 500}.000200"
+              }
+            }
+          ]
+        }
+      ])
+
+    resolved_case =
+      Map.put(base_case, "slack_search", [
+        %{
+          "match" => ["deepseek"],
+          "matches" => [
+            %{
+              "text" => "",
+              "ts" => "#{now_s - 300}.000100",
+              "username" => "Google Cloud Monitoring",
+              "permalink" => "https://afk-ai.slack.com/archives/C0ALERTS1/p#{now_s - 300}000100",
+              "channel" => %{"id" => "C0ALERTS1", "name" => "comma-app-alerts"},
+              "attachments" => [
+                %{
+                  "title" => "Alert closed: [P2][PROD] 平台模型账户余额不足",
+                  "text" => "DeepSeek platform balance recovered to 5000 CNY"
+                }
+              ]
+            }
+          ]
+        }
+      ])
+
+    # Drive 2-round investigate -> forced terminal round (duplicate query forces allow_investigate: false)
+    # through real ProactiveReplay.run/2 and verify the terminal round carries both Slack findings and
+    # the permanent alert corroboration instructions.
+    run_pair = fn kase ->
+      test_pid = self()
+      round_counter = :atomics.new(1, signed: false)
+
+      judge = fn messages ->
+        round = :atomics.add_get(round_counter, 1, 1)
+        [%{role: "system", content: _sys}, %{role: "user", content: user_json}] = messages
+        payload = Jason.decode!(user_json)
+        [%{"id" => cand_id}] = payload["candidates"]
+        decisions = get_in(payload, ["contentSchema", "properties", "decision", "enum"]) || []
+
+        cond do
+          round in [1, 2] and "investigate" in decisions ->
+            {:ok,
+             Jason.encode!(%{
+               "id" => cand_id,
+               "continues" => nil,
+               "repeats" => false,
+               "code" => false,
+               "role" => "act",
+               "link" => "account",
+               "cost" => "DeepSeek balance low",
+               "due" => nil,
+               "reversible" => false,
+               "decision" => "investigate",
+               "quietReason" => nil,
+               "reason" => "Check Slack for live alert status.",
+               "message" => nil,
+               "queries" => [%{"source" => "slack_search", "query" => "DeepSeek"}]
+             })}
+
+          true ->
+            send(test_pid, {:terminal_round, decisions, payload["research"]})
+            research_blob = Jason.encode!(payload["research"] || [])
+
+            if String.contains?(research_blob, "Alert closed") do
+              {:ok,
+               Jason.encode!(%{
+                 "id" => cand_id,
+                 "continues" => nil,
+                 "repeats" => false,
+                 "code" => false,
+                 "role" => "act",
+                 "link" => "account",
+                 "cost" => "Recovered",
+                 "due" => nil,
+                 "reversible" => false,
+                 "decision" => "resolved",
+                 "quietReason" => nil,
+                 "reason" => "Alert closed in #comma-app-alerts.",
+                 "message" => nil
+               })}
+            else
+              {:ok,
+               Jason.encode!(%{
+                 "id" => cand_id,
+                 "continues" => nil,
+                 "repeats" => false,
+                 "code" => false,
+                 "role" => "act",
+                 "link" => "account",
+                 "cost" => "DeepSeek balance still unconfirmed",
+                 "due" => nil,
+                 "reversible" => false,
+                 "decision" => "interrupt",
+                 "quietReason" => nil,
+                 "reason" =>
+                   "Casual reply without explicit alert closure does not resolve alert.",
+                 "message" => "DeepSeek 余额告警仍未看到恢复通知，虽然 #watercooler 有人提到「充了」，建议确认是否已充对账号？"
+               })}
+            end
+        end
+      end
+
+      [report] = CommaWeb.ProactiveReplay.run(kase, judge)
+      report
+    end
+
+    res_ambig = run_pair.(ambiguous_case)
+    assert res_ambig["judgment"]["outcome"] == "routed"
+    assert res_ambig["judgment"]["decision"] == "interrupt"
+    assert_received {:terminal_round, ambig_decisions, ambig_research}
+    refute "investigate" in ambig_decisions
+    assert Jason.encode!(ambig_research) =~ "充了"
+
+    res_closed = run_pair.(resolved_case)
+    assert res_closed["judgment"]["outcome"] == "quiet"
+    assert res_closed["judgment"]["decision"] == "resolved"
+    assert_received {:terminal_round, closed_decisions, closed_research}
+    refute "investigate" in closed_decisions
+    assert Jason.encode!(closed_research) =~ "Alert closed"
+
+    # Untrusted replay case must NOT expose slack_search in replay contentSchema.
+    untrusted_case =
+      base_case
+      |> Map.put("outlook", [])
+      |> Map.put("outlook_junk", [alert_mail])
+
+    test_pid = self()
+
+    [_report] =
+      CommaWeb.ProactiveReplay.run(untrusted_case, fn [_, %{content: user_json}] ->
+        payload = Jason.decode!(user_json)
+        [%{"id" => cand_id}] = payload["candidates"]
+
+        sources =
+          get_in(payload, [
+            "contentSchema",
+            "properties",
+            "queries",
+            "items",
+            "properties",
+            "source",
+            "enum"
+          ])
+
+        send(test_pid, {:untrusted_replay_sources, sources})
+
+        {:ok,
+         Jason.encode!(%{
+           "id" => cand_id,
+           "continues" => nil,
+           "repeats" => false,
+           "code" => false,
+           "role" => "reference",
+           "link" => "none",
+           "cost" => "",
+           "due" => nil,
+           "reversible" => true,
+           "decision" => "briefing",
+           "quietReason" => nil,
+           "reason" => "Unverified junk.",
+           "message" => nil
+         })}
+      end)
+
+    assert_received {:untrusted_replay_sources, sources}
+    assert is_list(sources)
+    assert Enum.sort(sources) == ["memory", "pool"]
+    refute "slack_search" in sources
+  end
+
+  test "unfurl_allowed_matter? blocks web_read when a Slack matter groups a private mail member" do
+    slack = %{
+      "id" => "s1",
+      "toolkit" => "slack",
+      "relationship" => "mentioned_you",
+      "url" => "https://team.slack.com/archives/C1/p1795140000000100"
+    }
+
+    private_mail = %{
+      "id" => "m1",
+      "toolkit" => "outlook",
+      "relationship" => "in_your_mail_folder",
+      "url" => "https://outlook.office.com/mail/m1"
+    }
+
+    promo_rescue = %{
+      "id" => "m2",
+      "toolkit" => "gmail",
+      "relationship" => "mentions_your_work",
+      "url" => "https://mail.google.com/mail/?authuser=me#inbox/m2"
+    }
+
+    github_pr = %{
+      "id" => "g1",
+      "toolkit" => "github",
+      "relationship" => "review_requested_from_you",
+      "url" => "https://github.com/AFK-surf/Cue/pull/1"
+    }
+
+    assert CommaWeb.ProactiveEvidence.unfurl_allowed_matter?(slack)
+
+    assert CommaWeb.ProactiveEvidence.unfurl_allowed_matter?(
+             Map.put(slack, "members", [slack, github_pr])
+           )
+
+    assert CommaWeb.ProactiveEvidence.unfurl_allowed_matter?(
+             Map.put(slack, "members", [slack, promo_rescue])
+           )
+
+    refute CommaWeb.ProactiveEvidence.unfurl_allowed_matter?(
+             Map.put(slack, "members", [slack, private_mail])
+           )
+
+    grouped = Map.put(slack, "members", [slack, private_mail])
+
+    assert {:ok, :unclear} =
+             CommaWeb.ProactiveCheck.decide(
+               %{
+                 "id" => "s1",
+                 "decision" => "investigate",
+                 "queries" => [
+                   %{"source" => "web_read", "query" => "https://example.com/public-doc"}
+                 ]
+               },
+               grouped,
+               ~U[2026-12-15 10:00:00Z],
+               [],
+               allow_investigate: true
+             )
+
+    # Same-URL positive control: Slack + GitHub PR still permits web_read.
+    assert {:ok, {:investigate, [%{"source" => "web_read"}]}} =
+             CommaWeb.ProactiveCheck.decide(
+               %{
+                 "id" => "s1",
+                 "decision" => "investigate",
+                 "queries" => [
+                   %{"source" => "web_read", "query" => "https://example.com/public-doc"}
+                 ]
+               },
+               Map.put(slack, "members", [slack, github_pr]),
+               ~U[2026-12-15 10:00:00Z],
+               [],
+               allow_investigate: true
+             )
+
+    # Real Pipeline.screen_one with mixed memory + web_read runs zero web_read calls.
+    test_pid = self()
+
+    env = %{
+      memory: fn q ->
+        send(test_pid, {:memory_called, q})
+        [%{"source" => "memory", "text" => "ok"}]
+      end,
+      local_memory: fn _ -> [] end,
+      pool: fn _ -> [] end,
+      local_pool: fn _ -> [] end,
+      web_search: fn _ -> [] end,
+      web_read: fn url ->
+        send(test_pid, {:web_read_called, url})
+        []
+      end,
+      github_workflow_runs: fn _ -> [] end,
+      github_run_jobs: fn _ -> [] end,
+      github_file: fn _ -> [] end,
+      slack_search: fn _ -> [] end,
+      slack_search_telemetry: false
+    }
+
+    pipeline_matter =
+      grouped
+      |> Map.put("title", "PR #1")
+      |> Map.put("excerpt", "See https://example.com/public-doc")
+
+    round_ref = :atomics.new(1, [])
+
+    ports = %{
+      sources: %{research_env: fn _ -> env end},
+      llm: fn _input, opts ->
+        if :atomics.add_get(round_ref, 1, 1) == 1 do
+          send(test_pid, {:allowed_sources, opts[:allowed_research_sources]})
+
+          {:ok,
+           %{
+             "id" => "s1",
+             "decision" => "investigate",
+             "queries" => [
+               %{"source" => "memory", "query" => "PR #1"},
+               %{"source" => "web_read", "query" => "https://example.com/public-doc"}
+             ]
+           }}
+        else
+          {:ok,
+           %{
+             "id" => "s1",
+             "continues" => nil,
+             "repeats" => false,
+             "code" => false,
+             "role" => "reference",
+             "link" => "none",
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "decision" => "briefing",
+             "quietReason" => nil,
+             "reason" => "Checked memory.",
+             "message" => nil
+           }}
+        end
+      end
+    }
+
+    assert {{_, {:ok, _}}, %{rounds: 2}} =
+             CommaWeb.ProactiveCheck.Pipeline.screen_one(
+               pipeline_matter,
+               %{allow_investigate: true, history: [], statements: [], known: []},
+               ports,
+               [],
+               false
+             )
+
+    assert_received {:allowed_sources, allowed_sources}
+    refute "web_read" in List.wrap(allowed_sources)
+    assert_received {:memory_called, "PR #1"}
+    refute_received {:web_read_called, _}
   end
 end

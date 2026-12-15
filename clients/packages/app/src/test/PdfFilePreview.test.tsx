@@ -88,6 +88,27 @@ it("turns focused pages with unmodified keys, clamps bounds and preserves editor
   expect(screen.getByText("Page 3 of 3")).toBeInTheDocument();
 });
 
+it("reads the first of several equal pages that all fit in the view", async () => {
+  loadDocument(12);
+  // A narrow view shows its first three pages whole: each fills as much of it, so the first is the one being read.
+  vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(200);
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(3200);
+  try {
+    render(<PdfFilePreview blob={new Blob(["PDF"])} />);
+    const viewport = (await screen.findByRole("img", { name: "PDF page 1" })).closest(
+      '[data-slot="scroll-area-viewport"]'
+    )!;
+    fireEvent.scroll(viewport);
+    await act(() => vi.advanceTimersToNextFrame());
+    expect(
+      screen.getByRole("button", { name: "Show page thumbnails" })
+    ).toHaveAccessibleDescription("Page 1 of 12");
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
 it("leaves keys alone for a single-page document", async () => {
   loadDocument(1);
   render(<PdfFilePreview blob={new Blob(["PDF"])} />);

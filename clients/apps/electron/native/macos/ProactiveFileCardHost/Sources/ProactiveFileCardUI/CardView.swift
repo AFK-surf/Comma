@@ -73,8 +73,17 @@ package final class CardModel: ObservableObject {
     }
 
     /// The text in the box moved: only where the card goes against it changes.
-    func updateAnchoring(_ anchoring: CardAnchoring) {
-        content?.anchoring = anchoring
+    func updateAnchoring(_ placement: AnchorPlacement) {
+        guard case let .anchored(rect, _, winNo) = content?.placementSpec else { return }
+        content?.placementSpec = .anchored(anchorRect: rect, placement: placement, targetWindowNumber: winNo)
+    }
+
+    package func updateThumbnail(_ data: Data) {
+        guard var current = content, current.fileKind == .image, let image = NSImage(data: data) else { return }
+        current.thumbnailPNG = data
+        content = current
+        thumbnail = image
+        refreshName()
     }
 
     func clear() {
@@ -117,6 +126,7 @@ package struct CardView: View {
 
     package var body: some View {
         let palette = CardPalette.of(colorScheme, increasedContrast: model.increasedContrast)
+        let dragPressed = model.canDrag && model.pressed == .visual && !model.dragging
         if let content = model.content {
             HStack(spacing: 0) {
                 CardVisual(
@@ -125,7 +135,7 @@ package struct CardView: View {
                     // With Reduce Motion the open hand alone says it can be dragged.
                     lifted: model.canDrag && model.hovered == .visual && model.pressed == nil
                         && !model.dragging && !model.reduceMotion,
-                    pressed: model.canDrag && model.pressed == .visual && !model.dragging,
+                    pressed: dragPressed,
                     dimmed: model.dragging
                 )
                 .reportRegion(.visual)
@@ -140,6 +150,9 @@ package struct CardView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .reportRegion(.title)
+                        .opacity(model.dragging ? 0.35 : (dragPressed ? 0.78 : 1))
+                        .animation(.easeOut(duration: 0.1), value: dragPressed)
+                        .animation(.easeOut(duration: 0.15), value: model.dragging)
                     SwappingText(text: model.subtitle, reduceMotion: model.reduceMotion)
                         .font(.system(size: CardMetrics.subtitleSize))
                         .foregroundStyle(palette.subtitle)
@@ -225,8 +238,8 @@ struct CardVisual: View {
             }
         }
         .frame(width: CardMetrics.visualWidth(content), height: CardMetrics.thumbnail)
-        .scaleEffect(pressed ? 0.97 : lifted ? 1.04 : 1)
-        .opacity(dimmed ? 0.35 : 1)
+        .scaleEffect(lifted ? 1.04 : 1)
+        .opacity(dimmed ? 0.35 : (pressed ? 0.78 : 1))
         .animation(.easeOut(duration: 0.1), value: pressed)
         .animation(.spring(response: 0.28, dampingFraction: 1), value: lifted)
         .animation(.easeOut(duration: 0.15), value: dimmed)
@@ -236,6 +249,62 @@ struct CardVisual: View {
         if !content.fileExtension.isEmpty { return content.fileExtension }
         let name = content.fileName as NSString
         return name.pathExtension
+    }
+}
+
+/// The dragged icon component: the file's visual with a subtle lifted shadow.
+package struct CardDragIcon: View {
+    let content: CardContent
+    let thumbnail: NSImage?
+    @Environment(\.colorScheme) private var colorScheme
+
+    static let padding: CGFloat = 10
+
+    package var body: some View {
+        CardVisual(content: content, thumbnail: thumbnail)
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.42 : 0.18),
+                radius: 4, x: 0, y: 2
+            )
+            .padding(Self.padding)
+    }
+}
+
+/// The dragged filename pill: compact rounded capsule matching the card's title.
+package struct CardDragLabel: View {
+    let name: String
+    let increasedContrast: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    static let horizontalPadding: CGFloat = 7
+    static let verticalPadding: CGFloat = 2.5
+    static let shadowPadding: CGFloat = 5
+    static let inset = CGSize(
+        width: horizontalPadding + shadowPadding,
+        height: verticalPadding + shadowPadding
+    )
+
+    package var body: some View {
+        let palette = CardPalette.of(colorScheme, increasedContrast: increasedContrast)
+        let dark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let fill: Color = dark
+            ? Color(.sRGB, red: 0.17, green: 0.17, blue: 0.19, opacity: increasedContrast ? 0.96 : 0.92)
+            : Color(.sRGB, white: 1, opacity: increasedContrast ? 0.96 : 0.92)
+        let stroke: Color = dark
+            ? .white.opacity(increasedContrast ? 0.30 : 0.14)
+            : .black.opacity(increasedContrast ? 0.24 : 0.10)
+        Text(name)
+            .font(.system(size: CardMetrics.titleSize, weight: .medium))
+            .foregroundStyle(palette.title)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, Self.horizontalPadding)
+            .padding(.vertical, Self.verticalPadding)
+            .background(shape.fill(fill))
+            .overlay(shape.strokeBorder(stroke, lineWidth: increasedContrast ? 1 : 0.5))
+            .shadow(color: .black.opacity(dark ? 0.45 : 0.16), radius: 3, x: 0, y: 1.5)
+            .padding(Self.shadowPadding)
     }
 }
 
@@ -305,7 +374,6 @@ struct CardPrimaryButton: View {
             .overlay {
                 if outlined { shape.strokeBorder(palette.action.opacity(0.55), lineWidth: 1) }
             }
-            .scaleEffect(pressed ? 0.97 : 1)
             .animation(.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.15), value: hovered)
             .animation(.easeOut(duration: 0.1), value: pressed)
             .accessibilityElement()
@@ -327,7 +395,6 @@ struct CardDismissButton: View {
             .foregroundStyle(hovered ? palette.dismissGlyphHover : palette.dismissGlyph)
             .frame(width: CardMetrics.dismissSize, height: CardMetrics.dismissSize)
             .background(Circle().fill(hovered ? palette.dismissFillHover : .clear))
-            .scaleEffect(pressed ? 0.95 : 1)
             .animation(.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.15), value: hovered)
             .animation(.easeOut(duration: 0.1), value: pressed)
             .accessibilityElement()

@@ -15,6 +15,9 @@ defmodule SalixIM.Provider.Voice do
   current voice source, not given, is marked `delegation_implicit`: the call
   then matches a known Task to its own request first.
 
+  `voice.present_file` shows a local file on the caller's own desktop client,
+  for an authenticated Comma app caller (`SalixStore.VoiceDevicePolicy`) only.
+
   The CallActor checks that the request's Group and connect equal its own. A
   missing or dead call process is `voice_call_ended`; the tool never retries.
   """
@@ -25,10 +28,84 @@ defmodule SalixIM.Provider.Voice do
   @call_timeout_ms 5_000
   @max_text_bytes 16_000
   @max_task_field_bytes 256
-  @ops %{"voice.say" => :say, "voice.note" => :note, "voice.hang_up" => :hang_up}
+  @max_path_bytes 4_096
+  @max_label_bytes 160
+  @device_id_regex ~r/\A[A-Za-z0-9._:-]{1,128}\z/
+  @ops %{
+    "voice.say" => :say,
+    "voice.note" => :note,
+    "voice.hang_up" => :hang_up,
+    "voice.present_file" => :present_file
+  }
 
   @doc "The `:pg` scope that holds CallActor groups."
   def pg_scope, do: @pg_scope
+
+  @doc """
+  Internal direct push from a silent Quick CUA Task (`SalixIM.QuickCuaTask`) to a live
+  `CallActor`, bypassing Router tool context. Supports `:note`, `:complete`, `:fail`, and
+  `:cancelled`. Uses non-blocking `SystemsRuntime.Server.cast/2` (`{:voice_provider_notify, ...}`)
+  so `ConversationActor` never blocks on `CallActor` and BEAM guarantees strict FIFO ordering
+  between the Task and the call. Missing calls or invalid parameters silently return `:ok`.
+  """
+  @spec notify_call(
+          String.t(),
+          String.t(),
+          String.t(),
+          :note | :complete | :fail | :cancelled,
+          map()
+        ) :: :ok
+  def notify_call(call_id, connect_id, group_id, op, params \\ %{})
+
+  def notify_call(call_id, connect_id, group_id, op, params)
+      when is_binary(call_id) and call_id != "" and is_binary(connect_id) and connect_id != "" and
+             is_binary(group_id) and group_id != "" and
+             op in [:note, :complete, :fail, :cancelled] and is_map(params) do
+    with {:ok, pid} <- call_pid(call_id),
+         {:ok, text} <- text(op, params["text"]),
+         {:ok, task} <- task(op, params) do
+      delegation_id =
+        case param(params, "delegation_id") do
+          "" -> nil
+          id -> id
+        end
+
+      request =
+        task
+        |> Map.merge(%{
+          "group_id" => group_id,
+          "connect_id" => connect_id,
+          "delegation_id" => delegation_id,
+          "text" => text
+        })
+
+      :ok = SystemsRuntime.Server.cast(pid, {:voice_provider_notify, op, request})
+      :ok
+    else
+      _ -> :ok
+    end
+  end
+
+  def notify_call(_call_id, _connect_id, _group_id, _op, _params), do: :ok
+
+  def call(agent_id, connect, "voice.present_file", params) when is_map(connect) do
+    params = if is_map(params), do: params, else: %{}
+
+    with :ok <- Util.ensure_connected(connect),
+         {:ok, user_id} <- caller_user_id(),
+         {:ok, file} <- file_params(params),
+         {:ok, call_id} <- call_id(params) do
+      request =
+        Map.merge(file, %{
+          "group_id" => connect["group_id"],
+          "connect_id" => connect["connect_id"],
+          "agent_id" => agent_id,
+          "caller_user_id" => user_id
+        })
+
+      dispatch(call_id, :present_file, request)
+    end
+  end
 
   def call(agent_id, connect, api, params) when is_map(connect) do
     params = if is_map(params), do: params, else: %{}
@@ -56,6 +133,37 @@ defmodule SalixIM.Provider.Voice do
     end
   end
 
+  defp caller_user_id do
+    case SalixStore.VoiceDevicePolicy.authorize_origins(SalixIM.Provider.current_tool_context()) do
+      {:ok, user_id} when is_binary(user_id) and user_id != "" -> {:ok, user_id}
+      _ -> {:error, SalixStore.VoiceDevicePolicy.denied_message()}
+    end
+  end
+
+  defp file_params(params) do
+    with device_id when is_binary(device_id) <- params["device_id"],
+         true <- Regex.match?(@device_id_regex, device_id) do
+      with {:ok, path} <- file_text(params["path"], @max_path_bytes, "path"),
+           true <-
+             String.starts_with?(path, ["/", "~/"]) or {:error, "path must start with / or ~/"},
+           {:ok, label} <- file_text(params["label"], @max_label_bytes, "label") do
+        {:ok, %{"device_id" => device_id, "path" => path, "label" => if(label != "", do: label)}}
+      end
+    else
+      _ -> {:error, "device_id must match [A-Za-z0-9._:-]{1,128}"}
+    end
+  end
+
+  defp file_text(value, max, key) when is_binary(value) do
+    if byte_size(value) <= max and String.valid?(value) and not (value =~ ~r/[[:cntrl:]]/u),
+      do: {:ok, value},
+      else:
+        {:error, "#{key} must be valid UTF-8 of at most #{max} bytes without control characters"}
+  end
+
+  defp file_text(nil, _max, "label"), do: {:ok, ""}
+  defp file_text(_value, _max, key), do: {:error, "#{key} must be a string"}
+
   defp operation(api) do
     case Map.fetch(@ops, api) do
       {:ok, op} -> {:ok, op}
@@ -63,6 +171,7 @@ defmodule SalixIM.Provider.Voice do
     end
   end
 
+  defp text(:cancelled, _text), do: {:ok, nil}
   defp text(:hang_up, nil), do: {:ok, nil}
 
   defp text(:hang_up, text) when is_binary(text) do
@@ -82,7 +191,7 @@ defmodule SalixIM.Provider.Voice do
   defp text(:hang_up, _text), do: {:error, "text must be a string"}
   defp text(_op, _text), do: {:error, "text is required"}
 
-  defp task(op, params) when op in [:say, :note] do
+  defp task(op, params) when op in [:say, :note, :complete, :fail, :cancelled] do
     Enum.reduce_while(["task_id", "task_title"], {:ok, %{}}, fn key, {:ok, acc} ->
       case params[key] do
         nil ->
@@ -214,6 +323,9 @@ defmodule SalixIM.Provider.Voice do
 
   defp result({:error, :voice_call_ended}, _call_id), do: call_ended()
   defp result({:error, :not_found}, _call_id), do: {:error, "voice delegation not found"}
+
+  defp result({:error, :voice_device_access_denied}, _call_id),
+    do: {:error, SalixStore.VoiceDevicePolicy.denied_message()}
 
   defp result({:error, :forbidden}, _call_id),
     do: {:error, "this voice call belongs to another connect"}

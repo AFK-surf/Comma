@@ -8,7 +8,7 @@ Device Android 15 (API 35)+; compile SDK 37, Build-Tools 37.0.0; a JDK to start 
 
 ## Client core
 
-Session, chat, tasks, and account settings come from `clients/packages/core`, run in Hermes by `:core` (`clients/packages/core/native/engine.cpp` via `core/src/main/cpp/jni.cpp`). The app adds the bearer to API requests; the core never sees it (`SessionCustody.kt`). `:core:bundleCore` compiles the core; `node clients/packages/core/scripts/mobile-check.ts` starts that bundle in the shipped Hermes.
+Session, chat, tasks, and account settings come from `clients/packages/core`, run in Hermes by `:core` (`clients/packages/core/native/engine.cpp` via `core/src/main/cpp/jni.cpp`). The app adds the bearer to API requests; the core never sees it (`SessionCustody.kt`). `:app:bundleCore` compiles the core into app assets; `node clients/packages/core/scripts/mobile-check.ts` starts that bundle in the shipped Hermes.
 
 ## Build and test
 
@@ -21,7 +21,7 @@ python3 scripts/verify-scroll-usage.py
 python3 scripts/verify-release-isolation.py --dexdump "$ANDROID_HOME/build-tools/37.0.0/dexdump"
 ```
 
-Keep `--max-workers=2` (Kotlin runs out of memory with more). CI: `Android Checks` in `.github/workflows/client-checks.yml`, which also builds `stagingInternal` with a throwaway key and publishes nothing.
+Keep `--max-workers=2` on machines with less than 12 GB (Kotlin runs out of memory with more). CI's `scripts/ci-gradle.sh` uses 4 workers and `--parallel` on macOS VMs with at least 4 cores and 12 GB. CI: `Android Checks` in `.github/workflows/client-checks.yml`, which also builds `stagingInternal` with a throwaway key and publishes nothing.
 
 ## Variants
 

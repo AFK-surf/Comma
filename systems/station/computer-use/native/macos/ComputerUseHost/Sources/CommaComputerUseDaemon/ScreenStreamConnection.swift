@@ -1,3 +1,4 @@
+import CUBackground
 import CUShared
 import CUStream
 import CoreGraphics
@@ -26,7 +27,12 @@ final class ScreenStreamConnection: @unchecked Sendable {
         var noSigPipe: Int32 = 1
         setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         let channel = ScreenChannel(fd: socket)
-        if (options["target"] as? String) != "simulator", !CGPreflightScreenCaptureAccess() {
+        let simulator = options["target"] as? String == "simulator"
+        if !simulator, ScreenAccess.isScreenLocked() {
+            channel.sendJSON(1, ["error": ComputerUseError.screenLocked.description, "code": "locked"])
+            return
+        }
+        if !simulator, !CGPreflightScreenCaptureAccess() {
             let granted = PermissionStatusProbe.fresh(.screenRecording) ?? false
             // Gone from the socket's path before it says so: the station's next connection starts another.
             if granted { restart() }

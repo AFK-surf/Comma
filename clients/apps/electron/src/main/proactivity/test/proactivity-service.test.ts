@@ -127,6 +127,8 @@ function setup({
   }[] = [];
   const host: string[] = [];
   const shown: Omit<FileCardShow, "type">[] = [];
+  const thumbnailUpdates: { cardId: string; png: string }[] = [];
+  let prewarms = 0;
   const states: ProactivityState[] = [];
   const saved: PersistedGovernance[] = [];
   const decideCalls: FileDecideRequest[] = [];
@@ -182,6 +184,13 @@ function setup({
           if (autoShown) onEvent({ type: "shown", cardId: card.cardId });
         },
         updateMode: (cardId) => host.push(`update:${cardId}`),
+        updateThumbnail: (cardId, png) => {
+          thumbnailUpdates.push({ cardId, png });
+          host.push(`thumb:${cardId}`);
+        },
+        prewarm: () => {
+          prewarms++;
+        },
         reposition: (cardId, rect, placement) =>
           host.push(
             `reposition:${cardId}:${rect.height}${placement ? `:inside:${placement.avoidRect?.height ?? "none"}` : ""}`
@@ -245,6 +254,8 @@ function setup({
     diagLogs,
     host,
     shown,
+    thumbnailUpdates,
+    prewarms: () => prewarms,
     states,
     saved,
     decideCalls,
@@ -254,8 +265,16 @@ function setup({
     accessibilityOpened: () => accessibilityOpened,
     events: () => events!,
     hostSays: (event: FileCardHostEvent) => hostEvent!(event),
-    act: (cardId: string, action: "attach" | "copy" | "drag_started" | "dismiss") =>
-      hostEvent!({ type: "action", cardId, action }),
+    act: (
+      cardId: string,
+      action:
+        | "attach"
+        | "copy"
+        | "drag_started"
+        | "drag_completed"
+        | "drag_cancelled"
+        | "dismiss"
+    ) => hostEvent!({ type: "action", cardId, action }),
     async enable(settings: ProactivitySettings = on) {
       await service.applySettings(settings);
       events!.hello(TOKEN_HELLO);
@@ -833,14 +852,12 @@ describe("ProactivityService", () => {
         day: "2000-01-01",
         shownToday: 0,
         t1Today: 0,
-        mutes: [{ bundleId: "com.apple.mail", mutedUntilMs: Number.MAX_SAFE_INTEGER }],
       },
     });
     await t.clock.advanceTo(t.clock.now());
     await t.service.applySettings(t.on);
     const app = gatedProactivityProvider(t.service);
 
-    expect(await app.unmuteApp({ bundleId: "com.apple.mail" })).toEqual({ ok: false });
     expect(await app.setPaused({ paused: true })).toEqual({
       ok: false,
       pausedByUser: false,
@@ -859,7 +876,6 @@ describe("ProactivityService", () => {
     await t.service.setFeatureEnabled(true);
     expect(t.started()).toBe(1);
     expect(await app.state()).toMatchObject({
-      mutedApps: [{ bundleId: "com.apple.mail" }],
       pausedByUser: false,
     });
   });
@@ -895,12 +911,15 @@ describe("ProactivityService", () => {
     expect(t.shown[0]).toMatchObject({
       fileName: "Screenshot 2026-01-15 at 12.00.00.png",
       fileKind: "image",
-      thumbnailPngBase64: "iVBORw0KGgo=",
+      thumbnailPngBase64: null,
       actionMode: "attach",
       primaryActionLabel: "Apply",
       anchorRect: { x: 300, y: 700, width: 800, height: 40 },
       targetWindowNumber: 42,
     });
+    expect(t.thumbnailUpdates).toEqual([
+      { cardId: t.shown[0]!.cardId, png: "iVBORw0KGgo=" },
+    ]);
     expect(t.states.at(-1)?.todayStats.shownCount).toBe(1);
   });
 
@@ -1053,7 +1072,7 @@ describe("ProactivityService", () => {
       t.decideCalls.map((call) => call.candidates.map((c) => c.name).toSorted())
     ).toEqual([["Northstar-notes.pdf", "Northstar-report.pdf"]]);
     expect(t.service.telemetry.funnelSnapshot()).toMatchObject({
-      t0_direct: 0,
+      t0_selected: 0,
       t1_shown: 1,
     });
   });
@@ -1112,8 +1131,11 @@ describe("ProactivityService", () => {
       expect(t.shown, folder).toHaveLength(1);
       expect(t.shown[0], folder).toMatchObject({
         fileName: "架构图.png",
-        thumbnailPngBase64: thumbnail,
+        thumbnailPngBase64: null,
       });
+      expect(t.thumbnailUpdates, folder).toEqual(
+        thumbnail ? [{ cardId: t.shown[0]!.cardId, png: thumbnail }] : []
+      );
     }
   });
 
@@ -1234,6 +1256,7 @@ describe("ProactivityService", () => {
     const t = setup({ fileDecide: async () => ({ ...SURE }) });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, `${HOME}/Downloads/预算.xlsx`, 5);
+    await t.clock.advanceTo(t.clock.now() + 130_000);
     await type(t, focus("把预算发给你"));
     expect(t.shown).toHaveLength(1);
     const cardId = t.shown[0]!.cardId;
@@ -1512,33 +1535,92 @@ describe("ProactivityService", () => {
     expect(t.started()).toBe(2);
   });
 
-  it("restarts a sensor that dies at once only a few times", async () => {
+  it("restarts sensor with exponential backoff (5s..300s) across close, launch failure, and start error, resets after 30s stable, and cancels on disable", async () => {
     const t = setup();
     await t.enable();
-    for (let i = 0; i < 5; i++) {
+    const expectedDelays = [
+      5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000,
+    ];
+    for (let i = 0; i < expectedDelays.length; i++) {
+      const before = t.started();
       t.events().hello(TOKEN_HELLO);
       t.events().closed();
-      await t.clock.advanceTo(t.clock.now() + 5_000);
+      await t.clock.advanceTo(t.clock.now() + expectedDelays[i]! - 1);
+      expect(t.started()).toBe(before);
+      await t.clock.advanceTo(t.clock.now() + 1);
       await t.clock.advanceTo(t.clock.now());
+      expect(t.started()).toBe(before + 1);
     }
-    // 1 start, then at most 3 restarts: a hello alone does not clear the count.
-    expect(t.started()).toBe(4);
-    expect(t.states.at(-1)?.sensorStatus).toBe("error");
 
-    const u = setup();
-    await u.enable();
-    u.events().closed();
-    await u.clock.advanceTo(u.clock.now() + 5_000);
-    u.events().hello(TOKEN_HELLO);
-    await u.clock.advanceTo(u.clock.now() + SENSOR_STABLE_MS);
-    for (let i = 0; i < 3; i++) {
-      u.events().closed();
-      await u.clock.advanceTo(u.clock.now() + 5_000);
-      u.events().hello(TOKEN_HELLO);
-      await u.clock.advanceTo(u.clock.now() + SENSOR_STABLE_MS);
-    }
-    // Each restart that stayed up 30 s cleared the count.
-    expect(u.started()).toBe(5);
+    // Staying up for SENSOR_STABLE_MS resets backoff back to 5s.
+    t.events().hello(TOKEN_HELLO);
+    await t.clock.advanceTo(t.clock.now() + SENSOR_STABLE_MS);
+    const afterStable = t.started();
+    t.events().closed();
+    await t.clock.advanceTo(t.clock.now() + 5_000);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.started()).toBe(afterStable + 1);
+
+    // Disabling cancels a pending restart timer.
+    const beforeDisable = t.started();
+    t.events().closed();
+    await t.service.applySettings({ ...t.on, sensorEnabled: false });
+    await t.clock.advanceTo(t.clock.now() + 300_000);
+    expect(t.started()).toBe(beforeDisable);
+
+    // Launch failure callback and sensor.start() rejection both recover via the same backoff path.
+    let failLaunch = true;
+    let rejectStart = false;
+    let starts = 0;
+    const clock = testClock();
+    const service = new ProactivityService({
+      clock,
+      homeDirectory: HOME,
+      createSensor: (_events, onFailed) => ({
+        session: undefined,
+        start: async () => {
+          starts++;
+          if (failLaunch) {
+            failLaunch = false;
+            rejectStart = true;
+            onFailed("hello_timeout");
+            return;
+          }
+          if (rejectStart) {
+            rejectStart = false;
+            throw new Error("spawn EACCES");
+          }
+        },
+        stop: async () => undefined,
+      }),
+      createCardHost: () => ({
+        show: () => undefined,
+        reposition: () => undefined,
+        updateMode: () => undefined,
+        hide: () => undefined,
+        showProposals: () => undefined,
+        repositionProposals: () => undefined,
+        hideProposals: () => undefined,
+        ocrImage: () => undefined,
+        quit: () => undefined,
+      }),
+      statProbe: async () => null,
+      spotlight: async () => ({ paths: [], truncated: false }),
+      fileDecide: async () => null,
+      thumbnail: async () => null,
+      openAccessibilityPermission: async () => true,
+      publish: () => undefined,
+    });
+    service.setAuthorization({ sessionId: "s", workspaceId: "w" });
+    await service.setFeatureEnabled(true);
+    await service.applySettings(t.on);
+    expect(starts).toBe(1);
+    await clock.advanceTo(clock.now() + 5_000);
+    await clock.advanceTo(clock.now());
+    expect(starts).toBe(2);
+    await clock.advanceTo(clock.now() + 10_000);
+    await clock.advanceTo(clock.now());
+    expect(starts).toBe(3);
   });
 
   it("retries evaluation when sensor disconnects during debounce and reconnects with the same focus and text", async () => {
@@ -1580,6 +1662,7 @@ describe("ProactivityService", () => {
       }),
     });
     await withScreenshot(u, { ...u.on, fileCloudRankEnabled: true });
+    await u.clock.advanceTo(u.clock.now() + 130_000);
     const t1Focus = focus("把刚刚那份报告发你", { focusChangeEpoch: 1 });
     await type(u, t1Focus);
     expect(u.decideCalls).toHaveLength(1);
@@ -1617,13 +1700,11 @@ describe("ProactivityService", () => {
         day,
         shownToday: 8,
         t1Today: 3,
-        mutes: [{ bundleId: "com.apple.mail", mutedUntilMs: t.clock.now() + 60_000 }],
       },
     });
     await u.clock.advanceTo(u.clock.now());
     expect(await u.service.state()).toMatchObject({
       todayStats: { shownCount: 8, t1Calls: 3 },
-      mutedApps: [{ bundleId: "com.apple.mail" }],
     });
     await withScreenshot(u);
     await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
@@ -1732,7 +1813,6 @@ describe("ProactivityService", () => {
       t.hostSays({ type: "closed", cardId: card.cardId, reason: "timeout" });
     }
     expect(t.shown).toHaveLength(3);
-    expect((await t.service.state()).mutedApps).toEqual([]);
     await type(
       t,
       focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”", { windowId: 200 })
@@ -1929,7 +2009,7 @@ describe("ProactivityService", () => {
     await t.clock.advanceTo(t.clock.now());
     expect(t.shown).toHaveLength(1);
     // It shows at the box's latest frame.
-    expect(t.shown[0]!.anchorRect.width).toBe(840);
+    expect(t.shown[0]!.anchorRect?.width).toBe(840);
     t.act(t.shown[0]!.cardId, "dismiss");
     await t.clock.advanceTo(t.clock.now() + 1_000);
     expect(t.shown).toHaveLength(1);
@@ -2322,11 +2402,12 @@ describe("ProactivityService", () => {
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, SHOT);
+    await t.clock.advanceTo(t.clock.now() + 130_000);
     await type(t, focus("发你刚才的截图"));
     expect(t.decideCalls).toHaveLength(1);
-    expect(thumbCalled).toBe(0);
     expect(t.shown).toHaveLength(1);
     expect(t.shown[0]!.thumbnailPngBase64).toBeNull();
+    expect(thumbCalled).toBe(1);
   });
 
   it("hides an on-screen T1 card immediately when punctuation removal turns text into a hard refusal, and blocks 严禁发送", async () => {
@@ -2410,7 +2491,7 @@ describe("ProactivityService", () => {
       poolT0Count: 1,
       poolTotalCount: 1,
       lastEvalDecision: "show",
-      lastEvalReason: "T1",
+      lastEvalReason: "T0-A",
       lastEvalAtMs: expect.any(Number),
     });
 
@@ -2486,6 +2567,7 @@ describe("ProactivityService", () => {
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, `${HOME}/Downloads/report.pdf`, 5);
+    await t.clock.advanceTo(t.clock.now() + 130_000);
 
     const first = focus("发你报");
     first.cjkInputSource = true;
@@ -2493,8 +2575,8 @@ describe("ProactivityService", () => {
     expect(calls).toBe(1);
     expect(t.shown).toHaveLength(0);
 
-    // Continued typing aborts the first in-flight T1 call; after STABLE_TEXT_CJK_MS it retries immediately and shows.
-    const second = focus("发你报告");
+    // Non-benign continued typing (clause break) aborts the first in-flight T1 call; after STABLE_TEXT_CJK_MS it retries immediately and shows.
+    const second = focus("发你报，看看");
     second.cjkInputSource = true;
     await type(t, second, STABLE_TEXT_CJK_MS);
     expect(calls).toBe(2);
@@ -2689,15 +2771,13 @@ describe("ProactivityService", () => {
     resolvers.get(clipPath)!(clipPath);
     await t.clock.advanceTo(t.clock.now());
 
-    // Switching into a chat window and asking about the screenshot ranks it in T1.
+    // Switching into a chat window and asking about the screenshot shows it immediately via L0 (0 RTT).
     await type(
       t,
       focus("给你看看刚才的截图", { bundleId: "com.tencent.xinWeChat", windowId: 99 })
     );
-    expect(t.decideCalls).toHaveLength(1);
-    expect(t.decideCalls[0]!.candidates.some((c) => c.name === "clip-9.png")).toBe(
-      true
-    );
+    expect(t.shown).toHaveLength(1);
+    expect(t.shown[0]!.fileName).toBe("clip-9.png");
 
     // Privacy/environment changes while realpath is pending still drop the admission.
     t.events().clipboardScreenshot?.({
@@ -2759,7 +2839,7 @@ describe("ProactivityService", () => {
   });
 
   it("emits deduplicated status-only diagnostic logs with zero user text, titles, paths, OCR, or URLs", async () => {
-    const secretText = "send SECRET_DRAFT_BODY_991 with the screenshot please";
+    const secretText = "sending you the screenshot for SECRET_DRAFT_BODY_991 please";
     const secretTitle = "CONFIDENTIAL_WINDOW_TITLE_882";
     const secretFile = "SECRET_REPORT_773.png";
     const secretPath = `/var/folders/xx/comma-clip-shots-77/${secretFile}`;
@@ -2840,7 +2920,7 @@ describe("ProactivityService", () => {
     ).toBe(true);
     expect(
       evalLogs.some(
-        (l) => l.fields.decision === "show" && l.fields.viaOrReason === "T1"
+        (l) => l.fields.decision === "show" && l.fields.viaOrReason === "T0-A"
       )
     ).toBe(true);
 
@@ -3052,6 +3132,7 @@ describe("ProactivityService", () => {
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, SHOT, 1);
+    await t.clock.advanceTo(t.clock.now() + 130_000);
     await type(t, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
     expect(decideCalls).toBe(1);
 
@@ -3075,6 +3156,7 @@ describe("ProactivityService", () => {
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, SHOT, 1);
+    await t.clock.advanceTo(t.clock.now() + 130_000);
     await type(t, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
     expect(t.shown).toHaveLength(1);
     expect(decideCalls).toBe(1);
@@ -3099,6 +3181,7 @@ describe("ProactivityService", () => {
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
     await copied(t, SHOT, 1);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.01.00.png`, 2);
     await type(t, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
     expect(t.shown).toHaveLength(1);
     expect(decideCalls).toBe(1);
@@ -3106,14 +3189,14 @@ describe("ProactivityService", () => {
     // CardHost skips the card (occluded) before any shown receipt -> moment was not shown.
     t.hostSays({ type: "skipped", cardId: t.shown[0]!.cardId, reason: "occluded" });
     await t.clock.advanceTo(t.clock.now() + 200);
-    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.05.00.png`, 2);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.05.00.png`, 3);
     await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
     expect(decideCalls).toBe(2);
     expect(t.shown).toHaveLength(2);
 
     // Second card misses its shown receipt (no_receipt timeout) -> still allowed to re-evaluate.
     await t.clock.advanceTo(t.clock.now() + SHOWN_RECEIPT_TIMEOUT_MS + 1);
-    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.06.00.png`, 3);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.06.00.png`, 4);
     await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
     expect(decideCalls).toBe(3);
     expect(t.shown).toHaveLength(3);
@@ -3122,7 +3205,7 @@ describe("ProactivityService", () => {
     t.hostSays({ type: "shown", cardId: t.shown[2]!.cardId });
     t.hostSays({ type: "closed", cardId: t.shown[2]!.cardId, reason: "timeout" });
     await t.clock.advanceTo(t.clock.now() + 200);
-    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.07.00.png`, 4);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.07.00.png`, 5);
     await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
     expect(decideCalls).toBe(3);
     expect(t.shown).toHaveLength(3);
@@ -3138,6 +3221,7 @@ describe("ProactivityService", () => {
       },
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/other.pdf`, 9);
     t.events().clipboardScreenshot?.({
       type: "clipboard_screenshot",
       path: "/var/folders/xx/comma-clip-shots-77/clip-1.png",
@@ -3185,6 +3269,7 @@ describe("ProactivityService", () => {
       },
     });
     await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, `${HOME}/Downloads/other.pdf`, 9);
     t.events().clipboardScreenshot?.({
       type: "clipboard_screenshot",
       path: "/var/folders/xx/comma-clip-shots-77/clip-2.png",
@@ -3229,6 +3314,7 @@ describe("ProactivityService", () => {
       },
     });
     await t2.enable({ ...t2.on, fileCloudRankEnabled: true });
+    await copied(t2, `${HOME}/Downloads/other.pdf`, 9);
     t2.events().clipboardScreenshot?.({
       type: "clipboard_screenshot",
       path: "/var/folders/xx/comma-clip-shots-77/clip-3.png",
@@ -3273,6 +3359,7 @@ describe("ProactivityService", () => {
       },
     });
     await t3.enable({ ...t3.on, fileCloudRankEnabled: true });
+    await copied(t3, `${HOME}/Downloads/other.pdf`, 9);
     t3.events().clipboardScreenshot?.({
       type: "clipboard_screenshot",
       path: "/var/folders/xx/comma-clip-shots-77/clip-4.png",
@@ -3316,6 +3403,7 @@ describe("ProactivityService", () => {
     });
     await tTight.enable();
     await copied(tTight, SHOT, 1);
+    await tTight.clock.advanceTo(tTight.clock.now() + 130_000);
     tTight.events().focus(focus("看看我刚截的图"));
     await tTight.clock.advanceTo(tTight.clock.now() + STABLE_TEXT_CJK_MS);
     await tTight.clock.advanceTo(tTight.clock.now() + T1_BUDGET_MS - 50);
@@ -3323,7 +3411,7 @@ describe("ProactivityService", () => {
     expect(tTight.shown).toHaveLength(1);
     expect(tTight.shown[0]!.thumbnailPngBase64).toBeNull();
 
-    // Case 2: T1 returns at T1_BUDGET_MS - 500 and thumbnail takes 100 ms -> dispatches with thumbnail intact.
+    // Case 2: Card shows at 0 ms with thumbnailPngBase64: null and receives updateThumbnail asynchronously after 100 ms.
     const tRoomy = setup({
       fileDecide: async () => {
         await new Promise<void>((resolve) =>
@@ -3338,12 +3426,17 @@ describe("ProactivityService", () => {
     });
     await tRoomy.enable();
     await copied(tRoomy, SHOT, 1);
+    await tRoomy.clock.advanceTo(tRoomy.clock.now() + 130_000);
     tRoomy.events().focus(focus("看看我刚截的图"));
-    await tRoomy.clock.advanceTo(tRoomy.clock.now() + STABLE_TEXT_CJK_MS);
+    await tRoomy.clock.advanceTo(tRoomy.clock.now() + 250);
     await tRoomy.clock.advanceTo(tRoomy.clock.now() + T1_BUDGET_MS - 500);
-    await tRoomy.clock.advanceTo(tRoomy.clock.now() + 100);
     expect(tRoomy.shown).toHaveLength(1);
-    expect(tRoomy.shown[0]!.thumbnailPngBase64).toBe("thumb-base64");
+    expect(tRoomy.shown[0]!.thumbnailPngBase64).toBeNull();
+    expect(tRoomy.thumbnailUpdates).toEqual([]);
+    await tRoomy.clock.advanceTo(tRoomy.clock.now() + 100);
+    expect(tRoomy.thumbnailUpdates).toEqual([
+      { cardId: tRoomy.shown[0]!.cardId, png: "thumb-base64" },
+    ]);
   });
 
   it("logs hard_refusal in eval diagnostics when a draft contains a refusal", async () => {
@@ -3360,6 +3453,1014 @@ describe("ProactivityService", () => {
     const state = await t.service.state();
     expect(state.diagnostics?.lastEvalDecision).toBe("abstain");
     expect(state.diagnostics?.lastEvalReason).toBe("hard_refusal");
+  });
+
+  it("pauses on Chinese IME composing for the same target without hiding card or killing in-flight T1, and hides on window switch or privacy veto", async () => {
+    let resolveT1!: (v: typeof SURE) => void;
+    let t1Aborted = false;
+    const t = setup({
+      fileDecide: async (_req, signal) => {
+        signal.addEventListener("abort", () => {
+          t1Aborted = true;
+        });
+        return new Promise((resolve) => {
+          resolveT1 = resolve;
+        });
+      },
+    });
+    await t.enable({ ...t.on, fileCloudRankEnabled: true });
+    await copied(t, SHOT, 1);
+    await t.clock.advanceTo(t.clock.now() + 130_000);
+
+    // 1. Chrome AXTextArea: start T1 in flight, then send continuous IME composing frames.
+    const chromeOpts = { bundleId: "com.google.Chrome", appName: "Chrome", cjk: true };
+    t.events().focus(focus("看看我刚截的图", chromeOpts));
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.decideCalls).toHaveLength(1);
+    const imeFrame = focus("", {
+      ...chromeOpts,
+      veto: "ime_composing",
+      markedTextLength: 3,
+    });
+    t.events().focus(imeFrame);
+    t.events().focus({
+      ...imeFrame,
+      element: { ...imeFrame.element!, markedTextLength: 5 },
+    });
+    expect(t1Aborted).toBe(false);
+
+    // T1 finishes while IME is still composing: deferred, not shown over candidate window.
+    resolveT1(SURE);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.shown).toHaveLength(0);
+
+    // Ending IME on the same instance with unchanged text + full debounce commits deferred card with 0 duplicate T1 calls.
+    t.events().focus(focus("看看我刚截的图", chromeOpts));
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.shown).toHaveLength(1);
+    expect(t.decideCalls).toHaveLength(1);
+
+    // Re-entering IME on Chrome AXTextArea keeps card alive; copy is blocked, drag_started does not hide, drag_completed is accepted.
+    t.events().focus(imeFrame);
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(0);
+    t.act(t.shown[0]!.cardId, "copy");
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(0);
+    t.act(t.shown[0]!.cardId, "drag_started");
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(0);
+    t.act(t.shown[0]!.cardId, "drag_completed");
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(1);
+
+    // Fresh evidence during IME after shownMoment already showed must NOT re-trigger on IME cancel.
+    t.events().focus(imeFrame);
+    await copied(t, `${HOME}/Desktop/Screenshot 2026-01-15 at 12.01.00.png`, 2);
+    t.events().focus(focus("看看我刚截的图", chromeOpts));
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.decideCalls).toHaveLength(1);
+
+    // Re-entering IME after cancel, then committing new text discards old state and runs a fresh evaluation.
+    await t.clock.advanceTo(t.clock.now() + 130_000);
+    t.events().focus(imeFrame);
+    t.events().focus(focus("把刚才那张图发给你", chromeOpts));
+    await t.clock.advanceTo(t.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(t.decideCalls).toHaveLength(2);
+    resolveT1(SURE);
+    await t.clock.advanceTo(t.clock.now());
+    expect(t.shown).toHaveLength(2);
+
+    // Screen share while card is visible in IME hides card and clears IME state cleanly.
+    t.events().focus(imeFrame);
+    t.events().environment({ ...CALM, screenSharing: true });
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(2);
+
+    // Fresh evidence during IME past 15s (16s) must NOT re-trigger on IME cancel.
+    const tStale = setup({ fileDecide: async () => null });
+    await tStale.enable({ ...tStale.on, fileCloudRankEnabled: true });
+    await type(tStale, focus("看看我刚截的图", chromeOpts), STABLE_TEXT_CJK_MS);
+    await tStale.clock.advanceTo(tStale.clock.now() + 16_000);
+    tStale.events().focus(imeFrame);
+    await copied(tStale, SHOT, 3);
+    tStale.events().focus(focus("看看我刚截的图", chromeOpts));
+    await tStale.clock.advanceTo(tStale.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(tStale.decideCalls).toHaveLength(0);
+
+    // R3-BB1: Slack resolves mid-debounce (50ms) and post-debounce (500ms) -> 1 anchored file-decide, 1 card each.
+    for (const resolveAfterMs of [50, 500]) {
+      let resolveSlack!: (v: typeof VISIBLE) => void;
+      const tSlack = await withDiscussion(
+        async () => SURE,
+        () =>
+          new Promise((r) => {
+            resolveSlack = r;
+          })
+      );
+      const url =
+        "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000100";
+      const base = focus("就先这么办吧", chromeOpts);
+      tSlack.events().focus({ ...base, window: { ...base.window!, anchorUrl: url } });
+      await tSlack.clock.advanceTo(tSlack.clock.now() + resolveAfterMs);
+      resolveSlack(VISIBLE);
+      await tSlack.clock.advanceTo(tSlack.clock.now());
+      await tSlack.clock.advanceTo(tSlack.clock.now() + STABLE_TEXT_CJK_MS + 50);
+      expect(tSlack.decideCalls).toHaveLength(1);
+      expect(tSlack.decideCalls[0]!.anchor?.type).toBe("slack");
+      expect(tSlack.shown).toHaveLength(1);
+    }
+
+    // R3-BB2: shown card -> IME -> Slack resolves -> 10s closed(timeout) -> cancel IME -> no second file-decide.
+    let resolveR3!: (v: typeof VISIBLE) => void;
+    const tR3 = setup({
+      fileDecide: async () => SURE,
+      resolveSlack: () =>
+        new Promise((r) => {
+          resolveR3 = r;
+        }),
+    });
+    await tR3.enable({ ...tR3.on, fileCloudRankEnabled: true });
+    await copied(tR3, SHOT, 1);
+    await tR3.clock.advanceTo(tR3.clock.now() + 130_000);
+    const urlR3 =
+      "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000100";
+    const fR3 = focus("看看我刚截的图", chromeOpts);
+    const fR3Slack = { ...fR3, window: { ...fR3.window!, anchorUrl: urlR3 } };
+    await type(tR3, fR3Slack, STABLE_TEXT_CJK_MS);
+    expect(tR3.decideCalls).toHaveLength(1);
+    expect(tR3.shown).toHaveLength(1);
+    const fR3Ime = focus("", {
+      ...chromeOpts,
+      veto: "ime_composing",
+      markedTextLength: 2,
+    });
+    tR3.events().focus({ ...fR3Ime, window: { ...fR3Ime.window!, anchorUrl: urlR3 } });
+    resolveR3(VISIBLE);
+    await tR3.clock.advanceTo(tR3.clock.now() + 10_000);
+    tR3.hostSays({ type: "closed", cardId: tR3.shown[0]!.cardId, reason: "timeout" });
+    tR3.events().focus(fR3Slack);
+    await tR3.clock.advanceTo(tR3.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(tR3.decideCalls).toHaveLength(1);
+    expect(tR3.shown).toHaveLength(1);
+  });
+
+  it("decouples Slack web thread resolution from local T0-A matching, keeps identity stable when Slack resolves during IME, and isolates unresolved threads A->B", async () => {
+    const observedUrls: (string | null)[] = [];
+    const anchorObserver = {
+      acceptsAnchors: true,
+      focus: (obs: { url: string | null }) => observedUrls.push(obs.url),
+      clipboard: () => undefined,
+      privacyVeto: () => undefined,
+      sensorRunning: () => undefined,
+    };
+    const slackA =
+      "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000100";
+    const slackB =
+      "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000200";
+    const slackFocus = (url: string, extra: Parameters<typeof focus>[1] = {}) => {
+      const f = focus(`发你 "${SHOT.split("/").pop()}"`, {
+        bundleId: "com.google.Chrome",
+        appName: "Chrome",
+        ...extra,
+      });
+      return { ...f, window: { ...f.window!, anchorUrl: url } };
+    };
+
+    // Pending lookup: T0-A triggers locally, T/R receives url: null; resolving Slack during IME keeps card & IME intact; A->B hides A's card.
+    let resolveSlackFn!: (v: { team: string; host: string; channel: string }) => void;
+    const tPending = setup({
+      resolveSlack: () =>
+        new Promise((resolve) => {
+          resolveSlackFn = resolve;
+        }),
+    });
+    tPending.service.setAnchorObserver(anchorObserver);
+    await withScreenshot(tPending);
+    await type(tPending, slackFocus(slackA));
+    expect(tPending.shown).toHaveLength(1);
+    expect(observedUrls.at(-1)).toBeNull();
+    // Enter IME on thread A, then resolve Slack A: card must stay alive (same stable trackerKey).
+    tPending
+      .events()
+      .focus(slackFocus(slackA, { veto: "ime_composing", markedTextLength: 2 }));
+    resolveSlackFn({ team: "T123456", host: "acme", channel: "C123456" });
+    await tPending.clock.advanceTo(tPending.clock.now());
+    expect(tPending.host.filter((h) => h.startsWith("hide:"))).toHaveLength(0);
+    // Switching to thread B in same window hides A's card.
+    tPending.events().focus(slackFocus(slackB));
+    expect(tPending.host.filter((h) => h.startsWith("hide:"))).toHaveLength(1);
+
+    // Denied lookup and missing resolver also allow local T0-A.
+    const tDenied = setup({ resolveSlack: async () => "denied" as const });
+    await withScreenshot(tDenied);
+    await type(tDenied, slackFocus(slackA));
+    expect(tDenied.shown).toHaveLength(1);
+
+    const tNoResolver = setup({ resolveSlack: undefined });
+    await withScreenshot(tNoResolver);
+    await type(tNoResolver, slackFocus(slackA));
+    expect(tNoResolver.shown).toHaveLength(1);
+  });
+
+  it("counts t1_shown only on unoccluded shown receipt, records host_skipped, allowlists skipped_reason without PII, and handles ok:true with skipped_reason:null", async () => {
+    // 1. host_skipped does not increment t1_shown
+    const tSkip = setup({ fileDecide: async () => SURE, autoShown: false });
+    await tSkip.enable({ ...tSkip.on, fileCloudRankEnabled: true });
+    await copied(tSkip, SHOT, 1);
+    await tSkip.clock.advanceTo(tSkip.clock.now() + 130_000);
+    await type(tSkip, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect(tSkip.shown).toHaveLength(1);
+    expect(tSkip.service.telemetry.funnelSnapshot()).toMatchObject({
+      t1_selected: 1,
+      t1_shown: 0,
+      host_skipped: 0,
+    });
+    tSkip.hostSays({
+      type: "skipped",
+      cardId: tSkip.shown[0]!.cardId,
+      reason: "occluded",
+    });
+    expect(tSkip.service.telemetry.funnelSnapshot()).toMatchObject({
+      t1_selected: 1,
+      t1_shown: 0,
+      host_skipped: 1,
+    });
+
+    // 2. no_receipt counts host_skipped and leaves t1_shown at 0
+    const tReceipt = setup({ fileDecide: async () => SURE, autoShown: false });
+    await tReceipt.enable({ ...tReceipt.on, fileCloudRankEnabled: true });
+    await copied(tReceipt, SHOT, 1);
+    await tReceipt.clock.advanceTo(tReceipt.clock.now() + 130_000);
+    await type(tReceipt, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    await tReceipt.clock.advanceTo(tReceipt.clock.now() + 2_000);
+    expect(tReceipt.service.telemetry.funnelSnapshot()).toMatchObject({
+      t1_selected: 1,
+      t1_shown: 0,
+      host_skipped: 1,
+    });
+
+    // 3. Server { ok: false, skipped_reason } preserves allowlisted code and maps non-allowlisted digits to unknown
+    const tServerSkip = setup({
+      fileDecide: async () => ({
+        ok: false as const,
+        skipped_reason: "budget_exhausted",
+      }),
+    });
+    await tServerSkip.enable({ ...tServerSkip.on, fileCloudRankEnabled: true });
+    await copied(tServerSkip, SHOT, 1);
+    await tServerSkip.clock.advanceTo(tServerSkip.clock.now() + 130_000);
+    await type(tServerSkip, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect(tServerSkip.service.telemetry.funnelSnapshot()).toMatchObject({
+      t1_skipped: 1,
+      t1_no_answer: 0,
+      t1_shown: 0,
+    });
+    expect((await tServerSkip.service.state()).diagnostics?.lastEvalReason).toBe(
+      "t1_skipped:budget_exhausted"
+    );
+
+    const tDigits = setup({
+      fileDecide: async () => ({
+        ok: false as const,
+        skipped_reason: "2025550142",
+      }),
+    });
+    await tDigits.enable({ ...tDigits.on, fileCloudRankEnabled: true });
+    await copied(tDigits, SHOT, 1);
+    await tDigits.clock.advanceTo(tDigits.clock.now() + 130_000);
+    await type(tDigits, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect((await tDigits.service.state()).diagnostics?.lastEvalReason).toBe(
+      "t1_skipped:unknown"
+    );
+
+    // 4. { ok: true, ..., skipped_reason: null } is treated as a normal ranking answer, not a skip
+    const tOkWithNullSkip = setup({
+      fileDecide: async () =>
+        ({ ...SURE, ok: true as const, skipped_reason: null }) as never,
+    });
+    await tOkWithNullSkip.enable({ ...tOkWithNullSkip.on, fileCloudRankEnabled: true });
+    await copied(tOkWithNullSkip, SHOT, 1);
+    await tOkWithNullSkip.clock.advanceTo(tOkWithNullSkip.clock.now() + 130_000);
+    await type(tOkWithNullSkip, focus("看看我刚截的图"), STABLE_TEXT_CJK_MS);
+    expect(tOkWithNullSkip.shown).toHaveLength(1);
+    expect(tOkWithNullSkip.service.telemetry.funnelSnapshot().t1_shown).toBe(1);
+  });
+
+  it("revokes fresh-evidence eligibility on policy invalidation or focusMoved, and queues Slack-resolved reeval behind in-flight unanchored T1 after IME cancel", async () => {
+    // R4-BB1a: browserPage(THREAD) -> no_evidence -> block Chrome in settings -> copy screenshot -> 0 requests, 0 cards
+    const tBlocked = setup({ fileDecide: async () => SURE });
+    await tBlocked.enable({ ...tBlocked.on, fileCloudRankEnabled: true });
+    await type(tBlocked, browserPage(THREAD), 500);
+    expect(tBlocked.decideCalls).toHaveLength(0);
+    await tBlocked.service.applySettings({
+      ...tBlocked.on,
+      fileCloudRankEnabled: true,
+      blockedAppBundleIds: ["com.google.Chrome"],
+    });
+    await copied(tBlocked, SHOT, 1);
+    await tBlocked.clock.advanceTo(tBlocked.clock.now() + 500);
+    expect(tBlocked.decideCalls).toHaveLength(0);
+    expect(tBlocked.shown).toHaveLength(0);
+
+    // R4-BB1b: browserPage(THREAD) -> no_evidence -> focusMoved(2) -> copy screenshot -> 0 requests, 0 cards
+    const tMoved = setup({ fileDecide: async () => SURE });
+    await tMoved.enable({ ...tMoved.on, fileCloudRankEnabled: true });
+    await type(tMoved, browserPage(THREAD), 500);
+    expect(tMoved.decideCalls).toHaveLength(0);
+    tMoved.events().focusMoved?.({ type: "focus_moved", focusChangeEpoch: 2 });
+    await copied(tMoved, SHOT, 1);
+    await tMoved.clock.advanceTo(tMoved.clock.now() + 500);
+    expect(tMoved.decideCalls).toHaveLength(0);
+    expect(tMoved.shown).toHaveLength(0);
+
+    // R4-BB1c: Chrome editable composer in IME -> block Chrome -> copy screenshot & cancel IME -> 0 requests
+    const chromeOpts = { bundleId: "com.google.Chrome", appName: "Chrome" };
+    const tBlockedIme = setup({ fileDecide: async () => SURE });
+    await tBlockedIme.enable({ ...tBlockedIme.on, fileCloudRankEnabled: true });
+    tBlockedIme.events().focus(focus("看看我刚截的图", chromeOpts));
+    tBlockedIme
+      .events()
+      .focus(focus("", { ...chromeOpts, veto: "ime_composing", markedTextLength: 2 }));
+    await tBlockedIme.service.applySettings({
+      ...tBlockedIme.on,
+      fileCloudRankEnabled: true,
+      blockedAppBundleIds: ["com.google.Chrome"],
+    });
+    await copied(tBlockedIme, SHOT, 1);
+    await tBlockedIme.clock.advanceTo(tBlockedIme.clock.now() + 500);
+    expect(tBlockedIme.decideCalls).toHaveLength(0);
+    expect(tBlockedIme.shown).toHaveLength(0);
+    tBlockedIme.events().focus(focus("看看我刚截的图", chromeOpts));
+    await tBlockedIme.clock.advanceTo(tBlockedIme.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(tBlockedIme.decideCalls).toHaveLength(0);
+    expect(tBlockedIme.shown).toHaveLength(0);
+
+    // R4-BB2: pending Chrome Slack unanchored T1 in flight -> IME -> Slack resolves -> cancel IME (10ms) ->
+    // first T1 returns low-score none (20ms) -> 2nd anchored file-decide fires and shows 1 card.
+    let resolveSlack!: (v: { team: string; host: string; channel: string }) => void;
+    let resolveFirstT1!: (v: {
+      need_bp: number;
+      pick: string;
+      top1_bp: number;
+      margin_bp: number;
+    }) => void;
+    let decideCount = 0;
+    const tQueue = setup({
+      resolveSlack: () =>
+        new Promise((resolve) => {
+          resolveSlack = resolve;
+        }),
+      fileDecide: async () => {
+        decideCount++;
+        if (decideCount === 1)
+          return new Promise((resolve) => {
+            resolveFirstT1 = resolve;
+          });
+        return SURE;
+      },
+    });
+    await tQueue.enable({ ...tQueue.on, fileCloudRankEnabled: true });
+    await copied(tQueue, SHOT, 1);
+    await tQueue.clock.advanceTo(tQueue.clock.now() + 130_000);
+    const slackUrl =
+      "https://app.slack.com/client/T123456/C123456/thread/C123456-1700000000.000100";
+    const fBase = focus("看看我刚截的图", chromeOpts);
+    const fSlack = { ...fBase, window: { ...fBase.window!, anchorUrl: slackUrl } };
+    tQueue.events().focus(fSlack);
+    await tQueue.clock.advanceTo(tQueue.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(tQueue.decideCalls).toHaveLength(1);
+    expect(tQueue.decideCalls[0]!.anchor).toBeUndefined();
+    const fIme = focus("", {
+      ...chromeOpts,
+      veto: "ime_composing",
+      markedTextLength: 2,
+    });
+    tQueue
+      .events()
+      .focus({ ...fIme, window: { ...fIme.window!, anchorUrl: slackUrl } });
+    resolveSlack(VISIBLE);
+    await tQueue.clock.advanceTo(tQueue.clock.now() + 10);
+    // Cancel IME back to original text while first unanchored T1 is still in flight
+    tQueue.events().focus(fSlack);
+    await tQueue.clock.advanceTo(tQueue.clock.now() + 20);
+    // First unanchored T1 returns low score -> queued reeval fires 2nd anchored T1
+    resolveFirstT1({ need_bp: 1000, pick: "none", top1_bp: 1000, margin_bp: 0 });
+    await tQueue.clock.advanceTo(tQueue.clock.now());
+    await tQueue.clock.advanceTo(tQueue.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(tQueue.decideCalls).toHaveLength(2);
+    expect(tQueue.decideCalls[1]!.anchor).toBeDefined();
+    expect(tQueue.shown).toHaveLength(1);
+  });
+
+  it("keeps unnamed L0 and T1 cards and in-flight T1 alive on benign appends, withdraws on clause/refusal/filename, backfills thumbnail async, and prewarms on demand", async () => {
+    // 1. Prewarm only on fresh T0 or send/file cue; never when idle, paused, locked, or private window.
+    const pw = setup();
+    await pw.enable();
+    expect(pw.prewarms()).toBe(0);
+    pw.events().focus(focus("发你截图", { title: "Private Browsing" }));
+    expect(pw.prewarms()).toBe(0);
+    pw.events().focus(focus("hello world"));
+    expect(pw.prewarms()).toBe(0);
+    pw.events().focus(focus("发你这个"));
+    expect(pw.prewarms()).toBe(1);
+    await copied(pw, SHOT, 10);
+    expect(pw.prewarms()).toBe(2);
+
+    // 2. Unnamed L0 card stays on benign append, hides immediately on clause break, refusal, new filename, or media conflict.
+    const l0 = setup();
+    await l0.enable();
+    await copied(l0, SHOT, 1);
+    await type(l0, focus("发你截图"));
+    expect(l0.shown).toHaveLength(1);
+    const l0Id = l0.shown[0]!.cardId;
+    l0.events().focus(focus("发你截图看看"));
+    expect(l0.host).not.toContain(`hide:${l0Id}:immediate`);
+    l0.events().focus(focus("发你截图看看 report.pdf"));
+    expect(l0.host.at(-1)).toBe(`hide:${l0Id}:immediate`);
+
+    // 2b. Unnamed L0 screenshot card hides on benign append introducing a non-image doc noun ("看看这个" -> "看看这个的合同"),
+    //     and an in-flight L0 screenshot verify blocks commit when that append arrives before verify finishes.
+    type WatchArgs = Parameters<NonNullable<ProactivityServiceDeps["watchFiles"]>>;
+    let fireL0c!: WatchArgs[0];
+    let stampL0c!: WatchArgs[1];
+    const l0c = setup({
+      watchFiles: (onFile, stamp) => {
+        fireL0c = onFile;
+        stampL0c = stamp;
+        return () => undefined;
+      },
+    });
+    await l0c.enable();
+    fireL0c(SHOT, "screenshot", stampL0c());
+    await type(l0c, focus("给你看这个文件"));
+    expect(l0c.shown).toHaveLength(1);
+    l0c.events().focus(focus("给你看这个文件的合同"));
+    expect(l0c.host.at(-1)).toBe(`hide:${l0c.shown[0]!.cardId}:immediate`);
+
+    // R6: generic EN "I'll send the file" on PNG hides immediately on benign append " as a PDF" / " (PDF)".
+    for (const suffix of [" as a PDF", " (PDF)"]) {
+      const r6 = setup();
+      await r6.enable();
+      await copied(r6, SHOT, 1);
+      await type(r6, focus("I'll send the file"));
+      expect(r6.shown).toHaveLength(1);
+      r6.events().focus(focus(`I'll send the file${suffix}`));
+      expect(r6.host.at(-1)).toBe(`hide:${r6.shown[0]!.cardId}:immediate`);
+    }
+
+    let fireL0f!: WatchArgs[0];
+    let stampL0f!: WatchArgs[1];
+    let resolveStat!: (
+      v: Awaited<ReturnType<ProactivityServiceDeps["statProbe"]>>
+    ) => void;
+    const l0f = setup({
+      watchFiles: (onFile, stamp) => {
+        fireL0f = onFile;
+        stampL0f = stamp;
+        return () => undefined;
+      },
+      statProbe: () =>
+        new Promise((r) => {
+          resolveStat = r;
+        }),
+    });
+    await l0f.enable();
+    fireL0f(SHOT, "screenshot", stampL0f());
+    await type(l0f, focus("给你看这个文件"));
+    l0f.events().focus(focus("给你看这个文件的合同"));
+    resolveStat({ inodeKey: "1:1", mtimeMs: l0f.clock.now(), size: 100 });
+    await l0f.clock.advanceTo(l0f.clock.now());
+    expect(l0f.shown).toHaveLength(0);
+
+    // 3. In-flight T1 survives benign append (updates focusAtShow), but blocks commit if clause/refusal arrives;
+    //    async thumbnail drops when cardId becomes stale.
+    let resolveT1!: (v: FileDecideResponse) => void;
+    let resolveThumb!: (v: string | null) => void;
+    const t1 = setup({
+      fileDecide: () =>
+        new Promise((r) => {
+          resolveT1 = r;
+        }),
+      thumbnail: () =>
+        new Promise((r) => {
+          resolveThumb = r;
+        }),
+    });
+    await t1.enable({ ...t1.on, fileCloudRankEnabled: true });
+    await copied(t1, SHOT, 1);
+    await t1.clock.advanceTo(t1.clock.now() + 130_000);
+    await type(t1, focus("发你报价单"));
+    expect(t1.decideCalls).toHaveLength(1);
+    t1.events().focus(focus("发你报价单看看"));
+    resolveT1(SURE);
+    await t1.clock.advanceTo(t1.clock.now());
+    expect(t1.shown).toHaveLength(1);
+    expect(t1.shown[0]!.thumbnailPngBase64).toBeNull();
+    // Hide card before async thumbnail returns -> stale cardId update must not be sent.
+    t1.events().focus(focus("发你报价单看看算了"));
+    expect(t1.host.at(-1)).toBe(`hide:${t1.shown[0]!.cardId}:immediate`);
+    resolveThumb("late-thumb");
+    await t1.clock.advanceTo(t1.clock.now());
+    expect(t1.thumbnailUpdates).toEqual([]);
+
+    // 4. R1-BB2/BB4/BB5/BB6 regressions:
+    //    - stepwise backspace hides card ("发你刚截的图" -> "发你刚截的图看看" -> "发你刚截的图看");
+    //    - focusAtShow binds to latest so post-show append <= 12 cps from latest (> 12 from evalStart) stays;
+    //    - IME composing + 2nd T0 blocks deferredImeShow;
+    //    - in-flight L0 media conflict triggers 1 cloud T1 re-eval on updated text;
+    //    - dynamic pageOrigin exclusion hides card and drops late thumbnail; privacy-vetoed focus never prewarms.
+    const stepT = setup();
+    await stepT.enable();
+    await copied(stepT, SHOT, 1);
+    await type(stepT, focus("发你截图"));
+    const stepId = stepT.shown[0]!.cardId;
+    stepT.events().focus(focus("发你截图看看"));
+    expect(stepT.host).not.toContain(`hide:${stepId}:immediate`);
+    stepT.events().focus(focus("发你截图看"));
+    expect(stepT.host.at(-1)).toBe(`hide:${stepId}:immediate`);
+
+    let resolveLatestT1!: (v: FileDecideResponse) => void;
+    const latestT = setup({
+      fileDecide: () =>
+        new Promise((r) => {
+          resolveLatestT1 = r;
+        }),
+    });
+    await latestT.enable({ ...latestT.on, fileCloudRankEnabled: true });
+    await copied(latestT, SHOT, 1);
+    await latestT.clock.advanceTo(latestT.clock.now() + 130_000);
+    await type(latestT, focus("发你报价单"));
+    latestT.events().focus(focus("发你报价单看看这个吧")); // +5 cps during in-flight
+    resolveLatestT1(SURE);
+    await latestT.clock.advanceTo(latestT.clock.now());
+    const latestId = latestT.shown[0]!.cardId;
+    // +9 cps from latest (total +14 > 12 from evalStartText) must stay because focusAtShow is latest.
+    latestT.events().focus(focus("发你报价单看看这个吧谢谢啦真的麻烦你了"));
+    expect(latestT.host).not.toContain(`hide:${latestId}:immediate`);
+
+    let fireIme!: WatchArgs[0];
+    let stampIme!: WatchArgs[1];
+    const imeT = setup({
+      watchFiles: (onFile, stamp) => {
+        fireIme = onFile;
+        stampIme = stamp;
+        return () => undefined;
+      },
+    });
+    await imeT.enable();
+    fireIme(SHOT, "screenshot", stampIme());
+    imeT
+      .events()
+      .focus(focus("发你截图", { veto: "ime_composing", markedTextLength: 1 }));
+    await type(imeT, focus("发你截图"));
+    expect(imeT.shown).toHaveLength(1);
+    // Start a fresh L0 while entering IME, admit 2nd T0 during IME -> deferredImeShow must not commit,
+    // and falling through after failed deferredImeShow triggers cloud T1 re-evaluation (R2-BB1).
+    let imeStatCalls = 0;
+    const imeT2 = setup({
+      fileDecide: async () => SURE,
+      statProbe: () => {
+        imeStatCalls += 1;
+        if (imeStatCalls === 1)
+          return new Promise((r) => {
+            resolveStat = r;
+          });
+        return Promise.resolve({
+          inodeKey: "2:2",
+          mtimeMs: imeT2.clock.now(),
+          size: 100,
+        });
+      },
+    });
+    await imeT2.enable({ ...imeT2.on, fileCloudRankEnabled: true });
+    await copied(imeT2, SHOT, 1);
+    await type(imeT2, focus("给你看这个文件"));
+    imeT2
+      .events()
+      .focus(focus("给你看这个文件", { veto: "ime_composing", markedTextLength: 1 }));
+    resolveStat({ inodeKey: "1:1", mtimeMs: imeT2.clock.now(), size: 100 });
+    await imeT2.clock.advanceTo(imeT2.clock.now());
+    await copied(imeT2, `${HOME}/Desktop/shot2.png`, 2);
+    imeT2.events().focus(focus("给你看这个文件"));
+    expect(imeT2.shown).toHaveLength(0);
+    await imeT2.clock.advanceTo(imeT2.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(imeT2.decideCalls).toHaveLength(1);
+
+    // R2-BB2: disabling fileLocalMatchEnabled hides visible T0-A card immediately and drops late thumbnail.
+    let resolveLocalOffThumb!: (v: string | null) => void;
+    const localOff = setup({
+      thumbnail: () =>
+        new Promise((r) => {
+          resolveLocalOffThumb = r;
+        }),
+    });
+    await localOff.enable();
+    await copied(localOff, SHOT, 1);
+    await type(localOff, focus("发你截图"));
+    expect(localOff.shown).toHaveLength(1);
+    await localOff.service.applySettings({
+      ...localOff.on,
+      fileLocalMatchEnabled: false,
+    });
+    expect(localOff.host.at(-1)).toBe(`hide:${localOff.shown[0]!.cardId}:immediate`);
+    resolveLocalOffThumb("late-local-off");
+    await localOff.clock.advanceTo(localOff.clock.now());
+    expect(localOff.thumbnailUpdates).toEqual([]);
+
+    // R2-BB5: removing space ("send it" -> "sendit") breaks strong cue -> hides L0 card immediately.
+    const cueBreak = setup();
+    await cueBreak.enable();
+    await copied(cueBreak, SHOT, 1);
+    await type(cueBreak, focus("attaching this screenshot"));
+    expect(cueBreak.shown).toHaveLength(1);
+    cueBreak.events().focus(focus("attachingthis screenshot"));
+    expect(cueBreak.host.at(-1)).toBe(`hide:${cueBreak.shown[0]!.cardId}:immediate`);
+
+    // R2-BB3: Chrome title=Inbox + blocked pageOrigin -> watchFiles screenshot triggers 0 prewarms and 0 OCR calls.
+    let firePriv!: WatchArgs[0];
+    let stampPriv!: WatchArgs[1];
+    const privOrigin = setup({
+      watchFiles: (onFile, stamp) => {
+        firePriv = onFile;
+        stampPriv = stamp;
+        return () => undefined;
+      },
+    });
+    await privOrigin.enable({
+      ...privOrigin.on,
+      blockedWindowPatterns: ["secret.example.com"],
+    });
+    privOrigin.events().focus(
+      focus("发你截图", {
+        bundleId: "com.google.Chrome",
+        title: "Inbox",
+        pageOrigin: "https://secret.example.com",
+      })
+    );
+    firePriv(SHOT, "screenshot", stampPriv());
+    await privOrigin.clock.advanceTo(privOrigin.clock.now());
+    expect(privOrigin.prewarms()).toBe(0);
+    expect(privOrigin.ocrCalls).toHaveLength(0);
+
+    // R3-BB1 ①: blocked_window takes stamp + delivers screenshot -> switch to normal chat "发你截图":
+    //           0 OCR, 0 prewarms (on screenshot), not admitted, no T0-A card shown.
+    const r3a = setup({
+      watchFiles: (onFile, stamp) => {
+        firePriv = onFile;
+        stampPriv = stamp;
+        return () => undefined;
+      },
+    });
+    await r3a.enable();
+    r3a.events().focus(focus("secret", { veto: "blocked_window" }));
+    firePriv(SHOT, "screenshot", stampPriv());
+    await r3a.clock.advanceTo(r3a.clock.now());
+    expect(r3a.prewarms()).toBe(0);
+    expect(r3a.ocrCalls).toHaveLength(0);
+    await type(r3a, focus("发你截图"));
+    expect(r3a.shown).toHaveLength(0);
+
+    // R3-BB1 ②: stamp taken before entering excluded window -> enter excluded window (bumps admissionEpoch) ->
+    //           switch back to normal chat -> deliver screenshot with stale stamp -> 0 OCR, not admitted, no T0-A.
+    const r3b = setup({
+      watchFiles: (onFile, stamp) => {
+        firePriv = onFile;
+        stampPriv = stamp;
+        return () => undefined;
+      },
+    });
+    await r3b.enable();
+    const staleStamp = stampPriv();
+    r3b.events().focus(focus("secret", { veto: "blocked_window" }));
+    r3b.events().focus(focus("hello"));
+    firePriv(SHOT, "screenshot", staleStamp);
+    await r3b.clock.advanceTo(r3b.clock.now());
+    expect(r3b.prewarms()).toBe(0);
+    expect(r3b.ocrCalls).toHaveLength(0);
+    await type(r3b, focus("发你截图"));
+    expect(r3b.shown).toHaveLength(0);
+
+    // R3-SCB: "看看这个" -> "看看这个的合同" -> enter IME -> stat resolves -> exit IME -> triggers cloud T1 & shows card.
+    let r3ImeStats = 0;
+    const r3Ime = setup({
+      watchFiles: (onFile, stamp) => {
+        firePriv = onFile;
+        stampPriv = stamp;
+        return () => undefined;
+      },
+      statProbe: () => {
+        r3ImeStats += 1;
+        if (r3ImeStats === 1)
+          return new Promise((r) => {
+            resolveStat = r;
+          });
+        return Promise.resolve({
+          inodeKey: "1:1",
+          mtimeMs: r3Ime.clock.now(),
+          size: 100,
+        });
+      },
+      fileDecide: async () => SURE,
+    });
+    await r3Ime.enable({ ...r3Ime.on, fileCloudRankEnabled: true });
+    firePriv(SHOT, "screenshot", stampPriv());
+    await type(r3Ime, focus("看看这个"));
+    r3Ime.events().focus(focus("看看这个的合同"));
+    r3Ime
+      .events()
+      .focus(focus("看看这个的合同", { veto: "ime_composing", markedTextLength: 1 }));
+    resolveStat({ inodeKey: "1:1", mtimeMs: r3Ime.clock.now(), size: 100 });
+    await r3Ime.clock.advanceTo(r3Ime.clock.now());
+    r3Ime.events().focus(focus("看看这个的合同"));
+    await r3Ime.clock.advanceTo(r3Ime.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(r3Ime.decideCalls).toHaveLength(1);
+    expect(r3Ime.shown).toHaveLength(1);
+
+    // R4: Spotlight prewarm deferred while in blocked_window resumes once privacy focus ends.
+    let prewarmRuns = 0;
+    let firstAdmit!: Parameters<NonNullable<ProactivityServiceDeps["prewarmFiles"]>>[0];
+    let finishFirst!: () => void;
+    const r4 = setup({
+      fileDecide: async () => SURE,
+      prewarmFiles: (admit) => {
+        prewarmRuns += 1;
+        if (prewarmRuns === 1) {
+          firstAdmit = admit;
+          return {
+            stop: () => undefined,
+            done: new Promise<void>((r) => {
+              finishFirst = r;
+            }),
+          };
+        }
+        const done = admit({
+          path: `${HOME}/Projects/plan.pdf`,
+        }).then(() => undefined);
+        return { stop: () => undefined, done };
+      },
+    });
+    await r4.enable({ ...r4.on, fileCloudRankEnabled: true });
+    expect(prewarmRuns).toBe(1);
+    r4.events().focus(focus("secret", { veto: "blocked_window" }));
+    await firstAdmit({ path: `${HOME}/Projects/plan.pdf` });
+    finishFirst();
+    await r4.clock.advanceTo(r4.clock.now());
+    expect(prewarmRuns).toBe(1);
+    expect(r4.service.recallPoolSnapshot).toHaveLength(0);
+    r4.events().focus(focus("hello"));
+    await r4.clock.advanceTo(r4.clock.now());
+    expect(prewarmRuns).toBe(2);
+    expect(r4.service.recallPoolSnapshot).toEqual([
+      `${HOME}/Projects/plan.pdf spotlight_recent`,
+    ]);
+    expect(r4.service.localPoolSnapshot).toHaveLength(0);
+    await type(r4, focus("发你计划"));
+    expect(r4.decideCalls).toHaveLength(1);
+    expect(r4.shown).toHaveLength(1);
+    expect(r4.shown[0]!.fileName).toBe("plan.pdf");
+
+    // R1-BB5: in-flight L0 blocked by benign-append media conflict schedules 1 cloud T1 re-eval on updated text.
+    let statCalls = 0;
+    const reevalT = setup({
+      watchFiles: (onFile, stamp) => {
+        fireL0f = onFile;
+        stampL0f = stamp;
+        return () => undefined;
+      },
+      statProbe: () => {
+        statCalls += 1;
+        if (statCalls === 1)
+          return new Promise((r) => {
+            resolveStat = r;
+          });
+        return Promise.resolve({
+          inodeKey: "1:1",
+          mtimeMs: reevalT.clock.now(),
+          size: 100,
+        });
+      },
+      fileDecide: async () => SURE,
+    });
+    await reevalT.enable({ ...reevalT.on, fileCloudRankEnabled: true });
+    fireL0f(SHOT, "screenshot", stampL0f());
+    await type(reevalT, focus("给你看这个文件"));
+    reevalT.events().focus(focus("给你看这个文件的合同"));
+    resolveStat({ inodeKey: "1:1", mtimeMs: reevalT.clock.now(), size: 100 });
+    await reevalT.clock.advanceTo(reevalT.clock.now());
+    await reevalT.clock.advanceTo(reevalT.clock.now() + STABLE_TEXT_CJK_MS);
+    expect(reevalT.decideCalls).toHaveLength(1);
+    expect(reevalT.decideCalls[0]!.input_text).toBe("给你看这个文件的合同");
+
+    // R1-BB6: dynamic pageOrigin exclusion hides visible card & drops late thumbnail; privacy focus never prewarms.
+    let resolveOrigThumb!: (v: string | null) => void;
+    const origT = setup({
+      thumbnail: () =>
+        new Promise((r) => {
+          resolveOrigThumb = r;
+        }),
+    });
+    await origT.enable();
+    await copied(origT, SHOT, 1);
+    await type(
+      origT,
+      focus("发你截图", {
+        bundleId: "com.google.Chrome",
+        title: "Work Chat",
+        pageOrigin: "https://secret.example.com",
+      })
+    );
+    expect(origT.shown).toHaveLength(1);
+    await origT.service.applySettings({
+      ...origT.on,
+      blockedWindowPatterns: ["secret.example.com"],
+    });
+    expect(origT.host.at(-1)).toBe(`hide:${origT.shown[0]!.cardId}:immediate`);
+    resolveOrigThumb("late-origin-thumb");
+    await origT.clock.advanceTo(origT.clock.now());
+    expect(origT.thumbnailUpdates).toEqual([]);
+    const prewarmBefore = origT.prewarms();
+    origT.events().focus(focus("发你", { title: "Private Browsing" }));
+    await copied(origT, `${HOME}/Desktop/shot3.png`, 2);
+    expect(origT.prewarms()).toBe(prewarmBefore);
+  });
+
+  it("counts drag acceptance only on drag_completed, defers live-card hide for non-privacy cross-app drag, fails closed on privacy/closed, and logs zero-PII funnel_summary", async () => {
+    const t = setup();
+    await withScreenshot(t);
+    await type(t, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const first = t.shown[0]!;
+    t.act(first.cardId, "drag_started");
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(0);
+    expect(
+      t.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(0);
+    // Non-privacy focus move while dragging sends non-immediate hide once, survives 2nd frame geometry jitter (BB-2),
+    // blocks copy/attach/dismiss during leaving (BB-3), and accepts on drag_completed.
+    t.events().focus(focus("other", { bundleId: "com.apple.TextEdit", windowId: 99 }));
+    const hidesAfterFirstMove = t.host.filter((h) => h.startsWith("hide:")).length;
+    expect(t.host.at(-1)).toBe(`hide:${first.cardId}`);
+    t.events().focus(
+      focus("other", {
+        bundleId: "com.apple.TextEdit",
+        windowId: 99,
+        frame: { x: 301, y: 500, width: 400, height: 40 },
+      })
+    );
+    expect(t.host.filter((h) => h.startsWith("hide:"))).toHaveLength(
+      hidesAfterFirstMove
+    );
+    t.act(first.cardId, "copy");
+    t.act(first.cardId, "dismiss");
+    expect(t.sent.filter((m) => m.type === "copy_file")).toHaveLength(0);
+    expect(
+      t.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(0);
+    // Drop succeeds -> drag_completed matches live card and counts accepted.
+    t.act(first.cardId, "drag_completed");
+    expect(
+      t.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(1);
+
+    // Stopping emits zero-PII funnel_summary with t0_exact_selected and latency fields.
+    await t.service.setPaused({ paused: true });
+    const summaryLogs = t.diagLogs.filter((l) => l.event === "funnel_summary");
+    expect(summaryLogs).toHaveLength(1);
+    expect(summaryLogs[0]!.fields).toMatchObject({
+      t0_selected: 1,
+      t0_exact_selected: 1,
+      t0_l0_selected: 0,
+    });
+
+    // BB-1: adding current focused target app to blockedAppBundleIds mid-drag hides immediately and rejects drag_completed.
+    const bb1 = setup();
+    await withScreenshot(bb1);
+    await type(bb1, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const bb1Card = bb1.shown[0]!;
+    bb1.act(bb1Card.cardId, "drag_started");
+    bb1
+      .events()
+      .focus(focus("other", { bundleId: "com.apple.TextEdit", windowId: 199 }));
+    await bb1.service.applySettings({
+      ...bb1.on,
+      blockedAppBundleIds: ["com.apple.TextEdit"],
+    });
+    expect(bb1.host.at(-1)).toBe(`hide:${bb1Card.cardId}:immediate`);
+    bb1.act(bb1Card.cardId, "drag_completed");
+    expect(
+      bb1.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(0);
+
+    // BB-2: same-window non-privacy veto=no_focus across two frames (window.frame.x 0->1) preserves drag and accepts once.
+    const bb2 = setup();
+    await withScreenshot(bb2);
+    await type(bb2, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const bb2Card = bb2.shown[0]!;
+    bb2.act(bb2Card.cardId, "drag_started");
+    const nf0 = {
+      ...focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"),
+      veto: "no_focus" as const,
+      window: {
+        windowId: 42,
+        title: "Slack",
+        documentPath: null,
+        pageOrigin: null,
+        anchorUrl: null,
+        fullscreen: false,
+        frame: { x: 0, y: 0, width: 1200, height: 800 },
+      },
+      element: null,
+    };
+    bb2.events().focus(nf0);
+    const bb2Hides = bb2.host.filter((h) => h.startsWith("hide:")).length;
+    expect(bb2.host.at(-1)).toBe(`hide:${bb2Card.cardId}`);
+    bb2.events().focus({
+      ...nf0,
+      window: { ...nf0.window, frame: { ...nf0.window.frame, x: 1 } },
+    });
+    expect(bb2.host.filter((h) => h.startsWith("hide:"))).toHaveLength(bb2Hides);
+    bb2.act(bb2Card.cardId, "drag_completed");
+    expect(
+      bb2.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(1);
+
+    // BB-3: out-of-order drag_completed in idle state is ignored.
+    const idleT = setup();
+    await withScreenshot(idleT);
+    await type(idleT, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    idleT.act(idleT.shown[0]!.cardId, "drag_completed");
+    expect(
+      idleT.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(0);
+
+    // BB-5: hard_refusal + two never-resolving T1 calls -> close() synchronously flushes 1 complete funnel_summary with 0 duplicates.
+    const bb5 = setup({ fileDecide: () => new Promise(() => {}) });
+    await bb5.enable({ ...bb5.on, fileCloudRankEnabled: true });
+    await copied(bb5, `${HOME}/Desktop/a.png`, 1);
+    await copied(bb5, `${HOME}/Desktop/b.png`, 2);
+    await type(bb5, focus("不要发了"));
+    expect(bb5.service.telemetry.funnelSnapshot().hard_refusal).toBe(1);
+    await bb5.clock.advanceTo(bb5.clock.now() + 299_000);
+    await type(bb5, focus("把那张图发给你", { windowId: 53 }));
+    await type(bb5, focus("把那张图发给你", { windowId: 54 }));
+    expect(bb5.decideCalls).toHaveLength(2);
+    await bb5.service.close();
+    const bb5Summaries = bb5.diagLogs.filter((l) => l.event === "funnel_summary");
+    expect(bb5Summaries).toHaveLength(1);
+    expect(bb5Summaries[0]!.fields).toMatchObject({
+      hard_refusal: 1,
+      decided: 2,
+      t1_sent: 2,
+      abstained_other: 2,
+    });
+    await bb5.clock.advanceTo(bb5.clock.now() + 5_000);
+    await Promise.resolve();
+    expect(bb5.diagLogs.filter((l) => l.event === "funnel_summary")).toHaveLength(1);
+
+    // Fail-closed: privacy veto forgets card immediately so late drag_completed is ignored.
+    const u = setup();
+    await withScreenshot(u);
+    await type(u, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const second = u.shown[0]!;
+    u.act(second.cardId, "drag_started");
+    u.events().focus(focus("other", { title: "Private Browsing", windowId: 100 }));
+    expect(u.host.at(-1)).toBe(`hide:${second.cardId}:immediate`);
+    u.act(second.cardId, "drag_completed");
+    expect(
+      u.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(0);
+
+    // Fail-closed: cancelled drag emits drag_cancelled + closed -> forgets card so late drag_completed is ignored.
+    const v = setup();
+    await withScreenshot(v);
+    await type(v, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const third = v.shown[0]!;
+    v.act(third.cardId, "drag_started");
+    v.events().focus(focus("other", { bundleId: "com.apple.TextEdit", windowId: 101 }));
+    v.act(third.cardId, "drag_cancelled");
+    v.hostSays({ type: "closed", cardId: third.cardId, reason: "hidden" });
+    v.act(third.cardId, "drag_completed");
+    expect(
+      v.service.telemetry.records().filter((r) => r.outcome === "accepted")
+    ).toHaveLength(0);
+
+    // Same-app drag_started -> drag_cancelled resets dragging so subsequent intent_changed hides immediately.
+    const w = setup();
+    await withScreenshot(w);
+    await type(w, focus("发你 “Screenshot 2026-01-15 at 12.00.00.png”"));
+    const fourth = w.shown[0]!;
+    w.act(fourth.cardId, "drag_started");
+    w.act(fourth.cardId, "drag_cancelled");
+    expect(w.host.filter((h) => h.startsWith("hide:"))).toHaveLength(0);
+    w.events().focus(focus("不要发了"));
+    expect(w.host.at(-1)).toBe(`hide:${fourth.cardId}:immediate`);
+
+    // Preview card ignores drag_started and drag_cancelled, and hides on drag_completed.
+    await v.service.previewFileCard({ variant: "file", allowAutoPaste: false });
+    const previewId = v.shown.at(-1)!.cardId;
+    const hidesBefore = v.host.filter((h) => h.startsWith(`hide:${previewId}`)).length;
+    v.act(previewId, "drag_started");
+    v.act(previewId, "drag_cancelled");
+    expect(v.host.filter((h) => h.startsWith(`hide:${previewId}`)).length).toBe(
+      hidesBefore
+    );
+    v.act(previewId, "drag_completed");
+    expect(v.host.at(-1)).toBe(`hide:${previewId}`);
   });
 });
 

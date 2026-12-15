@@ -559,24 +559,47 @@ defmodule Comma.OpenThreads do
       when is_binary(profile_id) and is_binary(url) and url != "" do
     now = Keyword.get_lazy(opts, :now, &SystemsClock.utc_now/0)
     corrected? = Keyword.get(opts, :corrected?, false) == true
+    source_id = Keyword.get(opts, :source_id)
+    scoped? = is_binary(source_id) and source_id != ""
 
     Repo.transaction(fn ->
       from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
       |> Repo.one()
 
-      threads =
-        from(t in OpenThread,
-          where: t.profile_id == ^profile_id and t.url == ^url and t.status == "open"
-        )
-        |> Repo.all()
+      case Comma.MemberSourceItems.url_alias_scope(profile_id, url, source_id) do
+        :ambiguous ->
+          0
 
-      Enum.each(threads, fn thread ->
-        changes = %{status: "resolved", changed_at: now}
-        changes = if corrected?, do: Map.put(changes, :corrected_at, now), else: changes
-        thread |> Ecto.Changeset.change(changes) |> Repo.update!()
-      end)
+        {:ok, urls, matched_source_id} ->
+          query =
+            from(t in OpenThread,
+              where: t.profile_id == ^profile_id and t.url in ^urls and t.status == "open"
+            )
 
-      length(threads)
+          query =
+            if scoped?,
+              do: from(t in query, where: t.source_id == ^source_id),
+              else: query
+
+          threads = Repo.all(query)
+
+          distinct_sources =
+            [matched_source_id | Enum.map(threads, & &1.source_id)]
+            |> Enum.filter(&(is_binary(&1) and &1 != ""))
+            |> Enum.uniq()
+
+          if not scoped? and length(distinct_sources) > 1 do
+            0
+          else
+            Enum.each(threads, fn thread ->
+              changes = %{status: "resolved", changed_at: now}
+              changes = if corrected?, do: Map.put(changes, :corrected_at, now), else: changes
+              thread |> Ecto.Changeset.change(changes) |> Repo.update!()
+            end)
+
+            length(threads)
+          end
+      end
     end)
   end
 

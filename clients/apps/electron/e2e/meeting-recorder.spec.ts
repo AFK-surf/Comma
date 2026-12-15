@@ -49,25 +49,23 @@ const aliases = Object.fromEntries(
 );
 let output: string;
 let server: BuiltFixtureServer;
-let audioHelper: string;
+// Waits for all the work, then fails with the first failure: afterAll then
+// closes what started and removes no file that work still writes.
+async function settleAll(work: Promise<unknown>[]): Promise<void> {
+  const failed = (await Promise.allSettled(work)).find(
+    (result): result is PromiseRejectedResult => result.status === "rejected"
+  );
+  if (failed) throw failed.reason;
+}
 test.beforeAll(async () => {
   output = await mkdtemp(join(tmpdir(), "comma-recorder-desktop-e2e-"));
-  if (process.platform === "darwin") {
-    const scratch = process.env.COMMA_E2E_MIC_CAPTURE_SCRATCH ?? join(output, "swift");
-    await promisify(execFile)(
-      "swift",
-      ["build", "-c", "release", "--scratch-path", scratch],
-      {
-        cwd: resolve(clients, "apps/electron/native/macos/MicCaptureHost"),
-      }
-    );
-    audioHelper = join(scratch, "release", "MicCaptureHost");
-  }
-  for (const [entry, name] of [
+  // The two bundles write different files and the fixture server builds into
+  // a directory of its own, so all three build at once.
+  const bundles = [
     [join(fixture, "main.ts"), "main.cjs"],
     [resolve(clients, "apps/electron/src/preload/index.ts"), "preload.cjs"],
-  ]) {
-    await build({
+  ].map(([entry, name]) =>
+    build({
       configFile: false,
       logLevel: "error",
       resolve: { alias: aliases },
@@ -85,9 +83,10 @@ test.beforeAll(async () => {
             builtinModules.includes(id),
         },
       },
-    });
-  }
-  server = await createBuiltFixtureServer({
+    })
+  );
+  // Assigned as soon as it starts, so afterAll closes it even when a bundle fails.
+  const fixtureServer = createBuiltFixtureServer({
     configFile: false,
     root: fixture,
     logLevel: "error",
@@ -97,14 +96,15 @@ test.beforeAll(async () => {
     plugins: [tailwindcss({ optimize: false }), localGroupSelectors()],
     oxc: { jsx: { runtime: "automatic" } },
     server: { host: "127.0.0.1", port: 0, fs: { allow: [clients] } },
-  });
+  }).then((started) => (server = started));
+  await settleAll([...bundles, fixtureServer]);
 });
 test.afterAll(async () => {
   await server?.close();
   if (output) await rm(output, { recursive: true, force: true });
 });
-// beforeAll builds the recorder fixture (and on macOS its audio helper); the
-// file's tests stay on one worker so that happens once.
+// beforeAll builds the recorder fixture; the file's tests stay on one worker
+// so that happens once.
 test.describe.configure({ mode: "default" });
 
 declare global {
@@ -1552,67 +1552,71 @@ test("Comma permission menu stays above the browser and closes on Escape, outsid
   }
 });
 
-test(
-  "native AAC encoder downmixes a stereo source to mono",
-  { tag: "@mac" },
-  async () => {
-    test.skip(
-      process.platform !== "darwin",
-      "The production AAC encoder uses macOS AVFoundation."
+// Each encoder scenario builds its own capture service, encoder and Drive in a
+// directory of its own, and removes them, from Main's modules only: it reads
+// nothing the app's profile or windows hold. One fixture app runs them all.
+test.describe("native AAC encoder", () => {
+  let app: ElectronApplication | undefined;
+  let audioHelper: string;
+  // Only these tests use the audio helper. Its build and the fixture app's
+  // start run at once.
+  test.beforeAll(async () => {
+    if (process.platform !== "darwin") return;
+    const scratch = process.env.COMMA_E2E_MIC_CAPTURE_SCRATCH ?? join(output, "swift");
+    const helper = promisify(execFile)(
+      "swift",
+      ["build", "-c", "release", "--scratch-path", scratch],
+      { cwd: resolve(clients, "apps/electron/native/macos/MicCaptureHost") }
     );
     const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env;
-    const app = await electron.launch({
-      args: [join(output, "main.cjs"), `--user-data-dir=${join(output, "aac-stereo")}`],
-      env: {
-        ...env,
-        NODE_ENV: "test",
-        COMMA_RECORDER_FIXTURE_PRELOAD: join(output, "preload.cjs"),
-        COMMA_RECORDER_FIXTURE_URL: server.resolvedUrls!.local[0]!,
-      },
-    });
-    try {
-      await findElectronWindowByNativeRole(app, "main-window");
-      await expect(
-        app.evaluate(
-          (_electron, helper) =>
-            globalThis.recorderFixture.stereoCompressionScenario(helper),
-          audioHelper
-        )
-      ).resolves.toEqual({ channels: 1 });
-    } finally {
-      await closeElectronTestApp(app);
-    }
-  }
-);
-
-for (const sampleRate of [48000, 44100, 8000, 88200]) {
-  test(
-    `real AAC save and transcription artifacts preserve both tracks at ${sampleRate} Hz`,
-    { tag: "@mac" },
-    async () => {
-      test.skip(
-        process.platform !== "darwin",
-        "The production AAC encoder uses macOS AVFoundation."
-      );
-      const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env;
-      const app = await electron.launch({
+    const launched = electron
+      .launch({
         ...(process.env.COMMA_RECORDER_ELECTRON_EXECUTABLE
           ? { executablePath: process.env.COMMA_RECORDER_ELECTRON_EXECUTABLE }
           : {}),
-        args: [
-          join(output, "main.cjs"),
-          `--user-data-dir=${join(output, `aac-${sampleRate}`)}`,
-        ],
+        args: [join(output, "main.cjs"), `--user-data-dir=${join(output, "aac")}`],
         env: {
           ...env,
           NODE_ENV: "test",
           COMMA_RECORDER_FIXTURE_PRELOAD: join(output, "preload.cjs"),
           COMMA_RECORDER_FIXTURE_URL: server.resolvedUrls!.local[0]!,
         },
-      });
-      try {
-        await findElectronWindowByNativeRole(app, "main-window");
-        const result = await app.evaluate(
+      })
+      .then((started) => (app = started));
+    await settleAll([helper, launched]);
+    audioHelper = join(scratch, "release", "MicCaptureHost");
+    await findElectronWindowByNativeRole(app!, "main-window");
+  });
+  test.afterAll(async () => {
+    if (app) await closeElectronTestApp(app);
+  });
+  test.beforeEach(() => {
+    test.skip(
+      process.platform !== "darwin",
+      "The production AAC encoder uses macOS AVFoundation."
+    );
+  });
+
+  test(
+    "native AAC encoder downmixes a stereo source to mono",
+    { tag: "@mac" },
+    async () => {
+      await expect(
+        app!.evaluate(
+          (_electron, helper) =>
+            globalThis.recorderFixture.stereoCompressionScenario(helper),
+          audioHelper
+        )
+      ).resolves.toEqual({ channels: 1 });
+    }
+  );
+
+  for (const sampleRate of [48000, 44100, 8000, 88200]) {
+    test(
+      `real AAC save and transcription artifacts preserve both tracks at ${sampleRate} Hz`,
+      { tag: "@mac" },
+      async () => {
+        const result = await app!.evaluate(
           (_electron, input) =>
             globalThis.recorderFixture.compressionScenario(
               input.sampleRate,
@@ -1638,12 +1642,10 @@ for (const sampleRate of [48000, 44100, 8000, 88200]) {
         expect(result.artifacts).toHaveLength(3);
         expect(result.transcript).toContain("Meeting fixture");
         expect(result.staging).toEqual([]);
-      } finally {
-        await closeElectronTestApp(app);
       }
-    }
-  );
-}
+    );
+  }
+});
 
 test("meeting Task persists through saved summary Toast after a failed submission", async () => {
   const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env;

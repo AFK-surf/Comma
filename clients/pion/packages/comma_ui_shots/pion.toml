@@ -7,6 +7,7 @@ license = "UNLICENSED"
 
 [dependencies]
 comma_tokens = { workspace = true }
+comma_icons = { workspace = true }
 comma_ui = { workspace = true }
 comma_app = { workspace = true }
 comma_app_state = { workspace = true }
@@ -14,6 +15,7 @@ comma_i18n = { workspace = true }
 view = { workspace = true }
 ui = { workspace = true }
 signals = { workspace = true }
+pixels = { workspace = true }
 hostapi = { workspace = true }
 host = { workspace = true }
 film = { workspace = true }

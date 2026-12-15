@@ -66,6 +66,10 @@ export interface StatusTrayContent {
   quickChatShortcut?: QuickChatShortcut | null | undefined;
   /** The accelerator of Quick Chat's global shortcut, while it holds one. */
   quickChatAccelerator?: string | undefined;
+  /** Quick CUA runs (macOS): the menu has a row that starts it. */
+  quickCua?: boolean | undefined;
+  /** The accelerator of Quick CUA's global shortcut, while it holds one. */
+  quickCuaAccelerator?: string | undefined;
   /** Comma's credits and the person's own plans, for a signed-in session. */
   usage?: StatusTrayUsageSnapshot | undefined;
 }
@@ -328,6 +332,7 @@ export function createCommaStatusTray({
   onMenuOpened,
   onPointToAsk,
   onQuickChat,
+  onQuickCua,
   onRefreshUsage,
   clock = realMainClock,
   platform = process.platform,
@@ -354,6 +359,8 @@ export function createCommaStatusTray({
   onMenuOpened(): void;
   /** The Quick Chat row, shown while `content.quickChat`: Quick Chat listens. */
   onQuickChat(): void;
+  /** The Quick CUA row, shown while `content.quickCua`: Quick CUA listens for work on this Mac. */
+  onQuickCua?: () => void;
   /** Point & Ask: enters screen selection mode on macOS, independent of Proactivity. */
   onPointToAsk?: () => void;
   /** Refresh: the usage is read again now. */
@@ -399,6 +406,16 @@ export function createCommaStatusTray({
               id: "quick-chat",
               label: messages.electron_tray_quick_chat({}, language),
               ...quickChatShortcutRow(next, platform, language),
+            },
+          ]
+        : []),
+      ...(platform === "darwin" && next.quickCua === true && onQuickCua
+        ? [
+            {
+              click: onQuickCua,
+              id: "quick-cua",
+              label: messages.electron_tray_quick_control_computer({}, language),
+              ...shortcut(next.quickCuaAccelerator),
             },
           ]
         : []),

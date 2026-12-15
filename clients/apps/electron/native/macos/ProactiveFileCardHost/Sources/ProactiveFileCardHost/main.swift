@@ -29,7 +29,7 @@
 //            {"type":"shown","cardId"}
 //            {"type":"skipped","cardId","reason":"no_room"|"no_screen"}
 //            {"type":"closed","cardId","reason":"hidden"|"replaced"|"dismissed"|"timeout"|"quit"|"no_room"|"no_screen"}
-//            {"type":"action","cardId","action":"attach"|"copy"|"drag_started"|"dismiss"}
+//            {"type":"action","cardId","action":"attach"|"copy"|"drag_started"|"drag_completed"|"drag_cancelled"|"dismiss"}
 //            {"type":"proposalAction","action":"preview"|"apply"|"dismiss"|"undo_discard"|"open_task","itemId"?,
 //             "mailKey"?,"draftId"?,"draftRev"?,"rowGeneration"?}
 //            {"type":"proposalClosed","itemId","mailKey"?,"reason":"timeout"}
@@ -112,5 +112,5 @@ DispatchQueue.global(qos: .userInitiated).async {
     }
 }
 
-write(.ready)
+DispatchQueue.main.async { write(.ready) }
 NSApplication.shared.run()

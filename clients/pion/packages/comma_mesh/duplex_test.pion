@@ -170,3 +170,59 @@ test "mesh duplex: a plain exchange is as before, and a plain one takes no write
   debug_assert(d_slots(x.on(ExSlot::Open, d_id(7L))) == "write read", "its body at once")
   debug_assert(d_slots(x.on(ExSlot::Write, d_ok())) == "finish", "and finished at once")
 }
+
+fn d_len(asks : Array[ExAsk]) -> Int {
+  for q in asks {
+    if q.slot == ExSlot::Write {
+      match q.bytes {
+        Some(b) => return b.length()
+        None => ()
+      }
+    }
+  }
+  -1
+}
+
+test "mesh duplex: what came meanwhile goes in writes of at most 1 MiB, each joined once; each write done is said by what it carried of what was given" {
+  let x = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
+  let _ = x.begin()
+  let frame = d_frame().length()
+  let first = x.on(ExSlot::Open, d_id(7L))
+  debug_assert(d_len(first) == frame, "the request alone")
+  for _i in 0..<3 {
+    let _ = x.write(Bytes::new(EX_MAX_WRITE / 2))
+  }
+  debug_assert(x.take_wrote() == 0, "nothing written yet")
+  let second = x.on(ExSlot::Write, d_ok())
+  debug_assert(x.take_wrote() == 0, "the request's own frame carries nothing given")
+  debug_assert(d_len(second) == EX_MAX_WRITE, "two halves joined: 1 MiB, no more")
+  let third = x.on(ExSlot::Write, d_ok())
+  debug_assert(x.take_wrote() == EX_MAX_WRITE && d_len(third) == EX_MAX_WRITE / 2, "the rest after it; 1 MiB said written")
+  let _ = x.write(Bytes::new(EX_MAX_WRITE * 2))
+  let _ = x.on(ExSlot::Write, d_ok())
+  debug_assert(x.take_wrote() == EX_MAX_WRITE / 2, "the half said")
+  let _ = x.on(ExSlot::Write, d_ok())
+  debug_assert(x.take_wrote() == EX_MAX_WRITE * 2, "a piece larger than a write goes whole, alone")
+}
+
+test "mesh duplex: a paced stream reads no further once its window waits to be taken up, and reads on as it is" {
+  let x = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
+  x.pace(4)
+  let _ = x.begin()
+  let _ = x.on(ExSlot::Open, d_id(7L))
+  debug_assert(d_slots(x.on(ExSlot::Read, d_head(200, "ab"))) == "read", "under the window: read on")
+  debug_assert(d_slots(x.on(ExSlot::Read, d_read("cd"))) == "", "4 bytes not taken up: held")
+  debug_assert(d_slots(x.ack_read(1)) == "read", "one taken up: read on")
+  debug_assert(d_slots(x.ack_read(1)) == "", "one read under way at a time")
+  let (_, pieces) = x.take()
+  debug_assert(pieces.length() == 2, "its pieces said as they came")
+}
+
+test "mesh duplex: a paced stream's refusal is read whole: only an answer of 200 counts against its window" {
+  let x = Exchange::new(1L, d_view(), Bytes::new(0), duplex=true)
+  x.pace(2)
+  let _ = x.begin()
+  let _ = x.on(ExSlot::Open, d_id(7L))
+  debug_assert(d_slots(x.on(ExSlot::Read, d_head(409, "abc"))) == "read", "a refusal's words: read on")
+  debug_assert(d_slots(x.on(ExSlot::Read, d_read("defgh"))) == "read", "however much of them")
+}

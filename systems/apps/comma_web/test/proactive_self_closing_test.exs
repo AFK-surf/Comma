@@ -178,15 +178,8 @@ defmodule CommaWeb.ProactiveSelfClosingTest do
                "content" => [%{"type" => "text", "text" => prior_advice_text}]
              })
 
-    # The 2-hour signal notification spacing means signal notification budget is
-    # already closed right after 12:06 — proving close_advice spends 0 quota and
-    # still fires even while the signal pool is closed.
     {:ok, conv_before_1241} = Conversations.get_group_conversation_record(f.group, f.home_id)
     now_1241_ms = DateTime.to_unix(t_1241, :millisecond)
-    now_ms = SystemsClock.system_time(:millisecond)
-
-    assert {:closed, _} =
-             MailInteraction.signal_budget(conv_before_1241, f.user["id"], :notification, now_ms)
 
     # Step 2 (12:41): 1.0.6 (27) TestFlight available arrives and screening settles it as resolved continuing m1.
     known_1241 = ProactiveCheck.matters(conv_before_1241, f.user["id"], t_1241)

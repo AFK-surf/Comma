@@ -430,11 +430,12 @@ defmodule Comma.Recommendations do
     end
   end
 
-  @doc "The URLs each admitted fact may reference, by source ID."
+  @doc "The URLs each admitted fact may reference, by source ID (excluding internal `priorUrls`)."
   def source_evidence(facts) when is_list(facts),
     do:
       Map.new(facts, fn fact ->
-        {fact["sourceId"], fact |> RecommendationContract.http_urls() |> Enum.sort()}
+        {fact["sourceId"],
+         fact |> Map.delete("priorUrls") |> RecommendationContract.http_urls() |> Enum.sort()}
       end)
 
   def record_source_evidence(run_id, facts, failures \\ [])
@@ -851,6 +852,12 @@ defmodule Comma.Recommendations do
         item_at_ms \\ nil
       ),
       do: dismissed_entry?(dismissed, source_id, url, item_at_ms)
+
+  @doc "Whether any URL in `urls` (current or prior relocated alias) is dismissed for `source_id`."
+  def dismissed_any?(%RecommendationProfile{} = profile, source_id, urls, item_at_ms \\ nil)
+      when is_list(urls) do
+    Enum.any?(urls, &dismissed?(profile, source_id, &1, item_at_ms))
+  end
 
   @doc """
   Timestamp (ms) used to decide whether a newer version of a `"handled"` item

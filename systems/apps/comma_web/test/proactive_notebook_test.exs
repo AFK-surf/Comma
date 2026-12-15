@@ -165,7 +165,32 @@ defmodule CommaWeb.ProactiveNotebookTest do
     coming = section(notebook, "Coming up")
 
     assert coming =~
-             "[slides](https://example.com/s) — important; no automatic messages left for now, checking again "
+             "[slides](https://example.com/s) — important; waiting for recheck, checking again "
+
+    # Legacy budget-deferral reasons render neutrally in both English and Chinese while keeping recheck time.
+    for reason <- ~w(notification_budget handoff_budget budgets prep_budget screen_cap) do
+      legacy_item = %MemberSourceItem{
+        title: "legacy-#{reason}",
+        url: "https://example.com/#{reason}",
+        attention: %{
+          "outcome" => "deferred",
+          "role" => "act",
+          "urgency" => "high",
+          "reason" => reason,
+          "next_at" => @now + @hour,
+          "at" => @now
+        }
+      }
+
+      en_nb = ProactiveNotebook.render(facts(%{locale: "en", judged: [legacy_item]}))
+      assert section(en_nb, "Coming up") =~ "waiting for recheck, checking again 09-30 15:33"
+      refute en_nb =~ "no automatic"
+      refute en_nb =~ "limit reached"
+
+      zh_nb = ProactiveNotebook.render(facts(%{locale: "zh-CN", judged: [legacy_item]}))
+      assert section(zh_nb, "接下来") =~ "等待复查，09-30 15:33 再看"
+      refute zh_nb =~ "额度"
+    end
 
     assert coming =~ "[notes](https://example.com/notes)\n"
 
@@ -383,6 +408,25 @@ defmodule CommaWeb.ProactiveNotebookTest do
     assert CommaWeb.MemberSourceIngest.next_interval_s(
              profile.(["s1"]),
              [webhook_ok],
+             false,
+             now
+           ) == 3_600
+
+    # Partial-coverage triggers (Outlook trigger only watches inbox, not subfolders) stay on 15m;
+    # Gmail stays on 60m fallback.
+    outlook_ok = %{webhook_ok | toolkit: "outlook"}
+    gmail_ok = %{webhook_ok | source_id: "s3", toolkit: "gmail"}
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [outlook_ok],
+             false,
+             now
+           ) == 15 * 60
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s3"]),
+             [gmail_ok],
              false,
              now
            ) == 3_600
@@ -676,6 +720,69 @@ defmodule CommaWeb.ProactiveNotebookTest do
       stripped = ProactiveNotebook.strip_briefing(rendered)
       refute stripped =~ "Unpushed routine item"
       assert stripped =~ "Certum order proof"
+    end
+  end
+
+  test "labels dismissed handled matters and briefing rows distinctly in English and Chinese" do
+    dismissed_matter =
+      matter("Weekly promo digest", %{
+        "state" => "handled",
+        "decision" => %{"decision" => "notify", "reason" => "Promo", "decided_at" => @now - @hour},
+        "resolution" => %{
+          "dismissed" => true,
+          "kind" => "card_dismissed",
+          "closed_at" => @now - 60_000
+        }
+      })
+
+    handled_matter =
+      matter("Approved invoice", %{
+        "state" => "handled",
+        "decision" => %{"decision" => "notify", "reason" => "Paid", "decided_at" => @now - @hour},
+        "resolution" => %{"title" => "Paid"}
+      })
+
+    briefing = %{
+      generated_at: @now - @hour,
+      items: [
+        %{
+          "title" => "Weekly promo digest",
+          "url" => "https://example.com/promo",
+          "matter" => dismissed_matter
+        },
+        %{
+          "title" => "Approved invoice",
+          "url" => "https://example.com/inv",
+          "matter" => handled_matter
+        }
+      ]
+    }
+
+    for {locale, done_h, today_h, brief_h, expected_dismissed, expected_handled} <- [
+          {"en", "Recently done", "Needs you", "Latest briefing", "dismissed", "handled"},
+          {"zh-CN", "最近完成", "今天先确认", "最新简报", "已忽略", "已处理"}
+        ] do
+      rendered =
+        ProactiveNotebook.render(
+          facts(%{
+            locale: locale,
+            matters: [dismissed_matter, handled_matter],
+            briefing: briefing
+          })
+        )
+
+      refute section(rendered, today_h) =~ "Weekly promo digest"
+      done = section(rendered, done_h)
+
+      assert done =~
+               "[Weekly promo digest](https://example.com/Weekly%20promo%20digest) — #{expected_dismissed}"
+
+      refute done =~
+               "[Approved invoice](https://example.com/Approved%20invoice) — #{expected_dismissed}"
+
+      brief = section(rendered, brief_h)
+      assert brief =~ "Weekly promo digest](https://example.com/promo) — #{expected_dismissed}"
+      assert brief =~ "Approved invoice](https://example.com/inv) — #{expected_handled}"
     end
   end
 end

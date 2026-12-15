@@ -18,7 +18,7 @@ defmodule SalixStore.OAuth.EgressProxyToken do
   @default_ttl_seconds 900
   @min_ttl_seconds 30
   @max_ttl_seconds 3_600
-  @allowed_providers ["feishu", "lark"]
+  @allowed_providers ["feishu", "lark", "slack"]
 
   @doc """
   Mint a `cpx1.<payload>.<mac>` token bound to `claims`.
@@ -117,7 +117,7 @@ defmodule SalixStore.OAuth.EgressProxyToken do
       provider not in @allowed_providers ->
         {:error, :unsupported_provider}
 
-      alias_name != "#{provider}-member" ->
+      not valid_alias?(provider, alias_name) ->
         {:error, :invalid_alias}
 
       true ->
@@ -162,7 +162,7 @@ defmodule SalixStore.OAuth.EgressProxyToken do
       provider not in @allowed_providers ->
         {:error, :invalid_token}
 
-      alias_name != "#{provider}-member" ->
+      not valid_alias?(provider, alias_name) ->
         {:error, :invalid_token}
 
       exp <= now ->
@@ -174,6 +174,12 @@ defmodule SalixStore.OAuth.EgressProxyToken do
   end
 
   defp validate_decoded_payload(_payload, _now), do: {:error, :invalid_token}
+
+  defp valid_alias?("slack", alias_name) when is_binary(alias_name),
+    do: String.trim(alias_name) != ""
+
+  defp valid_alias?(provider, alias_name),
+    do: alias_name == "#{provider}-member"
 
   defp validate_ttl(ttl)
        when is_integer(ttl) and ttl >= @min_ttl_seconds and ttl <= @max_ttl_seconds,

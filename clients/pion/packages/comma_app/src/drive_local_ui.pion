@@ -286,9 +286,11 @@ fn sync_tab_button(parent : view::View, label : () -> String, active : () -> Boo
   let btn = plain_button(parent, label, press, fn(b : view::View) {
     let _ = b.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_md))
     .ground(view::Live::By(fn() { if active() && !seg.is_ready() { comma_ui::colors().bg_quaternary } else { 0L } }))
+    // (an unchosen one's words lit text-primary under the hand)
+    let hd = comma_ui::hand(b)
     let _ = words_node(b, label, comma_tokens::type_small, fn() {
       let c = comma_ui::colors()
-      if active() { c.text_primary } else { c.text_quaternary }
+      if active() { c.text_primary } else { hd.ink(c.text_quaternary, c.text_primary) }
     }, weight=comma_tokens::weight_medium)
   })
   seg.register(key, btn)

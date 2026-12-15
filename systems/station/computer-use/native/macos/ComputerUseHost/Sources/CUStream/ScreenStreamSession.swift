@@ -17,6 +17,7 @@
 // ScreenCaptureKit filters sound by app, and an app whose windows the picture shows is heard. An app's view hears only
 // its apps, from the sound-only stream.
 import AppKit
+import CUShared
 import CoreGraphics
 import CoreMedia
 import Foundation
@@ -524,6 +525,26 @@ public final class ScreenStreamSession: ScreenView, SCStreamOutput, SCStreamDele
     /// area (0..1 of the frame, as input is), and its shape as CSS names it (the standard cursors; any other "default";
     /// "none" while it is outside the area: another display, off the app's windows). A shape is looked at 10 times a
     /// second. Ported from still.fail's ScreenView.swift `followCursor`, which places it on the whole display.
+    ///
+    /// The agent's cursor is said in its place while it is visible in the area, unless the frames already show it: a
+    /// whole display's capture takes in this process's own cursor panel, and saying it too would draw it twice.
+    static func resolveCursorReport(
+        target: ScreenStreamTarget,
+        daemonCursorPoint: CGPoint?,
+        systemCursorPoint: CGPoint?,
+        systemCursorShape: String,
+        in bounds: CGRect
+    ) -> (x: Double, y: Double, shape: String)? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let agentCursorInFrames = if case .display = target { true } else { false }
+        let useDaemon = !agentCursorInFrames && (daemonCursorPoint.map { bounds.contains($0) } ?? false)
+        guard let at = useDaemon ? daemonCursorPoint : systemCursorPoint else { return nil }
+        let x = min(1, max(0, (at.x - bounds.minX) / bounds.width))
+        let y = min(1, max(0, (at.y - bounds.minY) / bounds.height))
+        let shape = useDaemon ? "default" : (bounds.contains(at) ? systemCursorShape : "none")
+        return ((x * 10000).rounded() / 10000, (y * 10000).rounded() / 10000, shape)
+    }
+
     @MainActor
     private func followCursor() {
         let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -531,16 +552,19 @@ public final class ScreenStreamSession: ScreenView, SCStreamOutput, SCStreamDele
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             MainActor.assumeIsolated {
-                guard let at = CGEvent(source: nil)?.location else { return }
                 self.pointerLock.lock()
                 let b = self.pointerRect
                 self.pointerLock.unlock()
-                guard b.width > 0, b.height > 0 else { return }
                 if self.cursorTicks % 6 == 0 { self.cursorShape = CursorShapes.name(of: NSCursor.currentSystem) }
                 self.cursorTicks += 1
-                let x = min(1, max(0, (at.x - b.minX) / b.width)), y = min(1, max(0, (at.y - b.minY) / b.height))
-                let shape = b.contains(at) ? self.cursorShape : "none"
-                let said: [String: Any] = ["x": (x * 10000).rounded() / 10000, "y": (y * 10000).rounded() / 10000, "shape": shape]
+                guard let report = Self.resolveCursorReport(
+                    target: self.target,
+                    daemonCursorPoint: DaemonCursor.shared.visibleAXScreenPoint,
+                    systemCursorPoint: CGEvent(source: nil)?.location,
+                    systemCursorShape: self.cursorShape,
+                    in: b
+                ) else { return }
+                let said: [String: Any] = ["x": report.x, "y": report.y, "shape": report.shape]
                 if NSDictionary(dictionary: said).isEqual(to: self.cursorSaid) { return }
                 self.cursorSaid = said
                 self.channel.sendJSON(6, said)

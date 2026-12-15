@@ -1,0 +1,130 @@
+// The reply thread gathered over a Task's conversation (comma_app reply_thread_layer, ReplyThreadOverlay.tsx): the
+// conversation scrolled up off its foot and a reply chosen in a thread of three, pictured once the thread is
+// gathered, light and dark. With COMMA_SHOTS_FILM=1 the whole turn is filmed at 60 fps: the thread gathering, a reply
+// come while it is open, and the thread closing.
+//
+//   reply-thread-gathered-<mode>.png     reply-thread-<mode>.mp4
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "ui"
+import "view"
+
+fn reply_thread_said(id : String, words : String, at : Int) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "", at_ms: comma_app_state::fixture_now_ms + at.to_int64() * 60000L, parts: [comma_app_state::Part::Said(words)] }
+}
+
+fn reply_thread_agent(id : String, words : String, at : Int) -> comma_app_state::Message {
+  comma_app_state::Message::{ id, from: "Worker", at_ms: comma_app_state::fixture_now_ms + at.to_int64() * 60000L, parts: [comma_app_state::Part::Markdown(words)] }
+}
+
+// (a Task's conversation longer than the window; in it the thread of `q-staging`: two replies to it, another thread's
+// turn between them, and two later turns under it, so the thread stands in the middle of what shows once the
+// conversation is taken up off its foot)
+fn reply_thread_messages() -> Array[comma_app_state::Message] {
+  let out : Array[comma_app_state::Message] = []
+  let turn = fn(i : Int) {
+    out.push(reply_thread_said("u-\{i}", "Step \{i + 1}: what is left before the release?", i * 2))
+    out.push(reply_thread_agent("a-\{i}", "Step \{i + 1} is done: the build passed on every platform and the notes are drafted for review.", i * 2 + 1))
+  }
+  for i in 0..<5 {
+    turn(i)
+  }
+  out.push(reply_thread_said("q-staging", "Is staging ready for verification?", 20))
+  out.push(reply_thread_agent("r-staging", "Staging 0.1.106 is ready: the smoke run passed and the release notes are linked in the Task.", 21))
+  out.push(reply_thread_said("q-changelog", "And the changelog?", 22))
+  out.push(reply_thread_agent("r-changelog", "The changelog is written and waits for your review.", 23))
+  out.push(reply_thread_agent("r-staging-2", "One more thing on staging: the Windows build is signed now.", 24))
+  for i in 5..<7 {
+    turn(i + 8)
+  }
+  out
+}
+
+fn reply_thread_links(more : Bool) -> Array[comma_app_state::ReplyLink] {
+  let out = [
+    comma_app_state::ReplyLink::{ message: "r-staging", reply_to: "q-staging", thread_root: "q-staging" },
+    comma_app_state::ReplyLink::{ message: "r-changelog", reply_to: "q-changelog", thread_root: "q-changelog" },
+    comma_app_state::ReplyLink::{ message: "r-staging-2", reply_to: "r-staging", thread_root: "q-staging" },
+  ]
+  if more {
+    out.push(comma_app_state::ReplyLink::{ message: "r-staging-3", reply_to: "r-staging-2", thread_root: "q-staging" })
+  }
+  out
+}
+
+// (who wrote each message, as the bridge says it: the account's own and one Worker, each under its thread's root, so
+// the Worker's replies in one thread read as one run, its name over the first and its face by the last)
+fn reply_thread_senders(messages : Array[comma_app_state::Message]) -> Array[comma_app_state::ChatSender] {
+  let out : Array[comma_app_state::ChatSender] = []
+  for x in messages {
+    let root = if x.id.starts_with("r-staging") { "q-staging" } else if x.id == "r-changelog" { "q-changelog" } else { x.id }
+    out.push(comma_app_state::ChatSender::{ message: x.id, role: if x.from == "" { "self" } else { "worker" }, actor: if x.from == "" { "user-lin" } else { "agent-worker" }, participant: "", name: "", platform: false, root })
+  }
+  out
+}
+
+// (the page. `turn`: on its own clock the reply is chosen at 4000 ms, a reply comes at 5700 and the thread closes at
+// 7100; else it is chosen at 2500 alone, for the picture of the thread gathered (the pictures and the film start
+// after the page's `prepare`, well before either))
+fn reply_thread_page(turn : Bool) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    comma_app::set_web_views(None)
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), threads=[("t-smoke", reply_thread_messages())])
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(reply_thread_links(false)))))
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders(reply_thread_senders(reply_thread_messages())))))
+    comma_app::app_root(root, m)
+    let choose = fn() {
+      m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "r-staging", from: "Worker", excerpt: "Staging 0.1.106 is ready: the smoke run passed and the release notes are linked in the Task." }))
+    }
+    if !turn {
+      let _ = root.at_moment(2500.0, fn() { comma_ui::cause(choose) })
+      return
+    }
+    // (chosen and closed as a person does: an act, so what it opens makes its way there (`comma_ui::cause`))
+    let _ = root.at_moment(4000.0, fn() { comma_ui::cause(choose) })
+    let _ = root.at_moment(5700.0, fn() {
+      let more = reply_thread_messages()
+      more.push(reply_thread_agent("r-staging-3", "Verified on staging: sign-in, sync and the updater all pass.", 40))
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplies(reply_thread_links(true)))))
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatSenders(reply_thread_senders(more)))))
+      m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", more))
+    })
+    let _ = root.at_moment(7100.0, fn() { comma_ui::cause(fn() { m.act(comma_app_state::AppAction::ClearReplyTarget) }) })
+  }
+}
+
+// (the conversation taken up off its foot by the wheel, so its own Back to bottom shows before the reply is chosen)
+let reply_thread_prepare : String = "wait 300\nmove 620 420\nwheel -150\nwait 500"
+
+fn reply_thread_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let mut failed = 0
+  // (the composer's reply line is there and gone in one step (`reply_bar`), the conversation over it as much shorter
+  // and taller at once: once as the reply is chosen, once as the thread closes)
+  ui::sizes_steady_known([("", 2)])
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    let name = "reply-thread-gathered-\{mode}"
+    if wanted(name) {
+      let path = "\{dir}/\{name}.png"
+      let ok = film::picture(reply_thread_page(false), path=path, w=1440.0, h=900.0, scale=2.0, dark=dark, prepare=reply_thread_prepare, script="wait 3500", at=0.0, theme=comma_ui::ui_theme)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+    let film_name = "reply-thread-\{mode}"
+    if comma_ui_shots_film() && wanted(film_name) {
+      let out = "\{dir}/\{film_name}.mp4"
+      let ok = film::film(reply_thread_page(true), script="wait 7400", out=out, w=1440.0, h=900.0, scale=2.0, dark=dark, prepare=reply_thread_prepare, theme=comma_ui::ui_theme)
+      film::say("shots: \{out} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

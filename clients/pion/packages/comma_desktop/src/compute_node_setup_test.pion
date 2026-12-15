@@ -1,0 +1,458 @@
+// The Host before a first claim (`ensure`, the reinstall of one the person uninstalled), the automatic update, the
+// local operator and the local disposal a data reset supersedes, over compute_node_maint_test.pion's made-up Mac.
+
+import "comma_app"
+import "json"
+
+let st_url : String = "https://dl.example/agent-vmm-host/releases/47110048743-1/Agent-VMM-Host.zip"
+
+fn st_count(r : MtRig, prefix : String) -> Int { cn_count(r.log, prefix) }
+
+test "ensure: an installed Host is used as it is; none is downloaded, verified and published from the pinned release" {
+  let r = mt_rig()
+  let m = r.maint()
+  let phases : Array[String] = []
+  m.prep.on_phase = fn(p) { phases.push(p) }
+  debug_assert(m.prep.ensure(0L) is Ok(_) && !mt_fetched(r) && st_count(r, "publish ") == 0, "installed: nothing fetched or published")
+  debug_assert(phases == ["checking", "ready"], "checked, ready: " + phases.join(","))
+  // (no Host: the pinned archive, verified, published from its own helper; the staging removed)
+  let q = mt_rig()
+  q.paths.clear()
+  let n = q.maint()
+  debug_assert(n.prep.ensure(0L) is Ok(_), "published")
+  debug_assert(mt_fetched(q) && q.log.contains("/usr/bin/codesign --verify") && q.log.contains("publish " + mt_dir + "/.prepared/unpacked/Agent VMM Host.app" + mt_life), "downloaded, verified, published: " + q.log.join(" | "))
+  debug_assert(!q.has(mt_dir + "/.prepared/unpacked"), "the staging removed")
+  // (no release base: it fails, and says so as its phase)
+  let b = mt_rig()
+  b.paths.clear()
+  let o = b.maint(base="")
+  debug_assert(o.prep.ensure(0L) is Err(_) && o.prep.phase() == "failed" && !mt_fetched(b), "no base")
+  // (past the request's deadline on the wall clock, nothing runs)
+  let d = mt_rig()
+  d.paths.clear()
+  d.now = 5000L
+  let e = d.maint()
+  debug_assert(e.prep.ensure(4000L) is Err(_) && !mt_fetched(d), "past its deadline")
+}
+
+test "ensure: another preparer's lock is waited for until the request's deadline; a pending update record is applied, an odd one refused" {
+  let r = mt_rig()
+  r.held = true
+  r.now = 1000L
+  let m = r.maint()
+  debug_assert(m.prep.ensure(61000L) is Err(_) && r.mono >= 60000L && r.mono < 61000L, "waited a minute: " + r.mono.to_string())
+  // (an update another Comma staged: applied in place from its own helper, then its record and copy removed)
+  let p = mt_rig()
+  let sib = mt_dir + "/.Agent VMM Host.comma-update-1.app"
+  p.paths.push(sib)
+  p.files.set(mt_dir + "/.pending-update.json", "{\"sourceApp\":\"" + sib + "\",\"targetReleaseId\":\"" + published_host.release_id + "\",\"requestId\":\"comma-update-1\"}")
+  let n = p.maint()
+  debug_assert(n.prep.ensure(0L) is Ok(_), "applied")
+  let ask = mt_asked(p)
+  debug_assert(ask.length() == 1 && ask[0].get_str("action") == Some("update") && ask[0].get_str("targetApp") == Some(mt_app) && ask[0].get_str("targetReleaseId") == Some(published_host.release_id), "asked in place")
+  debug_assert(p.files.get(mt_dir + "/.pending-update.json").is_none() && !p.has(sib), "record and copy gone")
+  let q = mt_rig()
+  q.files.set(mt_dir + "/.pending-update.json", "{\"sourceApp\":\"/tmp/evil.app\",\"targetReleaseId\":\"r\",\"requestId\":\"x\"}")
+  debug_assert(q.maint().prep.ensure(0L) is Err(_) && mt_asked(q).length() == 0, "a record naming another place is refused")
+}
+
+// (the thread over a Mac whose Host the person uninstalled: publishing it is refused as the owner's; reinstalling it
+// through maintenance puts it back)
+fn st_uninstalled(r : MtRig) -> Unit {
+  r.paths.clear()
+  r.publish = fn(_f) { Err(cn_fail("host_uninstalled", reason="owner_uninstalled")) }
+  r.owner = fn(stdin) {
+    let v = match json::parse(stdin) { Ok(v) => v; Err(_) => panic("json") }
+    let id = v.get_str("requestId").unwrap_or("")
+    let rc = mt_receipt(id, v.get_str("action").unwrap_or(""), v.get_str("dataPolicy").unwrap_or(""), "succeeded")
+    r.receipts.set(id, rc)
+    r.newest = rc
+    r.paths.push(mt_app)
+    Ok("{}")
+  }
+}
+
+fn st_cloud(m : String, p : String) -> (Int, String) {
+  if m == "POST" && p.ends_with("/registrations") { (201, "{\"descriptor\":" + ch_descriptor("reg-1") + ",\"registration\":{\"id\":\"reg-1\"}}") } else { (200, ch_reg) }
+}
+
+test "setup: Enable on a Mac whose Host was uninstalled reinstalls it keeping data, then carries on the same configure" {
+  let g = run_rig()
+  let r = mt_rig()
+  st_uninstalled(r)
+  let run = mt_run(g, r, st_cloud)
+  run.act(run.ui_gen, run.epoch, "enable", "ws-1", None, "")
+  let ask = mt_asked(r)
+  debug_assert(ask.length() == 1 && ask[0].get_str("action") == Some("reinstall") && ask[0].get_str("dataPolicy") == Some("preserve") && ask[0].get("confirmDataDeletion").is_none(), "one reinstall keeping data: " + r.log.join(" | "))
+  let svc = cn_some(run.svc)
+  let req = match svc.saved_intent().request { Some(q) => q.0; None => "" }
+  debug_assert(run.err == "" && cn_count(g.sent, "lin POST /v1/comma/workspaces/ws-1/compute-nodes/agent-vmm/registrations") == 1, "authorized once: " + g.sent.join(" | "))
+  debug_assert(cn_count(g.r.log, "registration-claim") == 1 && req != "" && req != mt_id(1), "the configure the person asked went on, never a new one: " + g.r.log.join(","))
+  debug_assert(run.settled_maint == mt_id(1) && run.deferred.is_none(), "its success followed once the call was through")
+  // (uninstalled again: a background setup never asks a reinstall)
+  let q = mt_rig()
+  st_uninstalled(q)
+  let m = q.maint()
+  debug_assert(m.prepare_for_setup(false, fn() { true }) == Ok(None) && mt_asked(q).length() == 0, "background: nothing asked")
+}
+
+test "setup: only this owner's own reinstall keeping data is taken up; another request stays; a changed session asks nothing" {
+  let r = mt_rig()
+  st_uninstalled(r)
+  r.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  let m = r.maint()
+  let first = cn_ok(m.prepare_for_setup(true, fn() { true }))
+  debug_assert(first.is_some() && mt_asked(r).length() == 1, "asked")
+  // (the same request, continued explicitly)
+  let _ = m.prepare_for_setup(true, fn() { true })
+  let ask = mt_asked(r)
+  debug_assert(ask.length() == 2 && ask[1].get_str("requestId") == Some(mt_id(1)) && ask[1].get_bool("continue") == Some(true), "the same id, continued")
+  // (another kind of request pending: left as it is)
+  let o = mt_rig()
+  o.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  let n = o.maint()
+  let _ = n.maintain("update", "preserve")
+  debug_assert(n.prepare_for_setup(true, fn() { true }) == Ok(None) && mt_asked(o).length() == 1, "an update is not a setup's")
+  // (the session changed before it was asked: nothing saved or asked, and said)
+  let c = mt_rig()
+  st_uninstalled(c)
+  let k = c.maint()
+  debug_assert(k.prepare_for_setup(true, fn() { false }) is Err(_) && mt_asked(c).length() == 0 && c.files.get("/M/comma.json").is_none(), "fenced")
+  // (an unreadable saved request is said, never taken for none)
+  let u = mt_rig()
+  u.files.set("/M/comma.json", "<bad>")
+  debug_assert(u.maint().prepare_for_setup(true, fn() { true }) is Err(_) && mt_asked(u).length() == 0, "unreadable")
+}
+
+// (the thread enabled on ws-1 over `r`, the cloud saying `work` for the Registration)
+fn st_enabled(g : RunRig, r : MtRig, work : String) -> ComputeRun {
+  let run = mt_run(g, r, fn(m, p) {
+    if m == "POST" && p.ends_with("/registrations") { st_cloud(m, p) } else { (200, ch_reg.replace("\"work_activity\":\"idle\"", "\"work_activity\":\"" + work + "\"")) }
+  })
+  run.act(run.ui_gen, run.epoch, "enable", "ws-1", None, "")
+  run
+}
+
+test "auto update: an enabled, idle node behind the pinned release is updated once per release pair; work, or a disabled node, holds it" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  let run = st_enabled(g, r, "idle")
+  debug_assert(mt_asked(r).length() == 0, "current: nothing")
+  r.release = "rel-old"
+  run.refresh()
+  let ask = mt_asked(r)
+  debug_assert(ask.length() == 1 && ask[0].get_str("action") == Some("update") && ask[0].get_str("dataPolicy") == Some("preserve"), "updated by itself: " + r.log.join(" | "))
+  debug_assert(run.auto_key == "rel-old->" + published_host.release_id && !run.auto_running, "its pair kept")
+  // (it failed: it stays to be retried from the page, never asked again by itself for the same pair)
+  run.refresh()
+  debug_assert(mt_asked(r).length() == 1, "not again for the same pair")
+  // (work under way, or a node not enabled: nothing)
+  let h = run_rig()
+  let w = mt_rig()
+  let busy = st_enabled(h, w, "active")
+  w.release = "rel-old"
+  busy.refresh()
+  debug_assert(mt_asked(w).length() == 0 && busy.auto_key == "", "work holds it")
+  let i = run_rig()
+  let off = mt_rig()
+  off.release = "rel-old"
+  let idle = mt_run(i, off, st_cloud)
+  idle.refresh()
+  debug_assert(mt_asked(off).length() == 0, "not enabled: nothing")
+}
+
+test "auto update: a success it settles is told the service once; a new account starts its pairs afresh" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.settles("succeeded")
+  let run = st_enabled(g, r, "idle")
+  r.release = "rel-old"
+  run.refresh()
+  debug_assert(mt_asked(r).length() == 1 && run.settled_maint == mt_id(1), "told once")
+  let before = run.auto_key
+  g.now = Some(run_session("kim", "s9"))
+  run.session_changed(2)
+  debug_assert(before != "" && run.auto_key == "", "a new epoch forgets the pair")
+}
+
+// (a local operator over made-up helper answers, its records in `files`)
+fn st_local(answers : Map[String, String], files : Map[String, String]) -> LocalOperator {
+  let ids = [0]
+  LocalOperator::new(ComputeHostPorts::{
+    run: fn(_f, a, _i, _t) {
+      match answers.get(a[0]) { Some("unimplemented") => Err(cn_fail("Unimplemented")); Some(t) => Ok(t); None => Err(compute_failure("gone", reason="outcome_unknown")) }
+    },
+    read: fn(p) { match files.get(p) { Some(t) => if t == "<bad>" { Err(false) } else { Ok(t) }; None => Err(true) } },
+    write: fn(p, t) { if t.contains("fail-write") || files.contains("/L/readonly") { false } else { files.set(p, t); true } },
+    remove: fn(p) { files.remove(p); true },
+    now: fn() { 0L },
+    new_id: fn() { ids[0] += 1; "key-" + ids[0].to_string() },
+  }, "/helper", "/L")
+}
+
+// (a saved disposal request of `d` on env-1 (`savedSchema`), its Host operation `op` ("" not admitted))
+fn st_saved(d : String, op : String) -> String {
+  "{\"request\":{\"requestId\":\"" + d + "\",\"plan\":{\"targetKind\":\"LOCAL_DISPOSAL_TARGET_KIND_ENVIRONMENT\",\"targetId\":\"env-1\",\"revision\":\"2\"},\"irreversibleConfirmation\":true}" +
+  (if op == "" { "" } else { ",\"operationId\":\"" + op + "\"" }) + "}"
+}
+
+let st_disk : String = "{\"collectedAt\":\"2026-12-14T10:00:00Z\",\"bootId\":\"b1\",\"guestStateFs\":{\"usedBytes\":\"10\",\"capacityBytes\":\"20\",\"importReservationBytes\":\"0\"}}"
+
+test "local: one page and one disk summary; keys held for the same environment; a Registration's rows share one disposal" {
+  let answers : Map[String, String] = Map::new()
+  answers.set("local-environments", "{\"bootId\":\"b1\",\"collectedAt\":\"t\",\"nextCursor\":\"c2\",\"environments\":[" +
+    "{\"id\":\"env-local-000001\",\"origin\":\"local\",\"state\":\"observed_active\",\"revision\":\"3\",\"privateDiskBytes\":\"5\",\"sampledAt\":\"s\"}," +
+    "{\"id\":\"env-remote-00002\",\"origin\":\"remote\",\"state\":\"vm_stopped\",\"registrationId\":\"reg-abcdefgh12\",\"allocationId\":\"al-1\",\"allocationGeneration\":\"4\",\"revision\":\"1\"}," +
+    "{\"id\":\"env-remote-00003\",\"origin\":\"remote\",\"state\":\"retired\",\"registrationId\":\"reg-abcdefgh12\",\"allocationId\":\"al-2\",\"allocationGeneration\":\"0\",\"revision\":\"1\"}]}")
+  answers.set("local-disk", st_disk)
+  let local = st_local(answers, Map::new())
+  let o = local.overview("")
+  let e = o.environments
+  debug_assert(o.availability == "available" && o.next_cursor == "c2" && e.length() == 3 && o.disk is Some(_) && !o.disk_unreadable, "read")
+  debug_assert(e[0].label == "l-000001" && e[0].private_disk_bytes == "5" && e[0].can_dispose_local && e[0].scope_key == "" && !e[0].can_read_workloads && !e[0].can_operate, "a local row")
+  debug_assert(e[1].can_dispose_local && e[1].scope_key == e[1].key && e[1].scope_label == "cdefgh12" && !e[2].can_dispose_local && e[2].scope_key == e[1].key, "one disposal per Registration")
+  debug_assert(local.workload_target(e[1].key) == Some(LocalWorkloadTarget::{ registration_id: "reg-abcdefgh12", allocation_id: "al-1", generation: "4" }) && local.workload_target(e[2].key).is_none() && local.workload_target("nope").is_none(), "workload targets: a live allocation only")
+  let again = local.overview("")
+  debug_assert(again.environments[1].key == e[1].key, "the same environment keeps its key")
+  // (a count that is not a canonical decimal, or a Host without the command)
+  answers.set("local-disk", st_disk.replace("\"20\"", "\"020\""))
+  debug_assert(local.overview("").availability == "unavailable" && local.workload_target(e[1].key).is_none(), "an odd count: unavailable, keys let go")
+  answers.set("local-environments", "unimplemented")
+  debug_assert(local.overview("").availability == "capability_missing", "capability missing")
+}
+
+test "local: the disposal under way is named; a completed reset marks it superseded once; a marker that cannot be written is said" {
+  let files : Map[String, String] = Map::new()
+  let local = st_local(Map::new(), files)
+  debug_assert(local.current_disposal_request() == Ok("") && local.latest_disposal().is_none(), "none")
+  let d = mt_id(8)
+  files.set("/L/current.json", "{\"requestId\":\"" + d + "\"}")
+  files.set("/L/" + d + ".json", st_saved(d, ""))
+  debug_assert(local.current_disposal_request() == Ok(d), "named")
+  debug_assert(local.latest_disposal() == Some(LocalDisposal::{ request_id: d, operation_id: "", outcome: "unknown", reset_request_id: "" }), "not yet admitted: unknown")
+  debug_assert(local.supersede_after_host_reset(d, mt_id(9)) is Ok(_) && files.get("/L/superseded/" + d + ".json") is Some(_), "marked")
+  debug_assert(local.latest_disposal() == Some(LocalDisposal::{ request_id: d, operation_id: "", outcome: "superseded", reset_request_id: mt_id(9) }), "superseded")
+  // (a marker another process wrote stands)
+  let other = st_local(Map::new(), files)
+  debug_assert(other.supersede_after_host_reset(d, mt_id(7)) is Ok(_) && cn_some(files.get("/L/superseded/" + d + ".json")).contains(mt_id(9)), "kept")
+  files.set("/L/current.json", "<bad>")
+  debug_assert(local.current_disposal_request() is Err(_), "an unreadable pointer is said")
+  files.set("/L/readonly", "")
+  debug_assert(st_local(Map::new(), files).supersede_after_host_reset(mt_id(6), mt_id(9)) is Err(_), "a marker not written is said")
+}
+
+test "maint: a data reset names the disposal under way and supersedes it once done; a marker it cannot write is written later, the success still told once" {
+  let r = mt_rig()
+  r.settles("succeeded")
+  let m = r.maint()
+  let files : Map[String, String] = Map::new()
+  let d = mt_id(8)
+  files.set("/L/current.json", "{\"requestId\":\"" + d + "\"}")
+  m.local = Some(st_local(Map::new(), files))
+  let resets = [0]
+  m.on_reset = fn() { resets[0] += 1; Ok(()) }
+  let _ = cn_ok(m.maintain("reinstall", "reset"))
+  debug_assert(cn_some(files.get("/L/superseded/" + d + ".json")).contains(mt_id(1)) && resets[0] == 1, "superseded by this reset, then told")
+  // (a request keeping data names none)
+  let k = mt_rig()
+  k.settles("succeeded")
+  let n = k.maint()
+  n.local = Some(st_local(Map::new(), files))
+  k.write_fails = "disposalRequestId"
+  debug_assert(n.maintain("update", "preserve") is Ok(_), "no disposal named for an update")
+  // (the marker cannot be written: the owner's reset is still told once, the error said after; this process never holds
+  // it as written; once it can be written, continuing writes it and asks the owner nothing again)
+  let w = mt_rig()
+  w.settles("succeeded")
+  let o = w.maint()
+  let f2 : Map[String, String] = Map::new()
+  f2.set("/L/current.json", "{\"requestId\":\"" + d + "\"}")
+  f2.set("/L/readonly", "")
+  let lo = st_local(Map::new(), f2)
+  o.local = Some(lo)
+  let told = [0, 0]
+  o.on_reset = fn() { told[0] += 1; Ok(()) }
+  o.on_settled = fn(_s) { told[1] += 1 }
+  debug_assert(o.maintain("reinstall", "reset") is Err(_) && told == [1, 1], "told once each, then said: " + told[0].to_string() + "," + told[1].to_string())
+  f2.set("/L/" + d + ".json", st_saved(d, ""))
+  debug_assert(lo.latest_disposal() == Some(LocalDisposal::{ request_id: d, operation_id: "", outcome: "unknown", reset_request_id: "" }), "never held as superseded")
+  f2.remove("/L/readonly")
+  let _ = o.continue_pending()
+  debug_assert(cn_some(f2.get("/L/superseded/" + d + ".json")).contains(mt_id(1)) && mt_asked(w).length() == 1 && told == [1, 1], "the marker written later; nothing asked or told again")
+  debug_assert(cn_some(o.state().operation).problem == "", "its failure gone with it")
+  // (an unreadable pointer: the reset is not asked)
+  let u = mt_rig()
+  let p = u.maint()
+  let f3 : Map[String, String] = Map::new()
+  f3.set("/L/current.json", "<bad>")
+  p.local = Some(st_local(Map::new(), f3))
+  debug_assert(p.maintain("uninstall", "reset") is Err(_) && mt_asked(u).length() == 0, "refused before anything runs")
+  // (an executor running: it is not stopped for a request the pointer refuses)
+  let x = mt_rig()
+  let old = mt_id(7)
+  x.receipts.set(old, mt_receipt(old, "update", "preserve", "pending"))
+  x.newest = mt_receipt(old, "update", "preserve", "pending")
+  x.pids = "  4242 " + mt_dir + "/.maintenance-" + old + "/Agent VMM Host.app" + mt_life
+  let q = x.maint()
+  q.local = Some(st_local(Map::new(), f3))
+  debug_assert(q.maintain("reinstall", "reset") is Err(_) && cn_count(x.log, "/bin/kill") == 0 && mt_asked(x).length() == 0, "nothing stopped: " + x.log.join(" | "))
+}
+
+test "local: an incomplete saved request shows no disposal; a receipt of another resource is never completed" {
+  let files : Map[String, String] = Map::new()
+  let answers : Map[String, String] = Map::new()
+  let local = st_local(answers, files)
+  let d = mt_id(8)
+  files.set("/L/current.json", "{\"requestId\":\"" + d + "\"}")
+  files.set("/L/" + d + ".json", "{\"request\":{\"requestId\":\"" + d + "\",\"plan\":{\"targetId\":\"env-1\"},\"irreversibleConfirmation\":true},\"operationId\":\"op-1\"}")
+  answers.set("local-operation", "{\"operation\":{\"id\":\"op-1\",\"requestId\":\"" + d + "\",\"kind\":\"local-disposal\",\"resource\":{\"kind\":\"environment\",\"environmentId\":\"env-1\"},\"state\":\"OPERATION_STATE_SUCCEEDED\"}}")
+  debug_assert(local.latest_disposal().is_none(), "no kind or revision: none")
+  files.set("/L/" + d + ".json", st_saved(d, "op-1"))
+  debug_assert(local.latest_disposal() == Some(LocalDisposal::{ request_id: d, operation_id: "op-1", outcome: "completed", reset_request_id: "" }), "completed")
+  answers.set("local-operation", "{\"operation\":{\"id\":\"op-1\",\"requestId\":\"" + d + "\",\"kind\":\"local-disposal\",\"resource\":{\"kind\":\"registration\",\"environmentId\":\"env-1\"},\"state\":\"OPERATION_STATE_SUCCEEDED\"}}")
+  debug_assert(local.latest_disposal() == Some(LocalDisposal::{ request_id: d, operation_id: "op-1", outcome: "unknown", reset_request_id: "" }), "another resource: unknown")
+}
+
+test "ensure: a pending update runs only signed and within the request's deadline; a linked copy is refused" {
+  let p = mt_rig()
+  let sib = mt_dir + "/.Agent VMM Host.comma-update-1.app"
+  p.paths.push(sib)
+  p.files.set(mt_dir + "/.pending-update.json", "{\"sourceApp\":\"" + sib + "\",\"targetReleaseId\":\"" + published_host.release_id + "\",\"requestId\":\"comma-update-1\"}")
+  p.now = 1000L
+  debug_assert(p.maint().prep.ensure(61000L) is Ok(_), "applied")
+  debug_assert(p.log.contains("/usr/bin/codesign --verify") && p.log.contains("within 60000"), "verified, then given the minute left: " + p.log.join(" | "))
+  let q = mt_rig()
+  q.paths.push(sib)
+  q.links.push(sib)
+  q.files.set(mt_dir + "/.pending-update.json", "{\"sourceApp\":\"" + sib + "\",\"targetReleaseId\":\"" + published_host.release_id + "\",\"requestId\":\"comma-update-1\"}")
+  debug_assert(q.maint().prep.ensure(0L) is Err(_) && mt_asked(q).length() == 0, "a link: nothing runs")
+  // (a copy of another release than the record names: refused)
+  let o = mt_rig()
+  o.paths.push(sib)
+  o.files.set(mt_dir + "/.pending-update.json", "{\"sourceApp\":\"" + sib + "\",\"targetReleaseId\":\"rel-2\",\"requestId\":\"comma-update-1\"}")
+  debug_assert(o.maint().prep.ensure(0L) is Err(_) && mt_asked(o).length() == 0, "another release: nothing runs")
+}
+
+test "maint: a reset's disposal marker not written is written before the next request replaces its record; until then nothing new is asked" {
+  let r = mt_rig()
+  r.settles("succeeded")
+  let m = r.maint()
+  let files : Map[String, String] = Map::new()
+  let d = mt_id(8)
+  files.set("/L/current.json", "{\"requestId\":\"" + d + "\"}")
+  files.set("/L/readonly", "")
+  m.local = Some(st_local(Map::new(), files))
+  let told = [0, 0]
+  m.on_reset = fn() { told[0] += 1; Ok(()) }
+  m.on_settled = fn(_s) { told[1] += 1 }
+  debug_assert(m.maintain("reinstall", "reset") is Err(_) && told == [1, 1], "told once each")
+  let saved = cn_some(r.files.get("/M/comma.json"))
+  debug_assert(cn_some(m.state().operation).problem != "", "the failure is said on the succeeded request")
+  // (still read only: a new request is refused, the reset's record kept)
+  debug_assert(m.maintain("update", "preserve") is Err(_) && mt_asked(r).length() == 1 && r.files.get("/M/comma.json") == Some(saved), "refused, record kept")
+  // (writable again: the marker is written, the old reset never run again nor told again, and the update goes)
+  files.remove("/L/readonly")
+  let st = cn_ok(m.maintain("update", "preserve"))
+  let ask = mt_asked(r)
+  debug_assert(cn_some(files.get("/L/superseded/" + d + ".json")).contains(mt_id(1)), "marker written for the reset")
+  debug_assert(ask.length() == 2 && ask[1].get_str("action") == Some("update") && mt_op(st).outcome == "succeeded" && told == [1, 2], "only the update ran; the reset told no more: " + told[0].to_string() + "," + told[1].to_string())
+}
+
+test "auto update: Enable on a Host behind the pinned release updates it at once; a deferred success is let go with its account" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  r.release = "rel-old"
+  let run = st_enabled(g, r, "idle")
+  let ask = mt_asked(r)
+  debug_assert(ask.length() == 1 && ask[0].get_str("action") == Some("update"), "updated right after Enable: " + r.log.join(" | "))
+  let st = match (run.maint, run.shown) { (Some(_), Some((_, h))) => h; _ => panic("shown") }
+  run.deferred = Some((run.epoch, st))
+  g.now = Some(run_session("kim", "s9"))
+  run.session_changed(2)
+  debug_assert(run.deferred.is_none(), "another account: let go")
+}
+
+test "run: the run's end (busy 0) keeps this request shown, with no run going, until the state is read again" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.owner = fn(_s) { Ok("{}") }
+  let run = mt_run(g, r, fn(_m, _p) { (200, ch_reg) })
+  let before = g.said.length()
+  run.act(run.ui_gen, run.epoch, "repair", "ws-1", None, "")
+  let mut ended = false
+  for i in before..<g.said.length() {
+    match g.said[i] {
+      ComputeEv::State(_, _, _, _, Some(h), _, _, 0) if !ended && i > before =>
+        match (g.said[i - 1], h.operation) {
+          (ComputeEv::State(_, _, _, _, _, _, _, a), Some(o)) if a != 0 => {
+            ended = true
+            debug_assert(o.request_id == mt_id(1) && o.outcome == "pending", "still this request: " + o.request_id + " " + o.outcome)
+          }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  debug_assert(ended, "its end said")
+}
+
+test "prep: a resumed part the server answers 503 is kept for the next try; a 416 starts it over at once" {
+  let r = mt_rig()
+  let m = r.maint()
+  let archive = mt_dir + "/.prepared/Host.zip"
+  r.files.set(archive + ".part.json", "{\"url\":\"" + st_url + "\",\"validator\":\"\\\"v0\\\"\"}")
+  r.paths.push(archive + ".part")
+  r.curl_status = 503
+  debug_assert(m.prep.fetch(archive, st_url, 100000L) is Err(_), "failed")
+  debug_assert(r.has(archive + ".part") && r.files.get(archive + ".part.json") is Some(_), "the part and its record kept")
+  r.curl_status = 416
+  debug_assert(m.prep.fetch(archive, st_url, 100000L) is Ok(_), "started over")
+  let curls : Array[String] = []
+  for x in r.log { if x.starts_with("curl ") { curls.push(x) } }
+  debug_assert(curls.length() == 3 && curls[1].contains("--continue-at") && !curls[2].contains("--continue-at"), "resumed, refused, then whole: " + curls.join(" | "))
+}
+
+test "auto update: a recovery that went through is followed by the update of a Host behind the pinned release" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  r.release = "rel-old"
+  let answer = g.r.answer
+  g.r.answer = fn(cmd, args) { if cmd == "local-registrations" { Ok("{\"registrations\":[{\"id\":\"reg-aaaa11112222\"}]}") } else { answer(cmd, args) } }
+  let cands = "{\"candidates\":[{\"id\":\"reg-aaaa11112222\",\"owner_id\":\"ws-1\",\"status\":\"ready\",\"environment_id\":\"env-1\"}]}"
+  let run = mt_run(g, r, fn(_m, p) { if p.ends_with("/recovery/candidates") { (200, cands) } else { (200, ch_reg) } })
+  debug_assert(mt_asked(r).length() == 0, "not enabled: nothing yet")
+  run.discover(run.ui_gen, run.epoch, 1, "ws-1", "")
+  let key = cn_some(mt_recovery(g)[0].0).candidates.to_array()[0].key
+  run.recover(run.ui_gen, run.epoch, 1, key, "s1")
+  debug_assert(mt_recovery(g)[1].1 == "" && mt_asked(r).length() == 1 && mt_asked(r)[0].get_str("action") == Some("update"), "updated once recovered: " + r.log.join(" | "))
+}
+
+test "maint: the reset's marker owed is written on the owner's word as first read; a word that cannot be read keeps the record" {
+  // (the first read of the reset says it succeeded, every read after fails: the marker is still written)
+  let mk = fn(r : MtRig, files : Map[String, String]) -> HostMaint {
+    r.settles("succeeded")
+    let m = r.maint()
+    files.set("/L/current.json", "{\"requestId\":\"" + mt_id(8) + "\"}")
+    files.set("/L/readonly", "")
+    m.local = Some(st_local(Map::new(), files))
+    debug_assert(m.maintain("reinstall", "reset") is Err(_), "marker not written")
+    files.remove("/L/readonly")
+    m
+  }
+  let r = mt_rig()
+  let files : Map[String, String] = Map::new()
+  let m = mk(r, files)
+  r.status_ok = r.status_calls + 1
+  let _ = m.maintain("update", "preserve")
+  debug_assert(cn_some(files.get("/L/superseded/" + mt_id(8) + ".json")).contains(mt_id(1)), "written on the first read")
+  // (no read at all: nothing replaces the reset's record)
+  let q = mt_rig()
+  let f2 : Map[String, String] = Map::new()
+  let n = mk(q, f2)
+  let saved = cn_some(q.files.get("/M/comma.json"))
+  q.status_ok = q.status_calls
+  debug_assert(n.maintain("update", "preserve") is Err(_) && q.files.get("/M/comma.json") == Some(saved) && mt_asked(q).length() == 1 && f2.get("/L/superseded/" + mt_id(8) + ".json").is_none(), "refused, record kept")
+}

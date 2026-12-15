@@ -559,12 +559,18 @@ defmodule SalixAgent.ModelChoice do
     do:
       Map.put(config, "credential_scope", if(record["tenant_id"], do: "tenant", else: "platform"))
 
-  # GPT-5.6 supports Chat Completions, but OpenAI recommends Responses for
-  # reasoning, tool-calling, and multi-turn workflows. Default only when the
-  # record did not choose a protocol.
+  # GPT-5.6 and GPT-6 support Chat Completions, but OpenAI recommends
+  # Responses for reasoning, tool-calling, and multi-turn workflows. Default
+  # only when the record did not choose a protocol.
   defp default_openai_protocol(config, "openai", model)
        when model in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
        do: Map.put_new(config, "protocol", "responses")
+
+  defp default_openai_protocol(config, "openai", "gpt-6-" <> _),
+    do: Map.put_new(config, "protocol", "responses")
+
+  defp default_openai_protocol(config, "openai", "gpt-6." <> _),
+    do: Map.put_new(config, "protocol", "responses")
 
   defp default_openai_protocol(config, _provider, _model), do: config
 

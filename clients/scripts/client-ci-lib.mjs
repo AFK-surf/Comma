@@ -68,8 +68,14 @@ export function isComputerUseCiPath(path) {
   );
 }
 
+// Installs Chromium for the Linux browser jobs and the website smoke; no build or app uses it.
+const chromiumInstaller = ".github/scripts/install-playwright-chromium.sh";
+
 export function clientCiChanged(paths) {
-  return paths.some((path) => isClientCiPath(path) && !isComputerUseCiPath(path));
+  return paths.some(
+    (path) =>
+      path === chromiumInstaller || (isClientCiPath(path) && !isComputerUseCiPath(path))
+  );
 }
 
 // Inputs every client job shares: the toolchain, the lockfile and the workflow.
@@ -128,6 +134,7 @@ const synchInputs = [
   "clients/apps/electron/src/main/test/synchronicity-control.test.ts",
   // The unit test harness the smoke's synchronicity-control test runs under.
   "clients/packages/test-utils/src/",
+  "clients/scripts/install-electron.ts",
   "clients/vitest.config.ts",
 ];
 
@@ -231,6 +238,7 @@ export function websiteChanged(paths) {
       path === "clients/.prettierignore" ||
       path === "clients/scripts/client-ci.mjs" ||
       path === "clients/scripts/client-ci-lib.mjs" ||
+      path === chromiumInstaller ||
       (exactClientFiles.has(path) && !path.startsWith("systems/"))
   );
 }
@@ -267,7 +275,10 @@ export function clientCiOutputs(
   } else {
     // Pull requests run the mac and cross-platform jobs only for their inputs;
     // main runs them for every client change.
-    const full = !pullRequest && changed;
+    // The Chromium installer alone changes only the Linux browser jobs.
+    const full =
+      !pullRequest &&
+      (all || clientCiChanged(files.filter((path) => path !== chromiumInstaller)));
     outputs.computer_use = all || full || computerUseCiChanged(files);
     outputs.electron = all || full || electronCiChanged(files);
     outputs.synch = all || full || synchCiChanged(files);

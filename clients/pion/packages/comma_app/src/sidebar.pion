@@ -526,14 +526,119 @@ pub let browser_toolbar_height : Double = comma_ui::tw(10.0)
 
 // (a toolbar's button (RightSidebarBrowserToolbar.tsx `toolbarButtonClassName`): `size-7 rounded-sm p-xs`, its 20 icon
 // in sidebar-icon-primary, the item fill under the pointer, `disabled:opacity-40`)
-fn browser_tool_button(parent : view::View, icon : () -> comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+// (`press_toward`: back and forward say what they do as they are pressed (`comma-icon-press` with
+// `comma-icon-press-back` / `comma-icon-press-forward`, the window bar's history's: `comma_ui::icon_press`))
+fn browser_tool_button(parent : view::View, icon : () -> comma_icons::Icon, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, press_toward~ : Double = 0.0) -> view::View {
   plain_button(parent, label, press, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
     .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
     .alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+    let travel = if press_toward != 0.0 { Some(comma_ui::icon_press(b, on=fn() { !disabled() })) } else { None }
     b.switch_by(fn() { icon().svg }, fn(g : view::View, _n : String) -> Unit {
-      let _ = comma_ui::icon_node(g, signals::untracked(icon), comma_tokens::space_2xl, fn() { comma_ui::colors().sidebar_icon_primary })
+      let glyph = comma_ui::icon_node(g, signals::untracked(icon), comma_tokens::space_2xl, fn() {
+        let rest = comma_ui::colors().sidebar_icon_primary
+        match travel {
+          Some(p) => comma_ui::icon_press_ink(p, b, rest)
+          None => rest
+        }
+      })
+      match travel {
+        Some(p) => { let _ = glyph.offset(view::Live::By(fn() { comma_ui::icon_press_shift(p, b, press_toward) })) }
+        None => ()
+      }
+    })
+  }, disabled~)
+}
+
+// (reload, or stop while `loading()` (RightSidebarBrowserToolbar.tsx's reload button), a toolbar button as
+// `browser_tool_button`'s. A pointer's press turns reload's glyph (`comma-icon-press-refresh` under `[data-press-held]`:
+// rotate `--motion-rotate-refresh-press` over press-travel, lit fg-primary, back over press-recoil): the travel is played
+// whole however short the click, and the stop X it brings is held back till the glyph is back at rest; the X never
+// turns. A keyboard's press or reduced motion turns nothing and swaps at once. The reload or stop goes at the press.)
+fn browser_reload_button(parent : view::View, loading : () -> Bool, reload : () -> Unit, stop : () -> Unit, disabled~ : () -> Bool = fn() { false }) -> view::View {
+  let turn = comma_ui::Eased::new(0.0)
+  // (the turn's phase: 0 at rest, 1 travelling, 2 held at its end, 3 coming back)
+  let phase = signals::ref_new(0)
+  let down = signals::ref_new(false)
+  let by_pointer = signals::ref_new(false)
+  let owed = signals::ref_new(false)
+  let turning = signals::signal(false)
+  let pending : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+  let press = fn() {
+    if signals::untracked(loading) {
+      stop()
+    } else {
+      reload()
+      if by_pointer.v {
+        by_pointer.v = false
+        owed.v = true
+        comma_ui::cause(fn() { turning.set(true) })
+      }
+    }
+  }
+  let label = fn() { if loading() { msg("browser_stop_loading") } else { msg("mini_app_reload") } }
+  plain_button(parent, label, press, fn(b : view::View) {
+    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_ui::tw(7.0)))).height(view::Live::Is(Some(comma_ui::tw(7.0)))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
+    .alpha(view::Live::By(fn() { if disabled() { 0.4 } else { 1.0 } }))
+    let disarm = fn() {
+      match pending.v {
+        Some(c) => {
+          c()
+          pending.v = None
+        }
+        None => ()
+      }
+    }
+    let settled = fn() {
+      if phase.v == 3 {
+        pending.v = None
+        phase.v = 0
+        by_pointer.v = false
+        if owed.v {
+          owed.v = false
+          comma_ui::cause(fn() { turning.set(false) })
+        }
+      }
+    }
+    let recoil = fn() {
+      disarm()
+      phase.v = 3
+      turn.go(b, 0.0, comma_tokens::ms_press_recoil, comma_tokens::ease_press_recoil)
+      pending.v = Some(ui::after(b, comma_tokens::ms_press_recoil, settled))
+    }
+    let travelled = fn() {
+      if phase.v == 1 {
+        pending.v = None
+        if down.v { phase.v = 2 } else { recoil() }
+      }
+    }
+    b.reacts(fn() { b.pressed() }, fn(held : Bool) {
+      if held {
+        if !signals::untracked(loading) && !signals::untracked(disabled) && !ui::reduced_motion() {
+          disarm()
+          down.v = true
+          by_pointer.v = true
+          phase.v = 1
+          turn.go(b, 1.0, comma_tokens::ms_press_travel, comma_tokens::ease_press_travel)
+          pending.v = Some(ui::after(b, comma_tokens::ms_press_travel, travelled))
+        }
+      } else {
+        down.v = false
+        if phase.v == 2 {
+          recoil()
+        }
+      }
+    }, at_start=false)
+    b.switch_by(fn() { loading() && !turning.get() }, fn(g : view::View, stops : Bool) -> Unit {
+      if stops {
+        let _ = comma_ui::icon_node(g, ic("XIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().sidebar_icon_primary })
+      } else {
+        let glyph = comma_ui::icon_node(g, ic("ReloadIcon"), comma_tokens::space_2xl, fn() { comma_ui::icon_press_ink(turn, b, comma_ui::colors().sidebar_icon_primary) })
+        let _ = glyph.turn(view::Live::By(fn() { comma_ui::icon_press_turn(turn, b) }))
+      }
     })
   }, disabled~)
 }
@@ -577,10 +682,10 @@ fn browser_tab(page : view::View, m : comma_app_state::AppModel, at : Int, cur_u
     let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).height(view::Live::Is(Some(browser_toolbar_height))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, comma_tokens::space_sm))).says(view::Live::Is(Some(view::said(view::Role::Toolbar, label=msg("browser_navigation")))))
     let _ = bar.box(fn(nav : view::View) -> Unit {
       let _ = nav.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-      let _ = browser_tool_button(nav, fn() { ic("ArrowLeftIcon") }, fn() { msg("browser_back") }, fn() { go(BrowserGo::GoBack) }, disabled=fn() { match now() { Some(n) => !n.can_back; None => true } })
-      let _ = browser_tool_button(nav, fn() { ic("ArrowRightIcon") }, fn() { msg("shell_forward") }, fn() { go(BrowserGo::GoForward) }, disabled=fn() { match now() { Some(n) => !n.can_forward; None => true } })
+      let _ = browser_tool_button(nav, fn() { ic("ArrowLeftIcon") }, fn() { msg("browser_back") }, fn() { go(BrowserGo::GoBack) }, disabled=fn() { match now() { Some(n) => !n.can_back; None => true } }, press_toward=-1.0)
+      let _ = browser_tool_button(nav, fn() { ic("ArrowRightIcon") }, fn() { msg("shell_forward") }, fn() { go(BrowserGo::GoForward) }, disabled=fn() { match now() { Some(n) => !n.can_forward; None => true } }, press_toward=1.0)
       // (a new tab's toolbar (ChatSidebar.tsx BrowserNewTabPanel) is `disabled={false}`: its reload is never dimmed)
-      let _ = browser_tool_button(nav, fn() { if loading() { ic("XIcon") } else { ic("ReloadIcon") } }, fn() { if loading() { msg("browser_stop_loading") } else { msg("mini_app_reload") } }, fn() { go(if signals::untracked(loading) { BrowserGo::GoStop } else { BrowserGo::GoReload }) }, disabled=fn() { now() is None && cur_url() != "" })
+      let _ = browser_reload_button(nav, loading, fn() { go(BrowserGo::GoReload) }, fn() { go(BrowserGo::GoStop) }, disabled=fn() { now() is None && cur_url() != "" })
     })
     // (`rounded-xs px-md py-xs`, bg-tertiary under the pointer; `text-sm text-secondary`, its placeholder's ink)
     let _ = bar.box(fn(a : view::View) -> Unit {
@@ -1849,6 +1954,8 @@ fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url :
     Some(l) => l
     None => return
   }
+  // (RightSidebarBrowserToolbar.tsx: `title={messages.browser_more_actions()}`; none while its popup is open over it)
+  comma_ui::tooltip_node(layer, anchor, fn() { msg("browser_more_actions") }, side=view::Side::Bottom, disabled=fn() { open.get() || url() == "" })
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   comma_ui::popup_node(layer, anchor, open, fn(p : view::View) {
     let _ = p.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))

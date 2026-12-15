@@ -6,7 +6,7 @@ defmodule CommaWeb.Proactive do
   owners.
 
   Automatic messages are on by default. The owner can turn them off in Routine
-  settings; the Home Conversation owns that switch beside their budget.
+  settings; the Home Conversation owns that switch.
   """
 
   require Logger
@@ -192,7 +192,13 @@ defmodule CommaWeb.Proactive do
          {:ok, profile} <- Comma.Recommendations.get_runtime_profile(workspace["id"], owner),
          {:ok, thread} <- Comma.OpenThreads.set_status(profile.id, id, status) do
       if status in ~w(resolved dismissed) and is_binary(thread.url) and thread.url != "" do
-        _ = Comma.MemberSourceItems.clear_due_by_url(profile.id, thread.url)
+        _ =
+          Comma.MemberSourceItems.clear_due_by_url(
+            profile.id,
+            thread.url,
+            SystemsClock.utc_now(),
+            source_id: thread.source_id
+          )
       end
 
       {:ok, %{"id" => thread.id, "status" => thread.status, "summary" => thread.summary}}

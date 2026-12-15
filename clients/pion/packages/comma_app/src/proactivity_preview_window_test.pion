@@ -124,14 +124,14 @@ test "proactivity_preview_window: Discard -> Undo countdown and Run on this Mac 
   let discards = signals::ref_new(0)
   let undos = signals::ref_new(0)
   let saves = signals::ref_new(0)
-  let launched : Array[(ProactiveTaskTarget, String)] = []
+  let launched : Array[(ProactiveTaskTarget, String, Bool)] = []
   let cb = ProactivePreviewWindowCallbacks::{
     ..ProactivePreviewWindowCallbacks::noop(),
     on_save_local: fn() { saves.v += 1 },
     on_discard: fn() { discards.v += 1 },
     on_undo_discard: fn() { undos.v += 1 },
     on_pick_directory: fn() { Some("/Users/lin/projects/comma-pion") },
-    on_convert_to_task: fn(target : ProactiveTaskTarget, dir : String) { launched.push((target, dir)) },
+    on_convert_to_task: fn(target : ProactiveTaskTarget, dir : String, confirmed : Bool) { launched.push((target, dir, confirmed)) },
   }
   let t = ui::Tester::tree(fn(root : view::View) {
     let _ = proactivity_preview_window_node(root, m, cb=cb)
@@ -176,6 +176,7 @@ test "proactivity_preview_window: Discard -> Undo countdown and Run on this Mac 
   debug_assert(launched.length() == 1, "convert callback invoked once")
   debug_assert(launched[0].0 == ProactiveTaskTarget::Station("codex"), "launched on codex")
   debug_assert(launched[0].1 == "/Users/lin/projects/comma-pion", "launched in picked dir")
+  debug_assert(launched[0].2, "confirmed in the panel")
 
   t.dispose()
   comma_ui::set_dark(None)
@@ -216,6 +217,49 @@ test "proactivity_preview_window: Run on this Mac names the tool and the folder,
   t.click(view::Role::Button, label=msg("ui_local_cli_consent_change_folder"))
   t.run_for(16.0)
   debug_assert(picked.v == 1, "its picker asks for a folder")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+// ProactivePreviewWindowApp.tsx (#7611): the remembered tool and folder run at once (not confirmed); any other tool or
+// folder only opens the panel, and runs once the person confirms there; called off, the panel's tool goes back.
+test "proactivity_preview_window: Convert runs only the remembered tool and folder unconfirmed; another opens the panel" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  let m = ProactivePreviewWindowModel::new(status=ProactivePreviewStatus::Open, draft=Some(sample_preview_draft(ProactivePreviewKind::Prd)), local_run=sample_local_run())
+  let launched : Array[(ProactiveTaskTarget, String, Bool)] = []
+  let cb = ProactivePreviewWindowCallbacks::{
+    ..ProactivePreviewWindowCallbacks::noop(),
+    on_convert_to_task: fn(target : ProactiveTaskTarget, dir : String, confirmed : Bool) { launched.push((target, dir, confirmed)) },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = proactivity_preview_window_node(root, m, cb=cb) }, w=760.0, h=640.0)
+  t.run_for(32.0)
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_convert"))
+  t.run_for(16.0)
+  debug_assert(launched.length() == 1 && launched[0].0 == ProactiveTaskTarget::Station("claude") && launched[0].1 == "/Users/lin/workspace/acme-app" && !launched[0].2, "the remembered tool and folder run as remembered")
+  // (a folder other than the remembered one: the panel opens, nothing runs)
+  m.picked_dir.set("/Users/lin/other")
+  t.click(view::Role::Button, label=msg("ui_proactive_draft_convert"))
+  t.run_for(16.0)
+  debug_assert(launched.length() == 1 && m.local_panel_open.get(), "another folder only opens the panel")
+  // (another tool picked, then called off: the target and the panel's tool stay the remembered one)
+  t.click(view::Role::Button, label="Codex")
+  t.run_for(16.0)
+  t.click(view::Role::Button, label=msg("ui_local_cli_consent_cancel"))
+  t.run_for(16.0)
+  debug_assert(m.selected_target.get() == ProactiveTaskTarget::Station("claude") && m.picked_runtime.get() == "claude" && launched.length() == 1, "called off: nothing changed, nothing ran")
+  debug_assert(m.picked_dir.get() == "/Users/lin/workspace/acme-app", "called off: the remembered folder back")
+  // (the tools offered replaced by as many others while the panel is open: the panel draws them)
+  m.local_panel_open.set(true)
+  t.run_for(32.0)
+  debug_assert(preview_has_word(t, "Codex"), "the panel open on the tools before")
+  m.local_run.set(ProactivePreviewLocalRunModel::{ ..sample_local_run(), runtimes: [
+    ProactiveLocalRuntimeOption::{ runtime: "claude", account_source: None },
+    ProactiveLocalRuntimeOption::{ runtime: "gemini", account_source: None },
+    ProactiveLocalRuntimeOption::{ runtime: "opencode", account_source: None },
+  ] })
+  t.run_for(32.0)
+  debug_assert(preview_has_word(t, "opencode") && !preview_has_word(t, "Codex"), "the tools now offered shown")
   t.dispose()
   comma_ui::set_dark(None)
 }

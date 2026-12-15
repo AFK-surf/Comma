@@ -97,8 +97,8 @@ defmodule SalixMeet.PreparationAuthority do
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
-    # Every consumed organization command constrains this activation, even when
-    # later data supplies its singular origin or the model cites another request.
+    # Worker preparation tasks read private per-recipient context and stay
+    # fenced to their assigned meeting Task; Router turns are never locked.
     results = Enum.map(scopes, &authorize_scope(call, ctx, &1))
 
     cond do
@@ -121,6 +121,9 @@ defmodule SalixMeet.PreparationAuthority do
       {_, nil} ->
         :ok
 
+      {_, %{"role" => "router"}} ->
+        :ok
+
       {_, scope} when is_map(scope) ->
         with true <- scope["agent_id"] == ctx[:agent_id],
              true <- scope["session_id"] == ctx[:session_id],
@@ -137,12 +140,6 @@ defmodule SalixMeet.PreparationAuthority do
       _ ->
         {:error, :meeting_preparation_scope_denied}
     end
-  end
-
-  defp consumed?(%{"role" => "router"} = scope, ctx) do
-    "schedule:#{scope["schedule_id"]}:#{scope["scheduled_for"]}" in List.wrap(
-      ctx[:source_message_ids]
-    )
   end
 
   defp consumed?(scope, ctx) do
@@ -290,16 +287,6 @@ defmodule SalixMeet.PreparationAuthority do
     else
       _ -> {:error, :meeting_preparation_not_enrolled}
     end
-  end
-
-  defp allowed?(call, %{"role" => "router"} = scope, _ctx) do
-    name = call[:name] || call["name"]
-    args = call[:args] || call["args"] || %{}
-
-    name in ~w(help agent.list tool_call.get_status tool_call.get_result) or
-      (name == "meeting.preparation.start_research" and
-         args["meeting_plan_id"] == scope["meeting_plan_id"] and
-         args["dispatch_revision"] == scope["dispatch_revision"])
   end
 
   defp allowed?(call, scope, _ctx) do

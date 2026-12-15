@@ -578,6 +578,77 @@ defmodule CommaWeb.WeChatIntegrationTest do
     assert poll(c, replacement)["connection_active"]
   end
 
+  test "polled index write failure on replacement preserves the working connection", c do
+    old = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    assert poll(c, old)["connection_active"]
+
+    replacement = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_response, %{
+      "status" => "confirmed",
+      "bot_token" => "replacement-token",
+      "ilink_bot_id" => "replacement-bot",
+      "ilink_user_id" => "alice",
+      "baseurl" => c.base
+    })
+
+    index_key = SalixStore.Keys.ctl_im_polled_connect(replacement["connect_id"])
+    :ok = SalixStore.S3.Fake.set_fault({:fail, 503, :put, index_key})
+
+    resp =
+      api(c.session, :post, path(c) <> "/connect/poll", %{
+        "attempt_id" => replacement["connect_id"]
+      })
+
+    assert resp.status in [500, 502, 503]
+
+    state = api(c.session, :get, path(c)) |> json(200)
+    assert state["connection"]["connect_id"] == old["connect_id"]
+    assert state["connection"]["connection_active"]
+    assert state["pending"]["connect_id"] == replacement["connect_id"]
+    assert state["pending"]["status"] == "prepared"
+  end
+
+  test "replacement activation does not re-read the polled index after retiring the old connection",
+       c do
+    old = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+    confirm(c)
+    assert poll(c, old)["connection_active"]
+
+    replacement = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
+
+    SystemsRuntime.put_env(:comma_web, :wechat_test_response, %{
+      "status" => "confirmed",
+      "bot_token" => "replacement-token-2",
+      "ilink_bot_id" => "replacement-bot-2",
+      "ilink_user_id" => "alice",
+      "baseurl" => c.base
+    })
+
+    # Verify replacement activation only checks the polled index once (before retiring old)
+    # and never performs a second index read inside WeChatConnects.activate(..., indexed: true).
+    index_key = SalixStore.Keys.ctl_im_polled_connect(replacement["connect_id"])
+    :ok = SalixStore.S3.Fake.reset_read_log()
+
+    assert poll(c, replacement)["connection_active"]
+    assert Enum.count(SalixStore.S3.Fake.read_log(), &(&1 == {:get, index_key})) == 1
+    assert {:ok, _} = SalixStore.CasRecord.get(index_key)
+
+    # Direct WeChatConnects.activate(..., indexed: true) also succeeds with GET 503 armed on index_key.
+    :ok = SalixStore.S3.Fake.set_fault({:fail, 503, :get, index_key})
+
+    assert {:ok, _} =
+             SalixIM.WeChatConnects.activate(
+               c.workspace["salix_tenant_id"],
+               c.workspace["default_group_id"],
+               replacement["connect_id"],
+               indexed: true
+             )
+
+    assert {:error, _} = SalixStore.S3.get(index_key)
+  end
+
   test "provider redirect cannot send login credentials to another origin", c do
     attempt = api(c.session, :post, path(c) <> "/connect", %{}) |> json(201)
 

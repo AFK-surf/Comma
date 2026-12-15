@@ -525,6 +525,15 @@ defmodule CommaWeb.DictationSocketTest do
     assert %{"type" => "done"} = Jason.decode!(done)
   end
 
+  test "a fast socket keeps the provider's words without a second hearing" do
+    given = fn _pcm -> {:ok, "given"} end
+    assert DictationSocket.transcriber(%{"fast" => "1"}, []) == nil
+    assert DictationSocket.transcriber(%{"fast" => "1"}, transcribe: given) == given
+
+    for params <- [%{}, %{"fast" => "0"}, %{"fast" => "true"}],
+        do: assert(is_function(DictationSocket.transcriber(params, []), 1))
+  end
+
   test "the socket takes its ticket alone, and the ticket takes a session" do
     opts = CommaWeb.Router.init([])
 

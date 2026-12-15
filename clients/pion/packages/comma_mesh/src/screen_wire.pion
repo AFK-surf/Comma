@@ -86,13 +86,26 @@ pub fn screen_input(event : json::Json) -> Bytes {
 
 ///|
 /// What a client asks of a view (`ScreenAsk`, the `x-comma-screen` header): the codecs it decodes, the one it would
-/// rather have first, and whether it drives from its start.
-pub fn screen_ask(codecs : Array[String], control : Bool) -> String {
+/// rather have first, whether it drives from its start, the device's instance it showed before ("" none yet: the
+/// core asks for the one its station lists), and the apps an `app` view shows (none: the frontmost; the station takes
+/// at most 8).
+pub fn screen_ask(codecs : Array[String], control : Bool, instance~ : String = "", apps~ : Array[String] = []) -> String {
   let cs : Array[json::Json] = []
   for c in codecs {
     cs.push(json::Json::Str(c))
   }
-  match json::stringify(json::Json::obj([("codecs", json::Json::Array(cs)), ("control", json::Json::Bool(control))])) {
+  let fields = [("codecs", json::Json::Array(cs)), ("control", json::Json::Bool(control))]
+  if instance != "" {
+    fields.push(("instance", json::Json::Str(instance)))
+  }
+  if apps.length() > 0 {
+    let xs : Array[json::Json] = []
+    for a in apps {
+      xs.push(json::Json::Str(a))
+    }
+    fields.push(("apps", json::Json::Array(xs)))
+  }
+  match json::stringify(json::Json::obj(fields)) {
     Ok(s) => s
     Err(_) => ""
   }
@@ -199,6 +212,8 @@ pub struct ScreenState {
   pub refused : String
   pub ended : String
   pub ended_code : String
+  // Whether an agent's lease on the device lasts (None: not said).
+  pub agent : Option[Bool]
 }
 
 ///|
@@ -274,6 +289,7 @@ pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
       refused: s_str(v, "refused"),
       ended: s_str(v, "ended"),
       ended_code: s_str(v, "endedCode"),
+      agent: s_bool(v, "agent"),
     }))
   }
   match (v.get("codec"), s_int(v, "width"), s_int(v, "height"), v.get("description")) {

@@ -41,9 +41,12 @@ pub fn toolbar_icon_button(parent : view::View, icon : String, label : () -> Str
     .shrink(view::Live::Is(0.0))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
-    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on() { c.bg_tertiary } else { c.fg_button } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    // (under the pointer its glyph lit text-primary; held its ground one step deeper, bg-tertiary, and its face sunk as a
+    // flat Button's: a mouse's press is never a scale)
+    let hand = comma_ui::hand(b)
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on() { c.bg_tertiary } else { hand.ground(c.fg_button, c.fg_button, c.bg_tertiary) } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { hand.sink() })
     comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
-    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { c.markdown_icon_primary } })
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { hand.ink(c.markdown_icon_primary, c.text_primary) } })
   })
 }
 

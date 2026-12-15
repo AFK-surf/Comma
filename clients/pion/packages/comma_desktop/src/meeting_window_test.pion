@@ -14,6 +14,9 @@ struct RwHost {
   mut closed : Array[Int]
   mut frames : Array[(Int, Double, Double, Double, Double)]
   mut hit_rects : Array[(Int, Array[(Double, Double, Double, Double)])]
+  // every call that changes what takes the clicks, and each close, in order ("open 7", "rects 7 n", "ignores 7 true",
+  // "close 7")
+  mut calls : Array[String]
   mut area : (Double, Double, Double, Double)
   mut gives : Int
   mut reduced : Bool
@@ -22,15 +25,16 @@ struct RwHost {
 }
 
 fn rw_host() -> RwHost {
-  RwHost::{ opened: [], closed: [], frames: [], hit_rects: [], area: (0.0, 25.0, 1920.0, 1055.0), gives: 7, reduced: true, on_closed: [] }
+  RwHost::{ opened: [], closed: [], frames: [], hit_rects: [], calls: [], area: (0.0, 25.0, 1920.0, 1055.0), gives: 7, reduced: true, on_closed: [] }
 }
 
 fn rw_ports(h : RwHost) -> RecorderWindowPorts {
   RecorderWindowPorts::{
-    open: fn(spec : String) { h.opened.push(spec); h.gives },
-    close: fn(wid : Int) { h.closed.push(wid) },
+    open: fn(spec : String) { h.opened.push(spec); h.calls.push("open \{h.gives}"); h.gives },
+    close: fn(wid : Int) { h.closed.push(wid); h.calls.push("close \{wid}") },
     set_frame: fn(wid : Int, x : Double, y : Double, w : Double, hh : Double) { h.frames.push((wid, x, y, w, hh)) },
-    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { h.hit_rects.push((wid, rects)) },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { h.hit_rects.push((wid, rects)); h.calls.push("rects \{wid} \{rects.length()}") },
+    ignores_mouse: fn(wid : Int, on : Bool) { h.calls.push("ignores \{wid} \{on}") },
     work: fn(_wid : Int) { h.area },
     work_at_cursor: fn() { h.area },
     reduced_motion: fn() { h.reduced },
@@ -105,7 +109,7 @@ test "the recorder window opens with an offer, on the pointer's screen, fits its
   rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
   debug_assert(h.opened.length() == 1, "an offer opens it")
   let spec = h.opened[0]
-  for k in ["\"panel\":true", "\"noActivate\":true", "\"level\":\"floating\"", "\"clear\":true", "\"ignoresMouseEvents\":false", "\"minW\":1", "\"minH\":1"] {
+  for k in ["\"panel\":true", "\"noActivate\":true", "\"level\":\"floating\"", "\"clear\":true", "\"ignoresMouseEvents\":true", "\"minW\":1", "\"minH\":1"] {
     debug_assert(spec.contains(k), "its spec has \{k}: \{spec}")
   }
   let mg = comma_app::recorder_window_margin
@@ -351,10 +355,10 @@ test "recorder window publishes hit rects on open, menu transitions, dedupes on 
   let (_, r4) = rw_last_hit_rects(h)
   debug_assert(r4 == [(24.0, 24.0, 370.0, 56.0)], "closing menu restores card-only hit rect")
 
-  // Close clears hit rects
+  // Close lets every click through first and never clears the hit rects (`[]` makes the whole clear window take clicks)
+  let rects_before_close = h.hit_rects.length()
   rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
-  let (wc, rc) = rw_last_hit_rects(h)
-  debug_assert(wc == 7 && rc.length() == 0, "close clears hit rects")
+  debug_assert(h.hit_rects.length() == rects_before_close, "close never sets hit rects, let alone []")
   comma_app::meeting_window_port.set(false)
 }
 
@@ -400,5 +404,35 @@ test "recorder window compact/expand keeps outer window fixed and tracks actual 
   let (_, rs_recompact) = rw_last_hit_rects(h)
   debug_assert(!rw_hit_test(rs_recompact, left_out, py) && !rw_hit_test(rs_recompact, right_out, py), "re-collapsed card restores pass-through on both sides")
   t.dispose()
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the recorder window never takes a click outside its card: made letting clicks through, its card's rects before it takes any, every click let through before it closes, never []" {
+  let m = rw_model()
+  let h = rw_host()
+  let rw = RecorderWindow::new(m, rw_ports(h))
+  rw.follow()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h.opened[0].contains("\"ignoresMouseEvents\":true"), "made letting every click through: \{h.opened[0]}")
+  debug_assert(h.calls == ["open 7", "rects 7 1", "ignores 7 false"], "its card's rects set, then it takes clicks on them: \{h.calls.join(", ")}")
+  h.calls.clear()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
+  debug_assert(h.calls == ["ignores 7 true", "close 7"], "every click let through, then closed, no [] rects: \{h.calls.join(", ")}")
+  // (opened and closed again, and closed as the account resets and as the app quits)
+  h.calls.clear()
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  rw.close_now()
+  debug_assert(h.calls == ["open 7", "rects 7 1", "ignores 7 false", "ignores 7 true", "close 7"] && rw.wid == 0, "reset: \{h.calls.join(", ")}")
+  rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(rw.wid == 7, "after a reset the next offer opens it again")
+  h.calls.clear()
+  rw.close_now(stays_closed=true)
+  rw_act(m, comma_app_state::MeetingEvent::MeetingGone)
+  rw_act(m, comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(h.calls == ["ignores 7 true", "close 7"] && rw.wid == 0, "quit: closed for good: \{h.calls.join(", ")}")
+  for e in h.hit_rects {
+    debug_assert(e.1.length() > 0, "never [] hit rects")
+  }
   comma_app::meeting_window_port.set(false)
 }

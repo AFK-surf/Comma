@@ -336,4 +336,161 @@ defmodule Salix.Bindings.IMUserAccountsPersonalTest do
       refute IMUserAccounts.member_connect?(provider, ctx.group_id)
     end
   end
+
+  test "personal_im Slack accepts sole-owner comma_member binding with owner: nil and rejects unowned, mismatched, or non-Slack",
+       ctx do
+    defmodule SlackCommaMemberWorkspaces do
+      def sole_owner_identity(_group_id),
+        do: {:ok, %{user_id: "usr_lin", workspace_id: "ws_lin"}}
+    end
+
+    prev_ws = SystemsRuntime.get_env(:salix_agent, :workspaces_mod)
+    SystemsRuntime.put_env(:salix_agent, :workspaces_mod, SlackCommaMemberWorkspaces)
+
+    on_exit(fn ->
+      if prev_ws,
+        do: SystemsRuntime.put_env(:salix_agent, :workspaces_mod, prev_ws),
+        else: SystemsRuntime.delete_env(:salix_agent, :workspaces_mod)
+    end)
+
+    lin_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "principal_ref" => %{"kind" => "comma_user", "subject_id" => "usr_lin"}
+      }
+    }
+
+    other_acting = %{
+      "group_id" => ctx.group_id,
+      "personal_im" => true,
+      "trusted_origin" => %{
+        "principal_ref" => %{"kind" => "comma_user", "subject_id" => "usr_alex"}
+      }
+    }
+
+    # Matching Plugins-UI Slack connection (owner: nil, comma_member matches sole owner)
+    conn_ok = "conn-" <> SystemsRuntime.Proc.uuid()
+
+    :ok =
+      SalixStore.OAuth.put(conn_ok, %{
+        "connection_id" => conn_ok,
+        "tenant" => ctx.tenant_id,
+        "provider" => "slack",
+        "owner" => nil,
+        "comma_member" => %{"user_id" => "usr_lin", "workspace_id" => "ws_lin"},
+        "access_token" => "xoxp-comma-member-token",
+        "slack_user_token" => "xoxp-comma-member-token",
+        "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+        "provider_account_id" => "U0LIN",
+        "provider_account_name" => "Lin",
+        "status" => "active"
+      })
+
+    {:ok, _, _} =
+      Salix.Control.OAuthBindings.put(ctx.tenant_id, ctx.group_id, "slack", "slack", conn_ok)
+
+    # Unowned Slack connection (owner: nil, comma_member: nil) must stay hidden
+    conn_unowned = "conn-" <> SystemsRuntime.Proc.uuid()
+
+    :ok =
+      SalixStore.OAuth.put(conn_unowned, %{
+        "connection_id" => conn_unowned,
+        "tenant" => ctx.tenant_id,
+        "provider" => "slack",
+        "owner" => nil,
+        "access_token" => "xoxp-unowned-token",
+        "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+        "status" => "active"
+      })
+
+    {:ok, _, _} =
+      Salix.Control.OAuthBindings.put(
+        ctx.tenant_id,
+        ctx.group_id,
+        "slack",
+        "slack-shared",
+        conn_unowned
+      )
+
+    # Mismatched workspace_id in comma_member must stay hidden
+    conn_wrong_ws = "conn-" <> SystemsRuntime.Proc.uuid()
+
+    :ok =
+      SalixStore.OAuth.put(conn_wrong_ws, %{
+        "connection_id" => conn_wrong_ws,
+        "tenant" => ctx.tenant_id,
+        "provider" => "slack",
+        "owner" => nil,
+        "comma_member" => %{"user_id" => "usr_lin", "workspace_id" => "ws_other"},
+        "access_token" => "xoxp-wrong-ws-token",
+        "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+        "status" => "active"
+      })
+
+    {:ok, _, _} =
+      Salix.Control.OAuthBindings.put(
+        ctx.tenant_id,
+        ctx.group_id,
+        "slack",
+        "slack-wrong-ws",
+        conn_wrong_ws
+      )
+
+    # Feishu binding with owner: nil and comma_member must still be refused
+    conn_feishu = "conn-" <> SystemsRuntime.Proc.uuid()
+
+    :ok =
+      SalixStore.OAuth.put(conn_feishu, %{
+        "connection_id" => conn_feishu,
+        "tenant" => ctx.tenant_id,
+        "provider" => "feishu",
+        "owner" => nil,
+        "comma_member" => %{"user_id" => "usr_lin", "workspace_id" => "ws_lin"},
+        "access_token" => "u-feishu-unowned",
+        "expires_at" => SystemsClock.system_time(:millisecond) + 86_400_000,
+        "status" => "active"
+      })
+
+    {:ok, _, _} =
+      Salix.Control.OAuthBindings.put(
+        ctx.tenant_id,
+        ctx.group_id,
+        "feishu",
+        "feishu-member",
+        conn_feishu
+      )
+
+    assert {:ok, [%{"alias" => "slack"}]} = IMUserAccounts.list("slack", ctx.group_id, lin_acting)
+
+    assert {:ok, "xoxp-comma-member-token"} =
+             IMUserAccounts.access_token(
+               "slack",
+               "SLACK_USER_TOKEN",
+               ctx.router_id,
+               "slack",
+               lin_acting
+             )
+
+    assert {:error, :not_found} =
+             IMUserAccounts.access_token(
+               "slack",
+               "SLACK_USER_TOKEN",
+               ctx.router_id,
+               "slack-shared",
+               lin_acting
+             )
+
+    assert {:error, :not_found} =
+             IMUserAccounts.access_token(
+               "slack",
+               "SLACK_USER_TOKEN",
+               ctx.router_id,
+               "slack-wrong-ws",
+               lin_acting
+             )
+
+    assert {:ok, []} = IMUserAccounts.list("slack", ctx.group_id, other_acting)
+    assert {:ok, []} = IMUserAccounts.list("feishu", ctx.group_id, lin_acting)
+  end
 end

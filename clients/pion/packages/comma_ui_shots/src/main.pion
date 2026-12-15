@@ -20,6 +20,7 @@ import "comma_ui"
 import "film"
 import "host"
 import "hostapi"
+import "pixels"
 import "signals"
 import "ui"
 import "view"
@@ -123,6 +124,9 @@ fn main() -> Int {
     }
   }
   failed += point_ask_morph_shots(dir, wanted)
+  failed += quick_cua_shots(dir, wanted)
+  failed += wave_c_shots(dir, wanted)
+  failed += reply_thread_shots(dir, wanted)
   let pages = shot_pages()
   // (two pictures on one page number would render as one another: refused before any is drawn)
   let fault = shot_pages_fault(pages)
@@ -203,7 +207,9 @@ fn main() -> Int {
       // (`-hover`: the pointer over the New tab, its Close shown (right-sidebar-tabs.css `:hover` under `(hover: hover) and
       // (pointer: fine)`))
       let sidebar_script = if name == "09-chat-sidebar-new-tab" { "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800" } else if name == "09-chat-sidebar-new-tab-hover" { "tap " + comma_app::msg("settings_toggle_right_sidebar") + "\nwait 800\nmove 1061 63\nwait 600" } else { "" }
-      let script = if name == "99-p33-screen-android-control" { "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400" } else if wave45b_script(name) != "" { wave45b_script(name) } else if name == "95-wave45a-json-source" { "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600" } else if name == "95-wave45a-document-table-menu" { "tap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600" } else if name == "94-wave44b-meeting-cloud-bot-2" { "wheel 700\nwait 600" } else if name == "94-wave44b-debug-computer-mesh" { "wheel 2000\nwait 600" } else if name == "90-wave42-claude-updating" { "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300" } else if name == "90-wave42-dock-popover" { "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600" } else if name == "90-wave42-home-collab-hover" { "move 240 524\nwait 600" } else if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name.starts_with("98-p36-") { p36_script(name) } else if name == "98-p35b-new-task-choices" { "wheel 1900\nwait 600" } else if name == "93-wave44a-models-page-2" { "wheel 700\nwait 600" } else if name == "93-wave44a-models-pick" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700" } else if name == "93-wave44a-models-custom-endpoint" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400" } else if name == "93-wave44a-models-profile-choose" { "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600" } else if name == "92-wave43a-proactivity-settings-2" { "wheel 520\nwait 600" } else if name == "92-wave43a-proactivity-settings-3" { "wheel 1040\nwait 600" } else if name == "92-wave43a-proactivity-settings-4" { "wheel 1560\nwait 600" } else if name == "92-wave43a-proactivity-settings-5" { "wheel 2080\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-sandbox" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600" } else if name == "39-settings-device-sandbox-disconnect" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700" } else if name == "39-settings-device-sandbox-uninstall" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700" } else if name == "39-settings-device-detail" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
+      // (the corner's screenshot, 59 × 128 at 445, 576: pressed at its middle)
+      let p33b = "wait 400\ntap " + comma_app::msg("remote_screen_debug_screenshot") + "\nmove 40 300\nwait 900"
+      let script = if name == "99-p75-computer-use-card-hover" { "move 1260 160\nwait 600" } else if name == "99-p33b-screen-shot-thumb" { p33b } else if name == "99-p33b-screen-frame-mark" { p33b + "\ntapxy 474 640\nwait 400\ndrag 150 200 360 330 300\nwait 400\ntype Why is Bluetooth off?\nwait 600" } else if name == "99-p33-screen-android-control" { "wait 400\ntap " + comma_app::msg("remote_screen_stats") + "\nwait 1400" } else if wave45b_script(name) != "" { wave45b_script(name) } else if name == "95-wave45a-json-source" { "tap " + comma_app::msg("file_preview_view_source") + "\nwait 600" } else if name == "95-wave45a-document-table-menu" { "tap " + comma_app::msg("file_preview_document_table_column") + "\nwait 600" } else if name == "94-wave44b-meeting-cloud-bot-2" { "wheel 700\nwait 600" } else if name == "94-wave44b-debug-computer-mesh" { "wheel 2000\nwait 600" } else if name == "90-wave42-claude-updating" { "tap " + comma_app::msg("task_turn_failed_update_claude") + "\nwait 300" } else if name == "90-wave42-dock-popover" { "wait 300\ntap " + comma_app::msg("chat_dock_attention_more_aria", args=[("formattedCount", "7")]) + "\nwait 600" } else if name == "90-wave42-home-collab-hover" { "move 240 524\nwait 600" } else if name == "47-home-calendar-menu" { "tap " + comma_app::msg("home_daily_meetings_connect") + "\nwait 600" } else if sidebar_script != "" { sidebar_script } else if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if name == "30-chat-core-home-image-copy" { "move 803 365\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "14-account-menu-switch" { "tap Acme\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 500\ntap " + comma_app::msg("nav_workspace_switcher") + "\nwait 700" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "24-plugins-mcp-add-empty" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600" } else if name.starts_with("98-p36-") { p36_script(name) } else if name == "98-p35b-new-task-choices" { "wheel 1900\nwait 600" } else if name == "93-wave44a-models-page-2" { "wheel 700\nwait 600" } else if name == "93-wave44a-models-pick" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 700" } else if name == "93-wave44a-models-custom-endpoint" { "tap " + comma_app::msg("settings_providers_add_profile") + "\nwait 600\ntap " + comma_app::msg("settings_providers_custom") + "\nwait 500\ntap " + comma_app::msg("settings_providers_base_url") + "\npaste https://llm.example.com/v1\nwait 400" } else if name == "93-wave44a-models-profile-choose" { "tap " + comma_app::msg("settings_providers_models_choose") + "\nwait 600" } else if name == "92-wave43a-proactivity-settings-2" { "wheel 520\nwait 600" } else if name == "92-wave43a-proactivity-settings-3" { "wheel 1040\nwait 600" } else if name == "92-wave43a-proactivity-settings-4" { "wheel 1560\nwait 600" } else if name == "92-wave43a-proactivity-settings-5" { "wheel 2080\nwait 600" } else if name == "29-settings-usage-2" || name == "41-settings-general-macos" { "wheel 900\nwait 600" } else if name == "39-settings-device-sandbox" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600" } else if name == "39-settings-device-sandbox-disconnect" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_ui_disconnect") + "\nwait 700" } else if name == "39-settings-device-sandbox-uninstall" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_sandbox_settings_title") + "\nwait 700\ntap " + comma_app::msg("compute_sandbox_uninstall_action") + "\nwait 700" } else if name.starts_with("39-settings-device-sandbox-recovery") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600\nwheel 700\nwait 600\ntap " + comma_app::msg("compute_recovery_title") + "\nwait 700" } else if name.starts_with("39-settings-workload-") { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Release build box")]) + "\nwait 700" + (if name.ends_with("delete") { "\ntap " + comma_app::msg("compute_delete_shell") + "\nwait 700" } else { "" }) } else if name == "39-settings-device-detail" || name.starts_with("61-local-hold-device-") || name == "61-local-hold-zh-device-needs-help" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
       // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
       // (51-drive-node-*: the Comma mark's hold, its zoom done, `sharedCycle`)
       let at = if which >= 330 && which <= 337 { 2600.0 } else if which == 228 { 3800.0 } else if which == 230 { 5000.0 } else if which == 229 { 1150.0 } else if which == 201 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
@@ -223,10 +229,15 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   comma_app::set_web_views(None)
   // (no connect dialog's tile left by a picture before, whose page was dropped with it open: 93-wave44a's Custom)
   comma_app::reset_models_connect()
-  // (this Mac's sandbox only on its own pictures (1340-1342), nothing asked of it left from one before)
+  // (this Mac's sandbox only on its own pictures (1340-1344), nothing asked of it left from one before; recovery while
+  // unbound on 1343-1344)
   comma_app::compute_dismissed()
+  comma_app::compute_recovery_closed(false)
   comma_app::set_compute_sandbox_open(false)
-  comma_app::set_compute_port(if which >= 1340 && which <= 1342 { Some(shot_compute_port()) } else { None })
+  comma_app::set_compute_port(if which >= 1340 && which <= 1344 { Some(shot_compute_port(unbound=which >= 1343)) } else { None })
+  comma_app::set_compute_recovery_port(if which == 1343 || which == 1344 { Some(shot_recovery_port(which == 1344)) } else { None })
+  // (a workspace's workloads only on their own pictures (1345-1347), given there)
+  comma_app::compute_workloads_reset("")
   // (the hold's pictures in Chinese, 362-365; the one after them puts English back for every page that follows)
   if which >= 350 && which <= 366 {
     comma_app::set_locale(if which >= 362 && which <= 365 { comma_i18n::Locale::ZhCn } else { comma_i18n::Locale::En })
@@ -281,8 +292,20 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     p57_local_cli_shot_page(root)
     return
   }
+  if which == 9975 {
+    p75_computer_use_shot_page(root, w, h)
+    return
+  }
   if which == 9933 || which == 9934 {
     p33_screen_shot_page(root, which == 9933)
+    return
+  }
+  if which == 9938 || which == 9939 {
+    p33_screen_shot_page(root, true, debug=true, screen="simulator:7F3A9C21", tall=560.0)
+    return
+  }
+  if which == 9935 || which == 9936 || which == 9937 {
+    p33_screen_shot_page(root, which != 9937, debug=true, screen=if which == 9936 { "android:emulator-5554" } else { "simulator:7F3A9C21" }, tall=if which == 9936 { 240.0 } else { 560.0 })
     return
   }
   if which == 9967 || which == 9968 || which == 9970 {
@@ -291,6 +314,10 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   }
   if which == 9969 {
     p67_settings_shot_page(root, w, h)
+    return
+  }
+  if which >= 9980 && which <= 9982 {
+    p92_quick_chat_shot_page(root, which, w, h)
     return
   }
   if which >= 224 && which <= 226 {
@@ -553,10 +580,6 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         accessibility_granted: true,
         shown_today: 3,
         daily_show_limit: 8,
-        muted: [
-          comma_app_state::ProactivityMutedApp::{ bundle_id: "com.microsoft.teams2", app_name: "Microsoft Teams", muted_until_ms: now + 5L * 86400000L },
-          comma_app_state::ProactivityMutedApp::{ bundle_id: "com.apple.mail", app_name: "Mail", muted_until_ms: now + 2L * 86400000L },
-        ].to_imm(),
         paste_apps: ["Slack", "WeChat"].to_imm(),
         app_names: [("com.tinyspeck.slackmacgap", "Slack"), ("com.example.vault", "Vault")].to_imm(),
         local_cli: Some(comma_app_state::ProactivityLocalCli::{
@@ -920,7 +943,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     }
     250 => {
       let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
-        comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, reply: comma_app_state::ReplyWait::AwaitTimedOut },
+        comma_app_state::ChatLive::{ thread: "home", status: None, activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::AwaitTimedOut },
       ]))))
     }
     39 => {
@@ -1094,6 +1117,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         turn_failed: Some(("m-fail", outdated)),
         activity: [],
         activity_earlier: "",
+        live_milestone: "",
         files: [],
         files_status: "ready",
       })))))
@@ -1251,9 +1275,21 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_ids : Array[String]) { () }, new_folder: fn(_s : String, _p : Array[String], _n : String) { () }, delete_with_etag: None, can_new_folder: false }))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app::drive_rail_pref, "480"))))
     }
-    188 | 189 | 1340 | 1341 | 1342 => {
+    188 | 189 | 1340 | 1341 | 1342 | 1343 | 1344 | 1345 | 1346 | 1347 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(shot_devices())))
+      // (recovery acts on the workspace the app works in: its earlier connections are that workspace's)
+      if which >= 1345 {
+        let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+          comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+        ], "ws_own")))
+        comma_app::compute_workloads_reset("ws_own")
+        comma_app::compute_workloads_feed(shot_workloads())
+      } else if which >= 1343 {
+        let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+          comma_app_state::WorkspaceRef::{ id: "ws_own", name: "Default workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
+        ], "ws_own")))
+      }
     }
     _ => ()
   }
@@ -1349,6 +1385,7 @@ fn shot_task_details(m : comma_app_state::AppModel, which : Int) -> Unit {
       turn_failed: None,
       activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: comma_app_state::fixture_now_ms, entries: [("Read last quarter's numbers", 0L, ""), ("Drafted the summary", 0L, "")] }],
       activity_earlier: "",
+      live_milestone: "",
       files: [
         comma_app_state::TaskFileRow::{ key: "att:m-q4:0", message: "m-q4", index: 0, name: "q4-report.docx", mime: "", image: false, size: 48200L, at_ms: comma_app_state::fixture_now_ms },
         comma_app_state::TaskFileRow::{ key: "att:m-q4:1", message: "m-q4", index: 1, name: "revenue-chart.png", mime: "image/png", image: true, size: 182000L, at_ms: comma_app_state::fixture_now_ms },
@@ -1583,7 +1620,7 @@ fn shot_task_work(m : comma_app_state::AppModel, which : Int) -> Unit {
   let state = if which == 121 { "stopped" } else { "ready" }
   let run = comma_app_state::TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: state, repo: "acme/web", model_kind: "catalog", model_name: "Claude Sonnet", model_provider: "", vendor: "anthropic" }
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
-    id: "t-q4", status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], activity_earlier: "", files: [], files_status: "ready",
+    id: "t-q4", status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], activity_earlier: "", live_milestone: "", files: [], files_status: "ready",
   })))))
   let checks = comma_app_state::PullChecks::{ passed: 6, failed: 0, skipped: 1, total: 8 }
   let pull = comma_app_state::PullView::{ url: "https://github.com/acme/web/pull/42", number: 42L, title: "Fix the login redirect", body: "", head: "abc1234", state: "draft", mergeable: "mergeable", checks: Some(checks), new_commits: false }
@@ -2199,11 +2236,13 @@ fn onboarding_frameless_shot(root : view::View, which : Int, w : Double, h : Dou
   comma_app::app_root(root, m)
 }
 
-// (this Mac's sandbox as its host would say it: ready in the workspace, the Host current, its disk read)
-fn shot_compute_port() -> comma_app::ComputePort {
+// (this Mac's sandbox as its host would say it: ready in the workspace, the Host current, its disk read; `unbound`: its
+// binding gone, Recover offered)
+fn shot_compute_port(unbound~ : Bool = false) -> comma_app::ComputePort {
   let node = comma_app::ComputeNodeState::{
-    revision: 3, status: "ready", eligible: true, problem: "", problem_detail: "", primary_action: "", request_kind: "configure",
-    deadline_at: 0L, binding_workspace_id: "ws_own", binding_registration_id: "reg_5d0c", binding_revision: 2, confirmation_id: "s1",
+    revision: 3, status: if unbound { "action_required" } else { "ready" }, eligible: true, problem: "", problem_detail: "",
+    primary_action: if unbound { "recover" } else { "" }, request_kind: "configure", deadline_at: 0L,
+    binding_workspace_id: if unbound { "" } else { "ws_own" }, binding_registration_id: if unbound { "" } else { "reg_5d0c" }, binding_revision: 2, confirmation_id: "s1",
     observed_at: comma_app_state::fixture_now_ms - 60000L, facets: "connected, accepting, ready, work: idle", disk_required_bytes: 0L,
   }
   let host = comma_app::HostMaintenanceState::{
@@ -2219,7 +2258,34 @@ fn shot_compute_port() -> comma_app::ComputePort {
   }
 }
 
+// (recovery's page as the host finds it: two earlier connections of this workspace and a next page (1343); the first one
+// chosen, its facts over Cancel and Recover (1344))
+fn shot_recovery_port(chosen : Bool) -> comma_app::ComputeRecoveryPort {
+  let row = fn(key : String, label : String) { comma_app::ComputeRecoveryCandidate::{ key, label, workspace_id: "ws_own" } }
+  let pick = signals::signal("")
+  comma_app::ComputeRecoveryPort::{
+    page: signals::signal(Some(comma_app::ComputeRecoveryPage::{
+      workspace_id: "ws_own", confirmation_id: "s1", account: "lin@example.com", candidates: [row("k1", "5d0c41a7"), row("k2", "9e2b7c10")].to_imm(),
+      next_cursor: "c2", first: true,
+    })),
+    pick, pending: signals::signal(false), error: signals::signal(""),
+    discover: fn(_ws : String, _c : String) { if chosen { pick.set("k1") } }, recover: fn(_k : String, _c : String) { () }, forget: fn() { () },
+  }
+}
+
 // (Settings › Devices' stand-in: this computer, a build server, an offline mini, the Cloud VM)
+// (the workspace's workloads: a Shell whose start failed for capacity (retryable), a Shell being deleted, an external
+// worker that runs, two environments that take a Shell, a creation that got no answer, and a next page)
+fn shot_workloads() -> comma_app::WorkloadsShown {
+  let w = fn(id : String, name : String, kind : String, phase : String) -> comma_app::Workload {
+    comma_app::Workload::{ id, environment_id: "env-7f3a9c21", name, kind, revision: 3L, generation: 2L, desired_state: "ready", observed_state: if phase == "ready" { "ready" } else { "pending" }, phase, deletion: None, provider: "agent_vmm", device_id: "mac-1", can_rename: true, can_delete: true, can_retry: false, uses: [], uses_truncated: false, owned: false, problem: "", has_actions: true, has_uses: true, has_owner: true, has_problem: true }
+  }
+  let failed = { ..w("wl-0c4e8d1a", "Release build box", "shell", "action_required"), can_retry: true, problem: "capacity_unavailable", uses: [("meeting", "m-1", "Weekly design review"), ("service", "s-1", "")] }
+  let deleting = { ..w("wl-5b2f90e7", "", "shell", "deleting"), deletion: Some(comma_app::WorkloadDeletion::{ request_id: "r-1", phase: "cloud_cleanup", generation: 2L, error: "" }) }
+  let worker = { ..w("wl-a81d3c44", "Nightly indexer", "external_worker", "ready"), provider: "cloudflare" }
+  comma_app::WorkloadsShown::{ ..comma_app::workloads_none(), workspace: "ws_own", read: true, can_manage: true, workspace_name: "Default workspace", environments: [("env-7f3a9c21", true, ""), ("env-2d6b0e95", true, "")], workloads: [failed, deleting, worker], next_cursor: "c2", creation: ("req-5e1c", "env-7f3a9c21", "Staging shell") }
+}
+
 fn shot_devices() -> comma_app_state::DevicesFeed {
   let rt = fn(id : String, provider : String, status : String, version : String) -> comma_app_state::DeviceRuntimeRow {
     comma_app_state::DeviceRuntimeRow::{ id, provider, status, issue: "", message: "", version, fresh: true }
@@ -2353,6 +2419,7 @@ fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -
     point_to_ask_hint: if which == 5959 { comma_app::tray_shortcut_display(comma_app_state::point_to_ask_default, comma_app_state::Platform::MacOS) } else { "" },
     quick_chat_enabled: true,
     quick_chat_hint: comma_app::tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
+    quick_cua: None,
     usage_refreshing: which == 203,
     usage_refresh_failed: false,
     now_ms: now,
@@ -2502,16 +2569,34 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("99-p57-local-cli-consent", 760.0, 640.0, 9957),
     // A phone's screen in the Chat Sidebar driven (Control), its figures open; a simulator's watched (P-33, 9933, 9934)
     ("99-p33-screen-android-control", 520.0, 760.0, 9933),
+    // The screen a Worker drives through computer use, in its card over the chat's top end corner (the Debug switch
+    // on), and under the pointer with its actions (P-75, 9975)
+    ("99-p75-computer-use-card", 1440.0, 900.0, 9975),
+    ("99-p75-computer-use-card-hover", 1440.0, 900.0, 9975),
     ("99-p33-screen-simulator-watch", 520.0, 760.0, 9934),
+    // A simulator driven with its debug bar under the picture (recording, dark), Watch and Control on the stage; the bar
+    // wrapping in a narrow panel; Watch, no bar (P-33 slice 3A, 9935-9937)
+    ("99-p33a-screen-simulator-debug", 520.0, 760.0, 9935),
+    ("99-p33a-screen-android-debug-narrow", 168.0, 760.0, 9936),
+    ("99-p33a-screen-simulator-debug-watch", 520.0, 760.0, 9937),
+    // A screenshot taken, in the stage's corner; pressed, the frame held, an area dragged round and a few words by it
+    // (P-33 slice 3B, 9938, 9939)
+    ("99-p33b-screen-frame-mark", 520.0, 760.0, 9938),
+    ("99-p33b-screen-shot-thumb", 520.0, 760.0, 9939),
     // A personal IM send to confirm in Home's chat: its target checked (9967), unchecked (9968), its digest refused
     // (9970); Feishu's page with the bound account's identity and the owner's personal IM settings (9969) (#7649)
     ("99-p67-personal-im-card", 1100.0, 860.0, 9967),
     ("99-p67-personal-im-card-unverified", 1100.0, 760.0, 9968),
     ("99-p67-personal-im-card-digest-mismatch", 1100.0, 860.0, 9970),
     ("99-p67-personal-im-settings", 1440.0, 1200.0, 9969),
+    // Quick Chat on the Mac as the native host draws it, over a made-up desktop: listening with no words (9980), with
+    // words as said (9981), the words open for editing (9982) (P-92)
+    ("99-p92-quick-chat-listening", 1440.0, 900.0, 9980),
+    ("99-p92-quick-chat-words", 1440.0, 900.0, 9981),
+    ("99-p92-quick-chat-editing", 1440.0, 900.0, 9982),
     ("90-wave42-home-collab-rest", 1440.0, 900.0, 902),
     // Settings › Proactive suggestions on a Mac whose sensor runs: its ready drafts, the sample suggestion, the
-    // default coding tool and folder, document folders, excluded apps and windows and muted apps (920)
+    // default coding tool and folder, document folders, excluded apps and windows (920)
     ("92-wave43a-proactivity-settings-1", 1440.0, 900.0, 920),
     ("92-wave43a-proactivity-settings-2", 1440.0, 900.0, 920),
     ("92-wave43a-proactivity-settings-3", 1440.0, 900.0, 920),
@@ -2838,6 +2923,15 @@ fn shot_pages() -> Array[(String, Double, Double, Int)] {
     ("39-settings-device-sandbox", 1440.0, 900.0, 1340),
     ("39-settings-device-sandbox-disconnect", 1440.0, 900.0, 1341),
     ("39-settings-device-sandbox-uninstall", 1440.0, 900.0, 1342),
+    // This Mac's binding gone: Recover looks for its earlier connections (1343), one chosen shows its facts (1344)
+    ("39-settings-device-sandbox-recovery", 1440.0, 900.0, 1343),
+    ("39-settings-device-sandbox-recovery-confirm", 1440.0, 900.0, 1344),
+    // The workspace's workloads that need the person in the devices list: a Shell failed with Retry, one being deleted,
+    // an external worker, a creation with no answer and its Retry, and the next page (1345); the failed Shell's page
+    // with its banner, uses and Manage (1346), and its Delete confirmation (1347)
+    ("39-settings-devices-workloads", 1440.0, 900.0, 1345),
+    ("39-settings-workload-detail", 1440.0, 900.0, 1346),
+    ("39-settings-workload-delete", 1440.0, 900.0, 1347),
     // This computer's data held this launch: the three kinds in Drive, this computer's page, Models and a chat (350-361)
     ("61-local-hold-drive-wait-old", 1440.0, 900.0, 350),
     ("61-local-hold-drive-wait-read", 1440.0, 900.0, 351),
@@ -3118,6 +3212,7 @@ fn shot_pages_fault(pages : Array[(String, Double, Double, Int)]) -> String {
     (1, ["02-home-1440x900", "02-home-1024x700", "14-account-menu"]),
     (94, ["31-drive-narrow-selection", "59-drive-narrow-columns", "59-drive-narrow-columns-1100"]),
     (966, ["96-wave45b-forward-new", "97-d03-forward-picker"]),
+    (9975, ["99-p75-computer-use-card", "99-p75-computer-use-card-hover"]),
     (968, ["96-wave45b-mention-slack-level", "97-d03-mention-slack-dms"]),
     (41, ["23-channels-states-1", "23-channels-states-2"]),
     (42, ["23-channels-connected-1", "23-channels-connected-2"]),
@@ -3335,6 +3430,7 @@ fn peng_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Uni
         turn_failed: None,
         activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: start, entries: [("已获取视频元数据，从分 P 文件名定位到 X 帖子线索", start, "pv-w1"), ("已核验 X 原帖并确认视频原始出处", start + 60000L, "pv-w1")] }],
         activity_earlier: "",
+        live_milestone: "",
         files: [],
         files_status: "ready",
       })))
@@ -3894,10 +3990,90 @@ fn passkey_shot_page(root : view::View, which : Int, w : Double, h : Double) -> 
   comma_app::browser_passkey_dialog_node(layer.node(), layer, comma_app::BrowserPasskeyPort::{ prompt: fn() { Some(prompt) }, dismiss: fn() { () } })
 }
 
+// (a simulator's screenshot as its station sends it: 540 × 1170, a settings list in dark, made up)
+fn p33_phone_png() -> Bytes {
+  let (w, h) = (540, 1170)
+  let px = FixedArray::make(w * h * 4, 0.to_byte())
+  for y in 0..<h {
+    for x in 0..<w {
+      let i = (y * w + x) * 4
+      // (rows 88 high from 180, a lighter card in each, a bar of words in it)
+      let row = (y - 180) / 88
+      let in_row = (y - 180) % 88
+      let card = y >= 180 && row < 9 && in_row >= 8 && x >= 24 && x < w - 24
+      let words = card && in_row >= 36 && in_row < 52 && x >= 48 && x < 48 + 120 + row * 26 % 180
+      let top = y >= 60 && y < 100 && x >= 32 && x < 240
+      let v = if words || top { 235 } else if card { 44 } else { 18 }
+      px[i] = v.to_byte()
+      px[i + 1] = v.to_byte()
+      px[i + 2] = (if card && !words { v + 4 } else { v }).to_byte()
+      px[i + 3] = 255.to_byte()
+    }
+  }
+  pixels::png(w, h, px)
+}
+
+// (P-75: the open Task's Worker drives Safari on a Mac through computer use, the Debug switch on: its card over the
+// chat, the picture a stand-in drawn as the host's decoded frames are (a browser window, made up), live)
+fn p75_computer_use_shot_page(root : view::View, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")), w~, h~)
+  m.user_id.set("u_lin")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("computerUseScreenEnabled", "true"))))
+  comma_app::set_screen_view(Some(comma_app::ScreenPort::{
+    mount: fn(_s : view::View, _d : String, _t : String, _x : String, _apps : Array[String]) { false },
+    now: fn(_d : String) { comma_app::ScreenNow::ScreenLive },
+    retry: fn(_d : String) { () },
+    control: fn(_d : String) { false },
+    choose: fn(_d : String, _on : Bool) { () },
+    refused: fn(_d : String) { "" },
+    again: fn(_d : String) { false },
+    stats: fn(_d : String) { None },
+    picture: fn(_d : String) { None },
+    copied: fn(_d : String) { (0, false) },
+    facts: fn(_d : String) { comma_app::screen_facts_none() },
+    debug: None,
+    look: fn(slot : view::View, _d : String, _x : String, _a : Array[String]) {
+      // (a browser window as the Mac paints it: its bar, an address field, a heading and a few lines of a page)
+      let _ = slot.box(fn(win : view::View) {
+        let _ = win.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_base_white))
+        let _ = win.box(fn(bar : view::View) {
+          let _ = bar.height(view::Live::Is(Some(comma_tokens::space_4xl))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0))).ground(view::Live::Is(comma_tokens::palette_gray_cool_100))
+          for c in [0xFF5F57FFL, 0xFEBC2EFFL, 0x28C840FFL] {
+            let _ = bar.box(fn(d : view::View) { let _ = d.width(view::Live::Is(Some(10.0))).height(view::Live::Is(Some(10.0))).radius(view::Live::Is(5.0)).ground(view::Live::Is(c)) })
+          }
+          let _ = bar.box(fn(a : view::View) { let _ = a.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(comma_tokens::space_2xl))).margin(view::Live::Is((comma_tokens::space_4xl, 0.0, comma_tokens::space_4xl, 0.0))).radius(view::Live::Is(comma_tokens::radius_sm)).ground(view::Live::Is(comma_tokens::palette_gray_cool_200)) })
+        })
+        let _ = win.box(fn(page : view::View) {
+          let _ = page.grow(view::Live::Is(1.0)).padding(view::Live::Is((comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl, 0.0))).gap(view::Live::Is(comma_tokens::space_md))
+          let _ = page.box(fn(t : view::View) { let _ = t.width(view::Live::Is(Some(150.0))).height(view::Live::Is(Some(14.0))).radius(view::Live::Is(3.0)).ground(view::Live::Is(comma_tokens::palette_gray_cool_400)) })
+          for wd in [230.0, 200.0, 220.0, 120.0] {
+            let _ = page.box(fn(l : view::View) { let _ = l.width(view::Live::Is(Some(wd))).height(view::Live::Is(Some(8.0))).radius(view::Live::Is(3.0)).ground(view::Live::Is(comma_tokens::palette_gray_cool_200)) })
+          }
+          let _ = page.box(fn(b : view::View) { let _ = b.width(view::Live::Is(Some(84.0))).height(view::Live::Is(Some(22.0))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::Is(comma_tokens::palette_blue_500)) })
+        })
+      })
+      Some(comma_app::ScreenLook::{ now: fn() { comma_app::ScreenNow::ScreenLive }, ratio: fn() { 16.0 / 10.0 }, control: fn() { false }, choose: fn(_on : Bool) { false }, refused: fn() { "" }, can: fn() { true }, listed: fn() { None }, gone: fn() { false } })
+    },
+  }))
+  if comma_ui::is_dark() {
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(comma_app_state::ThemeChoice::Dark))
+  }
+  comma_app::app_root(root, m)
+  // (its Worker working and its history read once the page is up: the route's own follow lets go of what was before)
+  m.more.participant_status.set(Some(comma_app_state::ParticipantStatusFeed::{ thread: "t-smoke", participant_id: "p_kai", state: "active", issue: "", trigger: "", source: "", profile_name: "", reset_at_ms: 0L, updated_ms: 0L, exhaustion_scope: "", loop_wake: false, waiting: false, wait_tool: "", wait_started_ms: 0L, working: [], actor_role: "worker", tool_name: "", tool_goal: "", tool_target: "" }))
+  let call = comma_app_state::SessionHistoryRichRecord::{
+    id: "call_1:call", kind: "assistant", event_kind: "model", summary: "", summary_code: "", input_text: "", input_source: None, timestamp_ms: 1720000000000L, lane: "", duration_ms: 0L, live: false, execution: None,
+    tool_calls: [comma_app_state::SessionHistoryToolCall::{ id: "call_1", name: "env.computer_use", summary: "", operation: "", dest_id: "", dest_name: "", action: "" }],
+    call_id: "", is_tool_event: false, tool_name: "", operation: "", action: "", dest_id: "", dest_name: "", metrics: None,
+    raw_json: "{\"kind\":\"assistant\",\"content\":{\"tool_calls\":[{\"id\":\"call_1\",\"name\":\"env.computer_use\",\"args\":{\"device_id\":\"dev_mac\",\"action\":\"start\",\"args\":{\"apps\":[\"Safari\"]}}}]}}",
+  }
+  m.more.computer_use_history_rich.set(Some(comma_app_state::SessionHistoryRichFeed::{ conversation: "t-smoke", participant: "p_kai", records: [call, { ..call, id: "call_1:result", kind: "tool", event_kind: "result", tool_calls: [], call_id: "call_1", is_tool_event: true, tool_name: "env.computer_use", raw_json: "{}" }], live_records: [], clock_offset_ms: 0L, stream_status: "live", loading: false, has_more: false, next_before: "", error: "" }))
+}
+
 // (P-33: a computer's device in the sidebar's screen panel over a port scripted here: live, its picture a stand-in drawn
 // in the stage as the host's decoded frames are fitted (a phone's 9 × 19.5), driven or watched, its figures as a
 // station on a weak link says them)
-fn p33_screen_shot_page(root : view::View, driven : Bool) -> Unit {
+fn p33_screen_shot_page(root : view::View, driven : Bool, debug~ : Bool = false, screen~ : String = "", tall~ : Double = 520.0) -> Unit {
   let m = comma_app_state::AppModel::new(tasks=[])
   comma_app::follow_device_prefs(root, m)
   let control = signals::signal(driven)
@@ -3906,11 +4082,11 @@ fn p33_screen_shot_page(root : view::View, driven : Bool) -> Unit {
     codec: "h265", width: 1080, height: 2340, frames: 0, bytes: 0L, rtt: Some(340.0), loss: Some(0.4), latency: Some((38.0, 9.0)), capture: "scrcpy", hardware: Some(true), rate: Some((60.0, 3600000.0)),
   }
   comma_app::set_screen_view(Some(comma_app::ScreenPort::{
-    mount: fn(slot : view::View, _device : String, _task : String, _screen : String) {
+    mount: fn(slot : view::View, _device : String, _task : String, _screen : String, _apps : Array[String]) {
       let _ = slot.box(fn(b : view::View) {
         let _ = b.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
         let _ = b.box(fn(phone : view::View) {
-          let _ = phone.height(view::Live::Is(Some(560.0))).aspect(view::Live::Is(1080.0 / 2340.0)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::Is(comma_tokens::palette_gray_cool_900)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_4xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_lg))
+          let _ = phone.height(view::Live::Is(Some(tall))).aspect(view::Live::Is(1080.0 / 2340.0)).radius(view::Live::Is(comma_tokens::radius_xl)).ground(view::Live::Is(comma_tokens::palette_gray_cool_900)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_4xl, comma_tokens::space_xl, comma_tokens::space_xl))).gap(view::Live::Is(comma_tokens::space_lg))
           for line in ["9:41", "Settings", "Wi-Fi", "Bluetooth", "Display", "Battery"] {
             let _ = phone.box(fn(r : view::View) { let _ = r.words(view::Live::Is(line), look=comma_ui::words_in(comma_tokens::type_small)).ink(view::Live::Is(comma_tokens::palette_base_white)) })
           }
@@ -3928,10 +4104,26 @@ fn p33_screen_shot_page(root : view::View, driven : Bool) -> Unit {
     stats: fn(_d : String) { Some(stats) },
     picture: fn(_d : String) { None },
     copied: fn(_d : String) { (0, false) },
+    facts: fn(_d : String) { comma_app::screen_facts_none() },
+    // (a simulator's station listing every action: a recording under way, in dark)
+    debug: if debug {
+      Some(comma_app::ScreenDebugPort::{
+        caps: fn(_d : String) { Some(comma_app::ScreenDebugCaps::{ actions: comma_app::screen_debug_order.copy(), install: [".app", ".ipa"], name: "iPhone 17", poses: false }) },
+        act: fn(_d : String, a : String, _q : Array[(String, String)], told : (Result[comma_app::ScreenDebugAnswer, String]) -> Unit) {
+          told(Ok(comma_app::ScreenDebugAnswer::{ recording: Some(true), appearance: "dark", app: "", name: "", body: if a == "screenshot" { p33_phone_png() } else { Bytes::new(0) }, saved: "" }))
+          fn() { () }
+        },
+        pick: fn(_d : String, _e : Array[String], c : (Option[comma_app::ScreenAppFile]) -> Unit) { c(None) },
+        save: fn(n : String, _b : Bytes, told : (Result[String, String]) -> Unit) { told(Ok(n)) },
+      })
+    } else {
+      None
+    },
+    look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
   }))
   let layer = comma_app::own_layer(root, None)
   let _ = root.box(fn(p : view::View) {
     let _ = p.fill()
-    comma_app::screen_panel_node(p, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: if driven { "android:emulator-5554" } else { "simulator:7F3A9C21" } })
+    comma_app::screen_panel_node(p, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: if screen != "" { screen } else if driven { "android:emulator-5554" } else { "simulator:7F3A9C21" }, apps: [] })
   })
 }

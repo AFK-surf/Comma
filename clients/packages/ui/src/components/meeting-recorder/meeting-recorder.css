@@ -182,10 +182,6 @@
   color: var(--color-text-disabled);
   cursor: default;
 }
-.comma-recorder-control[data-pressed="true"]:not(:disabled),
-.comma-meeting-recorder button:active:not(:disabled) {
-  transform: scale(var(--motion-scale-pressed));
-}
 .comma-meeting-recorder button {
   transform-origin: center;
   transition:

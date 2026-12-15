@@ -1,0 +1,476 @@
+// A screen's frame held to ask about (ScreenFrameMark.tsx, `screenMarks.ts`), and a screenshot just taken in the
+// stage's corner (ScreenShot.tsx `ScreenShotThumb`).
+//
+// Ask Comma (or the corner's screenshot pressed) holds the frame where the stream shows it: the stage and the bars
+// under it then take nothing, so nothing pressed or typed reaches the remote screen. On the frame the person drags a
+// box round an area, or presses for the whole screen (a drag under 6 px on both sides; under 6 px on one side alone is
+// a slip). A compact composer then shows by the selection (440 wide at most, 12 from it and from the panel's edges):
+// what is written there is staged with the area cut from the frame, at the frame's own pixels, as a PNG in the composer
+// of the chat beside it (`screen_chat_thread`; one the message has no room for is refused, nothing staged), folded
+// after the message's words as it is sent with a line naming the screen by its link (`compose_with_screen_notes`,
+// `shared_screen_line`), and the frame stays held for the next selection. Its close button or Escape lets the
+// selection go; Escape with nothing selected puts the frame away. The frame held is the GPU's picture of the stage
+// (`ui::capture_node_snapshot`, nothing read back) or the screenshot's PNG; read back and cut only as it is asked, let
+// go as it is put away. Shown, hit and cut on one picture's place (`placed`), whatever size the panel comes to.
+//
+// Deviations: the screen's corners are square (the Pion stage draws no device's case); the corner's screenshot is not
+// dragged out as a file (Invar has no drag of a file out to the system); a live frame is held at its own size only up
+// to 4 times as it shows (1 at least).
+
+import "comma_app_state"
+import "comma_tokens"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// A box on a frame, in the frame's own pixels (`ScreenMark`).
+#derive(Eq)
+pub struct ScreenMark {
+  pub x : Double
+  pub y : Double
+  pub width : Double
+  pub height : Double
+}
+
+///|
+/// What a drag on the frame selected: an area, the whole screen (a press), or nothing (a slip of the pointer).
+#derive(Eq)
+pub enum ScreenPick {
+  PickArea(ScreenMark)
+  PickWhole
+  PickSlip
+}
+
+///|
+/// A frame held to ask about: what shows it (an image source), its own size in pixels, where its picture lies in what
+/// shows it (`share`: left, top, width and height as shares of it), its PNG or an area's cut from it (`cut`, None for
+/// the whole), and its pixels let go of (`release`).
+pub struct ScreenHeld {
+  pub src : String
+  pub pw : Int
+  pub ph : Int
+  pub share : (Double, Double, Double, Double)
+  cut : (Option[ScreenMark]) -> Option[Bytes]
+  release : () -> Unit
+}
+
+// (a box's line and the light edge outside it, in points at any size the frame shows: the inspector's)
+let mark_line : Double = 2.0
+let mark_edge : Double = 1.0
+// (shorter than this on both sides, a press; on one side alone, a slip)
+let shortest_drag : Double = 6.0
+// (the composer by the selection: this wide at most, this far from it and from the panel's edges)
+let composer_width : Double = 440.0
+let composer_gap : Double = 12.0
+
+///|
+/// How long a screenshot stays in its corner, unless the pointer is on it (`SCREEN_SHOT_STAYS_MS`).
+pub let screen_shot_stays_ms : Double = 5000.0
+
+///|
+/// What a drag from `from` to `to` (in the frame's pixels, `scale` points each) selects (`onPointerUp`).
+pub fn screen_mark_pick(from : (Double, Double), to : (Double, Double), scale : Double) -> ScreenPick {
+  let w = (to.0 - from.0).abs()
+  let h = (to.1 - from.1).abs()
+  let longer = (if w > h { w } else { h }) * scale
+  let shorter = (if w > h { h } else { w }) * scale
+  if shorter >= shortest_drag {
+    ScreenPick::PickArea(ScreenMark::{ x: if from.0 < to.0 { from.0 } else { to.0 }, y: if from.1 < to.1 { from.1 } else { to.1 }, width: w, height: h })
+  } else if longer < shortest_drag {
+    ScreenPick::PickWhole
+  } else {
+    ScreenPick::PickSlip
+  }
+}
+
+///|
+/// Where the composer goes in a room `rw` × `rh` for what is selected at `about` (its left, top, height there), the
+/// composer `ch` tall (None: not measured yet): its left, top and width, and whether it is laid (`composerAt`). Under
+/// the selection, over it where there is no room under, over its foot where there is room for neither; its left the
+/// selection's, kept in the room.
+pub fn screen_mark_composer_at(rw : Double, rh : Double, about : (Double, Double, Double), ch : Option[Double]) -> (Double, Double, Double, Bool) {
+  let room = rw - 2.0 * composer_gap
+  let width = if room < 0.0 { 0.0 } else if room < composer_width { room } else { composer_width }
+  let most = rw - width - composer_gap
+  let left0 = if about.0 < most { about.0 } else { most }
+  let left = if left0 < composer_gap { composer_gap } else { left0 }
+  match ch {
+    None => (left, 0.0, width, false)
+    Some(h) => {
+      let below = about.1 + about.2 + composer_gap
+      let above = about.1 - h - composer_gap
+      let foot = rh - h - composer_gap
+      let top = if below + h <= rh - composer_gap { below } else if above >= composer_gap { above } else if foot < composer_gap { composer_gap } else { foot }
+      (left, top, width, true)
+    }
+  }
+}
+
+// (an area held to the frame, as whole pixels: `framePart`'s)
+fn mark_pixels(a : ScreenMark, pw : Int, ph : Int) -> (Int, Int, Int, Int) {
+  let l = a.x.floor().to_int()
+  let t = a.y.floor().to_int()
+  let r = (a.x + a.width).ceil().to_int()
+  let b = (a.y + a.height).ceil().to_int()
+  let l1 = if l < 0 { 0 } else { l }
+  let t1 = if t < 0 { 0 } else { t }
+  (l1, t1, (if r > pw { pw } else { r }) - l1, (if b > ph { ph } else { b }) - t1)
+}
+
+///|
+/// The frame `node` shows now (its picture `pw` × `ph` fitted whole in it) held on the GPU as it is drawn, at its own
+/// size where it can be (at most 4 times as it shows); None where the host draws nothing off the screen.
+pub fn screen_hold_live(node : view::View, pw : Int, ph : Int) -> Option[ScreenHeld] {
+  let (w, h) = node.laid_size()
+  let (fx, fy, fw, fh) = screen_fitted(w, h, pw, ph)
+  if fw <= 0.0 || fh <= 0.0 {
+    return None
+  }
+  let k0 = pw.to_double() / fw
+  let k = if k0 > screen_shot_most_scale { screen_shot_most_scale } else if k0 < 1.0 { 1.0 } else { k0 }
+  let snap = match ui::capture_node_snapshot(node, scale=k) { Some(s) => s; None => return None }
+  Some(ScreenHeld::{
+    src: snap.src(),
+    pw,
+    ph,
+    share: (fx / w, fy / h, fw / w, fh / h),
+    cut: fn(area : Option[ScreenMark]) {
+      let (sw, sh, px) = match snap.read_rgba() { Some(r) => r; None => return None }
+      // (the snapshot's pixels for the node's points, and the frame's for the picture's)
+      let sx = sw.to_double() / w
+      let sy = sh.to_double() / h
+      let (ax, ay, aw, ah) = match area { Some(a) => mark_pixels(a, pw, ph); None => (0, 0, pw, ph) }
+      let kx = fw / pw.to_double()
+      let ky = fh / ph.to_double()
+      match screen_crop(sw, sh, px, ((fx + ax.to_double() * kx) * sx).round().to_int(), ((fy + ay.to_double() * ky) * sy).round().to_int(), (aw.to_double() * kx * sx).round().to_int(), (ah.to_double() * ky * sy).round().to_int()) {
+        Some((cw, ch, out)) => Some(pixels::png(cw, ch, out))
+        None => None
+      }
+    },
+    release: fn() { snap.release() },
+  })
+}
+
+let held_serial : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// The frame a screen's panel holds to ask about, if any (`held`), followed by what shows it.
+pub struct ScreenHolding {
+  now : signals::Ref[Option[ScreenHeld]]
+  key : signals::Signal[String]
+}
+
+///|
+/// Nothing held.
+pub fn ScreenHolding::new() -> ScreenHolding {
+  ScreenHolding::{ now: signals::ref_new(None), key: signals::signal("") }
+}
+
+///|
+/// The frame held now, followed.
+pub fn ScreenHolding::get(self : ScreenHolding) -> Option[ScreenHeld] {
+  let _ = self.key.get()
+  self.now.v
+}
+
+///|
+/// `h` held (None: put away), for a cause: the one before let go of.
+pub fn ScreenHolding::put(self : ScreenHolding, h : Option[ScreenHeld]) -> Unit {
+  match self.now.v {
+    Some(was) => (was.release)()
+    None => ()
+  }
+  self.now.v = h
+  comma_ui::cause(fn() { self.key.set(match h { Some(x) => x.src; None => "" }) })
+}
+
+///|
+/// A screenshot's PNG held to ask about; None where it is no picture.
+pub fn screen_hold_png(png : Bytes) -> Option[ScreenHeld] {
+  let (pw, ph) = match pixels::image_size(png) { Some(s) if s.0 > 0 && s.1 > 0 => s; _ => return None }
+  held_serial.v = held_serial.v + 1
+  let key = "mem:comma-screen-held/" + held_serial.v.to_string()
+  ui::add_image(key, png)
+  Some(ScreenHeld::{
+    src: key,
+    pw,
+    ph,
+    share: (0.0, 0.0, 1.0, 1.0),
+    cut: fn(area : Option[ScreenMark]) {
+      match area {
+        None => Some(png)
+        Some(a) => {
+          let (w, h, px) = match pixels::decode_png(png) { Some(d) => d; None => return None }
+          let (ax, ay, aw, ah) = mark_pixels(a, w, h)
+          match screen_crop(w, h, px, ax, ay, aw, ah, straight=true) {
+            Some((cw, ch, out)) => Some(pixels::png(cw, ch, out))
+            None => None
+          }
+        }
+      }
+    },
+    release: fn() { ui::forget_image(key) },
+  })
+}
+
+let staged_serial : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// A picture of the screen, and what the person wrote about it, staged in the composer of the chat beside it
+/// (`useScreenToChat`): the conversation it shows beside, else Home's chat, which is then opened. `about`: which
+/// screen it is (its device, the screen's id and name), named by its link as the message is sent, at the model's
+/// clock now. Where the message has no room for another file (`SelectionsFull`), or the host does not take it (its
+/// bytes past what it keeps), it is said and nothing is staged, nothing opened. Whether it was.
+pub fn screen_send_to_chat(m : comma_app_state::AppModel, png : Bytes, note : String, about : (String, String, String)) -> Bool {
+  // (where it goes is fixed as it is asked)
+  let (thread, opens) = screen_chat_thread(signals::untracked(fn() { m.sidebar.host.get() }))
+  let staged = signals::untracked(fn() { m.pasted_for(thread).items.length() + m.attachments_for(thread).length() })
+  if staged >= comma_app_state::ATTACHMENTS_MAX {
+    m.say("", said="chat_selections_full", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-remote-screen-ask-comma-full")
+    return false
+  }
+  staged_serial.v = staged_serial.v + 1
+  let key = "screen-" + staged_serial.v.to_string()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(thread, [(key, "screen.png", png)], true))))
+  // (a host takes the file as it is asked, and tells it back: not among the thread's files, refused, said by it)
+  if m.more.attachments_bridged {
+    let mut took = false
+    for d in signals::untracked(fn() { m.pasted_for(thread).items }) {
+      if d.key == key {
+        took = true
+      }
+    }
+    if !took {
+      return false
+    }
+  }
+  let (device, screen, name) = about
+  let at_ms = signals::untracked(fn() { m.clock.get() })
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ thread, key, note, device, screen, name, at_ms }))))
+  if opens {
+    m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  }
+  true
+}
+
+// (`.comma-remote-screen-mark-surface`: the inspector's blue, written there as here; its tint 22%, its line 90%)
+let mark_blue : Int64 = ui::rgba(90, 111, 255, 255)
+
+// (a box at `r` (left, top, width, height) in its holder: `markPath` with its line inside it and a light edge, 55%
+// fg-white, outside; its corners twice its line, the edge's turning with them; `bare`, the whole screen's: no tint and
+// no edge)
+fn mark_box(fr : view::View, r : () -> Option[(Double, Double, Double, Double)], bare : Bool) -> Unit {
+  fr.show(fn() { r() is Some(_) }, fn(b : view::View) -> Unit {
+    let _ = b.over(view::Live::Is(true)).points(view::Live::Is(false))
+    if !bare {
+      let _ = b.box(fn(e : view::View) -> Unit { mark_ring(e, r, mark_edge, 2.0 * mark_line + mark_edge, mark_edge, fn() { comma_ui::alpha(comma_ui::colors().fg_white, 0.55) }, 0L) })
+    }
+    let _ = b.box(fn(l : view::View) -> Unit { mark_ring(l, r, 0.0, 2.0 * mark_line, mark_line, fn() { comma_ui::alpha(mark_blue, 0.9) }, if bare { 0L } else { comma_ui::alpha(mark_blue, 0.22) }) })
+  })
+}
+
+// (one outline of a box at `r`, `out` beyond its edge: its corner, its line and ink, its ground)
+fn mark_ring(v : view::View, r : () -> Option[(Double, Double, Double, Double)], out : Double, corner : Double, line : Double, ink : () -> Int64, ground : Int64) -> Unit {
+  let edges = fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+    match r() {
+      Some((x, y, _, _)) => (Some(x - out), Some(y - out), None, None)
+      None => (None, None, None, None)
+    }
+  }
+  let wide = fn() -> Option[Double] { match r() { Some((_, _, w, _)) => Some(w + 2.0 * out); None => None } }
+  let tall = fn() -> Option[Double] { match r() { Some((_, _, _, h)) => Some(h + 2.0 * out); None => None } }
+  let _ = v.over(view::Live::Is(true)).over_at(view::Live::By(edges)).width(view::Live::By(wide)).height(view::Live::By(tall)).points(view::Live::Is(false))
+  .radius(view::Live::Is(corner)).edge(view::Live::By(fn() { (line, ink()) })).ground(view::Live::Is(ground))
+}
+
+///|
+/// The frame `held` of the screen `about` (its device, the screen's id and name) being inspected over the panel's stage
+/// (`ScreenFrameMark`), in `ov` laid over the stage and the bars under it; `stage_h`: the stage's height there, less
+/// `pad` under its picture's room. `done`: put away.
+pub fn screen_mark_node(ov : view::View, f : Frame, held : ScreenHeld, about : (String, String, String), stage_h : () -> Double, pad : () -> Double, done : () -> Unit) -> Unit {
+  let m = f.model
+  let picked : signals::Signal[Option[ScreenPick]] = signals::signal(None)
+  let drawing : signals::Signal[Option[ScreenMark]] = signals::signal(None)
+  let from : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
+  let field = ui::Field::new()
+  let _ = ov.says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("remote_screen_ask_comma")))))
+  let room = fn() { ov.laid_size_told().unwrap_or((0.0, 0.0)) }
+  // (where the frame's picture shows in the stage: left, top, width, height)
+  let placed = fn() {
+    let (w, _) = room()
+    screen_fitted(w, stage_h() - pad(), held.pw, held.ph)
+  }
+  let clear = fn() {
+    picked.set(None)
+    field.set("")
+  }
+  comma_ui::escape_closes(ov, fn() { true }, fn() { if picked.untracked() is Some(_) { clear() } else { done() } })
+  // (the stage's ground over the stream, the picture held on it where it showed: shown, hit and cut on one place)
+  let _ = ov.box(fn(cover : view::View) -> Unit {
+    let _ = cover.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::By(fn() { Some(stage_h() - pad()) })).points(view::Live::Is(false))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+  })
+  let _ = ov.box(fn(pic : view::View) -> Unit {
+    let _ = pic.over(view::Live::Is(true)).over_at(view::Live::By(fn() { let (px, py, _, _) = placed(); (Some(px), Some(py), None, None) }))
+    .width(view::Live::By(fn() { Some(placed().2) })).height(view::Live::By(fn() { Some(placed().3) })).clips(view::Live::Is(true))
+    .cursor(view::Live::Is(Some(view::Cursor::Crosshair)))
+    // (what shows the frame, its picture laid on `pic`: as much bigger as its picture's share of it says)
+    let (sx, sy, sw, sh) = held.share
+    let _ = pic.box(fn(img : view::View) -> Unit {
+      let _ = img.over(view::Live::Is(true)).over_at(view::Live::By(fn() { let (_, _, pw, ph) = placed(); (Some(-sx / sw * pw), Some(-sy / sh * ph), None, None) }))
+      .width(view::Live::By(fn() { Some(placed().2 / sw) })).height(view::Live::By(fn() { Some(placed().3 / sh) })).points(view::Live::Is(false))
+      .image(view::Live::Is(Some((held.src, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+    })
+    // (a pointer's place on the frame, in its pixels, kept to it; the frame's pixels per point)
+    let on_frame = fn(d : view::Drag) {
+      let (ox, oy, _, _) = pic.rect()
+      let pw = placed().2
+      let k = if pw > 0.0 { held.pw.to_double() / pw } else { 1.0 }
+      let x = (d.wx - ox) * k
+      let y = (d.wy - oy) * k
+      ((if x < 0.0 { 0.0 } else if x > held.pw.to_double() { held.pw.to_double() } else { x }), (if y < 0.0 { 0.0 } else if y > held.ph.to_double() { held.ph.to_double() } else { y }), if k > 0.0 { 1.0 / k } else { 1.0 })
+    }
+    let _ = pic.on_drag(fn(d : view::Drag) -> Unit {
+      let (x, y, scale) = on_frame(d)
+      match (d.kind, from.v) {
+        (view::DragIs::Down, _) => from.v = Some((x, y))
+        (view::DragIs::Moved, Some(a)) => drawing.set(Some(ScreenMark::{ x: if a.0 < x { a.0 } else { x }, y: if a.1 < y { a.1 } else { y }, width: (x - a.0).abs(), height: (y - a.1).abs() }))
+        (view::DragIs::Up, Some(a)) => {
+          from.v = None
+          drawing.set(None)
+          // (a new selection takes the place of the one before; what was written stays, for it)
+          match screen_mark_pick(a, (x, y), scale) {
+            ScreenPick::PickSlip => ()
+            p => comma_ui::cause(fn() { picked.set(Some(p)) })
+          }
+        }
+        _ => {
+          from.v = None
+          drawing.set(None)
+        }
+      }
+    }, captures=true)
+    // (the box being dragged, or the area selected: one at a time; in points on the picture)
+    let to_points = fn(a : ScreenMark) {
+      let k = placed().2 / held.pw.to_double()
+      Some((a.x * k, a.y * k, a.width * k, a.height * k))
+    }
+    mark_box(pic, fn() {
+      match drawing.get() {
+        Some(b) => to_points(b)
+        None => match picked.get() { Some(ScreenPick::PickArea(b)) => to_points(b); _ => None }
+      }
+    }, false)
+    // (the whole screen: the areas' line round the picture, inside its edge, no tint)
+    mark_box(pic, fn() {
+      match (drawing.get(), picked.get()) {
+        (None, Some(ScreenPick::PickWhole)) => { let (_, _, pw, ph) = placed(); Some((0.0, 0.0, pw, ph)) }
+        _ => None
+      }
+    }, true)
+  })
+  // (with nothing selected: how to select, in the room over the picture; `.comma-remote-screen-mark-hint`: left and
+  // right spacing-xl in, spacing-xl to spacing-4xl high, text-xs text-tertiary in the middle)
+  ov.show(fn() { picked.get() is None }, fn(hint : view::View) -> Unit {
+    let _ = hint.over(view::Live::Is(true)).over_at(view::Live::Is((Some(comma_tokens::space_xl), Some(0.0), Some(comma_tokens::space_xl), None)))
+    .height(view::Live::By(fn() { let t = placed().1; Some(if t < comma_tokens::space_xl { comma_tokens::space_xl } else if t > comma_tokens::space_4xl { comma_tokens::space_4xl } else { t }) }))
+    .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).points(view::Live::Is(false))
+    let _ = words_node(hint, fn() { msg("remote_screen_inspect_hint") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  })
+  // (the composer once something is selected: under it, over it, or over its foot (`composerAt`), hidden while it is
+  // measured; its words about the selection, its close at its start)
+  ov.show(fn() { picked.get() is Some(_) }, fn(c : view::View) -> Unit {
+    let at = fn() {
+      let (rw, rh) = room()
+      let (px, py, pw, ph) = placed()
+      let about = match picked.get() {
+        Some(ScreenPick::PickArea(a)) => { let k = pw / held.pw.to_double(); (px + a.x * k, py + a.y * k, a.height * k) }
+        _ => (px, py, ph)
+      }
+      screen_mark_composer_at(rw, rh, about, match c.laid_size_told() { Some((_, h)) => Some(h); None => None })
+    }
+    let _ = c.over(view::Live::Is(true)).over_at(view::Live::By(fn() { let (l, t, _, _) = at(); (Some(l), Some(t), None, None) })).width(view::Live::By(fn() { let (_, _, w, _) = at(); Some(w) }))
+    .alpha(view::Live::By(fn() { if at().3 { 1.0 } else { 0.0 } }))
+    let ask = fn(note : String) {
+      let area = match picked.untracked() { Some(ScreenPick::PickArea(a)) => Some(a); Some(_) => None; None => return }
+      // (the chat's now: the frame stays held for the next selection; not taken, the selection and its words stay)
+      match (held.cut)(area) {
+        Some(png) => if screen_send_to_chat(m, png, note.trim(" \t\r\n").to_string(), about) { clear() }
+        None => m.say("", said="remote_screen_ask_comma_no_picture", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-remote-screen-ask-comma-no-picture")
+      }
+    }
+    let _ = compact_composer(c, field, ask, placeholder=msg("remote_screen_mark_hint"), keeps_draft=false, sends_empty=true, voice=false, clears_on_send=false, lead=fn(lead : view::View, layer : () -> Option[comma_ui::Layer]) {
+      // (`.comma-remote-screen-mark-action`: bg-quaternary, fg-senary under the pointer, its tooltip over it)
+      let _ = round_button(lead, ic("CrossLargeIcon"), fn() { msg("remote_screen_mark_cancel") }, clear, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~, tip=fn() { msg("remote_screen_mark_cancel") })
+    })
+    field.focus()
+  })
+}
+
+///|
+/// A screenshot just taken (its PNG) in `slot`, laid in the lower right corner of a stage `sw` × `sh`
+/// (`ScreenShotThumb`): it lands there from where the screen's picture shows (`pad` under it the choice's room), stays
+/// `screen_shot_stays_ms` (held while the pointer is on it or it has the focus) and goes, taking no press as it goes;
+/// pressed, it is asked about (`ask`). Named for what it is (`label`). `gone`: it has gone (at once for no picture).
+pub fn screen_shot_thumb(slot : view::View, sw : Double, sh : Double, label : String, png : Bytes, pad : Double, ask : () -> Unit, gone : () -> Unit) -> Unit {
+  let (iw, ih) = match pixels::image_size(png) {
+    Some(s) if s.0 > 0 && s.1 > 0 => s
+    _ => {
+      gone()
+      return
+    }
+  }
+  // (`max-width: spacing-9xl; max-height: spacing-10xl`, its own shape)
+  let k0 = comma_tokens::space_9xl / iw.to_double()
+  let k1 = comma_tokens::space_10xl / ih.to_double()
+  let k = if k0 < k1 { k0 } else { k1 }
+  let s = if k < 1.0 { k } else { 1.0 }
+  let (tw, th) = (iw.to_double() * s, ih.to_double() * s)
+  // (where it lands from: the picture as it shows, as a share of its own place)
+  let (px, py, pw, _) = screen_fitted(sw, sh - pad, iw, ih)
+  let (dx, dy, from) = if pw > 0.0 { (px - (sw - comma_tokens::space_xl - tw), py - (sh - comma_tokens::space_xl - th), pw / tw) } else { (0.0, 0.0, 1.0) }
+  held_serial.v = held_serial.v + 1
+  let key = "mem:comma-screen-shot/" + held_serial.v.to_string()
+  ui::add_image(key, png)
+  let _ = slot.owns(fn() { ui::forget_image(key) })
+  let land = comma_ui::Eased::new(0.0)
+  land.go(slot, 1.0, comma_tokens::ms_image_filmstrip, comma_tokens::ease_drawer)
+  let leave = comma_ui::Eased::new(0.0)
+  let cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let leaving = signals::signal(false)
+  let go = fn() {
+    leaving.set(true)
+    leave.go(slot, 1.0, comma_tokens::ms_picture_in_picture_exit, comma_tokens::ease_smooth_out)
+    cancel.v = ui::after(slot, comma_tokens::ms_picture_in_picture_exit, gone)
+  }
+  let stay = fn() {
+    (cancel.v)()
+    cancel.v = ui::after(slot, screen_shot_stays_ms, go)
+  }
+  stay()
+  let _ = slot.owns(fn() { (cancel.v)() })
+  // (`.comma-remote-screen-shot`: margin spacing-xl, `rounded-md`, a 0.5px border-primary ring and shadow-lg; it lands
+  // over image-filmstrip on the drawer's curve, and goes spacing-md toward its edge, fading, over
+  // picture-in-picture-exit)
+  let _ = slot.over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl))).width(view::Live::Is(Some(tw))).height(view::Live::Is(Some(th)))
+  .alpha(view::Live::By(fn() { 1.0 - leave.shown(slot) }))
+  .offset(view::Live::By(fn() { let e = land.shown(slot); (dx * (1.0 - e) + comma_tokens::space_md * leave.shown(slot), dy * (1.0 - e)) }))
+  .scale(view::Live::By(fn() { from + (1.0 - from) * land.shown(slot) }), about=view::Pivot::At(0.0, 0.0))
+  .points(view::Live::By(fn() { !leaving.get() }))
+  let b = plain_button(slot, fn() { label }, fn() { if !leaving.untracked() { (cancel.v)(); ask() } }, fn(b : view::View) {
+    let _ = b.fill().clips(view::Live::Is(true))
+    let _ = b.box(fn(img : view::View) -> Unit {
+      let _ = img.fill().radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+    })
+    comma_ui::face(b, fn() { comma_tokens::radius_md }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) })
+  }, hover_ground=false)
+  // (the pointer on it, or the focus, holds it; neither, it stays its while again)
+  slot.reacts(fn() { b.pointed() || b.focused() }, fn(on : Bool) {
+    if leaving.untracked() {
+      return
+    }
+    if on { (cancel.v)() } else { stay() }
+  }, at_start=false)
+}

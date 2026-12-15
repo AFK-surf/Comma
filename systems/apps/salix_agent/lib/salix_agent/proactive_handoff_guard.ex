@@ -6,7 +6,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
 
   Ending a proactive handoff turn without `proactive.act` either silently drops
   an approved urgent alert or leaves `MailInteraction` stuck open after sending
-  a Home message, bypassing proactive budget accounting.
+  a Home message, bypassing proactive state accounting.
 
   The guard engages for a model response when all of these hold on the session:
 
@@ -45,7 +45,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   def guidance do
     "This activation carries an automatic proactive handoff whose outcome has not been " <>
       "recorded with proactive.act. Ending the turn without proactive.act leaves the matter " <>
-      "open and bypasses proactive state and budget tracking. Record the decision now: call " <>
+      "open and bypasses proactive state tracking. Record the decision now: call " <>
       "proactive.act with action=\"notify\" (if you are notifying or already notified the " <>
       "owner in Home) or action=\"quiet\" (if verified " <>
       "post-screening evidence shows this exact item is already resolved or answered), then " <>
@@ -56,7 +56,7 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   defp send_guidance do
     "This activation carries an automatic proactive handoff whose outcome has not been " <>
       "recorded with proactive.act yet. Sending a reminder before proactive.act bypasses " <>
-      "proactive notification budget and state tracking. Either call proactive.act with " <>
+      "proactive state tracking. Either call proactive.act with " <>
       "action=\"notify\" first (then send), or for a single automatic handoff going only " <>
       "to Home, use a single-turn end_turn(outcome=\"done\", reply=...) targeting Home."
   end
@@ -161,9 +161,9 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   Atomically commits `proactive.act` `notify` immediately before executing a
   single-round `end_turn` Home reply on an unrecorded automatic handoff.
 
-  Raises on failure so the Home message is never sent when the notification
-  budget is closed or the matter changed; the failed tool result leaves the
-  turn open so the Router can `snooze` or inspect `proactive.state`.
+  Raises on failure so the Home message is never sent when the matter
+  changed; the failed tool result leaves the turn open so the Router can
+  `snooze` or inspect `proactive.state`.
   """
   def commit_before_terminal_reply!("im_api.internal.send_message", args, ctx)
       when is_map(args) and is_map(ctx) do
@@ -205,13 +205,6 @@ defmodule SalixAgent.ProactiveHandoffGuard do
     case apply(module, :act, [act_args, ctx]) do
       {:ok, _result} ->
         :ok
-
-      {:error, :proactive_notification_budget_exhausted} ->
-        raise(
-          "Proactive notify failed before sending to Home (nothing was sent): " <>
-            ":proactive_notification_budget_exhausted. The notification pool is closed. " <>
-            "Read proactive.state and call proactive.act with action=\"snooze\" using that pool's next_at instead of sending."
-        )
 
       {:error, :mail_source_changed} ->
         raise(

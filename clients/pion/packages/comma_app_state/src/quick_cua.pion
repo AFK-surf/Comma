@@ -1,0 +1,75 @@
+// Quick Control Computer's overlay as it is drawn (`QuickCuaViews.swift`, comma_app's quick_cua.pion): a listening
+// capsule with one round stop button, and above it at most three of the Router's steps as bubbles, newest last. What it
+// shows is comma_bridge's `QuickCua` to say; what the person does goes back through `QuickCuaUi`.
+
+///|
+/// How a step stands: the Router works on it, an earlier step, the result, a failure, or the run stopped.
+#derive(Eq)
+pub enum QuickCuaStepState {
+  CuaWorking
+  CuaPast
+  CuaDone
+  CuaFailed
+  CuaStopped
+}
+
+///|
+/// One step of a run: the Router's words (`text`), or a message of the app's (`said`, a message key); with the Task it
+/// belongs to ("" none) and the workspace its request went to, where a click on it opens the Task.
+#derive(Eq)
+pub struct QuickCuaStep {
+  pub text : String
+  pub said : String
+  pub state : QuickCuaStepState
+  pub task_id : String
+  pub workspace_id : String
+}
+
+///|
+/// The run ends on it.
+pub fn QuickCuaStep::is_last(self : QuickCuaStep) -> Bool {
+  match self.state {
+    QuickCuaStepState::CuaDone | QuickCuaStepState::CuaFailed | QuickCuaStepState::CuaStopped => true
+    _ => false
+  }
+}
+
+///|
+/// Closed; listening with nothing asked yet; or showing the run (and listening for more).
+#derive(Eq)
+pub enum QuickCuaPhase {
+  CuaIdle
+  CuaComposing
+  CuaRunning
+}
+
+///|
+/// What the overlay shows now: a capsule that says it listens (or the running Task's title) with one round stop
+/// button, and the steps above it. The person's words never show.
+#derive(Eq)
+pub struct QuickCuaOverlay {
+  pub phase : QuickCuaPhase
+  // The voice's loudness, 0…1, while listening: a ring grows out of the button with it.
+  pub level : Double
+  // What the capsule says while no Task runs (a message key): listening, or why it cannot.
+  pub words : String
+  // The title of the Task the run is in now ("" none): it shows in place of `words`.
+  pub title : String
+  pub steps : Array[QuickCuaStep]
+}
+
+pub let quick_cua_closed : QuickCuaOverlay = QuickCuaOverlay::{
+  phase: QuickCuaPhase::CuaIdle,
+  level: 0.0,
+  words: "quick_chat_listening",
+  title: "",
+  steps: [],
+}
+
+///|
+/// What the person does in the overlay: the stop button, Esc, or a click on a step (task, workspace).
+pub struct QuickCuaUi {
+  pub stop : () -> Unit
+  pub escape : () -> Unit
+  pub open_task : (String, String) -> Unit
+}

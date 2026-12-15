@@ -103,7 +103,7 @@ defmodule SalixWeb.GitHub do
         {:ok, binding}
 
       {:error, reason}
-      when reason in [:not_found, :ambiguous_oauth_accounts, :oauth_binding_lookup_incomplete] ->
+      when reason in [:not_found, :ambiguous_oauth_accounts] ->
         {:error, :github_not_connected}
 
       _ ->

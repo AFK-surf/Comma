@@ -36,14 +36,25 @@ public enum CardAppearance: String, Codable, Equatable, Sendable {
     case dark
 }
 
-/// One suggested file, ready to draw.
-/// Where the card sits against the box Main names.
-public enum CardAnchoring: Equatable, Sendable {
+/// How an anchored card sits against the box Main names.
+public enum AnchorPlacement: Equatable, Sendable {
     /// On the box's top-right outer corner: a chat composer, whose outside is the conversation.
     case outside
     /// Inside the box's bottom-right corner, clear of the text already in it (`avoid`, in Accessibility
     /// coordinates; nil when unknown): a mail body, whose outside is the format bar and the To, Cc and Subject fields.
     case inside(avoid: AnchorRect?)
+}
+
+/// Where the card is placed: anchored to an Accessibility box, or floating in the focused window's bottom-right corner.
+public enum CardPlacementSpec: Equatable, Sendable {
+    case anchored(anchorRect: AnchorRect, placement: AnchorPlacement, targetWindowNumber: Int = 0)
+    case windowCorner
+}
+
+/// Target for a `reposition` command.
+public enum CardRepositionTarget: Equatable, Sendable {
+    case anchored(anchorRect: AnchorRect, placement: AnchorPlacement? = nil)
+    case windowCorner
 }
 
 public struct CardContent: Equatable, Sendable {
@@ -63,10 +74,7 @@ public struct CardContent: Equatable, Sendable {
     public var thumbnailPNG: Data?
     public var actionMode: ActionMode
     public var primaryActionLabel: String
-    public var anchorRect: AnchorRect
-    public var anchoring: CardAnchoring
-    /// The window the message box is in; the card stays just above it. 0: unknown.
-    public var targetWindowNumber: Int
+    public var placementSpec: CardPlacementSpec
     public var appearance: CardAppearance
     /// Settings' sample card: there is no file behind it, so it cannot be dragged.
     public var preview: Bool
@@ -83,9 +91,8 @@ public struct CardContent: Equatable, Sendable {
     public init(
         cardId: String, fileName: String, fileExtension: String, fileKind: FileKind, filePath: String,
         reason: String, sourceLabel: String = "", ageLabel: String = "", thumbnailPNG: Data? = nil,
-        actionMode: ActionMode, primaryActionLabel: String, anchorRect: AnchorRect,
-        anchoring: CardAnchoring = .outside, targetWindowNumber: Int = 0, appearance: CardAppearance = .system,
-        preview: Bool = false, autoDismissMs: Int = 0, dismissLabel: String = ""
+        actionMode: ActionMode, primaryActionLabel: String, placementSpec: CardPlacementSpec,
+        appearance: CardAppearance = .system, preview: Bool = false, autoDismissMs: Int = 0, dismissLabel: String = ""
     ) {
         self.cardId = cardId
         self.fileName = fileName
@@ -98,13 +105,27 @@ public struct CardContent: Equatable, Sendable {
         self.thumbnailPNG = thumbnailPNG
         self.actionMode = actionMode
         self.primaryActionLabel = primaryActionLabel
-        self.anchorRect = anchorRect
-        self.anchoring = anchoring
-        self.targetWindowNumber = targetWindowNumber
+        self.placementSpec = placementSpec
         self.appearance = appearance
         self.preview = preview
         self.autoDismissMs = max(0, autoDismissMs)
         self.dismissLabel = dismissLabel
+    }
+
+    public init(
+        cardId: String, fileName: String, fileExtension: String, fileKind: FileKind, filePath: String,
+        reason: String, sourceLabel: String = "", ageLabel: String = "", thumbnailPNG: Data? = nil,
+        actionMode: ActionMode, primaryActionLabel: String, anchorRect: AnchorRect,
+        anchoring: AnchorPlacement = .outside, targetWindowNumber: Int = 0, appearance: CardAppearance = .system,
+        preview: Bool = false, autoDismissMs: Int = 0, dismissLabel: String = ""
+    ) {
+        self.init(
+            cardId: cardId, fileName: fileName, fileExtension: fileExtension, fileKind: fileKind, filePath: filePath,
+            reason: reason, sourceLabel: sourceLabel, ageLabel: ageLabel, thumbnailPNG: thumbnailPNG,
+            actionMode: actionMode, primaryActionLabel: primaryActionLabel,
+            placementSpec: .anchored(anchorRect: anchorRect, placement: anchoring, targetWindowNumber: targetWindowNumber),
+            appearance: appearance, preview: preview, autoDismissMs: autoDismissMs, dismissLabel: dismissLabel
+        )
     }
 }
 
@@ -114,11 +135,18 @@ public enum CardCommand: Decodable, Equatable, Sendable {
     case show(CardContent)
     /// The box the card belongs to moved or grew: the card follows it, with no
     /// new entrance and no new `shown`.
-    /// `anchoring` nil: as the card was shown.
-    case reposition(cardId: String, anchorRect: AnchorRect, anchoring: CardAnchoring? = nil)
+    case reposition(cardId: String, target: CardRepositionTarget)
+
+    public static func reposition(
+        cardId: String, anchorRect: AnchorRect, anchoring: AnchorPlacement? = nil
+    ) -> CardCommand {
+        .reposition(cardId: cardId, target: .anchored(anchorRect: anchorRect, placement: anchoring))
+    }
     /// The target turned out not to take attachments (or the file changed):
     /// the same card switches its button in place and says why in `notice`.
     case updateMode(cardId: String, actionMode: ActionMode, primaryActionLabel: String, notice: String?)
+    /// A picture's preview arrived after the first frame: swap it in place without resetting interaction.
+    case updateThumbnail(cardId: String, thumbnailPNG: Data)
     /// The moment passed; a hide for a card no longer on screen does nothing.
     /// `immediate`: gone in the same frame, with no exit.
     case hide(cardId: String, immediate: Bool)
@@ -130,15 +158,44 @@ public enum CardCommand: Decodable, Equatable, Sendable {
         case notice, preview, autoDismissMs, dismissLabel, immediate, placement
     }
 
-    private struct Placement: Decodable {
-        var kind: String
-        var avoidRect: AnchorRect?
-    }
+    private enum WirePlacement: Decodable {
+        case windowCorner
+        case inside(avoid: AnchorRect?)
+        case outside
 
-    /// `placement` absent or of an unknown kind: on the box's outer corner, as before.
-    private static func anchoring(_ container: KeyedDecodingContainer<CodingKeys>) throws -> CardAnchoring? {
-        guard let placement = try container.decodeIfPresent(Placement.self, forKey: .placement) else { return nil }
-        return placement.kind == "inside" ? .inside(avoid: placement.avoidRect) : .outside
+        private struct ObjectForm: Decodable {
+            var kind: String
+            var avoidRect: AnchorRect?
+        }
+
+        init(from decoder: Decoder) throws {
+            if let single = try? decoder.singleValueContainer(),
+               let raw = try? single.decode(String.self)
+            {
+                switch raw {
+                case "windowCorner":
+                    self = .windowCorner
+                case "inside":
+                    self = .inside(avoid: nil)
+                case "above", "below", "outside":
+                    self = .outside
+                default:
+                    throw DecodingError.dataCorruptedError(
+                        in: single, debugDescription: "Unknown placement \(raw)"
+                    )
+                }
+                return
+            }
+            let obj = try ObjectForm(from: decoder)
+            switch obj.kind {
+            case "windowCorner":
+                self = .windowCorner
+            case "inside":
+                self = .inside(avoid: obj.avoidRect)
+            default:
+                self = .outside
+            }
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -146,6 +203,19 @@ public enum CardCommand: Decodable, Equatable, Sendable {
         switch try container.decode(String.self, forKey: .type) {
         case "show":
             let thumbnail = try container.decodeIfPresent(String.self, forKey: .thumbnailPngBase64)
+            let wirePlacement = try container.decodeIfPresent(WirePlacement.self, forKey: .placement)
+            let placementSpec: CardPlacementSpec
+            if case .windowCorner = wirePlacement {
+                placementSpec = .windowCorner
+            } else {
+                let rect = try container.decode(AnchorRect.self, forKey: .anchorRect)
+                let winNo = try container.decodeIfPresent(Int.self, forKey: .targetWindowNumber) ?? 0
+                let anchorPlacement: AnchorPlacement = switch wirePlacement {
+                case let .inside(avoid): .inside(avoid: avoid)
+                case .outside, .none, .windowCorner: .outside
+                }
+                placementSpec = .anchored(anchorRect: rect, placement: anchorPlacement, targetWindowNumber: winNo)
+            }
             self = .show(CardContent(
                 cardId: try container.decode(String.self, forKey: .cardId),
                 fileName: try container.decode(String.self, forKey: .fileName),
@@ -159,20 +229,26 @@ public enum CardCommand: Decodable, Equatable, Sendable {
                 thumbnailPNG: thumbnail.flatMap { Data(base64Encoded: $0, options: .ignoreUnknownCharacters) },
                 actionMode: try container.decode(ActionMode.self, forKey: .actionMode),
                 primaryActionLabel: try container.decode(String.self, forKey: .primaryActionLabel),
-                anchorRect: try container.decode(AnchorRect.self, forKey: .anchorRect),
-                anchoring: try Self.anchoring(container) ?? .outside,
-                targetWindowNumber: try container.decodeIfPresent(Int.self, forKey: .targetWindowNumber) ?? 0,
+                placementSpec: placementSpec,
                 appearance: try container.decodeIfPresent(CardAppearance.self, forKey: .appearance) ?? .system,
                 preview: try container.decodeIfPresent(Bool.self, forKey: .preview) ?? false,
                 autoDismissMs: try container.decodeIfPresent(Int.self, forKey: .autoDismissMs) ?? 0,
                 dismissLabel: try container.decodeIfPresent(String.self, forKey: .dismissLabel) ?? ""
             ))
         case "reposition":
-            self = .reposition(
-                cardId: try container.decode(String.self, forKey: .cardId),
-                anchorRect: try container.decode(AnchorRect.self, forKey: .anchorRect),
-                anchoring: try Self.anchoring(container)
-            )
+            let cardId = try container.decode(String.self, forKey: .cardId)
+            let wirePlacement = try container.decodeIfPresent(WirePlacement.self, forKey: .placement)
+            if case .windowCorner = wirePlacement {
+                self = .reposition(cardId: cardId, target: .windowCorner)
+            } else {
+                let rect = try container.decode(AnchorRect.self, forKey: .anchorRect)
+                let anchorPlacement: AnchorPlacement? = switch wirePlacement {
+                case let .inside(avoid): .inside(avoid: avoid)
+                case .outside: .outside
+                case .none, .windowCorner: nil
+                }
+                self = .reposition(cardId: cardId, target: .anchored(anchorRect: rect, placement: anchorPlacement))
+            }
         case "updateMode":
             self = .updateMode(
                 cardId: try container.decode(String.self, forKey: .cardId),
@@ -180,6 +256,19 @@ public enum CardCommand: Decodable, Equatable, Sendable {
                 primaryActionLabel: try container.decode(String.self, forKey: .primaryActionLabel),
                 notice: try container.decodeIfPresent(String.self, forKey: .notice)
             )
+        case "updateThumbnail":
+            let cardId = try container.decode(String.self, forKey: .cardId)
+            let raw = try container.decode(String.self, forKey: .thumbnailPngBase64)
+            guard !cardId.isEmpty,
+                  !raw.isEmpty,
+                  let data = Data(base64Encoded: raw, options: .ignoreUnknownCharacters),
+                  !data.isEmpty
+            else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .thumbnailPngBase64, in: container, debugDescription: "Invalid updateThumbnail"
+                )
+            }
+            self = .updateThumbnail(cardId: cardId, thumbnailPNG: data)
         case "hide":
             self = .hide(
                 cardId: try container.decode(String.self, forKey: .cardId),
@@ -203,6 +292,10 @@ public enum CardAction: String, Codable, Equatable, Sendable {
     case copy
     /// The file left the card in a drag; the drag carries it, not the clipboard.
     case dragStarted = "drag_started"
+    /// The file drag was accepted by a drop target (`!operation.isEmpty`).
+    case dragCompleted = "drag_completed"
+    /// The file drag ended without a drop (`operation.isEmpty`).
+    case dragCancelled = "drag_cancelled"
     /// The ×.
     case dismiss
 }

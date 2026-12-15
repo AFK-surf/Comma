@@ -50,9 +50,35 @@ defmodule SalixStore.OAuthEgressPolicyAndTokenTest do
         refute EgressPolicy.has_member_im_send_scope?(provider, %{"scopes" => nil})
       end
 
-      assert EgressPolicy.member_im_send_scopes("slack") == []
+      assert "chat:write" in EgressPolicy.member_im_send_scopes("slack")
+      assert "files:write" in EgressPolicy.member_im_send_scopes("slack")
+      assert "canvases:write" in EgressPolicy.member_im_send_scopes("slack")
+      assert "post" in EgressPolicy.member_im_send_scopes("slack")
+      assert "client" in EgressPolicy.member_im_send_scopes("slack")
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{"scopes" => ["chat:write"]})
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{"scopes" => ["post"]})
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{"scopes" => "identify,client"})
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => "channels:read,files:write"
+             })
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => ["future_feature:write"]
+             })
+
+      assert EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => ["future:write.public"]
+             })
 
       refute EgressPolicy.has_member_im_send_scope?("slack", %{
+               "scopes" => ["channels:read", "channels:history"]
+             })
+
+      assert EgressPolicy.member_im_send_scopes("discord") == []
+
+      refute EgressPolicy.has_member_im_send_scope?("discord", %{
                "scopes" => ["im:message"]
              })
     end
@@ -244,7 +270,13 @@ defmodule SalixStore.OAuthEgressPolicyAndTokenTest do
       }
 
       assert {:error, :unsupported_provider} =
-               EgressProxyToken.mint(%{base | provider: "slack", alias: "slack-member"})
+               EgressProxyToken.mint(%{base | provider: "discord", alias: "discord-member"})
+
+      assert {:ok, slack_token} =
+               EgressProxyToken.mint(%{base | provider: "slack", alias: "slack-custom"})
+
+      assert {:ok, %{"provider" => "slack", "alias" => "slack-custom"}} =
+               EgressProxyToken.verify(slack_token)
 
       assert {:error, :invalid_alias} =
                EgressProxyToken.mint(%{base | alias: "feishu-custom"})

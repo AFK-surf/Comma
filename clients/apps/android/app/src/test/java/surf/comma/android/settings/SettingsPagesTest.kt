@@ -498,6 +498,11 @@ class SettingsPagesTest {
     }
 
     @Test fun theRootShowsWhoIsSignedInAndTheCurrentValues() {
+        // The version row shows the installed package's version, which release builds set in the manifest alone.
+        org.robolectric.Shadows.shadowOf(activity.packageManager).getInternalMutablePackageInfo(activity.packageName).apply {
+            versionName = "1.2.3-abc1234"
+            longVersionCode = 4_200_000_007L
+        }
         val root = show(RootPage(ctx))
         waitFor { account.state.value.profile != null }
         renders.forEach { it() }
@@ -513,7 +518,7 @@ class SettingsPagesTest {
         assertTrue(texts.contains(activity.getString(R.string.settings_reply_notifications_on)))
         assertTrue(texts.contains(activity.getString(R.string.settings_theme_system)))
         assertTrue(texts.contains(activity.getString(R.string.settings_font_size_default)))
-        assertTrue(texts.contains(activity.getString(R.string.settings_version_value, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)))
+        assertTrue(texts.contains("1.2.3-abc1234 (4200000007)"))
     }
 
     @Test fun shareLocationIsOffUntilTurnedOnAndTurnsOffAgain() {

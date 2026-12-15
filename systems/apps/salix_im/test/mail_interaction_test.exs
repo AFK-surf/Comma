@@ -62,142 +62,62 @@ defmodule SalixIM.MailInteractionTest do
     end
   end
 
-  test "handoffs spend only their daily cap and quiet decisions spend no notification" do
+  test "automatic handoffs and notifications admit consecutively across all pools with no caps or spacing and record quiet decisions" do
     now = 1_000_000_000
     conversation = %{"metadata" => %{}}
 
     conversation = present(conversation, "a", "high", now)
-    assert {:open, 15} = MailInteraction.automatic_budget(conversation, @owner, now)
-
-    # While "a" is in-flight, a second spaced ordinary handoff is rejected without spending handoff cap.
-    assert {:error, :proactive_notification_budget_exhausted} =
-             present(conversation, "b", "high", now + 1)
-
-    assert {:open, 15} = MailInteraction.automatic_budget(conversation, @owner, now + 1)
+    # Concurrent in-flight ordinary handoffs are not blocked by spacing or inflight caps.
+    conversation = present(conversation, "b", "high", now + 1)
 
     conversation = decide(conversation, "a", "quiet", "d1", now + 2)
-    assert {:open, 8} = MailInteraction.notification_budget(conversation, @owner, now + 2)
-
-    # Quiet releases the in-flight slot immediately so "b" can hand off right away.
-    conversation = present(conversation, "b", "high", now + 3)
-    assert {:open, 14} = MailInteraction.automatic_budget(conversation, @owner, now + 3)
 
     assert %{"state" => "quiet", "decision" => %{"decision" => "quiet", "decided_at" => decided}} =
              MailInteraction.entries(conversation)[MailInteraction.key("internal", "a")]
 
     assert decided == now + 2
+
+    # More than the former 16/day handoff and 8/day notification caps succeed back-to-back.
+    conversation =
+      Enum.reduce(1..18, conversation, fn i, acc ->
+        acc
+        |> present("ord-#{i}", "high", now + 10 + i, "ordinary")
+        |> decide("ord-#{i}", "notify", "d-ord-#{i}", now + 10 + i)
+      end)
+
+    # More than the former 4/day reserve and 6/day code caps also succeed back-to-back.
+    conversation =
+      Enum.reduce(1..7, conversation, fn i, acc ->
+        acc
+        |> present("res-#{i}", "critical", now + 40 + i, "reserve")
+        |> decide("res-#{i}", "notify", "d-res-#{i}", now + 40 + i)
+        |> present("code-#{i}", "high", now + 60 + i, "code")
+        |> decide("code-#{i}", "notify", "d-code-#{i}", now + 60 + i)
+      end)
+
+    owner_meta = get_in(conversation, ["metadata", "proactive", @owner]) || %{}
+
+    for key <-
+          ~w(sent_at notified_at reserve_sent_at reserve_notified_at code_sent_at code_notified_at inflight) do
+      refute Map.has_key?(owner_meta, key)
+    end
   end
 
-  test "a retried notify on one observation spends once; a new observation may notify again" do
+  test "a retried notify on one observation is idempotent; a new observation may notify again" do
     now = 1_000_000_000
+    key = MailInteraction.key("internal", "a")
     conversation = present(%{"metadata" => %{}}, "a", "critical", now, "reserve")
     conversation = decide(conversation, "a", "notify", "d-1", now)
 
     # The retry has a new request_id but the same generation and observation.
     assert decide(conversation, "a", "notify", "d-2", now + 1) == conversation
-    assert [_] = conversation["metadata"]["proactive"][@owner]["reserve_notified_at"]
-    refute Map.has_key?(conversation["metadata"]["proactive"][@owner], "notified_at")
+    assert get_in(MailInteraction.entries(conversation), [key, "decision", "decided_at"]) == now
 
     conversation = decide(conversation, "a", "track", "t-2", now + 2)
     conversation = decide(conversation, "a", "notify", "d-3", now + 3)
-    assert [_, _] = conversation["metadata"]["proactive"][@owner]["reserve_notified_at"]
-  end
 
-  test "ordinary notifications are spaced 10m and capped 8/24h; reserve spends its own independent 4/24h pool" do
-    now = 1_000_000_000
-    conversation = %{"metadata" => %{}}
-
-    conversation = present(conversation, "a", "critical", now, "ordinary")
-    conversation = decide(conversation, "a", "notify", "d-a", now)
-    assert {:closed, next_at} = MailInteraction.notification_budget(conversation, @owner, now)
-    assert next_at == now + 10 * @minute
-
-    # A critical label alone waits for ordinary spacing at handoff admission.
-    assert {:error, :proactive_notification_budget_exhausted} =
-             present(conversation, "g", "critical", now + @minute, "ordinary")
-
-    # Even if an ordinary matter was presented after an earlier in-flight TTL lapsed before notify,
-    # notify itself still enforces the persisted spacing.
-    conv_two = present(%{"metadata" => %{}}, "p1", "critical", now, "ordinary")
-    conv_two = present(conv_two, "p2", "critical", now + 2 * @minute, "ordinary")
-    conv_two = decide(conv_two, "p1", "notify", "d-p1", now + 2 * @minute)
-
-    assert {:error, :proactive_notification_budget_exhausted} =
-             decide(conv_two, "p2", "notify", "d-p2", now + 3 * @minute)
-
-    # Reserve-eligible matters spend their own independent 4/24h pool with zero spacing
-    # without consuming ordinary quota or triggering ordinary spacing.
-    conversation =
-      Enum.reduce(1..4, conversation, fn i, acc ->
-        thread = "r#{i}"
-
-        acc
-        |> present(thread, "critical", now + @minute, "reserve")
-        |> decide(thread, "notify", "d-" <> thread, now + @minute)
-      end)
-
-    assert {:closed, _} =
-             MailInteraction.notification_budget(conversation, @owner, now + 2 * @minute, true)
-
-    assert {:error, :proactive_notification_budget_exhausted} =
-             present(conversation, "r5", "critical", now + 2 * @minute, "reserve")
-
-    # Ordinary still has 7 remaining notifications after the 10m spacing elapses.
-    assert {:open, 7} =
-             MailInteraction.notification_budget(conversation, @owner, now + 10 * @minute)
-
-    conversation =
-      Enum.reduce(2..8, conversation, fn i, acc ->
-        t = now + (i - 1) * 10 * @minute
-        thread = "o#{i}"
-
-        acc
-        |> present(thread, "high", t, "ordinary")
-        |> decide(thread, "notify", "d-" <> thread, t)
-      end)
-
-    assert {:closed, _} =
-             MailInteraction.notification_budget(conversation, @owner, now + 80 * @minute)
-
-    assert {:error, :proactive_notification_budget_exhausted} =
-             present(conversation, "h", "critical", now + 80 * @minute, "ordinary")
-
-    assert %{"notified_at" => ordinary, "reserve_notified_at" => reserve} =
-             conversation["metadata"]["proactive"][@owner]
-
-    assert {length(ordinary), length(reserve)} == {8, 4}
-
-    assert {:open, 1} =
-             MailInteraction.notification_budget(conversation, @owner, now + 24 * 60 * @minute)
-  end
-
-  test "reserve spends directly into reserve timestamps even when ordinary pools are open" do
-    now = 1_000_000_000
-    ordinary_handoffs = [now - @minute]
-    ordinary_notifications = [now - 20 * @minute]
-
-    history = %{
-      "sent_at" => ordinary_handoffs,
-      "notified_at" => ordinary_notifications,
-      "reserve_sent_at" => [now - @minute],
-      "reserve_notified_at" => [now - @minute]
-    }
-
-    conversation = %{"metadata" => %{"proactive" => %{@owner => history}}}
-    assert {:open, 15} = MailInteraction.automatic_budget(conversation, @owner, now)
-    assert {:open, 7} = MailInteraction.notification_budget(conversation, @owner, now)
-    assert {:open, 5} = MailInteraction.automatic_budget(conversation, @owner, now, true)
-    assert {:open, 3} = MailInteraction.notification_budget(conversation, @owner, now, true)
-
-    conversation = present(conversation, "reserve", "critical", now, "reserve")
-    conversation = decide(conversation, "reserve", "notify", "notify-reserve", now + 1)
-
-    assert conversation["metadata"]["proactive"][@owner] == %{
-             "sent_at" => ordinary_handoffs,
-             "notified_at" => ordinary_notifications,
-             "reserve_sent_at" => [now, now - @minute],
-             "reserve_notified_at" => [now + 1, now - @minute]
-           }
+    assert get_in(MailInteraction.entries(conversation), [key, "decision", "decided_at"]) ==
+             now + 3
   end
 
   test "the reserve goes by the cost, its time and whether it can be undone, not by the label" do
@@ -227,106 +147,7 @@ defmodule SalixIM.MailInteractionTest do
     refute eligible?.(%{due_in(now, 0) | "role" => "waiting"})
   end
 
-  test "spent ordinary handoffs leave the reserve to eligible matters" do
-    now = 1_000_000_000
-
-    conversation =
-      Enum.reduce(1..16, %{"metadata" => %{}}, fn i, acc ->
-        acc
-        |> present("o#{i}", "high", now + i)
-        |> decide("o#{i}", "quiet", "q-o#{i}", now + i)
-      end)
-
-    assert {:closed, opens} = MailInteraction.automatic_budget(conversation, @owner, now + 30)
-    assert opens == now + 1 + 24 * 60 * @minute
-
-    # An ordinary matter, however rated, waits for the ordinary pool.
-    assert {:error, :proactive_budget_exhausted} =
-             present(conversation, "late", "critical", now + 30, "ordinary")
-
-    # A caller's reserve request without an assessment that earns it is an
-    # ordinary handoff.
-    assert {:error, :proactive_budget_exhausted} =
-             run(conversation, now + 30, %{
-               "action" => "present",
-               "automatic" => true,
-               "urgency" => "critical",
-               "pool" => "reserve",
-               "assessment" => %{due_in(now, 7 * 24 * 60 * @minute) | "reversible" => false},
-               "key" => MailInteraction.key("internal", "meeting"),
-               "request_id" => "check:meeting",
-               "account_id" => "internal",
-               "thread_id" => "meeting",
-               "message_id" => "m1",
-               "text" => "Meeting next week"
-             })
-
-    conversation =
-      Enum.reduce(1..6, conversation, fn i, acc ->
-        acc
-        |> present("r#{i}", "critical", now + 40 + i, "reserve")
-        |> decide("r#{i}", "quiet", "q-r#{i}", now + 40 + i)
-      end)
-
-    assert {:error, :proactive_budget_exhausted} =
-             present(conversation, "r7", "critical", now + 50, "reserve")
-
-    assert %{"sent_at" => ordinary, "reserve_sent_at" => reserve} =
-             conversation["metadata"]["proactive"][@owner]
-
-    assert {length(ordinary), length(reserve)} == {16, 6}
-  end
-
-  test "codes spend their own pool and leave the others to other matters" do
-    now = 1_000_000_000
-    codes = Enum.map(1..6, &"code#{&1}")
-
-    conversation =
-      Enum.reduce(codes, %{"metadata" => %{}}, fn thread, acc ->
-        present(acc, thread, "high", now, "code")
-      end)
-
-    # Codes skip the spacing, one after another.
-    conversation =
-      Enum.reduce(codes, conversation, fn thread, acc ->
-        decide(acc, thread, "notify", "d-" <> thread, now + 1)
-      end)
-
-    assert {:closed, _} = MailInteraction.code_budget(conversation, @owner, :handoff, now + 2)
-
-    assert {:closed, _} =
-             MailInteraction.code_budget(conversation, @owner, :notification, now + 2)
-
-    assert {:error, :proactive_budget_exhausted} =
-             present(conversation, "code7", "high", now + 2, "code")
-
-    # The ordinary pools and the reserve stay whole.
-    assert {:open, 16} = MailInteraction.automatic_budget(conversation, @owner, now + 2)
-    assert {:open, 8} = MailInteraction.notification_budget(conversation, @owner, now + 2)
-
-    assert {:open, 4} =
-             MailInteraction.reserve_budget(conversation, @owner, :notification, now + 2)
-
-    # A caller's code pool without an assessment that says code is ordinary.
-    conversation =
-      run(conversation, now + 3, %{
-        "action" => "present",
-        "automatic" => true,
-        "urgency" => "high",
-        "pool" => "code",
-        "assessment" => due_in(now, 10 * @minute),
-        "key" => MailInteraction.key("internal", "alert"),
-        "request_id" => "check:alert",
-        "account_id" => "internal",
-        "thread_id" => "alert",
-        "message_id" => "m1",
-        "text" => "Sign-in alert"
-      })
-
-    assert {:open, 15} = MailInteraction.automatic_budget(conversation, @owner, now + 3)
-  end
-
-  test "agent and agent_code pools isolate station_task and task matters from passive inbox and OTP code pools" do
+  test "agent and agent_code pools admit station_task and task matters without caps and preserve pool metadata" do
     now = 1_000_000_000
 
     present_agent = fn conv, account, thread, pool, assessment, at, message_id ->
@@ -367,77 +188,17 @@ defmodule SalixIM.MailInteractionTest do
       })
     end
 
-    # Exhaust ordinary passive inbox handoffs and email OTP codes first.
-    conversation =
-      Enum.reduce(1..16, %{"metadata" => %{}}, fn i, acc ->
-        acc
-        |> present("inbox-#{i}", "high", now + i)
-        |> decide("inbox-#{i}", "quiet", "q-inbox-#{i}", now + i)
-      end)
-
-    conversation =
-      Enum.reduce(1..6, conversation, fn i, acc ->
-        present(acc, "otp-#{i}", "high", now + 20 + i, "code")
-      end)
-
-    assert {:closed, _} = MailInteraction.automatic_budget(conversation, @owner, now + 30)
-    assert {:closed, _} = MailInteraction.code_budget(conversation, @owner, :handoff, now + 30)
-
-    # Both station_task and task stops still succeed on their dedicated agent
-    # pool (120 handoffs, 30 back-to-back notifications with zero spacing).
-    # Reuse 30 active chat threads so in-flight count stays within the 30/day
-    # notification cap while exhausting all 120 handoffs.
-    conversation =
-      Enum.reduce(1..120, conversation, fn i, acc ->
-        account = if i == 1, do: "task", else: "station_task"
-        thread = if i <= 30, do: "ag-#{i}", else: "ag-#{rem(i - 31, 29) + 2}"
-        present_agent.(acc, account, thread, "agent", nil, now + 30 + i, "m-#{i}")
-      end)
-
-    assert {:closed, _} = MailInteraction.agent_budget(conversation, @owner, :handoff, now + 180)
-
-    assert {:error, :proactive_budget_exhausted} =
-             present_agent.(
-               conversation,
-               "station_task",
-               "ag-121",
-               "agent",
-               nil,
-               now + 180,
-               "m1"
-             )
-
-    # Back-to-back notifications succeed without the 30-minute passive spacing
-    # up to the 30/day cap.
-    conversation =
-      Enum.reduce(1..30, conversation, fn i, acc ->
-        account = if i == 1, do: "task", else: "station_task"
-        notify_agent.(acc, account, "ag-#{i}", "n-ag-#{i}", now + 190)
-      end)
-
-    assert {:closed, _} =
-             MailInteraction.agent_budget(conversation, @owner, :notification, now + 191)
-
-    ag2_key = MailInteraction.key("station_task", "ag-2")
-    ag2_gen = MailInteraction.entries(conversation)[ag2_key]["generation"]
-
-    conversation =
-      run(conversation, now + 191, %{
-        "action" => "track",
-        "key" => ag2_key,
-        "generation" => ag2_gen,
-        "request_id" => "track-ag-2"
-      })
-
-    assert {:error, :proactive_notification_budget_exhausted} =
-             notify_agent.(conversation, "station_task", "ag-2", "n-ag-31", now + 192)
-
-    # Passive notification pool remains untouched at 8/8.
-    assert {:open, 8} = MailInteraction.notification_budget(conversation, @owner, now + 191)
-
-    # Expiring interactive agent cards still break through via agent_code even
-    # when ordinary, email code, and agent pools are all exhausted.
     code_assessment = Map.put(due_in(now, 10 * @minute), "code", true)
+
+    conversation =
+      Enum.reduce(1..35, %{"metadata" => %{}}, fn i, acc ->
+        account = if i == 1, do: "task", else: "station_task"
+        thread = "ag-#{i}"
+
+        acc
+        |> present_agent.(account, thread, "agent", nil, now + i, "m-#{i}")
+        |> notify_agent.(account, thread, "n-ag-#{i}", now + i)
+      end)
 
     conversation =
       present_agent.(
@@ -446,55 +207,20 @@ defmodule SalixIM.MailInteractionTest do
         "login-1",
         "agent_code",
         code_assessment,
-        now + 195,
+        now + 100,
         "m1"
       )
+      |> notify_agent.("station_task", "login-1", "n-login-1", now + 101)
 
-    conversation =
-      notify_agent.(conversation, "station_task", "login-1", "n-login-1", now + 196)
+    entries = MailInteraction.entries(conversation)
+    assert entries[MailInteraction.key("task", "ag-1")]["pool"] == "agent"
 
-    assert {:open, 39} =
-             MailInteraction.agent_code_budget(conversation, @owner, :handoff, now + 197)
+    assert entries[MailInteraction.key("station_task", "ag-35")]["decision"]["decision"] ==
+             "notify"
 
-    assert {:open, 39} =
-             MailInteraction.agent_code_budget(conversation, @owner, :notification, now + 197)
-
-    # A non-agent account cannot claim agent or agent_code pools; it falls back
-    # to the exhausted ordinary pool.
-    assert {:error, :proactive_budget_exhausted} =
-             present_agent.(
-               conversation,
-               "internal",
-               "spoof-agent",
-               "agent",
-               nil,
-               now + 198,
-               "m1"
-             )
-
-    assert {:error, :proactive_budget_exhausted} =
-             present_agent.(
-               conversation,
-               "internal",
-               "spoof-code",
-               "agent_code",
-               code_assessment,
-               now + 198,
-               "m1"
-             )
-
-    # A station_task requesting agent_code without assessment.code == true also
-    # falls back to the ordinary pool instead of spending agent_code.
-    assert {:error, :proactive_budget_exhausted} =
-             present_agent.(
-               conversation,
-               "station_task",
-               "no-code-flag",
-               "agent_code",
-               due_in(now, 10 * @minute),
-               now + 199,
-               "m1"
-             )
+    assert entries[MailInteraction.key("station_task", "login-1")]["pool"] == "agent_code"
+    assert MailInteraction.normalize_pool("agent_code") == :agent_code
+    assert MailInteraction.normalize_pool("bogus") == :ordinary
   end
 
   test "a full store drops the oldest settled matter for a new one and never a followed one" do
@@ -608,237 +334,58 @@ defmodule SalixIM.MailInteractionTest do
     assert MailInteraction.stillfail_notification_level(toggled, @owner) == "issues"
   end
 
-  test "signals spend their own strict pool (2/24h, 2h spacing), never touch reserve or ordinary pools" do
+  test "signal and prep never qualify for reserve, admit without caps, and direct_home records custom decision reasons" do
     now = 1_000_000_000
-    hour = 60 * @minute
 
-    signal_present = fn conv, thread, at ->
-      run(conv, at, %{
-        "action" => "present",
-        "automatic" => true,
-        "urgency" => "normal",
-        "pool" => "signal",
-        "assessment" => %{
-          "role" => "reference",
-          "link" => "portrait",
-          "cost" => "",
-          "due" => nil,
-          "reversible" => true,
-          "signal" => true
-        },
-        "key" => MailInteraction.key("internal", thread),
-        "request_id" => "check:" <> thread,
-        "account_id" => "internal",
-        "thread_id" => thread,
-        "message_id" => "m1",
-        "text" => "Signal " <> thread
-      })
-    end
-
-    # A signal never qualifies for the emergency reserve even if given a cost/due.
+    # Neither signal nor prep qualifies for the emergency reserve even if given a cost/due.
     refute MailInteraction.reserve_eligible?(Map.put(due_in(now, @minute), "signal", true), now)
-
-    conv = %{"metadata" => %{}}
-    conv = signal_present.(conv, "sig1", now)
-
-    # A second signal while sig1 is still in-flight is rejected without burning signal_sent_at.
-    assert {:error, :proactive_notification_budget_exhausted} =
-             signal_present.(conv, "sig-race", now + 1)
-
-    assert {:open, 3} = MailInteraction.signal_budget(conv, @owner, :handoff, now + 1)
-
-    # Two quiet signal handoffs release in-flight slots and count toward the 4/24h handoff cap.
-    conv = decide(conv, "sig1", "quiet", "q-sig1", now + 2)
-    conv = signal_present.(conv, "sig2", now + 3)
-    conv = decide(conv, "sig2", "quiet", "q-sig2", now + 4)
-
-    # Notification 1 succeeds; a second signal handoff within 2 hours is blocked by spacing.
-    conv = signal_present.(conv, "sig3", now + 5)
-    conv = decide(conv, "sig3", "notify", "d-sig3", now + 10)
-
-    assert {:closed, next_at} =
-             MailInteraction.signal_budget(conv, @owner, :notification, now + 10)
-
-    assert next_at == now + 10 + 2 * hour
-
-    assert {:error, :proactive_notification_budget_exhausted} =
-             signal_present.(conv, "sig-early", now + hour)
-
-    # After 2 hours, handoff 4 & notification 2 succeed; handoff 5 is capped for 24h.
-    conv = signal_present.(conv, "sig4", now + 10 + 2 * hour)
-
-    assert {:closed, _} =
-             MailInteraction.signal_budget(conv, @owner, :handoff, now + 11 + 2 * hour)
-
-    assert {:error, :proactive_budget_exhausted} =
-             signal_present.(conv, "sig5", now + 11 + 2 * hour)
-
-    assert {:open, 16} = MailInteraction.automatic_budget(conv, @owner, now + 11 + 2 * hour)
-
-    conv = decide(conv, "sig4", "notify", "d-sig4", now + 12 + 2 * hour)
-
-    assert {:closed, _} =
-             MailInteraction.signal_budget(conv, @owner, :notification, now + 10 + 5 * hour)
-
-    # Ordinary and reserve notification pools stay completely untouched.
-    assert {:open, 8} = MailInteraction.notification_budget(conv, @owner, now + 10 + 5 * hour)
-
-    assert {:open, 4} =
-             MailInteraction.reserve_budget(conv, @owner, :notification, now + 10 + 5 * hour)
-
-    # A caller claiming pool "signal" without assessment.signal == true spends ordinary, not signal.
-    spoofed =
-      run(conv, now + 10 + 5 * hour, %{
-        "action" => "present",
-        "automatic" => true,
-        "urgency" => "normal",
-        "pool" => "signal",
-        "assessment" => %{"role" => "act", "cost" => "x"},
-        "key" => MailInteraction.key("internal", "spoof"),
-        "request_id" => "check:spoof",
-        "account_id" => "internal",
-        "thread_id" => "spoof",
-        "message_id" => "m1",
-        "text" => "Spoof"
-      })
-
-    assert {:open, 15} = MailInteraction.automatic_budget(spoofed, @owner, now + 10 + 5 * hour)
-  end
-
-  test "prep pool isolates pre-meeting briefs (12 handoffs, 8 notifications, zero spacing) from signal and ordinary pools" do
-    now = 1_000_000_000
-    hour = 60 * @minute
-
-    prep_present = fn conv, thread, at ->
-      run(conv, at, %{
-        "action" => "present",
-        "automatic" => true,
-        "urgency" => "normal",
-        "pool" => "prep",
-        "assessment" => %{
-          "role" => "reference",
-          "link" => "portrait",
-          "cost" => "",
-          "due" => nil,
-          "reversible" => true,
-          "signal" => true,
-          "prep" => true
-        },
-        "key" => MailInteraction.key("internal", thread),
-        "request_id" => "check:" <> thread,
-        "account_id" => "internal",
-        "thread_id" => thread,
-        "message_id" => "m1",
-        "text" => "Meeting prep " <> thread
-      })
-    end
-
-    # A prep assessment never qualifies for emergency reserve.
     refute MailInteraction.reserve_eligible?(Map.put(due_in(now, @minute), "prep", true), now)
 
-    # Exhaust signal (2/24h) and ordinary (8/24h) notifications first.
-    conv = %{
-      "metadata" => %{
-        "proactive" => %{
-          @owner => %{
-            "signal_notified_at" => [now - 5 * @minute, now - 3 * hour],
-            "notified_at" => List.duplicate(now - 5 * @minute, 8)
-          }
-        }
-      }
-    }
-
-    assert {:closed, _} = MailInteraction.signal_budget(conv, @owner, :notification, now)
-    assert {:closed, _} = MailInteraction.notification_budget(conv, @owner, now)
-
-    # Back-to-back pre-meeting briefs succeed with zero spacing up to 8 notifications.
     conv =
-      Enum.reduce(1..8, conv, fn i, acc ->
+      Enum.reduce(1..5, %{"metadata" => %{}}, fn i, acc ->
         acc
-        |> prep_present.("prep-#{i}", now + i)
-        |> decide("prep-#{i}", "notify", "d-prep-#{i}", now + i)
+        |> run(now + i, %{
+          "action" => "present",
+          "automatic" => true,
+          "urgency" => "normal",
+          "pool" => "signal",
+          "assessment" => %{"role" => "reference", "signal" => true},
+          "key" => MailInteraction.key("internal", "sig-#{i}"),
+          "request_id" => "check:sig-#{i}",
+          "account_id" => "internal",
+          "thread_id" => "sig-#{i}",
+          "message_id" => "m1",
+          "text" => "Signal #{i}"
+        })
+        |> decide("sig-#{i}", "notify", "d-sig-#{i}", now + i)
       end)
 
-    assert {:closed, _} = MailInteraction.prep_budget(conv, @owner, :notification, now + 10)
-    assert {:open, 4} = MailInteraction.prep_budget(conv, @owner, :handoff, now + 10)
+    conv =
+      Enum.reduce(1..10, conv, fn i, acc ->
+        acc
+        |> run(now + 20 + i, %{
+          "action" => "present",
+          "automatic" => true,
+          "urgency" => "normal",
+          "pool" => "prep",
+          "assessment" => %{"role" => "reference", "signal" => true, "prep" => true},
+          "key" => MailInteraction.key("internal", "prep-#{i}"),
+          "request_id" => "check:prep-#{i}",
+          "account_id" => "internal",
+          "thread_id" => "prep-#{i}",
+          "message_id" => "m1",
+          "text" => "Meeting prep #{i}"
+        })
+        |> decide("prep-#{i}", "notify", "d-prep-#{i}", now + 20 + i)
+      end)
 
-    # 9th prep handoff is rejected atomically by notification cap without spending prep_sent_at.
-    assert {:error, :proactive_notification_budget_exhausted} =
-             prep_present.(conv, "prep-9", now + 10)
+    entries = MailInteraction.entries(conv)
+    assert entries[MailInteraction.key("internal", "sig-5")]["decision"]["decision"] == "notify"
+    assert entries[MailInteraction.key("internal", "prep-10")]["decision"]["decision"] == "notify"
 
-    assert {:open, 4} = MailInteraction.prep_budget(conv, @owner, :handoff, now + 10)
-
-    # Spoofing pool "prep" without assessment.prep == true falls back to ordinary (closed).
-    assert {:error, :proactive_notification_budget_exhausted} =
-             run(conv, now + 11, %{
-               "action" => "present",
-               "automatic" => true,
-               "urgency" => "normal",
-               "pool" => "prep",
-               "assessment" => %{"role" => "reference", "signal" => true},
-               "key" => MailInteraction.key("internal", "spoof-prep"),
-               "request_id" => "check:spoof-prep",
-               "account_id" => "internal",
-               "thread_id" => "spoof-prep",
-               "message_id" => "m1",
-               "text" => "Spoof"
-             })
-  end
-
-  test "in-flight reservations expire after 90 seconds, release on decision, and are skipped for direct_home" do
-    now = 1_000_000_000
-
-    # In-flight ordinary handoff blocks a second ordinary handoff until TTL (90s) expires.
-    conv = present(%{"metadata" => %{}}, "a", "high", now)
-
-    assert {:closed, reopen_at} =
-             MailInteraction.handoff_notification_budget(conv, @owner, :ordinary, now + 1_000)
-
-    assert reopen_at == now + 90_000
-    assert {:open, 8} = MailInteraction.notification_budget(conv, @owner, now + 1_000)
-
-    assert {:error, :proactive_notification_budget_exhausted} =
-             present(conv, "b", "high", now + 89_000)
-
-    # Own key is excluded so a new observation on the same matter does not self-block,
-    # and once 90s passes, another matter can hand off cleanly.
-    assert {:open, 8} =
-             MailInteraction.handoff_notification_budget(
-               conv,
-               @owner,
-               :ordinary,
-               now + 1_000,
-               MailInteraction.key("internal", "a")
-             )
-
-    conv_after_ttl = present(conv, "b", "high", now + 90_000)
-    assert {:open, 14} = MailInteraction.automatic_budget(conv_after_ttl, @owner, now + 90_000)
-
-    # Direct Home automatic handoffs (already decided synchronously) do not leave an inflight slot.
-    direct =
-      run(%{"metadata" => %{}}, now, %{
-        "action" => "present",
-        "automatic" => true,
-        "urgency" => "high",
-        "pool" => "agent",
-        "direct_home" => %{"content" => [%{"type" => "text", "text" => "Done"}]},
-        "key" => MailInteraction.key("station_task", "chat-1"),
-        "request_id" => "direct-1",
-        "account_id" => "station_task",
-        "thread_id" => "chat-1",
-        "message_id" => "m1",
-        "text" => "Done"
-      })
-
-    refute Map.has_key?(direct["metadata"]["proactive"][@owner], "inflight")
-    assert {:open, 119} = MailInteraction.agent_budget(direct, @owner, :handoff, now + 1)
-    assert {:open, 30} = MailInteraction.agent_budget(direct, @owner, :notification, now + 1)
-
-    # Non-agent direct_home (e.g. verification code) atomically spends both handoff and
-    # notification budgets on its pool, records the custom decision reason, leaves no
-    # in-flight slot, and enforces the 6/24h cap cleanly.
+    # Direct Home automatic handoffs record custom decision reasons cleanly without inflight/spend metadata.
     code_conv =
-      Enum.reduce(1..6, %{"metadata" => %{}}, fn i, acc ->
+      Enum.reduce(1..8, %{"metadata" => %{}}, fn i, acc ->
         run(acc, now + i * 1_000, %{
           "action" => "present",
           "automatic" => true,
@@ -858,39 +405,15 @@ defmodule SalixIM.MailInteractionTest do
         })
       end)
 
-    refute Map.has_key?(code_conv["metadata"]["proactive"][@owner], "inflight")
-    assert {:closed, _} = MailInteraction.code_budget(code_conv, @owner, :handoff, now + 7_000)
-
-    assert {:closed, _} =
-             MailInteraction.code_budget(code_conv, @owner, :notification, now + 7_000)
-
     assert MailInteraction.entries(code_conv)[MailInteraction.key("ca-mail", "code-1")][
              "decision"
            ]["reason"] == "direct_verification_code"
 
-    assert {:error, :proactive_budget_exhausted} =
-             MailInteraction.plan(
-               code_conv,
-               @owner,
-               %{
-                 "action" => "present",
-                 "automatic" => true,
-                 "urgency" => "high",
-                 "pool" => "code",
-                 "assessment" => %{"role" => "act", "code" => true, "reversible" => true},
-                 "direct_home" => %{
-                   "content" => [%{"type" => "text", "text" => "Code 7"}],
-                   "reason" => "direct_verification_code"
-                 },
-                 "key" => MailInteraction.key("ca-mail", "code-7"),
-                 "request_id" => "direct-code-7",
-                 "account_id" => "ca-mail",
-                 "thread_id" => "code-7",
-                 "message_id" => "m7",
-                 "text" => "Code 7"
-               },
-               now + 7_000
-             )
+    assert MailInteraction.entries(code_conv)[MailInteraction.key("ca-mail", "code-8")][
+             "decision"
+           ]["decision"] == "notify"
+
+    refute get_in(code_conv, ["metadata", "proactive", @owner, "inflight"])
   end
 
   test "last_command stores a compact digest witness while preserving replay, conflict, and legacy compatibility" do
@@ -1507,65 +1030,41 @@ defmodule SalixIM.MailInteractionTest do
              )
   end
 
-  test "budget reopen timestamp always opens the exact pool even when stored spend history exceeds the current cap" do
-    day = 24 * 60 * @minute
-    now = 10 * day
-
-    cases = [
-      {"sent_at", 16, fn conv, t -> MailInteraction.automatic_budget(conv, @owner, t, false) end},
-      {"notified_at", 8,
-       fn conv, t -> MailInteraction.notification_budget(conv, @owner, t, false) end},
-      {"reserve_sent_at", 6,
-       fn conv, t -> MailInteraction.reserve_budget(conv, @owner, :handoff, t) end},
-      {"reserve_notified_at", 4,
-       fn conv, t -> MailInteraction.reserve_budget(conv, @owner, :notification, t) end},
-      {"code_sent_at", 6,
-       fn conv, t -> MailInteraction.code_budget(conv, @owner, :handoff, t) end},
-      {"code_notified_at", 6,
-       fn conv, t -> MailInteraction.code_budget(conv, @owner, :notification, t) end},
-      {"prep_sent_at", 12,
-       fn conv, t -> MailInteraction.prep_budget(conv, @owner, :handoff, t) end},
-      {"prep_notified_at", 8,
-       fn conv, t -> MailInteraction.prep_budget(conv, @owner, :notification, t) end},
-      {"signal_sent_at", 4,
-       fn conv, t -> MailInteraction.signal_budget(conv, @owner, :handoff, t) end},
-      {"signal_notified_at", 2,
-       fn conv, t -> MailInteraction.signal_budget(conv, @owner, :notification, t) end}
-    ]
-
-    for {field, limit, check} <- cases, extra <- [0, 1, 3, 5] do
-      count = limit + extra
-      # Spread timestamps across the last 23 hours; oldest is earliest, newest is 5m ago.
-      spends =
-        for i <- 0..(count - 1) do
-          now - 5 * @minute - i * 40 * @minute
-        end
-
-      conv = %{"metadata" => %{"proactive" => %{@owner => %{field => spends}}}}
-
-      assert {:closed, reopen_at} = check.(conv, now)
-      assert reopen_at > now
-      assert {:open, remaining} = check.(conv, reopen_at)
-      assert remaining >= 1
-    end
-  end
-
-  test "plan reports stale generation and handled state before automatic budget exhaustion" do
+  test "plan enforces stale generation and handled state and ignores legacy budget metadata" do
     now = 1_000_000_000
     conversation = present(%{"metadata" => %{}}, "t1", "high", now)
     key = MailInteraction.key("internal", "t1")
 
-    # Exhaust both ordinary handoff (16/day) and notification (8/day) pools.
-    exhausted =
-      put_in(conversation, ["metadata", "proactive", @owner], %{
-        "sent_at" => List.duplicate(now - @minute, 16),
-        "notified_at" => List.duplicate(now - @minute, 8)
+    # Legacy pre-upgrade spend arrays in metadata do not block new automatic handoffs.
+    with_legacy =
+      put_in(conversation, ["metadata", "proactive"], %{
+        @owner => %{
+          "sent_at" => List.duplicate(now - @minute, 16),
+          "notified_at" => List.duplicate(now - @minute, 8)
+        }
       })
 
-    # Stale generation on automatic present/notify reports :mail_source_changed, not budget exhausted.
+    assert {:ok, %{"generation" => 1, "automatic" => true}} =
+             MailInteraction.plan(
+               with_legacy,
+               @owner,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "key" => MailInteraction.key("internal", "t2"),
+                 "request_id" => "legacy-present",
+                 "account_id" => "internal",
+                 "thread_id" => "t2",
+                 "message_id" => "m2",
+                 "text" => "Allowed despite legacy arrays"
+               },
+               now
+             )
+
+    # Stale generation on automatic present/notify reports :mail_source_changed.
     assert {:error, :mail_source_changed} =
              MailInteraction.plan(
-               exhausted,
+               with_legacy,
                @owner,
                %{
                  "action" => "present",
@@ -1579,9 +1078,120 @@ defmodule SalixIM.MailInteractionTest do
                now
              )
 
+    # Disabling automatic messages blocks pending automatic notify while preserving
+    # exact replay, renotify idempotency, and explicit (automatic: false) reminders.
+    %{} =
+      disabled =
+      MailInteraction.configure(conversation, @owner, false, "off-mid-turn", "t2")
+
+    assert {:error, :proactive_disabled} =
+             MailInteraction.plan(
+               disabled,
+               @owner,
+               %{
+                 "action" => "notify",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "notify-while-disabled",
+                 "reason" => "deliver"
+               },
+               now + 100
+             )
+
+    # If notify already committed before disable, exact replay and renotify stay idempotent.
+    notified_conv =
+      MailInteraction.reserve(
+        conversation,
+        @owner,
+        %{
+          "action" => "notify",
+          "key" => key,
+          "generation" => 1,
+          "request_id" => "notify-before-off",
+          "reason" => "deliver"
+        },
+        now + 50,
+        "t1"
+      )
+      |> then(fn reserved ->
+        entry = MailInteraction.entries(reserved)[key]
+        MailInteraction.commit(reserved, key, Map.delete(entry, "pending"), "t1")
+      end)
+
+    %{} =
+      disabled_after_notify =
+      MailInteraction.configure(notified_conv, @owner, false, "off-after-notify", "t2")
+
+    assert {:ok, :unchanged} =
+             MailInteraction.plan(
+               disabled_after_notify,
+               @owner,
+               %{
+                 "action" => "notify",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "notify-before-off",
+                 "reason" => "deliver"
+               },
+               now + 70
+             )
+
+    assert {:ok, :unchanged} =
+             MailInteraction.plan(
+               disabled_after_notify,
+               @owner,
+               %{
+                 "action" => "notify",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "renotify-after-off",
+                 "reason" => "deliver again"
+               },
+               now + 80
+             )
+
+    # Explicit (non-automatic) reminders still notify while automatic messages are off.
+    explicit_key = MailInteraction.key("internal", "explicit-1")
+
+    explicit_conv =
+      MailInteraction.reserve(
+        disabled,
+        @owner,
+        %{
+          "action" => "present",
+          "automatic" => false,
+          "key" => explicit_key,
+          "request_id" => "explicit-present",
+          "account_id" => "internal",
+          "thread_id" => "explicit-1",
+          "message_id" => "em1",
+          "text" => "User scheduled reminder"
+        },
+        now + 120,
+        "t3"
+      )
+      |> then(fn reserved ->
+        entry = MailInteraction.entries(reserved)[explicit_key]
+        MailInteraction.commit(reserved, explicit_key, Map.delete(entry, "pending"), "t3")
+      end)
+
+    assert {:ok, %{"decision" => %{"decision" => "notify"}}} =
+             MailInteraction.plan(
+               explicit_conv,
+               @owner,
+               %{
+                 "action" => "notify",
+                 "key" => explicit_key,
+                 "generation" => 1,
+                 "request_id" => "explicit-notify",
+                 "reason" => "due"
+               },
+               now + 130
+             )
+
     assert {:error, :mail_source_changed} =
              MailInteraction.plan(
-               exhausted,
+               with_legacy,
                @owner,
                %{
                  "action" => "notify",
@@ -1592,8 +1202,8 @@ defmodule SalixIM.MailInteractionTest do
                now
              )
 
-    # Mark t1 handled, then re-present the same message_id under an exhausted budget -> :mail_source_handled.
-    handled = decide(exhausted, "t1", "handled", "h-1", now)
+    # Mark t1 handled, then re-present the same message_id -> :mail_source_handled.
+    handled = decide(with_legacy, "t1", "handled", "h-1", now)
     handled_gen = MailInteraction.entries(handled)[key]["generation"]
 
     assert {:error, :mail_source_handled} =
@@ -1838,40 +1448,12 @@ defmodule SalixIM.MailInteractionTest do
     assert snoozed["schedule_id"] == "sched-1"
   end
 
-  test "close_advice transitions a notified active automatic entry to handled once, spends zero quota, and rejects ineligible entries" do
+  test "close_advice transitions a notified active automatic entry to handled once and rejects ineligible entries" do
     now = 1_796_640_000_000
     key = MailInteraction.key("ca_outlook", "testflight-105")
-
-    # Exhaust both ordinary handoff/notification and signal notification pools first.
     conv = %{"metadata" => %{}}
 
-    conv =
-      Enum.reduce(1..8, conv, fn idx, acc ->
-        k = MailInteraction.key("ca_outlook", "other-#{idx}")
-        t = now - (9 - idx) * 20 * @minute
-
-        acc
-        |> run(t, %{
-          "action" => "present",
-          "automatic" => true,
-          "key" => k,
-          "request_id" => "present-other-#{idx}",
-          "account_id" => "ca_outlook",
-          "thread_id" => "other-#{idx}",
-          "message_id" => "m-other-#{idx}",
-          "subject" => "Other #{idx}",
-          "text" => "Other #{idx}"
-        })
-        |> run(t + 1_000, %{
-          "action" => "notify",
-          "key" => k,
-          "generation" => 1,
-          "request_id" => "notify-other-#{idx}",
-          "reason" => "Notified #{idx}"
-        })
-      end)
-
-    # Create a notified signal matter (using signal pool so we can present & notify cleanly).
+    # Create a notified signal matter.
     conv =
       conv
       |> run(now - 20 * @minute, %{
@@ -1903,7 +1485,6 @@ defmodule SalixIM.MailInteractionTest do
                now
              )
 
-    # Notify the owner on the signal pool, then exhaust the remaining signal notification slot too.
     conv =
       conv
       |> run(now - 19 * @minute, %{
@@ -1913,9 +1494,6 @@ defmodule SalixIM.MailInteractionTest do
         "request_id" => "notify-tf-105",
         "reason" => "Delivered release blocker fix"
       })
-
-    assert {:closed, _} = MailInteraction.notification_budget(conv, @owner, now)
-    assert {:closed, _} = MailInteraction.signal_budget(conv, @owner, :notification, now)
 
     close_cmd = %{
       "action" => "close_advice",
@@ -1936,7 +1514,6 @@ defmodule SalixIM.MailInteractionTest do
       }
     }
 
-    # Succeeds even when both ordinary and signal notification pools are closed.
     closed = run(conv, now, close_cmd)
     entry = MailInteraction.entries(closed)[key]
     assert entry["state"] == "handled"
@@ -1944,10 +1521,6 @@ defmodule SalixIM.MailInteractionTest do
     assert entry["resolution"]["advice_closed"] == true
     assert entry["resolution"]["target"]["version"] == [1, 0, 6]
     assert entry["resolution"]["target"]["build"] == 27
-
-    # Zero budget spent: ordinary handoff count unchanged.
-    assert MailInteraction.automatic_budget(closed, @owner, now) ==
-             MailInteraction.automatic_budget(conv, @owner, now)
 
     # Same request_id replays idempotently as unchanged.
     assert {:ok, :unchanged} = MailInteraction.plan(closed, @owner, close_cmd, now + 1_000)

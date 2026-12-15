@@ -59,7 +59,8 @@ defmodule SalixAgent.Tools.Peers do
     AgentWorkspace,
     EnvDispatch,
     FileBackend,
-    OAuthStore
+    OAuthStore,
+    VoiceDevicePolicy
   }
 
   alias SalixStore.{Blob, Ids}
@@ -109,11 +110,15 @@ defmodule SalixAgent.Tools.Peers do
        &__MODULE__.get_device/2, @normal_auto_wait_seconds,
        [workspace_capability: :local_computers]},
       {"env.computer_use",
-       "Desktop automation for a station environment. Use a known environment with computer_use_tool capability directly; use device.get for a known device, or device.list when the device is unknown. action=help is optional guidance for the available modes, not a prerequisite.",
+       "Desktop automation for a connected personal computer (unavailable on workspace stations). Use a known environment with computer_use_tool capability directly; with a known device_id, omit environment to use its one computer_use_tool environment; use device.list when the device is unknown. action=help is optional guidance for the available modes, not a prerequisite.",
        &__MODULE__.computer_use/2, @normal_auto_wait_seconds},
       {"device.screens",
        "List the screens of the user's computer that can be opened live in this conversation: its display, its booted iOS Simulators and its Android emulators and phones, each with its comma:screen link. When a person asks to see an app, a simulator or a screen, that link is the answer, not a screenshot. A message line that is only that link, with a blank line before and after it, shows the screen as a live card in Comma, which the computer's user opens and drives. Also lists simulators and Android Virtual Devices that could start. Requires device_id and environment from device.get.",
        &__MODULE__.screens/2, @normal_auto_wait_seconds,
+       [workspace_capability: :local_computers]},
+      {"device.find_files",
+       "Search local file metadata on a user's computer without reading file contents (available in read and full device access modes; not supported on station:<id>; macOS home directory only; when Spotlight is off, an empty list does not mean no file exists). Use this first to locate local files by filename, kind, or recency. During an authenticated desktop voice call, if you have im_api.voice.present_file (Router), pass a single reliable match's device_id and path to it directly (no upload); if you are a Worker without voice tools, return the device_id and path to the Router to present it. In non-voice conversations, or when present_file returns different_device, copy the file to VFS with env.copy before sending it. When multiple matches share a name or truncated is true, confirm with the user first. With a known device_id, omit environment to use the computer's only non-VFS environment. Use device.list only for an unknown device. If several environments match, specify one and use device.get only if you need details.",
+       &__MODULE__.find_files/2, @normal_auto_wait_seconds,
        [workspace_capability: :local_computers]},
       {"env.android",
        "Lease and operate one authorized Android device: a station-hosted emulator, or a computer's own emulator or phone (status lists them). Use start, then alternate observe and bounded actions, and always end the lease. A phone is a person's: it takes no input while locked (ask its owner to unlock it) and is used only for what they asked.",
@@ -133,6 +138,14 @@ defmodule SalixAgent.Tools.Peers do
       src_path = required_arg(args, "src_path")
       dst_env = copy_target!(args, "dst")
       dst_path = required_arg(args, "dst_path")
+
+      if src_env != "vfs" or dst_env != "vfs" do
+        remote_ids =
+          for %{device_id: id} <- [src_env, dst_env], do: id
+
+        VoiceDevicePolicy.authorize!(ctx, device_ids: remote_ids)
+      end
+
       src_agent_arg = arg(args, "src_agent_id")
       dst_agent_arg = arg(args, "dst_agent_id")
 
@@ -277,6 +290,11 @@ defmodule SalixAgent.Tools.Peers do
       ctx
     )
 
+    SalixAgent.TriageWriteGuard.authorize_events!(
+      [%{"type" => "vfs_write", "path" => c.dst_path}],
+      ctx
+    )
+
     {stream, reported_size} = read_copy_source(ctx, c.src_env, c.src_path)
     {stream, count_fn} = counted_stream(stream)
 
@@ -339,6 +357,7 @@ defmodule SalixAgent.Tools.Peers do
     # A copy into a peer's VFS commits here rather than as one of this call's
     # events, so it answers to the Group's memory writers itself.
     SalixAgent.Tools.Memory.authorize_events!([event], ctx)
+    SalixAgent.TriageWriteGuard.authorize_events!([event], ctx)
 
     billing_context =
       Map.get(ctx, :billing_context) || Map.get(ctx, "billing_context") || %{}
@@ -527,6 +546,7 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def list_devices(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     limit = raw(args, "limit") || 20
 
     unless is_integer(limit) and limit >= 1 and limit <= 100,
@@ -544,6 +564,7 @@ defmodule SalixAgent.Tools.Peers do
   @doc false
   def get_device(args, ctx) do
     device_id = required_arg(args, "device_id")
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [device_id])
 
     case EnvDispatch.get_device(ctx.agent_id, device_id) do
       {:ok, entry} ->
@@ -611,6 +632,7 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def exec(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = arg(args, "environment")
     command = arg(args, "command")
     description = normalize_exec_description(arg(args, "description"))
@@ -618,6 +640,7 @@ defmodule SalixAgent.Tools.Peers do
     if environment == "" or environment == "vfs", do: raise("exec requires a remote environment")
     if command == "", do: raise("'command' is required")
     target = exec_target!(args, environment, ctx)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
 
     {opts, credentials} =
       %{
@@ -663,12 +686,16 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def process_list(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = arg(args, "environment")
 
     if environment == "" or environment == "vfs",
       do: raise("process_list requires a remote environment")
 
-    case env_dispatch(ctx, environment_target!(args, environment), :process_list, []) do
+    target = environment_target!(args, environment)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
+
+    case env_dispatch(ctx, target, :process_list, []) do
       {:ok, result} ->
         Jason.encode!(result)
 
@@ -688,6 +715,7 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def process_write(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = arg(args, "environment")
     process_name = arg(args, "process_name")
     data = arg(args, "data")
@@ -697,11 +725,14 @@ defmodule SalixAgent.Tools.Peers do
 
     if process_name == "", do: raise("'process_name' is required")
 
+    target = environment_target!(args, environment)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
+
     opts =
       %{}
       |> put_optional("append_newline", bool_opt(raw(args, "append_newline")))
 
-    case env_dispatch(ctx, environment_target!(args, environment), :process_write, [
+    case env_dispatch(ctx, target, :process_write, [
            process_name,
            data,
            opts
@@ -725,6 +756,7 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def process_tail(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = arg(args, "environment")
     process_name = arg(args, "process_name")
 
@@ -733,6 +765,9 @@ defmodule SalixAgent.Tools.Peers do
 
     if process_name == "", do: raise("'process_name' is required")
 
+    target = environment_target!(args, environment)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
+
     opts =
       %{}
       |> put_optional("from_offset", int_opt(raw(args, "from_offset")))
@@ -740,7 +775,7 @@ defmodule SalixAgent.Tools.Peers do
       |> put_optional("tail_bytes", int_opt(raw(args, "tail_bytes")))
       |> put_optional("wait_seconds", int_opt(raw(args, "wait_seconds")))
 
-    case env_dispatch(ctx, environment_target!(args, environment), :process_tail, [
+    case env_dispatch(ctx, target, :process_tail, [
            process_name,
            opts
          ]) do
@@ -831,17 +866,17 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def computer_use(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     action = String.trim(arg(args, "action"))
     if action == "", do: raise("'action' is required")
 
     if action == "help" do
       Jason.encode!(%{"result" => computer_use_mode_overview()})
     else
-      environment = String.trim(arg(args, "environment"))
-      if environment == "", do: raise("computer_use requires a remote environment")
+      target = single_device_env_target!(ctx, "env.computer_use", args)
 
       payload =
-        %{"environment" => environment, "action" => action}
+        %{"environment" => target.environment_id, "action" => action}
         |> then(fn m ->
           thinking = String.trim(arg(args, "thinking"))
           if thinking == "", do: m, else: Map.put(m, "thinking", thinking)
@@ -852,19 +887,109 @@ defmodule SalixAgent.Tools.Peers do
             inner -> Map.put(m, "args", inner)
           end
         end)
+        |> force_direct_screen(ctx)
 
-      case env_dispatch(ctx, environment_target!(args, environment), :computer_use, [payload]) do
+      case env_dispatch(ctx, target, :computer_use, [payload]) do
         {:ok, response} when is_map(response) ->
-          computer_use_result(action, response, environment_target!(args, environment), ctx)
+          computer_use_result(action, response, target, ctx)
 
         {:error, :no_environment} ->
-          unavailable!("env.computer_use", ctx, environment_target!(args, environment))
+          unavailable!("env.computer_use", ctx, target)
 
         {:error, reason} ->
           raise "computer_use failed: #{inspect(reason)}"
       end
     end
   end
+
+  # A device hint grants no access. Check ownership before reading its environments.
+  defp single_device_env_target!(ctx, tool, args) do
+    device_id = required_arg(args, "device_id")
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [device_id])
+    station = SalixAgent.Stations.station_id(%{device_id: device_id})
+
+    if station && tool == "device.find_files" do
+      raise "find_files_unsupported: a station of the Workspace does not support device.find_files"
+    end
+
+    target = %{device_id: device_id, environment_id: String.trim(arg(args, "environment"))}
+
+    # Stations reject computer_use at dispatch.
+    if station || target.environment_id != "" do
+      target
+    else
+      device =
+        case EnvDispatch.get_device(ctx.agent_id, device_id) do
+          {:ok, device} -> device
+          {:error, _} -> unavailable!(tool, ctx, target)
+        end
+
+      case device_environments(tool, device["environments"] || []) do
+        {_name, [id]} ->
+          %{target | environment_id: id}
+
+        {name, []} ->
+          raise ~s|tool "#{tool}": device #{device_id} has no #{name}|
+
+        {name, [_ | _] = ids} ->
+          raise ~s|tool "#{tool}": device #{device_id} has several #{name}s (#{Enum.join(ids, ", ")}); pass environment|
+      end
+    end
+  end
+
+  defp device_environments("env.computer_use", environments) do
+    ids =
+      for %{"environment_id" => id, "capabilities" => %{"computer_use_tool" => true}}
+          when is_binary(id) and id != "" <- environments,
+          do: id
+
+    {"computer_use environment", ids}
+  end
+
+  defp device_environments("device.find_files", environments) do
+    ids =
+      for %{"environment_id" => id} when is_binary(id) and id not in ["", "vfs"] <- environments,
+          uniq: true,
+          do: id
+
+    {"environment", ids}
+  end
+
+  # Phone and Quick CUA (QCC) calls act on the person's physical screen: they never start the Notch virtual
+  # desktop, whatever the model passed, and use their own daemon session so they never join (or end) a chat's
+  # virtual-desktop session of the same agent. Only a Comma chat's Computer Use follows the desktop's preference.
+  @direct_screen_actions ~w(start get_app_state script)
+
+  defp force_direct_screen(%{"action" => action} = payload, ctx) do
+    case SalixStore.VoiceDevicePolicy.direct_screen(ctx) do
+      false ->
+        payload
+
+      true ->
+        payload
+        |> Map.put("session_scope", "direct-screen")
+        |> put_physical_screen(String.replace(action, "-", "_") in @direct_screen_actions)
+
+      :ambiguous ->
+        raise "computer_use: this call answers both a voice call and a chat; name the request it answers"
+    end
+  end
+
+  defp put_physical_screen(payload, false), do: payload
+
+  defp put_physical_screen(payload, true) do
+    case payload["args"] do
+      args when is_map(args) or is_nil(args) ->
+        args = Map.delete(args || %{}, :virtual_desktop)
+        Map.put(payload, "args", Map.put(args, "virtual_desktop", false))
+
+      _ ->
+        raise "'args' must be a JSON object"
+    end
+  end
+
+  @max_inline_screenshot_bytes 512 * 1024
+  @max_inline_screenshot_b64_bytes 4 * div(@max_inline_screenshot_bytes + 2, 3)
 
   # Mirrors willow's computerUseResultFromRaw: typed error → raise; image →
   # temporary device reference; result → {"result": ...};
@@ -882,9 +1007,9 @@ defmodule SalixAgent.Tools.Peers do
 
       # The action already ran on the device: a model without image input still
       # gets a background state's accessibility tree, so it never retries it.
-      present?(payload["image_path"]) and present?(payload["text"]) and
+      present?(payload["image_path"]) and (present?(payload["text"]) or present?(payload["help"])) and
           !SalixAgent.MediaResolver.supports_images?(ctx.agent_id, ctx) ->
-        Jason.encode!(%{"result" => String.trim(payload["text"])})
+        Jason.encode!(%{"result" => String.trim(computer_use_state_text(payload))})
 
       present?(payload["image_path"]) ->
         if !SalixAgent.MediaResolver.supports_images?(ctx.agent_id, ctx),
@@ -903,11 +1028,14 @@ defmodule SalixAgent.Tools.Peers do
           "height" => payload["image_height"]
         }
 
+        maybe_prime_screenshot_cache(ctx, target, image, payload["inline_image_base64"])
+
         # A background-mode state carries the window's accessibility tree
-        # beside its screenshot.
-        if present?(payload["text"]),
-          do: Jason.encode!([%{"type" => "text", "text" => payload["text"]}, image]),
-          else: Jason.encode!([image])
+        # (and authoritative help on auto-start) beside its screenshot.
+        case computer_use_state_text(payload) do
+          nil -> Jason.encode!([image])
+          text -> Jason.encode!([%{"type" => "text", "text" => text}, image])
+        end
 
       present?(payload["image_data_url"]) ->
         raise "computer_use station requires an update for device screenshot references"
@@ -926,9 +1054,50 @@ defmodule SalixAgent.Tools.Peers do
           |> Enum.reject(&is_nil/1)
 
         case parts do
-          [] -> Jason.encode!(payload)
+          [] -> Jason.encode!(Map.drop(payload, ["inline_image_base64", "image_base64"]))
           parts -> Jason.encode!(%{"result" => Enum.join(parts, "\n\n")})
         end
+    end
+  end
+
+  defp maybe_prime_screenshot_cache(ctx, target, image, encoded)
+       when is_binary(encoded) and byte_size(encoded) > 0 and
+              byte_size(encoded) <= @max_inline_screenshot_b64_bytes do
+    with {:ok, body} <- Base.decode64(encoded),
+         true <- byte_size(body) <= @max_inline_screenshot_bytes,
+         true <- valid_declared_size?(image["size_bytes"], body),
+         true <- valid_inline_image_magic?(body, image["mime_type"]) do
+      SalixAgent.ImageRefs.prime_device_screenshot(ctx, target, image, body)
+    else
+      _ -> :ok
+    end
+  end
+
+  defp maybe_prime_screenshot_cache(_ctx, _target, _image, _encoded), do: :ok
+
+  defp valid_declared_size?(nil, _body), do: true
+
+  defp valid_declared_size?(size, body) when is_integer(size) and size > 0,
+    do: byte_size(body) == size
+
+  defp valid_declared_size?(_, _), do: false
+
+  defp valid_inline_image_magic?(<<0xFF, 0xD8, 0xFF, _::binary>>, "image/jpeg"), do: true
+
+  defp valid_inline_image_magic?(
+         <<0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, _::binary>>,
+         "image/png"
+       ),
+       do: true
+
+  defp valid_inline_image_magic?(_, _), do: false
+
+  defp computer_use_state_text(payload) do
+    case {present?(payload["help"]), present?(payload["text"])} do
+      {true, true} -> "Help:\n" <> String.trim(payload["help"]) <> "\n\n" <> payload["text"]
+      {true, false} -> "Help:\n" <> String.trim(payload["help"])
+      {false, true} -> payload["text"]
+      {false, false} -> nil
     end
   end
 
@@ -939,8 +1108,10 @@ defmodule SalixAgent.Tools.Peers do
   # from before it answers "unknown method".
   @doc false
   def screens(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = required_arg(args, "environment")
     target = environment_target!(args, environment)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
 
     if SalixAgent.Stations.station_id(target),
       do:
@@ -965,6 +1136,88 @@ defmodule SalixAgent.Tools.Peers do
       else: "screens_unavailable: #{inspect(reason)}"
   end
 
+  # ---- device.find_files ----
+
+  @find_files_kinds ~w(any image document screenshot video audio)
+
+  @doc false
+  def find_files(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
+    target = single_device_env_target!(ctx, "device.find_files", args)
+    params = build_find_files_params!(args)
+
+    case EnvDispatch.request(ctx.agent_id, target, "find_files", params) do
+      {:ok, %{} = found} ->
+        Jason.encode!(%{"result" => found})
+
+      {:error, reason} ->
+        raise find_files_error(reason)
+    end
+  end
+
+  defp build_find_files_params!(args) do
+    %{}
+    |> put_find_files_query!(Map.get(args, "query"))
+    |> put_find_files_kind!(Map.get(args, "kind"))
+    |> put_find_files_int!("recent_hours", Map.get(args, "recent_hours"), 1, 8760)
+    |> put_find_files_int!("limit", Map.get(args, "limit"), 1, 20)
+  end
+
+  defp put_find_files_query!(params, nil), do: params
+
+  defp put_find_files_query!(params, value) when is_binary(value) do
+    trimmed = String.trim(value)
+
+    cond do
+      String.contains?(value, <<0>>) -> raise("'query' must not contain NUL bytes")
+      byte_size(trimmed) > 160 -> raise("'query' exceeds 160 bytes")
+      trimmed == "" -> params
+      true -> Map.put(params, "query", trimmed)
+    end
+  end
+
+  defp put_find_files_query!(_params, _other), do: raise("'query' must be a string")
+
+  defp put_find_files_kind!(params, nil), do: params
+  defp put_find_files_kind!(params, ""), do: params
+
+  defp put_find_files_kind!(params, value) when is_binary(value) do
+    if value in @find_files_kinds,
+      do: Map.put(params, "kind", value),
+      else: raise("'kind' must be one of: #{Enum.join(@find_files_kinds, ", ")}")
+  end
+
+  defp put_find_files_kind!(_params, _other),
+    do: raise("'kind' must be one of: #{Enum.join(@find_files_kinds, ", ")}")
+
+  defp put_find_files_int!(params, _key, nil, _min, _max), do: params
+
+  defp put_find_files_int!(params, key, value, min, max)
+       when is_integer(value) and value >= min and value <= max do
+    Map.put(params, key, value)
+  end
+
+  defp put_find_files_int!(_params, key, _value, min, max),
+    do: raise("'#{key}' must be an integer between #{min} and #{max}")
+
+  defp find_files_error(reason) do
+    text = inspect(reason)
+
+    cond do
+      String.contains?(text, "unknown method") ->
+        "find_files_unsupported: this computer's Comma app is too old to search local files. " <>
+          "Ask its owner to update Comma."
+
+      String.contains?(text, "not permitted for a local_file_read") or
+          String.contains?(text, "not permitted for a local-file-read") ->
+        "find_files_unavailable: local file search was refused by this computer (either device Access is Off, " <>
+          "or Comma is too old to allow find_files in Read mode). Ask its owner to set Access to Read or Full and update Comma; Full access is not required for file search."
+
+      true ->
+        "find_files_unavailable: #{text}"
+    end
+  end
+
   # ---- env.android ----
 
   # A computer's own phone (the `device` mode, systems/station/docs/android-screen.md) is
@@ -976,11 +1229,13 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def android(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = String.trim(arg(args, "environment"))
     action = String.trim(arg(args, "action"))
     if environment == "", do: raise("android requires a remote environment")
     if action == "", do: raise("'action' is required")
     target = environment_target!(args, environment)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
 
     payload =
       args
@@ -1024,11 +1279,13 @@ defmodule SalixAgent.Tools.Peers do
 
   @doc false
   def screen(args, ctx) do
+    VoiceDevicePolicy.authorize!(ctx)
     environment = String.trim(arg(args, "environment"))
     action = String.trim(arg(args, "action"))
     if environment == "", do: raise("screen requires a remote environment")
     if action == "", do: raise("'action' is required")
     target = environment_target!(args, environment)
+    VoiceDevicePolicy.authorize!(ctx, device_ids: [target.device_id])
 
     payload =
       args
@@ -1271,42 +1528,45 @@ defmodule SalixAgent.Tools.Peers do
     env.computer_use (background mode)
 
     Background mode drives one app window through its accessibility tree.
-    On macOS, target app windows run on an isolated virtual desktop so the
-    user keeps their primary screen, pointer, and keyboard free.
-    - get_app_state names one app and returns a snapshot_id, the window's
-      accessibility tree, and its initial screenshot. Actions address elements
-      by snapshot_id + element_index (or batch up to 20 steps via action="actions"),
-      and each returns a fresh snapshot_id plus compact <app_state_diff>
-      (screenshots on element actions are opt-in via args.screenshot=true,
-      auto-captured for coordinate actions or sparse/canvas trees).
+    On macOS, a chat's session may run target windows on an isolated virtual
+    desktop (the Notch preference); phone and Quick CUA calls act on the
+    physical screen.
+    - get_app_state names one app, automatically starts a background session if
+      none is active, and returns the authoritative help (on auto-start), a
+      snapshot_id, the window's accessibility tree, and its initial screenshot.
+      Actions address elements by snapshot_id + element_index (or batch up to
+      20 steps via action="actions"), and each returns a fresh snapshot_id plus
+      compact <app_state_diff> (screenshots on element actions are opt-in via
+      args.screenshot=true, auto-captured for coordinate actions or sparse/canvas
+      trees).
 
     Workflow
-    1. Use device.list to discover devices, then device.get to select an environment
-       with capabilities.computer_use_tool=true. Reuse known device_id/environment ids.
-    2. Call env.computer_use(device_id=..., environment=..., action="permissions-status")
-       before starting. If any required permission is missing, call
-       env.computer_use(device_id=..., environment=..., action="open-permission-flow")
-       and wait for the user to grant it. These actions do not start a session.
-    3. Optional: call action="list-apps" to see already-running app names and bundle ids.
+    1. With a known device_id, omit environment to use the device's one environment
+       with capabilities.computer_use_tool=true; reuse a known environment id. Use
+       device.list / device.get only for an unknown device or one with several.
+    2. Call env.computer_use(device_id=..., environment=..., action="get_app_state",
+       args={app: "<name or bundle id>"}) directly. When no session is active, it
+       auto-starts background mode and returns authoritative help alongside the
+       snapshot_id, accessibility tree, and screenshot; follow that help verbatim.
+       Call action="start" explicitly only if you need to pre-launch multiple apps
+       (args.apps) or set a custom args.title (args.virtual_desktop only in a chat).
        Do NOT activate or bring target apps to the foreground via env.exec (never run
        `open -a` or AppleScript `activate`, which pulls windows onto the user's screen).
-       On macOS, passing the app name or bundle id in start's args.apps or get_app_state
-       launches installed apps silently in the background onto the virtual desktop.
        Only if a manual shell launch is unavoidable on macOS, use `open -g -a <App>`
        (always with `-g`).
-    4. env.computer_use(device_id=..., environment=..., action="start",
-       args={mode: "background", apps?: [string], title?: string}).
-       Response includes {mode, help, message}; "help" is the authoritative
-       (action, args) reference and rules, and your subsequent calls follow it verbatim.
-    5. For each step: env.computer_use(device_id=..., environment=..., action=<name>,
+    3. For each step: env.computer_use(device_id=..., environment=..., action=<name>,
        thinking="<short immediate next step>", args={...}). Pass thinking in the
        same tool call as the action so connector UIs can show progress before
        running it. Screenshots return as temporary device images for model input.
-    6. env.computer_use(device_id=..., environment=..., action="end") when done to tear
-       the session down and restore windows from the virtual desktop.
+    4. Only if an action fails due to missing macOS permissions, call
+       action="permissions-status" or action="open-permission-flow" and wait for
+       the user to grant access.
+    5. env.computer_use(device_id=..., environment=..., action="end") when done to tear
+       the session down (and restore windows from the virtual desktop if it used one).
 
     The tool schema on this surface is intentionally free-form: don't try to
-    infer arg shapes from this overview. Use the help returned from start.
+    infer arg shapes from this overview. Use the help returned from get_app_state
+    or start.
     """)
   end
 
@@ -1387,7 +1647,20 @@ defmodule SalixAgent.Tools.Peers do
         ids =
           for %{"environment_id" => id} when is_binary(id) <- device["environments"] || [], do: id
 
+        status = trimmed(device["status"])
+        label = trimmed(device["name"] || device["alias"])
+        label_suffix = if(label, do: " (#{label})", else: "")
+
         cond do
+          ids != [] and environment != "" and environment not in ids ->
+            raise ~s|tool "#{tool}": device #{device_id} has no environment "#{environment}"; its environments: #{Enum.join(ids, ", ")}|
+
+          status != nil and status != "connected" and ids == [] ->
+            raise ~s|tool "#{tool}": device #{device_id}#{label_suffix} is not connected (status: #{status}) and has no available environments; check its connection or setup before retrying|
+
+          status != nil and status != "connected" ->
+            raise ~s|tool "#{tool}": device #{device_id}#{label_suffix} is not connected (status: #{status}); check its connection or wake it before retrying|
+
           environment in ids ->
             unavailable!(tool)
 

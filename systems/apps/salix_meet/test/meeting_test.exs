@@ -45,13 +45,6 @@ defmodule SalixMeet.MeetingTest do
     defdelegate list(prefix, opts), to: Fake
   end
 
-  defmodule ExpiredActivation do
-    @behaviour SalixMeet.Ports.Activation
-
-    @impl true
-    def handoff(_state, _summary), do: {:error, :meeting_activation_capability_expired}
-  end
-
   defmodule HeartbeatCrashProbe do
     use Agent
 

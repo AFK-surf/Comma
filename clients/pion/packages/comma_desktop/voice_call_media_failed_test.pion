@@ -1,0 +1,128 @@
+// Regression tests for Track 5 PR-S2:
+// - Stale MediaFailed from call A never kills call B, while call B's own MediaFailed (with a new audio gen) ends B.
+// - Cross-workspace call delivery SSOT: call in ws-1 + UI switched to ws-2 + late LocalDeviceUpdated(ws-1) still presents local call.file card.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "ui"
+
+test "voice call host: stale MediaFailed from call A never kills call B, while call B own MediaFailed with newer audio gen ends B" {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 19L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  let vh = VoiceCallHost::new(b)
+  host.seed_credential("tok-q", "s-1", "u-1", "lin@example.com")
+  host.start()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+  host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1")))
+  let _ = host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, "{\"key_id\":\"k2\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}")
+  let cid = host.voice_opens[0].0
+  host.voice_open(cid)
+  host.voice_msg(cid, "{\"type\":\"session.started\",\"call_id\":\"a\",\"resume_token\":\"rt_2\"}")
+  let first = host.core.voice_call().call_gen
+  let audio_a = vh.core.active_gen.fetch_add(1) + 1
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    st.latest_call_gen = first
+    st.active = Some(ActiveVoiceSession::{gen: audio_a, call_gen: first, stop_flag: AtomicInt::new(0), muted: AtomicInt::new(0), out_q: ui::EventQueue::new(), mic_sw: ui::EventQueue::new()})
+  })
+  // Queue MediaFailed for call A before audio stop reaches host.
+  vh.core.events.emit(VoiceHostEv::MediaFailed(audio_a, first, "mic_unavailable"))
+  host.advance(20L)
+  host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::StartCua("ws-1", Some("dev-1"))))
+  debug_assert(host.core.voice_call().text_only, "QCC")
+  host.advance(20L)
+  host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1")))
+  let second = host.core.voice_call().call_gen
+  debug_assert(second > first && host.core.voice_call().phase == comma_core::VoiceCallPhase::Calling, "second phone")
+  vh.poll()
+  debug_assert(host.core.voice_call().call_gen == second && host.core.voice_call().phase == comma_core::VoiceCallPhase::Calling, "call B survives stale call A MediaFailed")
+  debug_assert(host.core.voice_call().last_end is None, "no stale last_end on call B")
+
+  // Call B starts with its own newer audio generation; its MediaFailed ends call B cleanly.
+  let audio_b = vh.core.active_gen.fetch_add(1) + 1
+  debug_assert(audio_b > audio_a, "distinct newer audio generation for call B")
+  vh.core.state.with_lock(fn(st : VoiceAudioState) -> Unit {
+    st.latest_call_gen = second
+    st.active = Some(ActiveVoiceSession::{gen: audio_b, call_gen: second, stop_flag: AtomicInt::new(0), muted: AtomicInt::new(0), out_q: ui::EventQueue::new(), mic_sw: ui::EventQueue::new()})
+  })
+  vh.core.events.emit(VoiceHostEv::MediaFailed(audio_b, second, "mic_denied"))
+  vh.poll()
+  debug_assert(host.core.voice_call().phase == comma_core::VoiceCallPhase::Idle, "call B ended by its own MediaFailed")
+  debug_assert(match host.core.voice_call().last_end { Some(e) => e.reason == "mic_denied"; None => false }, "call B end reason is mic_denied")
+  comma_net::register_voice_audio(None)
+}
+
+test "call delivery: ws-1 call + UI switched to ws-2 + late ws-1 LocalDeviceUpdated still presents local call.file card" {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "macos", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 29L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  host.seed_credential("tok-cd", "s-1", "u-1", "lin@example.com")
+  host.start()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal A\",\"kind\":\"standard\",\"group_id\":\"g-1\"},{\"id\":\"ws-2\",\"name\":\"Personal B\",\"kind\":\"standard\",\"group_id\":\"g-2\"}]}")
+  b.set_local_device_resolving(true)
+  host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::StartLocal("ws-1", b.voice_call_local_device("ws-1"))))
+  // Switch UI to ws-2 and resolve ws-2's device in UI; then ws-1's LocalDeviceUpdated arrives for the active call.
+  host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  b.set_local_device_in("ws-2", "dev-2", true)
+  b.sync_voice_call_local_device("ws-1", Some("dev-1"))
+  debug_assert(b.quick_cua_device("ws-1") is None && b.quick_cua_device("ws-2") == Some("dev-2"), "UI stays bound to ws-2")
+  debug_assert(host.core.voice_call_local_device() == Some("dev-1"), "core SSOT holds ws-1 device for active call")
+  let _ = host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, "{\"key_id\":\"k3\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}")
+  let cid = host.voice_opens[0].0
+  debug_assert(host.voice_opens[0].3.contains("\"local_device_id\":\"dev-1\""), "session.start reported dev-1")
+  host.voice_open(cid)
+  host.voice_msg(cid, "{\"type\":\"session.started\",\"call_id\":\"vc_cross\",\"resume_token\":\"rt_3\"}")
+  host.voice_msg(cid, "{\"type\":\"call.file\",\"id\":\"vf_a\",\"device_id\":\"dev-1\",\"path\":\"~/Desktop/report.pdf\",\"label\":\"Report\"}")
+
+  let presenter = FileCardPresenter::new(None, supported=true, sans_io=true)
+  let cd = CallDeliveryPresenter::new(
+    presenter,
+    "/tmp/cd-cross",
+    home_dir=fn() { "/Users/lin" },
+    realpath_fn=fn(p : String) { Some(p) },
+    stat_fn=fn(_p : String) { Some(HotFileStat::{ size_bytes: 64L, mtime_ms: 1000L, inode_key: "" }) },
+  )
+  // Pass bridge.voice_call_local_device(ws) just like shell.pion:785 (which returns None for ws-1 because UI is on ws-2).
+  cd.poll(host.core, fn() { false }, local_device=fn(ws) { b.voice_call_local_device(ws) })
+  debug_assert(presenter.active_card_id() == Some("local:vc_cross:vf_a"), "local card presented via core SSOT despite UI on ws-2")
+  cd.dispose()
+}

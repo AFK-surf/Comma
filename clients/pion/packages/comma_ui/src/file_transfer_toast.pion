@@ -105,7 +105,7 @@ pub fn file_transfer_look(card : view::View, said : () -> TransferSaid, actions 
           "progress" => {
             let spin = icon_node(g, comma_icons::outlined_loading_circle, comma_tokens::space_2xl, fn() { colors().toast_icon_primary })
             // (`animate-spin`: a whole turn a second, linear; still where motion is reduced)
-            let _ = spin.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * spin.cycle(1000.0) } }))
+            ui::cycle_spin(spin, 1000.0)
           }
           _ => { let _ = icon_node(g, comma_icons::icon_named("AirDropIcon").unwrap_or(comma_icons::outlined_airdrop), comma_tokens::space_2xl, fn() { colors().toast_icon_primary }) }
         }

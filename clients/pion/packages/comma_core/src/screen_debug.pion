@@ -1,0 +1,85 @@
+// What debugs an app on a device beside its picture, over the mesh (`clients/packages/core/src/screen-debug.ts`; the
+// station's side: `/screens/<id>/debug/<action>`): a two-way stream with the device's station (station_duplex.pion),
+// its station read from the device and no list asked first, at `/screens/<screen>/debug/<action>?instance=…`. Only a
+// device of the computer (`android:…`, `simulator:…`), only the station's actions with only what each takes, and always
+// for the instance the view showed; the station does each only for a client with a view of that device in Control now.
+// Its body goes as soon as the stream is sent, not at the station's answer (the station reads all of an app before it
+// answers), and a stream any of whose body went is never sent again. The host writes a file to install as the body,
+// finishes its writing side (with nothing, for the others), and reads the answer within its own bound.
+//
+// Bounds: one device read and one stream per action pressed; nothing polled.
+
+///|
+/// A screenshot at most, as the station's own bound (`MAX_PICTURE`).
+pub let MAX_SCREEN_PICTURE : Int = 32 * 1024 * 1024
+
+///|
+/// The most that goes up to be installed (`MAX_SCREEN_APP_BYTES`).
+pub let MAX_SCREEN_APP_BYTES : Int64 = 1073741824L
+
+///|
+/// The most of a station's answer to an action read: its JSON (`collect(body, 1 << 16)`).
+pub let MAX_SCREEN_ANSWER : Int = 65536
+
+///|
+/// The actions a station may list for a device (`SCREEN_DEBUG_ACTIONS`).
+pub let SCREEN_DEBUG_ACTIONS : Array[String] = ["restart", "screenshot", "record", "install", "appearance"]
+
+///|
+/// How long an action waits for the station's answer to begin: an app sent up and installed, or a recording stopped
+/// and made whole, can take minutes; the others are quick.
+pub let SCREEN_DEBUG_LONG_MS : Int = 900000
+
+///|
+/// How much of a recording is read ahead of what its host wrote (`record-stop`, paced): the rest waits on the mesh.
+pub let SCREEN_DEBUG_WINDOW : Int = 4194304
+
+///|
+/// The path of debug `action` on device `screen` with `query` (`URLSearchParams({instance, ...query})`), or why it is
+/// not asked: a screen that is no device of the computer's (`isDevice`), an action no station takes, no `instance`
+/// first, or a query the action does not take (`appearance`'s `value` light or dark, `record`'s optional `panel` inner
+/// or cover, `install`'s `name`; nothing more, nothing twice).
+pub fn screen_debug_path(screen : String, action : String, query : Array[(String, String)]) -> Result[String, String] {
+  if !screen_is_device(screen) {
+    return Err("screen is required")
+  }
+  let takes : Array[String] = match action {
+    "state" | "restart" | "record-stop" | "screenshot" => []
+    "appearance" => ["value"]
+    "record" => ["panel"]
+    "install" => ["name"]
+    _ => return Err("action is required")
+  }
+  if query.length() == 0 || query[0].0 != "instance" || query[0].1 == "" {
+    return Err("instance is required")
+  }
+  let rest = query.length() - 1
+  let ok = match action {
+    "appearance" => rest == 1 && query[1].0 == "value" && (query[1].1 == "light" || query[1].1 == "dark")
+    "record" => rest == 0 || (rest == 1 && query[1].0 == "panel" && (query[1].1 == "inner" || query[1].1 == "cover"))
+    "install" => rest == 1 && query[1].0 == "name" && query[1].1 != ""
+    _ => rest == 0
+  }
+  if !ok || takes.length() < rest {
+    return Err(action + " takes no such query")
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("/screens/" + comma_protocol::enc(screen) + "/debug/" + action)
+  for i, q in query {
+    sb.write_string((if i == 0 { "?" } else { "&" }) + comma_protocol::enc(q.0) + "=" + comma_protocol::enc(q.1))
+  }
+  Ok(sb.to_string())
+}
+
+fn Core::open_screen_debug(self : Core, key : String, ws : String, device : String, screen : String, action : String, query : Array[(String, String)]) -> Unit {
+  let (path, bad) = match screen_debug_path(screen, action, query) {
+    Ok(p) => (p, "")
+    Err(why) => ("", why)
+  }
+  let long = action == "install" || action == "record-stop"
+  self.open_screen_duplex(key, ws, device, screen, path, [], false, bad, timeout_ms=if long { SCREEN_DEBUG_LONG_MS } else { comma_protocol::STATION_TIMEOUT_MS })
+  match self.stations.duplexes.get(key) {
+    Some(d) => d.paced = action == "record-stop"
+    None => ()
+  }
+}

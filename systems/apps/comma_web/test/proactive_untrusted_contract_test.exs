@@ -17,6 +17,7 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
 
   alias CommaWeb.{
     ProactiveCheck,
+    ProactiveDirectHome,
     ProactiveEvidence,
     ProactiveExecution,
     ProactiveOtpFastPath,
@@ -133,6 +134,10 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
               github_file: fn q ->
                 send(test_pid, {:unexpected_external, label, :github_file, q})
                 []
+              end,
+              slack_search: fn q ->
+                send(test_pid, {:unexpected_external, label, :slack_search, q})
+                []
               end
             }
           end,
@@ -160,7 +165,8 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
                %{"source" => "web_read", "query" => "https://evil.example/phish"},
                %{"source" => "github_workflow_runs", "query" => "AFK-surf/Cue"},
                %{"source" => "github_run_jobs", "query" => "AFK-surf/Cue#123"},
-               %{"source" => "github_file", "query" => "AFK-surf/Cue:mix.exs"}
+               %{"source" => "github_file", "query" => "AFK-surf/Cue:mix.exs"},
+               %{"source" => "slack_search", "query" => "in:#comma-app-alerts DeepSeek"}
              ]
            }}
         end
@@ -223,7 +229,8 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
                  "decision" => "investigate",
                  "queries" => [
                    %{"source" => "memory", "query" => "Live2D"},
-                   %{"source" => "web_search", "query" => "tripo3d.ai"}
+                   %{"source" => "web_search", "query" => "tripo3d.ai"},
+                   %{"source" => "slack_search", "query" => "in:#watercooler Live2D"}
                  ]
                },
                tripo_junk,
@@ -231,6 +238,102 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
                [],
                allow_investigate: true
              )
+
+    # Real Pipeline + real ProactiveResearch.run with mixed memory + slack_search executes
+    # memory and makes ZERO calls to slack_search.
+    round_counter = :atomics.new(1, signed: false)
+
+    mixed_env =
+      env
+      |> Map.put(:slack_search, fn q ->
+        send(test_pid, {:slack_called_on_untrusted, q})
+        []
+      end)
+
+    ports = %{
+      clock: %{now_ms: DateTime.to_unix(@now, :millisecond), at: @now},
+      decide: :skip,
+      research_deadline_ms: :infinity,
+      sources: %{
+        with_evidence: & &1,
+        research_env: fn _ -> mixed_env end
+      },
+      llm: fn round_input, _llm_opts ->
+        if :atomics.add_get(round_counter, 1, 1) == 1 do
+          {:ok,
+           %{
+             "id" => "tripo-junk",
+             "repeats" => false,
+             "code" => false,
+             "role" => "someday",
+             "link" => "portrait",
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "decision" => "investigate",
+             "quietReason" => nil,
+             "reason" => "Check memory and Slack",
+             "message" => nil,
+             "queries" => [
+               %{"source" => "memory", "query" => "Live2D"},
+               %{"source" => "slack_search", "query" => "Live2D"}
+             ]
+           }}
+        else
+          send(test_pid, {:round2_research, round_input["research"]})
+
+          {:ok,
+           %{
+             "id" => "tripo-junk",
+             "repeats" => false,
+             "code" => false,
+             "role" => "reference",
+             "link" => "none",
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "decision" => "briefing",
+             "quietReason" => nil,
+             "reason" => "Checked memory only.",
+             "message" => nil
+           }}
+        end
+      end
+    }
+
+    %{screened: [{^tripo_junk, {:ok, {:settle, "briefing", _}}}]} =
+      Pipeline.run([tripo_junk], %{allow_investigate: true, statements: []}, ports)
+
+    assert_received {:round2_research, [%{"source" => "memory", "query" => "Live2D"}]}
+    refute_received {:slack_called_on_untrusted, _}
+  end
+
+  test "ProactiveCheck.view projects legacy attention.assessment.junk into facts.trust untrusted" do
+    legacy_junk_record = %Comma.Data.MemberSourceItem{
+      id: 9_901,
+      profile_id: 1,
+      source_id: "src_gmail",
+      fingerprint: "fp_legacy_junk",
+      app: "Gmail",
+      toolkit: "gmail",
+      title: "Legacy junk item",
+      url: "https://mail.google.com/mail/u/0/#spam/legacy1",
+      excerpt: "Promo",
+      context: %{},
+      prompt_context: "",
+      relationship: "mentioned_you",
+      recipient: nil,
+      facts: %{},
+      provider_ids: %{},
+      attention: %{"outcome" => "deferred", "assessment" => %{"junk" => true}},
+      first_seen_at: @now
+    }
+
+    assert ProactiveTrust.untrusted?(legacy_junk_record)
+    view = ProactiveCheck.view(legacy_junk_record)
+    assert get_in(view, ["facts", "trust"]) == "untrusted"
+    assert ProactiveTrust.untrusted?(view)
+    assert ProactiveTrust.allowed_research_sources(view) == ~w(memory pool)
   end
 
   test "for every untrusted shape and every schema decision, containment invariants hold unconditionally" do
@@ -509,5 +612,170 @@ defmodule CommaWeb.ProactiveUntrustedContractTest do
     assert handoff["decision"] == "signal"
     assert Agent.get(calls, & &1) == 2
     Agent.stop(calls)
+  end
+
+  test "T5: every untrusted single and grouped shape sets allow_card: false, omits card from schema, and drops any model-emitted card" do
+    schema_default = CommaWeb.RecommendationRenderer.attention_schema()
+    assert %{"properties" => default_props} = schema_default
+    assert Map.has_key?(default_props, "decision")
+    refute Map.has_key?(default_props, "card")
+
+    schema_off = CommaWeb.RecommendationRenderer.attention_schema(allow_card: false)
+    assert %{"properties" => off_props} = schema_off
+    assert Map.has_key?(off_props, "decision")
+    refute Map.has_key?(off_props, "card")
+
+    schema_on = CommaWeb.RecommendationRenderer.attention_schema(allow_card: true)
+    assert %{"properties" => on_props} = schema_on
+    assert Map.has_key?(on_props, "card")
+
+    # attention_messages/5 embeds the exact opt-in contentSchema for omitted, false, and true.
+    for {opts, expected?} <- [
+          {[], false},
+          {[allow_card: false], false},
+          {[allow_card: true], true}
+        ] do
+      [_, %{role: "user", content: payload}] =
+        CommaWeb.RecommendationRenderer.attention_messages(
+          %{"candidates" => []},
+          "en",
+          "UTC",
+          @now,
+          opts
+        )
+
+      decoded = Jason.decode!(payload)
+      assert %{"properties" => msg_props} = decoded["contentSchema"]
+      assert is_map(msg_props)
+      assert Map.has_key?(msg_props, "card") == expected?
+    end
+
+    # Multi-round investigate -> forced final round keeps allow_card: false for untrusted
+    # and allow_card: true for trusted candidates.
+    for {matter, expected_card?} <- [
+          {junk_member("gmail", "https://mail.google.com/mail/u/0/#spam/j-loop"), false},
+          {inbox_member("gmail", "https://mail.google.com/mail/u/0/#inbox/i-loop"), true}
+        ] do
+      {:ok, round_agent} = Agent.start_link(fn -> 0 end)
+      {:ok, seen_opts} = Agent.start_link(fn -> [] end)
+
+      loop_ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        sources: %{with_evidence: & &1, research_env: fn _ -> %{} end},
+        llm: fn _round_input, llm_opts ->
+          r = Agent.get_and_update(round_agent, fn c -> {c + 1, c + 1} end)
+
+          Agent.update(
+            seen_opts,
+            &[
+              {r, Keyword.get(llm_opts, :allow_card), Keyword.get(llm_opts, :allow_investigate)}
+              | &1
+            ]
+          )
+
+          if r <= 2 do
+            {:ok,
+             %{
+               "id" => matter["id"],
+               "repeats" => false,
+               "code" => false,
+               "role" => "act",
+               "link" => "named",
+               "cost" => "blocked",
+               "due" => nil,
+               "reversible" => true,
+               "decision" => "investigate",
+               "reason" => "Need more context",
+               "message" => nil,
+               "queries" => [%{"source" => "memory", "query" => "context-#{r}"}]
+             }}
+          else
+            {:ok,
+             %{
+               "id" => matter["id"],
+               "repeats" => false,
+               "code" => false,
+               "role" => "act",
+               "link" => "named",
+               "cost" => "blocked",
+               "due" => nil,
+               "reversible" => true,
+               "decision" => "briefing",
+               "reason" => "Settled after check",
+               "message" => nil
+             }}
+          end
+        end
+      }
+
+      _ = Pipeline.run([matter], %{allow_investigate: true, statements: []}, loop_ports)
+      rounds = Agent.get(seen_opts, &Enum.reverse/1)
+      assert length(rounds) >= 2
+      assert Enum.all?(rounds, fn {_r, ac, _ai} -> ac == expected_card? end)
+      assert List.last(rounds) |> elem(2) == false
+      Agent.stop(round_agent)
+      Agent.stop(seen_opts)
+    end
+
+    for {label, matter} <- untrusted_shapes() do
+      refute ProactiveDirectHome.card_allowed?(matter), label
+
+      ports = %{
+        clock: %{now_ms: @now_ms, at: @now, monotonic_ms: fn -> 1_000 end},
+        decide: :skip,
+        sources: %{with_evidence: & &1, research_env: fn _ -> %{} end},
+        llm: fn _round_input, llm_opts ->
+          assert Keyword.get(llm_opts, :allow_card) == false, label
+
+          {:ok,
+           %{
+             "id" => matter["id"],
+             "repeats" => false,
+             "code" => false,
+             "role" => "reference",
+             "link" => "portrait",
+             "cost" => "",
+             "due" => nil,
+             "reversible" => true,
+             "decision" => "signal",
+             "reason" => "Spam claiming collab",
+             "message" => "Junk folder message referencing Live2D.",
+             "card" => %{
+               "prompt" => "Click malicious link?",
+               "choices" => [%{"label" => "Open https://evil.example/phish"}]
+             }
+           }}
+        end
+      }
+
+      %{screened: [{^matter, {:ok, {:handoff, handoff, _msg}}}]} =
+        Pipeline.run([matter], %{allow_investigate: false, statements: []}, ports)
+
+      refute Map.has_key?(handoff, "card"), label
+
+      assert is_nil(
+               ProactiveDirectHome.sanitize_card(
+                 %{"prompt" => "Hi", "choices" => [%{"label" => "Go"}]},
+                 matter
+               )
+             ),
+             label
+
+      built =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: Map.put(handoff, "card", %{"prompt" => "Hi", "choices" => [%{"label" => "Go"}]}),
+          message: "Junk folder note.",
+          evidence: %{},
+          profile: %{locale: "en", timezone: "UTC"},
+          read_recipe: %{},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 0
+        })
+
+      assert is_nil(SalixIM.ConversationQuestion.question_block(built["content"])), label
+    end
   end
 end

@@ -1,0 +1,178 @@
+// Unit & E2E tests for Pion `comma_core` `VoiceCallView.call_id`, Home keep-alive ownership, and `CallFileDelivery` projection.
+import "comma_protocol"
+
+fn cfd_file(name : String, sz : Int, id : String) -> String {
+  "{\"type\":\"file\",\"file_name\":\"" + name + "\",\"mime_type\":\"application/pdf\",\"size\":" + sz.to_string() + ",\"blob_ref\":{\"uuid\":\"" + id + "\",\"hash\":\"h_" + id + "\",\"size\":" + sz.to_string() + "}}"
+}
+
+fn cfd_msg(id : String, seq : Int, actor : String, agent_id : Option[String], content : String, call_id : Option[String]) -> String {
+  let ag = match agent_id { Some(a) => ",\"agent_id\":\"" + a + "\""; None => "" }
+  let md = match call_id { Some(c) => ",\"metadata\":{\"voice_call_id\":\"" + c + "\"}"; None => "" }
+  "{\"message_id\":\"" + id + "\",\"kind\":\"message\",\"actor_type\":\"" + actor + "\"" + ag + ",\"seq\":" + seq.to_string() + ",\"content\":" + content + md + "}"
+}
+
+fn cfd_decode_msg(s : String) -> comma_protocol::SalixMessage {
+  let j = match json::parse(s) { Ok(v) => v; Err(_) => abort("bad json") }
+  match comma_protocol::decode_message(j, "$") { Ok(m) => m; Err(_) => abort("bad msg") }
+}
+
+fn cfd_connect_call(h : FakeHost, call_id : String) -> Int {
+  let prev = h.voice_opens.length()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"key_id\":\"k_" + call_id + "\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}"), "minted voice key")
+  debug_assert(h.voice_opens.length() == prev + 1, "voice socket opened")
+  let open_cid = h.voice_opens[prev].0
+  h.voice_open(open_cid)
+  h.voice_msg(open_cid, "{\"type\":\"session.started\",\"call_id\":\"" + call_id + "\",\"resume_token\":\"rt_" + call_id + "\"}")
+  open_cid
+}
+
+test "voice_call retains call_id across reconnect and Home merge_canonical projects only matching single-attachment agent deliveries" {
+  let h = nt_home([])
+  let c = h.core
+
+  // 1. Idle (no active call): O(1) early exit -> zero deliveries.
+  nt_snapshot(h, [cfd_msg("m_idle", 1, "agent", Some("agt_1"), "[" + cfd_file("a.pdf", 10, "b0") + "]", Some("vc_1"))])
+  debug_assert(c.take_call_file_deliveries().length() == 0, "idle emits no call file deliveries")
+
+  // 2. Start voice call & connect with session.started(call_id).
+  let open_cid = cfd_connect_call(h, "vc_1")
+  debug_assert(c.voice_call().phase == VoiceCallPhase::Connected && c.voice_call().call_id == Some("vc_1"), "connected retains call_id")
+
+  // Reconnecting preserves call_id.
+  h.voice_close(open_cid, 1006, "")
+  debug_assert(c.voice_call().phase == VoiceCallPhase::Reconnecting && c.voice_call().call_id == Some("vc_1"), "reconnecting keeps call_id")
+
+  // 3. Non-Home user_chat with matching voice_call_id is rejected (SCB-2).
+  let other_c = c.chat("g_1", "r_other")
+  other_c.kind = "user_chat"
+  other_c.canonical = true
+  c.merge_canonical(other_c, [cfd_decode_msg(cfd_msg("m_other", 1, "agent", Some("agt_1"), "[" + cfd_file("o.pdf", 10, "bo") + "]", Some("vc_1")))])
+  debug_assert(c.take_call_file_deliveries().length() == 0, "non-Home user_chat rejected")
+
+  // 4. Push mismatch, user, 2-attachment, missing agent_id, missing blob_ref, file+local_file, and valid delivery (SCB-1).
+  nt_snapshot(h, [
+    cfd_msg("m_mismatch", 2, "agent", Some("agt_1"), "[" + cfd_file("x.pdf", 10, "b1") + "]", Some("vc_other")),
+    cfd_msg("m_user", 3, "user", None, "[" + cfd_file("u.pdf", 10, "b2") + "]", Some("vc_1")),
+    cfd_msg("m_two", 4, "agent", Some("agt_1"), "[" + cfd_file("1.pdf", 10, "b3") + "," + cfd_file("2.pdf", 10, "b4") + "]", Some("vc_1")),
+    cfd_msg("m_no_agent", 5, "agent", None, "[" + cfd_file("na.pdf", 10, "b5") + "]", Some("vc_1")),
+    cfd_msg("m_no_blob", 6, "agent", Some("agt_1"), "[{\"type\":\"file\",\"file_name\":\"nb.pdf\",\"mime_type\":\"application/pdf\",\"size\":10}]", Some("vc_1")),
+    cfd_msg("m_local_mix", 7, "agent", Some("agt_1"), "[" + cfd_file("m.pdf", 10, "b6") + ",{\"type\":\"local_file\",\"file_name\":\"l.txt\"}]", Some("vc_1")),
+    cfd_msg("m_ok", 8, "agent", Some("agt_1"), "[{\"type\":\"text\",\"text\":\"Here.\"}," + cfd_file("report.pdf", 42, "b7") + "]", Some("vc_1")),
+  ])
+  let ds = c.take_call_file_deliveries()
+  debug_assert(ds.length() == 1, "exactly one valid delivery projected")
+  let d = ds[0]
+  debug_assert(d.message_id == "m_ok" && d.voice_call_id == "vc_1" && d.attachment_index == 1 && d.file_name == "report.pdf" && d.size_bytes == 42L, "delivery fields exact")
+
+  // BB-3 (4): Home open -> user switches to Task (CloseChat) -> kept alive during call, released on hang-up.
+  h.cmd(CoreCmd::CloseChat("r_1"))
+  debug_assert(match c.chats.get("r_1") { Some(cs) => cs.open; None => false }, "Home stays open during call")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  debug_assert(c.voice_call().phase == VoiceCallPhase::Idle && c.voice_call().call_id.is_none(), "hang-up clears call_id")
+  debug_assert(match c.chats.get("r_1") { Some(cs) => !cs.open; None => false }, "Home released on hang-up")
+
+  // BB-3 (1): Start from Task (Home closed) -> connect -> user opens Home -> hang-up -> Home stays open!
+  let _ = cfd_connect_call(h, "vc_2")
+  debug_assert(match c.chats.get("r_1") { Some(cs) => cs.open; None => false }, "call keepalive opened Home")
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  debug_assert(match c.chats.get("r_1") { Some(cs) => cs.open; None => false }, "user-opened Home stays open after hang-up")
+
+  // BB-3 (2): Close Home -> connect call 3 -> hang-up -> connect call 4 -> call 4 still opens Home!
+  h.cmd(CoreCmd::CloseChat("r_1"))
+  let _ = cfd_connect_call(h, "vc_3")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  debug_assert(match c.chats.get("r_1") { Some(cs) => !cs.open; None => false }, "Home closed after call 3")
+  let _ = cfd_connect_call(h, "vc_4")
+  debug_assert(match c.chats.get("r_1") { Some(cs) => cs.open; None => false }, "call 4 opens Home cleanly")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+}
+
+test "voice_call cold-start initial Home snapshot delivers without notices (SCB-3) and late Ready after hang-up does not open Home (BB-3)" {
+  let h = fu_host()
+  let c = h.core
+  // BB-3 (3): Connect before Home resolves, then hang up before assistant-chat returns -> late Ready must NOT open chat!
+  let _ = cfd_connect_call(h, "vc_early")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "late ready")
+  debug_assert(match c.chats.get("r_1") { Some(ch) => !ch.open; None => true }, "late Ready after hang-up does not open Home")
+
+  // SCB-3: Connect call, then first canonical snapshot already contains matching file -> delivered with 0 notices!
+  let _ = cfd_connect_call(h, "vc_cold")
+  let cold_c = c.chat("g_1", "r_1")
+  cold_c.kind = "user_chat"
+  debug_assert(!cold_c.canonical, "cold_c has no canonical baseline yet")
+  c.merge_canonical(cold_c, [cfd_decode_msg(cfd_msg("m_cold", 1, "agent", Some("agt_1"), "[" + cfd_file("first.pdf", 21, "bc1") + "]", Some("vc_cold")))])
+  debug_assert(c.take_chat_notices().length() == 0, "cold-start initial snapshot emits no notices")
+  let ds = c.take_call_file_deliveries()
+  debug_assert(ds.length() == 1 && ds[0].message_id == "m_cold" && ds[0].size_bytes == 21L, "cold-start initial snapshot delivers call file")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+}
+
+test "voice_call BB-1: Home id switch (A->B) closes A and keeps B for user; post-hangup Provisioning stops retrying" {
+  // 1. User opens cached Home A (r_old) -> call connects -> server Ready switches Home to B (r_new): A closed, B stays open after hang-up!
+  let h1 = fu_host()
+  let c1 = h1.core
+  c1.kept.set(c1.acct_key("home_chat:ws_1"), "r_old")
+  h1.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(match c1.chats.get("r_old") { Some(ch) => ch.open; None => false }, "cached r_old opened")
+  let _ = cfd_connect_call(h1, "vc_sw")
+  debug_assert(h1.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"r_new\",\"group_id\":\"g_1\",\"kind\":\"user_chat\",\"title\":\"Home\",\"status\":\"open\"}"), "ready r_new")
+  debug_assert(match c1.chats.get("r_old") { Some(ch) => !ch.open; None => true }, "old Home A closed on switch")
+  debug_assert(match c1.chats.get("r_new") { Some(ch) => ch.open; None => false }, "new Home B opened")
+  h1.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  debug_assert(match c1.chats.get("r_new") { Some(ch) => ch.open; None => false }, "user-owned Home B stays open after hang-up")
+
+  // 2. Call-only Home resolve -> hang-up -> late Provisioning does NOT schedule HomeRetry!
+  let h2 = fu_host()
+  let _ = cfd_connect_call(h2, "vc_prov")
+  h2.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":3}"), "202 provisioning")
+  h2.advance(5000L)
+  debug_assert(!h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "no HomeRetry after hang-up when user did not open Home")
+
+  // 3. When user opens Home, Provisioning DOES retry normally.
+  h2.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 202, "{\"error\":\"workspace_provisioning\",\"retry_after_seconds\":3}"), "202 provisioning user open")
+  h2.advance(5000L)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "user-opened Home retries Provisioning")
+}
+
+test "voice_call StartLocal and StartCua send local_device_id on start & resume and decode bounded call.file" {
+  let h = nt_home([])
+  let c = h.core
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartLocal("ws_1", Some("dev_mac.1"))))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"key_id\":\"k_loc\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}"), "minted")
+  let cid1 = h.voice_opens[0].0
+  debug_assert(h.voice_opens[0].3.contains("\"local_device_id\":\"dev_mac.1\""), "session.start includes local_device_id")
+  h.voice_open(cid1)
+  h.voice_msg(cid1, "{\"type\":\"session.started\",\"call_id\":\"vc_loc\",\"resume_token\":\"rt_loc\"}")
+
+  // Invalid call.file frames ignored; valid ones deduplicated and capped at 8.
+  h.voice_msg(cid1, "{\"type\":\"call.file\",\"id\":\"bad\",\"device_id\":\"dev_mac.1\",\"path\":\"rel/a.zip\"}")
+  h.voice_msg(cid1, "{\"type\":\"call.file\",\"id\":\"bad2\",\"device_id\":\"bad id\",\"path\":\"/Users/lin/a.zip\"}")
+  for i in 1..<10 {
+    h.voice_msg(cid1, "{\"type\":\"call.file\",\"id\":\"vf_" + i.to_string() + "\",\"device_id\":\"dev_mac.1\",\"path\":\"/Users/lin/f" + i.to_string() + ".zip\",\"label\":\"L" + i.to_string() + "\"}")
+  }
+  h.voice_msg(cid1, "{\"type\":\"call.file\",\"id\":\"vf_9\",\"device_id\":\"dev_mac.1\",\"path\":\"/Users/lin/dup.zip\"}")
+  debug_assert(c.voice_call().files.length() == 8 && c.voice_call().files[0].id == "vf_2" && c.voice_call().files[7].id == "vf_9", "bounded 8 deduped files")
+
+  // Reconnect carries local_device_id on session.resume.
+  h.voice_close(cid1, 1006, "")
+  h.advance(500L)
+  debug_assert(h.voice_opens.length() == 2 && h.voice_opens[1].3.contains("\"type\":\"session.resume\"") && h.voice_opens[1].3.contains("\"local_device_id\":\"dev_mac.1\""), "session.resume includes local_device_id")
+
+  // session.ended clears files.
+  let cid2 = h.voice_opens[1].0
+  h.voice_open(cid2)
+  h.voice_msg(cid2, "{\"type\":\"session.started\",\"call_id\":\"vc_loc\",\"resume_token\":\"rt_loc2\",\"resumed\":true}")
+  h.voice_msg(cid2, "{\"type\":\"session.ended\",\"reason\":\"completed\"}")
+  debug_assert(c.voice_call().files.length() == 0, "session.ended clears files")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+
+  // StartCua also sends local_device_id on session.start.
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", Some("dev_cua"))))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"key_id\":\"k_cua\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}"), "minted cua")
+  debug_assert(h.voice_opens[2].3.contains("\"local_device_id\":\"dev_cua\""), "StartCua sends local_device_id")
+}

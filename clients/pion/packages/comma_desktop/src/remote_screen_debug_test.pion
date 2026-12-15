@@ -1,0 +1,471 @@
+// A device's debug actions over a way scripted here (remote_screen_debug.pion): what the station lists read as the
+// app's, each action asked for the instance the view showed with its answer read within its bound and as the station
+// says it, a file to install read from the disk a part at a time and sent as the body, a recording written into
+// Downloads as it comes and named once whole (gone when it fails), what is under way given up with the view, and an
+// agent's lease and a phone said to the app; none for a computer's own screen.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_mesh"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+let RD_LISTED : String = "{\"id\":\"simulator:A1\",\"instance\":\"i-1\",\"name\":\"iPhone 17\",\"capabilities\":{\"poses\":[\"open\"],\"debug\":{\"actions\":[\"restart\",\"bogus\",\"restart\",\"install\"],\"install\":[\".app\",\".ipa\"]}}}"
+
+fn rd_listed() -> json::Json {
+  match json::parse(RD_LISTED) {
+    Ok(v) => v
+    Err(_) => abort("listed")
+  }
+}
+
+fn rd_err(r : Result[comma_app::ScreenDebugAnswer, String]) -> String {
+  match r {
+    Err(e) => e
+    Ok(_) => ""
+  }
+}
+
+fn rd_dir(w : World) -> String {
+  let dir = "/tmp/comma-rsd-" + os_random_hex(8)
+  let _ = fs_mkdir_p(w, dir)
+  dir
+}
+
+// The disk's thread run inline over `dir` as Downloads.
+fn rd_files(w : World, dir : String) -> ScreenFiles {
+  let saving = ScreenSaving::new()
+  ScreenFiles::new(ui::Worker::inline(fn(cmd : ScreenFileCmd, emit : (ScreenFileEv) -> Unit) { screen_file_step(w, saving, cmd, emit, dir=fn() { dir }) }))
+}
+
+fn rd_debug(port : comma_app::ScreenPort) -> comma_app::ScreenDebugPort {
+  match port.debug {
+    Some(d) => d
+    None => abort("debug")
+  }
+}
+
+test "screen debug: the listing's actions (known ones, once), ends, name and folding; none without debug" {
+  match screen_debug_caps(rd_listed()) {
+    Some(c) => debug_assert(c.actions == ["restart", "install"] && c.install == [".app", ".ipa"] && c.name == "iPhone 17" && c.poses, "read")
+    None => abort("caps")
+  }
+  debug_assert(screen_debug_caps(json::Json::Null) is None, "a station from before: none")
+}
+
+test "screen debug: an answer says only what each field may say; an empty appearance or anything else is unexpected" {
+  match screen_debug_answer("{\"recording\":true,\"appearance\":\"dark\",\"name\":\"Notes\"}".to_bytes()) {
+    Some(a) => debug_assert(a.recording == Some(true) && a.appearance == "dark" && a.name == "Notes" && a.app == "", "read")
+    None => abort("an answer")
+  }
+  debug_assert(screen_debug_answer("{}".to_bytes()) is Some(_), "nothing said")
+  debug_assert(screen_debug_answer("{\"appearance\":\"\"}".to_bytes()) is None && screen_debug_answer("{\"appearance\":\"blue\"}".to_bytes()) is None, "said empty, or no such appearance")
+  debug_assert(screen_debug_answer("{\"recording\":\"yes\"}".to_bytes()) is None && screen_debug_answer("[1]".to_bytes()) is None, "the wrong kind, no object")
+}
+
+test "screen debug: each action for the instance shown; answers, refusals, a picture over its bound; the view opened again asks that instance" (w : World) {
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(rd_files(w, rd_dir(w))))
+  let dp = rd_debug(port)
+  debug_assert((dp.caps)("dev_1") is None, "nothing listed before it shows")
+  let _ = rs_live(rw, t, port)
+  debug_assert((dp.caps)("dev_1") is Some(_) && (port.facts)("dev_1").can_control, "listed once live, for its instance")
+  let told : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
+  let _ = (dp.act)("dev_1", "restart", [], fn(r) { told.push(r) })
+  debug_assert(rw.debugs.length() == 1 && rw.debugs[0] == ("restart", [("instance", "i-1")]) && rw.finishes.length() == 1, "asked with its instance, no body")
+  (rw.dbytes)("{\"name\":".to_bytes())
+  (rw.dbytes)("\"Notes\"}".to_bytes())
+  (rw.dended)("", "")
+  match told[0] { Ok(a) => debug_assert(a.name == "Notes", "the station's answer, whole"); Err(e) => abort(e) }
+  let _ = (dp.act)("dev_1", "appearance", [("value", "dark")], fn(r) { told.push(r) })
+  debug_assert(rw.debugs[1].1 == [("instance", "i-1"), ("value", "dark")], "its query after the instance")
+  (rw.dended)("forbidden", "Only a view in Control may do that.")
+  debug_assert(rd_err(told[1]) == "Only a view in Control may do that.", "a refusal: the station's words")
+  let _ = (dp.act)("dev_1", "state", [], fn(r) { told.push(r) })
+  (rw.dbytes)("<html>".to_bytes())
+  (rw.dended)("", "")
+  debug_assert(rd_err(told[2]) == "The station answered unexpectedly.", "no JSON: unexpected")
+  let _ = (dp.act)("dev_1", "screenshot", [], fn(r) { told.push(r) })
+  let id = rw.next
+  (rw.dbytes)(Bytes::new(32 * 1024 * 1024))
+  (rw.dbytes)(Bytes::new(1))
+  (rw.dended)("", "")
+  debug_assert(told.length() == 4 && rd_err(told[3]) == "The station's answer is too large." && rw.closes.contains(id), "a picture over 32 MiB: given up once, its stream closed")
+  // The view goes and opens again: it asks for the instance it showed (a device in its place: the station's 409).
+  (rw.ended)("unreachable", "")
+  rs_wait(t, 600.0)
+  debug_assert(rw.asks.length() == 2 && rw.asks[1].contains("\"instance\":\"i-1\""), "opened again for i-1: \{rw.asks[rw.asks.length() - 1]}")
+  t.dispose()
+}
+
+test "screen debug: an app read a part at a time as it is sent; a read that fails says so, not too large" (w : World) {
+  let dir = rd_dir(w)
+  let app = dir + "/My.ipa"
+  let data = Bytes::new(1048576 + 5)
+  data[0] = 7.to_byte()
+  data[1048576] = 9.to_byte()
+  let _ = fs_write_bytes(w, app, data)
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let picked : Array[String] = []
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(rd_files(w, dir)), pick=fn(ends : Array[String], chosen : (Option[(String, Int64, String)]) -> Unit) {
+    picked.push(ends.join(","))
+    chosen(Some(("My.ipa", data.length().to_int64(), app)))
+  })
+  let dp = rd_debug(port)
+  let _ = rs_live(rw, t, port)
+  let told : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
+  let sent : Array[comma_app::ScreenAppFile] = []
+  (dp.pick)("dev_1", [".app", ".ipa"], fn(f) { match f { Some(x) => sent.push(x); None => () } })
+  debug_assert(picked == [".app,.ipa"] && sent.length() == 1 && sent[0].name == "My.ipa" && sent[0].size == 1048581L, "chosen: its name and size, nothing read")
+  let writes = rw.writes.length()
+  let _ = (sent[0].send)(fn(r) { told.push(r) })
+  t.draw()
+  t.draw()
+  debug_assert(rw.debugs[0] == ("install", [("instance", "i-1"), ("name", "My.ipa")]), "install, with its name")
+  debug_assert(rw.writes.length() == writes, "nothing read before its stream went")
+  (rw.dmoved)(0L)
+  t.draw()
+  t.draw()
+  debug_assert(rw.writes.length() == writes + 1 && rw.writes[writes].1.length() == 1048576 && rw.writes[writes].1[0].to_int() == 7, "its stream went: the first 1 MiB")
+  (rw.dmoved)(1000L)
+  t.draw()
+  t.draw()
+  debug_assert(rw.writes.length() == writes + 1, "the mesh still writing it: the next not read")
+  (rw.dmoved)(1048576L)
+  t.draw()
+  t.draw()
+  debug_assert(rw.writes.length() == writes + 2 && rw.writes[writes + 1].1.length() == 5 && rw.writes[writes + 1].1[0].to_int() == 9, "written: then the rest")
+  debug_assert(rw.finishes.length() == 1, "then its end")
+  (rw.dbytes)("{\"app\":\"com.example.app\"}".to_bytes())
+  (rw.dended)("", "")
+  match told[0] { Ok(a) => debug_assert(a.app == "com.example.app", "installed"); Err(e) => abort(e) }
+  // (a file gone since it was chosen)
+  let gone = comma_app::ScreenAppFile::{ ..sent[0] }
+  let _ = fs_remove(w, app)
+  let _ = (gone.send)(fn(r) { told.push(r) })
+  (rw.dmoved)(0L)
+  t.draw()
+  debug_assert(rd_err(told[1]) == "That file could not be read." && rw.closes.contains(rw.next), "said unread, its stream closed")
+  t.dispose()
+}
+
+test "screen debug: a recording written into Downloads as it comes, named whole; one that fails or is given up leaves nothing" (w : World) {
+  let dir = rd_dir(w)
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let shown = signals::signal(true)
+  let (port, t) = rs_start(rw, shown, screen="simulator:A1", files=Some(rd_files(w, dir)))
+  let dp = rd_debug(port)
+  let _ = rs_live(rw, t, port)
+  let told : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
+  let _ = (dp.act)("dev_1", "record-stop", [("name", "iPhone 17.mp4")], fn(r) { told.push(r) })
+  debug_assert(rw.debugs[0] == ("record-stop", [("instance", "i-1")]), "its file's name is the host's, not the station's")
+  (rw.dbytes)("abc".to_bytes())
+  (rw.dbytes)("def".to_bytes())
+  t.draw()
+  let id0 = rw.next
+  debug_assert(rw.acks == [(id0, 3), (id0, 3)], "each piece taken up as the disk wrote it: \{rw.acks.length()}")
+  (rw.dended)("", "")
+  t.draw()
+  match told[0] {
+    Ok(a) => debug_assert(a.saved == dir + "/iPhone 17.mp4" && fs_read(w, a.saved) == Ok("abcdef"), "written whole under its name: \{a.saved}")
+    Err(e) => abort(e)
+  }
+  let _ = (dp.act)("dev_1", "record-stop", [("name", "iPhone 17.mp4")], fn(r) { told.push(r) })
+  (rw.dbytes)("xy".to_bytes())
+  (rw.dended)("", "")
+  t.draw()
+  match told[1] { Ok(a) => debug_assert(a.saved == dir + "/iPhone 17 (2).mp4", "a name taken: numbered"); Err(e) => abort(e) }
+  let _ = (dp.act)("dev_1", "record-stop", [("name", "Broken.mp4")], fn(r) { told.push(r) })
+  (rw.dbytes)("x".to_bytes())
+  (rw.dended)("unreachable", "The mesh went.")
+  t.draw()
+  debug_assert(rd_err(told[2]) == "The mesh went.", "its failure said")
+  let _ = (dp.act)("dev_1", "record-stop", [("name", "Late.mp4")], fn(r) { told.push(r) })
+  (rw.dbytes)("x".to_bytes())
+  let id = rw.next
+  shown.set(false)
+  t.draw()
+  debug_assert(rw.closes.contains(id) && told.length() == 3, "the view let go: its stream closed, nothing told")
+  let names = fs_list_dir(w, dir)
+  debug_assert(names.length() == 2, "only the two kept, nothing left beside them: \{names.join(",")}")
+  t.dispose()
+}
+
+test "screen debug: a computer's own screen is debugged nowhere; a lease and a phone are said to the app" (w : World) {
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let (port, t) = rs_start(rw, signals::signal(true), files=Some(rd_files(w, rd_dir(w))))
+  let dp = rd_debug(port)
+  let _ = rs_live(rw, t, port)
+  debug_assert((dp.caps)("dev_1") is None, "no caps")
+  let told : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
+  let _ = (dp.act)("dev_1", "restart", [], fn(r) { told.push(r) })
+  debug_assert(told.length() == 1 && told[0] is Err(_) && rw.debugs.length() == 0, "refused here, nothing asked")
+  t.dispose()
+  let pw = rs_way()
+  pw.listed = match json::parse("{\"id\":\"android:R5\",\"phone\":true}") { Ok(v) => v; Err(_) => abort("json") }
+  let (pp, pt) = rs_start(pw, signals::signal(true), screen="android:R5", files=Some(rd_files(w, rd_dir(w))))
+  let _ = rs_live(pw, pt, pp)
+  debug_assert((pp.facts)("dev_1") == comma_app::ScreenFacts::{ agent: None, phone: true, can_control: false }, "a phone, no instance listed: not driven")
+  let ptold : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
+  let _ = ((rd_debug(pp)).act)("dev_1", "screenshot", [], fn(r) { ptold.push(r) })
+  debug_assert(ptold.length() == 1 && ptold[0] is Err(_) && pw.debugs.length() == 0, "no instance known: nothing asked")
+  (pw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"agent\":true}"))
+  debug_assert((pp.facts)("dev_1").agent == Some(true), "a lease said")
+  pt.dispose()
+}
+
+test "screen debug: the disk's own thread closed with the app leaves no part of a recording; closed idle, it ends" (w : World) {
+  let dir = rd_dir(w)
+  let (idle, idle_ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { screen_files_run(w, idle_ctx, dir=fn() { dir }) })
+    idle.close()
+  })
+  let (worker, ctx) : (ui::Worker[ScreenFileCmd, ScreenFileEv], ui::WorkerCtx[ScreenFileCmd, ScreenFileEv]) = ui::Worker::pair()
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { screen_files_run(w, ctx, dir=fn() { dir }) })
+    debug_assert(worker.send(ScreenFileCmd::SaveBegin(1, "Half.mp4", AtomicInt::new(0))) && worker.send(ScreenFileCmd::SaveWrite(1, "half".to_bytes().to_imm())), "taken")
+    worker.close()
+  })
+  debug_assert(fs_list_dir(w, dir).length() == 0 && !worker.send(ScreenFileCmd::SaveEnd(1, true)), "nothing left of it; the thread takes nothing more")
+}
+
+test "screen debug: a recording given up after its end came, before it was named, is not kept" (w : World) {
+  let dir = rd_dir(w)
+  let saving = ScreenSaving::new()
+  let said : Array[ScreenFileEv] = []
+  let gone = AtomicInt::new(0)
+  let step = fn(c : ScreenFileCmd) { screen_file_step(w, saving, c, fn(e) { said.push(e) }, dir=fn() { dir }) }
+  step(ScreenFileCmd::SaveBegin(2, "Late.mp4", gone))
+  step(ScreenFileCmd::SaveWrite(2, "abc".to_bytes().to_imm()))
+  let _ = screen_save_give_up(gone)
+  step(ScreenFileCmd::SaveEnd(2, true))
+  debug_assert(fs_list_dir(w, dir).length() == 0, "given up: no file")
+  debug_assert(said.length() == 1 && said[0] is ScreenFileEv::Wrote(2, 3), "nothing said of it but its piece")
+}
+
+test "screen control: a view the station no longer lets drive watches; a device with no instance is not driven" {
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1")
+  let _ = rs_live(rw, t, port)
+  (port.choose)("dev_1", true)
+  debug_assert(!(port.control)("dev_1"), "Control asked: not driven before its station says so")
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true}"))
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  debug_assert((port.control)("dev_1"), "an old state let be; said back: driven")
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true}"))
+  debug_assert(!(port.control)("dev_1"), "then let go of with no refusal: Watch")
+  t.dispose()
+  let nw = rs_way()
+  nw.listed = match json::parse("{\"id\":\"simulator:B2\"}") { Ok(v) => v; Err(_) => abort("json") }
+  let (np, nt) = rs_start(nw, signals::signal(true), screen="simulator:B2")
+  let _ = rs_live(nw, nt, np)
+  (np.choose)("dev_1", true)
+  debug_assert(!(np.control)("dev_1") && !(np.facts)("dev_1").can_control, "no instance listed: not driven")
+  nt.dispose()
+}
+
+// (the `control` frames the client wrote since `from`, as their words)
+fn rd_controls(rw : RsWay, from : Int) -> Array[String] {
+  let out : Array[String] = []
+  for s in rw.said(from) {
+    if s.0 == comma_mesh::SCREEN_CONTROL {
+      out.push(s.1)
+    }
+  }
+  out
+}
+
+fn rd_state(rw : RsWay, control : Bool) -> Unit {
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":" + control.to_string() + ",\"switches\":true}"))
+}
+
+test "screen control: one control frame in flight at a time; what is wanted when it is said back goes then" {
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1")
+  let _ = rs_live(rw, t, port)
+  let at = rw.writes.length()
+  // Control, Watch, Control before the station says anything back: one frame, Control.
+  (port.choose)("dev_1", true)
+  (port.choose)("dev_1", false)
+  (port.choose)("dev_1", true)
+  debug_assert(rd_controls(rw, at) == ["{\"control\":true}"] && !(port.control)("dev_1"), "one in flight, not driven yet")
+  rd_state(rw, true)
+  debug_assert(rd_controls(rw, at).length() == 1 && (port.control)("dev_1"), "said back as wanted: driven, nothing more")
+  // Watch, then Control again while Watch is in flight: said back Watch, Control goes then.
+  let at2 = rw.writes.length()
+  (port.choose)("dev_1", false)
+  (port.choose)("dev_1", true)
+  rd_state(rw, true)
+  debug_assert(rd_controls(rw, at2) == ["{\"control\":false}"] && !(port.control)("dev_1"), "an old state while in flight: let be, not driven")
+  rd_state(rw, false)
+  debug_assert(rd_controls(rw, at2) == ["{\"control\":false}", "{\"control\":true}"] && !(port.control)("dev_1"), "Watch said back, Control wanted: sent then, still not driven")
+  rd_state(rw, true)
+  debug_assert((port.control)("dev_1"), "said back: driven")
+  // Refused: Watch, nothing in flight; asked again, it goes again.
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true,\"refused\":\"read-only\"}"))
+  debug_assert(!(port.control)("dev_1"), "refused: Watch")
+  let at3 = rw.writes.length()
+  (port.choose)("dev_1", true)
+  debug_assert(rd_controls(rw, at3) == ["{\"control\":true}"], "asked again: sent")
+  t.dispose()
+}
+
+test "screen control: a device's instance is bound by its first state, before any picture; opened again for H.265, it asks that one" {
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", codecs=["h265", "h264"])
+  t.set_h265(true)
+  (port.choose)("dev_1", true)
+  debug_assert(!(port.control)("dev_1"), "nothing said yet: no Control")
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true,\"control\":false,\"switches\":true,\"agent\":false}"))
+  (port.choose)("dev_1", true)
+  rd_state(rw, true)
+  debug_assert((port.control)("dev_1") && (port.facts)("dev_1").can_control, "its first state: bound, Control taken")
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_CONFIG, "{\"codec\":\"h265\",\"width\":1600,\"height\":1000,\"description\":\"AQID\"}").concat(rs_video(true, 1000L)))
+  t.draw()
+  t.stream_broken(t.stream_ids()[0])
+  t.draw()
+  debug_assert(rw.asks.length() == 2 && rw.asks[1].contains("\"instance\":\"i-1\""), "opened again for that instance: \{rw.asks[rw.asks.length() - 1]}")
+  t.dispose()
+}
+
+test "screen debug: a recording's mark goes to whichever comes first, given up or named" {
+  let a = AtomicInt::new(0)
+  debug_assert(screen_save_claim(a) && !screen_save_give_up(a), "named first: giving up comes late")
+  let b = AtomicInt::new(0)
+  debug_assert(screen_save_give_up(b) && !screen_save_claim(b) && !screen_save_claim(b), "given up first: never named")
+  let c = AtomicInt::new(0)
+  debug_assert(screen_save_claim(c), "taken")
+  let _ = c.fetch_add(-2)
+  debug_assert(screen_save_claim(c), "its name could not be had: taken back, then again")
+}
+
+test "screen control: between Watch and Control said back, nothing drives: no input, no paste, no debugging" (w : World) {
+  let rw = rs_way()
+  rw.listed = rd_listed()
+  let (port, t) = rs_start(rw, signals::signal(true), screen="simulator:A1", files=Some(rd_files(w, rd_dir(w))))
+  let dp = rd_debug(port)
+  let _ = rs_live(rw, t, port)
+  (port.choose)("dev_1", true)
+  rd_state(rw, true)
+  debug_assert((port.control)("dev_1"), "Control said back")
+  (port.choose)("dev_1", false)
+  (port.choose)("dev_1", true)
+  let at = rw.writes.length()
+  t.tap(200.0, 150.0)
+  t.paste("hello")
+  debug_assert(!(port.control)("dev_1") && rs_inputs(rw.said(at)).length() == 0 && rd_controls(rw, at).length() == 0, "Watch in flight: not driven, no input, no paste, nothing more asked")
+  debug_assert((dp.caps)("dev_1") is Some(_) && rw.debugs.length() == 0, "no debugging asked meanwhile")
+  rd_state(rw, false)
+  debug_assert(rd_controls(rw, at) == ["{\"control\":true}"] && !(port.control)("dev_1"), "Watch said back: Control asked again, still not driven")
+  t.tap(200.0, 150.0)
+  debug_assert(rs_inputs(rw.said(at)).length() == 0, "still no input")
+  rd_state(rw, true)
+  debug_assert((port.control)("dev_1"), "Control said back: driven")
+  let at2 = rw.writes.length()
+  t.tap(200.0, 150.0)
+  debug_assert(rs_inputs(rw.said(at2)).length() > 0, "input again")
+  (rw.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":false,\"switches\":true,\"refused\":\"read-only\"}"))
+  let at3 = rw.writes.length()
+  (port.choose)("dev_1", true)
+  debug_assert(!(port.control)("dev_1") && rd_controls(rw, at3) == ["{\"control\":true}"], "refused, then asked again: sent, not yet driven")
+  t.dispose()
+}
+
+test "screen panel over the desktop's view: between Control asked and said back nothing is driven, pasted or debugged; said back, its state asked once" (w : World) {
+  let rw = rs_way()
+  rw.listed = match json::parse("{\"id\":\"simulator:A1\",\"instance\":\"i-1\",\"clipboard\":[\"text\"],\"capabilities\":{\"debug\":{\"actions\":[\"restart\",\"screenshot\"]}}}") {
+    Ok(v) => v
+    Err(_) => abort("listed")
+  }
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let port = remote_screen_port(rw.way(), codecs=fn() { ["h264"] }, files=Some(rd_files(w, rd_dir(w))))
+  comma_app::set_screen_view(Some(port))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::follow_device_prefs(root, m)
+    let layer = comma_app::own_layer(root, None)
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A1", apps: [] })
+  }, w=400.0, h=400.0, h264=true)
+  let _ = rs_live(rw, t, port)
+  let states = fn() {
+    let mut n = 0
+    for d in rw.debugs {
+      if d.0 == "state" {
+        n += 1
+      }
+    }
+    n
+  }
+  let at = rw.writes.length()
+  t.tap_text(comma_app::msg("remote_screen_control"))
+  debug_assert(rd_controls(rw, at) == ["{\"control\":true}"] && !(port.control)("dev_1"), "Control asked of the station, not yet driven")
+  t.tap(200.0, 150.0)
+  t.paste("hello")
+  t.draw()
+  let said = rw.said(at)
+  let mut clips = 0
+  for f in said {
+    if f.0 == 21 {
+      clips += 1
+    }
+  }
+  debug_assert(rs_inputs(said).length() == 0 && clips == 0, "no input, no clipboard frame meanwhile")
+  debug_assert(t.drawn_by_name(comma_app::msg("remote_screen_debug_restart")) is None && states() == 0, "no debug bar, nothing asked of it")
+  rd_state(rw, true)
+  t.draw()
+  t.draw()
+  debug_assert((port.control)("dev_1") && t.drawn_by_name(comma_app::msg("remote_screen_debug_restart")) is Some(_), "said back: driven, its bar under it")
+  debug_assert(states() == 1, "its state asked once: \{states()}")
+  let clips = fn(from : Int) {
+    let mut n = 0
+    for f in rw.said(from) {
+      if f.0 == 21 {
+        n += 1
+      }
+    }
+    n
+  }
+  // Driven: the same press and paste go.
+  let at2 = rw.writes.length()
+  t.tap(200.0, 150.0)
+  t.paste("hello")
+  debug_assert(rs_inputs(rw.said(at2)).length() > 0 && clips(at2) == 1, "driven: input and one clipboard frame")
+  // Its frame held (a host that draws off the screen): a press and a paste go to the frame and its composer, not there.
+  let ext = hostapi::host_ext()
+  let was_supported = ext.layer_supported
+  let was_render = ext.layer_render
+  ext.layer_supported = fn() -> Bool { true }
+  ext.layer_render = fn(_id, _pw, _ph, _sc, _inst, _cnt) { true }
+  t.tap_by_name(comma_app::msg("remote_screen_ask_comma"))
+  t.draw()
+  let at3 = rw.writes.length()
+  t.tap(200.0, 150.0)
+  t.draw()
+  t.paste("hello")
+  t.key(ui::key_enter)
+  debug_assert(rs_inputs(rw.said(at3)).length() == 0 && clips(at3) == 0, "held: no input, no clipboard frame")
+  t.key(ui::key_escape)
+  t.key(ui::key_escape)
+  t.draw()
+  let at4 = rw.writes.length()
+  t.tap(200.0, 150.0)
+  t.paste("hello")
+  debug_assert(rs_inputs(rw.said(at4)).length() > 0 && clips(at4) == 1, "put away: driven again")
+  ext.layer_supported = was_supported
+  ext.layer_render = was_render
+  t.dispose()
+  comma_app::set_screen_view(None)
+}

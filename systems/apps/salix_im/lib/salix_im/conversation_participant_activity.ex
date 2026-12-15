@@ -74,6 +74,9 @@ defmodule SalixIM.ConversationParticipantActivity do
 
     canonical = Map.drop(session_snapshot, [@participant_realtime_key, "draft"])
 
+    active_sources_match_participant =
+      exact_active_participant_sources?(canonical, group_id, conversation_id, participant_id)
+
     presentation_activity =
       case realtime["activity"] do
         %{} = candidate ->
@@ -84,6 +87,16 @@ defmodule SalixIM.ConversationParticipantActivity do
         _other ->
           nil
       end
+
+    execution_activity =
+      execution_activity(
+        canonical,
+        realtime["activity"],
+        group_id,
+        conversation_id,
+        participant_id,
+        active_sources_match_participant
+      )
 
     draft =
       case realtime["draft"] do
@@ -112,7 +125,9 @@ defmodule SalixIM.ConversationParticipantActivity do
           working_conversation_ids(canonical, conversation_id)
         )
     }
+    |> Map.put("active_sources_match_participant", active_sources_match_participant)
     |> put_optional("presentation_activity", presentation_activity)
+    |> put_optional("execution_activity", execution_activity)
     |> put_optional("wait", canonical["wait"])
     |> put_optional("issue", canonical["issue"])
     |> put_optional("draft", draft)
@@ -207,6 +222,122 @@ defmodule SalixIM.ConversationParticipantActivity do
       candidate["conversation_id"] == conversation_id and
       candidate["participant_id"] == participant_id
   end
+
+  defp exact_active_participant_sources?(%{"_active_sources_truncated" => true}, _, _, _),
+    do: false
+
+  defp exact_active_participant_sources?(
+         %{"state" => "active", "_active_source_message_ids" => sources} = canonical,
+         group_id,
+         conversation_id,
+         participant_id
+       )
+       when is_list(sources) and sources != [] do
+    loop_origins = canonical["_active_loop_origins"]
+
+    Enum.all?(sources, fn source ->
+      match?(
+        {:ok, %{participant_id: ^participant_id}},
+        ConversationSourceIdentity.decode(source, conversation_id)
+      ) or
+        matching_loop_source?(source, loop_origins, group_id, conversation_id, participant_id)
+    end)
+  end
+
+  defp exact_active_participant_sources?(
+         _canonical,
+         _group_id,
+         _conversation_id,
+         _participant_id
+       ),
+       do: false
+
+  defp matching_loop_source?(source, loop_origins, group_id, conversation_id, participant_id)
+       when is_map(loop_origins) and is_binary(group_id) and group_id != "" and
+              is_binary(conversation_id) and conversation_id != "" and
+              is_binary(participant_id) and participant_id != "" do
+    if loop_source?(source) do
+      case Map.get(loop_origins, source) do
+        %{
+          "provider" => "loop",
+          "conversation_kind" => "agent_task",
+          "agent_group_id" => ^group_id,
+          "conversation_id" => ^conversation_id,
+          "participant_id" => ^participant_id
+        } ->
+          true
+
+        _ ->
+          false
+      end
+    else
+      false
+    end
+  end
+
+  defp matching_loop_source?(_, _, _, _, _), do: false
+
+  defp execution_activity(
+         %{"state" => "active"} = canonical,
+         %{
+           "phase" => "execution",
+           "status" => "running",
+           "summary_class" => "public",
+           "tool_name" => tool_name
+         } = candidate,
+         group_id,
+         conversation_id,
+         participant_id,
+         active_sources_match_participant
+       )
+       when is_binary(tool_name) do
+    has_explicit_scope? =
+      candidate["agent_group_id"] != nil or
+        candidate["conversation_id"] != nil or
+        candidate["participant_id"] != nil
+
+    call_id_matches? =
+      case wait_tool(canonical) do
+        nil ->
+          true
+
+        _tool ->
+          wait_call_id =
+            canonical["_wait_tool_call_id"] || get_in(canonical, ["wait", "tool_call_id"])
+
+          cand_call_id = candidate["tool_call_id"]
+
+          is_binary(wait_call_id) and wait_call_id != "" and
+            is_binary(cand_call_id) and cand_call_id == wait_call_id
+      end
+
+    allowed? =
+      String.trim(tool_name) != "" and
+        call_id_matches? and
+        if has_explicit_scope? do
+          exact_scope?(candidate, group_id, conversation_id, participant_id)
+        else
+          active_sources_match_participant
+        end
+
+    if allowed? do
+      candidate
+      |> Map.take(~w(phase status summary_class tool_name goal target updated_at))
+      |> Map.put("exact_scope", has_explicit_scope?)
+    else
+      nil
+    end
+  end
+
+  defp execution_activity(
+         _canonical,
+         _candidate,
+         _group_id,
+         _conversation_id,
+         _participant_id,
+         _active_sources_match_participant
+       ),
+       do: nil
 
   defp presentation_activity(%{} = activity) do
     Map.take(

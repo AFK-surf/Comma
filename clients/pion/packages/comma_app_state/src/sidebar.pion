@@ -51,12 +51,14 @@ pub struct ChangesTab {
 
 ///|
 /// A computer's screen (ChatSidebarScreenPage): its Device, the Task whose sandbox it is ("" a computer's own), and
-/// which of its screens (`display`, or a device of it: `android:…`, `simulator:…`).
+/// which of its screens (`display`, `app` showing `apps` (ChatSidebarScreenPage's `apps`), or a device of it:
+/// `android:…`, `simulator:…`).
 #derive(Eq)
 pub struct ScreenTab {
   device : String
   task : String
   screen : String
+  apps : Array[String]
 }
 
 ///|
@@ -99,7 +101,7 @@ pub fn SideTab::id(self : SideTab) -> String {
     SideTab::Task(t) => "task:" + t.task
     SideTab::Drive(f) => "drive:" + f
     SideTab::App(a) => "app:" + a.app
-    SideTab::Screen(s) => "screen:" + s.device + (if s.screen == "display" { "" } else { "/" + s.screen })
+    SideTab::Screen(s) => "screen:" + s.device + (if s.screen == "display" { "" } else { "/" + s.screen }) + (if s.apps.length() > 0 { "/" + s.apps.join("\n") } else { "" })
     SideTab::Changes(c) => "changes:" + c.task
     SideTab::Link(l) => l.kind + ":" + l.href
     SideTab::AgentBrowser(ab) => "agent-browser:" + ab.id
@@ -206,6 +208,8 @@ pub enum SidebarAct {
   OpenLink(String)
   // A computer's screen named in a message (`comma:screen/<device>/<screen>`, screenLinks.ts): its device, its screen.
   OpenScreen(String, String)
+  // An app's windows on a computer (the computer-use card's, opened beside the chat): its device, the apps.
+  OpenScreenApps(String, Array[String])
   OpenApp(AppTab)
   // What the host's web view says of a web page (its tab's id): the address it is at now and its title, as a link
   // followed, a redirect or the page itself changed them.
@@ -717,7 +721,13 @@ fn AppModel::sidebar_acted(self : AppModel, a : SidebarAct) -> Array[Effect] {
     if device == "" || screen == "" {
       []
     } else {
-      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device, task: "", screen }))
+      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device, task: "", screen, apps: [] }))
+    }
+    SidebarAct::OpenScreenApps(device, apps) =>
+    if device == "" {
+      []
+    } else {
+      self.sidebar_open_tab(SideTab::Screen(ScreenTab::{ device, task: "", screen: "app", apps }))
     }
     SidebarAct::OpenLink(href) => {
       let kind = link_tab_kind(href)
@@ -881,12 +891,9 @@ fn AppModel::send_into(self : AppModel, thread : String, words : String) -> Arra
   }
   match self.words_with_attachments(thread, w) {
     Some(all) =>
-      match signals::untracked(fn() { self.reply_target.get() }) {
-        Some(t) if t.thread == thread => {
-          self.reply_target.set(None)
-          [Effect::SendReply(thread, all, t.message_id)]
-        }
-        _ => [Effect::SendMessage(thread, all)]
+      match self.take_reply_to(thread) {
+        Some(to) => [Effect::SendReply(thread, all, to)]
+        None => [Effect::SendMessage(thread, all)]
       }
     None => []
   }

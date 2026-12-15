@@ -1,0 +1,493 @@
+// A device's debug actions over the screen's way (`comma_app::ScreenDebugPort`, the core's `devices.screenDebug`,
+// `saveScreenPicture`, `saveScreenRecording` and `installScreenApp`: `clients/packages/core/src/screen-debug.ts`): what
+// the station listed for the view open now (`capabilities.debug`, its `name`), each action a stream of its own
+// (comma_core's screen_debug.pion) for the instance the view showed (none known: not asked), its answer read within
+// its bound: JSON for the actions (64 KiB), a screenshot's PNG (32 MiB). An answer over its bound is given up and said
+// too large; one that is no JSON said unexpected.
+//
+// The disk is touched on a thread of its own (`ScreenFileCmd`): a file to install is read a part (1 MiB) at a time
+// once its stream went, the next only once the mesh wrote the one before (at most a part in memory: the size the
+// picker said, at most 1 GiB), and a recording is written into Downloads as it comes, the mesh reading only so far
+// ahead of the disk (comma_core's `SCREEN_DEBUG_WINDOW`), beside its name first and named once whole; failed or given
+// up before it is named (its mark, read there), what was written of it goes, and so does what is under way as the
+// view or the app goes.
+
+import "comma_app"
+import "comma_core"
+import "fs"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+// The parts a file is read and sent in (`PART`).
+let screen_debug_part : Int = 1048576
+
+///|
+/// What the disk's thread is asked, each by its ticket: a part of a file to install (its path, where, how much, the
+/// size the picker said), and a recording written into Downloads as it comes (begun under its name with its give-up
+/// mark, a piece, ended: named whole, or let go).
+pub enum ScreenFileCmd {
+  ReadPart(Int, String, Int64, Int, Int64)
+  SaveBegin(Int, String, AtomicInt)
+  SaveWrite(Int, ImmBytes)
+  SaveEnd(Int, Bool)
+}
+
+///|
+/// What became of it: a part read, a piece of a recording written (its bytes), a recording kept (its path), or why not.
+pub enum ScreenFileEv {
+  Part(Int, ImmBytes)
+  Wrote(Int, Int)
+  Saved(Int, String)
+  Failed(Int, String)
+}
+
+///|
+/// The recordings being written on the disk's thread, by ticket: the file, where it is, its name, its give-up mark.
+pub struct ScreenSaving {
+  files : Map[Int, (fs::File, String, String, AtomicInt)]
+}
+
+///|
+/// None yet.
+pub fn ScreenSaving::new() -> ScreenSaving {
+  ScreenSaving::{ files: Map::new() }
+}
+
+// (a recording let go: its file closed and gone)
+fn screen_save_drop(w : World, saving : ScreenSaving, t : Int) -> Unit {
+  match saving.files.get(t) {
+    Some((f, part, _, _)) => {
+      saving.files.remove(t)
+      let _ = fs::close(w, f)
+      let _ = fs::remove_file(w, part)
+    }
+    None => ()
+  }
+}
+
+///|
+/// The disk's side of `cmd`: `saving` the recordings being written, `dir` where downloads go. A recording's mark is
+/// given up (`screen_save_give_up`) or taken to be named (`screen_save_claim`), whichever comes first: given up before
+/// it is named, it is never named.
+pub fn screen_file_step(w : World, saving : ScreenSaving, cmd : ScreenFileCmd, emit : (ScreenFileEv) -> Unit, dir~ : () -> String = canonical_downloads_dir) -> Unit {
+  match cmd {
+    ScreenFileCmd::ReadPart(t, path, at, n, size) =>
+    match fs_read_range_nofollow(w, path, at, n, size) {
+      Ok(b) if b.length() == n => emit(ScreenFileEv::Part(t, b.to_imm()))
+      _ => emit(ScreenFileEv::Failed(t, "That file could not be read."))
+    }
+    ScreenFileCmd::SaveBegin(t, name, gone) => {
+      let d = dir()
+      let part = if d == "" { "" } else { download_path(d, ".comma-" + t.to_string() + "-" + os_random_hex(6) + ".part", desktop_os()) }
+      let made = if part == "" { None } else { match fs::create_new(w, part) { Ok(f) => Some(f); Err(_) => None } }
+      match made {
+        Some(f) => saving.files.set(t, (f, part, name, gone))
+        None => emit(ScreenFileEv::Failed(t, "No Downloads folder."))
+      }
+    }
+    ScreenFileCmd::SaveWrite(t, b) =>
+    match saving.files.get(t) {
+      Some((_, _, _, gone)) if gone.load() % 2 == 1 => screen_save_drop(w, saving, t)
+      Some((f, _, _, _)) =>
+      if fs::write_all(w, f, b.to_bytes()) is Ok(_) {
+        emit(ScreenFileEv::Wrote(t, b.length()))
+      } else {
+        screen_save_drop(w, saving, t)
+        emit(ScreenFileEv::Failed(t, "The recording could not be written."))
+      }
+      None => ()
+    }
+    ScreenFileCmd::SaveEnd(t, keep) =>
+    match saving.files.get(t) {
+      Some((f, part, name, gone)) => {
+        if !keep || gone.load() % 2 == 1 {
+          return screen_save_drop(w, saving, t)
+        }
+        saving.files.remove(t)
+        let closed = fs::close(w, f) is Ok(_)
+        let d = dir()
+        let taken = fn(p : String) { fs_lstat(w, p) is Ok(_) }
+        let mut kept = ""
+        if closed {
+          for _try in 0..<3 {
+            match available_download(d, name, desktop_os(), taken) {
+              Some(leaf) => {
+                // (named only if it is not given up first: the name taken back where it could not be had)
+                if !screen_save_claim(gone) {
+                  break
+                }
+                if fs::rename_noreplace(w, part, download_path(d, leaf, desktop_os())) is Ok(_) {
+                  kept = download_path(d, leaf, desktop_os())
+                  break
+                }
+                let _ = gone.fetch_add(-2)
+              }
+              None => break
+            }
+          }
+        }
+        if kept != "" {
+          emit(ScreenFileEv::Saved(t, kept))
+        } else {
+          let _ = fs::remove_file(w, part)
+          if gone.load() % 2 == 0 {
+            emit(ScreenFileEv::Failed(t, "The recording could not be saved."))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+///|
+/// A recording's mark (0 under way, odd given up, 2 being named) given up: whether that came before it was named.
+pub fn screen_save_give_up(gone : AtomicInt) -> Bool {
+  gone.fetch_add(1) == 0
+}
+
+///|
+/// A recording's mark taken to be named: whether it was not given up first (else it is given up, and stays so).
+pub fn screen_save_claim(gone : AtomicInt) -> Bool {
+  let was = gone.fetch_add(2)
+  if was % 2 == 1 {
+    let _ = gone.fetch_add(-2)
+    return false
+  }
+  true
+}
+
+///|
+/// The disk's thread for debugging: what it is asked, taken in turn until its worker is closed (the app ending); then
+/// what was being written and not named whole goes.
+pub fn screen_files_run(w : World, ctx : ui::WorkerCtx[ScreenFileCmd, ScreenFileEv], dir~ : () -> String = canonical_downloads_dir) -> Unit {
+  let saving = ScreenSaving::new()
+  ctx.run_loop(fn(cmd : ScreenFileCmd, emit : (ScreenFileEv) -> Unit) { screen_file_step(w, saving, cmd, emit, dir~) })
+  let left : Array[Int] = []
+  for t in saving.files.keys() {
+    left.push(t)
+  }
+  for t in left {
+    screen_save_drop(w, saving, t)
+  }
+}
+
+///|
+/// What the station listed for the view of `listed`: its debug actions (those a station may list), the ends it
+/// installs, its name and whether it folds; None where it lists none.
+pub fn screen_debug_caps(listed : json::Json) -> Option[comma_app::ScreenDebugCaps] {
+  let caps = match listed.get("capabilities") { Some(c) => c; None => return None }
+  let debug = match caps.get("debug") { Some(d) => d; None => return None }
+  let strings = fn(v : Option[json::Json], keep : (String) -> Bool) -> Array[String] {
+    let out : Array[String] = []
+    match v {
+      Some(json::Json::Array(items)) => {
+        for it in items {
+          match it {
+            json::Json::Str(x) if keep(x) && !out.contains(x) => out.push(x)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    out
+  }
+  let name = match listed.get("name") { Some(json::Json::Str(n)) if n.length() <= 256 => n; _ => "" }
+  let poses = match caps.get("poses") { Some(json::Json::Array(p)) => p.length() > 0; _ => false }
+  Some(comma_app::ScreenDebugCaps::{
+    actions: strings(debug.get("actions"), fn(a) { comma_core::SCREEN_DEBUG_ACTIONS.contains(a) }),
+    install: strings(debug.get("install"), fn(e) { e.length() > 0 && e.length() <= 32 }),
+    name, poses,
+  })
+}
+
+///|
+/// A station's answer to an action (`answerSchema`): only what each says; a field of the wrong kind, too long, an
+/// appearance said empty, or no JSON at all: None.
+pub fn screen_debug_answer(body : Bytes) -> Option[comma_app::ScreenDebugAnswer] {
+  let v = match json::parse_bytes(body) {
+    Ok(json::Json::Object(o)) => json::Json::Object(o)
+    _ => return None
+  }
+  let text = fn(k : String) -> Option[String] {
+    match v.get(k) {
+      None => Some("")
+      Some(json::Json::Str(s)) if s.length() <= 256 => Some(s)
+      _ => None
+    }
+  }
+  let recording = match v.get("recording") {
+    None => None
+    Some(json::Json::Bool(b)) => Some(b)
+    _ => return None
+  }
+  let appearance = match v.get("appearance") {
+    None => ""
+    Some(json::Json::Str(a)) if a == "light" || a == "dark" => a
+    _ => return None
+  }
+  match (text("app"), text("name")) {
+    (Some(app), Some(name)) => Some(comma_app::ScreenDebugAnswer::{ recording, appearance, app, name, body: Bytes::new(0), saved: "" })
+    _ => None
+  }
+}
+
+// (an answer of no JSON: a screenshot's)
+fn screen_debug_bytes(body : Bytes, saved~ : String = "") -> comma_app::ScreenDebugAnswer {
+  comma_app::ScreenDebugAnswer::{ recording: None, appearance: "", app: "", name: "", body, saved }
+}
+
+///|
+/// The disk's thread for debugging, as the render thread has it: what each ticket's events go to.
+pub struct ScreenFiles {
+  worker : ui::Worker[ScreenFileCmd, ScreenFileEv]
+  told : Map[Int, (ScreenFileEv) -> Unit]
+  mut next : Int
+}
+
+///|
+/// The disk's thread `worker`, its events taken each frame.
+pub fn ScreenFiles::new(worker : ui::Worker[ScreenFileCmd, ScreenFileEv]) -> ScreenFiles {
+  let files = ScreenFiles::{ worker, told: Map::new(), next: 0 }
+  worker.bind(fn(ev : ScreenFileEv) {
+    let t = match ev { ScreenFileEv::Part(t, _) | ScreenFileEv::Wrote(t, _) | ScreenFileEv::Saved(t, _) | ScreenFileEv::Failed(t, _) => t }
+    match files.told.get(t) {
+      Some(f) => f(ev)
+      None => ()
+    }
+  })
+  files
+}
+
+fn ScreenFiles::ticket(self : ScreenFiles, told : (ScreenFileEv) -> Unit) -> Int {
+  self.next += 1
+  self.told.set(self.next, told)
+  self.next
+}
+
+/// One action on the view's device: the answer read within its bound (`record-stop`'s written into Downloads as `name`
+/// as it comes, read only as fast as the disk takes it), `body` (a file to install: its path and size) read and sent a
+/// part at a time once the stream went, the next only once the mesh wrote the one before; told once. What it gives back
+/// gives it up; the disk's thread not taking what it is asked fails it.
+fn ScreenView::debug(self : ScreenView, files : ScreenFiles, action : String, query : Array[(String, String)], told : (Result[comma_app::ScreenDebugAnswer, String]) -> Unit, name~ : String = "", body~ : (String, Int64) = ("", -1L)) -> () -> Unit {
+  let instance = self.bound_instance
+  if self.call < 0 || !self.touch || instance == "" {
+    told(Err("This app debugs no device."))
+    return fn() { () }
+  }
+  let asked = [("instance", instance)]
+  for q in query {
+    asked.push(q)
+  }
+  let got : Array[Bytes] = []
+  let size = signals::ref_new(0L)
+  let over = signals::ref_new(false)
+  let saving = action == "record-stop"
+  let most = if action == "screenshot" { comma_core::MAX_SCREEN_PICTURE.to_int64() } else { comma_core::MAX_SCREEN_ANSWER.to_int64() }
+  let id = signals::ref_new(-1)
+  let ticket = signals::ref_new(-1)
+  // (a recording's mark: set as it is given up, read by the disk's thread before it names the file)
+  let gone = AtomicInt::new(0)
+  let let_go = fn() {
+    over.v = true
+    let _ = screen_save_give_up(gone)
+    files.told.remove(ticket.v)
+    self.debugs.remove(id.v)
+    if saving {
+      let _ = files.worker.send(ScreenFileCmd::SaveEnd(ticket.v, false))
+    }
+  }
+  // (told once: its ticket and its stream let go with it)
+  let end = fn(r : Result[comma_app::ScreenDebugAnswer, String]) {
+    if over.v {
+      return
+    }
+    if r is Err(_) {
+      let_go()
+    } else {
+      over.v = true
+      files.told.remove(ticket.v)
+      self.debugs.remove(id.v)
+    }
+    told(r)
+  }
+  let give_up = fn() {
+    if over.v {
+      return
+    }
+    let_go()
+    (self.way.close)(id.v)
+  }
+  // (the disk's thread asked; one that takes nothing more fails the action)
+  let ask = fn(c : ScreenFileCmd) -> Bool {
+    if files.worker.send(c) {
+      return true
+    }
+    (self.way.close)(id.v)
+    end(Err("The app could not reach its files."))
+    false
+  }
+  let (path, length) = body
+  // (what of the file was read and written on the stream, and whether a part is being read or waits to be written)
+  let given = signals::ref_new(0L)
+  let busy = signals::ref_new(false)
+  let next_part = fn() {
+    if over.v || busy.v || given.v >= length {
+      return
+    }
+    busy.v = true
+    let n = if length - given.v > screen_debug_part.to_int64() { screen_debug_part } else { (length - given.v).to_int() }
+    let _ = ask(ScreenFileCmd::ReadPart(ticket.v, path, given.v, n, length))
+  }
+  ticket.v = files.ticket(fn(ev : ScreenFileEv) {
+    match ev {
+      ScreenFileEv::Part(_, b) => {
+        (self.way.write)(id.v, b.to_bytes())
+        given.v = given.v + b.length().to_int64()
+        if given.v >= length {
+          (self.way.finish)(id.v)
+        }
+      }
+      // (a piece on the disk: so much more of the recording read)
+      ScreenFileEv::Wrote(_, n) => (self.way.ack_read)(id.v, n)
+      ScreenFileEv::Saved(_, at) => end(Ok(screen_debug_bytes(Bytes::new(0), saved=at)))
+      ScreenFileEv::Failed(_, why) => {
+        (self.way.close)(id.v)
+        end(Err(why))
+      }
+    }
+  })
+  if saving && !ask(ScreenFileCmd::SaveBegin(ticket.v, name, gone)) {
+    return fn() { () }
+  }
+  id.v = (self.way.debug)(self.device, self.screen, action, asked, fn(b : Bytes) {
+    if over.v {
+      return
+    }
+    if saving {
+      let _ = ask(ScreenFileCmd::SaveWrite(ticket.v, b.to_imm()))
+      return
+    }
+    size.v = size.v + b.length().to_int64()
+    if size.v > most {
+      (self.way.close)(id.v)
+      end(Err("The station's answer is too large."))
+      return
+    }
+    got.push(b)
+  }, fn(code : String, why : String) {
+    if over.v {
+      return
+    }
+    if code != "" {
+      end(Err(if why != "" { why } else { code }))
+      return
+    }
+    if saving {
+      // (told once its file is named whole)
+      let _ = ask(ScreenFileCmd::SaveEnd(ticket.v, true))
+      return
+    }
+    let all = Bytes::new(size.v.to_int())
+    let mut at = 0
+    for g in got {
+      g.blit_to(all, 0, at, g.length())
+      at = at + g.length()
+    }
+    if action == "screenshot" {
+      end(Ok(screen_debug_bytes(all)))
+    } else {
+      match screen_debug_answer(all) {
+        Some(a) => end(Ok(a))
+        None => end(Err("The station answered unexpectedly."))
+      }
+    }
+  }, fn(written : Int64) {
+    // (the stream went, or the mesh wrote what it was given: the next part is read only now)
+    if written >= given.v {
+      busy.v = false
+      next_part()
+    }
+  })
+  self.debugs.set(id.v, give_up)
+  if length <= 0L {
+    (self.way.finish)(id.v)
+  }
+  give_up
+}
+
+///|
+/// The debug port of the views `of` shows by device: the disk touched through `files`, pictures saved by `save`, a file
+/// to install chosen by `pick` (its name, size and path; none chosen: None).
+pub fn screen_debug_port(of : (String) -> Option[ScreenView], files : ScreenFiles, save : (String, Bytes, (Result[String, String]) -> Unit) -> Unit, pick : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit) -> comma_app::ScreenDebugPort {
+  let none = fn(told : (Result[comma_app::ScreenDebugAnswer, String]) -> Unit) -> () -> Unit {
+    told(Err("This app debugs no device."))
+    fn() { () }
+  }
+  comma_app::ScreenDebugPort::{
+    caps: fn(device : String) {
+      match of(device) {
+        // (what the station listed for the view open now, for the instance it showed)
+        Some(v) if v.touch && v.now.get() == comma_app::ScreenNow::ScreenLive && v.call >= 0 && v.bound_instance != "" => screen_debug_caps((v.way.listed)(v.call))
+        _ => None
+      }
+    },
+    act: fn(device : String, action : String, query : Array[(String, String)], told : (Result[comma_app::ScreenDebugAnswer, String]) -> Unit) {
+      match of(device) {
+        // (`record-stop`'s `name` is the file's here, not the station's)
+        Some(v) if action == "record-stop" => {
+          let name = if query.length() > 0 && query[0].0 == "name" { query[0].1 } else { "Recording.mp4" }
+          v.debug(files, action, [], told, name~)
+        }
+        Some(v) => v.debug(files, action, query, told)
+        None => none(told)
+      }
+    },
+    pick: fn(device : String, ends : Array[String], chosen : (Option[comma_app::ScreenAppFile]) -> Unit) {
+      pick(ends, fn(f : Option[(String, Int64, String)]) {
+        match f {
+          None => chosen(None)
+          Some((name, size, src)) =>
+          chosen(Some(comma_app::ScreenAppFile::{
+            name, size,
+            // (read only as it is sent, a part at a time, and only the size the picker said)
+            send: fn(told) {
+              match of(device) {
+                Some(v) if size <= comma_core::MAX_SCREEN_APP_BYTES => v.debug(files, "install", [("name", name)], told, body=(src, size))
+                Some(_) => {
+                  told(Err(comma_app::msg("remote_screen_debug_install_too_large")))
+                  fn() { () }
+                }
+                None => none(told)
+              }
+            },
+            drop: fn() { () },
+          }))
+        }
+      })
+    },
+    save,
+  }
+}
+
+///|
+/// The system's picker for one file, by its path: its name, its size and where it is, none read; nothing chosen, None.
+pub fn screen_app_pick(_ends : Array[String], chosen : (Option[(String, Int64, String)]) -> Unit) -> Unit {
+  let p = match hostapi::pick(hostapi::PickKind::Files, by_path=true) {
+    Some(p) => p
+    None => return chosen(None)
+  }
+  let hook : Array[Int] = []
+  hook.push(ui::on_before_frame(fn() {
+    match p.files() {
+      Some(xs) => {
+        ui::remove_before_frame(hook[0])
+        chosen(if xs.length() > 0 && xs[0].src != "" { Some((xs[0].name, xs[0].size.to_int64(), xs[0].src)) } else { None })
+      }
+      None => ()
+    }
+  }))
+}

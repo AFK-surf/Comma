@@ -1,7 +1,7 @@
 // Settings › Proactive suggestions (useProactivitySettingsCategory.tsx, #7466, #7316, #7452, #7417, #7575): the
 // desktop suggestion that offers a file beside the message box being typed in, its one switch, with its sample
 // (ProactiveFileCardPreview.tsx) and Try on desktop, Resume for a pause left from before, Accessibility while it is
-// missing, the document folders and apps it leaves alone, the windows and muted apps while there are some, the coding
+// missing, the document folders and apps it leaves alone, the excluded windows while there are some, the coding
 // tool and folder of a Task run on this Mac, and the drafts made in the background still waiting. Each choice is this device's preference; what the sensor reports and what only the
 // Mac can do are the host's (comma_app_state's proactivity_settings.pion).
 
@@ -239,7 +239,7 @@ fn proactivity_category(c : view::View, f : Frame) -> Unit {
   } else {
     section(c, msg("settings_proactivity_excluded_apps"), app_rows, note=msg("settings_proactivity_excluded_apps_always"))
   }
-  // (the windows left alone and the apps muted: only while there are some, each still removable (#7575))
+  // (the windows left alone: only while there are some, each still removable (#7575))
   let windows = fn() {
     let out : Array[(String, String)] = []
     for p in m.proactivity_pref_list(comma_app_state::proactivity_blocked_windows_pref) {
@@ -253,19 +253,6 @@ fn proactivity_category(c : view::View, f : Frame) -> Unit {
         proactivity_set_list(m, comma_app_state::proactivity_blocked_windows_pref, fn(xs : Array[String]) { comma_app_state::proactivity_without(xs, p) })
       }, locked)
     })
-  })
-  let muted = fn() { if reported() { comma_app_state::proactivity_muted_by_return(rt().muted) } else { [] } }
-  c.show(fn() { muted().length() > 0 }, fn(s : view::View) -> Unit {
-    section(s, msg("settings_proactivity_muted_apps"), fn(card : view::View) {
-      card.switch_by(muted, fn(cc : view::View, muted : Array[comma_app_state::ProactivityMutedApp]) -> Unit {
-        for i in 0..<muted.length() {
-          let a = muted[i]
-          row(cc, a.app_name, msg("settings_proactivity_muted_until", args=[("date", comma_app_state::task_short_date(a.muted_until_ms, zh()))]), fn(x : view::View) {
-            proactivity_quiet(x, msg("settings_proactivity_unmute"), fn() { proactivity_ask(m, comma_app_state::ProactivityCmd::Unmute(a.bundle_id)) }, aria=msg("settings_proactivity_unmute_named", args=[("name", a.app_name)]), disabled=locked)
-          }, last=i == muted.length() - 1, dense=true, whole=true)
-        }
-      })
-    }, note=msg("settings_proactivity_muted_apps_rule"))
   })
 }
 

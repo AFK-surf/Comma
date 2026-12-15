@@ -211,9 +211,7 @@ defmodule CommaWeb.ProactiveDeferredDelivery do
                 when reason in [
                        :mail_source_handled,
                        :mail_source_changed,
-                       :proactive_disabled,
-                       :proactive_budget_exhausted,
-                       :proactive_notification_budget_exhausted
+                       :proactive_disabled
                      ] ->
                   :ok
 

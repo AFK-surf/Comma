@@ -56,6 +56,9 @@ function setup(enabled = true) {
     originX: -1440,
     originY: 0,
     cursor: undefined as { x: number; y: number } | undefined,
+    moveToPoint: vi.fn((x: number, _y: number) =>
+      x >= 0 ? { originX: 0, originY: 0 } : { originX: -1440, originY: 0 }
+    ),
     anchor: vi.fn(() => ({ x: 828, y: 166 })),
     setInteractive: vi.fn(),
     close: vi.fn(),
@@ -65,7 +68,7 @@ function setup(enabled = true) {
   const pointer = {
     beginSession: vi.fn(),
     endSession: vi.fn(),
-    hitTestAsync: vi.fn<() => Promise<ScreenPointerHit>>(async () => hit),
+    hitTestAsync: vi.fn<() => Promise<ScreenPointerHit | null>>(async () => hit),
     snapshotAsync: vi.fn<() => Promise<ScreenPointerSnapshot>>(async () => snap),
     snapshotRegionAsync: vi.fn<() => Promise<ScreenPointerSnapshot>>(async () => ({
       aborted: false,
@@ -1104,4 +1107,434 @@ it("does not auto-close when the user submits a follow-up while fill-back is in 
   await t.deps.clock.advanceTo(settledAt + 2000);
   expect(t.win.close).not.toHaveBeenCalled();
   expect(t.state.status).toBe("sending");
+});
+
+it("drives open -> hover (without 10ms throttle drop) -> select -> submit end-to-end", async () => {
+  const t = setup();
+  expect(await t.controller.drive({ op: "state" })).toEqual({
+    ok: true,
+    state: { active: false, enabled: true, messagesCount: 0 },
+  });
+
+  const opened = await t.controller.drive({ op: "open" });
+  expect(opened).toMatchObject({
+    ok: true,
+    state: { active: true, enabled: true, mode: "picking", messagesCount: 0 },
+  });
+
+  // Two immediate back-to-back hovers at the same clock tick must both run hitTestAsync (no 10ms drop).
+  const hovered1 = await t.controller.drive({ op: "hover", x: -230, y: 200 });
+  expect(hovered1).toMatchObject({
+    ok: true,
+    state: {
+      active: true,
+      mode: "picking",
+      found: true,
+      appName: "Notes",
+      summary: "Revenue",
+      bounds,
+      protectedTarget: false,
+    },
+  });
+  const secondBounds = { x: -200, y: 240, w: 120, h: 30 };
+  t.pointer.hitTestAsync.mockResolvedValueOnce({
+    ...hit,
+    bounds: secondBounds,
+    summary: "Margin",
+  });
+  const hovered2 = await t.controller.drive({ op: "hover", x: -180, y: 250 });
+  expect(hovered2).toMatchObject({
+    ok: true,
+    state: {
+      active: true,
+      mode: "picking",
+      found: true,
+      summary: "Margin",
+      bounds: secondBounds,
+    },
+  });
+  expect(t.pointer.hitTestAsync).toHaveBeenCalledTimes(2);
+  expect(t.state).toMatchObject({ bounds: secondBounds, summary: "Margin" });
+
+  // Select captures screenshot + screenContext and transitions to panel.
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hit);
+  const selected = await t.controller.drive({ op: "select", x: -230, y: 200 });
+  expect(selected).toMatchObject({
+    ok: true,
+    state: {
+      active: true,
+      mode: "panel",
+      status: "ready",
+      appName: "Notes",
+      bounds,
+    },
+  });
+  expect(t.win.anchor).toHaveBeenCalledWith(bounds);
+  expect(t.prepareScreenshotRef).toHaveBeenCalledOnce();
+
+  // Submit sends the question through the real sendMessage path.
+  const submitted = await t.controller.drive({ op: "submit", text: "Explain revenue" });
+  expect(submitted).toMatchObject({
+    ok: true,
+    state: {
+      active: true,
+      mode: "panel",
+      status: "sending",
+      messagesCount: 1,
+    },
+  });
+  expect(t.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      workspace: "w",
+      text: "Explain revenue",
+      screen_context: snap.screenContext,
+      local_files: [expect.objectContaining({ localFileRef: "crop" })],
+    })
+  );
+
+  // Cancel closes the overlay and returns inactive state.
+  const cancelled = await t.controller.drive({ op: "cancel" });
+  expect(cancelled).toEqual({
+    ok: true,
+    state: { active: false, enabled: true, messagesCount: 0 },
+  });
+  expect(t.win.close).toHaveBeenCalledOnce();
+});
+
+it("handles drive error paths: disabled, no workspace, protected target, submit before select, and region abort", async () => {
+  const disabled = setup(false);
+  expect(await disabled.controller.drive({ op: "open" })).toMatchObject({
+    ok: false,
+    error: "point_to_ask_disabled",
+  });
+
+  const t = setup();
+  // Submit before selecting returns not_in_panel.
+  expect(await t.controller.drive({ op: "submit", text: "Hello" })).toMatchObject({
+    ok: false,
+    error: "not_in_panel",
+  });
+
+  // Protected target returns protected_target without closing the overlay.
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, protected: true });
+  const prot = await t.controller.drive({ op: "select", x: -230, y: 200 });
+  expect(prot).toMatchObject({
+    ok: false,
+    error: "protected_target",
+    state: { active: true, mode: "picking", protectedTarget: true },
+  });
+  expect(t.win.close).not.toHaveBeenCalled();
+
+  // Region abort returns region_aborted with regionNotice.
+  t.pointer.snapshotRegionAsync.mockResolvedValueOnce({
+    aborted: true,
+    abortReason: "occluded",
+    protected: false,
+    windowOnly: false,
+  });
+  const aborted = await t.controller.drive({
+    op: "select_region",
+    x: 10,
+    y: 20,
+    w: 100,
+    h: 80,
+  });
+  expect(aborted).toMatchObject({
+    ok: false,
+    error: "region_aborted",
+    state: { active: true, mode: "picking", regionNotice: "occluded" },
+  });
+
+  // Region success transitions to panel.
+  const regionOk = await t.controller.drive({
+    op: "select_region",
+    x: 120,
+    y: 140,
+    w: 320,
+    h: 180,
+  });
+  expect(regionOk).toMatchObject({
+    ok: true,
+    state: { active: true, mode: "panel", appName: "Figma" },
+  });
+
+  // No workspace returns no_workspace on open.
+  await t.controller.drive({ op: "cancel" });
+  t.deps.currentScope.mockReturnValue(undefined);
+  expect(await t.controller.drive({ op: "open" })).toMatchObject({
+    ok: false,
+    error: "no_workspace",
+  });
+});
+
+it("handles native ScreenPointer null-on-same-leaf, preserves lastHoverPoint, classifies protected targets without pid/windowId, guards expectedWindowId, cancels submit before dispatch, and updates multi-display origin", async () => {
+  const t = setup();
+
+  // P1-1a: hit -> null (same AX leaf) during hover -> select must succeed with exact coordinates.
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hit).mockResolvedValueOnce(null);
+  expect(await t.controller.drive({ op: "hover", x: -245, y: 195 })).toMatchObject({
+    ok: true,
+    state: { active: true, mode: "picking", found: true, summary: "Revenue" },
+  });
+  expect(await t.controller.drive({ op: "select", x: -245, y: 195 })).toMatchObject({
+    ok: true,
+    state: { active: true, mode: "panel" },
+  });
+  expect(t.pointer.snapshotAsync).toHaveBeenLastCalledWith(
+    -245,
+    195,
+    hit.pid,
+    hit.windowId,
+    bounds.x,
+    bounds.y,
+    bounds.w,
+    bounds.h,
+    false
+  );
+
+  // P1-1b: coordinate-less select preserves exact lastHoverPoint instead of drifting to bounds center.
+  await t.controller.drive({ op: "cancel" });
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hit);
+  await t.controller.drive({ op: "hover", x: -290, y: 185 });
+  expect(await t.controller.drive({ op: "select" })).toMatchObject({
+    ok: true,
+    state: { active: true, mode: "panel" },
+  });
+  expect(t.pointer.snapshotAsync).toHaveBeenLastCalledWith(
+    -290,
+    185,
+    hit.pid,
+    hit.windowId,
+    bounds.x,
+    bounds.y,
+    bounds.w,
+    bounds.h,
+    false
+  );
+
+  // P1-1c: protected target omitting pid/windowId (native ScreenPointer contract) returns protected_target.
+  await t.controller.drive({ op: "cancel" });
+  t.pointer.hitTestAsync.mockResolvedValueOnce({
+    found: true,
+    protected: true,
+    windowOnly: false,
+    bounds,
+    appName: "1Password",
+  });
+  expect(await t.controller.drive({ op: "select", x: -230, y: 200 })).toMatchObject({
+    ok: false,
+    error: "protected_target",
+  });
+
+  // P1-2: expectedWindowId rejects occluded upper window on hover, select, and select_region.
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowId: 99 });
+  expect(
+    await t.controller.drive({ op: "hover", x: -230, y: 200, expectedWindowId: 9 })
+  ).toMatchObject({ ok: false, error: "target_changed" });
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowId: 99 });
+  expect(
+    await t.controller.drive({ op: "select", x: -230, y: 200, expectedWindowId: 9 })
+  ).toMatchObject({ ok: false, error: "target_changed" });
+  expect(t.state.mode).toBe("picking");
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowId: 99 });
+  expect(
+    await t.controller.drive({
+      op: "select_region",
+      x: 10,
+      y: 20,
+      w: 100,
+      h: 80,
+      expectedWindowId: 9,
+    })
+  ).toMatchObject({ ok: false, error: "target_changed" });
+  expect(t.state.mode).toBe("picking");
+
+  // P2-5: cross-display coordinates move overlay window and update originX/originY.
+  const secondaryBounds = { x: 200, y: 120, w: 140, h: 36 };
+  t.pointer.hitTestAsync.mockResolvedValueOnce({
+    ...hit,
+    bounds: secondaryBounds,
+  });
+  await t.controller.drive({ op: "hover", x: 240, y: 135 });
+  expect(t.win.moveToPoint).toHaveBeenCalledWith(240, 135);
+  expect(t.state.originX).toBe(0);
+  expect(t.state.originY).toBe(0);
+
+  // P1-3: cancelling submit while prepared is pending must NOT call sendMessage.
+  await t.controller.drive({ op: "cancel" });
+  const slowRefStarted = Promise.withResolvers<void>();
+  const slowRef = Promise.withResolvers<{
+    localFileRef: string;
+    displayName: string;
+    mediaType: string;
+    size: number;
+  }>();
+  t.prepareScreenshotRef.mockImplementationOnce(() => {
+    slowRefStarted.resolve();
+    return slowRef.promise;
+  });
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hit);
+  await t.controller.drive({ op: "hover", x: -230, y: 200 });
+  const selectPromise = t.controller.drive({ op: "select", x: -230, y: 200 });
+  await slowRefStarted.promise;
+  const abort = new AbortController();
+  const submitPromise = t.controller.drive(
+    { op: "submit", text: "Late question" },
+    { signal: abort.signal }
+  );
+  abort.abort();
+  slowRef.resolve({
+    localFileRef: "crop",
+    displayName: "crop.png",
+    mediaType: "image/png",
+    size: 3,
+  });
+  await selectPromise;
+  expect(await submitPromise).toMatchObject({ ok: false, error: "cancelled" });
+  expect(t.sendMessage).not.toHaveBeenCalled();
+  expect(t.state.status).toBe("ready");
+  expect(t.state.messages).toHaveLength(0);
+});
+
+it("enforces native snapshotRegionAsync target_changed and aborts hover/select/select_region before panel or screenshot upload", async () => {
+  const t = setup();
+
+  // P1-2: pre-check hits window 20, but native snapshotRegionAsync observes window B (target_changed) -> stays in picking, never enters panel or sends.
+  t.pointer.hitTestAsync.mockResolvedValueOnce({ ...hit, windowId: 20 });
+  t.pointer.snapshotRegionAsync.mockResolvedValueOnce({
+    aborted: true,
+    abortReason: "target_changed",
+    protected: false,
+    windowOnly: false,
+    windowId: 21,
+  });
+  const regionMismatch = await t.controller.drive({
+    op: "select_region",
+    x: 10,
+    y: 20,
+    w: 100,
+    h: 80,
+    expectedWindowId: 20,
+  });
+  expect(regionMismatch).toMatchObject({ ok: false, error: "target_changed" });
+  expect(t.pointer.snapshotRegionAsync).toHaveBeenLastCalledWith(10, 20, 100, 80, 20);
+  expect(t.state.mode).toBe("picking");
+  expect(t.prepareScreenshotRef).not.toHaveBeenCalled();
+  expect(t.sendMessage).not.toHaveBeenCalled();
+
+  // P1-3a (select): abort while snapshotAsync is pending -> cancelled, stays in picking, prepareScreenshotRef called 0 times.
+  const pendingSnap = Promise.withResolvers<ScreenPointerSnapshot>();
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hit);
+  t.pointer.snapshotAsync.mockImplementationOnce(() => pendingSnap.promise);
+  await t.controller.drive({ op: "hover", x: -230, y: 200 });
+  const selectAbort = new AbortController();
+  const selectDrive = t.controller.drive(
+    { op: "select" },
+    { signal: selectAbort.signal }
+  );
+  selectAbort.abort();
+  pendingSnap.resolve(snap);
+  expect(await selectDrive).toMatchObject({ ok: false, error: "cancelled" });
+  expect(t.state.mode).toBe("picking");
+  expect(t.prepareScreenshotRef).not.toHaveBeenCalled();
+
+  // P1-3a (select_region): abort while snapshotRegionAsync is pending -> cancelled, stays in picking, prepareScreenshotRef called 0 times.
+  const pendingRegion = Promise.withResolvers<ScreenPointerSnapshot>();
+  t.pointer.snapshotRegionAsync.mockImplementationOnce(() => pendingRegion.promise);
+  const regionAbort = new AbortController();
+  const regionDrive = t.controller.drive(
+    { op: "select_region", x: 120, y: 140, w: 320, h: 180 },
+    { signal: regionAbort.signal }
+  );
+  regionAbort.abort();
+  pendingRegion.resolve({
+    aborted: false,
+    protected: false,
+    windowOnly: false,
+    windowId: 9,
+    screenContext: {
+      app: { name: "Figma", bundle_id: "com.figma.Desktop" },
+      window: { title: "Design" },
+      target: { role: "AXRegion", bounds: { x: 120, y: 140, w: 320, h: 180 } },
+      siblings: [],
+    },
+    screenshotPngBase64: "AQID",
+  });
+  expect(await regionDrive).toMatchObject({ ok: false, error: "cancelled" });
+  expect(t.state.mode).toBe("picking");
+  expect(t.prepareScreenshotRef).not.toHaveBeenCalled();
+});
+
+it("atomically closes panel and unsubscribes late subscribeHome when select or select_region aborts during subscribeHome", async () => {
+  const t = setup();
+
+  // 1. select: prepareScreenshotRef resolves, subscribeHome hangs -> abort() -> release subscribeHome.
+  const sub1Started = Promise.withResolvers<void>();
+  const sub1Gate = Promise.withResolvers<() => void>();
+  const lateStop1 = vi.fn();
+  t.deps.subscribeHome.mockImplementationOnce(async () => {
+    sub1Started.resolve();
+    return sub1Gate.promise;
+  });
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hit);
+  await t.controller.drive({ op: "hover", x: -230, y: 200 });
+  const selectAbort = new AbortController();
+  const selectDrive = t.controller.drive(
+    { op: "select" },
+    { signal: selectAbort.signal }
+  );
+  await sub1Started.promise;
+  selectAbort.abort();
+  sub1Gate.resolve(lateStop1);
+  expect(await selectDrive).toMatchObject({
+    ok: false,
+    error: "cancelled",
+    state: { active: false },
+  });
+  expect(lateStop1).toHaveBeenCalledOnce();
+  expect(await t.controller.drive({ op: "state" })).toMatchObject({
+    ok: true,
+    state: { active: false },
+  });
+  expect(await t.controller.drive({ op: "submit", text: "Should fail" })).toMatchObject(
+    {
+      ok: false,
+      error: "not_in_panel",
+    }
+  );
+  expect(t.sendMessage).not.toHaveBeenCalled();
+
+  // 2. select_region: prepareScreenshotRef resolves, subscribeHome hangs -> abort() -> release subscribeHome.
+  const sub2Started = Promise.withResolvers<void>();
+  const sub2Gate = Promise.withResolvers<() => void>();
+  const lateStop2 = vi.fn();
+  t.deps.subscribeHome.mockImplementationOnce(async () => {
+    sub2Started.resolve();
+    return sub2Gate.promise;
+  });
+  const regionAbort = new AbortController();
+  const regionDrive = t.controller.drive(
+    { op: "select_region", x: 120, y: 140, w: 320, h: 180 },
+    { signal: regionAbort.signal }
+  );
+  await sub2Started.promise;
+  regionAbort.abort();
+  sub2Gate.resolve(lateStop2);
+  expect(await regionDrive).toMatchObject({
+    ok: false,
+    error: "cancelled",
+    state: { active: false },
+  });
+  expect(lateStop2).toHaveBeenCalledOnce();
+  expect(await t.controller.drive({ op: "state" })).toMatchObject({
+    ok: true,
+    state: { active: false },
+  });
+  expect(await t.controller.drive({ op: "submit", text: "Should fail" })).toMatchObject(
+    {
+      ok: false,
+      error: "not_in_panel",
+    }
+  );
+  expect(t.sendMessage).not.toHaveBeenCalled();
 });

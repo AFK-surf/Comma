@@ -428,9 +428,12 @@ fn nearby_card(s : view::View, open : () -> Bool, said : () -> CardShown, busy :
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
       .lies_along(view::Live::Is(view::Lies::Middle))
       .radius(view::Live::Is(comma_tokens::radius_full))
-      .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+      // (under the pointer and held: one step deeper, bg-quaternary, its X lit text-primary, held sunk as a flat Button's;
+      // a mouse's press is never a scale)
+      let hand = comma_ui::hand(x, on=fn() { !busy() })
+      let _ = x.ground(view::Live::By(fn() { let c = comma_ui::colors(); hand.ground(c.bg_tertiary, c.bg_quaternary, c.bg_quaternary) })).inset_shadows(view::Live::By(fn() { hand.sink() }))
       comma_ui::press_scale(x, 0.92)
-      let _ = comma_ui::icon_node(x, ic("CrossLargeIcon"), 14.0, fn() { comma_ui::colors().text_tertiary })
+      let _ = comma_ui::icon_node(x, ic("CrossLargeIcon"), 14.0, fn() { let c = comma_ui::colors(); hand.ink(c.text_tertiary, c.text_primary) })
       comma_ui::ring_node(x, ink=comma_ui::focus_ink_gray())
     })
     // (the picture: the face (132) floating 4 px up and back, a beat after the card; the check landing on it once

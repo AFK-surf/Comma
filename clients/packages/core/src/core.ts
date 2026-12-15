@@ -525,9 +525,12 @@ export class Core {
       this.chat.onLocaleChange(() => this.meeting?.tasks.refreshPending());
       this.personalMeetings.onActiveChanged(() => this.meeting?.personalBotChanged());
     } else registerNoMeetingRecorder(ctx);
-    if (host.voiceCall)
-      this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces);
-    else registerNoVoiceCall(ctx);
+    if (host.voiceCall) {
+      this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces, (ws) =>
+        this.chat.clientDeviceId(ws)
+      );
+      this.chat.activeVoiceCallId = () => this.voiceCall?.callId ?? null;
+    } else registerNoVoiceCall(ctx);
     this.webSession?.start();
     this.electronSession?.start();
   }

@@ -1,0 +1,641 @@
+// Host maintenance carried out and recovery while unbound, over a made-up Mac: its files and paths in memory, every
+// program it runs logged and answered as the test says (the Agent VMM owner's receipts, `ps`, `curl`), and the compute
+// node's thread (compute_node_host_test.pion's run rig) with a made-up cloud.
+
+import "comma_app"
+import "comma_store"
+import "json"
+
+struct MtRig {
+  files : Map[String, String]
+  paths : Array[String]
+  log : Array[String]
+  receipts : Map[String, String]
+  mut newest : String
+  mut now : Int64
+  mut mono : Int64
+  mut ids : Int
+  mut held : Bool
+  mut quit : Bool
+  mut sha : String
+  mut pids : String
+  mut ps_broken : Bool
+  mut listing : String
+  mut owner : (String) -> Result[String, ComputeCommandError]
+  // (the run going now and the one taken over, as the thread keeps them; a write whose words hold this fails)
+  active : AtomicInt
+  wanted : AtomicInt
+  mut write_fails : String
+  mut redirect : String
+  mut lock_fails : Bool
+  // (the installed Host's release, what publishing a Host answers, and a status the next download fails with (0 none))
+  mut release : String
+  mut publish : (String) -> Result[String, ComputeCommandError]
+  mut curl_status : Int
+  // (paths that are symbolic links; the owner's reads answered so far, and how many it answers before it fails)
+  links : Array[String]
+  mut status_calls : Int
+  mut status_ok : Int
+}
+
+let mt_dir : String = "/U/Library/Application Support/Agent VMM Host/current"
+let mt_app : String = "/U/Library/Application Support/Agent VMM Host/current/Agent VMM Host.app"
+let mt_life : String = "/Contents/Helpers/agent-vmm-lifecycle"
+
+fn mt_rig() -> MtRig {
+  MtRig::{
+    files: Map::new(), paths: [mt_app], log: [], receipts: Map::new(), newest: "null", now: 1000L, mono: 0L, ids: 0, held: false,
+    quit: false, sha: published_host.sha256, pids: "", ps_broken: false, active: AtomicInt::new(0), wanted: AtomicInt::new(0),
+    write_fails: "", lock_fails: false, redirect: "", release: published_host.release_id, publish: fn(_f) { Ok("{}") }, curl_status: 0, links: [], status_calls: 0, status_ok: 1000000,
+    listing: "Archive: x\nZip file size: 100 bytes, number of entries: 1\n-rwxr-xr-x  3.0 unx 10 bx defN 24-Jan-01 12:00 Agent VMM Host.app/a\n2 files, 100 bytes uncompressed, 50 bytes compressed:  50.0%", owner: fn(_s) { Ok("{}") },
+  }
+}
+
+fn mt_id(n : Int) -> String { "00000000-0000-4000-8000-00000000000" + n.to_string() }
+
+fn mt_receipt(id : String, action : String, policy : String, outcome : String, more~ : String = "") -> String {
+  "{\"contractVersion\":1,\"version\":1,\"requestId\":\"" + id + "\",\"action\":\"" + action + "\",\"dataPolicy\":\"" + policy + "\",\"targetApp\":\"" + mt_app + "\",\"stage\":\"settled\",\"outcome\":\"" + outcome + "\"" + more + "}"
+}
+
+fn MtRig::has(self : MtRig, p : String) -> Bool {
+  // (a folder is there while anything is in it)
+  for x in self.paths {
+    if x == p || p.starts_with(x + "/") || x.starts_with(p + "/") { return true }
+  }
+  self.files.contains(p)
+}
+
+fn MtRig::gone(self : MtRig, p : String) -> Unit {
+  let keep : Array[String] = []
+  for x in self.paths {
+    if x != p && !x.starts_with(p + "/") { keep.push(x) }
+  }
+  self.paths.clear()
+  for x in keep { self.paths.push(x) }
+  self.files.remove(p)
+}
+
+// (a helper answers only where its bundle is; the owner's receipts by request, the newest for `{}`)
+fn MtRig::run(self : MtRig, file : String, args : Array[String], stdin : String) -> Result[String, ComputeCommandError] {
+  let a = if args.length() > 0 { args[0] } else { "" }
+  self.log.push(file + " " + a)
+  let fail = Err(compute_failure("no"))
+  match file {
+    "/bin/rm" => { self.gone(args[2]); Ok("") }
+    "/bin/mkdir" | "/bin/chmod" | "/usr/bin/codesign" => Ok("")
+    "/bin/test" => if a == "-x" || (a == "-L" && self.links.contains(args[1])) { Ok("") } else { fail }
+    "/bin/cp" => { self.paths.push(args[1]); Ok("") }
+    "/usr/bin/curl" => {
+      self.log.push("curl " + args.join(" "))
+      if self.curl_status != 0 {
+        self.files.set(cn_arg(args, "--dump-header"), "HTTP/1.1 " + self.curl_status.to_string() + " No\r\n")
+        self.curl_status = 0
+        return Err(compute_failure("The lifecycle helper failed (22)."))
+      }
+      // (the answer's head: a redirect where one is set, else the file and its validator)
+      self.files.set(cn_arg(args, "--dump-header"), if self.redirect != "" { "HTTP/1.1 302 Found\r\nLocation: " + self.redirect + "\r\n" } else { "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\n" })
+      self.paths.push(cn_arg(args, "--output"))
+      Ok("")
+    }
+    "/usr/bin/shasum" => Ok(self.sha + "  x")
+    "/bin/sh" => { self.files.set(args[4], self.listing); Ok("") }
+    "/usr/bin/ditto" => { self.paths.push(args[3] + "/Agent VMM Host.app"); Ok("") }
+    "/bin/ps" =>
+      if self.ps_broken { Err(compute_failure("ps cannot run", reason="outcome_unknown")) } else if a == "-p" {
+        if self.pids.contains(" " + args[1] + " ") { Ok(args[1]) } else { Err(compute_failure("The lifecycle helper failed (1).")) }
+      } else { Ok(self.pids) }
+    "/bin/kill" => { if args[1] == "KILL" { self.pids = "" }; Ok("") }
+    _ if file.ends_with(mt_life) && self.has(file) =>
+      match a {
+        "version" => Ok("{\"release_id\":\"" + (if file == mt_app + mt_life { self.release } else { published_host.release_id }) + "\",\"contractVersion\":1}")
+        "publish-host" => { self.log.push("publish " + file); (self.publish)(file) }
+        "maintenance-status" => {
+          self.status_calls += 1
+          if self.status_calls > self.status_ok { return Err(compute_failure("no answer", reason="outcome_unknown")) }
+          let id = match json::parse(stdin) { Ok(v) => v.get_str("requestId").unwrap_or(""); Err(_) => "" }
+          Ok(if id == "" { self.newest } else { self.receipts.get(id).unwrap_or("null") })
+        }
+        "host-maintain" => { self.log.push("ask " + stdin); (self.owner)(stdin) }
+        _ => Ok("")
+      }
+    _ => Err(compute_failure("not there", reason="missing"))
+  }
+}
+
+fn MtRig::ports(self : MtRig) -> ComputeHostPorts {
+  ComputeHostPorts::{
+    // (a run taken over ends at once, as the thread's runner ends it)
+    run: fn(f, a, i, t) { if a.length() > 0 && a[0] == "host-maintain" { self.log.push("within " + t.to_string()) }; if compute_taken_over(self.active, self.wanted) { Err(compute_failure("taken over", reason="outcome_unknown")) } else { self.run(f, a, i) } },
+    read: fn(p) { match self.files.get(p) { Some(t) => if t == "<bad>" { Err(false) } else { Ok(t) }; None => Err(true) } },
+    write: fn(p, t) { if self.write_fails != "" && t.contains(self.write_fails) { false } else { self.files.set(p, t); true } },
+    remove: fn(p) { self.files.remove(p); true },
+    now: fn() { self.now },
+    new_id: fn() { self.ids += 1; mt_id(self.ids) },
+  }
+}
+
+fn MtRig::maint(self : MtRig, base~ : String = "https://dl.example/") -> HostMaint {
+  let fs = HostFs::{
+    exists: fn(p) { self.has(p) },
+    list: fn(d) {
+      let names : Array[String] = []
+      for x in self.paths {
+        if x.starts_with(d + "/") {
+          let n = x.slice(d.length() + 1, x.length()).to_string().split("/")[0]
+          if !names.contains(n) { names.push(n) }
+        }
+      }
+      Some(names)
+    },
+    rename: fn(a, b) {
+      let moved : Array[String] = []
+      for x in self.paths {
+        if x == a || x.starts_with(a + "/") { moved.push(b + x.slice(a.length(), x.length()).to_string()) }
+      }
+      self.gone(a)
+      for x in moved { self.paths.push(x) }
+      moved.length() > 0
+    },
+    size: fn(_p) { published_host.size },
+    lock: fn(p) { if self.lock_fails { Err("no database") } else { Ok(if self.held && p.ends_with(".prepare.sqlite") { None } else { Some(1L) }) } },
+    unlock: fn(_h) { () },
+    mono: fn() { self.mono },
+    pause: fn(ms) { self.mono += ms.to_int64() },
+    cancelled: fn() { self.quit },
+  }
+  let m = HostMaint::new(self.ports(), HostPrep::new(self.ports(), fs, "/U", base), "/M")
+  m.busy = fn(g) { self.active.store(g) }
+  m.taken_over = fn(g) { self.wanted.load() == g }
+  m
+}
+
+// (the owner takes a request and settles it as `outcome`)
+fn MtRig::settles(self : MtRig, outcome : String, more~ : String = "") -> Unit {
+  self.owner = fn(stdin) {
+    let v = match json::parse(stdin) { Ok(v) => v; Err(_) => panic("json") }
+    let r = mt_receipt(v.get_str("requestId").unwrap_or(""), v.get_str("action").unwrap_or(""), v.get_str("dataPolicy").unwrap_or(""), outcome, more~)
+    self.receipts.set(v.get_str("requestId").unwrap_or(""), r)
+    self.newest = r
+    Ok("{}")
+  }
+}
+
+fn mt_asked(r : MtRig) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for x in r.log {
+    if x.starts_with("ask ") {
+      match json::parse(x.slice(4, x.length()).to_string()) { Ok(v) => out.push(v); Err(_) => () }
+    }
+  }
+  out
+}
+
+// (whether anything was fetched)
+fn mt_fetched(r : MtRig) -> Bool {
+  for x in r.log { if x.starts_with("curl ") { return true } }
+  false
+}
+
+fn mt_op(s : comma_app::HostMaintenanceState) -> comma_app::ComputeOperation { cn_some(s.operation) }
+
+test "prep: the pinned archive is checked before it is unpacked; a wrong one is never resumed; links, size and URLs refused" {
+  debug_assert(host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\n-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 a\n1 file, 10 bytes uncompressed, 5 bytes compressed:  50.0%"), "a plain archive")
+  debug_assert(!host_zip_ok("-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 a\n1 file, 10 bytes uncompressed, 5 bytes compressed:  50.0%"), "no header")
+  debug_assert(!host_zip_ok("Archive: x\n-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 a\nZip file size: 1 bytes, number of entries: 1\n1 file, 10 bytes uncompressed, 5 bytes compressed:  50.0%"), "a size line past the header")
+  debug_assert(!host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\n-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 a\nsomething zipinfo never says\n1 file, 10 bytes uncompressed, 5 bytes compressed:  50.0%"), "a line it cannot read")
+  debug_assert(!host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\nlrwxrwxrwx  3.0 unx 10 bx stor a -> /etc\n1 file, 10 bytes uncompressed, 10 bytes compressed:  0.0%"), "a link")
+  debug_assert(!host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\n100001 files, 10 bytes uncompressed, 5 bytes compressed:  50.0%") && !host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\n1 file, 8589934593 bytes uncompressed, 5 bytes compressed:  50.0%") && !host_zip_ok(""), "too many, too big, no totals")
+  debug_assert(host_download_url("https://dl.example/", "/a/b.zip") == "https://dl.example/a/b.zip" && host_download_url("", "a") == "", "joined")
+  debug_assert(host_url_ok("https://dl.example/a") && !host_url_ok("http://dl.example/a") && !host_url_ok("https://u:p@dl.example/a"), "HTTPS without credentials")
+  let r = mt_rig()
+  r.sha = "0000"
+  let m = r.maint()
+  let st = cn_ok(m.maintain("update", "preserve"))
+  debug_assert(!r.log.contains("/usr/bin/ditto -x") && mt_asked(r).length() == 0, "nothing unpacked or asked: " + r.log.join(" | "))
+  debug_assert(!r.has(mt_dir + "/.prepared/Host.zip.part") && mt_op(st).failure_code == "prepare_failed" && mt_op(st).outcome == "pending", "the part removed; the request kept trying")
+  debug_assert(m.due_at() == 2000L, "tried again in 1 s")
+  // (no release base: nothing is fetched)
+  let q = mt_rig()
+  let _ = q.maint(base="").maintain("update", "preserve")
+  debug_assert(!mt_fetched(q), "no base, no download")
+}
+
+test "prep: another preparer's lock is waited for until the deadline, Quit ends the wait, and nothing runs under it" {
+  let r = mt_rig()
+  r.held = true
+  let m = r.maint()
+  let st = cn_ok(m.maintain("update", "preserve"))
+  debug_assert(r.mono >= 2700000L && mt_op(st).failure_code == "prepare_failed" && mt_asked(r).length() == 0, "waited 45 minutes, gave up")
+  let q = mt_rig()
+  q.held = true
+  q.quit = true
+  let _ = q.maint().maintain("update", "preserve")
+  debug_assert(q.mono == 0L, "Quit: no wait at all")
+}
+
+test "maint: an update stages the pinned bundle, asks the owner from its helper, and its success is told once" {
+  let r = mt_rig()
+  r.settles("succeeded")
+  let m = r.maint()
+  let told : Array[String] = []
+  m.on_settled = fn(s) { told.push(mt_op(s).request_id) }
+  let st = cn_ok(m.maintain("update", "preserve"))
+  let ask = mt_asked(r)
+  debug_assert(ask.length() == 1 && ask[0].get_str("sourceApp") == Some(mt_dir + "/.maintenance-" + mt_id(1) + "/Agent VMM Host.app") && ask[0].get_str("targetReleaseId") == Some(published_host.release_id), "asked from the staged bundle")
+  debug_assert(ask[0].get_bool("confirmSharedHost") == Some(true) && ask[0].get("confirmDataDeletion").is_none(), "keeps data")
+  debug_assert(mt_op(st).outcome == "succeeded" && mt_op(st).phase == "completed" && told == [mt_id(1)], "succeeded, told once")
+  let _ = m.state()
+  debug_assert(told.length() == 1, "never told twice")
+  // (the settled request's helper is kept outside its bundle; the bundle and the download cache go)
+  debug_assert(r.has(mt_dir + "/.lifecycle-helper/Agent VMM Host.app" + mt_life) && !r.has(mt_dir + "/.maintenance-" + mt_id(1) + "/Agent VMM Host.app"), "helper retained, bundle removed")
+}
+
+test "maint: a reset reinstall and an uninstall carry the data deletion; a finished reset tells the service once" {
+  let r = mt_rig()
+  r.settles("succeeded")
+  let m = r.maint()
+  let resets = [0]
+  m.on_reset = fn() { resets[0] += 1; Ok(()) }
+  let _ = cn_ok(m.maintain("reinstall", "reset"))
+  let ask = mt_asked(r)
+  debug_assert(ask[0].get_bool("confirmDataDeletion") == Some(true) && resets[0] == 1, "reset asked and told")
+  // (an uninstall with the installed helper of this release runs from its retained copy, downloading nothing)
+  let u = mt_rig()
+  u.settles("succeeded")
+  u.paths.push(mt_app + mt_life)
+  let _ = cn_ok(u.maint().maintain("uninstall", "reset"))
+  debug_assert(!mt_fetched(u) && mt_asked(u)[0].get("sourceApp").is_none(), "uninstalled from the installed helper: " + u.log.join(" | "))
+  debug_assert(cn_some(u.files.get("/M/comma.json")).contains("\"nativeConfirmed\":true"), "the page's confirmation is kept")
+}
+
+test "maint: a refusal or an unreadable answer pauses the request; Continue takes the same id; a retry backs off" {
+  let r = mt_rig()
+  r.owner = fn(_s) { Err(cn_fail("maintenance_rejected")) }
+  let m = r.maint()
+  let st = cn_ok(m.maintain("update", "preserve"))
+  debug_assert(mt_op(st).outcome == "failed" && mt_op(st).failure_code == "maintenance_rejected" && m.due_at() == 0L, "paused, no retry")
+  r.settles("succeeded")
+  let resumed = cn_ok(m.resume(mt_id(1)))
+  debug_assert(mt_op(resumed).outcome == "succeeded" && mt_asked(r).length() == 2 && mt_asked(r)[1].get_str("requestId") == Some(mt_id(1)) && mt_asked(r)[1].get_bool("continue") == Some(true), "continued as the same request")
+  debug_assert(m.resume(mt_id(9)).is_err(), "another id is not this owner's")
+  // (an answer the owner never gave (Quit or the deadline killed the helper): tried again, 1 s then 2 s)
+  let q = mt_rig()
+  q.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  let n = q.maint()
+  let _ = n.maintain("update", "preserve")
+  debug_assert(n.due_at() == 2000L, "in 1 s")
+  q.now = 2000L
+  n.wake()
+  debug_assert(n.due_at() == 4000L && mt_asked(q).length() == 2, "again, then in 2 s")
+  // (past its 45 minutes it stops by itself)
+  q.now = 3000000L
+  n.wake()
+  debug_assert(n.due_at() == 0L && mt_asked(q).length() == 2, "the window closed")
+}
+
+test "maint: a new request stops the owner's running executor and supersedes it; force recovery names the regular one" {
+  let r = mt_rig()
+  let old = mt_id(7)
+  r.receipts.set(old, mt_receipt(old, "update", "preserve", "pending"))
+  r.newest = mt_receipt(old, "update", "preserve", "pending")
+  r.pids = "  4242 " + mt_dir + "/.maintenance-" + old + "/Agent VMM Host.app" + mt_life + "\n  99 /bin/other"
+  r.settles("succeeded")
+  let _ = cn_ok(r.maint().maintain("reinstall", "reset"))
+  debug_assert(r.log.contains("/bin/kill -s") && r.pids == "", "TERM, then KILL")
+  debug_assert(mt_asked(r)[0].get_str("supersedesRequestId") == Some(old), "superseded the running one")
+  // (force recovery over a stuck regular request: it names it, and once done that request never shows again)
+  let f = mt_rig()
+  f.files.set("/M/comma.json", "{\"version\":2,\"requestId\":\"" + mt_id(5) + "\",\"action\":\"uninstall\",\"dataPolicy\":\"reset\",\"targetApp\":\"" + mt_app + "\",\"artifact\":{\"release_id\":\"x\",\"path\":\"p\",\"sha256\":\"s\",\"size\":1},\"nativeConfirmed\":true,\"failureCode\":\"outcome_unknown\"}")
+  let fm = f.maint()
+  debug_assert(fm.state().force_recovery_recommended, "force recommended")
+  f.settles("succeeded", more=",\"force\":true,\"targetReleaseId\":\"" + published_host.release_id + "\",\"supersedesRequestId\":\"" + mt_id(5) + "\"")
+  let st = cn_ok(fm.maintain("reinstall", "reset", force=true))
+  debug_assert(mt_asked(f)[0].get_bool("force") == Some(true) && mt_asked(f)[0].get_str("supersedesRequestId") == Some(mt_id(5)), "forced, superseding the stuck one")
+  debug_assert(mt_op(st).outcome == "succeeded" && f.files.get("/M/comma.json").is_none() && f.files.get("/M/comma.force.json").is_none(), "both records gone")
+  debug_assert(fm.maintain("update", "reset", force=true).is_err() && fm.maintain("explode", "preserve").is_err(), "force only for a reset reinstall")
+}
+
+// (the thread with a made-up Mac's maintenance and a made-up cloud: `answer` replies to each path)
+fn mt_run(g : RunRig, r : MtRig, answer : (String, String) -> (Int, String)) -> ComputeRun {
+  let m = r.maint()
+  let run = ComputeRun::make(ComputeRunDeps::{
+    session: fn() { g.now },
+    ports: g.r.ports(),
+    send: fn(s, m, p, b, _h) { g.sent.push(s.user + " " + m + " " + p + " " + b); answer(m, p) },
+    descriptor: fn(_s, _ws, reg) { Ok("{\"registration_id\":\"" + reg + "\"}") },
+    maintenance: fn() { m.state() },
+    disk: fn(last) { last },
+    intent_dir: "/d", helper: "/helper", eligible: true,
+    emit: fn(ev) { g.said.push(ev) },
+  }, Some(m), fn() { "lin@example.com" })
+  run.session_changed(1)
+  run
+}
+
+test "run: a maintenance action runs on the thread for the request shown, and its success is followed by the service" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.settles("succeeded")
+  let run = mt_run(g, r, fn(_m, _p) { (200, ch_reg) })
+  run.act(run.ui_gen, run.epoch, "repair", "ws-1", None, "")
+  debug_assert(run.err == "" && mt_asked(r).length() == 1 && mt_asked(r)[0].get_str("action") == Some("reinstall"), "Restart and repair: a reinstall keeping data")
+  debug_assert(run.settled_maint == mt_id(1), "its success followed")
+  // (a maintenance request no longer the one shown is dropped; one that cannot be asked says so)
+  run.act(run.ui_gen, run.epoch, "resume_maintenance", "ws-1", None, "m-old\nfailed")
+  debug_assert(mt_asked(r).length() == 1, "dropped")
+  run.act(run.ui_gen, run.epoch, "explode", "ws-1", None, "")
+  debug_assert(run.err == "action_failed", "unknown")
+}
+
+fn mt_recovery(g : RunRig) -> Array[(Option[comma_app::ComputeRecoveryPage], String)] {
+  let out : Array[(Option[comma_app::ComputeRecoveryPage], String)] = []
+  for ev in g.said { match ev { ComputeEv::Recovery(_, _, _, p, e, _) => out.push((p, e)); _ => () } }
+  out
+}
+
+test "recovery: the local page offered to the cloud; keys hold only for their epoch and confirmation; the choice is recovered" {
+  let g = run_rig()
+  let r = mt_rig()
+  let answer = g.r.answer
+  g.r.answer = fn(cmd, args) { if cmd == "local-registrations" { Ok("{\"registrations\":[{\"id\":\"reg-aaaa11112222\"},{\"id\":\"reg-2\"}],\"nextCursor\":\"c2\"}") } else { answer(cmd, args) } }
+  let cands = "{\"candidates\":[{\"id\":\"reg-aaaa11112222\",\"owner_id\":\"ws-1\",\"status\":\"ready\",\"environment_id\":\"env-1\"},{\"id\":\"reg-x\",\"owner_id\":\"ws-1\",\"status\":\"ready\",\"environment_id\":\"env-2\"}]}"
+  let run = mt_run(g, r, fn(_m, p) { if p.ends_with("/recovery/candidates") { (200, cands) } else { (200, ch_reg) } })
+  run.discover(run.ui_gen, run.epoch, 1, "ws-1", "")
+  let (page, err) = mt_recovery(g)[0]
+  let p = cn_some(page)
+  let rows = p.candidates.to_array()
+  debug_assert(err == "" && rows.length() == 1 && rows[0].label == "11112222" && p.next_cursor == "c2" && p.account == "lin@example.com" && p.confirmation_id == "s1", "only a local one the cloud names")
+  debug_assert(g.sent.contains("lin POST /v1/comma/workspaces/ws-1/compute-nodes/agent-vmm/recovery/candidates {\"registration_ids\":[\"reg-aaaa11112222\",\"reg-2\"]}"), "asked: " + g.sent.join(" | "))
+  let key = rows[0].key
+  // (another confirmation, or another epoch's page, recovers nothing)
+  run.recover(run.ui_gen, run.epoch, 1, key, "s0")
+  run.recover(run.ui_gen, run.epoch - 1, 1, key, "s1")
+  debug_assert(mt_recovery(g)[1].1 == "action_failed" && mt_recovery(g)[2].1 == "action_failed" && cn_count(g.r.log, "registration-recover") == 0, "refused")
+  run.recover(run.ui_gen, run.epoch, 1, key, "s1")
+  debug_assert(mt_recovery(g)[3].0.is_none() && mt_recovery(g)[3].1 == "" && cn_count(g.r.log, "registration-recover") == 1, "recovered: " + g.r.log.join(","))
+  // (a new session lets every key go)
+  g.now = Some(run_session("lin", "s2"))
+  run.session_changed(run.ui_gen + 1)
+  run.recover(run.ui_gen, run.epoch, 1, key, "s2")
+  debug_assert(mt_recovery(g)[4].1 == "action_failed", "a key of the epoch before")
+  // (a cloud that does not answer says so; an answer of another shape is no answer)
+  debug_assert(compute_recovery_candidates("{\"candidates\":[{\"id\":\"r\",\"owner_id\":\"w\",\"status\":\"removed\",\"environment_id\":\"e\"}]}") is Err(_), "a status it cannot recover from")
+  debug_assert(compute_registration_page("{\"registrations\":[{\"id\":\"\"}]}") is Err(_) && compute_registration_page("{}") == Ok(([], "")), "local page shapes")
+}
+
+test "prep: an entry climbing out of the folder is refused; a kept part resumes on its validator; a redirect off HTTPS fails" {
+  let total = "\n1 file, 10 bytes uncompressed, 5 bytes compressed:  50.0%"
+  for bad in ["../etc/passwd", "/etc/passwd", "a/../../x"] {
+    debug_assert(!host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\n-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 " + bad + total), "refused: " + bad)
+  }
+  debug_assert(host_zip_ok("Archive: x\nZip file size: 100 bytes, number of entries: 1\n-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 Agent VMM Host.app/a b..c" + total), "a name with dots is fine")
+  debug_assert(host_validator("HTTP/1.1 302 Found\r\nETag: \"old\"\r\n\r\nHTTP/2 200\r\nlast-modified: Mon\r\netag: \"v1\"\r\n") == "\"v1\"", "the last answer's ETag")
+  let r = mt_rig()
+  let part = mt_dir + "/.prepared/Host.zip.part"
+  r.paths.push(part)
+  r.files.set(part + ".json", "{\"url\":\"https://dl.example/" + published_host.path + "\",\"validator\":\"\\\"v1\\\"\"}")
+  let _ = r.maint().maintain("update", "preserve")
+  let curl : Array[String] = []
+  for x in r.log { if x.starts_with("curl ") { curl.push(x) } }
+  debug_assert(curl.length() == 1 && curl[0].contains("--continue-at -") && curl[0].contains("If-Range: \"v1\"") && !curl[0].contains("--location"), "one request, resumed on its validator: " + curl.join(" | "))
+  // (a redirect to HTTP, or to a URL with credentials, is never asked)
+  for bad in ["https://user:pass@evil.example/h.zip", "http://evil.example/h.zip"] {
+    let b = mt_rig()
+    b.redirect = bad
+    let _ = b.maint().maintain("update", "preserve")
+    let asked : Array[String] = []
+    for x in b.log { if x.starts_with("curl ") { asked.push(x) } }
+    debug_assert(asked.length() == 1 && !b.has(mt_dir + "/.prepared/Host.zip.part"), "one request, none to " + bad)
+  }
+  debug_assert(host_redirect_target("https://dl.example/a/b.zip", "/c/d.zip") == "https://dl.example/c/d.zip" && host_redirect_target("https://dl.example/a/b.zip", "e.zip") == "https://dl.example/a/e.zip", "relative targets")
+  debug_assert(host_redirect_target("https://dl.example/a/b.zip", "?sig=1") == "https://dl.example/a/b.zip?sig=1" && host_redirect_target("https://dl.example/a/b.zip", "//cdn.example/x.zip") == "https://cdn.example/x.zip", "a query alone keeps the file; scheme-relative on HTTPS")
+  // (a plain download is one request; redirects past five are refused)
+  let one = mt_rig()
+  let _ = one.maint().maintain("update", "preserve")
+  let loops = mt_rig()
+  loops.redirect = "/again"
+  let _ = loops.maint().maintain("update", "preserve")
+  let count = fn(r : MtRig) { let mut n = 0; for x in r.log { if x.starts_with("curl ") { n += 1 } }; n }
+  debug_assert(count(one) == 1 && count(loops) == 6, "one request; five redirects followed, then refused: " + count(loops).to_string())
+  let q = mt_rig()
+  q.listing = "Archive: x\nZip file size: 100 bytes, number of entries: 1\n-rw-r--r--  3.0 unx 10 tx stor 24-Jan-01 12:00 ../x" + total
+  let st = cn_ok(q.maint().maintain("update", "preserve"))
+  debug_assert(!q.log.contains("/usr/bin/ditto -x") && mt_op(st).failure_code == "prepare_failed", "never unpacked")
+}
+
+test "maint: a process listing that fails is said, never taken as no executor; nothing is asked" {
+  let r = mt_rig()
+  let old = mt_id(7)
+  r.receipts.set(old, mt_receipt(old, "update", "preserve", "pending"))
+  r.newest = mt_receipt(old, "update", "preserve", "pending")
+  r.ps_broken = true
+  debug_assert(r.maint().maintain("reinstall", "reset").is_err() && mt_asked(r).length() == 0, "refused, nothing asked")
+}
+
+test "maint: a forced reset whose reset cannot be told stays to be finished: its record and completion are not written" {
+  let f = mt_rig()
+  f.files.set("/M/comma.json", "{\"version\":2,\"requestId\":\"" + mt_id(5) + "\",\"action\":\"uninstall\",\"dataPolicy\":\"reset\",\"targetApp\":\"" + mt_app + "\",\"artifact\":{\"release_id\":\"x\",\"path\":\"p\",\"sha256\":\"s\",\"size\":1},\"nativeConfirmed\":true}")
+  f.settles("succeeded", more=",\"force\":true,\"targetReleaseId\":\"" + published_host.release_id + "\"")
+  let m = f.maint()
+  let told : Array[String] = []
+  m.on_reset = fn() { Err("a binding cannot be marked") }
+  m.on_settled = fn(s) { told.push(mt_op(s).request_id) }
+  debug_assert(m.maintain("reinstall", "reset", force=true).is_err(), "said")
+  debug_assert(f.files.get("/M/comma.force.json").is_some() && f.files.get("/M/comma.force-completed.json").is_none() && told.length() == 0, "kept, not told")
+}
+
+test "helper: only the run taken over ends: a later run, or none going, is never touched" (w : World) {
+  let (active, wanted) = (AtomicInt::new(5), AtomicInt::new(5))
+  debug_assert(match compute_run(w, "/bin/sh", ["-c", "sleep 30"], "", 30000, preempt=(active, wanted)) { Err(e) => e.reason == "outcome_unknown"; _ => false }, "ended")
+  active.store(6)
+  debug_assert(compute_run(w, "/bin/sh", ["-c", "printf ok"], "", 5000, preempt=(active, wanted)) == Ok("ok"), "a later run goes on")
+  active.store(0)
+  wanted.store(0)
+  debug_assert(compute_run(w, "/bin/sh", ["-c", "printf ok"], "", 5000, preempt=(active, wanted)) == Ok("ok"), "none going: nothing ended")
+}
+
+test "maint: a run continued at start is taken over; its receipt is still read after; the request it ended is named" {
+  let r = mt_rig()
+  r.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  let _ = r.maint().maintain("update", "preserve")
+  // (a new launch continues it; the page takes it over mid-run)
+  r.owner = fn(_s) { r.wanted.store(r.active.load()); Err(compute_failure("taken over", reason="outcome_unknown")) }
+  let m = r.maint()
+  let n = r.log.length()
+  debug_assert(m.continue_pending(), "continued")
+  let after : Array[String] = []
+  for i in n..<r.log.length() { after.push(r.log[i]) }
+  let mut asked_at = -1
+  for i in 0..<after.length() {
+    if after[i].starts_with("ask ") { asked_at = i }
+  }
+  debug_assert(m.aborted == mt_id(1) && r.active.load() == 0, "named, nothing going")
+  let mut read_after = false
+  for i in 0..<after.length() {
+    if i > asked_at && after[i].ends_with("maintenance-status") { read_after = true }
+  }
+  debug_assert(asked_at >= 0 && read_after, "its receipt read once it ended: " + after.join(" | "))
+}
+
+test "run: a take-over goes on the request it ended alone; never on one that since succeeded, nor on another process's" {
+  let g = run_rig()
+  let r = mt_rig()
+  // (Restart and repair runs; the page takes it over, and the owner refused it meanwhile: it now shows as failed)
+  r.owner = fn(_s) { r.wanted.store(r.active.load()); Err(cn_fail("maintenance_rejected")) }
+  let run = mt_run(g, r, fn(_m, _p) { (200, ch_reg) })
+  run.act(run.ui_gen, run.epoch, "repair", "ws-1", None, "")
+  let a = mt_id(1)
+  r.settles("succeeded")
+  // (confirmed on what the page showed as it ran: that request, under way)
+  run.act(run.ui_gen, run.epoch, "force_recovery", "ws-1", None, a + "\npending", seq=3)
+  debug_assert(mt_asked(r).length() == 2 && mt_asked(r)[1].get_bool("force") == Some(true), "taken over: " + r.log.join(" | "))
+  debug_assert(match g.said[g.said.length() - 1] { ComputeEv::MaintDone(_, 3) => true; _ => false }, "its own number is through")
+  // (an old confirmation on a request that has since succeeded goes nowhere)
+  let g2 = run_rig()
+  let w = mt_rig()
+  let done = mt_id(6)
+  w.files.set("/M/comma.json", "{\"version\":2,\"requestId\":\"" + done + "\",\"action\":\"update\",\"dataPolicy\":\"preserve\",\"targetApp\":\"" + mt_app + "\",\"artifact\":{\"release_id\":\"x\",\"path\":\"p\",\"sha256\":\"s\",\"size\":1}}")
+  w.receipts.set(done, mt_receipt(done, "update", "preserve", "succeeded"))
+  w.newest = mt_receipt(done, "update", "preserve", "succeeded")
+  let run2 = mt_run(g2, w, fn(_m, _p) { (200, ch_reg) })
+  match run2.maint { Some(m) => m.aborted = done; None => () }
+  run2.act(run2.ui_gen, run2.epoch, "force_recovery", "ws-1", None, done + "\npending")
+  debug_assert(mt_asked(w).length() == 0, "never on a success")
+  // (another process saved its own request since: never written over)
+  let q = mt_rig()
+  q.files.set("/M/comma.json", "{\"version\":2,\"requestId\":\"" + mt_id(8) + "\",\"action\":\"update\",\"dataPolicy\":\"preserve\",\"targetApp\":\"" + mt_app + "\",\"artifact\":{\"release_id\":\"x\",\"path\":\"p\",\"sha256\":\"s\",\"size\":1}}")
+  debug_assert(q.maint().maintain("reinstall", "reset", expect="").is_err() && mt_asked(q).length() == 0, "none shown, one saved since: refused under the lock")
+  // (A shown under way, A succeeded since: refused under the lock)
+  let v = mt_rig()
+  v.files.set("/M/comma.json", "{\"version\":2,\"requestId\":\"" + mt_id(6) + "\",\"action\":\"update\",\"dataPolicy\":\"preserve\",\"targetApp\":\"" + mt_app + "\",\"artifact\":{\"release_id\":\"x\",\"path\":\"p\",\"sha256\":\"s\",\"size\":1}}")
+  v.receipts.set(mt_id(6), mt_receipt(mt_id(6), "update", "preserve", "succeeded"))
+  debug_assert(v.maint().maintain("reinstall", "reset", expect=mt_id(6) + "\npending").is_err() && mt_asked(v).length() == 0, "a success since: refused")
+  // (the page told of run 1 while run 2 goes: taking over 1 never ends 2)
+  debug_assert(!compute_taken_over(AtomicInt::new(2), AtomicInt::new(1)), "run 2 goes on")
+  // (a disconnect lets a reset's rebind go)
+  run.rebind = Some((run.epoch, "ws-1"))
+  run.act(run.ui_gen, run.epoch, "remove", "ws-1", None, "")
+  debug_assert(run.rebind.is_none(), "no rebind after a disconnect")
+}
+
+test "run: a state showing another request's success (an obsolete one's) never reaches the service" {
+  let g = run_rig()
+  let r = mt_rig()
+  let other = mt_receipt(mt_id(9), "uninstall", "reset", "succeeded")
+  r.receipts.set(mt_id(1), mt_receipt(mt_id(1), "update", "preserve", "superseded"))
+  r.newest = other
+  let run = mt_run(g, r, fn(_m, _p) { (200, ch_reg) })
+  run.act(run.ui_gen, run.epoch, "update_host", "ws-1", None, mt_id(9) + "\nsucceeded")
+  debug_assert(run.settled_maint == "", "not followed: " + run.settled_maint)
+}
+
+test "maint: a record that cannot be written keeps the request's bundle and says so; a lock that cannot be had is no wait" {
+  let r = mt_rig()
+  r.settles("succeeded")
+  r.write_fails = ".lifecycle-helper"
+  debug_assert(r.maint().maintain("update", "preserve").is_err(), "said")
+  debug_assert(r.has(mt_dir + "/.maintenance-" + mt_id(1) + "/Agent VMM Host.app"), "the bundle kept")
+  let q = mt_rig()
+  q.lock_fails = true
+  debug_assert(q.maint().maintain("update", "preserve").is_err() && q.mono == 0L, "no wait")
+  let path = comma_store::temp_dir() + "/p34a-not-a-db-" + compute_uuid() + ".sqlite"
+  debug_assert(fs_write_atomic(path, "this is not a SQLite database: it is only words, long enough that SQLite reads its header and refuses it"), "written")
+  debug_assert(compute_sqlite_lock(path) is Err(_), "a file that is no database is said at once")
+  let _ = ls_fs_remove(path)
+}
+
+test "run: A, B, then A again: only B is kept beside A, and a Host reset marks it" {
+  let g = run_rig()
+  let run = mt_run(g, mt_rig(), fn(_m, _p) { (200, ch_reg) })
+  g.now = Some(run_session("kai", "s9"))
+  run.session_changed(run.ui_gen + 1)
+  g.now = Some(run_session("lin", "s2"))
+  run.session_changed(run.ui_gen + 1)
+  debug_assert(run.others.length() == 1 && run.others[0].0 == "https://api.example\nkai", "B alone")
+  match run.maint { Some(m) => debug_assert((m.on_reset)() is Ok(_), "marked"); None => panic("no maint") }
+}
+
+test "recovery: an ask the session changed under reads the session cleanly first, then answers the epoch asked" {
+  let g = run_rig()
+  let run = mt_run(g, mt_rig(), fn(_m, _p) { (200, "{\"candidates\":[]}") })
+  let (gen, e) = (run.ui_gen, run.epoch)
+  g.now = Some(run_session("kai", "s9"))
+  run.discover(gen, e, 4, "ws-1", "")
+  let n = g.said.length()
+  debug_assert(match g.said[n - 1] { ComputeEv::Recovery(_, x, 4, None, "action_failed", false) => x == e; _ => false }, "answered under the epoch asked")
+  debug_assert(match g.said[n - 2] { ComputeEv::State(_, x, _, _, _, _, _, _) => x == e + 1; _ => false }, "the new epoch said first")
+}
+
+test "lock: Electron's SQLite write lock excludes a second holder until let go" {
+  let path = comma_store::temp_dir() + "/p34a-maint-lock-" + compute_uuid() + ".sqlite"
+  let a = cn_some(cn_ok(compute_sqlite_lock(path)))
+  debug_assert(compute_sqlite_lock(path) == Ok(None), "held")
+  compute_sqlite_unlock(a)
+  let b = cn_some(cn_ok(compute_sqlite_lock(path)))
+  compute_sqlite_unlock(b)
+}
+
+test "page: the desktop host offers Force recovery" {
+  match compute_node_host(true) {
+    Some(_) => debug_assert(match comma_app::compute_port() { Some(p) => p.force_available; None => false }, "offered")
+    None => panic("no host")
+  }
+  compute_node_close()
+}
+
+test "maint: a regular reset or uninstall that succeeded is told once even when its cleanup cannot write; its bundle stays" {
+  for action in ["reinstall", "uninstall"] {
+    let r = mt_rig()
+    // (no Host installed: an uninstall stages its own bundle too)
+    if action == "uninstall" { r.paths.clear() }
+    r.settles("succeeded")
+    r.write_fails = ".lifecycle-helper"
+    let m = r.maint()
+    let resets = [0]
+    let told = [0]
+    m.on_reset = fn() { resets[0] += 1; Ok(()) }
+    m.on_settled = fn(_s) { told[0] += 1 }
+    debug_assert(m.maintain(action, "reset").is_err(), action + ": the cleanup's failure said")
+    debug_assert(resets[0] == 1 && told[0] == 1, action + ": told once")
+    debug_assert(r.has(mt_dir + "/.maintenance-" + mt_id(1) + "/Agent VMM Host.app"), action + ": its bundle kept")
+  }
+}
+
+test "run: a run starting is said in one state with what it runs; its end in another; the start's state names it" {
+  let g = run_rig()
+  let r = mt_rig()
+  let seen : Array[(Int, String)] = []
+  r.owner = fn(_s) {
+    // (while the owner runs: the last state said names this run and its request under way)
+    match g.said[g.said.length() - 1] {
+      ComputeEv::State(_, _, _, _, Some(h), _, _, a) => seen.push((a, match h.operation { Some(o) => o.request_id + "\n" + o.outcome; None => "" }))
+      _ => ()
+    }
+    Ok("{}")
+  }
+  let run = mt_run(g, r, fn(_m, _p) { (200, ch_reg) })
+  run.act(run.ui_gen, run.epoch, "repair", "ws-1", None, "")
+  debug_assert(seen.length() == 1 && seen[0].0 != 0 && seen[0].0 == (match run.maint { Some(m) => m.gen; None => -1 }) && seen[0].1 == mt_id(1) + "\npending", "named with its request: " + seen.length().to_string() + " " + (if seen.length() > 0 { seen[0].0.to_string() + " " + seen[0].1 } else { "" }))
+  debug_assert(match g.said[g.said.length() - 2] { ComputeEv::State(_, _, _, _, _, _, _, a) => a == 0; _ => false }, "its end said as none going")
+}
+
+test "run: the page's generation sent before the thread ran is taken first: what the start says reaches the page" {
+  let g = run_rig()
+  let r = mt_rig()
+  r.owner = fn(_s) { Err(compute_failure("stopped", reason="outcome_unknown")) }
+  let _ = r.maint().maintain("update", "preserve")
+  r.owner = fn(_s) { Ok("{}") }
+  let run = mt_run(g, r, fn(_m, _p) { (200, ch_reg) })
+  // (as the app starts: the thread made under generation 0, the page already at 1, a Refresh after it)
+  run.ui_gen = 0
+  let queued : Array[ComputeCmd] = [ComputeCmd::Session(3), ComputeCmd::Refresh]
+  debug_assert(run.take_start(queued) && run.ui_gen == 3 && queued.length() == 1, "taken, the rest kept")
+  let before = g.said.length()
+  run.maint_start()
+  let mut said = 0
+  for i in before..<g.said.length() {
+    match g.said[i] { ComputeEv::State(x, _, _, _, _, _, _, _) => { debug_assert(x == 3, "said for the page's generation"); said += 1 }; _ => () }
+  }
+  debug_assert(said > 0, "said")
+  debug_assert(!run.take_start([ComputeCmd::Quit]), "Quit first ends it")
+}

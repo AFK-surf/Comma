@@ -20,6 +20,8 @@ def forkFinish (source sessionId attrs : Term) (copy : Bool)
      ("input_dedupe", ← forkDedupe messages),
      ("summary_sequence", ← if copy then field source "summary_sequence" else pure (i 0)),
      ("compacted_through", forkThrough),
+     ("clear_floor", i 0),
+     ("clear_seq", i 0),
      ("summary", ← if copy then field source "summary" else pure nil),
      ("handover", ← if copy then pure (source.get (a "handover")) else pure nil),
      ("provider_compaction", ← if copy then field source "provider_compaction" else pure nil),

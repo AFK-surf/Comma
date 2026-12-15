@@ -172,7 +172,7 @@ fn list_row(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::A
 }
 
 // (the covers of the gallery's `cards` read as each comes within `app_cover_near` of the view, checked before each
-// frame while the gallery is shown; a card not laid out yet is looked at again next frame)
+// frame while the gallery is shown; a card made (which wakes a frame) or not laid out yet is looked at next frame)
 fn read_near_covers(body : view::View, cards : Array[(view::View, String)]) -> Unit {
   let _ = body.when_active(fn() {
     let hook = ui::on_before_frame(fn() {
@@ -327,6 +327,9 @@ fn gallery(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::Ap
           let _ = held.grid_in(fn() { room.width() }, fn() { apps.length() }, min_col_w=app_card_min_width, gap=comma_tokens::space_lg, fn(cell : view::View, i : Int) {
             let a = apps[i]
             cards.push((gallery_card(cell, layer, m, a, col, settings), a.id))
+            // (a card made as the frame is built comes after this frame's look at the covers: one more frame looks at it,
+            // whatever else asks for one or not)
+            ui::wake_after(16.0)
           })
         })
         read_near_covers(body, cards)

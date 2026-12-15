@@ -336,7 +336,8 @@ defmodule CommaWeb.CommaEventsContractTest do
           {state.participant_subscribers,
            put_in(state, [:participant_statuses, {conversation_id, participant_id}], %{
              "activity" => activity,
-             "wait" => Keyword.get(opts, :wait)
+             "wait" => Keyword.get(opts, :wait),
+             "execution_activity" => Keyword.get(opts, :execution_activity)
            })}
         end)
 
@@ -1350,6 +1351,118 @@ defmodule CommaWeb.CommaEventsContractTest do
 
     SystemsRuntime.Proc.exit(lead_owner, :kill)
     SystemsRuntime.Proc.exit(reviewer_owner_2, :kill)
+  end
+
+  test "Task SSE streams active async-tool progress and public execution fields while still filtering wait_for" do
+    %{workspace: workspace, session: session} =
+      create_fixture("task-live-tool-progress@example.com")
+
+    {:ok, task} = SalixClientFake.create_group_conversation(workspace, %{"kind" => "agent_task"})
+    task_id = task["conversation_id"]
+    group_id = workspace["default_group_id"]
+    lead_id = SalixStore.Ids.new_participant_id()
+    waiter_id = SalixStore.Ids.new_participant_id()
+    started_at = 1_780_000_000_000
+
+    lead_owner = spawn(fn -> SystemsClock.sleep(:infinity) end)
+    waiter_owner = spawn(fn -> SystemsClock.sleep(:infinity) end)
+
+    SalixClientFake.put_task_participants(task_id, [
+      %{
+        "participant_id" => lead_id,
+        "agent_id" => "agt_worker_live",
+        "name" => "Lead (Claude)",
+        "owner" => lead_owner
+      },
+      %{
+        "participant_id" => waiter_id,
+        "agent_id" => "agt_worker_waiter",
+        "name" => "Waiter",
+        "owner" => waiter_owner
+      }
+    ])
+
+    SalixClientFake.put_task_worker_sessions(task_id, [
+      %{
+        "participant_id" => lead_id,
+        "agent_id" => "agt_worker_live",
+        "name" => "Lead (Claude)",
+        "slot" => "lead",
+        "label" => "Lead (Claude)",
+        "is_primary" => true,
+        "owner" => lead_owner
+      },
+      %{
+        "participant_id" => waiter_id,
+        "agent_id" => "agt_worker_waiter",
+        "name" => "Waiter",
+        "slot" => "waiter",
+        "label" => "Waiter",
+        "is_primary" => false,
+        "owner" => waiter_owner
+      }
+    ])
+
+    SalixClientFake.put_task_status(
+      workspace,
+      task_id,
+      lead_id,
+      %{
+        "state" => "active",
+        "status" => "Running tool",
+        "updated_at" => 10,
+        "wait_tool" => "web.read_pages",
+        "wait_started_at" => started_at
+      },
+      wait: %{"tool_name" => "web.read_pages", "started_at_ms" => started_at},
+      execution_activity: %{
+        "phase" => "execution",
+        "status" => "running",
+        "summary_class" => "public",
+        "tool_name" => "web.read_pages",
+        "goal" => "Reading docs.example.com",
+        "target" => "docs.example.com",
+        "exact_scope" => false
+      }
+    )
+
+    SalixClientFake.put_task_status(
+      workspace,
+      task_id,
+      waiter_id,
+      %{"state" => "active", "status" => "Waiting", "updated_at" => 11},
+      wait: %{"reason" => "waiting for reply"}
+    )
+
+    body =
+      user_req(
+        session["token"],
+        :get,
+        "/v1/comma/groups/#{group_id}/conversations/events?conversation_id=#{task_id}&wait=0"
+      )
+      |> expect_status(200)
+
+    [snapshot] = sse_payloads(body, "task_participant_statuses")
+
+    assert [lead] = snapshot["participants"]
+    assert lead["participant_id"] == lead_id
+    assert lead["state"] == "active"
+    assert lead["wait_tool"] == "web.read_pages"
+    assert lead["wait_started_at"] == started_at
+    assert lead["tool_name"] == "web.read_pages"
+    assert lead["tool_goal"] == "Reading docs.example.com"
+    assert lead["tool_target"] == "docs.example.com"
+
+    assert Enum.any?(snapshot["worker_sessions"] || [], fn ws ->
+             ws["participant_id"] == lead_id and ws["state"] == "active"
+           end)
+
+    assert Enum.any?(snapshot["worker_sessions"] || [], fn ws ->
+             ws["participant_id"] == waiter_id and ws["state"] == "waiting"
+           end)
+
+    SystemsRuntime.Proc.exit(lead_owner, :kill)
+    SystemsRuntime.Proc.exit(waiter_owner, :kill)
   end
 
   test "A-P1-2: legacy participants array receives primary active status when worker_sessions recovers primary" do

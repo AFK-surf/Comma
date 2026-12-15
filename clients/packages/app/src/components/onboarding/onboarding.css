@@ -1088,19 +1088,6 @@
   pointer-events: none;
 }
 
-/* Close presses through the product's button rule; the volume control
-   reports its own press. */
-.comma-onboarding .comma-onboarding-corner-button[data-pointer-pressed="true"] {
-  scale: var(--motion-scale-pressed);
-}
-
-.comma-onboarding
-  .comma-onboarding-corner-button:is(:active, [data-pointer-pressed="true"]) {
-  transition-duration:
-    var(--motion-duration-state-change), var(--motion-duration-state-change),
-    var(--motion-duration-feedback-in);
-}
-
 /* Hovered, or with its slider open. */
 .comma-onboarding .comma-onboarding-corner-button[aria-expanded="true"] {
   background: var(--color-alpha-white-20);
@@ -1608,10 +1595,6 @@
   line-height: var(--text-sm--line-height);
   outline: none;
   transition: scale var(--motion-duration-feedback-out) var(--motion-easing-smooth-out);
-}
-
-.comma-onboarding .comma-onboarding-chip:active {
-  transition-duration: var(--motion-duration-feedback-in);
 }
 
 .comma-onboarding-chip::before {

@@ -443,23 +443,6 @@ defmodule SalixIM.Provider do
   end
 
   @doc """
-  The activation's passive sources: staged `no_wake` inputs that rode in
-  with another input that woke the activation, such as a finished meeting's
-  `meeting.completed` context (`SalixAgent.InternalSession.passive_source_ids/2`).
-  They ask for nothing, so they neither grant nor restrict what the
-  activation may do. Only a Router or Session tool call names them; a CMFT
-  call names none.
-  """
-  @spec passive_source_ids(map()) :: [String.t()]
-  def passive_source_ids(context) when is_map(context) do
-    (context["passive_source_message_ids"] || context[:passive_source_message_ids])
-    |> List.wrap()
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
-  end
-
-  def passive_source_ids(_context), do: []
-
-  @doc """
   The origin a send without an explicit destination defaults to: the
   `"reply_origin"` of a call that bound the acting person apart (the CMFT MCP
   gateway; `nil` when its reply sources name no single destination, so the
@@ -550,26 +533,18 @@ defmodule SalixIM.Provider do
 
       "lark" ->
         call_external(scope, connect_id, "lark", api, params, fn connect ->
-          with :ok <-
-                 SalixIM.Provider.Lark.MeetingActivationAuthorization.authorize(
-                   scope,
-                   connect,
-                   api,
-                   params
-                 ) do
-            case api do
-              "lark.post_task_card" ->
-                SalixIM.LarkTaskCard.post(scope, connect, params)
+          case api do
+            "lark.post_task_card" ->
+              SalixIM.LarkTaskCard.post(scope, connect, params)
 
-              "lark.leave_thread" ->
-                SalixIM.LarkThreadTaskBinding.leave_thread(scope, connect, params)
+            "lark.leave_thread" ->
+              SalixIM.LarkThreadTaskBinding.leave_thread(scope, connect, params)
 
-              "lark.bind_thread_to_task" ->
-                SalixIM.LarkThreadTaskBinding.bind_thread_to_task(scope, connect, params)
+            "lark.bind_thread_to_task" ->
+              SalixIM.LarkThreadTaskBinding.bind_thread_to_task(scope, connect, params)
 
-              _other ->
-                SalixIM.Provider.Lark.call(scope.agent_id, connect, api, params, scope)
-            end
+            _other ->
+              SalixIM.Provider.Lark.call(scope.agent_id, connect, api, params, scope)
           end
         end)
 
@@ -580,26 +555,18 @@ defmodule SalixIM.Provider do
 
       "feishu" ->
         call_external(scope, connect_id, "feishu", api, params, fn connect ->
-          with :ok <-
-                 SalixIM.Provider.Feishu.MeetingActivationAuthorization.authorize(
-                   scope,
-                   connect,
-                   api,
-                   params
-                 ) do
-            case api do
-              "feishu.post_task_card" ->
-                SalixIM.FeishuTaskCard.post(scope, connect, params)
+          case api do
+            "feishu.post_task_card" ->
+              SalixIM.FeishuTaskCard.post(scope, connect, params)
 
-              "feishu.leave_thread" ->
-                SalixIM.FeishuThreadTaskBinding.leave_thread(scope, connect, params)
+            "feishu.leave_thread" ->
+              SalixIM.FeishuThreadTaskBinding.leave_thread(scope, connect, params)
 
-              "feishu.bind_thread_to_task" ->
-                SalixIM.FeishuThreadTaskBinding.bind_thread_to_task(scope, connect, params)
+            "feishu.bind_thread_to_task" ->
+              SalixIM.FeishuThreadTaskBinding.bind_thread_to_task(scope, connect, params)
 
-              _other ->
-                Feishu.call(scope.agent_id, connect, api, params, scope)
-            end
+            _other ->
+              Feishu.call(scope.agent_id, connect, api, params, scope)
           end
         end)
 

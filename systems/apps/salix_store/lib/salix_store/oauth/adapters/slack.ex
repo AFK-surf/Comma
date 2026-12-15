@@ -194,12 +194,48 @@ defmodule SalixStore.OAuth.Adapters.Slack do
   end
 
   @refused_errors ~w(token_revoked invalid_auth account_inactive)
+  @official_api_hosts ~w(slack.com api.slack.com files.slack.com)
+
+  @impl true
+  def credential_host_allowed?(host) when is_binary(host) do
+    normalized = host |> String.trim() |> String.downcase()
+
+    if normalized == "" do
+      false
+    else
+      normalized in allowed_hosts()
+    end
+  end
+
+  def credential_host_allowed?(_host), do: false
 
   @impl true
   def token_refused?(host, _status, %{"ok" => false, "error" => error}),
-    do: error in @refused_errors and Adapter.api_host?("slack", host, "slack.com")
+    do: error in @refused_errors and credential_host_allowed?(host)
 
   def token_refused?(_host, _status, _body), do: false
+
+  defp allowed_hosts do
+    override_host =
+      case Adapter.endpoint("slack", "api_host", nil) do
+        h when is_binary(h) and h != "" -> [String.downcase(String.trim(h))]
+        _ -> []
+      end
+
+    override_api_url_host =
+      case Adapter.endpoint("slack", "api_url", nil) do
+        url when is_binary(url) and url != "" ->
+          case URI.parse(url) do
+            %URI{host: h} when is_binary(h) and h != "" -> [String.downcase(String.trim(h))]
+            _ -> []
+          end
+
+        _ ->
+          []
+      end
+
+    Enum.uniq(@official_api_hosts ++ override_host ++ override_api_url_host)
+  end
 
   @impl true
   def validate_credential_value(value, scopes),

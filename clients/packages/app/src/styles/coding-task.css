@@ -709,12 +709,6 @@ button.comma-task-panel-pill:focus-visible .comma-task-coding-affordance {
   transition: scale var(--button-press-current-duration) var(--button-press-easing);
 }
 
-.comma-chat-pr-prompt-split:has(> button:active:not([aria-disabled="true"])) {
-  --button-press-current-duration: var(--button-press-in-duration);
-
-  scale: var(--button-press-scale);
-}
-
 .comma-chat-pr-prompt-split:has(> button:focus-visible) {
   box-shadow: var(--shadow-focus-gray-shadow-xs);
 }

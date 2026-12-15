@@ -117,12 +117,33 @@ def migrateFormat1 (state : Term) : KernelM Term := do
     firstWhere events.reverse
       (fun fact => do return (← access fact (b "kind")) == b "compaction_recovery")
   let merged ← merge derived ((← field state "compact_results").default empty)
+  let newCompactedSeq := Int.ofNat (first.length + results.length)
+  let storedClearFloor := (state.get (a "clear_floor")).default (i 0)
+  let handover := state.get (a "handover")
+  let clearHandover := handover.isMap &&
+    (handover.get (b "mode") == b "clear" || handover.get (a "mode") == b "clear")
+  let effClearFloor : Int :=
+    if storedClearFloor.isInteger && integerValue storedClearFloor > 0 then
+      integerValue storedClearFloor
+    else if clearHandover && boundary.isInteger && integerValue boundary > 0 then
+      integerValue boundary
+    else 0
+  let newClearSeq : Int :=
+    if effClearFloor ≤ 0 then 0
+    else if boundary.isInteger && effClearFloor ≥ integerValue boundary then newCompactedSeq
+    else msgs.foldl (fun acc m =>
+      let mid := m.get (a "id")
+      let mseq := m.get (a "seq")
+      if mid.isInteger && mseq.isInteger && integerValue mid ≤ effClearFloor then
+        max acc (integerValue mseq)
+      else acc) 0
   let next ← write state
     [("storage_format", i 3), ("messages", list msgs), ("events", list facts),
      ("async_results", list records), ("async_tool_calls", .map running),
      ("async_result_refs", refs),
      ("last_seq", i (Int.ofNat ordered.length)),
-     ("compacted_seq", i (Int.ofNat (first.length + results.length))),
+     ("compacted_seq", i newCompactedSeq),
+     ("clear_floor", i effClearFloor), ("clear_seq", i newClearSeq),
      ("archived_through", i 0), ("archive_chunks", list []), ("segment_catalog", list []),
      ("llm_failure_streak", streak), ("last_compaction_recovery", recovery),
      ("compact_results", merged)]

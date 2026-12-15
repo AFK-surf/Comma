@@ -17,9 +17,11 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   alias Salix.Bindings.IMUserAccounts
   alias Salix.Control.{Groups, OAuthBindings}
   alias SalixIM.Provider.LarkSuite.{Messages, Region}
+  alias SalixIM.Provider.Slack.PersonalMessages, as: SlackPersonalMessages
+  alias SalixStore.OAuth.EgressPolicy
   alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
-  @providers ~w(feishu lark)
+  @providers ~w(feishu lark slack)
   @target_types ~w(chat_id open_id)
 
   @impl true
@@ -80,9 +82,9 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          {:ok, settings} <- PersonalIM.get_settings_strict(workspace) do
       reply_to = blank_to_nil(params["reply_to_message_id"])
       reply_in_thread? = params["reply_in_thread"] == true
-      region = region_for(provider)
+      binding_alias = binding["alias"]
 
-      with :ok <-
+      with {:ok, _resolved_reply_to} <-
              verify_reply_target(
                reply_to,
                target_type,
@@ -91,7 +93,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
                group_id,
                workspace.salix_router_agent_id,
                user_id,
-               region
+               binding_alias
              ) do
         {target_label, target_label_verified?} =
           resolve_verified_target_label(
@@ -101,7 +103,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
             group_id,
             workspace.salix_router_agent_id,
             user_id,
-            region
+            binding_alias
           )
 
         sender_open_id =
@@ -173,7 +175,6 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          {:ok, target_id} <- require_nonblank(send_spec["target_id"], "target_id"),
          {:ok, text} <- require_nonblank(send_spec["text"], "text"),
          :ok <- verify_content_sha256(send_spec) do
-      region = region_for(provider)
       reply_to = blank_to_nil(send_spec["reply_to_message_id"])
 
       result =
@@ -191,24 +192,26 @@ defmodule CommaWeb.PersonalIMSendAdapter do
              :ok <- require_im_speak_scopes(provider, connection),
              :ok <- verify_sender_unchanged(connection, binding, send_spec["sender_open_id"]),
              {:ok, token} <-
-               resolve_user_token(provider, group_id, workspace.salix_router_agent_id, user_id),
-             :ok <-
-               verify_reply_target_with_token(reply_to, target_type, target_id, token, region),
+               resolve_user_token(
+                 provider,
+                 group_id,
+                 workspace.salix_router_agent_id,
+                 user_id,
+                 binding["alias"]
+               ),
+             {:ok, resolved_reply_to} <-
+               verify_reply_target_with_token(provider, reply_to, target_type, target_id, token),
              {:ok, sent} <-
-               Messages.send_as_user(
-                 %{"user_access_token" => token},
-                 %{
-                   "target_type" => target_type,
-                   "target_id" => target_id,
-                   "reply_to_message_id" => reply_to,
-                   "reply_in_thread" => send_spec["reply_in_thread"] == true,
-                   "text" => text,
-                   "attribution_applied" => send_spec["attribution_applied"] == true,
-                   "attribution_text" => send_spec["attribution_text"],
-                   "idempotency_key" => send_spec["idempotency_key"]
-                 },
-                 region
-               ) do
+               dispatch_send_as_user(provider, token, %{
+                 "target_type" => target_type,
+                 "target_id" => target_id,
+                 "reply_to_message_id" => resolved_reply_to,
+                 "reply_in_thread" => send_spec["reply_in_thread"] == true,
+                 "text" => text,
+                 "attribution_applied" => send_spec["attribution_applied"] == true,
+                 "attribution_text" => send_spec["attribution_text"],
+                 "idempotency_key" => send_spec["idempotency_key"]
+               }) do
           {:ok, sent}
         end
 
@@ -288,6 +291,44 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          workspace,
          actor_principal,
          user_id,
+         "slack",
+         _org_policy
+       ) do
+    bindings =
+      group_id
+      |> OAuthBindings.list()
+      |> Enum.filter(fn b ->
+        b["provider"] == "slack" and b["enabled"] != false and
+          b["alias"] in ["slack-member", "slack"] and
+          blank_to_nil(b["owner"]) in [nil, actor_principal]
+      end)
+
+    candidates =
+      Enum.filter(bindings, &(&1["alias"] == "slack-member")) ++
+        Enum.filter(bindings, &(&1["alias"] == "slack"))
+
+    Enum.find_value(candidates, {:error, :member_account_not_connected}, fn binding ->
+      with %{"connection_id" => conn_id} when is_binary(conn_id) and conn_id != "" <- binding,
+           {:ok, connection} <- SalixStore.OAuth.get(conn_id),
+           true <- connection["tenant"] == workspace.salix_tenant_id,
+           true <- connection["provider"] == "slack",
+           true <- slack_connection_owned_by?(connection, actor_principal, user_id, workspace.id) do
+        if connection["status"] not in [nil, "active"] do
+          {:error, :account_reauthorization_required}
+        else
+          {:ok, connection, binding}
+        end
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp require_verified_member_account(
+         group_id,
+         workspace,
+         actor_principal,
+         user_id,
          provider,
          org_policy
        ) do
@@ -321,6 +362,25 @@ defmodule CommaWeb.PersonalIMSendAdapter do
     end
   end
 
+  defp slack_connection_owned_by?(connection, actor_principal, user_id, workspace_id) do
+    owner = blank_to_nil(connection["owner"])
+
+    if not is_nil(owner) and owner != actor_principal do
+      false
+    else
+      case connection["comma_member"] do
+        %{"user_id" => uid, "workspace_id" => wid} ->
+          uid == user_id and wid == workspace_id
+
+        nil ->
+          owner == actor_principal
+
+        _other ->
+          false
+      end
+    end
+  end
+
   defp require_im_speak_enabled(%Workspace{kind: "team"}, %{
          disabled_personal_im_capabilities: disabled
        })
@@ -331,6 +391,12 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   end
 
   defp require_im_speak_enabled(_workspace, _org_policy), do: :ok
+
+  defp require_im_speak_scopes("slack", connection) do
+    if "chat:write" in EgressPolicy.normalized_scopes(connection),
+      do: :ok,
+      else: {:error, {:missing_scope, "slack", ["chat:write"]}}
+  end
 
   defp require_im_speak_scopes(provider, connection) do
     {:ok, required} = ScopeCatalog.capability_scopes("im_speak")
@@ -356,9 +422,11 @@ defmodule CommaWeb.PersonalIMSendAdapter do
       else: {:error, :sender_account_changed}
   end
 
-  defp resolve_user_token(provider, group_id, agent_id, user_id) do
-    alias_name = "#{provider}-member"
-    env_var = "#{String.upcase(provider)}_USER_ACCESS_TOKEN"
+  defp resolve_user_token(provider, group_id, agent_id, user_id, alias_name) do
+    env_var =
+      if provider == "slack",
+        do: "SLACK_USER_TOKEN",
+        else: "#{String.upcase(provider)}_USER_ACCESS_TOKEN"
 
     acting = %{
       "group_id" => group_id,
@@ -371,8 +439,23 @@ defmodule CommaWeb.PersonalIMSendAdapter do
     IMUserAccounts.access_token(provider, env_var, agent_id, alias_name, acting)
   end
 
-  defp verify_reply_target(nil, _target_type, _target_id, _provider, _group, _agent, _uid, _reg),
-    do: :ok
+  defp dispatch_send_as_user("slack", token, payload),
+    do: SlackPersonalMessages.send_as_user(token, payload)
+
+  defp dispatch_send_as_user(provider, token, payload),
+    do: Messages.send_as_user(%{"user_access_token" => token}, payload, region_for(provider))
+
+  defp verify_reply_target(
+         nil,
+         _target_type,
+         _target_id,
+         _provider,
+         _group,
+         _agent,
+         _uid,
+         _alias
+       ),
+       do: {:ok, nil}
 
   defp verify_reply_target(
          _reply_to,
@@ -382,7 +465,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          _group,
          _agent,
          _uid,
-         _r
+         _alias
        )
        when target_type != "chat_id",
        do: {:error, :reply_requires_chat_id}
@@ -395,33 +478,38 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          group_id,
          agent_id,
          uid,
-         region
+         alias_name
        ) do
-    case resolve_user_token(provider, group_id, agent_id, uid) do
+    case resolve_user_token(provider, group_id, agent_id, uid, alias_name) do
       {:ok, token} ->
-        verify_reply_target_with_token(reply_to, target_type, target_id, token, region)
+        verify_reply_target_with_token(provider, reply_to, target_type, target_id, token)
 
       {:error, _} ->
         {:error, :reply_message_not_found}
     end
   end
 
-  defp verify_reply_target_with_token(nil, _target_type, _target_id, _token, _region), do: :ok
+  defp verify_reply_target_with_token(_provider, nil, _target_type, _target_id, _token),
+    do: {:ok, nil}
 
-  defp verify_reply_target_with_token(_reply_to, target_type, _target_id, _token, _region)
+  defp verify_reply_target_with_token(_provider, _reply_to, target_type, _target_id, _token)
        when target_type != "chat_id",
        do: {:error, :reply_requires_chat_id}
 
-  defp verify_reply_target_with_token(reply_to, "chat_id", target_id, token, region) do
+  defp verify_reply_target_with_token("slack", reply_to, "chat_id", target_id, token) do
+    SlackPersonalMessages.verify_reply_message(token, target_id, reply_to)
+  end
+
+  defp verify_reply_target_with_token(provider, reply_to, "chat_id", target_id, token) do
     connect = %{
       "user_access_token" => token,
       "member_only" => true,
       "status" => "connected"
     }
 
-    case Messages.message_address(connect, reply_to, region) do
+    case Messages.message_address(connect, reply_to, region_for(provider)) do
       {:ok, %{"chat_id" => ^target_id}} ->
-        :ok
+        {:ok, reply_to}
 
       {:ok, %{"chat_id" => actual_chat_id}} when is_binary(actual_chat_id) ->
         {:error, :reply_target_mismatch}
@@ -432,15 +520,35 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   end
 
   defp resolve_verified_target_label(
+         target_type,
+         target_id,
+         "slack",
+         group_id,
+         agent_id,
+         user_id,
+         alias_name
+       ) do
+    with {:ok, token} <- resolve_user_token("slack", group_id, agent_id, user_id, alias_name) do
+      SlackPersonalMessages.resolve_target_label(token, target_type, target_id)
+    else
+      _ -> {nil, false}
+    end
+  rescue
+    _ -> {nil, false}
+  end
+
+  defp resolve_verified_target_label(
          "chat_id",
          target_id,
          provider,
          group_id,
          agent_id,
          user_id,
-         region
+         alias_name
        ) do
-    with {:ok, token} <- resolve_user_token(provider, group_id, agent_id, user_id),
+    region = region_for(provider)
+
+    with {:ok, token} <- resolve_user_token(provider, group_id, agent_id, user_id, alias_name),
          connect = %{"user_access_token" => token, "member_only" => true},
          {:ok, %{"name" => name}} when is_binary(name) <-
            region.api.get(connect, "/im/v1/chats/#{URI.encode_www_form(target_id)}", %{}),
@@ -453,7 +561,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
     _ -> {nil, false}
   end
 
-  defp resolve_verified_target_label(_type, _id, _provider, _group, _agent, _uid, _region),
+  defp resolve_verified_target_label(_type, _id, _provider, _group, _agent, _uid, _alias),
     do: {nil, false}
 
   defp verify_content_sha256(send_spec) do

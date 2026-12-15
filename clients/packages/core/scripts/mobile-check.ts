@@ -61,8 +61,10 @@ const execFileAsync = promisify(execFile);
  * ZIP archiving in `drive/transfers.ts` / `drive/zip.ts`, which pushed the bundle to 2,027,236 bytes.
  * Raised to 2_050_000 for personal IM send confirmation digest (`personalImDigest.ts`), request decoding,
  * and settings/audit core calls (`personal-im.ts`), which added ~5.1 KB (2,040,073 bytes).
+ * Raised to 2_065_000 for Quick CUA `text_only` `session.start` framing and `textOnly` `lastEnd` suppression
+ * in `voice-call.ts` (after recent main voice additions), which pushed the bundle to 2,050,519 bytes.
  */
-const MAX_BUNDLE_BYTES = 2_050_000;
+const MAX_BUNDLE_BYTES = 2_065_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

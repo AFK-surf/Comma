@@ -203,6 +203,19 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/onboarding/connect", DashboardAPIController, :connect_onboarding_toolkit)
     post("/onboarding/complete", DashboardAPIController, :complete_onboarding)
     post("/onboarding/skip", DashboardAPIController, :skip_onboarding)
+
+    # AI colleagues (`BridgeForTeams.Operators`): the hire, changes and
+    # corrections of its plan and memory write text the Router follows, so a
+    # person makes them in a browser; an agent drafts a hire as a `#hire=`
+    # link instead.
+    post("/orgs/:org/operators/hire", DashboardAPIController, :hire_operator)
+    patch("/orgs/:org/projects/:id/operator", DashboardAPIController, :update_project_operator)
+
+    put(
+      "/orgs/:org/projects/:id/operator/docs/:doc",
+      DashboardAPIController,
+      :update_project_operator_doc
+    )
   end
 
   # Org-scoped API: a BFT CLI session reaches only orgs granted to it.
@@ -316,24 +329,15 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     delete("/orgs/:org/departments/:department_id", DashboardAPIController, :delete_department)
     get("/orgs/:org/projects/:id/overview", DashboardAPIController, :project_overview)
 
-    # AI colleagues (`BridgeForTeams.Operators`): the hire form, the one-step
-    # hire, and one Swarm's badge, changes, pause and corrections of its plan
-    # and memory (Swarm admins write).
+    # AI colleagues (`BridgeForTeams.Operators`): the hire form, one Swarm's
+    # badge and pause. The writes of its standing text are browser-only above.
     get("/orgs/:org/operators/hire-options", DashboardAPIController, :operator_hire_options)
-    post("/orgs/:org/operators/hire", DashboardAPIController, :hire_operator)
     get("/orgs/:org/projects/:id/operator", DashboardAPIController, :project_operator)
-    patch("/orgs/:org/projects/:id/operator", DashboardAPIController, :update_project_operator)
 
     post(
       "/orgs/:org/projects/:id/operator/pause",
       DashboardAPIController,
       :pause_project_operator
-    )
-
-    put(
-      "/orgs/:org/projects/:id/operator/docs/:doc",
-      DashboardAPIController,
-      :update_project_operator_doc
     )
 
     # One Agent Swarm's React pages: Agents (with the agent detail rail),

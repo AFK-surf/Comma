@@ -1,8 +1,12 @@
-// Quick Chat on Windows as the native QuickChatHost drew it (clients/apps/electron/native/windows/QuickChatHost:
-// transcript.rs, transcript_fit.rs, controls.rs, editor.rs, main.rs): no card. The words stand straight over the screen
-// in a box above the taskbar, white with a dark halo, as large as fits; two round buttons under them; a tip above them.
-// Sending, each line rises with the wave and fades, lowest first. Sizes are DIPs, as the host's; the panel window holds
-// the words' box, the tip above it and the buttons below it, its bottom-left the origin of what is placed here.
+// Quick Chat as the desktop app's native QuickChatHost drew it, on the Mac (clients/apps/electron/native/macos/
+// QuickChatHost: TranscriptLayer.swift, TranscriptFit.swift, TranscriptEditor.swift, QuickChatControls.swift,
+// QuickChatController.swift) and on Windows (native/windows/QuickChatHost: transcript.rs, transcript_fit.rs,
+// controls.rs, editor.rs, main.rs), which share their numbers: no card. The words stand straight over the screen in a
+// box above the Dock or the taskbar, white with a dark halo, as large as fits; two round buttons under them; a tip
+// above them. Sending, each line rises with the wave and fades, lowest first. Sizes are points (DIPs), as the hosts';
+// the panel window holds the words' box, the tip above it and the buttons below it, its bottom-left the origin of what
+// is placed here. Where the two hosts differ (what they say, what may be sent while listening, where a click is taken,
+// a wheel, a pressed button), the Mac's way is every platform's but Windows'.
 
 import "comma_app_state"
 import "comma_ui"
@@ -94,6 +98,9 @@ let qcw_button_s : Double = 0.12
 // (a voice level over this is a voice: the dictation's meter reads silence as 0)
 let qcw_heard_level : Double = 0.05
 
+// (the Mac's key panel reaches the halo's width round the words: placeKeyPanel's insetBy(-12))
+let qcw_panel_halo : Double = 12.0
+
 fn qcw_min(a : Double, b : Double) -> Double {
   if a < b { a } else { b }
 }
@@ -113,27 +120,30 @@ fn qcw_imax(a : Int, b : Int) -> Int {
 // --- Where it goes ---------------------------------------------------------------------------------------------------
 
 ///|
-/// The words' width on a display `w` × `h` DIPs, as the host's rule: its stage min(w, 500, (h − 2) × 0.38) less 60,
-/// within 360 … 480 and 40 short of the display (`main.rs:741-747`; the overlay two DIPs short of the display's top).
-pub fn quick_chat_words_width(w : Double, h : Double) -> Double {
-  let stage = quick_chat_stage_width(w, h - 2.0)
+/// The words' width on a display `w` × `h` DIPs, as the host's rule: its stage min(w, 500, overlay height × 0.38) less
+/// 60, within 360 … 480 and 40 short of the display (`QuickChatController.swift` Geometry, `main.rs:741-747`). The
+/// overlay is `short` of the display's top: 2 DIPs on Windows (`main.rs` SHORT_OF_TOP), none on the Mac.
+pub fn quick_chat_words_width(w : Double, h : Double, short~ : Double = 2.0) -> Double {
+  let stage = quick_chat_stage_width(w, h - short)
   qcw_min(qcw_min(qcw_max(stage - 60.0, 360.0), 480.0), w - 40.0).round()
 }
 
 ///|
-/// How far the words rise as they are sent: 0.3 of the overlay's height (`main.rs:756`).
-pub fn quick_chat_words_rise(full_h : Double) -> Double {
-  ((full_h - 2.0) * 0.3).round()
+/// How far the words rise as they are sent: 0.3 of the overlay's height (`QuickChatController.swift` send,
+/// `main.rs:756`), the overlay `short` of the display's top as in `quick_chat_words_width`.
+pub fn quick_chat_words_rise(full_h : Double, short~ : Double = 2.0) -> Double {
+  ((full_h - short) * 0.3).round()
 }
 
 ///|
 /// The panel window's frame `(x, y, w, h)` on a display `full` whose work area is `work`: the words centred, their
-/// bottom 58 DIPs over the taskbar (the taskbar the display's bottom less the work area's), with the room
-/// `QC_WORDS_ABOVE` over their tallest and `QC_WORDS_BELOW` under them, `QC_WORDS_PAD` at each side.
-pub fn quick_chat_words_rect(full : (Double, Double, Double, Double), work : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+/// bottom 58 DIPs over the Dock or the taskbar (the display's bottom less the work area's; none where it hides or
+/// sits at a side), with the room `QC_WORDS_ABOVE` over their tallest and `QC_WORDS_BELOW` under them, `QC_WORDS_PAD`
+/// at each side; `short` as in `quick_chat_words_width`.
+pub fn quick_chat_words_rect(full : (Double, Double, Double, Double), work : (Double, Double, Double, Double), short~ : Double = 2.0) -> (Double, Double, Double, Double) {
   let (fx, fy, fw, fh) = full
   let taskbar = qcw_max(fy + fh - (work.1 + work.3), 0.0).round()
-  let tw = quick_chat_words_width(fw, fh)
+  let tw = quick_chat_words_width(fw, fh, short~)
   let left = ((fw - tw) / 2.0).round()
   let bottom = fy + fh - taskbar - 58.0
   let h = QC_WORDS_ABOVE + QC_WORDS_TALLEST + QC_WORDS_BELOW
@@ -226,6 +236,11 @@ fn qcw_push_disk_rows(
 ///   buttons; surrounding margins, the gap between words and buttons, transparent button corners, and the 12 DIP gap
 ///   between buttons pass through.
 /// - While listening with no words (hint only): only the two circular buttons (blank space / hint passes through).
+///
+/// With `panels` they are the Mac host's two panels instead (`QuickChatController.swift` placeKeyPanel,
+/// `QuickChatControls.swift` place): the key panel over the words' ink (`ink_w` wide, centred) and the halo's 12 points
+/// round it, over the whole text area and 12 round it while editing, none with no words; and the buttons' panel, one
+/// rectangle 76 × 32 round both buttons and the gap between them.
 pub fn quick_chat_words_hit_rects(
   stage_w : Double,
   stage_h : Double,
@@ -236,6 +251,8 @@ pub fn quick_chat_words_hit_rects(
   gone~ : Bool = false,
   revealing~ : Bool = false,
   scale~ : Double = 1.0,
+  panels~ : Bool = false,
+  ink_w~ : Double = 0.0,
 ) -> Array[(Double, Double, Double, Double)] {
   if gone || revealing || stage_w <= 0.0 || stage_h <= 0.0 {
     return []
@@ -248,6 +265,31 @@ pub fn quick_chat_words_hit_rects(
   let text_w = qcw_max(stage_w - 2.0 * QC_WORDS_PAD, 0.0)
   let box_bottom = stage_h - QC_WORDS_BELOW
   let box_top = box_bottom - QC_WORDS_TALLEST
+  if panels {
+    // (a rectangle grown by the halo's 12 points, on whole points as `integral` puts it)
+    let grown = fn(x0 : Double, y0 : Double, x1 : Double, y1 : Double) {
+      let l = (x0 - qcw_panel_halo).floor()
+      let t = (y0 - qcw_panel_halo).floor()
+      rects.push((l, t, (x1 + qcw_panel_halo).ceil() - l, (y1 + qcw_panel_halo).ceil() - t))
+    }
+    if phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
+      if text_w > 0.0 {
+        grown(QC_WORDS_PAD, box_top, QC_WORDS_PAD + text_w, box_bottom)
+      }
+    } else if text != "" && text_w > 0.0 && text_h > 0.0 {
+      let bottom_up = quick_chat_words_bottom(text_h, scroll_back)
+      let y0 = qcw_max(box_bottom - bottom_up - text_h, box_top)
+      let y1 = qcw_min(box_bottom - bottom_up, box_bottom)
+      let iw = qcw_min(qcw_max(ink_w, 0.0), text_w)
+      if y1 > y0 && iw > 0.0 {
+        let x0 = QC_WORDS_PAD + (text_w - iw) / 2.0
+        grown(x0, y0, x0 + iw, y1)
+      }
+    }
+    let both = qcw_button * 2.0 + qcw_button_gap
+    rects.push(((stage_w / 2.0 - both / 2.0).round(), stage_h - (QC_WORDS_BELOW - 28.0) - qcw_button / 2.0, both, qcw_button))
+    return rects
+  }
   if phase == comma_app_state::QuickChatOverlayPhase::QcEditing {
     if text_w > 0.0 {
       rects.push((QC_WORDS_PAD, box_top, text_w, QC_WORDS_TALLEST))
@@ -451,9 +493,16 @@ struct QcwLeaving {
 }
 
 ///|
-/// The words, the hint, the tip, the two buttons and the editor of Quick Chat on Windows over `stage` (the panel
-/// window, all of it). `field` is the panel's editor, `submit` sends what it holds, `edited` follows a key typed;
-/// `rise` how far the words rise as they go.
+/// The words, the hint, the tip, the two buttons and the editor of Quick Chat over `stage` (the panel window, all of
+/// it), as the native host of `model`'s platform drew them. `field` is the panel's editor, `submit` sends what it
+/// holds, `edited` follows a key typed; `rise` how far the words rise as they go.
+///
+/// The Mac's host drew the words in its overlay, so they left with the wave while its panels, and the keyboard with
+/// them, had already gone (`QuickChatController.swift` end). So what leaves (the lines of a send rising, the words and
+/// the hint fading at a close, a failed send's message) can be drawn apart from what is used: `left_here` says whether
+/// this layer draws it, and a `twin` layer (in the effect's window, the same size at the same place) draws nothing
+/// else, takes no key or click and tells no hit regions. `scroll` is how far the words are scrolled back, shared by
+/// the two.
 pub fn quick_chat_words_layer(
   stage : view::View,
   model : comma_app_state::AppModel,
@@ -466,12 +515,29 @@ pub fn quick_chat_words_layer(
   resume_hint : () -> String,
   revealing~ : () -> Bool = fn() { false },
   on_hit_rects~ : (Array[(Double, Double, Double, Double)]) -> Unit = fn(_) { () },
+  twin~ : Bool = false,
+  left_here~ : () -> Bool = fn() { true },
+  scroll~ : Option[signals::Signal[Double]] = None,
 ) -> () -> Unit {
+  // (where the two native hosts differ, Windows' way is Windows' alone)
+  let windows = model.platform == comma_app_state::Platform::Windows
   // (the tree's own clock: the same in the app, a test's run and an offscreen picture)
   let clock = signals::signal(0.0)
   let now_s = fn() { stage.logic_at() / 1000.0 }
   let pumping = signals::ref_new(false)
-  let st_now = fn() { model.quick_chat.state.get() }
+  // What Quick Chat held as it was last open (listening, editing or sending). A close drops the words and the
+  // microphone's state at once (the model's Close), yet what was drawn fades with the hint (TranscriptLayer.swift
+  // cancel): while it closes the words, the hint and their place are read from what was held, never the hint of a
+  // listening that is over.
+  let kept : signals::Ref[Option[comma_app_state::QuickChatState]] = signals::ref_new(None)
+  let kept_editing = signals::ref_new(false)
+  let st_now = fn() {
+    let st = model.quick_chat.state.get()
+    match (st.phase, kept.v) {
+      (comma_app_state::QuickChatOverlayPhase::QcLeaving(false), Some(k)) => comma_app_state::QuickChatState::{ ..k, phase: st.phase }
+      _ => st
+    }
+  }
   let open_now = fn(st : comma_app_state::QuickChatState) {
     st.phase != comma_app_state::QuickChatOverlayPhase::QcClosed
   }
@@ -484,7 +550,10 @@ pub fn quick_chat_words_layer(
   // The words as shown: how many of their characters, their size, height, scroll; the hint's band; the leaving.
   let shown = signals::signal(0)
   let shown_of = signals::ref_new("")
-  let scroll_back = signals::signal(0.0)
+  let scroll_back = match scroll {
+    Some(s) => s
+    None => signals::signal(0.0)
+  }
   let overflow_was = signals::ref_new(0.0)
   let shimmer_since = signals::ref_new(0.0)
   // (a send's leaving, told when it starts or ends, never compared by its lines)
@@ -512,11 +581,13 @@ pub fn quick_chat_words_layer(
     let st = st_now()
     fit_for(st.text, width())
   }
-  // A voice heard in this listening, though its words may still be on their way: the words as said can be sent then
-  // (main.rs:887-890, Listening::heard).
+  // Windows: a voice heard in this listening, though its words may still be on their way: the words as said can be sent
+  // then (main.rs:887-890, Listening::heard). The Mac sends only words that are there (QuickChatController.swift send).
   let heard = signals::signal(false)
+  // (a send whose last words are still coming is under way: nothing more to send till it has gone or come back)
+  let sending = fn() { st_now().phase == comma_app_state::QuickChatOverlayPhase::QcSending }
   let sendable = fn() {
-    can_send() || heard.get() && st_now().phase == comma_app_state::QuickChatOverlayPhase::QcListening
+    !sending() && can_send() || windows && heard.get() && st_now().phase == comma_app_state::QuickChatOverlayPhase::QcListening
   }
   let send = fn() {
     if signals::untracked(sendable) {
@@ -566,11 +637,33 @@ pub fn quick_chat_words_layer(
       // (grown at the bottom, scrolled back: it keeps the lines being read where they are: TranscriptScroll)
       let (_, h) = fit_for(st.text, width())
       let over = qcw_max(h - QC_WORDS_TALLEST, 0.0)
+      // (the layer that is used moves it; the twin only reads it, or a line more would move it twice)
       let back = scroll_back.untracked()
-      if back > 0.0 {
+      if back > 0.0 && !twin {
         scroll_back.set(qcw_min(qcw_max(back + over - overflow_was.v, 0.0), over))
       }
       overflow_was.v = over
+    }
+    match st.phase {
+      comma_app_state::QuickChatOverlayPhase::QcListening | comma_app_state::QuickChatOverlayPhase::QcSending => {
+        kept.v = Some(st)
+        kept_editing.v = false
+      }
+      comma_app_state::QuickChatOverlayPhase::QcEditing => {
+        // (the editor opens on its last line, its caret there: the words drawn again, as they are sent, leave from
+        // where it shows them. The editor's own scroll is not told to the app, so one scrolled back by hand is not
+        // followed)
+        if !kept_editing.v && !twin && scroll_back.untracked() != 0.0 {
+          scroll_back.set(0.0)
+        }
+        kept.v = Some(st)
+        kept_editing.v = true
+      }
+      comma_app_state::QuickChatOverlayPhase::QcClosed => {
+        kept.v = None
+        kept_editing.v = false
+      }
+      _ => ()
     }
     if st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && st.voice_level > qcw_heard_level && !heard.untracked() {
       heard.set(true)
@@ -650,7 +743,11 @@ pub fn quick_chat_words_layer(
       None => 1.0
     }
   }
-  // A failed send while its words still leave: the message stands in the box in their place (main.rs:1159-1162).
+  // A failed send while its words still leave: the message stands in the box in their place (main.rs:1159-1162,
+  // QuickChatController.swift handle .result).
+  let denied = fn() {
+    if windows { msg("quick_chat_microphone_denied_windows") } else { msg("quick_chat_microphone_denied", args=[("productName", "Comma")]) }
+  }
   let failed_here = fn() {
     let st = st_now()
     match st.phase {
@@ -663,25 +760,67 @@ pub fn quick_chat_words_layer(
   let hint = fn() -> (String, Int64, Bool) {
     let st = st_now()
     if failed_here() {
-      return (msg("quick_chat_send_failed_windows"), qcw_words_ink, false)
+      return (msg(if windows { "quick_chat_send_failed_windows" } else { "quick_chat_send_failed" }), qcw_words_ink, false)
     }
     match st.mic_status {
-      comma_app_state::QuickChatMicStatus::QcMicDenied => (msg("quick_chat_microphone_denied_windows"), qcw_hint_ink, false)
+      comma_app_state::QuickChatMicStatus::QcMicDenied => (denied(), qcw_hint_ink, false)
       comma_app_state::QuickChatMicStatus::QcMicUnavailable => (msg("quick_chat_speech_unavailable"), qcw_hint_ink, false)
       _ => (msg("quick_chat_listening"), qcw_hint_ink, true)
     }
   }
+  // (what fades at a close is of what leaves: drawn by the layer `left_here` names, and by the twin only then)
+  // (closed while editing, the editor goes at once and nothing fades: the drawn words were not on the screen)
+  let stays = fn() {
+    if cancel_since.get() is Some(_) { left_here() && !kept_editing.v } else { !twin }
+  }
+  // (a microphone that failed ends the listening: what failed still stands where the words will be till there are
+  // some, as the native host's placeholder did, QuickChatController.swift onFailure)
+  let mic_failed = fn() {
+    match st_now().mic_status {
+      comma_app_state::QuickChatMicStatus::QcMicDenied | comma_app_state::QuickChatMicStatus::QcMicUnavailable => true
+      _ => false
+    }
+  }
   let hint_shows = fn() {
     let st = st_now()
-    failed_here() || (st.text == "" && !editing() && leaving.get() is None)
+    failed_here() && left_here() || (st.text == "" && (!editing() || mic_failed()) && leaving.get() is None && stays())
   }
   let words_show = fn() {
     let st = st_now()
-    st.text != "" && !editing() && leaving.get() is None
+    st.text != "" && !editing() && leaving.get() is None && stays()
   }
+
+  // Where a click is taken (`quick_chat_words_hit_rects`), as the window is told and as the words' own ring reads it.
+  let hit_now = fn() {
+    let (sw, sh) = stage.laid_size_told().unwrap_or((0.0, 0.0))
+    let st = st_now()
+    let (size, th) = fit()
+    // (the Mac's key panel lies over the words' ink: as wide as their widest line)
+    let ink_w = if windows || st.text == "" { 0.0 } else { ui::host_words_measure(st.text, qcw_look(size), width(), 1.0).0 }
+    quick_chat_words_hit_rects(sw, sh, st.phase, st.text, th, scroll_back.get(), gone=gone(), revealing=revealing(), scale=stage.pixel_scale(), panels=!windows, ink_w~)
+  }
+  // (the Mac's key panel while listening: the first of them with words, none without)
+  let key_rect = fn() -> (Double, Double, Double, Double) {
+    let rs = hit_now()
+    if windows || rs.length() < 2 || st_now().phase != comma_app_state::QuickChatOverlayPhase::QcListening { (0.0, 0.0, 0.0, 0.0) } else { rs[0] }
+  }
+  let ring : signals::Ref[Option[view::View]] = signals::ref_new(None)
 
   let _ = stage.box(fn(area : view::View) -> Unit {
     let _ = area.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // The Mac's key panel reaches 12 points round the words, and a click anywhere in it opens them for editing
+    // (QuickChatController.swift placeKeyPanel, edit): its ring under the editor, which takes the rest.
+    if !twin && !windows {
+      let _ = area.box(fn(r : view::View) -> Unit {
+        let _ = r
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .offset(view::Live::By(fn() { (key_rect().0, key_rect().1) }))
+        .width(view::Live::By(fn() { Some(key_rect().2) }))
+        .height(view::Live::By(fn() { Some(key_rect().3) }))
+        .points(view::Live::By(fn() { key_rect().2 > 0.0 }))
+        ring.v = Some(r)
+      })
+    }
 
     // The box: words (scrolled, faded at an edge with more beyond), the hint, the leaving lines.
     let _ = area.box(fn(box : view::View) -> Unit {
@@ -707,9 +846,15 @@ pub fn quick_chat_words_layer(
           if o <= 0.0 {
             return false
           }
-          let line = qcw_line(fit().0)
-          let notches = if w.dy > 0.0 { 1.0 } else if w.dy < 0.0 { -1.0 } else { 0.0 }
-          scroll_back.set(qcw_min(qcw_max(scroll_back.untracked() + notches * line, 0.0), o))
+          // (Windows: a line a notch, transcript.rs wheel. The Mac: a trackpad's points as they come, toward the first
+          // line as the fingers move down, TranscriptLayer.swift scroll(with:); the host tells them the other way up)
+          let by = if windows {
+            let notches = if w.dy > 0.0 { 1.0 } else if w.dy < 0.0 { -1.0 } else { 0.0 }
+            notches * qcw_line(fit().0)
+          } else {
+            -w.dy
+          }
+          scroll_back.set(qcw_min(qcw_max(scroll_back.untracked() + by, 0.0), o))
           true
         })
         let _ = clip.box(fn(words : view::View) -> Unit {
@@ -788,7 +933,7 @@ pub fn quick_chat_words_layer(
 
       // Sending: each line, lowest first, rises with the wave and fades; all of it blurs as it goes (transcript.rs
       // draw_send). The window is drawn taller while they leave (`rise` above its top), so they are never cut.
-      box.show(fn() { leaving.get() is Some(_) && !failed_here() }, fn(lv : view::View) -> Unit {
+      box.show(fn() { leaving.get() is Some(_) && !failed_here() && left_here() }, fn(lv : view::View) -> Unit {
         let _ = lv
         .over(view::Live::Is(true))
         .blur(view::Live::By(fn() {
@@ -843,6 +988,11 @@ pub fn quick_chat_words_layer(
       })
     })
 
+    // (the twin draws only what leaves: no editor, tip or buttons)
+    if twin {
+      return
+    }
+
     // The editor in the words' place, as they are set (centred, with the same dark halo as the drawn words:
     // editor.rs / TranscriptEditor.swift). Shown while editing; there all along, holding the keyboard, so that every
     // key lands in it.
@@ -861,6 +1011,15 @@ pub fn quick_chat_words_layer(
         enter_sends=true,
         centered=true,
         edited=fn(next : String) {
+          // (a send whose last words are still coming is settled: what is typed, pasted or composed then is not its, and
+          // would call it off (the model's SetText). The words stay as they are sent)
+          let st = signals::untracked(fn() { model.quick_chat.state.get() })
+          if st.phase == comma_app_state::QuickChatOverlayPhase::QcSending {
+            if next != st.text {
+              field.set(st.text)
+            }
+            return
+          }
           edited()
           model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
         },
@@ -890,7 +1049,11 @@ pub fn quick_chat_words_layer(
       }, at_start=false)
       stage.reacts(fn() { stage.window_downs() }, fn(_n : Int) {
         let st = signals::untracked(st_now)
-        if st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && st.mic_status.is_active() && st.text != "" && signals::untracked(fn() { tf.pointed() }) {
+        let on_ring = match ring.v {
+          Some(r) => signals::untracked(fn() { r.pointed() })
+          None => false
+        }
+        if st.phase == comma_app_state::QuickChatOverlayPhase::QcListening && st.mic_status.is_active() && st.text != "" && (on_ring || signals::untracked(fn() { tf.pointed() })) {
           model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
         }
       }, at_start=false)
@@ -898,14 +1061,39 @@ pub fn quick_chat_words_layer(
 
     // The tip, 8 DIPs over the words (or the editor, or the box while there are none), 11 DIPs white 0.6 with a small
     // halo; it rises 4 DIPs into place out of a slight blur as it fades in, and fades out at once (controls.rs Tip).
+    // Why the words as they stand cannot be sent, while they are open for editing: a send or its preparation that
+    // failed and left them here, a workspace gone, words past the size a message takes. The native host had none of
+    // these (its sends failed after it had gone); here they are said where it says what keeps it from listening, as
+    // bright as words, till the words are changed.
+    let trouble = fn() -> String {
+      let st = st_now()
+      if gone() || !editing() {
+        return ""
+      }
+      if st.error_banner != "" {
+        return msg(if st.error_banner == "quick_chat_send_failed" && windows { "quick_chat_send_failed_windows" } else { st.error_banner })
+      }
+      if comma_app_state::quick_chat_text_bytes(st.text.trim().to_string()) > comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES {
+        return msg("quick_chat_task_too_long")
+      }
+      ""
+    }
     let tip_text = fn() -> String {
       let st = st_now()
       if gone() {
         return ""
       }
+      let why = trouble()
+      if why != "" {
+        return why
+      }
+      // (Send pressed, its last words still coming: said, since the words stay till they have come)
+      if sending() {
+        return msg("quick_chat_sending")
+      }
       if st.text != "" {
         match st.mic_status {
-          comma_app_state::QuickChatMicStatus::QcMicDenied => return msg("quick_chat_microphone_denied_windows")
+          comma_app_state::QuickChatMicStatus::QcMicDenied => return denied()
           comma_app_state::QuickChatMicStatus::QcMicUnavailable => return msg("quick_chat_speech_unavailable")
           _ => ()
         }
@@ -963,14 +1151,15 @@ pub fn quick_chat_words_layer(
       .alpha(view::Live::By(fn() { tip_look().1 }))
       .blur(view::Live::By(fn() { tip_look().3 }))
       .words(view::Live::By(fn() { tip_look().0 }), look=view::WordsLook::{ ..qcw_look(qcw_tip_size), line: (qcw_tip_size * 1.3).round(), wrap: false })
-      .ink(view::Live::Is(qcw_tip_ink))
+      .ink(view::Live::By(fn() { if trouble() != "" { qcw_words_ink } else { qcw_tip_ink } }))
       .words_centered(view::Live::Is(true))
       .words_halo(view::Live::Is(qcw_tip_halo))
     })
 
-    // The two round buttons, 32 across, 12 apart, their middle 28 under the words' bottom (controls.rs): close dark
-    // and translucent with a hairline, send nearly white; under the pointer each lightens (close darkens), pressed it
-    // shrinks 6%, send dims to 0.35 while there is nothing to send, each look moving linearly in 0.12 s.
+    // The two round buttons, 32 across, 12 apart, their middle 28 under the words' bottom (QuickChatControls.swift,
+    // controls.rs): close dark and translucent with a hairline, send nearly white; under the pointer each lightens
+    // (close darkens), send dims to 0.35 while there is nothing to send, each look moving linearly in 0.12 s. Pressed,
+    // Windows' shrinks 6%; the Mac's stays its size (IconButton update: its face's transform the identity).
     // (the two side by side in the middle of the window's width, their middle 28 under the words' bottom)
     let row = area.box(fn(r : view::View) -> Unit {
       let _ = r
@@ -1022,7 +1211,7 @@ pub fn quick_chat_words_layer(
                 v + qcw_min(qcw_max(target - v, -step), step)
               }
               hover.v = towards(hover.v, b.pointed() && on)
-              pressed.v = towards(pressed.v, b.pressed() && b.pointed() && on)
+              pressed.v = towards(pressed.v, b.pressed() && b.pointed() && on && ui::pointing() != ui::Pointing::Mouse)
               dim.v = towards(dim.v, !on)
               (hover.v, pressed.v, dim.v)
             }
@@ -1032,7 +1221,7 @@ pub fn quick_chat_words_layer(
             .cursor(view::Live::Is(Some(view::Cursor::Arrow)))
             // (dimmed as one picture, as the host drew it: its arrow over its fill, then the whole at 0.35)
             .group_alpha(view::Live::By(fn() { 1.0 - 0.65 * looks().2 }))
-            .scale(view::Live::By(fn() { 1.0 - 0.06 * looks().1 }))
+            .scale(view::Live::By(fn() { 1.0 - (if windows { 0.06 } else { 0.0 }) * looks().1 }))
             comma_ui::face(b, fn() { qcw_button / 2.0 }, fn() { fill(looks().0) }, edge=fn() {
               match edge {
                 Some(e) => e
@@ -1086,15 +1275,13 @@ pub fn quick_chat_words_layer(
       0.85,
     )
   })
+  if twin {
+    return send
+  }
   // Publish declarative OS hit-test rects whenever panel size, DPI scale, reveal state, phase, words, scroll, or leaving changes.
   let last_rects : signals::Ref[Option[Array[(Double, Double, Double, Double)]]] = signals::ref_new(None)
   stage.reacts(
-    fn() {
-      let (sw, sh) = stage.laid_size_told().unwrap_or((0.0, 0.0))
-      let st = st_now()
-      let (_, th) = fit()
-      quick_chat_words_hit_rects(sw, sh, st.phase, st.text, th, scroll_back.get(), gone=gone(), revealing=revealing(), scale=stage.pixel_scale())
-    },
+    hit_now,
     fn(rects : Array[(Double, Double, Double, Double)]) {
       let same = match last_rects.v {
         Some(prev) => prev == rects

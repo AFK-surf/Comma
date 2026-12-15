@@ -47,6 +47,18 @@ public final class VirtualDesktopClickRipple {
     /// so the `Comma AI` badge and click ripples ride the target window's layer instead of
     /// floating above unrelated user foreground windows.
     public private(set) var windowAnchor: CursorAnchor?
+
+    /// While the user has paused the agent or holds control: the badge and every effect on screen go away and
+    /// nothing new is drawn. Confinement and anchor are kept for when it lifts.
+    public var effectsSuspended = false {
+        didSet {
+            guard effectsSuspended, !oldValue else { return }
+            hideCursorBadge()
+            for panel in activePanels {
+                dismiss(panel)
+            }
+        }
+    }
     public private(set) var cursorWindowNumber: Int = 0
 
     public func syncWindowAnchor(
@@ -121,6 +133,7 @@ public final class VirtualDesktopClickRipple {
     /// Updates or creates the compact name tag that follows the AI cursor,
     /// matched to the cursor arrow's color and crisp white outline.
     public func updateCursorBadge(at appKitScreenPoint: CGPoint, label: String = "Comma AI") {
+        guard !effectsSuspended else { return }
         if let bounds = confinementAppKitBounds, !bounds.isEmpty {
             guard appKitScreenPoint.x >= bounds.minX - 1, appKitScreenPoint.x <= bounds.maxX + 1,
                   appKitScreenPoint.y >= bounds.minY - 1, appKitScreenPoint.y <= bounds.maxY + 1
@@ -302,21 +315,65 @@ public final class VirtualDesktopClickRipple {
         return (frame: frame, center: center)
     }
 
-    /// Spawns a soft click ripple centered at `appKitScreenPoint`: a tinted press
-    /// disc that settles quickly and a thin ring that expands and fades.
-    /// Returns the created ripple panel's window number (0 if clipped away).
+    /// Plays `effect` around `appKitScreenPoint` (see `CursorActionEffect`).
+    /// Returns the effect panel's window number (0 if there is nothing to draw or it is clipped away).
     @discardableResult
-    public func emit(at appKitScreenPoint: CGPoint) -> Int {
-        let size: CGFloat = 96
-        guard let placement = Self.ripplePlacement(
+    public func emit(_ effect: CursorActionEffect, at appKitScreenPoint: CGPoint) -> Int {
+        guard !effectsSuspended, !effect.marks.isEmpty, let placement = Self.ripplePlacement(
             for: appKitScreenPoint,
-            size: size,
+            size: 96,
             in: confinementAppKitBounds
         ) else {
             return 0
         }
+        let (panel, root) = makeEffectPanel(frame: placement.frame)
+        let begin = CACurrentMediaTime()
+        for mark in effect.marks {
+            for paint in mark.paints {
+                root.addSublayer(Self.layer(for: mark, paint: paint, center: placement.center, beginTime: begin))
+            }
+        }
+        show(panel)
+        DispatchQueue.main.asyncAfter(deadline: .now() + effect.duration + 0.05) { [weak self, weak panel] in
+            guard let panel else { return }
+            self?.dismiss(panel)
+        }
+        return panel.windowNumber
+    }
+
+    /// AppKit frame of a drag trail panel from `start` to `end`, clipped to `bounds`; nil when nothing is left.
+    public nonisolated static func dragTrailFrame(from start: CGPoint, to end: CGPoint, in bounds: CGRect? = nil) -> CGRect? {
+        var frame = CGRect(
+            x: min(start.x, end.x),
+            y: min(start.y, end.y),
+            width: abs(end.x - start.x),
+            height: abs(end.y - start.y)
+        ).insetBy(dx: -CursorDragTrailStyle.padding, dy: -CursorDragTrailStyle.padding)
+        if let bounds, !bounds.isEmpty {
+            frame = frame.intersection(bounds)
+            guard !frame.isNull, frame.width > 1, frame.height > 1 else { return nil }
+        }
+        return frame
+    }
+
+    /// Starts the trail of a held-button drag from `start` to `end` (AppKit screen points).
+    /// Returns its effect panel's window number alongside it.
+    public func beginDragTrail(from start: CGPoint, to end: CGPoint) -> (trail: CursorDragTrail, windowNumber: Int)? {
+        guard !effectsSuspended, let frame = Self.dragTrailFrame(from: start, to: end, in: confinementAppKitBounds) else {
+            return nil
+        }
+        let (panel, root) = makeEffectPanel(frame: frame)
+        let trail = CursorDragTrail(root: root, origin: frame.origin, start: start, end: end) { [weak self, weak panel] in
+            guard let panel else { return }
+            self?.dismiss(panel)
+        }
+        show(panel)
+        return (trail, panel.windowNumber)
+    }
+
+    private func makeEffectPanel(frame: CGRect) -> (NSPanel, CALayer) {
         let panel = CursorEffectPanel(
-            contentRect: placement.frame,
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -329,37 +386,17 @@ public final class VirtualDesktopClickRipple {
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
-        let host = NSView(frame: NSRect(origin: .zero, size: placement.frame.size))
+        let host = NSView(frame: NSRect(origin: .zero, size: frame.size))
         host.wantsLayer = true
-        host.layer?.isOpaque = false
-        host.layer?.masksToBounds = true
-        host.layer?.backgroundColor = NSColor.clear.cgColor
-        let center = placement.center
-        let tint = Self.cursorAccent
-
-        // Press disc: appears at once, then shrinks slightly and fades.
-        let disc = Self.circleLayer(radius: 11, center: center, bounds: size)
-        disc.fillColor = tint.withAlphaComponent(0.20).cgColor
-        disc.strokeColor = nil
-        host.layer?.addSublayer(disc)
-
-        // Ring: expands from the press point and dissolves.
-        let ring = Self.circleLayer(radius: 12, center: center, bounds: size)
-        ring.fillColor = nil
-        ring.strokeColor = tint.withAlphaComponent(0.72).cgColor
-        ring.lineWidth = 1.5
-        host.layer?.addSublayer(ring)
-
-        let duration: CFTimeInterval = 0.6
-        let easeOut = CAMediaTimingFunction(controlPoints: 0.2, 0.7, 0.3, 1.0)
-
-        disc.add(Self.animation("transform.scale", from: 1.0, to: 0.82, duration: 0.32, timing: easeOut), forKey: "pressScale")
-        disc.add(Self.animation("opacity", from: 1.0, to: 0.0, duration: 0.36, timing: easeOut), forKey: "pressOpacity")
-        ring.add(Self.animation("transform.scale", from: 0.7, to: 3.4, duration: duration, timing: easeOut), forKey: "rippleScale")
-        ring.add(Self.animation("opacity", from: 1.0, to: 0.0, duration: duration, timing: easeOut), forKey: "rippleOpacity")
-        ring.add(Self.animation("lineWidth", from: 1.5, to: 0.5, duration: duration, timing: easeOut), forKey: "rippleLine")
-
+        let root = host.layer ?? CALayer()
+        root.isOpaque = false
+        root.masksToBounds = true
+        root.backgroundColor = NSColor.clear.cgColor
         panel.contentView = host
+        return (panel, root)
+    }
+
+    private func show(_ panel: NSPanel) {
         applyOrdering(
             Self.resolvedRippleOrdering(
                 confinementAppKitBounds: confinementAppKitBounds,
@@ -369,17 +406,72 @@ public final class VirtualDesktopClickRipple {
         )
         CATransaction.flush()
         activePanels.append(panel)
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.05) { [weak self, weak panel] in
-            guard let panel else { return }
-            panel.orderOut(nil)
-            panel.close()
-            self?.activePanels.removeAll { $0 === panel }
+    private func dismiss(_ panel: NSPanel) {
+        panel.orderOut(nil)
+        panel.close()
+        activePanels.removeAll { $0 === panel }
+    }
+
+    /// One mark as a shape layer whose path and opacity animate exactly as `CursorEffectMark.state(at:)` describes.
+    /// The soft light blue of the halo under every stroke: it lifts the accent off dark windows and melts into light ones.
+    public static let haloColor = NSColor(srgbRed: 0.66, green: 0.74, blue: 1.0, alpha: 1)
+
+    private static func layer(
+        for mark: CursorEffectMark,
+        paint: CursorEffectMark.Paint,
+        center: CGPoint,
+        beginTime: CFTimeInterval
+    ) -> CAShapeLayer {
+        let layer = CAShapeLayer()
+        let color = (paint.halo ? haloColor : cursorAccent).withAlphaComponent(paint.alpha).cgColor
+        if let lineWidth = paint.lineWidth {
+            layer.fillColor = nil
+            layer.strokeColor = color
+            layer.lineWidth = lineWidth
+            layer.lineCap = .round
+            layer.lineJoin = .round
+        } else {
+            layer.fillColor = color
+            layer.strokeColor = nil
         }
-        return panel.windowNumber
+        func path(_ offset: CGVector, _ radius: CGFloat) -> CGPath {
+            mark.path(radius: radius, center: CGPoint(x: center.x + offset.dx, y: center.y + offset.dy))
+        }
+        let c = mark.curve
+        let easeOut = CAMediaTimingFunction(controlPoints: Float(c.x1), Float(c.y1), Float(c.x2), Float(c.y2))
+        let shape = CABasicAnimation(keyPath: "path")
+        shape.fromValue = path(mark.fromOffset, mark.fromRadius)
+        shape.toValue = path(mark.toOffset, mark.toRadius)
+        shape.timingFunction = easeOut
+
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        if mark.fadeIn > 0 {
+            fade.values = [0, 1, 0]
+            fade.keyTimes = [0, NSNumber(value: mark.fadeIn), 1]
+            fade.timingFunctions = [CAMediaTimingFunction(name: .linear), easeOut]
+        } else {
+            fade.values = [1, 0]
+            fade.keyTimes = [0, 1]
+            fade.timingFunctions = [easeOut]
+        }
+
+        let group = CAAnimationGroup()
+        group.animations = [shape, fade]
+        group.duration = mark.duration
+        group.beginTime = beginTime + mark.delay
+        group.fillMode = .forwards
+        group.isRemovedOnCompletion = false
+        // Hidden until its delay passes, and after it ends.
+        layer.path = shape.fromValue as! CGPath
+        layer.opacity = 0
+        layer.add(group, forKey: "effect")
+        return layer
     }
 
     public func tearDown() {
+        effectsSuspended = false
         confinementAppKitBounds = nil
         windowAnchor = nil
         cursorWindowNumber = 0
@@ -390,37 +482,95 @@ public final class VirtualDesktopClickRipple {
         }
         activePanels.removeAll()
     }
+}
 
-    private static func circleLayer(radius: CGFloat, center: CGPoint, bounds: CGFloat) -> CAShapeLayer {
-        let layer = CAShapeLayer()
-        layer.bounds = CGRect(x: 0, y: 0, width: bounds, height: bounds)
-        layer.position = center
-        layer.path = CGPath(
-            ellipseIn: CGRect(
-                x: bounds / 2 - radius,
-                y: bounds / 2 - radius,
-                width: radius * 2,
-                height: radius * 2
-            ),
-            transform: nil
-        )
-        return layer
+/// The live trail of one held-button drag (see `CursorDragTrailStyle`).
+@MainActor
+public final class CursorDragTrail {
+    private let origin: CGPoint
+    private let container = CALayer()
+    private let line = CAShapeLayer()
+    private let lineHalo = CAShapeLayer()
+    private let disc = CAShapeLayer()
+    private let onDone: () -> Void
+
+    init(root: CALayer, origin: CGPoint, start: CGPoint, end: CGPoint, onDone: @escaping () -> Void) {
+        self.origin = origin
+        self.onDone = onDone
+        let tint = VirtualDesktopClickRipple.cursorAccent
+        let s = CGPoint(x: start.x - origin.x, y: start.y - origin.y)
+        let e = CGPoint(x: end.x - origin.x, y: end.y - origin.y)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        container.frame = root.bounds
+        root.addSublayer(container)
+
+        let path = CGMutablePath()
+        path.move(to: s)
+        path.addLine(to: e)
+        lineHalo.path = path
+        lineHalo.fillColor = nil
+        lineHalo.strokeColor = VirtualDesktopClickRipple.haloColor
+            .withAlphaComponent(CursorDragTrailStyle.lineAlpha * CursorEffectMark.haloAlpha).cgColor
+        lineHalo.lineWidth = CursorDragTrailStyle.lineWidth + CursorEffectMark.haloWidth
+        lineHalo.lineCap = .round
+        lineHalo.strokeEnd = 0
+        container.addSublayer(lineHalo)
+        line.path = path
+        line.fillColor = nil
+        line.strokeColor = tint.withAlphaComponent(CursorDragTrailStyle.lineAlpha).cgColor
+        line.lineWidth = CursorDragTrailStyle.lineWidth
+        line.lineCap = .round
+        line.strokeEnd = 0
+        container.addSublayer(line)
+
+        let r = CursorDragTrailStyle.anchorRadius
+        let anchorMark = CursorEffectMark(style: .ring(lineWidth: 1.5), fromRadius: r, toRadius: r, alpha: CursorDragTrailStyle.anchorAlpha, duration: 1)
+        for paint in anchorMark.paints {
+            let anchor = CAShapeLayer()
+            anchor.path = anchorMark.path(radius: r, center: s)
+            anchor.fillColor = nil
+            anchor.strokeColor = (paint.halo ? VirtualDesktopClickRipple.haloColor : tint).withAlphaComponent(paint.alpha).cgColor
+            anchor.lineWidth = paint.lineWidth ?? 1.5
+            container.addSublayer(anchor)
+        }
+
+        let d = CursorDragTrailStyle.discRadius
+        disc.path = CGPath(ellipseIn: CGRect(x: -d, y: -d, width: d * 2, height: d * 2), transform: nil)
+        disc.fillColor = tint.withAlphaComponent(CursorDragTrailStyle.discAlpha).cgColor
+        disc.position = s
+        container.addSublayer(disc)
+        CATransaction.commit()
     }
 
-    private static func animation(
-        _ keyPath: String,
-        from: CGFloat,
-        to: CGFloat,
-        duration: CFTimeInterval,
-        timing: CAMediaTimingFunction
-    ) -> CABasicAnimation {
-        let anim = CABasicAnimation(keyPath: keyPath)
-        anim.fromValue = from
-        anim.toValue = to
-        anim.duration = duration
-        anim.timingFunction = timing
-        anim.fillMode = .forwards
-        anim.isRemovedOnCompletion = false
-        return anim
+    /// Moves the held disc to `point` and draws the line `progress` (0...1) of the way to the end.
+    public func update(to point: CGPoint, progress: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        line.strokeEnd = min(max(progress, 0), 1)
+        lineHalo.strokeEnd = line.strokeEnd
+        disc.position = CGPoint(x: point.x - origin.x, y: point.y - origin.y)
+        CATransaction.commit()
+        CATransaction.flush()
+    }
+
+    /// The button is up: the trail fades out and its panel closes.
+    public func end() {
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.duration = CursorDragTrailStyle.fadeOut
+        let c = CursorEffectMark.Curve.snappy
+        fade.timingFunction = CAMediaTimingFunction(controlPoints: Float(c.x1), Float(c.y1), Float(c.x2), Float(c.y2))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        container.opacity = 0
+        container.add(fade, forKey: "fadeOut")
+        CATransaction.commit()
+        let onDone = onDone
+        DispatchQueue.main.asyncAfter(deadline: .now() + CursorDragTrailStyle.fadeOut + 0.05) {
+            onDone()
+        }
     }
 }

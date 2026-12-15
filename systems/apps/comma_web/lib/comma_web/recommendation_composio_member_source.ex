@@ -463,7 +463,11 @@ defmodule CommaWeb.RecommendationComposioMemberSource do
                :ok <- account_status(account, workspace, toolkit, id) do
             result =
               read.(fn method, endpoint, req_opts ->
-                call.(fn -> proxy(settings, session, toolkit, method, endpoint, req_opts) end)
+                RecommendationMemberRead.call(
+                  deadline,
+                  fn -> proxy(settings, session, toolkit, method, endpoint, req_opts) end,
+                  retry? and Keyword.get(req_opts, :retry, true)
+                )
               end)
 
             if verify_after? do

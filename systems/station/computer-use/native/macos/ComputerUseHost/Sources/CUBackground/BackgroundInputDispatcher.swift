@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon.HIToolbox
 import CUShared
 import Darwin
@@ -14,56 +15,255 @@ extension MouseButton {
     }
 }
 
+/// Tracks the most recently primed `(pid, windowNumber)` so consecutive clicks on the
+/// same window within `ttl` skip the 166ms `focusWithoutRaise` + offscreen primer click.
+/// Cache hits never renew the TTL, and `generation` fences stale writes after `invalidate()`.
+public final class BackgroundClickPrimerCache: @unchecked Sendable {
+    public static let shared = BackgroundClickPrimerCache()
+    public static let defaultTTL: TimeInterval = 5.0
+
+    private struct Entry {
+        let pid: pid_t
+        let windowNumber: Int
+        let primedAtUptime: TimeInterval
+    }
+
+    private let lock = NSLock()
+    private let ttl: TimeInterval
+    private let now: () -> TimeInterval
+    private var generation: UInt64 = 0
+    private var lastEntry: Entry?
+
+    public init(
+        ttl: TimeInterval = BackgroundClickPrimerCache.defaultTTL,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.ttl = ttl
+        self.now = now
+    }
+
+    public func currentGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    /// Returns `nil` on a valid cache hit (skip full prime, no TTL renewal).
+    /// On any miss (window mismatch, `windowNumber == 0`, expired TTL, or window no longer focused),
+    /// clears `lastEntry`, bumps `generation`, and returns the new `generation` for `recordPrimed`.
+    public func beginClick(
+        pid: pid_t,
+        windowNumber: Int,
+        now overrideNow: TimeInterval? = nil,
+        isWindowStillFocused: () -> Bool = { true }
+    ) -> UInt64? {
+        let current = overrideNow ?? now()
+        let candidateMatches: Bool
+        lock.lock()
+        if windowNumber != 0,
+           let entry = lastEntry,
+           entry.pid == pid,
+           entry.windowNumber == windowNumber
+        {
+            let elapsed = current - entry.primedAtUptime
+            candidateMatches = elapsed >= 0 && elapsed < ttl
+        } else {
+            candidateMatches = false
+        }
+        if !candidateMatches {
+            generation &+= 1
+            lastEntry = nil
+            let gen = generation
+            lock.unlock()
+            return gen
+        }
+        lock.unlock()
+
+        if isWindowStillFocused() {
+            return nil
+        }
+
+        lock.lock()
+        generation &+= 1
+        lastEntry = nil
+        let gen = generation
+        lock.unlock()
+        return gen
+    }
+
+    public func needsPrime(pid: pid_t, windowNumber: Int, now overrideNow: TimeInterval? = nil) -> Bool {
+        guard windowNumber != 0 else { return true }
+        let current = overrideNow ?? now()
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = lastEntry, entry.pid == pid, entry.windowNumber == windowNumber else {
+            return true
+        }
+        let elapsed = current - entry.primedAtUptime
+        return elapsed < 0 || elapsed >= ttl
+    }
+
+    public func recordPrimed(
+        pid: pid_t,
+        windowNumber: Int,
+        expectedGeneration: UInt64? = nil,
+        now overrideNow: TimeInterval? = nil
+    ) {
+        guard windowNumber != 0 else {
+            invalidate()
+            return
+        }
+        let current = overrideNow ?? now()
+        lock.lock()
+        defer { lock.unlock() }
+        if let expectedGeneration, generation != expectedGeneration {
+            return
+        }
+        lastEntry = Entry(pid: pid, windowNumber: windowNumber, primedAtUptime: current)
+    }
+
+    public func invalidate() {
+        lock.lock()
+        generation &+= 1
+        lastEntry = nil
+        lock.unlock()
+    }
+}
+
 struct BackgroundMouseDispatcher {
     let targetPID: pid_t
     let windowNumber: Int
     let windowLayer: Int
     let windowFrame: CGRect
     let modifierFlags: CGEventFlags
+    /// Polled before every new button press, drag step and scroll page: once the user takes over it returns the
+    /// error to stop with, and no further input goes in. A press already down is still released.
+    var interruption: () -> Error? = { nil }
+    /// Receives each synthesized event instead of the target process (tests).
+    var eventSink: ((CGEvent) -> Void)?
+    var primerCache: BackgroundClickPrimerCache = .shared
+    /// Waits between scroll pages while the main queue keeps running (the pause button, the cursor's glide).
+    var pause: (TimeInterval) -> Void = { ActionOverlayRuntime.pump(for: $0) }
 
-    func click(at windowLocalPoint: CGPoint, button: MouseButton = .left) throws {
-        if button == .left, modifierFlags.isEmpty {
-            try clickViaSkyLightPrimer(at: windowLocalPoint)
-            return
+    func checkInterruption() throws {
+        if let error = interruption() { throw error }
+    }
+
+    func click(at windowLocalPoint: CGPoint, button: MouseButton = .left, clicks: Int = 1) throws {
+        guard (1 ... 3).contains(clicks) else {
+            throw ComputerUseError.invalidArgument("clicks must be 1, 2, or 3")
         }
+        try checkInterruption()
+        try Self.performClickWithPrimer(
+            pid: targetPID,
+            windowNumber: windowNumber,
+            cache: primerCache,
+            isWindowStillFocused: { Self.isAXWindowStillFocused(pid: targetPID, windowNumber: windowNumber) },
+            runFullPrime: { try primeClick(at: windowLocalPoint) },
+            runLightMove: {
+                let move = try skyLightMouseEvent(type: .mouseMoved, at: windowLocalPoint, clickState: 0, pressure: 0, flags: [])
+                postMouseEvent(move)
+                usleep(1000)
+            },
+            postClick: {
+                let events = try makeClickEvents(at: windowLocalPoint, button: button, clicks: clicks)
+                for (idx, event) in events.enumerated() {
+                    // Each press is checked; its release always follows it.
+                    if idx.isMultiple(of: 2) { try checkInterruption() }
+                    postMouseEvent(event)
+                    if idx + 1 < events.count {
+                        usleep(idx.isMultiple(of: 2) ? 1000 : 15000)
+                    }
+                }
+            }
+        )
+    }
 
-        let timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
-        let base = nextBackgroundSyntheticEventNumber()
+    func makeClickEvents(at windowLocalPoint: CGPoint, button: MouseButton = .left, clicks: Int = 1) throws -> [CGEvent] {
+        guard (1 ... 3).contains(clicks) else {
+            throw ComputerUseError.invalidArgument("clicks must be 1, 2, or 3")
+        }
         let (downType, upType) = eventTypes(for: button)
+        var events: [CGEvent] = []
+        events.reserveCapacity(clicks * 2)
+        for clickCount in 1 ... clicks {
+            events.append(try skyLightMouseEvent(type: downType, at: windowLocalPoint, clickState: clickCount, pressure: 1, button: button))
+            events.append(try skyLightMouseEvent(type: upType, at: windowLocalPoint, clickState: clickCount, pressure: 0, button: button))
+        }
+        return events
+    }
 
-        let down = try buildMouseEvent(
-            spec: MouseEventSpec(
-                type: downType,
-                windowLocalPoint: windowLocalPoint,
-                clickCount: 1,
-                pressure: 1,
-                button: button
-            ),
-            timestamp: timestamp,
-            eventNumber: Int(base)
-        )
-        postMouseEvent(down)
+    func makeHoverEvent(at windowLocalPoint: CGPoint) throws -> CGEvent {
+        try skyLightMouseEvent(type: .mouseMoved, at: windowLocalPoint, clickState: 0, pressure: 0, button: .left)
+    }
 
-        let up = try buildMouseEvent(
-            spec: MouseEventSpec(
-                type: upType,
-                windowLocalPoint: windowLocalPoint,
-                clickCount: 1,
-                pressure: 0,
-                button: button
-            ),
-            timestamp: timestamp,
-            eventNumber: Int(base + 1)
+    func hover(at windowLocalPoint: CGPoint) throws {
+        try checkInterruption()
+        postMouseEvent(try makeHoverEvent(at: windowLocalPoint))
+    }
+
+    static func scrollDelta(direction: String, step: Int32 = 360) throws -> (dx: Int32, dy: Int32) {
+        switch direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "up": (0, step)
+        case "down": (0, -step)
+        case "left": (step, 0)
+        case "right": (-step, 0)
+        default: throw ComputerUseError.invalidArgument("scroll direction must be up, down, left, or right")
+        }
+    }
+
+    func makeScrollEvent(at windowLocalPoint: CGPoint, direction: String, step: Int32 = 360) throws -> CGEvent {
+        let (dx, dy) = try Self.scrollDelta(direction: direction, step: step)
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0
+        ) else {
+            throw UIElementError.synthesizedEventCreationFailed(type: "scrollWheel")
+        }
+        attachSkyLightTarget(
+            to: event,
+            screenPoint: axScreenPoint(fromWindowLocal: Point(windowLocalPoint), windowFrame: windowFrame).cgPoint,
+            windowLocalPoint: quartzWindowPoint(fromWindowLocal: Point(windowLocalPoint), windowHeight: windowFrame.height).cgPoint,
+            flags: modifierFlags
         )
-        postMouseEvent(up)
+        return event
+    }
+
+    func scroll(at windowLocalPoint: CGPoint, direction: String, pages: Int = 1) throws {
+        guard (1 ... ComputerUseCLI.maxScrollPages).contains(pages) else {
+            throw ComputerUseError.invalidArgument("pages must be an integer from 1 to \(ComputerUseCLI.maxScrollPages)")
+        }
+        let event = try makeScrollEvent(at: windowLocalPoint, direction: direction)
+        for page in 0 ..< pages {
+            if page > 0 { pause(0.015) }
+            try checkInterruption()
+            postMouseEvent(page == 0 ? event : try makeScrollEvent(at: windowLocalPoint, direction: direction))
+        }
+    }
+
+    static func parseModifierFlags(_ tokens: [String]) throws -> CGEventFlags {
+        var flags: CGEventFlags = []
+        for raw in tokens {
+            for part in raw.split(separator: ",") {
+                let token = part.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !token.isEmpty else { continue }
+                do {
+                    flags.formUnion(try KeyModifier(token: token).flags)
+                } catch {
+                    throw ComputerUseError.invalidArgument("invalid modifier: \(token)")
+                }
+            }
+        }
+        return flags
     }
 
     /// Primitives for driving a drag externally (e.g. from DaemonCursor which owns timing).
     func startDrag(at windowLocalPoint: CGPoint, button: MouseButton = .left) throws -> DragHandle {
+        try checkInterruption()
         let timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
         let base = nextBackgroundSyntheticEventNumber()
         let (downType, _) = eventTypes(for: button)
 
+        primerCache.invalidate()
         if windowNumber != 0 {
             _ = BackgroundSkyLight.focusWithoutRaise(
                 targetPID: targetPID,
@@ -71,6 +271,8 @@ struct BackgroundMouseDispatcher {
             )
             usleep(50000)
         }
+        // Again right before the press: the user may have taken over while the window was being focused.
+        try checkInterruption()
 
         let down = try buildMouseEvent(
             spec: MouseEventSpec(
@@ -138,22 +340,55 @@ struct BackgroundMouseDispatcher {
         handle.ordinal += 1
     }
 
-    private func clickViaSkyLightPrimer(at windowLocalPoint: CGPoint) throws {
-        try primeClick(at: windowLocalPoint)
-        let targetDown = try skyLightMouseEvent(type: .leftMouseDown, at: windowLocalPoint, clickState: 1, pressure: 1)
-        let targetUp = try skyLightMouseEvent(type: .leftMouseUp, at: windowLocalPoint, clickState: 1, pressure: 0)
-        postMouseEvent(targetDown)
-        usleep(1000)
-        postMouseEvent(targetUp)
+    @discardableResult
+    static func performClickWithPrimer(
+        pid: pid_t,
+        windowNumber: Int,
+        cache: BackgroundClickPrimerCache,
+        isWindowStillFocused: () -> Bool = { true },
+        runFullPrime: () throws -> Bool,
+        runLightMove: () throws -> Void,
+        postClick: () throws -> Void
+    ) throws -> Bool {
+        guard let gen = cache.beginClick(
+            pid: pid,
+            windowNumber: windowNumber,
+            isWindowStillFocused: isWindowStillFocused
+        ) else {
+            try runLightMove()
+            try postClick()
+            return false
+        }
+        let focused = try runFullPrime()
+        try postClick()
+        if focused, windowNumber != 0 {
+            cache.recordPrimed(pid: pid, windowNumber: windowNumber, expectedGeneration: gen)
+        }
+        return true
+    }
+
+    private static func isAXWindowStillFocused(pid: pid_t, windowNumber: Int) -> Bool {
+        guard windowNumber != 0 else { return false }
+        let appElement = AXUIElementCreateApplication(pid)
+        guard let focusedWindow = cuAttribute(appElement, name: kAXFocusedWindowAttribute as String) as AXUIElement?,
+              let focusedID = BackgroundSkyLight.cgWindowID(forAXWindow: focusedWindow)
+        else {
+            return false
+        }
+        return Int(focusedID) == windowNumber
     }
 
     /// Makes the window take a press at the point: it is focused without being raised, and the press that an inactive
     /// window only activates on goes off-screen.
-    func primeClick(at windowLocalPoint: CGPoint) throws {
+    @discardableResult
+    func primeClick(at windowLocalPoint: CGPoint) throws -> Bool {
         let windowID = CGWindowID(max(0, windowNumber))
+        let focused: Bool
         if windowID != 0 {
-            _ = BackgroundSkyLight.focusWithoutRaise(targetPID: targetPID, windowID: windowID)
+            focused = BackgroundSkyLight.focusWithoutRaise(targetPID: targetPID, windowID: windowID)
             usleep(50000)
+        } else {
+            focused = false
         }
 
         let screenPoint = axScreenPoint(
@@ -173,7 +408,8 @@ struct BackgroundMouseDispatcher {
             windowLocalPoint: quartzPoint,
             clickState: 0,
             pressure: 0,
-            eventNumber: Int(base)
+            eventNumber: Int(base),
+            flags: []
         )
         let primerDown = try buildSkyLightMouseEvent(
             type: .leftMouseDown,
@@ -181,7 +417,8 @@ struct BackgroundMouseDispatcher {
             windowLocalPoint: offscreen,
             clickState: 1,
             pressure: 1,
-            eventNumber: Int(base + 1)
+            eventNumber: Int(base + 1),
+            flags: []
         )
         let primerUp = try buildSkyLightMouseEvent(
             type: .leftMouseUp,
@@ -189,15 +426,18 @@ struct BackgroundMouseDispatcher {
             windowLocalPoint: offscreen,
             clickState: 1,
             pressure: 0,
-            eventNumber: Int(base + 2)
+            eventNumber: Int(base + 2),
+            flags: []
         )
 
         postMouseEvent(move)
         usleep(15000)
+        try checkInterruption()
         postMouseEvent(primerDown)
         usleep(1000)
         postMouseEvent(primerUp)
         usleep(100_000)
+        return focused
     }
 
     /// One mouse event for the window, at a point in it, that moves no pointer.
@@ -206,7 +446,8 @@ struct BackgroundMouseDispatcher {
         at windowLocalPoint: CGPoint,
         clickState: Int,
         pressure: Float,
-        button: MouseButton = .left
+        button: MouseButton = .left,
+        flags: CGEventFlags? = nil
     ) throws -> CGEvent {
         try buildSkyLightMouseEvent(
             type: type,
@@ -215,7 +456,8 @@ struct BackgroundMouseDispatcher {
             clickState: clickState,
             pressure: pressure,
             eventNumber: Int(nextBackgroundSyntheticEventNumber()),
-            button: button
+            button: button,
+            flags: flags
         )
     }
 
@@ -226,12 +468,14 @@ struct BackgroundMouseDispatcher {
         clickState: Int,
         pressure: Float,
         eventNumber: Int,
-        button: MouseButton = .left
+        button: MouseButton = .left,
+        flags overrideFlags: CGEventFlags? = nil
     ) throws -> CGEvent {
+        let effectiveFlags = overrideFlags ?? modifierFlags
         guard let appKitEvent = NSEvent.mouseEvent(
             with: type,
             location: .zero,
-            modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(modifierFlags.rawValue)),
+            modifierFlags: NSEvent.ModifierFlags(rawValue: UInt(effectiveFlags.rawValue)),
             timestamp: 0,
             windowNumber: windowNumber,
             context: nil,
@@ -246,19 +490,23 @@ struct BackgroundMouseDispatcher {
             throw UIElementError.synthesizedEventCreationFailed(type: "\(type.rawValue)")
         }
 
-        event.location = screenPoint
-        event.timestamp = CGEventTimestamp(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
-        event.flags = modifierFlags
         event.setIntegerValueField(buttonNumberField, value: button.cgButtonNumber)
         event.setIntegerValueField(mouseSubtypeField, value: 3)
+        attachSkyLightTarget(to: event, screenPoint: screenPoint, windowLocalPoint: windowLocalPoint, flags: effectiveFlags)
+        return event
+    }
+
+    private func attachSkyLightTarget(to event: CGEvent, screenPoint: CGPoint, windowLocalPoint: CGPoint, flags: CGEventFlags) {
+        event.location = screenPoint
+        event.timestamp = CGEventTimestamp(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+        event.flags = flags
         if windowNumber != 0 {
             event.setIntegerValueField(mouseWindowUnderPointerField, value: Int64(windowNumber))
             event.setIntegerValueField(mouseWindowUnderPointerThatCanHandleField, value: Int64(windowNumber))
         }
         _ = BackgroundSkyLight.setIntegerField(event, field: 40, value: Int64(targetPID))
         _ = BackgroundSkyLight.setWindowLocalPoint(event, windowLocalPoint)
-        return event
     }
 
     private func buildMouseEvent(
@@ -306,6 +554,10 @@ struct BackgroundMouseDispatcher {
     }
 
     func postMouseEvent(_ event: CGEvent) {
+        if let eventSink {
+            eventSink(event)
+            return
+        }
         if !BackgroundSkyLight.postToPid(targetPID, event: event, attachAuthMessage: false) {
             event.postToPid(targetPID)
         }
@@ -330,7 +582,9 @@ struct DragHandle {
     fileprivate let baseEventNumber: Int64
     fileprivate var ordinal: Int
 
+    /// Stops with the takeover error before moving once the user takes over; the caller then releases.
     mutating func move(to windowLocalPoint: CGPoint) throws {
+        try dispatcher.checkInterruption()
         try dispatcher.postDragMove(handle: &self, windowLocalPoint: windowLocalPoint)
     }
 
@@ -504,6 +758,111 @@ struct BackgroundKeyboardDispatcher {
     }
 }
 
+/// Presses a chord system-wide, as the keyboard does, so a global shortcut that another app holds
+/// (`RegisterEventHotKey`, Electron `globalShortcut`) fires. Per-pid posting skips that registry.
+struct GlobalKeyDispatcher {
+    /// Posts one press unless the user stopped, paused or took control since the command came in; else returns
+    /// the error to stop with. Nothing more goes down after that, and every key already down comes up.
+    var pressUnlessInterrupted: (CGEvent) -> Error?
+    /// Posts a release. Releases always go out.
+    var release: (CGEvent) -> Void = Self.postToHID
+    /// What a key types with Command on the current layout, or nil when that is unknown.
+    var characterWithCommand: (CGKeyCode) -> String? = Self.currentLayoutCharacterWithCommand
+
+    /// With Command (plus these), the key that types `q` quits, logs out or locks the screen.
+    static let quitModifiers: [CGEventFlags] = [
+        .maskCommand,
+        [.maskShift, .maskCommand],
+        [.maskAlternate, .maskShift, .maskCommand],
+        [.maskControl, .maskCommand],
+    ]
+
+    static func postToHID(_ event: CGEvent) {
+        event.post(tap: .cghidEventTap)
+    }
+
+    func press(keyCombination: String) throws {
+        let combo = try KeyCombination.parse(keyCombination)
+        let flags = combo.modifiers.reduce(into: CGEventFlags()) { $0.formUnion($1.flags) }
+        guard !flags.isEmpty else {
+            throw ComputerUseError.invalidArgument("a global key needs a modifier (cmd, ctrl, opt or shift): \(keyCombination)")
+        }
+        guard Set(combo.modifiers.map(\.virtualKey)).count == combo.modifiers.count else {
+            throw ComputerUseError.invalidArgument("\(keyCombination) names a modifier twice")
+        }
+        // A layout other than US may type `q` on another key (`a` on AZERTY): unknown counts as `q`.
+        let typesQ = combo.keyCode == CGKeyCode(kVK_ANSI_Q) || (characterWithCommand(combo.keyCode)?.lowercased() ?? "q") == "q"
+        let forceQuit = combo.keyCode == CGKeyCode(kVK_Escape) && flags == [.maskAlternate, .maskCommand]
+        guard !(typesQ && Self.quitModifiers.contains(flags)), !forceQuit else {
+            throw ComputerUseError.invalidArgument("\(keyCombination) quits, locks or logs out; it is not pressed globally")
+        }
+
+        // Every event is made before the first goes out, so a failure leaves no key down.
+        let source = Self.makeInputEventSource()
+        var held = CGEventFlags()
+        var downs: [CGEvent] = []
+        var ups: [CGEvent] = []
+        for modifier in combo.modifiers {
+            held.formUnion(modifier.flags)
+            downs.append(try Self.keyEvent(modifier.virtualKey, flags: held, down: true, source: source))
+        }
+        downs.append(try Self.keyEvent(combo.keyCode, flags: held, down: true, source: source))
+        ups.append(try Self.keyEvent(combo.keyCode, flags: held, down: false, source: source))
+        for modifier in combo.modifiers.reversed() {
+            held.subtract(modifier.flags)
+            ups.append(try Self.keyEvent(modifier.virtualKey, flags: held, down: false, source: source))
+        }
+
+        // `ups` runs in release order, so its last `pressed` events let go of exactly the keys that went down.
+        var pressed = 0
+        defer {
+            for up in ups.suffix(pressed) { release(up) }
+        }
+        for down in downs {
+            if let error = pressUnlessInterrupted(down) { throw error }
+            pressed += 1
+        }
+    }
+
+    /// The source of what goes to the HID tap: the user's own keys and pointer are not held off after each event
+    /// (the default 0.25 s).
+    static func makeInputEventSource() -> CGEventSource? {
+        let source = CGEventSource(stateID: .hidSystemState)
+        source?.localEventsSuppressionInterval = 0
+        return source
+    }
+
+    private static func keyEvent(_ keyCode: CGKeyCode, flags: CGEventFlags, down: Bool, source: CGEventSource?) throws -> CGEvent {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
+            throw ComputerUseError.invalidArgument("keyboard event creation failed")
+        }
+        event.flags = flags
+        return event
+    }
+
+    /// `UCKeyTranslate` on the current keyboard layout with Command held. Main thread only (Text Input Sources).
+    static func currentLayoutCharacterWithCommand(_ keyCode: CGKeyCode) -> String? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+        else {
+            return nil
+        }
+        let layout = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(layout) else { return nil }
+        var deadKeys: UInt32 = 0
+        var length = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        let status = bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) {
+            UCKeyTranslate(
+                $0, keyCode, UInt16(kUCKeyActionDown), UInt32((cmdKey >> 8) & 0xFF), UInt32(LMGetKbdType()),
+                OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeys, chars.count, &length, &chars
+            )
+        }
+        guard status == noErr, length > 0 else { return nil }
+        return String(utf16CodeUnits: chars, count: length)
+    }
+}
+
 private struct KeyCombination {
     let modifiers: [KeyModifier]
     let keyCode: CGKeyCode
@@ -553,7 +912,7 @@ private struct KeyModifier {
         case "control", "ctrl":
             flags = .maskControl
             virtualKey = CGKeyCode(kVK_Control)
-        case "option", "alt":
+        case "option", "opt", "alt":
             flags = .maskAlternate
             virtualKey = CGKeyCode(kVK_Option)
         case "command", "cmd", "super", "meta":

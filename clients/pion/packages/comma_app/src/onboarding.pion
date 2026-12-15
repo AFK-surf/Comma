@@ -1517,19 +1517,35 @@ fn onboarding_intro_logo_node(parent : view::View, side : Double, at_ms : () -> 
         let scale_px = (side / 730.0) * s_zoom
         let tx = -1.562737643 * side * z
         let ty = -1.532319392 * side * z
+        // Everything of the mark in its whole ink is one compound even-odd path (the ring, the comma less its
+        // aperture, the next comma within it), composed once by the rasteriser, holes exact. A concave outline on its
+        // own, whole and changing each frame, the GPU would cut into triangles about one corner, and their shared
+        // edges show as cracks on Metal. A part while it fades is a shape of its own, composed once as well: whole or
+        // fading by the ink it is drawn in (`with_alpha`'s 8 bits), so one that rounds to whole is never left alone.
+        let whole : Array[(Array[Double], Bool)] = []
         let shapes : Array[paint::Shape] = []
+        let part = fn(outlines : Array[(Array[Double], Bool)], a : Double) {
+          let ink_a = with_alpha(col, a)
+          let a8 = ink_a & 0xFFL
+          if a8 >= 255L {
+            for sub in outlines {
+              whole.push(sub)
+            }
+          } else if a8 > 0L {
+            shapes.push(paint::shape_of(outlines, fill=ink_a))
+          }
+        }
+        let nested_shows = (with_alpha(col, nested_a) & 0xFFL) > 0L && g > 0.001
         // 1. Outer C-ring (`logoPath`): fades out 30% -> 30.8824%
         if share < 0.308824 {
-          let outer_a = if share <= 0.3 { 1.0 } else { (0.308824 - share) / 0.008824 }
-          shapes.push(paint::shape_of(intro_logo_xform(outer_base, scale_px, tx, ty), fill=with_alpha(col, outer_a)))
+          part(intro_logo_xform(outer_base, scale_px, tx, ty), if share <= 0.3 { 1.0 } else { (0.308824 - share) / 0.008824 })
         }
         // 2. Main comma / crescent with true transparent cutout aperture
         if share < 0.290882 {
-          let c_out = intro_logo_xform(comma_base, scale_px, tx, ty)
-          if nested_a <= 0.0 || g <= 0.001 {
-            shapes.push(paint::shape_of(c_out, fill=col))
-          } else {
-            // Aperture circle in nested space scaled by `g` about (606.44863, 595.56644), punched out via even-odd
+          part(intro_logo_xform(comma_base, scale_px, tx, ty), 1.0)
+          if nested_shows {
+            // Aperture circle in nested space scaled by `g` about (606.44863, 595.56644): a hole in the comma, filled
+            // again by what of it has not yet opened
             let acx = 606.44863 + g * (602.07327 - 606.44863)
             let acy = 595.56644 + g * (595.99715 - 595.56644)
             let ar = g * 70.73344
@@ -1543,28 +1559,42 @@ fn onboarding_intro_logo_node(parent : view::View, side : Double, at_ms : () -> 
               circle.push(vx * scale_px + tx)
               circle.push(vy * scale_px + ty)
             }
-            let punched : Array[(Array[Double], Bool)] = []
-            for sub in c_out {
-              punched.push(sub)
-            }
-            punched.push((circle, true))
-            shapes.push(paint::shape_of(punched, fill=col, even_odd=true))
-            if nested_a < 0.999 {
-              shapes.push(paint::shape_of([(circle, true)], fill=with_alpha(col, 1.0 - nested_a)))
-            }
+            whole.push((circle, true))
+            part([(circle, true)], 1.0 - nested_a)
           }
         } else {
-          let ci = intro_logo_crescent_index(share)
-          shapes.push(paint::shape_of(intro_logo_xform(crescent_bases[ci], scale_px, tx, ty), fill=col))
+          part(intro_logo_xform(crescent_bases[intro_logo_crescent_index(share)], scale_px, tx, ty), 1.0)
         }
         // 3. Emerging nested comma inside the cutout aperture
-        if nested_a > 0.0 && g > 0.001 {
-          shapes.push(paint::shape_of(intro_logo_nested_xform(nested_base, g, scale_px, tx, ty), fill=with_alpha(col, nested_a)))
+        if nested_shows {
+          part(intro_logo_nested_xform(nested_base, g, scale_px, tx, ty), nested_a)
         }
+        shapes.push(paint::shape_of(whole, fill=col, even_odd=true))
         shapes
       }))
     })
   })
+}
+
+///|
+/// The Comma logo's loop `side` across in `parent`, in `ink` (CommaLogoAnimation.tsx on its shared cycle,
+/// comma-logo-animation.css: a 2 s zoom into the next comma, then held 1.4 s, each 3.4 s; the mark's circle fills the
+/// box, as the animation's view box does): on the window's 60 Hz steps while `moving` (the CSS curve moves at most 60
+/// times a second), asleep through its hold, where it is not seen and with motion reduced, the mark then at rest; not
+/// `moving` (`paused`), the mark at rest and no clock read. Its cycle where it moves, for what holds it still.
+fn comma_logo_loop_node(parent : view::View, side : Double, ink : () -> Int64, moving : Bool) -> Array[view::StepCycle] {
+  let cycles : Array[view::StepCycle] = []
+  let _ = parent.box(fn(mark : view::View) -> Unit {
+    let _ = mark.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    if moving {
+      let cycle = mark.cycle_step(3400.0, active_ms=2000.0)
+      cycles.push(cycle)
+      onboarding_intro_logo_node(mark, side, fn() { cycle.phase() * 3400.0 }, ink)
+    } else {
+      onboarding_intro_logo_node(mark, side, fn() { 0.0 }, ink)
+    }
+  })
+  cycles
 }
 
 fn bezier_coord(a : Double, b : Double, t : Double) -> Double {
@@ -2473,6 +2503,12 @@ fn desktop_onboarding_view(overlay : view::View, m : comma_app_state::AppModel, 
           stage_fade.go(overlay, 1.0, 0.0, comma_tokens::ease_smooth_out)
           dt_shortcut_direct.v = true
           dt_phase.set(DesktopPhase::PhShortcut)
+          return
+        }
+        // (the shortcut said pressed from outside its page, the system's own hotkey where a host still holds it: on
+        // to the welcome as its own keys go, never left on the keys with the model past them)
+        if cur_p == DesktopPhase::PhShortcut && o.phase == comma_app_state::OnboardingPhase::Welcome {
+          to_welcome()
           return
         }
         let cur_res = signals::untracked(fn() { dt_results.get() })
@@ -4229,7 +4265,10 @@ fn key_code_matches_main_cap(code : Int, cap : String) -> Bool {
     return false
   }
   if cap == "," {
-    return code == 1000 + 44
+    // (Invar's `view::Key` says the character a key types, not where the key is: the comma of a standard layout, the
+    // full-width one a host may send for it, and what Option makes of it (≤). The key at the comma's place on another
+    // layout (`KeyboardEvent.code` `Comma`, a Dvorak W) waits for Invar to say a key's place.)
+    return code == 1000 + 44 || code == 1000 + 0xFF0C || code == 1000 + 0x2264
   }
   if cap == "Space" {
     return code == 1000 + 32 || code == 32 || code == ui::key_space

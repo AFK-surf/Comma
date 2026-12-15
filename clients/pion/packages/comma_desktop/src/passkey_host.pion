@@ -4,15 +4,24 @@
 // - The dialog (comma_app's `browser_passkey_dialog_node`) in the chat's layer, showing the request of the tab in front
 //   while the Chat Sidebar shows its browser (ChatSidebar.tsx: `visible && browserState.active`); closing it cancels
 //   the request.
-// - The tunnel to the phone on a thread of its own (`passkey_tunnels_run`): the system's HTTP proxy first (a CONNECT,
-//   then TLS to the tunnel server inside it), directly when the proxy fails before its 200; the WebSocket's upgrade
+// - The tunnel to the phone on a thread of its own (`passkey_tunnels_run`): the system's proxy first (a CONNECT, then
+//   TLS to the tunnel server inside it; to an HTTPS proxy, TLS to it first, so TLS inside TLS through a loopback pair:
+//   comma_tls's `Nest`), directly when the proxy fails before its 200; the WebSocket's upgrade
 //   with subprotocol `fido.cable` and the tunnel server's `Origin`; binary messages each way; closed at once when the
 //   request ends.
 // - A request's outcome handed to the page's broker (`__commaPasskeys.settle`, as Electron hands it).
 // - Every request ended, none handed over, when the tab closes, the workspace changes or the account signs out.
+// - The Bluetooth LE scan for the phone's caBLE advert (`CableScanPort`: CoreBluetooth on macOS,
+//   passkey_scanner_mac.pion): one for every tab, started while a request shows its QR code and stopped when none
+//   does, what it heard drained before each frame (at most `passkey_scan_burst` a frame, the rest on the next), and
+//   stopped when the app ends (the tunnels' thread's end). Off macOS there is none: the dialog says Bluetooth is
+//   unsupported.
 //
-// Invar's host gives no Bluetooth LE scan and its browser view no page's WebAuthn request yet: the scan says Bluetooth
-// is not on this computer (the dialog says so), and no request reaches the book until the view can hand one over.
+// - The page's side: the WebAuthn guard (browser_page_webauthn.js, the Electron app's preload) run at the start of
+//   every document of a tab (`NativeView::browser`'s `preload`), and its words to the app (`said`) read here
+//   (`passkey_page_said`): only the main frame's, only under the origin the web view gives, each document's requests
+//   ended when the tab's next document begins (or its address leaves the document's origin with no guard's word:
+//   `PasskeyPages::address`), and an outcome handed back only to the document that asked (`passkey_settle_script`).
 // Optional helpers are found where they are, never pretended.
 
 import "comma_app"
@@ -21,8 +30,10 @@ import "comma_bridge"
 import "comma_host"
 import "comma_net"
 import "comma_tls"
+import "comma_protocol"
 import "crypto"
 import "hostapi"
+import "json"
 import "signals"
 import "ui"
 import "view"
@@ -99,31 +110,35 @@ struct TunnelLink {
 }
 
 ///|
-/// A system proxy in Chromium's form (`session.resolveProxy`), for `TunnelRoute`: "DIRECT" for none, an IPv6 host in
-/// brackets.
-pub fn passkey_proxy_word(proxy : Option[comma_net::ProxyServer]) -> String {
+/// A system proxy in Chromium's form (`session.resolveProxy`), for `TunnelRoute`: "DIRECT" for none, "HTTPS host:port"
+/// for an HTTPS proxy (`secure`), an IPv6 host in brackets.
+pub fn passkey_proxy_word(proxy : Option[comma_net::ProxyServer], secure~ : Bool = false) -> String {
   match proxy {
-    Some(p) => "PROXY " + (if p.host.contains(":") && !p.host.starts_with("[") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string()
+    Some(p) => (if secure { "HTTPS " } else { "PROXY " }) + (if p.host.contains(":") && !p.host.starts_with("[") { "[" + p.host + "]" } else { p.host }) + ":" + p.port.to_string()
     None => "DIRECT"
   }
 }
 
-// (the proxy's answer for `url`, "" where the URL is none)
-fn proxy_answer(w : World, url : String) -> String {
+///|
+/// The answer of `settings` for a tunnel to `url` ("" where the URL is none).
+pub fn passkey_proxy_answer(settings : comma_net::ProxySettings, url : String) -> String {
   match comma_net::parse_origin(url) {
-    Ok(o) => passkey_proxy_word(comma_net::current_proxy_settings(w).for_origin(o))
+    Ok(o) =>
+      match settings.tunnel_for(o) {
+        Some((secure, p)) => passkey_proxy_word(Some(p), secure~)
+        None => "DIRECT"
+      }
     Err(_) => ""
   }
 }
 
 ///|
-/// The proxy a tunnel is opened through: an HTTP proxy, else Err(0, why) so the tunnel goes directly, as Electron's
-/// does for a proxy that fails before its 200. An HTTPS proxy is such a one here: it wants TLS inside TLS, which
-/// comma_tls does not do yet.
+/// The proxy a tunnel is opened through, an HTTP or HTTPS one; else Err(0, why) so the tunnel goes directly, as
+/// Electron's does for a proxy that fails before its 200.
 pub fn passkey_proxy_of(proxy : String) -> Result[comma_net::Origin, (Int, String)] {
   match comma_net::parse_origin(proxy) {
-    Ok(p) if p.scheme == "http" => Ok(p)
-    Ok(_) => Err((0, "an HTTPS proxy is not reached from here"))
+    Ok(p) if p.scheme == "http" || p.scheme == "https" => Ok(p)
+    Ok(_) => Err((0, "a proxy neither HTTP nor HTTPS"))
     Err(e) => Err((0, e))
   }
 }
@@ -141,17 +156,15 @@ pub fn passkey_head_end(b : Bytes) -> Int {
   -1
 }
 
-// (a head read through `\r\n\r\n` from a plain socket, a byte at a time so nothing after it is taken)
-fn plain_head(w : World, fd : Int) -> Option[String] {
+// (a head read through `\r\n\r\n` a byte at a time (`one`: "" at the end), so nothing after it is taken)
+fn head_of(one : () -> String) -> Option[String] {
   let sb = StringBuilder::new()
-  let mut n = 0
-  while n < 16384 {
-    let got = tcp_read(w, fd, 1)
+  for _ in 0..<16384 {
+    let got = one()
     if got.length() == 0 {
       return None
     }
     sb.write_string(got)
-    n = n + got.length()
     if sb.to_string().ends_with("\r\n\r\n") {
       return Some(sb.to_string())
     }
@@ -165,8 +178,12 @@ fn status_of(head : String) -> Int {
 }
 
 // (the tunnel opened: its TLS connection, the bytes after the upgrade's head, the subprotocol; Err: 0 the proxy failed
-// before its 200, 1 after it, 2 the tunnel itself)
-fn tunnel_open(w : World, url : String, origin : String, proxy : String, intr : comma_tls::Interrupt) -> Result[(comma_tls::SecureConn, Bytes, String), (Int, String)] {
+// before its 200, 1 after it, 2 the tunnel itself. Through an HTTPS proxy, its pump runs in `s` until the connection
+// closes. `verify` false only for a test's own certificates)
+fn tunnel_open(w : World, s : Scope, url : String, origin : String, proxy : String, intr : comma_tls::Interrupt, verify~ : Bool = true) -> Result[(comma_tls::SecureConn, Bytes, String), (Int, String)] {
+  let wrap = fn(fd : Int, name : String, ms : Int) {
+    if verify { comma_tls::secure_over_timeout(w, fd, name, intr, ms) } else { comma_tls::secure_over_insecure_for_test(w, fd, name, intr) }
+  }
   let ep = match comma_net::parse_ws_url(url) {
     Ok(e) if e.origin.scheme == "https" => e
     Ok(_) => return Err((2, "the tunnel is not wss:"))
@@ -187,20 +204,51 @@ fn tunnel_open(w : World, url : String, origin : String, proxy : String, intr : 
     let _ = comma_tls::plain_set_read_timeout(pfd, 10000)
     let _ = comma_tls::plain_set_write_timeout(pfd, 10000)
     let authority = (if host.contains(":") { "[" + host + "]" } else { host }) + ":" + ep.origin.port.to_string()
-    let answered = if tcp_write(w, pfd, "CONNECT " + authority + " HTTP/1.1\r\nhost: " + authority + "\r\n\r\n") < 0 { None } else { plain_head(w, pfd) }
-    match answered {
-      Some(head) if status_of(head) == 200 => pfd
-      Some(head) => {
-        comma_tls::plain_close(w, pfd, intr)
+    let connect = "CONNECT " + authority + " HTTP/1.1\r\nhost: " + authority + "\r\n\r\n"
+    // (to an HTTPS proxy: its certificate checked against its name, as Electron's `servername`; the CONNECT and its
+    // answer within 10 s, the socket cut past them)
+    let outer = if p.scheme == "https" {
+      match wrap(pfd, p.host, 10000) {
+        Ok(c) => Some(c)
+        Err(e) => return Err((0, e))
+      }
+    } else {
+      None
+    }
+    let dl = comma_tls::SockDeadline::arm(pfd, 10000)
+    let answered = match outer {
+      Some(c) => if comma_tls::secure_write(w, c, connect) is Err(_) { None } else { head_of(fn() { comma_tls::secure_read(w, c, cap=1).to_string() }) }
+      None => if tcp_write(w, pfd, connect) < 0 { None } else { head_of(fn() { tcp_read(w, pfd, 1) }) }
+    }
+    let late = dl.disarm()
+    let shut = fn() {
+      match outer {
+        Some(c) => comma_tls::secure_close(w, c)
+        None => comma_tls::plain_close(w, pfd, intr)
+      }
+    }
+    match (answered, outer) {
+      (Some(head), None) if status_of(head) == 200 && !late => pfd
+      (Some(head), Some(c)) if status_of(head) == 200 && !late =>
+        // (TLS inside TLS: the server's over the near end of a loopback pair, the pump carrying it through the proxy)
+        match comma_tls::nest_open(w, c, intr) {
+          Ok((nest, near)) => {
+            spawn(s, fn() -> Unit { nest.pump(w) })
+            near
+          }
+          Err(e) => return Err((1, e))
+        }
+      (Some(head), _) if !late => {
+        shut()
         return Err((0, "HTTP " + status_of(head).to_string()))
       }
-      None => {
-        comma_tls::plain_close(w, pfd, intr)
-        return Err((0, if intr.fired() { "cancelled" } else { "closed before answering CONNECT" }))
+      _ => {
+        shut()
+        return Err((0, if intr.fired() { "cancelled" } else if late { "no answer to CONNECT in time" } else { "closed before answering CONNECT" }))
       }
     }
   }
-  let conn = match comma_tls::secure_over_timeout(w, fd, host, intr, 30000) {
+  let conn = match wrap(fd, host, 30000) {
     Ok(c) => c
     Err(e) => return Err((if proxy == "" { 2 } else { 1 }, e))
   }
@@ -243,10 +291,15 @@ fn tunnel_open(w : World, url : String, origin : String, proxy : String, intr : 
 }
 
 // (one tunnel's life on its own thread: opened, then its messages both ways until it closes or is stopped)
-fn tunnel_run(w : World, link : TunnelLink, url : String, origin : String, proxy : String, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) -> Unit {
+fn tunnel_run(w : World, link : TunnelLink, url : String, origin : String, proxy : String, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv], verify : Bool) -> Unit {
+  // (an HTTPS proxy's pump ends with the tunnel's connection: waited for here)
+  scope(w, fn(s : Scope) -> Unit { tunnel_life(w, s, link, url, origin, proxy, ctx, verify) })
+}
+
+fn tunnel_life(w : World, s : Scope, link : TunnelLink, url : String, origin : String, proxy : String, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv], verify : Bool) -> Unit {
   let tab = link.tab
   let gen = link.gen
-  let (conn, leftover, proto) = match tunnel_open(w, url, origin, proxy, link.intr) {
+  let (conn, leftover, proto) = match tunnel_open(w, s, url, origin, proxy, link.intr, verify~) {
     Ok(x) => x
     Err((kind, why)) => {
       if link.stop.load() == 0 {
@@ -297,15 +350,17 @@ fn tunnel_run(w : World, link : TunnelLink, url : String, origin : String, proxy
         }
       }
     }
-    if live && comma_tls::secure_readable(conn, 20) {
-      let chunk = comma_tls::secure_read(w, conn)
-      if chunk.length() == 0 {
-        if link.stop.load() == 0 {
-          ctx.emit(PasskeyTunnelEv::Closed(tab, gen))
+    // (read from the TLS stack, 20 ms at most: what it holds already is never left waiting on an idle socket)
+    if live {
+      match comma_tls::secure_read_timeout(w, conn, 20) {
+        comma_tls::TlsReadStep::Data(chunk) => frames.feed(chunk)
+        comma_tls::TlsReadStep::Timeout => ()
+        comma_tls::TlsReadStep::Eof => {
+          if link.stop.load() == 0 {
+            ctx.emit(PasskeyTunnelEv::Closed(tab, gen))
+          }
+          live = false
         }
-        live = false
-      } else {
-        frames.feed(chunk)
       }
     }
   }
@@ -313,8 +368,9 @@ fn tunnel_run(w : World, link : TunnelLink, url : String, origin : String, proxy
 }
 
 ///|
-/// The tunnels' thread: runs until its `Worker` is closed, then stops every tunnel and waits for them.
-pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv]) -> Unit {
+/// The tunnels' thread: runs until its `Worker` is closed, then stops every tunnel and waits for them. (`verify`
+/// false only for a test's own certificates.)
+pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, PasskeyTunnelEv], verify~ : Bool = true) -> Unit {
   let links : Mutex[Array[TunnelLink]] = Mutex::new([])
   let find = fn(tab : Int, gen : Int) -> Option[TunnelLink] {
     let mut found : Option[TunnelLink] = None
@@ -335,7 +391,7 @@ pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, Pass
   scope(w, fn(s : Scope) -> Unit {
     ctx.run_loop(fn(cmd : PasskeyTunnelCmd, emit : (PasskeyTunnelEv) -> Unit) {
       match cmd {
-        PasskeyTunnelCmd::LookUp(tab, gen, url) => emit(PasskeyTunnelEv::LookedUp(tab, gen, proxy_answer(w, url)))
+        PasskeyTunnelCmd::LookUp(tab, gen, url) => emit(PasskeyTunnelEv::LookedUp(tab, gen, passkey_proxy_answer(comma_net::current_proxy_settings(w), url)))
         PasskeyTunnelCmd::Open(tab, gen, url, origin, proxy) => {
           // (one tunnel a tab: an earlier generation's is let go)
           match find(tab, 0) {
@@ -356,7 +412,7 @@ pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, Pass
             }
             ls.push(link)
           })
-          spawn(s, fn() -> Unit { tunnel_run(w, link, url, origin, proxy, ctx) })
+          spawn(s, fn() -> Unit { tunnel_run(w, link, url, origin, proxy, ctx, verify) })
         }
         PasskeyTunnelCmd::Send(tab, gen, data) =>
         match find(tab, gen) {
@@ -376,6 +432,8 @@ pub fn passkey_tunnels_run(w : World, ctx : ui::WorkerCtx[PasskeyTunnelCmd, Pass
       }
     })
   })
+  // (the app ends: the scan stopped too, whatever the window last asked)
+  native_cable_stop()
 }
 
 // (a request's keys: P-256 secrets and the QR code's secret, from the system's random source)
@@ -391,15 +449,15 @@ fn passkey_keys() -> comma_host::CableKeys {
 }
 
 ///|
-/// `book`'s steps carried: the scan (none here: Bluetooth is said to be unsupported), each tab's tunnel commands under
-/// its generation, through `send`.
-pub fn passkey_carry(book : comma_host::BrowserPasskeys, gens : PasskeyGens, send : (PasskeyTunnelCmd) -> Unit) -> Unit {
+/// `book`'s steps carried: the scan on `scan` (none there: Bluetooth is said to be unsupported), each tab's tunnel
+/// commands under its generation, through `send`.
+pub fn passkey_carry(book : comma_host::BrowserPasskeys, gens : PasskeyGens, scan : CableScanPort, send : (PasskeyTunnelCmd) -> Unit) -> Unit {
   for x in book.take() {
     let (tab, step) = x
     match step {
-      // (no Bluetooth LE scan in Invar's host: said so, the dialog warns)
-      comma_host::CableDo::Scan(true) => book.bluetooth(comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported)
-      comma_host::CableDo::Scan(false) => ()
+      // (no scanner on this computer: said so, the dialog warns)
+      comma_host::CableDo::Scan(true) => if scan.here { (scan.start)() } else { book.bluetooth(comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported) }
+      comma_host::CableDo::Scan(false) => if scan.here { (scan.stop)() }
       comma_host::CableDo::LookUpProxy(u) => send(PasskeyTunnelCmd::LookUp(tab, gens.start(tab), u))
       comma_host::CableDo::Open(u, o, p) => send(PasskeyTunnelCmd::Open(tab, gens.start(tab), u, o, p))
       comma_host::CableDo::Send(m) => send(PasskeyTunnelCmd::Send(tab, gens.of(tab), m.to_imm()))
@@ -410,6 +468,27 @@ pub fn passkey_carry(book : comma_host::BrowserPasskeys, gens : PasskeyGens, sen
       }
     }
   }
+}
+
+///|
+/// How much of what the scan heard is handed to the book in one frame (the scanner keeps 64 adverts and the latest
+/// state).
+pub let passkey_scan_burst : Int = 64
+
+///|
+/// What `scan` heard handed to `book`, at most `max`; true when more waits (the next frame takes it).
+pub fn passkey_scan_drain(book : comma_host::BrowserPasskeys, scan : CableScanPort, max~ : Int = passkey_scan_burst) -> Bool {
+  if !scan.here {
+    return false
+  }
+  for _ in 0..<max {
+    match (scan.poll)() {
+      Some(CableScanEv::Advert(b)) => book.advert(b)
+      Some(CableScanEv::State(s)) => book.bluetooth(s)
+      None => return false
+    }
+  }
+  true
 }
 
 ///|
@@ -446,24 +525,33 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
   let book = comma_host::BrowserPasskeys::new(passkey_keys)
   let rev = signals::signal(0)
   let gens = PasskeyGens::new()
+  let pages = PasskeyPages::new()
+  let scan = native_cable_scanner()
   let flush = fn() {
-    passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) {
+    passkey_carry(book, gens, scan, fn(c : PasskeyTunnelCmd) {
       let _ = tunnels.send(c)
     })
     for line in book.take_log() {
       hostapi::log(line)
     }
-    // (the outcome to the document that asked, as Electron's `#settle`; a page without the broker ignores it)
+    // (the outcome to the document that asked, as Electron's `#settle`; none once the tab shows another)
     for s in book.take_settled() {
-      match browser_view_of(s.tab) {
-        Some(v) => v.view.script("globalThis.__commaPasskeys?.settle(" + comma_host::json_quote(s.document) + ", " + s.id.to_string() + ", " + comma_host::passkey_outcome_json(s.outcome) + ")")
-        None => ()
+      match (browser_view_of(s.tab), passkey_settle_script(pages, s)) {
+        (Some(v), Some(js)) => v.view.script(js)
+        _ => ()
       }
     }
     if book.rev() != signals::untracked(fn() { rev.get() }) {
       rev.set(book.rev())
     }
   }
+  // (what a tab's page says: only while the tab can show its dialog does a request start)
+  browser_passkey_said.clear()
+  browser_passkey_said.push(fn(tab : Int, words : String, origin : String, main_frame : Bool) {
+    let shown = signals::untracked(fn() { bridge.model.right_sidebar_open.get() && bridge.model.sidebar_tab.get() == comma_app_state::SidebarTab::Browser }) && browser_front[0] == tab
+    passkey_page_said(book, pages, tab, words, origin, main_frame, shown)
+    flush()
+  })
   tunnels.bind(fn(ev : PasskeyTunnelEv) {
     passkey_deliver(book, gens, ev)
     flush()
@@ -478,6 +566,7 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
     if now != seen.v {
       seen.v = now
       book.close_all()
+      pages.forget_all()
     } else {
       let open = signals::untracked(fn() { bridge.model.browser_pages_all() })
       for tab in book.tabs_asking() {
@@ -485,6 +574,18 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
           book.close_tab(tab)
         }
       }
+      pages.keep_only(open)
+      // (a tab gone to a document whose guard said nothing: its request ends too)
+      for tab in pages.tabs() {
+        match browser_view_of(tab) {
+          Some(v) => pages.address(book, tab, signals::untracked(fn() { v.view.page_at() }).0)
+          None => ()
+        }
+      }
+    }
+    // (what the scan heard since the last frame; more than a frame takes: the next one, at once)
+    if passkey_scan_drain(book, scan) {
+      ui::wake_now()
     }
     flush()
     // (a request's timeouts come due without a frame of their own: one asked for while it runs)
@@ -517,4 +618,251 @@ pub fn install_browser_passkeys(bridge : comma_bridge::Bridge, tunnels : ui::Wor
     }
   })
   book
+}
+
+// --- The page's side ------------------------------------------------------------------------------------------------
+
+///|
+/// The sidebar browser's WebAuthn guard (the Electron app's `preload/browser-page-webauthn.ts`), as a function's source.
+pub let browser_passkey_guard : String = include_str("browser_page_webauthn.js")
+
+///|
+/// The preload a sidebar web view on `platform` (`hostapi::platform`) runs: the guard called as the Electron app calls
+/// it (browser-page-preload.ts), Windows' requests left to Windows' own dialog.
+pub fn browser_passkey_preload(platform : Int) -> String {
+  "\"use strict\";(" + browser_passkey_guard + "\n)(undefined, undefined, " + (if platform == 3 { "true" } else { "false" }) + ");\n"
+}
+
+///|
+/// Whether a sidebar web view on `platform` hands its pages' passkey requests to the app (`said`): only where the web
+/// view gives the origin of the frame that posted and whether it is the main frame (Apple's `WKFrameInfo`, macOS).
+/// WebView2 and WebKitGTK give `"null"` for every origin, so no request could be checked: none is asked for there, and
+/// the guard keeps their pages on the security key's path.
+pub fn browser_passkey_bridged(platform : Int) -> Bool {
+  platform == 0
+}
+
+// (who hears a tab's page: `install_browser_passkeys`'s, the window's)
+let browser_passkey_said : Array[(Int, String, String, Bool) -> Unit] = []
+
+///|
+/// What a tab's page says through its bridge, to whoever reads it now (browser_host.pion's web views).
+pub fn browser_passkey_heard(tab : Int, words : String, origin : String, main_frame : Bool) -> Unit {
+  for f in browser_passkey_said {
+    f(tab, words, origin, main_frame)
+  }
+}
+
+///|
+/// Each tab's top document now (the last whose guard said it began, or asked, from the tab's main frame, with the origin
+/// its web view gave), and the origin of the address its web view showed last.
+pub struct PasskeyPages {
+  now : Array[(Int, String, String)]
+  seen : Array[(Int, String)]
+}
+
+///|
+pub fn PasskeyPages::new() -> PasskeyPages {
+  PasskeyPages::{ now: [], seen: [] }
+}
+
+///|
+/// `tab`'s document now ("" none heard yet).
+pub fn PasskeyPages::of(self : PasskeyPages, tab : Int) -> String {
+  for e in self.now {
+    if e.0 == tab {
+      return e.1
+    }
+  }
+  ""
+}
+
+///|
+/// The tabs with a document heard.
+pub fn PasskeyPages::tabs(self : PasskeyPages) -> Array[Int] {
+  let out : Array[Int] = []
+  for e in self.now {
+    out.push(e.0)
+  }
+  out
+}
+
+// (`document` of `origin` now `tab`'s: what an earlier one asked ends, its outcome never handed over)
+fn PasskeyPages::begin(self : PasskeyPages, book : comma_host::BrowserPasskeys, tab : Int, document : String, origin : String) -> Unit {
+  for i in 0..<self.now.length() {
+    if self.now[i].0 == tab {
+      if self.now[i].1 != document {
+        self.now[i] = (tab, document, origin)
+        book.document_changed(tab)
+      }
+      return
+    }
+  }
+  self.now.push((tab, document, origin))
+}
+
+///|
+/// The address `tab`'s web view shows now (`NativeView::page_at`), for a document whose guard said nothing (one with
+/// no preload run: `about:blank`, an error page, an address not http(s)): where the address goes to another origin
+/// than its document's, the document is gone, and what it asked ends. Within the origin (a fragment, `pushState`) or
+/// to the origin a document already said it began in, nothing ends.
+pub fn PasskeyPages::address(self : PasskeyPages, book : comma_host::BrowserPasskeys, tab : Int, url : String) -> Unit {
+  let o = passkey_address_origin(url)
+  let mut changed = true
+  let mut found = false
+  for i in 0..<self.seen.length() {
+    if self.seen[i].0 == tab {
+      found = true
+      changed = self.seen[i].1 != o
+      self.seen[i] = (tab, o)
+    }
+  }
+  if !found {
+    self.seen.push((tab, o))
+  }
+  if !found || !changed {
+    return
+  }
+  for i in 0..<self.now.length() {
+    if self.now[i].0 == tab && self.now[i].2 != o {
+      let _ = self.now.remove(i)
+      book.document_changed(tab)
+      return
+    }
+  }
+}
+
+///|
+/// Only the tabs of `open` kept.
+pub fn PasskeyPages::keep_only(self : PasskeyPages, open : Array[Int]) -> Unit {
+  let keep : Array[(Int, String, String)] = []
+  for e in self.now {
+    if open.contains(e.0) {
+      keep.push(e)
+    }
+  }
+  if keep.length() != self.now.length() {
+    self.now.clear()
+    for e in keep {
+      self.now.push(e)
+    }
+  }
+  let kept : Array[(Int, String)] = []
+  for e in self.seen {
+    if open.contains(e.0) {
+      kept.push(e)
+    }
+  }
+  if kept.length() != self.seen.length() {
+    self.seen.clear()
+    for e in kept {
+      self.seen.push(e)
+    }
+  }
+}
+
+///|
+/// Every tab let go of.
+pub fn PasskeyPages::forget_all(self : PasskeyPages) -> Unit {
+  self.now.clear()
+  self.seen.clear()
+}
+
+///|
+/// The origin of an address as a web view gives a frame's (`scheme://host[:port]`, lower case, ports 80 and 443 left
+/// out): an http(s) one, "" for any other (`about:blank`, `data:`, `file:`).
+pub fn passkey_address_origin(url : String) -> String {
+  let lower = comma_host::ascii_lower(url)
+  let (scheme, rest) = if lower.starts_with("https://") {
+    ("https", lower.slice(8, lower.length()))
+  } else if lower.starts_with("http://") {
+    ("http", lower.slice(7, lower.length()))
+  } else {
+    return ""
+  }
+  let mut auth = rest
+  for stop in ["/", "?", "#"] {
+    let at = auth.index_of(stop)
+    if at >= 0 {
+      auth = auth.slice(0, at)
+    }
+  }
+  // (no user in an origin: what is after the last `@`)
+  let mut at = auth.index_of("@")
+  while at >= 0 {
+    auth = auth.slice(at + 1, auth.length())
+    at = auth.index_of("@")
+  }
+  let port = if scheme == "https" { ":443" } else { ":80" }
+  if auth.ends_with(port) {
+    auth = auth.slice(0, auth.length() - port.length())
+  }
+  if auth == "" { "" } else { scheme + "://" + auth }
+}
+
+///|
+/// The most a page's word may be (a request's options, its credential lists included).
+pub let passkey_said_max : Int = 1048576
+
+// (a document's id as the guard makes it, `crypto.randomUUID()`: 1 to 64 letters, digits and dashes, so that it is
+// never more than itself in a script)
+fn passkey_document_ok(d : String) -> Bool {
+  if d.length() == 0 || d.length() > 64 {
+    return false
+  }
+  for i in 0..<d.length() {
+    let c = d.code_unit_at(i)
+    if !((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// What tab `tab`'s page said (`words`), told with the origin of the frame that said it and whether that frame is the
+/// main frame, as the web view gives them (`NativeView::browser`'s `said`), handed to `book` as passkeys.ts's `#poll`
+/// reads the broker: a document beginning, a request (refused unless the tab can show its dialog now, `can_prompt`),
+/// or the page's cancel. A frame's words other than the main frame's, words over `passkey_said_max` and any that are
+/// not the guard's are not heard; the page's own word of its origin is only checked against the web view's.
+pub fn passkey_page_said(book : comma_host::BrowserPasskeys, pages : PasskeyPages, tab : Int, words : String, origin : String, main_frame : Bool, can_prompt : Bool) -> Unit {
+  if !main_frame || words.length() > passkey_said_max {
+    return
+  }
+  let ev = match json::parse(words) {
+    Ok(json::Json::Object(o)) => o
+    _ => return
+  }
+  let document = match ev.get("document") {
+    Some(json::Json::Str(d)) if passkey_document_ok(d) => d
+    _ => return
+  }
+  let id = match ev.get("id") {
+    Some(json::Json::Int(n)) if n > 0L && n <= 2147483647L => n.to_int()
+    _ => 0
+  }
+  match ev.get("type") {
+    Some(json::Json::Str("document")) => pages.begin(book, tab, document, origin)
+    // (only the document now cancels: an earlier one's request has ended already)
+    Some(json::Json::Str("cancel")) if id > 0 && pages.of(tab) == document => book.page_cancelled(tab, document, id)
+    Some(json::Json::Str("request")) if id > 0 =>
+      match (ev.get("origin"), ev.get("securityKey"), ev.get("request")) {
+        (Some(json::Json::Str(said)), Some(json::Json::Bool(key)), Some(request)) if said.length() <= 2048 => {
+          pages.begin(book, tab, document, origin)
+          book.ask(tab, document, id, said, origin, comma_protocol::encode(request), key, can_prompt)
+        }
+        _ => ()
+      }
+    _ => ()
+  }
+}
+
+///|
+/// The script that hands `s` to the page that asked (`__commaPasskeys.settle`, as passkeys.ts's `#settle`): None where
+/// the tab shows another document now. Every value in it is JSON, never words of the page's put in as they are.
+pub fn passkey_settle_script(pages : PasskeyPages, s : comma_host::PasskeySettled) -> Option[String] {
+  if !passkey_document_ok(s.document) || pages.of(s.tab) != s.document {
+    return None
+  }
+  Some("globalThis.__commaPasskeys?.settle(" + comma_host::json_quote(s.document) + ", " + s.id.to_string() + ", " + comma_host::passkey_outcome_json(s.outcome) + ")")
 }

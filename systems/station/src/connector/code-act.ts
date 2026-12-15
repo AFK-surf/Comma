@@ -70,17 +70,25 @@ Notes:
   - DOM globals (document/window/localStorage) are trapped here; use \`await tab.eval("...")\` to run JS inside the page.
   - If the user takes control of a tab (\`user_took_control\`), the script is stopped immediately.`;
 
-export const COMPUTER_USE_CODE_ACT_HELP = `env.computer_use(action="script") — Computer Use Code-Act JS runtime
+/** Code-Act help for the platform's Computer Use: Windows clicks with the left button once and scrolls elements only. */
+export function computerUseCodeActHelp(os: "macos" | "windows" = "macos"): string {
+  const mac = os === "macos";
+  return `env.computer_use(action="script") — Computer Use Code-Act JS runtime
 Globals: cua, log(...), sleep(ms), help()
 
 cua (auto-tracks cua.lastSnapshotId and cua.lastText across every call):
   await cua.listApps()                              -> { ok, text }
   await cua.getAppState(app, { window_title?, screenshot? }?) -> { ok, snapshotId, text, imagePath? }
-  await cua.click(elementIndex | { x, y }, opts?)   -> { ok, snapshotId, text }
+${
+  mac
+    ? `  await cua.click(elementIndex | { x, y }, opts?)   -> { ok, snapshotId, text } (opts: button?, clicks?, modifiers?)
+  await cua.hover(elementIndex | { x, y }, opts?)   -> { ok, snapshotId, text }`
+    : "  await cua.click(elementIndex | { x, y }, opts?)   -> { ok, snapshotId, text } (a single left click)"
+}
   await cua.typeText(text, elementIndex?, opts?)    -> { ok, snapshotId, text }
   await cua.setValue(elementIndex, value, opts?)    -> { ok, snapshotId, text }
   await cua.pressKey(key, opts?)                    -> { ok, snapshotId, text }
-  await cua.scroll(elementIndex, dir, pages?, opts?)-> { ok, snapshotId, text }
+  await cua.scroll(${mac ? "elementIndex | { x, y }" : "elementIndex"}, dir, pages?, opts?) -> { ok, snapshotId, text } (pages 1..20)
   await cua.secondaryAction(elementIndex, action, opts?) -> { ok, snapshotId, text }
   await cua.drag(fromX, fromY, toX, toY, opts?)     -> { ok, snapshotId, text }
   await cua.actions(steps, opts?)                   -> batch 1..20 steps settled once (throws on partial stop)
@@ -90,6 +98,9 @@ opts: { snapshotId?, screenshot?: boolean, full?: boolean }
 Notes:
   - Session lifecycle (start/end) stays outside script.
   - Use \`return <value>\` to return structured JSON.`;
+}
+
+export const COMPUTER_USE_CODE_ACT_HELP = computerUseCodeActHelp("macos");
 
 const DISALLOWED_CUA_SCRIPT_ACTIONS = new Set([
   "start",
@@ -486,8 +497,14 @@ const VM_SETUP_SOURCE = ${JSON.stringify(String.raw`
       },
       click: (target, opts) => {
         const payload = typeof target === "number" ? { element_index: target } : { x: target.x, y: target.y };
+        // Given options go as given, so a wrong one fails the call instead of becoming a plain left click.
+        for (const key of ["button", "clicks", "modifiers"]) {
+          if (opts && opts[key] !== undefined) payload[key] = opts[key];
+        }
         return exec("click", withSnapshot(opts, payload));
       },
+      hover: (target, opts) =>
+        exec("hover", withSnapshot(opts, typeof target === "number" ? { element_index: target } : { x: target.x, y: target.y })),
       typeText: (text, elementIndexOrOpts, maybeOpts) => {
         const hasIndex = typeof elementIndexOrOpts === "number";
         const opts = isPlainObj(elementIndexOrOpts) ? elementIndexOrOpts : maybeOpts;
@@ -497,11 +514,12 @@ const VM_SETUP_SOURCE = ${JSON.stringify(String.raw`
       setValue: (elementIndex, value, opts) =>
         exec("set_value", withSnapshot(opts, { element_index: elementIndex, value: String(value) })),
       pressKey: (key, opts) => exec("press_key", withSnapshot(opts, { key: String(key) })),
-      scroll: (elementIndex, direction, pagesOrOpts = 1, maybeOpts) => {
-        const hasPages = typeof pagesOrOpts === "number";
-        const pages = hasPages ? pagesOrOpts : 1;
+      scroll: (target, direction, pagesOrOpts = 1, maybeOpts) => {
         const opts = isPlainObj(pagesOrOpts) ? pagesOrOpts : maybeOpts;
-        return exec("scroll", withSnapshot(opts, { element_index: elementIndex, direction: String(direction), pages }));
+        // Given pages go as given (checked by the connector); only an absent count means one page.
+        const pages = isPlainObj(pagesOrOpts) || pagesOrOpts === undefined ? 1 : pagesOrOpts;
+        const pos = typeof target === "number" ? { element_index: target } : { x: target.x, y: target.y };
+        return exec("scroll", withSnapshot(opts, Object.assign(pos, { direction: String(direction), pages })));
       },
       secondaryAction: (elementIndex, action, opts) =>
         exec("perform_secondary_action", withSnapshot(opts, { element_index: elementIndex, action: String(action) })),
@@ -566,6 +584,7 @@ rl.on("line", (line) => {
 
 async function runIsolatedCodeAct(options: {
   mode: CodeActMode;
+  helpText?: string;
   code: string;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -745,7 +764,7 @@ async function runIsolatedCodeAct(options: {
       }
     });
 
-    const helpText = options.mode === "browser" ? BROWSER_CODE_ACT_HELP : COMPUTER_USE_CODE_ACT_HELP;
+    const helpText = options.mode === "browser" ? BROWSER_CODE_ACT_HELP : (options.helpText ?? COMPUTER_USE_CODE_ACT_HELP);
     child.stdin.write(JSON.stringify({ type: "init", mode: options.mode, code, timeoutMs, helpText }) + "\n");
   });
 }
@@ -792,6 +811,7 @@ export type ComputerUseCodeActState = {
 
 /** Runs an isolated Computer Use Code-Act script (`env.computer_use(action="script")`). */
 export async function runComputerUseCodeAct(options: {
+  os?: "macos" | "windows";
   code: string;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -804,6 +824,7 @@ export async function runComputerUseCodeAct(options: {
 
   const outcome = await runIsolatedCodeAct({
     mode: "computer_use",
+    helpText: computerUseCodeActHelp(options.os),
     code: options.code,
     timeoutMs: options.timeoutMs,
     signal: options.signal,
@@ -835,6 +856,7 @@ export async function runComputerUseCodeAct(options: {
         }
         // Only attach a screenshot if the final action in the script produced one (never attach a stale earlier screenshot).
         lastImageResult = typeof raw.image_path === "string" && raw.image_path ? raw : undefined;
+        const { inline_image_base64: _inline, ...scriptRaw } = raw;
         return {
           ok: true,
           value: {
@@ -842,7 +864,7 @@ export async function runComputerUseCodeAct(options: {
             snapshotId: lastSnapshotId || undefined,
             text,
             ...(typeof raw.image_path === "string" ? { imagePath: raw.image_path } : {}),
-            raw,
+            raw: scriptRaw,
           },
         };
       } catch (err) {

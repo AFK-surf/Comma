@@ -19,7 +19,7 @@
 //        8 bounds    JSON     {maxWidth, maxHeight}: the pictures from now on fitted into these (a config first)
 //        9 audio     (empty)  the next 20 ms packet of the system output (a view opened with `audio: true`:
 //                             SystemAudio.swift), sent once there is one
-//   out  1 info      JSON     first: {width, height, encoder, codec, …}, or {error, code: "capture"|"restart"|"display"|
+//   out  1 info      JSON     first: {width, height, encoder, codec, …}, or {error, code: "capture"|"restart"|"locked"|"display"|
 //                             "app"|"encoder"|"simulator"}; (Cue) again, before a config, when a session made anew
 //                             encodes with another codec or encoder (a fallback): {width, height, encoder, codec}
 //        2 config    4 bytes width, 4 bytes height, then the avcC or hvcC (none for JPEG): before the first frame and

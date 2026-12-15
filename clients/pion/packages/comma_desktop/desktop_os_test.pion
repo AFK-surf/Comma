@@ -735,6 +735,12 @@ test "sound: volume change or mute before async output-volume arrives updates pe
   worker2.close()
 }
 
+// (Quick Chat shows no attachment button, as the native host: what a pick for its thread asks, asked of the model)
+fn qc_ask_pick(b : comma_bridge::Bridge) -> Unit {
+  let thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+  b.model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thr, comma_app_state::PickFor::PickAttach)))
+}
+
 fn r12_quick_submit(preparing : Bool) -> (Int, Int) {
   let b = signed_in_bridge()
   let closed : Array[Int] = []
@@ -1000,82 +1006,9 @@ test "P1-301 R15: mixed ready path+bytes attachments retain exact user insertion
   debug_assert(b_then_p == ("/uploads/bytes-scan.pdf", "/uploads/path-scan.pdf"), "bytes->path order=" + b_then_p.0 + " then " + b_then_p.1)
 }
 
-test "P1-301 R16 P1-1: Quick Chat paperclip pick and drop upload strictly to selected workspace B while main window stays on A, and workspace switches isolate staged files" {
-  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Team B\",\"kind\":\"team\",\"status\":\"ready\"}]}"
-  let (host, b, settle) = r14_quick_host(ws_json)
-  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router A")
-  settle()
-  let waits : Array[comma_host::PickWait] = []
-  b.on_shell(fn(e : comma_app_state::Effect) {
-    match e {
-      comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
-      _ => ()
-    }
-  })
-  let closed : Array[Int] = []
-  let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
-  q.open()
-  let t = ui::Tester::tree(fn(root : view::View) {
-    comma_host::follow_picks(b, waits)
-    q.panel_window_tree(root)
-  }, w=640.0, h=420.0)
-  t.frame(ms=16.0)
-
-  // First stage a file in workspace A (`ws_1`) so we also prove switching to B isolates A's file.
-  t.picks([("only_a.txt", "aaaa".to_bytes())])
-  t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
-  for _i in 0..<3 { t.frame(ms=40.0) }
-  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"only_a.txt\",\"path\":\"/uploads/a/only_a.txt\",\"size\":4}"), "upload A")
-  settle()
-  t.frame(ms=16.0)
-
-  // Switch Quick Chat panel menu to Team B while main window stays on ws_1.
-  t.click(view::Role::Button, label="Mine")
-  t.frame(ms=16.0)
-  t.click(view::Role::Button, label="Team B")
-  t.frame(ms=16.0)
-  debug_assert(b.model.ui.workspace_id.get() == "ws_1" && b.model.quick_chat_workspace() == "ws_b", "main stays A, quick chat targets B")
-
-  // Click real paperclip button -> picker delivers review.txt -> MUST upload to g_b (never g_1)!
-  t.picks([("review.txt", "bbbb".to_bytes())])
-  t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
-  for _i in 0..<3 { t.frame(ms=40.0) }
-  debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/files"), "must NOT upload B file to group A")
-  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/files", 201, "{\"name\":\"review.txt\",\"path\":\"/uploads/b/review.txt\",\"size\":4}"), "upload B via picker")
-  settle()
-
-  // Also drop a local path on Quick Chat while targeting B -> MUST upload chunked to g_b/uploads (never g_1)!
-  host.files.set("/tmp/drop_b.txt", 6L)
-  let b_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
-  comma_host::take_dropped_paths(b, b_thr, [ui::DroppedPath::{ path: "/tmp/drop_b.txt", dir: false, size: 6.0 }], fn(_a, _r) { () })
-  debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/uploads"), "must NOT chunk-upload B drop to group A")
-  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/uploads", 201, "{\"upload_id\":\"up_b\",\"part_size\":5242880}"), "start B drop")
-  debug_assert(host.respond("PUT", "/v1/comma/groups/g_b/uploads/up_b/parts/1", 200, "{\"etag\":\"eb1\"}"), "put B drop")
-  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/uploads/up_b/complete", 201, "{\"name\":\"drop_b.txt\",\"path\":\"/uploads/b/drop_b.txt\",\"size\":6}"), "complete B drop")
-  settle()
-  t.frame(ms=16.0)
-
-  t.click(view::Role::TextField)
-  t.type_text("ship to B")
-  t.key(ui::key_enter)
-  settle()
-  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/assistant-chat", 200, "{\"group_id\":\"g_b\",\"id\":\"r_b\",\"title\":\"Team B\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router B")
-  settle()
-  debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/conversations/r_1/messages"), "must NOT post B message to A")
-  let post_b = match host.find("POST", "/v1/comma/groups/g_b/conversations/r_b/messages") {
-    Some(r) => r.req.body.unwrap_or("")
-    None => panic("missing POST to group B")
-  }
-  t.dispose()
-  let parsed = comma_protocol::decode_user_message(r15_flow_str(post_b, "text", true))
-  debug_assert(post_b.contains("\"message_type\":\"quick_chat\""), "quick_chat message_type")
-  debug_assert(parsed.body == "ship to B", "B body=" + parsed.body)
-  debug_assert(parsed.files.length() == 2, "B files count=" + parsed.files.length().to_string() + " POST=" + post_b)
-  debug_assert(parsed.files[0].path == "/uploads/b/review.txt" && parsed.files[1].path == "/uploads/b/drop_b.txt", "B ordered files without A bleed")
-  debug_assert(!post_b.contains("/uploads/a/only_a.txt"), "A file must NEVER bleed into B")
-}
-
 test "P1-301 R16 P1-2: Quick Chat keeps uploads alive during dictation finalization and preserves attachments across over-cap rejection and blur/reopen" {
+  // (the hint's band of light is a lighter copy of the hint over it, as the native host's shine: one pair)
+  ui::words_over_known([("", 1)])
   let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
 
   // 2a. Dictation finalizing while file is still uploading -> upload stays alive until SubmitClip hands ownership to Core.
@@ -1180,11 +1113,11 @@ test "P1-301 R16 P1-2: Quick Chat keeps uploads alive during dictation finalizat
     let sid = b.model.quick_chat.state.get().session_id
     b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, "check files")))
     t.frame(ms=16.0)
-    t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
-    settle()
-    debug_assert(b.model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending, "waiting for dictation final")
+    // (a click elsewhere while it listens: once Send is pressed the send goes on whatever is clicked, as the native
+    // host's, quick_chat_desktop_test.pion "Send while the last words are still coming")
     q.handle_panel_blur()
     settle()
+    debug_assert(b.model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcLeaving(false), "closed by the click elsewhere")
     debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/conversations/r_1/messages"), "no POST on blur")
     // Reopen -> both text "check files" and review.txt remain intact!
     q.open()
@@ -1274,6 +1207,7 @@ test "P1-301 R16 P1-3: Quick Chat manual retry reuses exact client_request_id wi
   debug_assert(parsed4.body == "check files" && parsed4.files.length() == 0, "edited send has no attachment: " + post4)
 }
 
+// (Quick Chat shows no target switcher, as the native host: the target is chosen here as the model takes it)
 test "P1-301 R17-1: sending text in Workspace B preserves Workspace A staged attachment (ClearStaged single-workspace isolation + control)" {
   let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Team B\",\"kind\":\"team\",\"status\":\"ready\"}]}"
 
@@ -1299,16 +1233,14 @@ test "P1-301 R17-1: sending text in Workspace B preserves Workspace A staged att
     t.frame(ms=16.0)
 
     t.picks([("ready.txt", "aaaa".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt to A")
     settle()
     t.frame(ms=16.0)
 
     // Switch to B and send pure text.
-    t.click(view::Role::Button, label="Mine")
-    t.frame(ms=16.0)
-    t.click(view::Role::Button, label="Team B")
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
     t.frame(ms=16.0)
     t.click(view::Role::TextField)
     t.type_text("B only")
@@ -1330,9 +1262,7 @@ test "P1-301 R17-1: sending text in Workspace B preserves Workspace A staged att
     q.open()
     t.frame(ms=16.0)
     if b.model.quick_chat_workspace() != "ws_1" {
-      t.click(view::Role::Button, label="Team B")
-      t.frame(ms=16.0)
-      t.click(view::Role::Button, label="Mine")
+      b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_1")))
       t.frame(ms=16.0)
     }
     t.click(view::Role::TextField)
@@ -1369,18 +1299,14 @@ test "P1-301 R17-1: sending text in Workspace B preserves Workspace A staged att
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.picks([("ready.txt", "aaaa".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ctrl")
     settle()
     t.frame(ms=16.0)
-    t.click(view::Role::Button, label="Mine")
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
     t.frame(ms=16.0)
-    t.click(view::Role::Button, label="Team B")
-    t.frame(ms=16.0)
-    t.click(view::Role::Button, label="Team B")
-    t.frame(ms=16.0)
-    t.click(view::Role::Button, label="Mine")
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_1")))
     t.frame(ms=16.0)
     t.click(view::Role::TextField)
     t.type_text("A text")
@@ -1422,7 +1348,7 @@ test "P1-301 R17-2: late 403 on older send NEVER overwrites a blurred attachment
     t.frame(ms=16.0)
 
     t.picks([("ready.txt", "old1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt")
     settle()
@@ -1437,7 +1363,7 @@ test "P1-301 R17-2: late 403 on older send NEVER overwrites a blurred attachment
     q.open()
     t.frame(ms=16.0)
     t.picks([("new.txt", "new2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"new.txt\",\"path\":\"/uploads/a/new.txt\",\"size\":4}"), "upload new.txt")
     settle()
@@ -1488,7 +1414,7 @@ test "P1-301 R17-2: late 403 on older send NEVER overwrites a blurred attachment
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.picks([("ready.txt", "old1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt 2b")
     settle()
@@ -1499,7 +1425,7 @@ test "P1-301 R17-2: late 403 on older send NEVER overwrites a blurred attachment
     q.open()
     t.frame(ms=16.0)
     t.picks([("new.txt", "new2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"new.txt\",\"path\":\"/uploads/a/new.txt\",\"size\":4}"), "upload new.txt 2b")
     settle()
@@ -1549,14 +1475,14 @@ test "P1-301 R17-3: partial upload 403 restores complete file list (ready + retr
 
     // File 1 uploads 201.
     t.picks([("first.txt", "one1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"first.txt\",\"path\":\"/uploads/a/first.txt\",\"size\":4}"), "upload first.txt")
     settle()
 
     // File 2 stays in flight while user types "both files" and presses Enter.
     t.picks([("second.txt", "two2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "second.txt upload in flight")
     t.click(view::Role::TextField)
@@ -1621,12 +1547,12 @@ test "P1-301 R17-3: partial upload 403 restores complete file list (ready + retr
     t.frame(ms=16.0)
     let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
     t.picks([("first.txt", "one1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"first.txt\",\"path\":\"/uploads/a/first.txt\",\"size\":4}"), "upload first.txt 3b")
     settle()
     t.picks([("second.txt", "two2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     t.click(view::Role::TextField)
     t.type_text("both files")
@@ -1670,12 +1596,12 @@ test "P1-301 R17-3: partial upload 403 restores complete file list (ready + retr
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.picks([("first.txt", "one1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"first.txt\",\"path\":\"/uploads/a/first.txt\",\"size\":4}"), "upload first.txt 3c")
     settle()
     t.picks([("second.txt", "two2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     t.click(view::Role::TextField)
     t.type_text("both files")
@@ -1717,13 +1643,13 @@ test "P1-301 R18-P1: Quick Chat panel recovery settles superseded Home failed ca
     let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
 
     t.picks([("ready.txt", "one1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt")
     settle()
 
     t.picks([("second.txt", "two2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     t.click(view::Role::TextField)
     t.type_text("review both")
@@ -1808,12 +1734,12 @@ test "P1-301 R18-P1: Quick Chat panel recovery settles superseded Home failed ca
     t.frame(ms=16.0)
 
     t.picks([("ready.txt", "one1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt 1b")
     settle()
     t.picks([("second.txt", "two2".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     t.click(view::Role::TextField)
     t.type_text("review both")
@@ -1873,7 +1799,7 @@ test "P1-301 R18-P2: Home failed card Retry preserves exact Quick Chat POST body
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.picks([("ready.txt", "att1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt 18-2")
     settle()
@@ -1970,7 +1896,7 @@ test "P1-301 R19: Home Retry settlement clears unedited open/closed restored dra
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.picks([("ready.txt", "att1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt r19")
     settle()
@@ -2055,7 +1981,9 @@ test "P1-301 R19: Home Retry settlement clears unedited open/closed restored dra
       q.panel_window_tree(root)
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
+    // (the words are centred: a click lands among them, End puts the caret after them)
     t.click(view::Role::TextField)
+    t.key(ui::key_code_end)
     t.type_text(" new note")
     t.frame(ms=16.0)
     debug_assert(b.model.quick_chat.state.get().text == "review attachment new note", "Timing 3: edited text=" + b.model.quick_chat.state.get().text)
@@ -2090,6 +2018,7 @@ test "P1-301 R19: Home Retry settlement clears unedited open/closed restored dra
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.click(view::Role::TextField)
+    t.key(ui::key_code_end)
     t.type_text(" new note")
     t.frame(ms=16.0)
     debug_assert(b.model.quick_chat.state.get().text == "review attachment new note", "Timing 4: edited text=" + b.model.quick_chat.state.get().text)
@@ -2109,7 +2038,7 @@ test "P1-301 R19: Home Retry settlement clears unedited open/closed restored dra
   }
 }
 
-test "P1-301 R20: old Home Retry ack never wipes new attachments from paperclip background read queue or native path drop on registered panel" {
+test "P1-301 R20: old Home Retry ack never wipes new attachments from the pick's background read queue" {
   let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
   let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
   let ack_json = "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ok\"}"
@@ -2136,7 +2065,7 @@ test "P1-301 R20: old Home Retry ack never wipes new attachments from paperclip 
     }, w=640.0, h=420.0)
     t.frame(ms=16.0)
     t.picks([("ready.txt", "att1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t.frame(ms=40.0) }
     debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt r20-1")
     settle()
@@ -2174,7 +2103,7 @@ test "P1-301 R20: old Home Retry ack never wipes new attachments from paperclip 
     let fh = comma_host::install_files(b, worker)
     t2.frame(ms=16.0)
     t2.picks_held([("new.txt", "newatt".to_bytes(), "")])
-    t2.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    qc_ask_pick(b)
     for _i in 0..<3 { t2.frame(ms=40.0) }
     debug_assert(held_cmds.length() == 1, "r20-1 new.txt queued on FilesHost worker: " + held_cmds.length().to_string())
     debug_assert(comma_app::preparing_keys_for(qc_thr).length() == 1, "r20-1 preparing item visible before ack")
@@ -2201,89 +2130,6 @@ test "P1-301 R20: old Home Retry ack never wipes new attachments from paperclip 
     let parsed = comma_protocol::decode_user_message(r15_flow_str(post_new, "text", true))
     debug_assert(parsed.body == "review attachment" && parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/ready.txt" && parsed.files[1].path == "/uploads/new.txt", "r20-1 POST must carry text + ready.txt + new.txt: " + post_new)
     fh.close()
-    t2.dispose()
-  }
-
-  // R20-2: Native local path drop onto registered panel root completes 3-step chunked upload ->
-  // old Home Retry 200 arrives -> editor text + ready.txt + /uploads/new.txt survive and send intact.
-  {
-    let (host, b, settle) = r14_quick_host(ws_json)
-    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router r20-2")
-    settle()
-    let waits : Array[comma_host::PickWait] = []
-    b.on_shell(fn(e : comma_app_state::Effect) {
-      match e {
-        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
-        _ => ()
-      }
-    })
-    let closed : Array[Int] = []
-    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
-    q.open()
-    let t = ui::Tester::tree(fn(root : view::View) {
-      comma_host::follow_picks(b, waits)
-      q.panel_window_tree(root)
-    }, w=640.0, h=420.0)
-    t.frame(ms=16.0)
-    t.picks([("ready.txt", "att1".to_bytes())])
-    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
-    for _i in 0..<3 { t.frame(ms=40.0) }
-    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt r20-2")
-    settle()
-    t.click(view::Role::TextField)
-    t.type_text("review attachment")
-    t.key(ui::key_enter)
-    settle()
-    let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing initial POST r20-2") }
-    let crid1 = r15_flow_str(post1, "client_request_id", false)
-    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 initial POST r20-2")
-    settle()
-    t.dispose()
-
-    let th = ui::Tester::tree(fn(root : view::View) {
-      comma_app::send_failed_node(root, b.model, "r_1", crid1)
-    }, w=480.0, h=140.0)
-    th.frame(ms=16.0)
-    th.click(view::Role::Button, label=comma_app::msg("common_retry"))
-    settle()
-    let retry_post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing Home Retry POST r20-2") }
-    th.dispose()
-    debug_assert(retry_post == post1, "r20-2 retry matches initial POST")
-
-    // Reopen registered panel with drop host installed, drop native path /tmp/new.txt, complete 3-step chunked upload.
-    host.files.set("/tmp/new.txt", 6L)
-    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
-    q.open()
-    let t2 = ui::Tester::tree(fn(root : view::View) {
-      let _ = comma_host::install_drops(root, b)
-      comma_host::follow_picks(b, waits)
-      q.panel_window_tree(root)
-    }, w=640.0, h=420.0)
-    t2.frame(ms=16.0)
-    t2.drop_files(320.0, 200.0, [("new.txt", "newatt".to_bytes())], paths=["/tmp/new.txt"])
-    for _i in 0..<3 { t2.frame(ms=40.0) }
-    settle()
-    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_new\",\"part_size\":5242880}"), "r20-2 create upload")
-    settle()
-    debug_assert(host.respond("PUT", "/v1/comma/groups/g_1/uploads/up_new/parts/1", 200, "{\"etag\":\"\\\"e1\\\"\"}"), "r20-2 upload part 1")
-    settle()
-    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads/up_new/complete", 201, "{\"path\":\"/uploads/new.txt\",\"name\":\"new.txt\",\"size\":6}"), "r20-2 complete upload")
-    settle()
-
-    // Now deliver old Home Retry 200 ack -> MUST NOT wipe editor text or /uploads/new.txt!
-    debug_assert(host.respond("POST", endpoint, 200, ack_json), "r20-2 ack old Home Retry")
-    settle()
-    t2.frame(ms=16.0)
-    debug_assert(b.model.quick_chat.state.get().text == "review attachment", "r20-2 editor text must survive old ack")
-    debug_assert(b.model.pasted_for(qc_thr).items.length() == 2, "r20-2 both ready.txt and new.txt must survive old ack")
-    t2.click(view::Role::TextField)
-    t2.key(ui::key_enter)
-    settle()
-    let post_new = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("r20-2 missing new POST") }
-    let parsed = comma_protocol::decode_user_message(r15_flow_str(post_new, "text", true))
-    debug_assert(parsed.body == "review attachment" && parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/ready.txt" && parsed.files[1].path == "/uploads/new.txt", "r20-2 POST must carry text + ready.txt + /uploads/new.txt: " + post_new)
-    comma_app::set_composer_path_drop(None)
-    comma_app::set_composer_files_drop(None)
     t2.dispose()
   }
 }

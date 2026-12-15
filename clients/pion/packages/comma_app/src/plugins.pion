@@ -451,7 +451,7 @@ fn plugin_waits(m : comma_app_state::AppModel, id : String) -> Bool {
 
 // (`animate-spin`: a turn a second, even; still where motion is reduced)
 fn spins(icon : view::View) -> Unit {
-  let _ = icon.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * icon.cycle(1000.0) } }))
+  ui::cycle_spin(icon, 1000.0)
 }
 
 // (a row's action: a sm Button `h-7 px-lg py-xs`; `pending`: disabled, the loader turning before its words (`iconLeading`
@@ -1865,7 +1865,7 @@ fn detail(parent : view::View, m : comma_app_state::AppModel, id : String, layer
     col.show(fn() {
       match comma_app_state::find_plugin(m.plugins.get(), id) {
         // (`installed`, as PluginsRoute.tsx mounts it: kept while the plugin is being authorized again)
-        Some(p) => p.installed && (p.id == "feishu" || p.id == "lark")
+        Some(p) => p.installed && (p.id == "feishu" || p.id == "lark" || p.id == "slack")
         None => false
       }
     }, fn(sec : view::View) -> Unit { personal_im_settings_section(sec, m, id, signals::untracked(fn() { m.ui.workspace_id.get() }), Some(layer)) })

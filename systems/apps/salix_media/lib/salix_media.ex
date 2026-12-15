@@ -8,11 +8,6 @@ defmodule SalixMedia do
   provider clients (`SalixMedia.ImageGen`, `SalixMedia.VideoGen`,
   `SalixMedia.Vision`), each a thin Req HTTP client over a configurable
   `base_url` so tests can point at a mock server.
-
-  Per-turn usage is bounded by `SalixMedia.Caps` (2 `image.generate`,
-  1 `video.generate`, 5 `script.run`) which the agent loop consults before
-  dispatching a media tool call. The clients themselves are not BufSem-gated
-  here; capacity gating is a pure pre-check the caller applies.
   """
 
   @typedoc "Result of a successful media generation/inspection call."

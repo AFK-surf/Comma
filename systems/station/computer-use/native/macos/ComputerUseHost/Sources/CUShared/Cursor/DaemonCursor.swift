@@ -26,12 +26,23 @@ public final class DaemonCursor {
     private var materialized = false
     private var hiddenByConfinement = false
     private var hiddenByCaller = false
+    /// Whether the person's screens were last told the cursor is on them (`announcePresence`).
+    private var announcedOnScreen = false
 
     private var poseScreen: CGPoint = .zero
+    /// The pixel-snapped point the panel was last placed at.
+    private var placedScreen: CGPoint?
     private var poseCanvasTheta: CGFloat = ActionOverlayApproachConstants.cursorDockHeading
     private var hasAnimatedApproachOnce = false
     private var stopRequested: Bool = false
-    private var backgroundGlideTimer: DispatchSourceTimer?
+    /// Effect of the action whose glide is under way, played where the cursor lands.
+    private var arrivalEffect: (effect: CursorActionEffect, at: CGPoint)?
+    /// The glide or drag picture under way, stepped on every frame of `driver` (120 Hz) and nothing at rest.
+    private var motion = CursorMotion(at: .zero)
+    private var motionAnchor: CursorAnchor?
+    private var lastFrameTime: CFTimeInterval = 0
+    private var dragTrail: CursorDragTrail?
+    private lazy var driver = CursorFrameDriver { [weak self] in self?.frame() }
 
     private let planner = ActionOverlayBezierPlanner.default
 
@@ -41,6 +52,7 @@ public final class DaemonCursor {
     /// offsetting the inner view so the arrow hotspot remains pixel-exact.
     public var confinementAppKitBounds: CGRect? {
         didSet {
+            defer { announcePresence() }
             guard materialized else { return }
             updatePanelGeometry(forScreen: poseScreen)
             if !hiddenByConfinement, !hiddenByCaller, let currentAnchor {
@@ -130,7 +142,32 @@ public final class DaemonCursor {
         )
     }
 
-    private init() {}
+    private init() {
+        // A helper that started after the cursor came on screen asks: it hears that it is there.
+        DistributedNotificationCenter.default().addObserver(forName: Self.query, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { DaemonCursor.shared.announcePresence(again: true) }
+        }
+    }
+
+    /// Posted (distributed, at once, so an app that is not active hears it too) with this process's `pid` as the
+    /// cursor comes onto the person's own screens, before it is drawn there, and once it has left them. Quick Control
+    /// Computer's helper keeps its own pointer away meanwhile, so one pointer shows. A cursor confined to the virtual
+    /// display is never on them. The helper posts `query` when it starts; a cursor on screen then says so again.
+    public nonisolated static let shownOnScreen = Notification.Name("com.comma.cua.daemonCursorActive")
+    public nonisolated static let hiddenFromScreen = Notification.Name("com.comma.cua.daemonCursorIdle")
+    public nonisolated static let query = Notification.Name("com.comma.cua.daemonCursorQuery")
+
+    /// Tells the person's screens whether the cursor is on them: once per change, or `again` when it is.
+    private func announcePresence(again: Bool = false) {
+        let onScreen = panel != nil && !suspended && !hiddenByCaller && !hiddenByConfinement
+            && confinementAppKitBounds == nil
+        guard onScreen != announcedOnScreen || (again && onScreen) else { return }
+        announcedOnScreen = onScreen
+        DistributedNotificationCenter.default().postNotificationName(
+            onScreen ? Self.shownOnScreen : Self.hiddenFromScreen, object: nil,
+            userInfo: ["pid": Int(ProcessInfo.processInfo.processIdentifier)], deliverImmediately: true
+        )
+    }
 
     // MARK: - Public API
 
@@ -144,7 +181,8 @@ public final class DaemonCursor {
         perform body: () throws -> Void
     ) throws {
         stopRequested = false
-        cancelBackgroundGlide()
+        // The previous action's effect, if its glide was cut short, plays where that action happened.
+        playArrivalEffect()
         _ = ActionOverlayRuntime.prepareAppKit()
         ensureMaterialized(
             target: target,
@@ -153,14 +191,14 @@ public final class DaemonCursor {
         )
 
         if nonBlocking {
+            // The action runs at once; its effect waits for the glide so it plays where the cursor lands.
             let targetScreen = tracking.resolvePlacement()?.screenPoint ?? fallbackScreenPoint
+            arrivalEffect = emitClickRipples ? (kind.effect, targetScreen) : nil
             if kind.usesApproachAnimation {
-                startBackgroundGlide(to: targetScreen, target: target)
+                glide(to: targetScreen, target: target)
             } else {
                 applyPose(screenPoint: targetScreen, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
-            }
-            if emitClickRipples, kind.emitsClickRipple {
-                emitRipple(at: targetScreen)
+                playArrivalEffect()
             }
             try body()
             if let currentAnchor {
@@ -181,8 +219,8 @@ public final class DaemonCursor {
 
         ActionOverlayRuntime.pump(for: ActionOverlayTiming.postApproachDwell)
 
-        if emitClickRipples, kind.emitsClickRipple {
-            emitRipple(at: poseScreen)
+        if emitClickRipples {
+            playEffect(kind.effect, at: poseScreen)
         }
         try body()
 
@@ -205,19 +243,14 @@ public final class DaemonCursor {
         onDragUp: (CGPoint) throws -> Void
     ) throws {
         stopRequested = false
-        cancelBackgroundGlide()
+        playArrivalEffect()
         _ = ActionOverlayRuntime.prepareAppKit()
         ensureMaterialized(
             target: target,
             fallbackWindowFrame: fallbackWindowFrame,
             skipBootstrapHold: nonBlockingApproach
         )
-        if nonBlockingApproach {
-            applyPose(
-                screenPoint: startScreenPoint,
-                canvasTheta: ActionOverlayApproachConstants.cursorDockHeading
-            )
-        } else {
+        if !nonBlockingApproach {
             try animateApproach(
                 tracking: approachTracking,
                 fallbackTargetScreen: startScreenPoint
@@ -226,8 +259,12 @@ public final class DaemonCursor {
         }
 
         try onDragDown()
-
-        let dragCanvasTheta = ActionOverlayApproachConstants.cursorDockHeading
+        // The picture plays on the frame driver beside the events: the cursor glides on to the start from wherever
+        // it is, presses, strokes and lets go, instead of jumping to the start.
+        syncMotionToPose()
+        motionAnchor = target
+        handle(motion.drag(from: startScreenPoint, to: endScreenPoint))
+        startDriver()
 
         let duration = ActionOverlayTiming.dragDuration
         let step = max(ActionOverlayTiming.dragStep, 0.001)
@@ -247,11 +284,9 @@ public final class DaemonCursor {
                     x: startScreenPoint.x + (endScreenPoint.x - startScreenPoint.x) * eased,
                     y: startScreenPoint.y + (endScreenPoint.y - startScreenPoint.y) * eased
                 )
-                lastPoint = point
-
-                applyPose(screenPoint: point, canvasTheta: dragCanvasTheta)
-
                 try onDragMove(point, progress)
+                // Only a point the app was moved to: a stopped drag lets go there.
+                lastPoint = point
 
                 if progress >= 1 {
                     break
@@ -264,6 +299,10 @@ public final class DaemonCursor {
             // propagating the error or the system stays in a pressed
             // state and subsequent clicks will misfire.
             try? onDragUp(lastPoint)
+            // The picture stops too, and the cursor rests where the button was let go: placed, not flown there, and
+            // without starting frames for a cursor that may be hidden.
+            endDragPicture()
+            place(at: lastPoint)
             throw error
         }
 
@@ -285,16 +324,100 @@ public final class DaemonCursor {
     public func parkOnVirtualDesktop(displayID: CGDirectDisplayID, bounds: CGRect) {
         let centerAX = Point<AXScreenSpace>(x: bounds.midX, y: bounds.midY)
         let centerAppKit = appKitScreenPoint(from: centerAX).cgPoint
+        let entering = !materialized
         ensureMaterialized(
             target: .display(screenID: displayID),
             fallbackWindowFrame: bounds
         )
-        applyPose(screenPoint: centerAppKit, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
+        if entering {
+            enter(at: centerAppKit, target: .display(screenID: displayID), screen: VirtualDesktopClickRipple.appKitRect(fromScreenRect: bounds))
+        } else {
+            place(at: centerAppKit)
+            showPanel()
+        }
+    }
+
+    public func ensureVisibleInWindow(number: Int, layer: Int, frame: CGRect) {
+        guard !materialized else {
+            // Hidden by a pause or takeover that has since ended: show it again instead of staying hidden.
+            if hiddenByCaller { showPanel() }
+            return
+        }
+        _ = ActionOverlayRuntime.prepareAppKit()
+        let centerAppKit = appKitScreenPoint(from: Point<AXScreenSpace>(x: frame.midX, y: frame.midY)).cgPoint
+        let target = CursorAnchor.window(number: number, layer: layer)
+        ensureMaterialized(target: target, fallbackWindowFrame: frame, skipBootstrapHold: true)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(centerAppKit) })?.frame
+            ?? NSScreen.main?.frame
+            ?? CGRect(origin: .zero, size: CGSize(width: 1, height: 1))
+        let landing = Self.firstLanding(
+            windowCenter: centerAppKit, screen: screen, confinementAppKitBounds: confinementAppKitBounds
+        )
+        enter(at: landing, target: target, screen: screen)
+    }
+
+    /// Where the cursor first lands, in AppKit points: on the person's own screens (no confinement) the middle of
+    /// the screen, where Quick Control Computer's pointer stands, before it glides on to its first action; on an
+    /// isolated virtual display the target window's middle.
+    public nonisolated static func firstLanding(
+        windowCenter: CGPoint, screen: CGRect, confinementAppKitBounds: CGRect?
+    ) -> CGPoint {
+        guard confinementAppKitBounds == nil else { return windowCenter }
+        return CGPoint(x: screen.midX, y: screen.midY)
+    }
+
+    /// The cursor's first appearance: it glides in from just past the screen edge nearest its landing point, without
+    /// holding anything up; an action that comes meanwhile glides on from wherever it got to. Paused or taken over,
+    /// it is only placed, hidden, at the landing point.
+    private func enter(at landing: CGPoint, target: CursorAnchor, screen: CGRect) {
+        guard !suspended else {
+            place(at: landing)
+            return
+        }
+        place(at: Self.offscreenEntryPoint(for: landing, in: screen))
         showPanel()
+        glide(to: landing, target: target)
+    }
+
+    /// AppKit point just outside the edge of `screen` nearest to `point`, level with it.
+    public nonisolated static func offscreenEntryPoint(for point: CGPoint, in screen: CGRect, margin: CGFloat = 56) -> CGPoint {
+        let edges: [(distance: CGFloat, entry: CGPoint)] = [
+            (point.x - screen.minX, CGPoint(x: screen.minX - margin, y: point.y)),
+            (screen.maxX - point.x, CGPoint(x: screen.maxX + margin, y: point.y)),
+            (point.y - screen.minY, CGPoint(x: point.x, y: screen.minY - margin)),
+            (screen.maxY - point.y, CGPoint(x: point.x, y: screen.maxY + margin)),
+        ]
+        return edges.min(by: { $0.distance < $1.distance })!.entry
+    }
+
+    /// True while the user has paused the agent or holds control: the cursor, its badge and every effect stay off
+    /// screen, nothing new is played, and the stream is not told where the cursor is. Lifting it shows the cursor
+    /// again at its pose.
+    public private(set) var suspended = false
+
+    public func setSuspended(_ value: Bool) {
+        suspended = value
+        VirtualDesktopClickRipple.shared.effectsSuspended = value
+        if value {
+            hidePanel()
+            setPressed(1)
+        } else {
+            showPanel()
+        }
     }
 
     public func tearDown() {
-        cancelBackgroundGlide()
+        // Off the screens first, and said so, before anything else changes.
+        hiddenByCaller = true
+        panel?.orderOut(nil)
+        announcePresence()
+        arrivalEffect = nil
+        endDragPicture()
+        driver.stop()
+        motion = CursorMotion(at: .zero)
+        motionAnchor = nil
+        setPressed(1)
+        suspended = false
         emitClickRipples = false
         confinementAppKitBounds = nil
         VirtualDesktopClickRipple.shared.tearDown()
@@ -306,6 +429,7 @@ public final class DaemonCursor {
         currentAnchor = nil
         appliedOrdering = nil
         materialized = false
+        placedScreen = nil
         hiddenByConfinement = false
         hiddenByCaller = false
         hasAnimatedApproachOnce = false
@@ -323,6 +447,15 @@ public final class DaemonCursor {
     /// agent sprite actually is, including mid-animation.
     public var currentPoseAppKitScreenPoint: CGPoint {
         poseScreen
+    }
+
+    /// Current cursor hotspot in top-left-origin CG/AX screen coordinates while visible, else `nil`.
+    public var visibleAXScreenPoint: CGPoint? {
+        // The hold flag flips on the socket queue before the cursor is hidden on the main queue: either is enough.
+        guard materialized, !suspended, !hiddenByCaller, !hiddenByConfinement, !SessionRegistry.shared.isPausedByUser else {
+            return nil
+        }
+        return axScreenPoint(from: Point<AppKitScreenSpace>(poseScreen)).cgPoint
     }
 
     /// Ask any in-flight `runApproachThen…` call to bail out on its
@@ -363,10 +496,7 @@ public final class DaemonCursor {
             target: .display(screenID: CGMainDisplayID()),
             fallbackWindowFrame: .zero
         )
-        applyPose(
-            screenPoint: screenPoint,
-            canvasTheta: ActionOverlayApproachConstants.cursorDockHeading
-        )
+        place(at: screenPoint)
         // Reset the "first approach" flag so the next animation starts
         // at dock-heading rather than inferring from a stale pose.
         hasAnimatedApproachOnce = false
@@ -378,34 +508,154 @@ public final class DaemonCursor {
     /// marker overlay takes over; leaving our sprite visible alongside
     /// would double-draw.
     public func hidePanel() {
-        cancelBackgroundGlide()
+        arrivalEffect = nil
+        let resting = motion.isMoving ? motion.restingPoint : nil
+        endDragPicture()
+        driver.stop()
         hiddenByCaller = true
+        // A glide or entrance cut short lands at once: shown again, the cursor is where it was going, on screen.
+        if let resting {
+            place(at: resting)
+        }
         appliedOrdering = nil
         panel?.orderOut(nil)
+        announcePresence()
     }
 
     /// Inverse of `hidePanel()` — re-orders the existing panel front at
     /// the current pose. Does nothing if not materialized or currently
     /// outside `confinementAppKitBounds`.
     public func showPanel() {
+        guard !suspended else { return }
         hiddenByCaller = false
+        announcePresence()
         guard let panel, !hiddenByConfinement else { return }
         if let currentAnchor {
             applyAnchor(currentAnchor, force: true)
         } else {
             panel.orderFrontRegardless()
         }
+        if materialized {
+            onPoseApplied?(poseScreen)
+        }
     }
 
     // MARK: - Private
 
-    private func cancelBackgroundGlide() {
-        backgroundGlideTimer?.cancel()
-        backgroundGlideTimer = nil
+    /// True while the cursor is gliding or drawing a drag: the 120 Hz frame driver runs only then.
+    public var isMoving: Bool {
+        driver.isRunning
     }
 
-    private func emitRipple(at screenPoint: CGPoint) {
-        let rippleWin = VirtualDesktopClickRipple.shared.emit(at: screenPoint)
+    /// Starts the glide to `targetScreen`, or turns the one under way toward it at the speed it is going.
+    private func glide(to targetScreen: CGPoint, target anchor: CursorAnchor) {
+        syncMotionToPose()
+        motionAnchor = anchor
+        // A drag picture still under way is finished first: its press and release are shown, not dropped.
+        handle(motion.glide(to: targetScreen))
+        if motion.isMoving {
+            startDriver()
+        } else {
+            playArrivalEffect()
+        }
+    }
+
+    /// Puts the cursor at `point` at rest.
+    private func place(at point: CGPoint) {
+        driver.stop()
+        motion.place(at: point)
+        applyPose(screenPoint: point, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
+    }
+
+    /// A pose set outside the motion (the blocking approach) is where the next glide starts.
+    private func syncMotionToPose() {
+        if !motion.isMoving, motion.glide.position != poseScreen {
+            motion.place(at: poseScreen)
+        }
+    }
+
+    private func startDriver() {
+        // Never frames for a cursor that is hidden, paused, or not there.
+        guard materialized, !suspended, !hiddenByCaller, !driver.isRunning else { return }
+        lastFrameTime = CACurrentMediaTime()
+        driver.start(on: panel)
+    }
+
+    /// One frame: steps the motion by the time since the last, moves the panel, and plays what happened.
+    private func frame() {
+        guard materialized, !hiddenByCaller else {
+            driver.stop()
+            return
+        }
+        let now = CACurrentMediaTime()
+        let dt = min(max(now - lastFrameTime, 0), 0.05)
+        lastFrameTime = now
+        let events = motion.step(to: now, by: dt)
+        if let motionAnchor {
+            applyAnchor(motionAnchor)
+        }
+        applyPose(screenPoint: motion.glide.position, canvasTheta: CursorGlide.heading(for: motion.glide.velocity))
+        handle(events)
+        if !motion.isMoving {
+            driver.stop()
+        }
+    }
+
+    /// Shows what the motion says happened: an arrival's effect, a drag's press, trail and release.
+    private func handle(_ events: [CursorMotion.Event]) {
+        for event in events {
+            switch event {
+            case .arrived:
+                playArrivalEffect()
+            case let .pressed(start, end):
+                setPressed(CursorDragTrailStyle.pressScale)
+                dragTrail = emitClickRipples ? beginDragTrail(from: start, to: end) : nil
+            case let .dragged(point, progress):
+                dragTrail?.update(to: point, progress: progress)
+            case let .released(end):
+                setPressed(1)
+                dragTrail?.end()
+                dragTrail = nil
+                if emitClickRipples {
+                    playEffect(.release, at: end)
+                }
+            }
+        }
+    }
+
+    /// Ends a drag picture under way at once: the button comes up, the trail fades.
+    private func endDragPicture() {
+        if dragTrail != nil || view?.pressScale != 1 {
+            setPressed(1)
+        }
+        dragTrail?.end()
+        dragTrail = nil
+    }
+
+    private func playArrivalEffect() {
+        guard let pending = arrivalEffect else { return }
+        arrivalEffect = nil
+        playEffect(pending.effect, at: pending.at)
+    }
+
+    private func playEffect(_ effect: CursorActionEffect, at screenPoint: CGPoint) {
+        keepAbove(effectWindow: VirtualDesktopClickRipple.shared.emit(effect, at: screenPoint))
+        // The tip pushes in once per click, on the GPU.
+        view?.press(at: effect.pressTimes)
+    }
+
+    private func beginDragTrail(from start: CGPoint, to end: CGPoint) -> CursorDragTrail? {
+        guard let begun = VirtualDesktopClickRipple.shared.beginDragTrail(from: start, to: end) else { return nil }
+        keepAbove(effectWindow: begun.windowNumber)
+        return begun.trail
+    }
+
+    private func setPressed(_ scale: CGFloat) {
+        view?.pressScale = scale
+    }
+
+    /// On a physical screen the effect rides the target window's layer; put the cursor back above it.
+    private func keepAbove(effectWindow rippleWin: Int) {
         if rippleWin > 0, let panel, confinementAppKitBounds == nil,
            case let .window(_, layer) = currentAnchor
         {
@@ -419,61 +669,6 @@ public final class DaemonCursor {
             )
             CATransaction.flush()
         }
-    }
-
-    private func startBackgroundGlide(to targetScreen: CGPoint, target: CursorAnchor) {
-        cancelBackgroundGlide()
-        let startCanvas = canvasPoint(fromAppKitScreen: poseScreen)
-        let endCanvas = canvasPoint(fromAppKitScreen: targetScreen)
-        let startHeading: CGFloat
-        if hasAnimatedApproachOnce {
-            startHeading = poseCanvasTheta
-        } else {
-            let dx = endCanvas.x - startCanvas.x
-            let dy = endCanvas.y - startCanvas.y
-            let distance = hypot(dx, dy)
-            startHeading = distance > 120 ? atan2(dy, dx) : poseCanvasTheta
-        }
-        let plan = planner.buildPlan(
-            startPoint: startCanvas,
-            startHeading: startHeading,
-            endPoint: endCanvas,
-            endHeading: ActionOverlayApproachConstants.cursorDockHeading
-        )
-        let duration = planner.planDuration(plan)
-        hasAnimatedApproachOnce = true
-
-        guard duration > 0.016 else {
-            applyAnchor(target)
-            applyPose(screenPoint: targetScreen, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
-            return
-        }
-
-        let startedAt = ProcessInfo.processInfo.systemUptime
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(4))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.materialized, !self.stopRequested else {
-                    self?.cancelBackgroundGlide()
-                    return
-                }
-                let elapsed = ProcessInfo.processInfo.systemUptime - startedAt
-                let progress = min(1, CGFloat(elapsed / duration))
-                let eased = easeInOut(progress)
-                let sample = self.planner.samplePlan(plan, atArcLength: eased * plan.totalLength)
-                self.applyAnchor(target)
-                self.applyPose(
-                    screenPoint: self.screenPoint(fromCanvas: sample.point),
-                    canvasTheta: sample.theta
-                )
-                if progress >= 1 {
-                    self.cancelBackgroundGlide()
-                }
-            }
-        }
-        backgroundGlideTimer = timer
-        timer.resume()
     }
 
     private func ensureMaterialized(
@@ -538,6 +733,7 @@ public final class DaemonCursor {
         containerView = container
         view = newView
         hiddenByConfinement = (placement == nil)
+        announcePresence()
         if !hiddenByConfinement, !hiddenByCaller {
             applyAnchor(target, force: true)
         } else {
@@ -593,16 +789,29 @@ public final class DaemonCursor {
             size: size,
             in: confinementAppKitBounds
         ) else {
-            hiddenByConfinement = true
-            appliedOrdering = nil
-            panel.orderOut(nil)
+            if !hiddenByConfinement {
+                hiddenByConfinement = true
+                appliedOrdering = nil
+                panel.orderOut(nil)
+                announcePresence()
+            }
             return
         }
-        panel.setFrame(placement.panelFrame, display: false)
-        containerView.frame = CGRect(origin: .zero, size: placement.panelFrame.size)
-        view.frame = CGRect(origin: placement.viewOrigin, size: size)
+        // Only what changed: a glide moves the window's origin and nothing else.
+        if panel.frame != placement.panelFrame {
+            panel.setFrame(placement.panelFrame, display: false)
+        }
+        let containerFrame = CGRect(origin: .zero, size: placement.panelFrame.size)
+        if containerView.frame != containerFrame {
+            containerView.frame = containerFrame
+        }
+        let viewFrame = CGRect(origin: placement.viewOrigin, size: size)
+        if view.frame != viewFrame {
+            view.frame = viewFrame
+        }
         if hiddenByConfinement {
             hiddenByConfinement = false
+            announcePresence()
             if !hiddenByCaller {
                 if let currentAnchor {
                     applyAnchor(currentAnchor, force: true)
@@ -617,12 +826,19 @@ public final class DaemonCursor {
         guard let panel, let view else { return }
         poseScreen = screenPoint
         poseCanvasTheta = canvasTheta
-        updatePanelGeometry(forScreen: screenPoint)
-        view.canvasTheta = canvasTheta
-        if !hiddenByConfinement {
-            panel.displayIfNeeded()
+        // The window moves in whole device pixels; a frame that lands on the same pixel moves nothing.
+        let scale = max(panel.backingScaleFactor, 1)
+        let snapped = CGPoint(x: (screenPoint.x * scale).rounded() / scale, y: (screenPoint.y * scale).rounded() / scale)
+        let moved = snapped != placedScreen
+        placedScreen = snapped
+        if moved {
+            updatePanelGeometry(forScreen: snapped)
         }
-        onPoseApplied?(screenPoint)
+        // Turning is a layer transform: no redraw.
+        view.canvasTheta = canvasTheta
+        if moved, !hiddenByCaller {
+            onPoseApplied?(snapped)
+        }
         if !hiddenByConfinement {
             CATransaction.flush()
         }

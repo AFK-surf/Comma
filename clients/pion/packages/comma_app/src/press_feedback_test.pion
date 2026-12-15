@@ -1,0 +1,126 @@
+// Press targets that drew their own face and had only the press scale `#7739` took away: under the pointer and held
+// they now answer by their ground, their words' ink and their face sinking, and their size never changes.
+
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn pft_case(make : (view::View) -> Unit, dark~ : Bool = false) -> ui::Tester {
+  comma_ui::set_dark(Some(dark))
+  ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = root.box(fn(page : view::View) -> Unit {
+        let _ = page
+        .grow(view::Live::Is(1.0))
+        .padding(view::Live::Is((40.0, 40.0, 40.0, 40.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+        make(page)
+      })
+    },
+    w=600.0,
+    h=300.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+    dark=dark,
+  )
+}
+
+// (the pill's face as drawn: its rect, ground, shadow (blur, drop, layers) and its words' ink)
+fn pft_pill(t : ui::Tester, label : String) -> ((Double, Double, Double, Double), Int64, (Double, Double, Int64), Int64) {
+  let (x, y, w, h) = t.get(view::Role::Button, label=label).rect
+  let mut ground = 0L
+  let mut shadow = (0.0, 0.0, 0L)
+  let mut ink = 0L
+  for d in t.drawn() {
+    if (d.x - x).abs() < 0.5 && (d.y - y).abs() < 0.5 && (d.w - w).abs() < 0.5 && (d.h - h).abs() < 0.5 && d.ground != 0L {
+      ground = d.ground
+    }
+    // (`face` draws a layered shadow on boxes of its own round the face: their blur and drop, summed, and how many)
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0)
+    if d.shadow.0 > 0.0 && d.x <= cx && d.x + d.w >= cx && d.y <= cy && d.y + d.h >= cy {
+      shadow = (shadow.0 + d.shadow.0, shadow.1 + d.shadow.1, shadow.2 + 1L)
+    }
+    if d.words == label {
+      ink = d.ink
+    }
+  }
+  ((x, y, w, h), ground, shadow, ink)
+}
+
+test "Back to bottom: lit under the pointer, deeper and sunk while held, back at rest after; never scaled (light, dark, reduced motion)" {
+  let label = msg("chat_back_to_bottom")
+  for dark in [false, true] {
+    for reduced in [false, true] {
+      let pressed = ui::ref_new(0)
+      let t = pft_case(fn(p : view::View) { let _ = back_to_bottom(p, fn() { pressed.v = pressed.v + 1 }) }, dark~)
+      t.set_reduce_motion(reduced)
+      t.move_to(590.0, 290.0)
+      t.run_shown(400.0)
+      let c = comma_ui::colors()
+      let say = "dark=\{dark} reduced=\{reduced}"
+      let (rect, rest_ground, rest_shadow, rest_ink) = pft_pill(t, label)
+      debug_assert(rest_ground == c.bg_primary, "\{say}: at rest bg-primary: \{rest_ground}")
+      debug_assert(rest_ink == c.text_secondary, "\{say}: at rest text-secondary: \{rest_ink}")
+      debug_assert(rest_shadow.2 > 0L, "\{say}: at rest shadow-md")
+      let (x, y, w, h) = rect
+      // (under the pointer: a secondary-gray Button's hover)
+      t.move_to(x + w / 2.0, y + h / 2.0)
+      t.run_shown(400.0)
+      let (lit_rect, lit_ground, lit_shadow, lit_ink) = pft_pill(t, label)
+      debug_assert(lit_ground == c.bg_secondary, "\{say}: lit bg-secondary: \{lit_ground}")
+      debug_assert(lit_ink == c.text_primary, "\{say}: lit text-primary: \{lit_ink}")
+      debug_assert(lit_shadow == rest_shadow, "\{say}: lit keeps shadow-md")
+      debug_assert(lit_rect == rect, "\{say}: lit, the same size")
+      // (held: one step deeper and its shadow settles, at once with motion reduced)
+      t.press_at(x + w / 2.0, y + h / 2.0)
+      if reduced {
+        t.run_shown(16.0)
+      } else {
+        t.run_shown(400.0)
+      }
+      let (held_rect, held_ground, held_shadow, held_ink) = pft_pill(t, label)
+      debug_assert(held_ground == c.bg_tertiary, "\{say}: held bg-tertiary: \{held_ground}")
+      debug_assert(held_ink == c.text_primary, "\{say}: held text-primary: \{held_ink}")
+      debug_assert(held_shadow != rest_shadow, "\{say}: held, its shadow settles: \{held_shadow.0},\{held_shadow.1},\{held_shadow.2} vs \{rest_shadow.0},\{rest_shadow.1},\{rest_shadow.2}")
+      debug_assert(held_rect == rect, "\{say}: held, never scaled: \{held_rect.2}x\{held_rect.3} vs \{w}x\{h}")
+      t.release(x + w / 2.0, y + h / 2.0)
+      debug_assert(pressed.v == 1, "\{say}: the press goes through once")
+      // (the pointer gone: back at rest)
+      t.move_to(590.0, 290.0)
+      t.run_shown(400.0)
+      let (end_rect, end_ground, end_shadow, end_ink) = pft_pill(t, label)
+      debug_assert(end_ground == rest_ground && end_ink == rest_ink && end_shadow == rest_shadow && end_rect == rect, "\{say}: back at rest")
+      t.dispose()
+    }
+  }
+  comma_ui::set_dark(None)
+}
+
+test "Toolbar round button: held one step deeper (bg-tertiary) as well as sunk, the same at rest and under the pointer; never scaled (light, dark)" {
+  for dark in [false, true] {
+    let t = pft_case(fn(p : view::View) { let _ = toolbar_icon_button(p, "Filter2Icon", fn() { "Filters" }, fn() { () }) }, dark~)
+    t.move_to(590.0, 290.0)
+    t.run_shown(400.0)
+    let c = comma_ui::colors()
+    let (rect, rest_ground, _, _) = pft_pill(t, "Filters")
+    debug_assert(rest_ground == c.fg_button, "dark=\{dark}: at rest fg-button: \{rest_ground}")
+    let (x, y, w, h) = rect
+    t.move_to(x + w / 2.0, y + h / 2.0)
+    t.run_shown(400.0)
+    let (_, lit_ground, _, _) = pft_pill(t, "Filters")
+    debug_assert(lit_ground == c.fg_button, "dark=\{dark}: under the pointer still fg-button: \{lit_ground}")
+    t.press_at(x + w / 2.0, y + h / 2.0)
+    t.run_shown(400.0)
+    let (held_rect, held_ground, _, _) = pft_pill(t, "Filters")
+    debug_assert(held_ground == c.bg_tertiary, "dark=\{dark}: held bg-tertiary: \{held_ground}")
+    debug_assert(held_rect == rect, "dark=\{dark}: held, never scaled")
+    t.release(x + w / 2.0, y + h / 2.0)
+    t.run_shown(400.0)
+    let (_, end_ground, _, _) = pft_pill(t, "Filters")
+    debug_assert(end_ground == c.fg_button, "dark=\{dark}: back at fg-button: \{end_ground}")
+    t.dispose()
+  }
+  comma_ui::set_dark(None)
+}

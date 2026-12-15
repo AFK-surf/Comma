@@ -2,7 +2,7 @@
 // (`/v1/comma/groups/:g/conversations/:c/participants/:p/history/events`, P2-346).
 //
 // Bounds (matching `clients/packages/core/src/history.ts`):
-// - At most 1 live SSE stream open at a time (for the currently viewed history).
+// - At most 1 live SSE stream open at a time for the viewed history, and 1 for the computer-use card's (HistorySlot).
 // - Stream closes immediately on `ClearSessionHistory` (tab closed) or sign-out/account switch.
 // - Reconnect backoff: 1s, 2s, 4s, 8s, then 10s (reset to 1s once any valid frame arrives).
 
@@ -316,126 +316,156 @@ pub fn merge_history_records(
   out
 }
 
-fn Core::close_history_stream(self : Core) -> Unit {
-  let x = self.chatx
-  match x.history_stream_id {
+///|
+/// One Session history read and followed (`history.ts`): the History panel's, or the computer-use card's (`cu`), each
+/// with its own page, stream, reconnect and lease, so neither lets go of the other's.
+pub struct HistorySlot {
+  cu : Bool
+  mut gen : Int
+  mut stream_gen : Int
+  mut view : Option[SessionHistoryCoreView]
+  mut stream_id : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut retry : Int
+  mut checkpoint : Option[String]
+  mut ledger_head : Option[String]
+  mut pending_recent : Array[comma_protocol::HistoryRecord]
+  mut timer : Option[Int]
+}
+
+fn history_slot_new(cu : Bool) -> HistorySlot {
+  HistorySlot::{ cu, gen: 0, stream_gen: 0, view: None, stream_id: None, reader: comma_protocol::SseReader::new(), retry: 0, checkpoint: None, ledger_head: None, pending_recent: [], timer: None }
+}
+
+// (the slot whose stream `id` is, if one)
+fn Core::history_slot_of(self : Core, id : Int) -> Option[HistorySlot] {
+  if self.chatx.history.stream_id == Some(id) {
+    Some(self.chatx.history)
+  } else if self.chatx.cu_history.stream_id == Some(id) {
+    Some(self.chatx.cu_history)
+  } else {
+    None
+  }
+}
+
+fn Core::close_history_stream(self : Core, s : HistorySlot) -> Unit {
+  match s.stream_id {
     Some(id) => self.emit(Effect::CloseStream(id))
     None => ()
   }
-  x.history_stream_id = None
-  x.history_reader = comma_protocol::SseReader::new()
-  match x.history_timer {
+  s.stream_id = None
+  s.reader = comma_protocol::SseReader::new()
+  match s.timer {
     Some(t) => self.cancel_timer(t)
     None => ()
   }
-  x.history_timer = None
+  s.timer = None
 }
 
-fn Core::open_history_stream(self : Core) -> Unit {
-  let x = self.chatx
-  if x.history_stream_id.is_some() {
+fn Core::open_history_stream(self : Core, s : HistorySlot) -> Unit {
+  if s.stream_id.is_some() {
     return
   }
-  let h = match x.history {
+  let h = match s.view {
     Some(v) => v
     None => return
   }
-  let path = comma_protocol::session_history_events_path(h.group, h.conversation, h.participant, x.history_checkpoint)
+  let path = comma_protocol::session_history_events_path(h.group, h.conversation, h.participant, s.checkpoint)
   match self.open_stream(path) {
     Some(id) => {
-      x.history_stream_id = Some(id)
-      x.history_reader = comma_protocol::SseReader::new()
-      let status = if x.history_retry == 0 { "connecting" } else { "reconnecting" }
-      x.history = Some(SessionHistoryCoreView::{ ..h, stream_status: status })
+      s.stream_id = Some(id)
+      s.reader = comma_protocol::SseReader::new()
+      let status = if s.retry == 0 { "connecting" } else { "reconnecting" }
+      s.view = Some(SessionHistoryCoreView::{ ..h, stream_status: status })
       self.bump_chatx()
     }
     None => ()
   }
 }
 
-fn Core::clear_session_history(self : Core) -> Unit {
-  let x = self.chatx
-  x.history_gen = x.history_gen + 1
-  x.history_stream_gen = x.history_stream_gen + 1
-  self.close_history_stream()
-  x.history_retry = 0
-  x.history_checkpoint = None
-  x.history_ledger_head = None
-  x.history_pending_recent = []
-  if x.history.is_some() {
-    x.history = None
+fn Core::clear_session_history(self : Core, s : HistorySlot) -> Unit {
+  s.gen = s.gen + 1
+  s.stream_gen = s.stream_gen + 1
+  self.close_history_stream(s)
+  s.retry = 0
+  s.checkpoint = None
+  s.ledger_head = None
+  s.pending_recent = []
+  if s.view.is_some() {
+    s.view = None
     self.bump_chatx()
   }
 }
 
-fn Core::schedule_history_reconnect(self : Core) -> Unit {
-  let x = self.chatx
-  if x.history.is_none() || self.lease().is_none() {
+fn Core::schedule_history_reconnect(self : Core, s : HistorySlot) -> Unit {
+  if s.view.is_none() || self.lease().is_none() {
     return
   }
-  match x.history_timer {
+  match s.timer {
     Some(t) => self.cancel_timer(t)
     None => ()
   }
-  let idx = if x.history_retry < HISTORY_RETRY_MS.length() { x.history_retry } else { HISTORY_RETRY_MS.length() - 1 }
-  x.history_retry = x.history_retry + 1
-  x.history_timer = Some(self.set_timer(Timer::HistoryReconnect(self.lease_gen(), x.history_stream_gen), HISTORY_RETRY_MS[idx]))
-  match x.history {
+  let idx = if s.retry < HISTORY_RETRY_MS.length() { s.retry } else { HISTORY_RETRY_MS.length() - 1 }
+  s.retry = s.retry + 1
+  s.timer = Some(self.set_timer(Timer::HistoryReconnect(self.lease_gen(), s.stream_gen, s.cu), HISTORY_RETRY_MS[idx]))
+  match s.view {
     Some(h) => {
-      x.history = Some(SessionHistoryCoreView::{ ..h, stream_status: "reconnecting" })
+      s.view = Some(SessionHistoryCoreView::{ ..h, stream_status: "reconnecting" })
       self.bump_chatx()
     }
     None => ()
   }
 }
 
-fn Core::on_history_reconnect(self : Core, gen : Int, sgen : Int) -> Unit {
-  let x = self.chatx
-  x.history_timer = None
-  if gen != self.lease_gen() || sgen != x.history_stream_gen || x.history.is_none() {
+fn Core::on_history_reconnect(self : Core, gen : Int, sgen : Int, cu : Bool) -> Unit {
+  let s = if cu { self.chatx.cu_history } else { self.chatx.history }
+  s.timer = None
+  if gen != self.lease_gen() || sgen != s.stream_gen || s.view.is_none() {
     return
   }
-  self.open_history_stream()
+  self.open_history_stream(s)
 }
 
-fn Core::on_history_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
-  let x = self.chatx
-  if x.history_stream_id != Some(id) {
+fn Core::on_history_stream_opened(self : Core, s : HistorySlot, id : Int, status : Int, body : Bytes) -> Unit {
+  if s.stream_id != Some(id) {
     return
   }
   if status < 200 || status >= 300 {
     let parsed = comma_protocol::parse_body(body)
-    self.close_history_stream()
+    self.close_history_stream(s)
     match comma_protocol::session_refusal(status, parsed) {
       comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
       comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
       comma_protocol::SessionRefusal::NotSession =>
         if status == 403 {
-          match x.history {
+          // (the card's history refused for good: a page still on its way is not taken, so it does not say otherwise)
+          if s.cu {
+            s.gen = s.gen + 1
+          }
+          match s.view {
             Some(h) => {
-              x.history = Some(SessionHistoryCoreView::{ ..h, stream_status: "closed", error: "forbidden" })
+              s.view = Some(SessionHistoryCoreView::{ ..h, stream_status: "closed", error: "forbidden" })
               self.bump_chatx()
             }
             None => ()
           }
         } else {
-          self.schedule_history_reconnect()
+          self.schedule_history_reconnect(s)
         }
     }
   }
 }
 
-fn Core::on_history_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
-  let x = self.chatx
-  if x.history_stream_id != Some(id) {
+fn Core::on_history_stream_chunk(self : Core, s : HistorySlot, id : Int, bytes : Bytes) -> Unit {
+  if s.stream_id != Some(id) {
     return
   }
   let events : Array[comma_protocol::SseEvent] = []
-  let res = x.history_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  let res = s.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
   match res {
     Err(_) => {
-      self.close_history_stream()
-      self.schedule_history_reconnect()
+      self.close_history_stream(s)
+      self.schedule_history_reconnect(s)
       return
     }
     Ok(_) => ()
@@ -446,18 +476,18 @@ fn Core::on_history_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
     }
     match comma_protocol::decode_history_frame(ev.value, "$") {
       Ok(frame) => {
-        let h = match x.history {
+        let h = match s.view {
           Some(v) if v.conversation == frame.conversation_id && v.participant == frame.participant_id => v
           _ => continue
         }
-        x.history_retry = 0
+        s.retry = 0
         if frame.phase == "checkpoint" {
-          x.history_checkpoint = frame.checkpoint
+          s.checkpoint = frame.checkpoint
         }
         let incoming = if frame.phase == "update" {
           frame.records
         } else {
-          match x.history_ledger_head {
+          match s.ledger_head {
             Some(head) => {
               let newer : Array[comma_protocol::HistoryRecord] = []
               for rec in frame.records {
@@ -469,7 +499,7 @@ fn Core::on_history_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
             }
             None => {
               if frame.records.length() > 0 {
-                x.history_pending_recent = merge_history_records(x.history_pending_recent, frame.records)
+                s.pending_recent = merge_history_records(s.pending_recent, frame.records)
               }
               []
             }
@@ -485,7 +515,7 @@ fn Core::on_history_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
         } else {
           frame.server_time_ms - self.now
         }
-        x.history = Some(SessionHistoryCoreView::{
+        s.view = Some(SessionHistoryCoreView::{
           ..h,
           records: next_records,
           live_records: frame.live_records,
@@ -499,15 +529,14 @@ fn Core::on_history_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
   }
 }
 
-fn Core::on_history_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
-  let x = self.chatx
-  if x.history_stream_id != Some(id) {
+fn Core::on_history_stream_ended(self : Core, s : HistorySlot, id : Int, reason : Option[String]) -> Unit {
+  if s.stream_id != Some(id) {
     return
   }
-  x.history_stream_id = None
-  x.history_reader.finish()
+  s.stream_id = None
+  s.reader.finish()
   let _ = reason
-  if x.history.is_some() && self.lease().is_some() {
-    self.schedule_history_reconnect()
+  if s.view.is_some() && self.lease().is_some() {
+    self.schedule_history_reconnect(s)
   }
 }

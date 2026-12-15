@@ -41,7 +41,6 @@ defmodule SalixAgent.Tools.Schedules do
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   @visible_write_opts [safety: "write"]
 
-  alias SalixAgent.MeetingActivationProvenance
   alias SalixAgent.Tools.ScheduleReceipt
 
   @doc """
@@ -80,12 +79,6 @@ defmodule SalixAgent.Tools.Schedules do
   defp create(args, ctx) do
     prompt = arg(args, "prompt")
     if prompt == "", do: raise("'prompt' is required")
-
-    case MeetingActivationProvenance.authorize_schedule(ctx) do
-      :ok -> :ok
-      {:error, reason} -> raise "schedule.create source provenance rejected: #{inspect(reason)}"
-      other -> raise "schedule.create source provenance invalid: #{inspect(other)}"
-    end
 
     params =
       %{agent_id: ctx.agent_id, session_id: session_id!(ctx), prompt: prompt}

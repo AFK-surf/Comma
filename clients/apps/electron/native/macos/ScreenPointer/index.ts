@@ -40,6 +40,7 @@ export type ScreenPointerSnapshot = {
   stale?: boolean;
   protected: boolean;
   windowOnly: boolean;
+  windowId?: number;
   editable?: boolean;
   hasSelection?: boolean;
   screenContext?: ScreenContext;
@@ -69,7 +70,8 @@ export type ScreenPointerPlatform = {
     x: number,
     y: number,
     width: number,
-    height: number
+    height: number,
+    expectedWindowId?: number
   ): Promise<ScreenPointerSnapshot>;
   fillBackAsync(
     pid: number,

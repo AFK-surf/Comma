@@ -390,7 +390,8 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.fail_all_held("workspace_switched")
     self.abort_all_group_uploads(clear=true)
     self.forget_team_files()
-    self.clear_session_history()
+    self.clear_session_history(self.chatx.history)
+    self.clear_session_history(self.chatx.cu_history)
     self.clear_worker_steps()
     self.devices.workspace = ""
     self.devices.devices = []
@@ -427,6 +428,7 @@ fn Core::workspace(self : Core, id : String) -> Option[comma_protocol::Workspace
 // --- Tasks & Home ------------------------------------------------------------------------------------------------
 
 fn Core::restore_tasks(self : Core, ws : String) -> Unit {
+  self.restore_task_choices(ws)
   match self.kept_json("tasks:" + ws) {
     Some(v) =>
     match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {

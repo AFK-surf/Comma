@@ -118,10 +118,15 @@ defmodule SalixIM.WeChatConnects do
     end
   end
 
-  def activate(tenant_id, group_id, id) do
+  def activate(tenant_id, group_id, id, opts \\ []) do
     with {:ok, rec} <- fetch(tenant_id, group_id, id),
          true <- rec["status"] in ["prepared", "connected"],
-         :ok <- ProviderIdentity.reserve({"wechat", rec["bot_user_id"]}, tenant_id, group_id, id) do
+         :ok <- ProviderIdentity.reserve({"wechat", rec["bot_user_id"]}, tenant_id, group_id, id),
+         :ok <-
+           if(Keyword.get(opts, :indexed, false),
+             do: :ok,
+             else: ProviderConnects.index_polled_connect(rec)
+           ) do
       result =
         CasRecord.update(
           Keys.ctl_im_connect(group_id, id),

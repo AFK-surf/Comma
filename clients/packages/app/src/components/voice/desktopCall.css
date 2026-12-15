@@ -106,10 +106,6 @@
     color var(--motion-duration-state-change) ease;
 }
 
-.comma-call-control[data-pressed] {
-  transform: scale(var(--motion-scale-pressed));
-}
-
 .comma-call-control[data-focus-visible] {
   box-shadow: var(--shadow-focus-gray);
 }
@@ -327,10 +323,6 @@
     transition: none;
   }
 
-  .comma-call-control[data-pressed] {
-    transform: none;
-  }
-
   /* The ripples keep one size and only brighten with the voice. */
   .comma-call-ripple {
     opacity: calc(var(--ripple-opacity) * var(--ripple-level) * 2);
@@ -344,10 +336,6 @@
 :root[data-comma-reduced-motion="true"] .comma-call-control {
   transition: none;
   animation: none !important;
-}
-
-:root[data-comma-reduced-motion="true"] .comma-call-control[data-pressed] {
-  transform: none;
 }
 
 :root[data-comma-reduced-motion="true"] .comma-call-ripple {

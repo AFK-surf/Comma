@@ -1,4 +1,5 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -15,6 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import {
   crossCompilingMacOS,
@@ -64,6 +66,12 @@ import {
   snapshotPaths,
 } from "./native-build-cache";
 import { buildNativeAddon } from "./native-addon-build";
+import {
+  type NativeBuildOutput,
+  type NativeBuildTask,
+  nativeBuildJobs,
+  runNativeBuildPool,
+} from "./native-build-pool";
 import {
   buildMenuBarHostWithXcrun,
   buildNativeAddonWithXcrun,
@@ -179,20 +187,71 @@ function installCache(name: string, inputs: unknown, outputs: string[]) {
   );
 }
 
+/** A pool task's output (native-build-pool.ts); outside the pool, output goes straight to the terminal. */
+const taskOutput = new AsyncLocalStorage<NativeBuildOutput>();
+
+function say(message: string) {
+  const output = taskOutput.getStore();
+  if (output) output.write(`${message}\n`);
+  else console.log(message);
+}
+
 function run(command: string, args: string[], cwd: string) {
+  const output = taskOutput.getStore();
+  return new Promise<void>((resolveRun, reject) => {
+    const child = spawn(command, args, {
+      cwd,
+      stdio: output ? ["ignore", "pipe", "pipe"] : "inherit",
+      shell: false,
+    });
+    child.stdout?.on("data", (chunk: Buffer) => output?.write(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => output?.write(chunk));
+    child.on("error", reject);
+    child.on("close", (status, signal) => {
+      if (status === 0) resolveRun();
+      else
+        reject(
+          new Error(`${command} ${args.join(" ")} exited with ${status ?? signal}`)
+        );
+    });
+  });
+}
+
+/** For a synchronous builder in a pool task: its output joins the task's. */
+function runSync(command: string, args: string[], cwd: string) {
+  const output = taskOutput.getStore();
+  if (!output) {
+    execFileSync(command, args, { cwd, stdio: "inherit" });
+    return;
+  }
   const result = spawnSync(command, args, {
     cwd,
-    stdio: "inherit",
-    shell: false,
+    stdio: ["ignore", "pipe", "pipe"],
+    // As much output as the terminal would have taken.
+    maxBuffer: Infinity,
   });
-
-  if (result.error) {
-    throw result.error;
-  }
-
+  output.write(result.stdout ?? "");
+  output.write(result.stderr ?? "");
+  if (result.error) throw result.error;
   if (result.status !== 0) {
-    throw new Error(`${command} ${args.join(" ")} exited with ${result.status}`);
+    throw new Error(
+      `${command} ${args.join(" ")} exited with ${result.status ?? result.signal}`
+    );
   }
+}
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * `swift build` with the package's own manifest cache: builds running at the
+ * same time otherwise share SwiftPM's manifest database and its lock.
+ */
+function swiftBuild(packageDir: string, args: string[] = []) {
+  return run(
+    "swift",
+    ["build", "--manifest-cache", "local", "-c", configuration, ...args],
+    packageDir
+  );
 }
 
 function assertFile(path: string, label: string) {
@@ -207,8 +266,8 @@ function assertDirectory(path: string, label: string) {
   }
 }
 
-function buildMicCaptureHost() {
-  run("swift", ["build", "-c", configuration], micCapturePackageDir);
+async function buildMicCaptureHost() {
+  await swiftBuild(micCapturePackageDir);
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(micCapturePackageDir, ".build", configuration, micCaptureBinaryName),
@@ -217,12 +276,12 @@ function buildMicCaptureHost() {
   );
   assertFile(micCaptureHostOutput, "Native MicCaptureHost");
 
-  console.log(`Native MicCaptureHost built (${configuration}).`);
+  say(`Native MicCaptureHost built (${configuration}).`);
 }
 
 /** The MCP server for the Mac apps plugins (Calendar, Reminders, Messages, ...). */
-function buildMacAppsHost() {
-  run("swift", ["build", "-c", configuration], macAppsPackageDir);
+async function buildMacAppsHost() {
+  await swiftBuild(macAppsPackageDir);
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(macAppsPackageDir, ".build", configuration, macAppsBinaryName),
@@ -231,12 +290,12 @@ function buildMacAppsHost() {
   );
   assertFile(macAppsHostOutput, "Native MacAppsHost");
 
-  console.log(`Native MacAppsHost built (${configuration}).`);
+  say(`Native MacAppsHost built (${configuration}).`);
 }
 
 /** Quick Chat on Windows: a Rust executable (cargo comes with the Windows runners) and the face it sets words in. */
-function buildWindowsQuickChat() {
-  run(
+async function buildWindowsQuickChat() {
+  await run(
     "cargo",
     ["build", "--locked", ...(configuration === "release" ? ["--release"] : [])],
     windowsQuickChatCrateDir
@@ -255,12 +314,12 @@ function buildWindowsQuickChat() {
   );
   assertFile(output, "Native QuickChatHost");
 
-  console.log(`Native QuickChatHost built (${configuration}).`);
+  say(`Native QuickChatHost built (${configuration}).`);
 }
 
 /** The privileged lid-sleep daemon and the addon Main talks to it through. */
-function buildSleepGuard() {
-  run("swift", ["build", "-c", configuration], sleepGuardDir);
+async function buildSleepGuard() {
+  await swiftBuild(sleepGuardDir);
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(sleepGuardDir, ".build", configuration, sleepGuardBinaryName),
@@ -268,6 +327,9 @@ function buildSleepGuard() {
     incremental
   );
   assertFile(sleepGuardOutput, "Native CommaSleepGuard");
+}
+
+function buildSleepGuardAddon() {
   buildNodeAddon({
     addonDir: sleepGuardDir,
     label: "Native sleep guard addon",
@@ -281,8 +343,8 @@ function buildSleepGuard() {
  * SDK (Xcode 26, as NotchKit's Liquid Glass already does); Main starts it only
  * on macOS 26 and later.
  */
-function buildQuickChatHost() {
-  run("swift", ["build", "-c", configuration], quickChatPackageDir);
+async function buildQuickChatHost() {
+  await swiftBuild(quickChatPackageDir);
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(quickChatPackageDir, ".build", configuration, quickChatBinaryName),
@@ -291,15 +353,14 @@ function buildQuickChatHost() {
   );
   assertFile(quickChatHostOutput, "Native QuickChatHost");
 
-  console.log(`Native QuickChatHost built (${configuration}).`);
+  say(`Native QuickChatHost built (${configuration}).`);
 }
 
-function buildProactiveFileCardHost() {
-  run(
-    "swift",
-    ["build", "-c", configuration, "--product", proactiveFileCardBinaryName],
-    proactiveFileCardPackageDir
-  );
+async function buildProactiveFileCardHost() {
+  await swiftBuild(proactiveFileCardPackageDir, [
+    "--product",
+    proactiveFileCardBinaryName,
+  ]);
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(
@@ -313,11 +374,11 @@ function buildProactiveFileCardHost() {
   );
   assertFile(proactiveFileCardHostOutput, "Native ProactiveFileCardHost");
 
-  console.log(`Native ProactiveFileCardHost built (${configuration}).`);
+  say(`Native ProactiveFileCardHost built (${configuration}).`);
 }
 
-function buildNotchHost() {
-  run("swift", ["build", "-c", configuration], notchPackageDir);
+async function buildNotchHost() {
+  await swiftBuild(notchPackageDir);
   mkdirSync(outputDir, { recursive: true });
   copyNativeFile(
     resolve(notchPackageDir, ".build", configuration, notchBinaryName),
@@ -326,10 +387,10 @@ function buildNotchHost() {
   );
   assertFile(notchHostOutput, "Native NotchHost");
 
-  console.log(`Native NotchHost built (${configuration}).`);
+  say(`Native NotchHost built (${configuration}).`);
 }
 
-function buildMenuBarHost() {
+async function buildMenuBarHost() {
   // Builds with Side Chat left these here; an incremental build would package
   // them unsigned.
   for (const retired of ["CommaSideChatHost.app", "comma-side-chat-backdrop.node"]) {
@@ -352,7 +413,7 @@ function buildMenuBarHost() {
       configuration,
     });
   } else {
-    run(
+    await run(
       "xcodebuild",
       [
         "-project",
@@ -379,7 +440,7 @@ function buildMenuBarHost() {
     [menuBarHostOutput]
   );
   if (cache.reuse()) {
-    console.log("Native menu-bar helper unchanged.");
+    say("Native menu-bar helper unchanged.");
     return;
   }
   rmSync(menuBarHostOutput, { force: true, recursive: true });
@@ -395,7 +456,7 @@ function buildMenuBarHost() {
   // not a valid nested bundle (`codesign --verify --deep --strict` rejects it).
   // Seal the complete helper bundle now. Release packaging replaces this
   // development signature with the configured hardened-runtime identity.
-  run(
+  await run(
     "codesign",
     [
       "--force",
@@ -406,14 +467,14 @@ function buildMenuBarHost() {
     ],
     appDir
   );
-  run(
+  await run(
     "codesign",
     ["--verify", "--deep", "--strict", "--verbose=2", menuBarHostOutput],
     appDir
   );
 
   cache.save();
-  console.log(`Native ${menuBarAppName}.app built (${xcodeConfiguration}).`);
+  say(`Native ${menuBarAppName}.app built (${xcodeConfiguration}).`);
 }
 
 function buildNodeAddon(options: {
@@ -426,7 +487,14 @@ function buildNodeAddon(options: {
     buildNativeAddonWithXcrun({ ...options, configuration, incremental });
     return;
   }
-  buildNativeAddon({ ...options, nodeGypPath, configuration, incremental });
+  buildNativeAddon({
+    ...options,
+    nodeGypPath,
+    configuration,
+    incremental,
+    // native-addon-build.ts's own runner, with the output kept for the pool task.
+    runNodeGyp: (args, cwd) => runSync(nodeGypPath, [...args, "--loglevel=warn"], cwd),
+  });
 }
 
 function buildFileApplicationsAddon() {
@@ -483,10 +551,10 @@ function buildNotificationAuthorizationAddon() {
   });
 }
 
-function buildComputerUseHelper() {
+async function buildComputerUseHelper() {
   let cache: NativeInstallCache | undefined;
   if (incremental) {
-    run(
+    await run(
       "bash",
       [
         computerUsePackageScript,
@@ -499,20 +567,24 @@ function buildComputerUseHelper() {
       repoRoot
     );
     const packageDir = resolve(computerUseSourceDir, "native/macos/ComputerUseHost");
-    const binDir = execFileSync(
-      "swift",
-      [
-        "build",
-        "--package-path",
-        packageDir,
-        "-c",
-        configuration,
-        "--product",
-        computerUseProductName,
-        "--show-bin-path",
-      ],
-      { encoding: "utf8" }
-    ).trim();
+    const binDir = (
+      await execFileAsync(
+        "swift",
+        [
+          "build",
+          "--manifest-cache",
+          "local",
+          "--package-path",
+          packageDir,
+          "-c",
+          configuration,
+          "--product",
+          computerUseProductName,
+          "--show-bin-path",
+        ],
+        { encoding: "utf8", maxBuffer: Infinity }
+      )
+    ).stdout.trim();
     cache = installCache(
       "computer-use",
       {
@@ -538,11 +610,11 @@ function buildComputerUseHelper() {
       [computerUseAppPath]
     );
     if (cache.reuse()) {
-      console.log("Native Computer Use host unchanged.");
+      say("Native Computer Use host unchanged.");
       return;
     }
   }
-  run(
+  await run(
     "bash",
     [
       computerUsePackageScript,
@@ -568,7 +640,7 @@ function buildComputerUseHelper() {
   );
 
   cache?.save();
-  console.log(`Native ${computerUseAppName}.app built (${configuration}).`);
+  say(`Native ${computerUseAppName}.app built (${configuration}).`);
 }
 
 const synchBinary = synchBinaryPath(appDir);
@@ -662,7 +734,7 @@ async function fetchSynch() {
     assertFile(override, "COMMA_SYNCH_BINARY");
     placeSynchBinary(override);
     cache.save();
-    console.log(`synch copied from COMMA_SYNCH_BINARY (${override}).`);
+    say(`synch copied from COMMA_SYNCH_BINARY (${override}).`);
     return;
   }
 
@@ -672,7 +744,7 @@ async function fetchSynch() {
 
   if (!existsSync(cachedArchive) || sha256Of(cachedArchive) !== sha256) {
     const url = `${synchReleaseBaseUrl}/${archive}`;
-    console.log(`Fetching ${url}`);
+    say(`Fetching ${url}`);
     const response = await fetch(url, { redirect: "follow" });
     if (!response.ok) {
       throw new Error(`Fetching ${url} failed: HTTP ${response.status}`);
@@ -699,7 +771,7 @@ async function fetchSynch() {
       platform === "win32"
         ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
         : "tar";
-    run(tar, ["-xf", cachedArchive, "-C", extractDir], appDir);
+    await run(tar, ["-xf", cachedArchive, "-C", extractDir], appDir);
     const extracted = findExtractedSynch(extractDir);
     if (!extracted) {
       throw new Error(`${archive} does not contain ${synchBinaryName(platform)}.`);
@@ -711,7 +783,7 @@ async function fetchSynch() {
 
   assertFile(synchBinary, `synch ${platform}/${arch} binary`);
   cache.save();
-  console.log(`synch ${synchReleaseTag} ready for ${platform}/${arch}.`);
+  say(`synch ${synchReleaseTag} ready for ${platform}/${arch}.`);
 }
 
 /** Computer Use on Windows: Cua Driver, beside the native parts the station finds under native/windows. */
@@ -769,16 +841,14 @@ function verifyNativeOutputs() {
 }
 
 /** The Comma station: prebuilt native parts and the TypeScript bundle (systems/station/scripts/bundle.sh). */
-function bundleStation() {
+async function bundleStation() {
   if (!stationPlatform) {
-    console.log(
-      `No station is released for ${platform}/${arch}; the app carries none.`
-    );
+    say(`No station is released for ${platform}/${arch}; the app carries none.`);
     return;
   }
-  run("sh", [stationBundleScript, stationOutput, stationPlatform], repoRoot);
+  await run("sh", [stationBundleScript, stationOutput, stationPlatform], repoRoot);
   assertFile(stationLauncher, `station ${platform}/${arch} launcher`);
-  console.log(`station bundled for ${platform}/${arch}.`);
+  say(`station bundled for ${platform}/${arch}.`);
 }
 
 /**
@@ -803,7 +873,7 @@ function fetchStationMeshAddon() {
   }
   mkdirSync(resolve(stationMeshAddon, ".."), { recursive: true });
   copyFileSync(join(dir, "mesh.node"), stationMeshAddon);
-  console.log(`station mesh addon fetched for ${stationPlatform}.`);
+  say(`station mesh addon fetched for ${stationPlatform}.`);
 }
 
 async function buildNative() {
@@ -820,7 +890,7 @@ async function buildNative() {
   if (process.env.COMMA_SKIP_NATIVE_BUILD === "1") {
     mkdirSync(nativeDistRoot(appDir), { recursive: true });
     fetchStationMeshAddon();
-    console.log("Skipping native build because COMMA_SKIP_NATIVE_BUILD=1.");
+    say("Skipping native build because COMMA_SKIP_NATIVE_BUILD=1.");
     return;
   }
 
@@ -891,51 +961,100 @@ async function buildNative() {
       throw new Error("The menu-bar helper can only be built on macOS.");
     }
     mkdirSync(outputDir, { recursive: true });
-    buildMenuBarHost();
+    await buildMenuBarHost();
     return;
   }
 
   if (!incremental) rmSync(nativeDistRoot(appDir), { force: true, recursive: true });
   mkdirSync(platformOutputDir, { recursive: true });
-  bundleStation();
-  await fetchSynch();
-  if (platform === "win32") await fetchWindowsComputerUse();
-
-  if (platform === "win32") buildWindowsQuickChat();
-
   if (platform !== "darwin") {
-    console.log("Skipping macOS native build on non-macOS host.");
+    await bundleStation();
+    await fetchSynch();
+    if (platform === "win32") await fetchWindowsComputerUse();
+
+    if (platform === "win32") await buildWindowsQuickChat();
+
+    say("Skipping macOS native build on non-macOS host.");
     return;
   }
 
-  buildNotchHost();
-  buildMicCaptureHost();
-  buildQuickChatHost();
-  buildProactiveFileCardHost();
-  buildMacAppsHost();
-  buildSleepGuard();
-  await buildAirDrop();
-  buildNotificationAuthorizationAddon();
-  buildFileApplicationsAddon();
-  buildScreenPointerAddon();
-  buildFontFamiliesAddon();
-  buildKeychainPasswordAddon();
-  buildCableScannerAddon();
-  execFileSync(
+  mkdirSync(outputDir, { recursive: true });
+  await buildMacOSNative();
+  verifyNativeOutputs();
+}
+
+/**
+ * The node-gyp addons, then Device Bluetooth, one after another: the first to
+ * need Node's headers may fetch them into node-gyp's shared cache.
+ */
+async function buildMacOSNodeAddons() {
+  for (const build of [
+    buildSleepGuardAddon,
+    buildNotificationAuthorizationAddon,
+    buildFileApplicationsAddon,
+    buildScreenPointerAddon,
+    buildFontFamiliesAddon,
+    buildKeychainPasswordAddon,
+    buildCableScannerAddon,
+  ]) {
+    // node-gyp runs synchronously: let the pool start other builds in between.
+    await new Promise((next) => setImmediate(next));
+    build();
+  }
+  await run(
     process.execPath,
     [
       "--experimental-strip-types",
       resolve(appDir, "scripts/build-device-bluetooth.ts"),
     ],
-    { stdio: "inherit" }
+    process.cwd()
   );
-  buildMenuBarHost();
-  buildComputerUseHelper();
-  verifyNativeOutputs();
+}
+
+/**
+ * The macOS native parts share no build directory or output file, so they
+ * build at the same time (native-build-pool.ts). The expected times are from
+ * a 4-core CI Mac and only set the order.
+ */
+async function buildMacOSNative() {
+  const jobs = nativeBuildJobs();
+  const task = (
+    name: string,
+    expectedSeconds: number,
+    build: () => Promise<void> | void
+  ): NativeBuildTask => ({
+    name,
+    expectedSeconds,
+    run: (output) => taskOutput.run(output, build),
+  });
+  const started = performance.now();
+  const finished = await runNativeBuildPool(
+    [
+      task("NotchHost", 35, buildNotchHost),
+      task("ComputerUseHost", 30, buildComputerUseHelper),
+      task("MenuBarHost", 22, buildMenuBarHost),
+      task("MacAppsHost", 22, buildMacAppsHost),
+      task("ProactiveFileCardHost", 20, buildProactiveFileCardHost),
+      task("QuickChatHost", 13, buildQuickChatHost),
+      task("MicCaptureHost", 11, buildMicCaptureHost),
+      task("Node addons", 10, buildMacOSNodeAddons),
+      task("station", 8, bundleStation),
+      task("SleepGuard", 6, buildSleepGuard),
+      task("synch", 2, fetchSynch),
+      task("AirDrop", 2, buildAirDrop),
+    ],
+    { jobs }
+  );
+  const slowest = finished.reduce((a, b) => (b.seconds > a.seconds ? b : a));
+  say(
+    `[build-native] darwin: jobs=${jobs} total=${((performance.now() - started) / 1000).toFixed(1)}s slowest=${slowest.name} ${slowest.seconds.toFixed(1)}s`
+  );
 }
 
 // No top-level await: tsx runs this script as CommonJS.
 buildNative().catch((error: unknown) => {
   console.error(error);
-  process.exit(1);
+  // Not process.exit: on macOS a piped stdout is written asynchronously, and
+  // exiting at once can cut off the failed task's log.
+  process.exitCode = 1;
 });

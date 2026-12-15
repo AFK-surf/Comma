@@ -15,7 +15,10 @@ import "hostapi"
 
 // (the demo, signed in at Home)
 fn signed_in_bridge() -> comma_bridge::Bridge {
-  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  demo_bridge(comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () }))
+}
+
+fn demo_bridge(app : comma_bridge::DemoApp) -> comma_bridge::Bridge {
   let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), false))
   app.on_step(fn() { b.sync() })
   app.start()
@@ -197,7 +200,12 @@ test "keep awake: held while any reason is, let go when none is and on reset (li
 }
 
 test "app reset: what runs and what this device kept goes, back to a fresh launch's state (app-reset)" {
-  let b = signed_in_bridge()
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let cache = app.host.store
+  let key = "acct:u_demo:task_profiles:lab@ws_demo"
+  cache.set(key, "{\"profiles\":[{\"id\":\"local\",\"runtime\":\"codex\"}]}")
+  let b = demo_bridge(app)
+  debug_assert(app.host.core.station_profiles("ws_demo", "lab") is Some(_), "previous station restored")
   let opened : Array[String] = []
   let closed : Array[Int] = []
   let book = script_book(opened, closed)
@@ -218,6 +226,7 @@ test "app reset: what runs and what this device kept goes, back to a fresh launc
   debug_assert(closed.length() == 2 && book.open_list().length() == 0 && others_closed == 1, "every window beside the main one closed, the Mini Apps' own too")
   debug_assert(signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login, "signed out, at sign-in")
   debug_assert(wiped == 1, "the cache let go")
+  debug_assert(cache.get(key) is None && app.host.core.station_profiles("ws_demo", "lab") is None && !app.host.core.task_machines().known, "reset cleared New task previews")
   debug_assert(desk.sites.to_json() == "{}" && signals::untracked(fn() { desk.prefs.get() }) == default_desk_prefs(), "the choices back to a fresh launch's")
   debug_assert(said == [true, false] && signals::untracked(fn() { desk.last_download.get() }) == "", "the computer let sleep, the last download forgotten")
 }
@@ -699,7 +708,7 @@ test "P1-1 devices desktop init: reads Electron connector device.json and protec
 
   // Now DeskHost syncs the active workspace and delivers the resolved device.json id.
   desk.sync_local_device("ws_demo")
-  desk.heard(DeskEv::LocalDevice("ws_demo", resolved))
+  desk.heard(DeskEv::LocalDevice("ws_demo", resolved, true))
   app.settle()
   let after_feed = signals::untracked(fn() { b.model.devices.get() })
   debug_assert(!after_feed.local_resolving && after_feed.local == "mac-local-1", "resolved local id bound: " + after_feed.local)
@@ -837,4 +846,22 @@ test "P-59 the Mac's menus: no item resets the app; each chosen, the session and
   debug_assert(wiped == 0 && desk.resets == 0, "nothing wiped, no reset")
   debug_assert(signals::untracked(fn() { b.model.route.get() }) != comma_app_state::Route::Login, "still signed in")
   debug_assert(signals::untracked(fn() { b.model.more.reset.get() }) == comma_app_state::AppReset::Idle, "no reset asked")
+}
+
+test "local device (P-84 R2): a legacy file shared by every workspace names no workspace's own id" {
+  let files = fn(have : Array[(String, String)]) -> (String) -> Option[String] {
+    fn(p : String) {
+      let mut out : Option[String] = None
+      for f in have {
+        if f.0 == p {
+          out = Some(f.1)
+        }
+      }
+      out
+    }
+  }
+  let legacy = files([("/ud/connector.json.status.json", "{\"device_id\":\"dev-a\"}")])
+  debug_assert(read_local_device_id_scoped_with(["/ud"], "ws_b", legacy) == ("dev-a", false), "legacy: unproven")
+  let own = files([("/ud/connector.json.status.json", "{\"device_id\":\"dev-a\"}"), ("/ud/connectors/" + connector_workspace_dir_name("ws_b") + "/device.json", "{\"deviceId\":\"dev-b\"}")])
+  debug_assert(read_local_device_id_scoped_with(["/ud"], "ws_b", own) == ("dev-b", true), "its own file: proven")
 }

@@ -31,7 +31,6 @@ const runtime = (
   accessibilityGranted: true,
   filesAndFoldersScope: "electron_main",
   screenRecordingRequested: false,
-  mutedApps: [],
   allowlistedPasteApps: [],
   todayStats: { shownCount: 0, dailyShowLimit: 8, t1Calls: 0, dailyT1Limit: 120 },
   authEpoch: 1,
@@ -239,46 +238,6 @@ it("hides excluded windows when empty and lets legacy entries be removed", async
   expect(
     document.querySelector('[data-setting-id^="proactivity.excluded-windows"]')
   ).toBeNull();
-});
-
-it("hides muted apps when empty, lists them by return date when present, and ends a mute", async () => {
-  await open();
-  expect(
-    document.querySelector('[data-setting-id^="proactivity.muted-apps"]')
-  ).toBeNull();
-  cleanup();
-
-  const onUnmuteApp = vi.fn();
-  const t = await open({
-    runtime: runtime({
-      mutedApps: [
-        {
-          bundleId: "com.apple.MobileSMS",
-          appName: "Messages",
-          mutedUntilMs: testEpoch + 7 * day,
-        },
-        {
-          bundleId: "ru.keepcoder.Telegram",
-          appName: "Telegram",
-          mutedUntilMs: testEpoch + 2 * day,
-        },
-      ],
-    }),
-    supported: true,
-    onUnmuteApp,
-  });
-
-  expect(row("proactivity.muted-apps.ru.keepcoder.Telegram")).toHaveTextContent(
-    "Muted until Jan 17"
-  );
-  expect(
-    row("proactivity.muted-apps.ru.keepcoder.Telegram").compareDocumentPosition(
-      row("proactivity.muted-apps.com.apple.MobileSMS")
-    ) & Node.DOCUMENT_POSITION_FOLLOWING
-  ).toBeTruthy();
-
-  await t.user.click(screen.getByRole("button", { name: "Unmute Telegram" }));
-  expect(onUnmuteApp).toHaveBeenCalledExactlyOnceWith("ru.keepcoder.Telegram");
 });
 
 it("surfaces missing Accessibility inline under File suggestions and hides it once granted", async () => {

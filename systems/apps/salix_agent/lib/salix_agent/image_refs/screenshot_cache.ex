@@ -54,13 +54,20 @@ defmodule SalixAgent.ImageRefs.ScreenshotCache do
 
       :miss ->
         result = resolve.()
-
-        if keep?(result),
-          do:
-            ByteBudgetCache.put(@table, key, result, size(result) + @entry_overhead, max_bytes())
-
+        put(key, result)
         result
     end
+  end
+
+  @doc "Stores a cacheable `result` for `key` under the shared byte budget."
+  def put(nil, _result), do: :ok
+
+  def put(key, result) do
+    if keep?(result) do
+      ByteBudgetCache.put(@table, key, result, size(result) + @entry_overhead, max_bytes())
+    end
+
+    :ok
   end
 
   @doc "The cache key of a device screenshot that `ctx` reads, or nil."

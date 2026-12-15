@@ -1,0 +1,57 @@
+// The desktop's windows beside the main one that the app resets and the quit close, in one place: the Mini Apps' own
+// windows, Quick Chat's two, the meeting recorder's, Point to Ask's and the onboarding's sheet. Each is set here once
+// it is made. The tray's panel and the draft preview's window go with the shell (`Shell::enter_quitting`).
+
+import "comma_host"
+
+///|
+/// The windows beside the main one, each where it is made.
+pub struct AuxWindows {
+  pub mut mini : Option[comma_host::MiniAppHost]
+  pub mut quick : Option[QuickChat]
+  pub mut recorder : Option[RecorderWindow]
+  pub mut point_ask : Option[PointAskHost]
+  pub mut sheet : Option[OnboardingSheet]
+}
+
+///|
+/// None yet.
+pub fn AuxWindows::new() -> AuxWindows {
+  AuxWindows::{ mini: None, quick: None, recorder: None, point_ask: None, sheet: None }
+}
+
+///|
+/// The app reset: every window of the account gone. The meeting recorder's opens again with the next state that wants
+/// it; the onboarding's sheet goes with the sign-out the reset makes.
+pub fn AuxWindows::reset_close(self : AuxWindows) -> Unit {
+  match self.mini {
+    Some(m) => m.close_all_windows()
+    None => ()
+  }
+  match self.quick {
+    Some(q) => q.close_now()
+    None => ()
+  }
+  match self.recorder {
+    Some(rw) => rw.close_now()
+    None => ()
+  }
+  match self.point_ask {
+    Some(pa) => pa.close_windows()
+    None => ()
+  }
+}
+
+///|
+/// The quit: the clear windows over the desktop closed for good, the main window left hidden. (Quick Chat and Point to
+/// Ask are shut down by the quit itself.)
+pub fn AuxWindows::quit_close(self : AuxWindows) -> Unit {
+  match self.recorder {
+    Some(rw) => rw.close_now(stays_closed=true)
+    None => ()
+  }
+  match self.sheet {
+    Some(s) => s.close_for_quit()
+    None => ()
+  }
+}

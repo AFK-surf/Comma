@@ -97,12 +97,29 @@ def cacheMarker (cfg : Term) : Term :=
 def mark (marker v : Term) : Term := if v.isMap then v.put (b "cache_control") marker else v
 def markLast (marker : Term) (xs : List Term) : List Term := (xs.reverse.modifyHead (mark marker)).reverse
 
+/-- Non-empty text blocks when `anthropicParts` split `system` into `[static, dynamic]`. -/
+def systemBlocks (system : Term) : List Term :=
+  match system with
+  | .list xs => xs.filter nonempty
+  | _ => []
+
 def cache (system tools messages enabled trailing : Term) (marker : Term := ephemeral) : Term := Id.run do
-  if enabled == a "false" then return .tuple [system, tools, messages]
+  let parts := systemBlocks system
+  if enabled == a "false" then
+    let system := if parts.isEmpty then system
+      else list (parts.map fun t => obj [("type", b "text"), ("text", t)])
+    return .tuple [system, tools, messages]
   let mut system := system
   let mut tools := tools
-  if nonempty system then system := list [mark marker (obj [("type", b "text"), ("text", system)])]
-  else if !(items tools).isEmpty then tools := list (markLast marker (items tools))
+  match parts with
+  | first :: rest =>
+    -- 1+3 split strategy: mark only the static block (block 0) so warm handovers
+    -- keep the static prefix cached while preserving all 3 rolling message breakpoints.
+    system := list (mark marker (obj [("type", b "text"), ("text", first)]) ::
+      rest.map fun t => obj [("type", b "text"), ("text", t)])
+  | [] =>
+    if nonempty system then system := list [mark marker (obj [("type", b "text"), ("text", system)])]
+    else if !(items tools).isEmpty then tools := list (markLast marker (items tools))
   let msgs := items messages
   let durable := Int.ofNat msgs.length - (match trailing with | .integer n => max n 0 | _ => 0)
   let mut marks := 0
@@ -166,7 +183,7 @@ def body (protocol : String) (cfg : Term) (messages tools : List Term) (mode : S
   value := putOptional value "prompt_cache_key" (cfg.get (a "prompt_cache_key"))
   value := putOptional value "response_format" (cfg.get (a "response_format"))
   let short := (((String.fromUTF8! (bytes model)).toLower.splitOn "/").getLast?.getD "").trimAscii.toString
-  let cap := if ["gpt-5", "o1", "o3", "o4"].any (fun s => short.startsWith s) then "max_completion_tokens" else "max_tokens"
+  let cap := if ["gpt-5", "gpt-6", "o1", "o3", "o4"].any (fun s => short.startsWith s) then "max_completion_tokens" else "max_tokens"
   value := putOptional value cap (cfg.get (a "max_tokens"))
   let thinking := cfg.get (a "thinking")
   if thinking.isMap then value := value.put (b "thinking") thinking

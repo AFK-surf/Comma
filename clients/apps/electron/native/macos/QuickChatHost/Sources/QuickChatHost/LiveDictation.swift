@@ -9,6 +9,8 @@ protocol TranscriptSource: AnyObject {
     var onText: ((String) -> Void)? { get set }
     /// The voice's loudness, 0…1, with each audio buffer (about ten a second).
     var onLevel: ((CGFloat) -> Void)? { get set }
+    /// Speech began, or the person paused after it (`SpeechPause`): once each.
+    var onSpeech: ((SpeechEdge) -> Void)? { get set }
     var onFailure: ((SpeechFailure) -> Void)? { get set }
     /// The text as shown.
     var text: String { get }
@@ -41,7 +43,9 @@ enum SpeechFailure: Error {
 /// transcribed as clips (`ClipTranscriptions`), one per pause, at most
 /// `ClipTranscriptions.clipLength` each, and the words show clip by clip.
 /// Until live dictation answers, everything heard stays in the recording,
-/// so falling back loses nothing.
+/// so falling back loses nothing. With `requireSpeechForClips` (Quick CUA,
+/// which stays open in silence), audio with no speech begun in it is never a
+/// clip: a transcriber may write words for silence.
 @MainActor
 final class LiveDictation: TranscriptSource {
     enum Live {
@@ -57,6 +61,7 @@ final class LiveDictation: TranscriptSource {
 
     var onText: ((String) -> Void)?
     var onLevel: ((CGFloat) -> Void)?
+    var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
 
     let draft: String
@@ -71,6 +76,11 @@ final class LiveDictation: TranscriptSource {
     private var frame = Data()
     private var backlog: [Data] = []
     private var heardThrough = 0.0
+    /// Where speech began (a short run-up before it) since the last clip was cut at a pause, in seconds of audio.
+    private var speechStart: Double?
+    /// Audio kept before speech began, so its first sound is not cut.
+    static let speechRunUp = 0.5
+    private let requireSpeechForClips: Bool
     private var finished = false
     private var cancelled = false
     private var settled: [CheckedContinuation<Void, Never>] = []
@@ -82,19 +92,27 @@ final class LiveDictation: TranscriptSource {
     private let transcribe: @MainActor (Data, Bool) async -> String?
     private let encodeAudio: ClipTranscriptions.Encode?
     private let listens: Bool
+    /// The quiet after speech that is a pause, in seconds.
+    private let pauseLength: Double
 
+    /// `pauseLength` and `fast` (no second hearing at Salix) make a quicker listener, for Quick CUA.
     init(
         draft: String,
         ticket: @escaping @MainActor () async -> DictationTicket?,
         transcribe: @escaping @MainActor (Data, Bool) async -> String?,
-        connect: @escaping @MainActor (DictationTicket) -> (any DictationConnection)? = { DictationSocket(ticket: $0) },
+        connect: (@MainActor (DictationTicket) -> (any DictationConnection)?)? = nil,
         encodeAudio: ClipTranscriptions.Encode? = nil,
-        listens: Bool = true
+        listens: Bool = true,
+        pauseLength: Double = SpeechPause.length,
+        fast: Bool = false,
+        requireSpeechForClips: Bool = false
     ) {
+        self.pauseLength = pauseLength
+        self.requireSpeechForClips = requireSpeechForClips
         self.draft = draft
         base = draft
         self.ticket = ticket
-        self.connect = connect
+        self.connect = connect ?? { DictationSocket(ticket: $0, fast: fast) }
         self.transcribe = transcribe
         self.encodeAudio = encodeAudio
         self.listens = listens
@@ -134,12 +152,10 @@ final class LiveDictation: TranscriptSource {
         stopMicrophone()
         switch live {
         case .on:
-            flushFrame()
-            connection?.end()
-            Task { [weak self] in
-                try? await Task.sleep(for: Self.endLimit)
-                self?.resumeSettled()
-            }
+            endLive()
+        case .waiting where connection != nil:
+            // The socket is up and has the audio, only no words yet: it is asked for its last ones, not dropped.
+            endLive()
         case .waiting:
             fallBack()
         case .off:
@@ -148,15 +164,38 @@ final class LiveDictation: TranscriptSource {
         return text
     }
 
+    /// Live dictation is asked for its last words, waited for at most `endLimit`.
+    private func endLive() {
+        flushFrame()
+        connection?.end()
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.endLimit)
+            self?.resumeSettled()
+        }
+    }
+
     func serverWords(waitForSlot: Bool = false) async -> String? {
         _ = await finish()
-        if live == .on, !cancelled {
+        if live == .on || (live == .waiting && connection != nil), !cancelled {
             await withCheckedContinuation { settled.append($0) }
         }
         if live == .off, let clips, !cancelled {
+            cutClip(clips, through: heardThrough, paused: true)
             guard await clips.finish(through: heardThrough, waitForSlot: waitForSlot) else { return nil }
         }
         return cancelled ? nil : text
+    }
+
+    /// Audio up to `end` becomes clips. Needing speech: the silence before it began is skipped, and with none begun
+    /// all of it is.
+    private func cutClip(_ clips: ClipTranscriptions, through end: Double, paused: Bool) {
+        guard end > clips.through else { return }
+        if requireSpeechForClips {
+            guard let start = speechStart else { return clips.skip(through: end) }
+            clips.skip(through: min(start, end))
+        }
+        clips.append(through: end)
+        if paused { speechStart = nil }
     }
 
     private func run() async {
@@ -233,14 +272,15 @@ final class LiveDictation: TranscriptSource {
         )
         self.clips = clips
         // What was heard before live dictation answered, or all of it after Enter.
-        if !wasOn || finished { clips.append(through: heardThrough) }
+        if !wasOn || finished { cutClip(clips, through: heardThrough, paused: finished) }
         resumeSettled()
     }
 
     /// Each microphone buffer as 16 kHz mono s16le, heard through `seconds`:
     /// it goes up to live dictation, or closes a clip at a pause or the length limit.
-    func hear(_ pcm: Data, through seconds: Double, paused: Bool) {
+    func hear(_ pcm: Data, through seconds: Double, paused: Bool, began: Bool = false) {
         guard !finished else { return }
+        if began, speechStart == nil { speechStart = max(0, heardThrough - Self.speechRunUp) }
         heardThrough = max(heardThrough, seconds)
         switch live {
         case .waiting, .on:
@@ -252,9 +292,9 @@ final class LiveDictation: TranscriptSource {
         case .off:
             guard let clips else { return }
             while heardThrough - clips.through >= ClipTranscriptions.clipLength {
-                clips.append(through: clips.through + ClipTranscriptions.clipLength)
+                cutClip(clips, through: clips.through + ClipTranscriptions.clipLength, paused: false)
             }
-            if paused, heardThrough > clips.through { clips.append(through: heardThrough) }
+            if paused { cutClip(clips, through: heardThrough, paused: true) }
         }
     }
 
@@ -287,11 +327,12 @@ final class LiveDictation: TranscriptSource {
         let recording = Recording(format: format)
         self.recording = recording
         let tap = MicrophoneTap(
-            converter: converter, format: format, recording: recording,
-            heard: { [weak self] level, pcm, time, paused in
+            converter: converter, format: format, recording: recording, pauses: SpeechPause(length: pauseLength),
+            heard: { [weak self] level, pcm, time, edge in
                 Task { @MainActor in
                     self?.onLevel?(level)
-                    self?.hear(pcm, through: time, paused: paused)
+                    self?.hear(pcm, through: time, paused: edge == .paused, began: edge == .began)
+                    if let edge { self?.onSpeech?(edge) }
                 }
             }
         )
@@ -328,17 +369,19 @@ private final class MicrophoneTap: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let format: AVAudioFormat
     private let recording: Recording
-    /// Loudness, the buffer as s16le, the seconds heard so far, and whether a pause ended.
-    private let heard: @Sendable (CGFloat, Data, Double, Bool) -> Void
-    private var pauses = SpeechPause()
+    /// Loudness, the buffer as s16le, the seconds heard so far, and whether speech began or paused there.
+    private let heard: @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void
+    private var pauses: SpeechPause
     private var frames: Int64 = 0
 
     init(
         converter: AVAudioConverter,
         format: AVAudioFormat,
         recording: Recording,
-        heard: @escaping @Sendable (CGFloat, Data, Double, Bool) -> Void
+        pauses: SpeechPause,
+        heard: @escaping @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void
     ) {
+        self.pauses = pauses
         self.converter = converter
         self.format = format
         self.recording = recording
@@ -381,8 +424,10 @@ private final class MicrophoneTap: @unchecked Sendable {
                 output[index] = Int16(max(-1, min(1, samples[index])) * Float(Int16.max)).littleEndian
             }
         }
+        let quiet = !pauses.speaking
         let paused = pauses.hear(decibels: decibels, seconds: Double(buffer.frameLength) / buffer.format.sampleRate)
-        heard(level, pcm, Double(frames) / format.sampleRate, paused)
+        let edge: SpeechEdge? = paused ? .paused : quiet && pauses.speaking ? .began : nil
+        heard(level, pcm, Double(frames) / format.sampleRate, edge)
     }
 
     /// RMS of the first channel, in dBFS.

@@ -209,23 +209,62 @@ pub fn drop_stable_device_id(data_dir : String, workspace_id : String) -> Unit {
 /// (`inherit`) has it in the Electron app's place alone (`inherited_computer_use_path`), and that path is given whether
 /// the file is there or not: given none, Station looks for one itself and could run a copy from elsewhere; given this
 /// one, a missing file is Computer Use unavailable.
+fn mac_computer_use_app_path(path : String) -> String {
+  let mut p = path
+  while p.length() > 1 && p.code_unit_at(p.length() - 1) == 0x2F {
+    p = p.slice(0, p.length() - 1)
+  }
+  let suffix = "/Contents/MacOS/CommaComputerUseDaemon"
+  if p.ends_with(".app" + suffix) {
+    return p.slice(0, p.length() - suffix.length())
+  }
+  if p.ends_with(".app") { p } else { "" }
+}
+
 pub fn resolve_bundled_computer_use_helper(
   resources : String,
   os : DesktopOs,
   exists : (String) -> Bool,
   env_override~ : String = "",
   inherit~ : Bool = false,
+  darwin_major~ : Option[Int] = None,
 ) -> String {
-  if os != DesktopOs::Windows || (resources == "" && env_override == "") {
+  if resources == "" && env_override == "" {
     return ""
   }
-  if inherit {
-    return if env_override != "" { env_override } else { inherited_computer_use_path(resources) }
-  }
-  let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, resources, "", "", inherit~)
-  match probe_helper(Helper::ComputerUse, DesktopOs::Windows, cands, exists) {
-    HelperState::Found(p) => p
-    HelperState::Missing(_) => ""
+  match os {
+    DesktopOs::Windows => {
+      if inherit {
+        return if env_override != "" { env_override } else { inherited_computer_use_path(resources) }
+      }
+      let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, resources, "", "", inherit~)
+      match probe_helper(Helper::ComputerUse, DesktopOs::Windows, cands, exists) {
+        HelperState::Found(p) => p
+        HelperState::Missing(_) => ""
+      }
+    }
+    DesktopOs::MacOS => {
+      let raw = helper_candidates(Helper::ComputerUseDaemon, DesktopOs::MacOS, env_override, resources, "", "", inherit~)
+      let cands : Array[String] = []
+      for c in raw {
+        if mac_computer_use_app_path(c) != "" {
+          cands.push(c)
+        }
+      }
+      let check = fn(p : String) -> Bool {
+        let app = mac_computer_use_app_path(p)
+        if p.ends_with(".app") || p.ends_with(".app/") {
+          exists(app + "/Contents/MacOS/CommaComputerUseDaemon")
+        } else {
+          exists(p)
+        }
+      }
+      match probe_helper(Helper::ComputerUseDaemon, DesktopOs::MacOS, cands, check, darwin_major~) {
+        HelperState::Found(p) => mac_computer_use_app_path(p)
+        HelperState::Missing(_) => ""
+      }
+    }
+    DesktopOs::Linux => ""
   }
 }
 
@@ -242,6 +281,7 @@ pub fn build_instance_config_json(
   proxy : Option[String],
   mesh~ : Bool,
   synch_data_dir~ : String,
+  runtime_root~ : String = "",
   computer_use_helper_app~ : String = "",
   client_control~ : (String, String) = ("", ""),
 ) -> String {
@@ -292,6 +332,8 @@ pub fn build_instance_config_json(
     ("bin_dir", comma_protocol::jstr(bin_dir)),
     ("env", comma_protocol::jobj(env_pairs)),
   ]
+  // The station exports <runtime_root>/computer-use to the shared Swift daemon.
+  if runtime_root != "" { elec_pairs.push(("runtime_root", comma_protocol::jstr(runtime_root))) }
   if computer_use_helper_app != "" {
     elec_pairs.push(("computer_use_helper_app", comma_protocol::jstr(computer_use_helper_app)))
   }
@@ -633,7 +675,7 @@ pub fn WorkspaceConnectorRuntime::apply_token(
         bin,
         self.root_dir,
         proxy,
-        computer_use_helper_app=self.computer_use_helper_app,
+        runtime_root=self.data_dir, computer_use_helper_app=self.computer_use_helper_app,
         synch_data_dir=if drive { self.synch_data_dir } else { "" },
         client_control=self.client_control,
         mesh=self.mesh,
@@ -844,7 +886,7 @@ fn WorkspaceConnectorRuntime::rewrite_instance(self : WorkspaceConnectorRuntime,
     bin,
     self.root_dir,
     slot.proxy,
-    computer_use_helper_app=self.computer_use_helper_app,
+    runtime_root=self.data_dir, computer_use_helper_app=self.computer_use_helper_app,
     synch_data_dir=if drive { self.synch_data_dir } else { "" },
     client_control=self.client_control,
     mesh=self.mesh,

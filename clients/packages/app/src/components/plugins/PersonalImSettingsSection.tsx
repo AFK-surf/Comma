@@ -11,7 +11,7 @@ import { PluginDetailSection } from "@comma/ui/components/plugins";
 import { Toggle } from "@comma/ui/components/toggle";
 import { useCallback, useEffect, useState } from "react";
 
-type PersonalImProvider = "feishu" | "lark";
+type PersonalImProvider = "feishu" | "lark" | "slack";
 
 function formatAuditTime(iso: string, locale: string): string {
   const date = new Date(iso);

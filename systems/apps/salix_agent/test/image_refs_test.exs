@@ -58,6 +58,21 @@ defmodule SalixAgent.ImageRefsTest do
        }}
     end
 
+    def computer_use(agent, target, %{"action" => "screenshot_inline", "args" => args}) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:screenshot_capture, agent, target})
+
+      {:ok,
+       %{
+         "ok" => true,
+         "image_path" => args["path"],
+         "image_content_type" => args["mime"] || "image/jpeg",
+         "image_width" => 10,
+         "image_height" => 10,
+         "image_size_bytes" => args["size"] || 8,
+         "inline_image_base64" => args["inline_image_base64"]
+       }}
+    end
+
     def computer_use(agent, target, %{"action" => "read_image", "args" => %{"path" => path}}) do
       Process.put(:screenshot_reads, Process.get(:screenshot_reads, 0) + 1)
 
@@ -233,6 +248,168 @@ defmodule SalixAgent.ImageRefsTest do
     assert other.content =~ "reason=screenshot_expired"
     assert Process.get(:screenshot_reads) == 2
     Process.delete(:device_image_failure)
+  end
+
+  test "inline_image_base64 pre-primes ScreenshotCache with zero read_image RPC and falls back on invalid/oversized payloads",
+       %{agent: agent} do
+    previous = SystemsRuntime.get_env(:salix_agent, :env_dispatch)
+    SystemsRuntime.put_env(:salix_agent, :env_dispatch, ScreenshotDispatch)
+
+    on_exit(fn ->
+      if previous,
+        do: SystemsRuntime.put_env(:salix_agent, :env_dispatch, previous),
+        else: SystemsRuntime.delete_env(:salix_agent, :env_dispatch)
+    end)
+
+    target = %{device_id: "device-test", environment_id: "environment-test"}
+    session_id = "ses1_preprime_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    ctx = %{agent_id: agent, session_id: session_id, model_supports_images: true}
+    # Minimal valid JPEG bytes (passes SalixMedia.ImageInput.prepare as-is under 512 KiB).
+    jpeg =
+      <<0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, "JFIF", 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF, 0xD9>>
+
+    jpeg_b64 = Base.encode64(jpeg)
+
+    Process.put(:screenshot_reads, 0)
+
+    content =
+      SalixAgent.Tools.Peers.computer_use(
+        %{
+          "device_id" => target.device_id,
+          "environment" => target.environment_id,
+          "action" => "screenshot_inline",
+          "args" => %{
+            "path" => "capture-inline-ok.jpg",
+            "mime" => "image/jpeg",
+            "size" => byte_size(jpeg),
+            "inline_image_base64" => jpeg_b64
+          }
+        },
+        ctx
+      )
+
+    settle_receive({:screenshot_capture, ^agent, ^target})
+    refute content =~ "inline_image_base64"
+    refute content =~ jpeg_b64
+
+    assert [%{"type" => "image", "file_ref" => %{"path" => "capture-inline-ok.jpg"}}] =
+             Jason.decode!(content)
+
+    message = %{
+      id: 21,
+      role: "tool",
+      tool_name: "env.computer_use",
+      tool_call_id: "shot-inline",
+      content: content
+    }
+
+    [inlined] = ImageRefs.inline([message], ctx)
+    assert Process.get(:screenshot_reads) == 0
+
+    assert [%{"type" => "image_url", "image_url" => %{"url" => "data:image/jpeg;base64," <> b64}}] =
+             Jason.decode!(inlined.content)
+
+    assert Base.decode64!(b64) == jpeg
+
+    # External MCP image resolution also hits the pre-primed ScreenshotCache with 0 read_image RPCs.
+    assert {:ok, [%{"type" => "image", "data" => mcp_b64, "mimeType" => "image/jpeg"}]} =
+             ImageRefs.resolve_mcp_content("env.computer_use", content, ctx)
+
+    assert Process.get(:screenshot_reads) == 0
+    assert Base.decode64!(mcp_b64) == jpeg
+
+    # Unprimed device screenshot reads once on MCP path (and caches for subsequent calls)
+    # and once on normal path in an independent session.
+    unprimed_content =
+      SalixAgent.Tools.Peers.computer_use(
+        %{
+          "device_id" => target.device_id,
+          "environment" => target.environment_id,
+          "action" => "screenshot"
+        },
+        ctx
+      )
+
+    settle_receive({:screenshot_capture, ^agent, ^target})
+
+    mcp_session_ctx = %{
+      ctx
+      | session_id: "ses1_mcp_unprimed_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    }
+
+    assert {:ok, [%{"type" => "image", "data" => unprimed_mcp_b64, "mimeType" => "image/png"}]} =
+             ImageRefs.resolve_mcp_content("env.computer_use", unprimed_content, mcp_session_ctx)
+
+    settle_receive({:screenshot_read, ^agent, ^target, "capture-test.png"})
+    assert Process.get(:screenshot_reads) == 1
+    assert Base.decode64!(unprimed_mcp_b64) == @png
+
+    assert {:ok, [%{"type" => "image", "data" => ^unprimed_mcp_b64, "mimeType" => "image/png"}]} =
+             ImageRefs.resolve_mcp_content("env.computer_use", unprimed_content, mcp_session_ctx)
+
+    assert Process.get(:screenshot_reads) == 1
+
+    normal_session_ctx = %{
+      ctx
+      | session_id: "ses1_norm_unprimed_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    }
+
+    unprimed_msg = %{
+      id: 23,
+      role: "tool",
+      tool_name: "env.computer_use",
+      tool_call_id: "shot-unprimed",
+      content: unprimed_content
+    }
+
+    [unprimed_inlined] = ImageRefs.inline([unprimed_msg], normal_session_ctx)
+    settle_receive({:screenshot_read, ^agent, ^target, "capture-test.png"})
+    assert Process.get(:screenshot_reads) == 2
+    assert unprimed_inlined.content =~ Base.encode64(@png)
+
+    # Invalid base64, > 512 KiB, size mismatch, or bad magic bytes must not pollute cache
+    # and must fall back to read_image.
+    for {path, bad_b64, declared_size} <- [
+          {"capture-inline-bad.png", "!!!not-base64!!!", 8},
+          {"capture-inline-big.png", Base.encode64(:binary.copy(<<0>>, 512 * 1024 + 1)),
+           512 * 1024 + 1},
+          {"capture-inline-size-mismatch.jpg", jpeg_b64, byte_size(jpeg) + 10},
+          {"capture-inline-bad-magic.png", Base.encode64("not-a-png-at-all"), 16}
+        ] do
+      before_reads = Process.get(:screenshot_reads)
+
+      fallback_content =
+        SalixAgent.Tools.Peers.computer_use(
+          %{
+            "device_id" => target.device_id,
+            "environment" => target.environment_id,
+            "action" => "screenshot_inline",
+            "args" => %{
+              "path" => path,
+              "mime" => "image/png",
+              "size" => declared_size,
+              "inline_image_base64" => bad_b64
+            }
+          },
+          ctx
+        )
+
+      settle_receive({:screenshot_capture, ^agent, ^target})
+      refute fallback_content =~ "inline_image_base64"
+
+      fallback_msg = %{
+        id: 22,
+        role: "tool",
+        tool_name: "env.computer_use",
+        tool_call_id: "shot-fallback",
+        content: fallback_content
+      }
+
+      [resolved] = ImageRefs.inline([fallback_msg], ctx)
+      settle_receive({:screenshot_read, ^agent, ^target, ^path})
+      assert Process.get(:screenshot_reads) == before_reads + 1
+      assert resolved.content =~ Base.encode64(@png)
+    end
   end
 
   setup do

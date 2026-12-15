@@ -50,7 +50,6 @@
     .comma-inline-task--archived
   ):not(.comma-inline-task--passive):active {
   background-color: var(--color-bg-quaternary);
-  transform: scale(var(--motion-scale-pressed));
 }
 
 .comma-inline-task:focus-visible {
@@ -87,12 +86,6 @@
 @media (prefers-reduced-motion: reduce) {
   .comma-inline-task {
     transition-property: background-color;
-  }
-
-  .comma-inline-task:not(.comma-inline-task--unavailable):not(
-      .comma-inline-task--archived
-    ):not(.comma-inline-task--passive):active {
-    transform: none;
   }
 }
 

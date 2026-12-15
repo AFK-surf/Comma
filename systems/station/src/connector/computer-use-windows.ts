@@ -29,8 +29,8 @@ class WindowsUserTookControlError extends Error {
 type Snapshot = { id: string; pid: number; windowId: number; captureId?: string; treeMarkdown: string; elements: Map<number, Element> };
 type Element = { token: string; actions: string[]; frame?: { x: number; y: number; w: number; h: number } };
 
-// The model's image limits (Anthropic's long edge): the driver scales the screenshot to fit.
-const MAX_IMAGE_DIMENSION = 1568;
+// The model's image limits (aligned with server SalixMedia.ImageInput 1536 px cap): the driver scales the screenshot to fit.
+const MAX_IMAGE_DIMENSION = 1536;
 const SNAPSHOTS_KEPT = 32;
 const SPARSE_TREE_ELEMENT_THRESHOLD = 3;
 const MAX_BATCH_STEPS = 20;
@@ -598,7 +598,13 @@ export function makeWindowsComputerUse(deps: WindowsComputerUseDeps, connect: ()
     if (open) await (await open.catch(() => undefined))?.close().catch(() => undefined);
   });
 
-  return { call, shutdown };
+  const owns = (sessionId?: string): boolean => {
+    expireIfIdle();
+    const caller = normalizeSession(sessionId);
+    return activeSessionId !== null && caller !== null && activeSessionId === caller;
+  };
+
+  return { call, shutdown, owns };
 }
 
 const text = (value: unknown) => (typeof value === "string" ? value : typeof value === "number" ? String(value) : "");

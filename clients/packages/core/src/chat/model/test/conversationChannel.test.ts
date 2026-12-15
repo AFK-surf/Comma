@@ -1780,6 +1780,98 @@ describe("ConversationChannel", () => {
     expect(channel.getSnapshot().participantStatuses).toBeUndefined();
   });
 
+  it("maps active Task tool fields and preserves participantStatuses reference stability", async () => {
+    const api = createConversationApi();
+    const channel = createChannel(api, { initialKind: "agent_task" });
+    channel.start();
+    api.resolvePoll(0, {
+      conversation: conversation({ kind: "agent_task", status: "active" }),
+      etag: '"v1"',
+      notModified: false,
+    });
+    await flushMicrotasks();
+    const options = vi.mocked(api.client.streamConversationListEvents).mock
+      .calls[0]![1];
+
+    const activeSnapshot = {
+      type: "task_participant_statuses" as const,
+      group_id: "grp_1",
+      conversation_id: "cnv_1",
+      participants: [
+        {
+          conversation_id: "cnv_1",
+          participant_id: "ptc_worker",
+          actor_id: "actor_worker",
+          actor_role: "worker" as const,
+          name: "Worker",
+          state: "active" as const,
+          status: "is working...",
+          updated_at: 10,
+          wait_tool: "web.read_pages",
+          wait_started_at: 1_780_000_000_000,
+          tool_name: "web.read_pages",
+          tool_goal: "Reading docs.example.com",
+          tool_target: "docs.example.com",
+        },
+      ],
+    };
+
+    options.onParticipantStatuses?.(activeSnapshot);
+    const first = channel.getSnapshot().participantStatuses;
+    expect(first).toEqual([
+      {
+        conversationId: "cnv_1",
+        participantId: "ptc_worker",
+        actorId: "actor_worker",
+        actorRole: "worker",
+        name: "Worker",
+        state: "active",
+        status: "is working...",
+        updatedAt: 10,
+        waitTool: "web.read_pages",
+        waitStartedAt: 1_780_000_000_000,
+        toolName: "web.read_pages",
+        toolGoal: "Reading docs.example.com",
+        toolTarget: "docs.example.com",
+      },
+    ]);
+
+    // Identical snapshot keeps exact array reference
+    options.onParticipantStatuses?.({
+      ...activeSnapshot,
+      participants: [{ ...activeSnapshot.participants[0]! }],
+    });
+    expect(channel.getSnapshot().participantStatuses).toBe(first);
+
+    // Changing tool_goal creates a new array reference
+    options.onParticipantStatuses?.({
+      ...activeSnapshot,
+      participants: [
+        { ...activeSnapshot.participants[0]!, tool_goal: "Running test suite" },
+      ],
+    });
+    const second = channel.getSnapshot().participantStatuses;
+    expect(second).not.toBe(first);
+    expect(second?.[0]?.toolGoal).toBe("Running test suite");
+
+    // Non-active states never retain tool fields
+    options.onParticipantStatuses?.({
+      ...activeSnapshot,
+      participants: [{ ...activeSnapshot.participants[0]!, state: "stopped" as const }],
+    });
+    expect(channel.getSnapshot().participantStatuses?.[0]).not.toHaveProperty(
+      "toolName"
+    );
+    expect(channel.getSnapshot().participantStatuses?.[0]).not.toHaveProperty(
+      "toolGoal"
+    );
+    expect(channel.getSnapshot().participantStatuses?.[0]).not.toHaveProperty(
+      "waitTool"
+    );
+
+    channel.stop();
+  });
+
   it.each(["eof", "network"])(
     "retains Task status across %s until a replacement or auth loss",
     async (ending) => {

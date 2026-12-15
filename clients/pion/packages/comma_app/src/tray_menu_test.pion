@@ -81,6 +81,7 @@ fn tray_test_extras() -> TrayMenuExtras {
     point_to_ask_hint: "",
     quick_chat_enabled: true,
     quick_chat_hint: tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
+    quick_cua: None,
     usage_refreshing: false,
     usage_refresh_failed: false,
     now_ms: comma_app_state::fixture_now_ms,
@@ -757,6 +758,7 @@ test "windows tray skin: light and dark tokens, system theme overrides in-app da
     point_to_ask_hint: "",
     quick_chat_enabled: true,
     quick_chat_hint: tray_shortcut_display("tap:control", comma_app_state::Platform::Windows),
+    quick_cua: Some("Alt+Space"),
     usage_refreshing: false,
     usage_refresh_failed: false,
     now_ms: comma_app_state::fixture_now_ms,
@@ -883,5 +885,81 @@ test "P-59 tray: Point to Ask shows its keys as status-tray.ts does (⌥⌘ Spac
   // (a Task's long title is cut at the edge instead: no wider)
   let task = TrayMenuSnapshot::{ rows: [TrayRowKind::ActionRow("A very long In progress Task title that runs far past the menu's edge and on", "", TrayMenuAction::OpenTask("t"), false, false, false, false, "", false)], row_ids: ["task:t"], signed_in: true, recording: false }
   debug_assert(tray_menu_content_width(task) == TRAY_MENU_WIDTH, "a Task title cut, not widening")
+  t.dispose()
+}
+
+test "quick cua (P-84): its row only while it runs, on the signed-in Mac, after Quick Chat, with ⌥Space while held" {
+  set_locale(comma_i18n::Locale::En)
+  let m = tray_test_model()
+  debug_assert(!tray_menu_snapshot(m, tray_test_extras()).row_ids.contains("action:quick-cua"), "off: no row")
+  let on = TrayMenuExtras::{ ..tray_test_extras(), quick_cua: Some("Alt+Space") }
+  let win = comma_app_state::AppModel::new(route=.Home, platform=.Windows)
+  let login = comma_app_state::AppModel::new(route=.Login, platform=.MacOS)
+  for other in [win, login] {
+    debug_assert(!tray_menu_snapshot(other, on).row_ids.contains("action:quick-cua"), "only the signed-in Mac")
+  }
+  let order = tray_menu_snapshot(m, on).row_ids
+  debug_assert(order[1] == "action:quick-chat" && order[2] == "action:quick-cua", "after Quick Chat: \{order.join(",")}")
+  let fired : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(fn(r) { tray_menu_tree(r, m, fn() { on }, fn(a) { fired.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  for _ in 0..<3 { t.key(ui::key_code_down) }
+  t.key(ui::key_enter); t.run_for(100.0); t.dispose()
+  debug_assert(fired.contains(TrayMenuAction::QuickCua), "starts Quick CUA")
+}
+
+// The grounds window `wid` draws, read as that window.
+fn tray_grounds_in(wid : Int) -> Array[Int64] {
+  let out : Array[Int64] = []
+  ui::as_window(wid, fn() {
+    match ui::view_tree() {
+      Some(tr) => tr.each_drawn(fn(c, _x, _y, _a) { out.push(c.ground) })
+      None => ()
+    }
+  })
+  out
+}
+
+test "tray panel beside the main window: hidden while the system turns dark, it opens again dark (no app override)" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(None)
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let shown = signals::signal(true)
+  let open_rev = signals::signal(0)
+  // (the main window as the desktop runs it, its theme Comma's; the tray its own panel beside it, as
+  // comma_desktop/tray_menu.pion opens it with `ui::window_open_here`; the system's switch to dark is a theme's
+  // broadcast every coloured node reads, so no fan-out limit)
+  let t = ui::Tester::tree(fn(r : view::View) { r.words("main", look=view::words_plain) }, w=400.0, h=300.0, theme=comma_ui::ui_theme, windows_beside=true, platform=0, fanout_limit=0)
+  ui::set_window_tree(fn(_wid : Int, _what : String) {
+    fn(root : view::View) {
+      tray_menu_tree(root, m, tray_test_extras, fn(_a : TrayMenuAction) { () }, visible=fn() { shown.get() }, open_rev=fn() { open_rev.get() })
+    }
+  })
+  let wid = ui::window_open_here("tray")
+  debug_assert(wid > 0, "the tray panel opens")
+  let light_card = comma_ui::colors_as(false).bg_popup_secondary
+  let dark_card = comma_ui::colors_as(true).bg_popup_secondary
+  debug_assert(light_card != dark_card, "light and dark cards differ")
+  t.frame()
+  let _ = ui::window_frame(wid, 320.0, 900.0, 2.0, 16.0)
+  let g1 = tray_grounds_in(wid)
+  debug_assert(g1.contains(light_card) && !g1.contains(dark_card), "the tray opens light under a light system")
+
+  // (hidden: the panel draws no frame while the system switches to dark)
+  shown.set(false)
+  t.set_dark(true)
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { comma_ui::is_dark() }), "the main window follows the system's dark")
+
+  // (opened again)
+  shown.set(true)
+  open_rev.set(1)
+  let _ = ui::window_frame(wid, 320.0, 900.0, 2.0, 48.0)
+  let _ = ui::window_frame(wid, 320.0, 900.0, 2.0, 64.0)
+  let g2 = tray_grounds_in(wid)
+  debug_assert(g2.contains(dark_card), "the tray card opens dark once the system is dark: card \{dark_card} not among \{g2.length()} grounds")
+  debug_assert(!g2.contains(light_card), "no light card left in the tray once the system is dark")
+  ui::window_close_here(wid)
   t.dispose()
 }

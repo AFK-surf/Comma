@@ -1,0 +1,149 @@
+// An Inbox badge sits in a hole of Comma's dark avatar (InboxItem.tsx: the avatar masked round the badge, the row's
+// ground showing through). Drawn by the native renderer, nothing of the avatar may show between the badge and the
+// hole's edge: every pixel there is the badge's fill, the hole's colour or a blend of the two. A ring flush with the
+// badge's ground let a quarter of the avatar through at the badge's edge, a dark seam round it on the light theme.
+
+import "comma_icons"
+import "comma_ui"
+import "film"
+import "host"
+import "pixels"
+import "view"
+
+// (`top` over `bottom`, both 0xRRGGBBAA, `bottom` opaque)
+fn hole_over(top : Int64, bottom : Int64) -> Int64 {
+  comma_ui::mix(top | 0xFFL, (top & 0xFFL).to_double() / 255.0, bottom)
+}
+
+fn channel(c : Int64, k : Int) -> Int {
+  ((c >> (24 - 8 * k)) & 0xFFL).to_int()
+}
+
+fn near(c : Int64, px : FixedArray[Byte], i : Int, tol : Int) -> Bool {
+  for k in 0..<3 {
+    if (px[i + k].to_int() - channel(c, k)).abs() > tol {
+      return false
+    }
+  }
+  true
+}
+
+// The faults round the badge of the one row at the top of a `w` × 160 picture at `scale`: pixels between the badge's edge and the
+// hole's that are no blend of the badge's fill and the hole's colour.
+fn badge_hole_faults(dark : Bool, badge : comma_ui::InboxBadge, lit : Bool, live : Bool, scale : Double) -> Array[String] {
+  comma_ui::set_dark(Some(dark))
+  let w = 320.0
+  let h = 160.0
+  let c = comma_ui::colors()
+  let behind = c.main_panel_bg
+  let ground = if lit { c.sidebar_bg_item } else { 0L }
+  // (as the Inbox's list does while more of it is below (comma_app's inbox `lane.fades`): what it holds fades towards
+  // its foot, the row at its top drawn whole)
+  let tree = fn(top : view::View) -> Unit {
+    let _ = top.ground(view::Live::Is(behind))
+    let root = top.box(fn(lane : view::View) -> Unit {
+      let _ = lane.fill().clips(view::Live::Is(true)).fades(view::Live::Is((0.0, 0.0, 0.0, 24.0)))
+    })
+    let avatar = fn(s : view::View) -> Unit { let _ = comma_ui::inbox_origin_avatar(s, "") }
+    let title = fn() { "Fix the inbox badge" }
+    let sub = fn() { "PR #6901" }
+    let time = fn() { "2m" }
+    let unread = fn() { false }
+    let g = fn() { ground }
+    let _ = if live {
+      comma_ui::inbox_item_node(root, avatar, title, sub, time, unread, ground=g, badge_by=fn() { Some(badge) })
+    } else {
+      comma_ui::inbox_item_node(root, avatar, title, sub, time, unread, ground=g, badge~)
+    }
+  }
+  let out : Array[String] = []
+  guard film::picture_bytes(tree, w~, h~, scale~, dark~, at=300.0, theme=comma_ui::ui_theme) is Some(png) else {
+    out.push("no picture")
+    return out
+  }
+  guard pixels::decode_png(png) is Some((pw, ph, px)) else {
+    out.push("no PNG")
+    return out
+  }
+  // (the avatar: Comma's mark on `bg-fg-primary`, `dark:bg-utility-gray-300`; its box from its ground's extent)
+  let face = if dark { c.utility_gray_300 } else { c.fg_primary }
+  let mut x0 = pw
+  let mut x1 = -1
+  let mut y0 = ph
+  let mut y1 = -1
+  for y in 0..<ph {
+    for x in 0..<(48.0 * scale).to_int() {
+      if near(face, px, 4 * (y * pw + x), 2) {
+        if x < x0 { x0 = x }
+        if x > x1 { x1 = x }
+        if y < y0 { y0 = y }
+        if y > y1 { y1 = y }
+      }
+    }
+  }
+  if x1 < 0 {
+    let mut dark_at = (0, 0, 765)
+    for y in 0..<ph {
+      for x in 0..<(48.0 * scale).to_int() {
+        let i = 4 * (y * pw + x)
+        let v = px[i].to_int() + px[i + 1].to_int() + px[i + 2].to_int()
+        if v < dark_at.2 { dark_at = (x, y, v) }
+      }
+    }
+    let i = 4 * (dark_at.1 * pw + dark_at.0)
+    out.push("avatar not found (#\{channel(face, 0)},\{channel(face, 1)},\{channel(face, 2)}): darkest #\{px[i].to_int()},\{px[i + 1].to_int()},\{px[i + 2].to_int()} at \{dark_at.0},\{dark_at.1} of \{pw}×\{ph}")
+    return out
+  }
+  if ((x1 - x0 + 1).to_double() / scale - 32.0).abs() > 1.0 || ((y1 - y0 + 1).to_double() / scale - 32.0).abs() > 1.0 {
+    out.push("avatar not found: \{x0}..\{x1} × \{y0}..\{y1}")
+    return out
+  }
+  // (the badge's centre: `-right-[5px] -bottom-[5px] size-[16px]` on the 32 avatar, 13 past its centre each way)
+  let cx = (x0 + x1 + 1).to_double() / 2.0 / scale + 13.0
+  let cy = (y0 + y1 + 1).to_double() / 2.0 / scale + 13.0
+  let fill = hole_over(comma_ui::inbox_badge_colors(badge.tone).0, hole_over(ground, behind))
+  let hole = hole_over(ground, behind)
+  let tol = 4
+  for y in 0..<ph {
+    for x in 0..<pw {
+      let dx = (x.to_double() + 0.5) / scale - cx
+      let dy = (y.to_double() + 0.5) / scale - cy
+      let r = (dx * dx + dy * dy).sqrt()
+      // (past the 14 glyph, short of the hole's edge at 10: the badge's edge at 8 and the hole round it)
+      if r < 7.4 || r > 9.3 {
+        continue
+      }
+      let i = 4 * (y * pw + x)
+      for k in 0..<3 {
+        let v = px[i + k].to_int()
+        let a = channel(fill, k)
+        let b = channel(hole, k)
+        let lo = if a < b { a } else { b }
+        let hi = if a > b { a } else { b }
+        if v < lo - tol || v > hi + tol {
+          out.push("(\{x}, \{y}) r=\{r}: #\{px[i].to_int()},\{px[i + 1].to_int()},\{px[i + 2].to_int()} outside fill #\{channel(fill, 0)},\{channel(fill, 1)},\{channel(fill, 2)} .. hole #\{channel(hole, 0)},\{channel(hole, 1)},\{channel(hole, 2)}")
+          break
+        }
+      }
+    }
+  }
+  out
+}
+
+test "an Inbox badge shows nothing of the dark avatar round it, light and dark, at rest and lit" {
+  host::install()
+  let done = comma_ui::InboxBadge::{ icon: comma_icons::filled_circle_check, tone: comma_ui::InboxBadgeTone::InboxSuccess, spins: false }
+  let running = comma_ui::InboxBadge::{ icon: comma_icons::filled_loader, tone: comma_ui::InboxBadgeTone::InboxGray, spins: true }
+  for dark in [false, true] {
+    for b in [done, running] {
+      for lit in [false, true] {
+        for live in [false, true] {
+          let faults = badge_hole_faults(dark, b, lit, live, 2.0)
+          let what = "\{if dark { "dark" } else { "light" }} \{if b.spins { "running" } else { "done" }} \{if lit { "lit" } else { "at rest" }}\{if live { " (badge_by)" } else { "" }}"
+          debug_assert(faults.length() == 0, "\{what}: \{faults.length()} pixels show the avatar round the badge, first \{if faults.length() > 0 { faults[0] } else { "" }}")
+        }
+      }
+    }
+  }
+  comma_ui::set_dark(None)
+}

@@ -2,7 +2,7 @@
 // Covers:
 // - `ShaderSource::try_portable` cross-backend lint for the mip-sampling NameDrop shader
 // - `NameDropEffect` finite values, present settle, send shockwave, and cancel durations
-// - UI interaction -> real `Effect::QuickChat(SendMessage(ws, crid, text))` with explicit workspace & `client_request_id`
+// - UI interaction -> real `Effect::QuickChat(SendMessage(ws, crid, text))` with the workspace in use & `client_request_id`
 // - Byte cap (`QUICK_CHAT_TEXT_MAX_BYTES`) rejection without losing text
 // - 120Hz `MBUI_TEST_MOTION=judge` entrance/exit motion & reduced motion
 
@@ -71,7 +71,7 @@ test "NameDropEffect: present settles, send shockwave and cancel finish with fin
   debug_assert(eff.finished(11.001 + QUICK_CHAT_SEND_DURATION), "send finishes after SEND_DURATION")
 }
 
-test "quick chat UI: workspace switcher and submit emit Effect::QuickChat with explicit workspace and client_request_id" {
+test "quick chat UI: Send emits Effect::QuickChat with the workspace in use and a client_request_id; the panel has no target switcher" {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   ui::set_motion_chosen(None)
@@ -89,19 +89,12 @@ test "quick chat UI: workspace switcher and submit emit Effect::QuickChat with e
     quick_chat_effect_node(root, m, preview_time=Some(1.4), preview_phase=Some("present"))
     quick_chat_panel_node(root, m, auto_focus=false)
   }, w=1280.0, h=720.0, dark=false, theme=comma_ui::ui_theme, platform=0)
-  // Switching the fit-content workspace pill from "Personal" (82px) to "Engineering" (100px) intentionally widens it.
-  ui::sizes_across_known([("", 1)])
   t.run_for(400.0)
 
-  // Switch Quick Chat's explicit target workspace to Engineering without changing main window's active workspace.
-  t.tap_text("Personal")
-  t.run_for(120.0)
-  t.tap_text("Engineering")
-  t.run_for(120.0)
-  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().workspace_id }) == "ws-team", "quick chat selected ws-team")
-  debug_assert(signals::untracked(fn() { m.ui.workspace_id.get() }) == "ws-personal", "main window workspace untouched")
+  // Quick Chat names no workspace, as the native host: nothing of the app's workspaces is drawn in it.
+  debug_assert(t.find("Personal") is None && t.find("Engineering") is None, "no workspace named in the panel")
 
-  // Type a message and press Send button -> must emit SendMessage("ws-team", crid, text).
+  // Type a message and press Send button -> must emit SendMessage(the workspace in use, crid, text).
   m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Deploy staging build")))
   t.run_for(120.0)
   t.click(view::Role::Button, label=msg("quick_chat_send"))
@@ -120,7 +113,7 @@ test "quick chat UI: workspace switcher and submit emit Effect::QuickChat with e
       _ => ()
     }
   }
-  debug_assert(sent_ws == "ws-team", "explicit workspace emitted: '\{sent_ws}'")
+  debug_assert(sent_ws == "ws-personal", "the workspace in use emitted: '\{sent_ws}'")
   debug_assert(sent_crid.length() >= 16, "explicit client_request_id emitted: '\{sent_crid}'")
   debug_assert(sent_text == "Deploy staging build", "message text emitted: '\{sent_text}'")
 
@@ -149,7 +142,7 @@ test "quick chat UI: workspace switcher and submit emit Effect::QuickChat with e
   t.dispose()
 }
 
-test "quick chat motion: panel enters smoothly at 120Hz and Escape dismisses cleanly; Reduce motion snaps immediately" {
+test "quick chat motion: the words are there at once and fade with the hint at Escape; the exit timer closes the overlay" {
   set_locale(comma_i18n::Locale::En)
   comma_ui::set_dark(Some(false))
   let m = qc_test_model()
@@ -164,17 +157,25 @@ test "quick chat motion: panel enters smoothly at 120Hz and Escape dismisses cle
   t.run_shown(200.0)
 
   m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
-  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Motion check")))
-  t.run_shown(50.0)
-  let (_, mid_a) = drawn_of(t, "Personal")
-  t.run_shown(400.0)
-  let (_, rest_a) = drawn_of(t, "Personal")
-  debug_assert(rest_a > 0.95 && mid_a > 0.0 && mid_a < rest_a, "panel fades in smoothly: \{mid_a} -> \{rest_a}")
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Motion check")))
+  // The native host puts its words on the screen with no entrance of their own but each character's turn
+  // (TranscriptLayer.swift setText): shown whole within a few frames, never faded in.
+  t.run_shown(120.0)
+  let first_a = match qcw_drawn(t, "Motion check") { Some(d) => d.alpha, None => 0.0 }
+  debug_assert(first_a > 0.99, "the words are there at once: \{first_a}")
 
-  // Escape starts cancel exit wave; overlay's own View clock fires on_exit_done after CANCEL_DURATION.
+  // Escape starts cancel exit wave; the words fade in 0.15 s (TranscriptLayer.swift cancel); overlay's own View clock
+  // fires on_exit_done after CANCEL_DURATION.
   t.key(ui::key_escape)
-  t.run_shown(80.0)
+  t.run_shown(48.0)
   debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcLeaving(false), "Escape enters QcLeaving(false)")
+  // The words that were drawn are the ones that fade, though the close has dropped them; no hint of a listening that
+  // is over takes their place (TranscriptLayer.swift cancel).
+  let mid_a = match qcw_drawn(t, "Motion check") { Some(d) => d.alpha, None => -1.0 }
+  debug_assert(mid_a > 0.0 && mid_a < 1.0, "the words drawn fade as it closes: \{mid_a}")
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().text }) == "", "the close dropped them")
+  debug_assert(qcw_drawn(t, msg("quick_chat_listening")) is None, "no Listening hint in their place")
   t.run_shown(600.0)
   debug_assert(exit_done.v == 1 && signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcClosed, "exit timer closed overlay cleanly")
   t.dispose()

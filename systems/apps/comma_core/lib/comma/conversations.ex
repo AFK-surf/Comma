@@ -959,7 +959,7 @@ defmodule Comma.Conversations do
       # Waiting remains active in the runtime, but is not typing in Task UI.
       # Use the Participant's structured wait, never its display-text status.
       |> Enum.reject(fn {_id, participant} ->
-        match?(%{"activity" => %{"state" => "active"}, "wait" => %{}}, participant.status)
+        waiting_participant?(participant.status, participant.actor_role)
       end)
       |> Enum.flat_map(fn {_id, participant} ->
         participant_ctx =
@@ -977,10 +977,10 @@ defmodule Comma.Conversations do
               |> Map.drop([
                 "type",
                 "working_conversation_ids",
-                "waiting",
-                "wait_tool",
-                "wait_started_at"
+                "waiting"
               ])
+              |> maybe_drop_task_wait_tool(participant.status, participant.actor_role)
+              |> put_public_task_execution_activity(participant.status, participant.actor_role)
               |> Map.put("name", participant.name)
               |> put_optional("actor_id", participant.actor_id)
               |> put_optional("actor_role", participant.actor_role)
@@ -1032,8 +1032,99 @@ defmodule Comma.Conversations do
     {Map.put(stream_context, :last_subscription_auth_recovery, recovery), changed?}
   end
 
+  defp waiting_participant?(
+         %{"activity" => %{"state" => "active"}, "wait" => %{} = wait} = status,
+         actor_role
+       ) do
+    cond do
+      not (is_binary(wait["tool_name"]) and String.trim(wait["tool_name"]) != "") ->
+        true
+
+      status["active_sources_match_participant"] == false ->
+        true
+
+      actor_role == "router" and status["active_sources_match_participant"] != true ->
+        true
+
+      true ->
+        false
+    end
+  end
+
+  defp waiting_participant?(_status, _actor_role), do: false
+
+  defp task_tool_exposure_allowed?(participant_status, actor_role) do
+    cond do
+      participant_status["active_sources_match_participant"] == false ->
+        false
+
+      actor_role == "router" and participant_status["active_sources_match_participant"] != true ->
+        false
+
+      true ->
+        true
+    end
+  end
+
+  defp maybe_drop_task_wait_tool(%{"state" => "active"} = status, participant_status, actor_role) do
+    cond do
+      not task_tool_exposure_allowed?(participant_status, actor_role) ->
+        Map.drop(status, ["wait_tool", "wait_started_at"])
+
+      match?(
+        %{"activity" => %{"working_conversation_ids" => ids}} when is_list(ids) and ids != [],
+        participant_status
+      ) ->
+        Map.drop(status, ["wait_tool", "wait_started_at"])
+
+      true ->
+        status
+    end
+  end
+
+  defp maybe_drop_task_wait_tool(status, _participant_status, _actor_role) do
+    Map.drop(status, ["wait_tool", "wait_started_at"])
+  end
+
+  defp put_public_task_execution_activity(
+         %{"state" => "active"} = status,
+         participant_status,
+         actor_role
+       )
+       when is_map(participant_status) do
+    if task_tool_exposure_allowed?(participant_status, actor_role) do
+      case participant_status["execution_activity"] do
+        %{
+          "phase" => "execution",
+          "status" => "running",
+          "summary_class" => "public"
+        } = activity ->
+          router_scope_ok? = actor_role != "router" or activity["exact_scope"] == true
+
+          if router_scope_ok? and
+               public_activity_prose?(activity["tool_name"]) and
+               optional_public_activity_prose?(activity["goal"]) and
+               optional_public_activity_prose?(activity["target"]) do
+            status
+            |> Map.put("tool_name", activity["tool_name"])
+            |> put_optional("tool_goal", activity["goal"])
+            |> put_optional("tool_target", activity["target"])
+          else
+            status
+          end
+
+        _ ->
+          status
+      end
+    else
+      status
+    end
+  end
+
+  defp put_public_task_execution_activity(status, _participant_status, _actor_role), do: status
+
   defp public_worker_session(session, credits_availability, subscription_auth_recovery) do
-    waiting? = match?(%{"activity" => %{"state" => "active"}, "wait" => %{}}, session.status)
+    waiting? = waiting_participant?(session.status, "worker")
 
     activity_status =
       if is_map(session.status) do

@@ -63,6 +63,10 @@ pub fn desktop_key_down(
     return false
   }
   if comma_app::focused_composer_thread() is Some(_) {
+    // Consume the key before either ClipboardHost or the still-focused background field can paste.
+    if signals::untracked(fn() { bridge.model.settings.get() is Some(_) }) {
+      return true
+    }
     return match clip {
       Some(c) => c.paste()
       None => false

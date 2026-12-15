@@ -61,6 +61,8 @@ pub struct FakeHost {
   pub slices : Map[Int, FileSlice]
   // Recorded desktop voice call socket effects (voice_call.pion tests).
   pub voice_opens : Array[(Int, String, String, String)]
+  // Whether each of `voice_opens` was a text-only call's.
+  pub voice_opens_text_only : Array[Bool]
   pub voice_sends : Array[(Int, String)]
   pub voice_closes : Array[Int]
   // The mesh: endpoints asked for (id, key, relays, policy), requests to stations (id, request), those given up.
@@ -72,6 +74,8 @@ pub struct FakeHost {
   pub mesh_duplexes : Array[(Int, MeshAskRequest)]
   pub mesh_writes : Array[(Int, Bytes)]
   pub mesh_write_closes : Array[Int]
+  pub mesh_paces : Array[(Int, Int)]
+  pub mesh_read_acks : Array[(Int, Int)]
   pub mesh_cancels : Array[Int]
   pub mut mesh_resets : Int
   // Sockets through Salix asked for (id, url, ticket), and those closed or given up.
@@ -130,6 +134,7 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     files: Map::new(),
     slices: Map::new(),
     voice_opens: [],
+    voice_opens_text_only: [],
     voice_sends: [],
     voice_closes: [],
     mesh_opens: [],
@@ -138,6 +143,8 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     mesh_duplexes: [],
     mesh_writes: [],
     mesh_write_closes: [],
+    mesh_paces: [],
+    mesh_read_acks: [],
     mesh_cancels: [],
     mesh_resets: 0,
     mesh_carries: [],
@@ -326,7 +333,10 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
       }
     }
     Effect::StoreBatch(ops) => self.apply_ops(ops)
-    Effect::VoiceCallOpen(id, _gen, url, key, first) => self.voice_opens.push((id, url, key, first))
+    Effect::VoiceCallOpen(id, _gen, url, key, first, text_only) => {
+      self.voice_opens.push((id, url, key, first))
+      self.voice_opens_text_only.push(text_only)
+    }
     Effect::VoiceCallSend(id, text) => self.voice_sends.push((id, text))
     Effect::VoiceCallClose(id, _graceful) => self.voice_closes.push(id)
     Effect::MeshOpen(id, key, relays, policy) => self.mesh_opens.push((id, key, relays, policy))
@@ -335,6 +345,8 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
     Effect::MeshDuplex(id, req, _timeout) => self.mesh_duplexes.push((id, req))
     Effect::MeshWrite(id, bytes) => self.mesh_writes.push((id, bytes))
     Effect::MeshDuplexClose(id) => self.mesh_write_closes.push(id)
+    Effect::MeshPace(id, n) => self.mesh_paces.push((id, n))
+    Effect::MeshReadAck(id, n) => self.mesh_read_acks.push((id, n))
     Effect::MeshCancel(id) => {
       self.mesh_cancels.push(id)
       let live : Array[(Int, MeshAskRequest)] = []

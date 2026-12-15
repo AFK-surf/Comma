@@ -149,8 +149,7 @@
   }
 
   .comma-remote-screen[data-dragging="true"]:not([data-depth]),
-  .comma-remote-screen-actions,
-  .comma-remote-screen-action[data-pointer-pressed="true"] {
+  .comma-remote-screen-actions {
     scale: 1;
   }
 
@@ -1050,13 +1049,6 @@
   translate: var(--spacing-md) 0;
 }
 
-.comma-remote-screen-shot:active {
-  scale: var(--motion-scale-tactile-pressed);
-  transition-duration:
-    var(--motion-duration-picture-in-picture-exit),
-    var(--motion-duration-picture-in-picture-exit), var(--motion-duration-feedback-in);
-}
-
 .comma-remote-screen-shot > button {
   display: block;
   padding: 0;
@@ -1390,11 +1382,6 @@
     background-color var(--motion-duration-state-change)
       var(--motion-easing-surface-smooth-out),
     scale var(--motion-duration-press-recoil) var(--motion-easing-surface-smooth-out);
-}
-
-.comma-remote-screen-action[data-pointer-pressed="true"] {
-  scale: var(--motion-scale-tactile-pressed);
-  transition-duration: var(--motion-duration-press-travel);
 }
 
 .comma-remote-screen-action svg {

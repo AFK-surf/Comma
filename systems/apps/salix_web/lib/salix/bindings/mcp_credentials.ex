@@ -223,6 +223,7 @@ defmodule Salix.Bindings.MCPCredentials do
              binding,
              normalized.credential,
              conn,
+             mcp_binding,
              Keyword.get(opts, :block_member_im_send, true)
            ),
          {:ok, conn} <- maybe_refresh(tenant_id, provider, conn_id, conn, adapter),
@@ -231,7 +232,15 @@ defmodule Salix.Bindings.MCPCredentials do
     end
   end
 
-  defp ensure_mcp_im_send_policy(group_id, provider, binding, credential, conn, true)
+  defp ensure_mcp_im_send_policy(
+         group_id,
+         provider,
+         binding,
+         credential,
+         conn,
+         _mcp_binding,
+         true
+       )
        when provider in ["feishu", "lark"] and credential != "client_id" do
     if binding["alias"] == "#{provider}-member" do
       if SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?(provider, conn) do
@@ -256,8 +265,44 @@ defmodule Salix.Bindings.MCPCredentials do
     end
   end
 
-  defp ensure_mcp_im_send_policy(_group_id, _provider, _binding, _credential, _conn, _block?),
-    do: :ok
+  defp ensure_mcp_im_send_policy(
+         _group_id,
+         "slack",
+         _binding,
+         credential,
+         conn,
+         mcp_binding,
+         true
+       )
+       when credential != "client_id" do
+    if SalixStore.OAuth.EgressPolicy.has_member_im_send_scope?("slack", conn) and
+         not official_slack_mcp_binding?(mcp_binding) do
+      {:error,
+       "slack credential with write scopes cannot be injected into custom MCP servers; use personal_im.send_message for owner-confirmed sends, the built-in official Slack MCP, or compute.exec/env.exec controlled egress proxy for scripts"}
+    else
+      :ok
+    end
+  end
+
+  defp ensure_mcp_im_send_policy(
+         _group_id,
+         _provider,
+         _binding,
+         _credential,
+         _conn,
+         _mcp_binding,
+         _block?
+       ),
+       do: :ok
+
+  defp official_slack_mcp_binding?(%{
+         "mcp_id" => "mcp1_0000000000000000008",
+         "target_ref" => "remote:slack",
+         "placement" => "server"
+       }),
+       do: true
+
+  defp official_slack_mcp_binding?(_binding), do: false
 
   defp normalize_ref(name, ref) when is_map(ref) do
     ref = stringify(ref)

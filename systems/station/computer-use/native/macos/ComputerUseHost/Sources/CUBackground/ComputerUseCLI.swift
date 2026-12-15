@@ -62,11 +62,12 @@ public struct ComputerUseOutputOptions: Equatable, Sendable {
 }
 
 public enum ComputerUseBatchStep: Equatable, Sendable {
-    case click(elementIndex: Int?, x: Double?, y: Double?)
+    case click(elementIndex: Int?, x: Double?, y: Double?, button: MouseButton = .left, clicks: Int = 1, modifiers: [String] = [])
+    case hover(elementIndex: Int?, x: Double?, y: Double?)
     case typeText(text: String, elementIndex: Int?)
     case setValue(elementIndex: Int, value: String)
     case pressKey(key: String)
-    case scroll(elementIndex: Int, direction: String, pages: Int)
+    case scroll(elementIndex: Int?, x: Double? = nil, y: Double? = nil, direction: String, pages: Int)
     case performSecondaryAction(elementIndex: Int, action: String)
     case drag(fromX: Double, fromY: Double, toX: Double, toY: Double)
     case wait(milliseconds: Int)
@@ -74,6 +75,7 @@ public enum ComputerUseBatchStep: Equatable, Sendable {
     public var opName: String {
         switch self {
         case .click: "click"
+        case .hover: "hover"
         case .typeText: "type_text"
         case .setValue: "set_value"
         case .pressKey: "press_key"
@@ -86,7 +88,9 @@ public enum ComputerUseBatchStep: Equatable, Sendable {
 
     public var usesCoordinates: Bool {
         switch self {
-        case let .click(elementIndex, x, y):
+        case let .click(elementIndex, x, y, _, _, _),
+             let .hover(elementIndex, x, y),
+             let .scroll(elementIndex, x, y, _, _):
             elementIndex == nil && x != nil && y != nil
         case .drag:
             true
@@ -96,14 +100,37 @@ public enum ComputerUseBatchStep: Equatable, Sendable {
     }
 }
 
+public enum PointToAskOp: String, Equatable, Sendable, CaseIterable {
+    case open
+    case hover
+    case select
+    case selectRegion = "select_region"
+    case submit
+    case state
+    case cancel
+}
+
 public enum ComputerUseCLICommand: Equatable {
     case listApps
     case getAppState(app: String, windowTitle: String?)
-    case click(snapshotID: String, elementIndex: Int?, x: Double?, y: Double?)
+    case click(snapshotID: String, elementIndex: Int?, x: Double?, y: Double?, button: MouseButton = .left, clicks: Int = 1, modifiers: [String] = [])
+    case hover(snapshotID: String, elementIndex: Int?, x: Double?, y: Double?)
     case typeText(snapshotID: String, text: String, elementIndex: Int?)
     case setValue(snapshotID: String, elementIndex: Int, value: String)
     case pressKey(snapshotID: String, key: String)
-    case scroll(snapshotID: String, elementIndex: Int, direction: String, pages: Int)
+    /// A chord for the whole system rather than one app.
+    case pressGlobalKey(key: String)
+    case pointToAsk(
+        op: PointToAskOp,
+        snapshotID: String?,
+        elementIndex: Int?,
+        x: Double?,
+        y: Double?,
+        w: Double?,
+        h: Double?,
+        text: String?
+    )
+    case scroll(snapshotID: String, elementIndex: Int?, x: Double? = nil, y: Double? = nil, direction: String, pages: Int)
     case performSecondaryAction(snapshotID: String, elementIndex: Int, action: String)
     case drag(snapshotID: String, fromX: Double, fromY: Double, toX: Double, toY: Double)
     case actions(snapshotID: String, steps: [ComputerUseBatchStep])
@@ -120,11 +147,14 @@ public enum ComputerUseCLI {
       <binary> permissions status                                # report TCC status for required panes
       <binary> list-apps
       <binary> get-app-state --app <name-or-bundle-id> [--window-title <substring>] [--screenshot <true|false>] [--full <true|false>]
-      <binary> click --snapshot-id <id> [--element-index <n> | --x <px> --y <px>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> click --snapshot-id <id> [--element-index <n> | --x <px> --y <px>] [--button <left|right|middle>] [--clicks <1|2|3>] [--modifiers <csv>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> hover --snapshot-id <id> [--element-index <n> | --x <px> --y <px>] [--screenshot <true|false>] [--full <true|false>]
       <binary> type-text --snapshot-id <id> --text <text> [--element-index <n>] [--screenshot <true|false>] [--full <true|false>]
       <binary> set-value --snapshot-id <id> --element-index <n> --value <value> [--screenshot <true|false>] [--full <true|false>]
       <binary> press-key --snapshot-id <id> --key <combo> [--screenshot <true|false>] [--full <true|false>]
-      <binary> scroll --snapshot-id <id> --element-index <n> --direction <up|down|left|right> [--pages <n>] [--screenshot <true|false>] [--full <true|false>]
+      <binary> press-global-key --key <combo>
+      <binary> point-to-ask --op <open|hover|select|select_region|submit|state|cancel> [--snapshot-id <id>] [--element-index <n>] [--x <px> --y <px>] [--w <px> --h <px>] [--text <question>]
+      <binary> scroll --snapshot-id <id> [--element-index <n> | --x <px> --y <px>] --direction <up|down|left|right> [--pages <1..20>] [--screenshot <true|false>] [--full <true|false>]
       <binary> perform-secondary-action --snapshot-id <id> --element-index <n> --action <label> [--screenshot <true|false>] [--full <true|false>]
       <binary> drag --snapshot-id <id> --from-x <px> --from-y <px> --to-x <px> --to-y <px> [--screenshot <true|false>] [--full <true|false>]
       <binary> actions --snapshot-id <id> --steps-json <json-array> [--screenshot <true|false>] [--full <true|false>]
@@ -168,7 +198,7 @@ public enum ComputerUseCLI {
       actions              snapshot_id, steps:[{op, ...}] (1..20 sequential
                            steps settled once at the end — prefer this for
                            multi-step form fills, shortcuts, or click+type!)
-                           Supported ops: click, type_text, set_value,
+                           Supported ops: click, hover, type_text, set_value,
                            press_key, scroll, perform_secondary_action, drag,
                            wait ({op:"wait", ms:200}).
       script               code:string, timeout_ms?:int (default 30000, max
@@ -176,13 +206,21 @@ public enum ComputerUseCLI {
                            conditionals, and multi-step extraction in one turn
                            (globals: cua, log, sleep, help(); cua auto-tracks
                            lastSnapshotId and lastText).
-      click                snapshot_id:string, element_index?:int
-                           OR snapshot_id, x:int, y:int (screenshot coords).
+      click                snapshot_id:string, element_index?:int OR x:int, y:int;
+                           optional button?:"left"|"right"|"middle", clicks?:1..3,
+                           modifiers?:["cmd","shift","opt","ctrl"].
+      hover                snapshot_id:string, element_index?:int OR x:int, y:int
       type-text            snapshot_id, text:string, element_index?:int
       set-value            snapshot_id, element_index:int, value:string
       press-key            snapshot_id, key:string (e.g. "cmd+a")
-      scroll               snapshot_id, element_index:int,
-                           direction:"up"|"down"|"left"|"right", pages?:int
+      press-global-key     key:string — a chord with a modifier for the whole
+                           system, as the keyboard sends it, so another app's
+                           global shortcut fires.
+      point-to-ask         op:"open"|"hover"|"select"|"select_region"|"submit"|"state"|"cancel",
+                           optional snapshot_id/element_index or x/y (and w/h for select_region),
+                           text for submit — drives Comma's real Point to Ask overlay on the physical screen.
+      scroll               snapshot_id, element_index?:int OR x:int, y:int,
+                           direction:"up"|"down"|"left"|"right", pages?:1..20
       perform-secondary-action
                            snapshot_id, element_index:int, action:string
       drag                 snapshot_id, from_x:int, from_y:int, to_x:int,
@@ -241,11 +279,22 @@ public enum ComputerUseCLI {
                 windowTitle: flags["--window-title"]
             )
         case "click":
-            let snapshotID = try requiredString(flags, "--snapshot-id")
-            let elementIndex = try optionalInt(flags, "--element-index")
-            let x = try optionalDouble(flags, "--x")
-            let y = try optionalDouble(flags, "--y")
-            command = .click(snapshotID: snapshotID, elementIndex: elementIndex, x: x, y: y)
+            command = try .click(
+                snapshotID: requiredString(flags, "--snapshot-id"),
+                elementIndex: optionalInt(flags, "--element-index"),
+                x: optionalDouble(flags, "--x"),
+                y: optionalDouble(flags, "--y"),
+                button: parseButton(flags["--button"]),
+                clicks: parseClicks(optionalInt(flags, "--clicks")),
+                modifiers: parseModifiers(flags["--modifiers"])
+            )
+        case "hover":
+            command = try .hover(
+                snapshotID: requiredString(flags, "--snapshot-id"),
+                elementIndex: optionalInt(flags, "--element-index"),
+                x: optionalDouble(flags, "--x"),
+                y: optionalDouble(flags, "--y")
+            )
         case "type-text":
             command = try .typeText(
                 snapshotID: requiredString(flags, "--snapshot-id"),
@@ -267,12 +316,18 @@ public enum ComputerUseCLI {
                 snapshotID: requiredString(flags, "--snapshot-id"),
                 key: requiredString(flags, "--key")
             )
+        case "press-global-key":
+            command = try .pressGlobalKey(key: requiredString(flags, "--key"))
+        case "point-to-ask":
+            command = try parsePointToAsk(flags)
         case "scroll":
             command = try .scroll(
                 snapshotID: requiredString(flags, "--snapshot-id"),
-                elementIndex: requiredInt(flags, "--element-index"),
-                direction: requiredString(flags, "--direction"),
-                pages: optionalInt(flags, "--pages") ?? 1
+                elementIndex: optionalInt(flags, "--element-index"),
+                x: optionalDouble(flags, "--x"),
+                y: optionalDouble(flags, "--y"),
+                direction: parseDirection(requiredString(flags, "--direction")),
+                pages: parsePages(optionalInt(flags, "--pages"))
             )
         case "perform-secondary-action":
             command = try .performSecondaryAction(
@@ -325,10 +380,16 @@ public enum ComputerUseCLI {
         else {
             throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber): missing 'op'")
         }
-        func intVal(_ key: String) -> Int? {
-            if let n = obj[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.intValue }
-            if let s = obj[key] as? String { return Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            return nil
+        /// nil when absent; a present value that is not a whole number fails the step instead of being dropped or truncated.
+        func intVal(_ key: String) throws -> Int? {
+            guard let raw = obj[key], !(raw is NSNull) else { return nil }
+            if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
+               n.doubleValue.isFinite, n.doubleValue.rounded() == n.doubleValue, abs(n.doubleValue) <= Double(Int32.max)
+            {
+                return n.intValue
+            }
+            if let s = raw as? String, let v = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return v }
+            throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (\(rawOp)): '\(key)' must be an integer")
         }
         func doubleVal(_ key: String) -> Double? {
             if let n = obj[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.doubleValue }
@@ -336,7 +397,7 @@ public enum ComputerUseCLI {
             return nil
         }
         func reqInt(_ key: String) throws -> Int {
-            guard let v = intVal(key) else {
+            guard let v = try intVal(key) else {
                 throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (\(rawOp)): '\(key)' must be an integer")
             }
             return v
@@ -353,20 +414,32 @@ public enum ComputerUseCLI {
             }
             return s
         }
-        switch rawOp {
-        case "click":
-            let elementIndex = intVal("element_index")
-            let x = doubleVal("x")
-            let y = doubleVal("y")
-            if elementIndex == nil, (x == nil || y == nil) {
-                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (click): requires 'element_index' or 'x' and 'y'")
+        func reqTarget(_ name: String) throws -> (Int?, Double?, Double?) {
+            let (idx, x, y) = (try intVal("element_index"), doubleVal("x"), doubleVal("y"))
+            if idx == nil, (x == nil || y == nil) {
+                throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (\(name)): requires 'element_index' or 'x' and 'y'")
             }
-            return .click(elementIndex: elementIndex, x: x, y: y)
+            return (idx, x, y)
+        }
+        switch rawOp {
+        case "click", "left_click", "right_click", "middle_click", "double_click", "triple_click":
+            let (idx, x, y) = try reqTarget("click")
+            let defaultBtn: MouseButton = rawOp == "right_click" ? .right : rawOp == "middle_click" ? .middle : .left
+            let defaultClicks = rawOp == "double_click" ? 2 : rawOp == "triple_click" ? 3 : 1
+            return try .click(
+                elementIndex: idx, x: x, y: y,
+                button: obj["button"].map(parseButton) ?? defaultBtn,
+                clicks: parseClicks(intVal("clicks") ?? intVal("count") ?? defaultClicks),
+                modifiers: parseModifiers(obj["modifiers"] ?? obj["modifier"])
+            )
+        case "hover", "mouse_move", "move":
+            let (idx, x, y) = try reqTarget("hover")
+            return .hover(elementIndex: idx, x: x, y: y)
         case "type_text":
             guard let text = obj["text"] as? String, !text.isEmpty else {
                 throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (type_text): 'text' is required")
             }
-            return .typeText(text: text, elementIndex: intVal("element_index"))
+            return try .typeText(text: text, elementIndex: intVal("element_index"))
         case "set_value":
             guard let value = obj["value"] as? String else {
                 throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber) (set_value): 'value' is required")
@@ -380,10 +453,11 @@ public enum ComputerUseCLI {
             }
             return .pressKey(key: key)
         case "scroll":
+            let (idx, x, y) = try reqTarget("scroll")
             return try .scroll(
-                elementIndex: reqInt("element_index"),
-                direction: reqStr("direction"),
-                pages: max(1, intVal("pages") ?? 1)
+                elementIndex: idx, x: x, y: y,
+                direction: parseDirection(obj["direction"]),
+                pages: parsePages(intVal("pages"))
             )
         case "perform_secondary_action":
             return try .performSecondaryAction(
@@ -398,11 +472,124 @@ public enum ComputerUseCLI {
                 toY: reqDouble("to_y")
             )
         case "wait":
-            let ms = max(0, min(5000, intVal("ms") ?? intVal("milliseconds") ?? 200))
+            let ms = try max(0, min(5000, intVal("ms") ?? intVal("milliseconds") ?? 200))
             return .wait(milliseconds: ms)
         default:
             throw ComputerUseCLIError.invalidStepsJSON("step \(stepNumber): unsupported op '\(rawOp)'")
         }
+    }
+
+    private static func parseButton(_ raw: Any?) throws -> MouseButton {
+        guard let raw else { return .left }
+        guard let name = raw as? String,
+              let b = MouseButton(rawValue: name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        else {
+            throw ComputerUseError.invalidArgument("button must be left, right, or middle")
+        }
+        return b
+    }
+
+    public static let maxScrollPages = 20
+    public static let scrollDirections: Set<String> = ["up", "down", "left", "right"]
+
+    private static func parseDirection(_ raw: Any?) throws -> String {
+        guard let name = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              scrollDirections.contains(name)
+        else {
+            throw ComputerUseError.invalidArgument("direction must be up, down, left, or right")
+        }
+        return name
+    }
+
+    private static func parsePages(_ raw: Int?) throws -> Int {
+        let pages = raw ?? 1
+        guard (1 ... maxScrollPages).contains(pages) else {
+            throw ComputerUseError.invalidArgument("pages must be an integer from 1 to \(maxScrollPages)")
+        }
+        return pages
+    }
+
+    private static func parseClicks(_ raw: Int?) throws -> Int {
+        let count = raw ?? 1
+        guard (1 ... 3).contains(count) else { throw ComputerUseError.invalidArgument("clicks must be 1, 2, or 3") }
+        return count
+    }
+
+    private static func parseModifiers(_ raw: Any?) throws -> [String] {
+        guard let raw else { return [] }
+        let items: [String]
+        if let s = raw as? String {
+            items = s.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        } else if let arr = raw as? [String] {
+            items = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        } else {
+            throw ComputerUseError.invalidArgument("modifiers must be a string or array of strings")
+        }
+        _ = try BackgroundMouseDispatcher.parseModifierFlags(items)
+        return items
+    }
+
+    private static func parsePointToAsk(_ flags: [String: String]) throws -> ComputerUseCLICommand {
+        let rawOp = try requiredString(flags, "--op")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        guard let op = PointToAskOp(rawValue: rawOp) else {
+            throw ComputerUseError.invalidArgument(
+                "point_to_ask op must be one of: open, hover, select, select_region, submit, state, cancel"
+            )
+        }
+        let snapshotID = flags["--snapshot-id"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptySnapshotID = (snapshotID?.isEmpty == false) ? snapshotID : nil
+        let elementIndex = try optionalInt(flags, "--element-index")
+        let x = try optionalDouble(flags, "--x")
+        let y = try optionalDouble(flags, "--y")
+        let w = try optionalDouble(flags, "--w")
+        let h = try optionalDouble(flags, "--h")
+        let text = flags["--text"]
+
+        if elementIndex != nil && nonEmptySnapshotID == nil {
+            throw ComputerUseError.invalidArgument("point_to_ask requires --snapshot-id when --element-index is provided")
+        }
+        if (x == nil) != (y == nil) {
+            throw ComputerUseError.invalidArgument("point_to_ask requires both --x and --y")
+        }
+        if let x, !x.isFinite {
+            throw ComputerUseError.invalidArgument("point_to_ask --x must be finite")
+        }
+        if let y, !y.isFinite {
+            throw ComputerUseError.invalidArgument("point_to_ask --y must be finite")
+        }
+
+        switch op {
+        case .open, .state, .cancel:
+            break
+        case .hover:
+            if elementIndex == nil && (x == nil || y == nil) {
+                throw ComputerUseError.invalidArgument("point_to_ask hover requires --element-index (with --snapshot-id) or --x and --y")
+            }
+        case .select:
+            break
+        case .selectRegion:
+            guard let x, let y, let w, let h, x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else {
+                throw ComputerUseError.invalidArgument("point_to_ask select_region requires finite --x, --y and positive --w, --h")
+            }
+        case .submit:
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ComputerUseError.invalidArgument("point_to_ask submit requires non-empty --text")
+            }
+        }
+
+        return .pointToAsk(
+            op: op,
+            snapshotID: nonEmptySnapshotID,
+            elementIndex: elementIndex,
+            x: x,
+            y: y,
+            w: w,
+            h: h,
+            text: text
+        )
     }
 
     private static func parsePermissions(positional: [String]) throws -> ComputerUseCLICommand {

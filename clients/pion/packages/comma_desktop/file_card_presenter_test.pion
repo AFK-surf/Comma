@@ -1,0 +1,240 @@
+// Unit tests for shared `FileCardPresenter` and `ActiveProposalArbiter` explicit file card arbitration
+// (1:1 with Electron's `file-card-presenter.test.ts` and `arbiter-and-governance.test.ts`).
+
+fn sample_presenter_card(card_id : String, file_name~ : String = "report.pdf") -> FileCardShow {
+  FileCardShow::{
+    card_id,
+    file_name,
+    file_extension: "PDF",
+    file_kind: "file",
+    file_path: "/tmp/" + file_name,
+    reason: "Delivered during call",
+    source_label: "Voice call",
+    age_label: "now",
+    thumbnail_png_base64: None,
+    action_mode: FileCardActionMode::CopyOrDrag,
+    primary_action_label: "Copy",
+    target: FileCardTarget::Anchored(SensorRect::{ x: 100.0, y: 100.0, width: 400.0, height: 300.0 }, None, 1),
+    appearance: "system",
+    preview: None,
+    dismiss_label: Some("Dismiss"),
+    auto_dismiss_ms: Some(10_000),
+  }
+}
+
+test "arbiter: explicit file card preempts proactivity card and proposal rows while yielding to other explicit surfaces" {
+  let arb = ActiveProposalArbiter::new()
+  arb.set_proposal_float_visible(true)
+  let (v0, p0) = arb.request_file_card()
+  debug_assert(v0 == ArbiterVerdict::Show && p0, "proactivity file card preempts proposal float")
+  arb.set_proposal_float_visible(true)
+
+  let (v1, hide_fc, preempt_pf) = arb.request_explicit_file_card()
+  debug_assert(v1 == ArbiterVerdict::Show && hide_fc && preempt_pf, "explicit file card preempts both proactivity card and proposals")
+  debug_assert(arb.explicit_file_card_visible(), "explicit file card visible")
+  let (v_pf, _) = arb.request_file_card()
+  debug_assert(v_pf == ArbiterVerdict::Suppressed, "proactivity file card suppressed during explicit file card")
+  debug_assert(arb.request_proposal_float() == ArbiterVerdict::Suppressed, "proposals suppressed during explicit file card")
+
+  let (_, hide_exp, _) = arb.set_explicit("airdrop", true)
+  debug_assert(hide_exp, "airdrop preempts active explicit file card")
+  debug_assert(!arb.explicit_file_card_visible(), "explicit file card flag cleared on airdrop")
+  let (v2, _, _) = arb.request_explicit_file_card()
+  debug_assert(v2 == ArbiterVerdict::Suppressed, "explicit file card suppressed while airdrop active")
+
+  let _ = arb.set_explicit("airdrop", false)
+  let (v3, _, _) = arb.request_explicit_file_card()
+  debug_assert(v3 == ArbiterVerdict::Show, "explicit file card allowed after airdrop ends")
+  arb.explicit_file_card_hidden()
+  debug_assert(!arb.explicit_file_card_visible(), "explicit file card cleared on hidden")
+  let (v4, _) = arb.request_file_card()
+  debug_assert(v4 == ArbiterVerdict::Show, "proactivity file card allowed again")
+}
+
+test "file_card_presenter: fail-closed, lazy startup, cold-start OCR drop, idle quit, preview false, computer_use clear on stop" {
+  let no_worker = FileCardPresenter::new(None, supported=true)
+  debug_assert(!no_worker.present_explicit_file(sample_presenter_card("e0")), "worker=None fails closed")
+  debug_assert(!no_worker.is_host_running(), "host_state not stuck running without worker")
+
+  let (fc_w, fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let presenter = FileCardPresenter::new(Some(fc_w), supported=true)
+  debug_assert(!presenter.present_explicit_file(sample_presenter_card("e0")), "empty prog fails closed")
+  debug_assert(!presenter.is_host_running(), "host_state not stuck running without prog")
+
+  presenter.set_helper_path("/App/ProactiveFileCardHost")
+  debug_assert(!presenter.is_host_running(), "idle presenter does not spawn host")
+  debug_assert(presenter.host_state.current_generation() == 0, "no host generation spawned while idle")
+
+  let host = ProactivityHost::new(None, None, presenter=Some(presenter), supported=true, now_ms=fn() { 10_000L })
+  let mut cfg = default_proactivity_config()
+  cfg = ProactivityConfig::{ ..cfg, proactivity_enabled: true, sensor_enabled: true, session_id: "s-1", workspace_id: "w-1" }
+  host.apply_config(cfg)
+
+  // Cold-start OCR queued before ready -> E1 shown -> proactivity stopped -> ready flushes `show` and NO `ocrImage`!
+  presenter.send_host(MainToFileCardHost::OcrImage("ocr-1", "/tmp/shot.png"))
+  let link1 = match fc_ctx.recv() {
+    Some(FileCardWorkerCmd::Run(_, _, l)) => l
+    _ => panic()
+  }
+  let (vp, _) = presenter.arbiter.request_file_card()
+  debug_assert(vp == ArbiterVerdict::Show, "proactivity card allowed")
+  let proactive_evs : Array[FileCardSlotEvent] = []
+  debug_assert(presenter.present_proactivity_file(sample_presenter_card("pf-1"), on_event=Some(fn(e) { proactive_evs.push(e) })), "proactivity card shown")
+  presenter.send_host(MainToFileCardHost::ShowProposals(ProactiveProposalsShow::{
+    items: [], undo_banner: None, anchor_rect: SensorRect::{ x: 0.0, y: 0.0, width: 200.0, height: 100.0 }, target_window_number: 1, appearance: "system",
+  }))
+
+  let explicit_evs : Array[FileCardSlotEvent] = []
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("exp-1"), on_event=Some(fn(e) { explicit_evs.push(e) })), "explicit card shown")
+  let gen1 = presenter.host_state.current_generation()
+  debug_assert(presenter.active_owner() == Some(FileCardOwner::Explicit), "explicit owns slot")
+  debug_assert(proactive_evs.length() == 1, "proactivity card notified of preemption")
+
+  // Preview suppressed while explicit card visible returns false; proactivity hide refused.
+  debug_assert(!host.preview_file_card("file", None), "preview returns false when explicit card active")
+  debug_assert(!presenter.hide_file(FileCardOwner::Proactivity, "exp-1", immediate=true), "proactivity hide refused on explicit card")
+
+  // Stop proactivity -> drops queued OCR, keeps explicit card alive.
+  host.apply_config(ProactivityConfig::{ ..cfg, proactivity_enabled: false, sensor_enabled: false })
+  debug_assert(presenter.is_host_running(), "host stays alive for explicit card when proactivity stops")
+  presenter.on_stdout_line(gen1, "{\"type\":\"ready\"}")
+  let flushed = link1.take()
+  let mut saw_show = false
+  for line in flushed {
+    if line.contains("\"type\":\"show\"") && line.contains("\"cardId\":\"exp:1\"") { saw_show = true }
+    debug_assert(!line.contains("\"type\":\"ocrImage\""), "queued OCR was dropped on release_proactivity before ready")
+  }
+  debug_assert(saw_show, "ready flushed explicit card show line")
+  debug_assert(presenter.active_card_id() == Some("exp-1"), "exp-1 survives proactivity stop")
+  let (shown_today, _) = host.service.governance.shown_stats(10_000L)
+  debug_assert(shown_today == 0, "explicit card does not charge proactivity daily budget")
+
+  // Closing last explicit card after proactivity stopped immediately quits idle host.
+  presenter.on_stdout_line(gen1, "{\"type\":\"closed\",\"cardId\":\"exp:1\",\"reason\":\"timeout\"}")
+  debug_assert(!presenter.is_host_running(), "idle host quits immediately after last explicit card closes")
+  debug_assert(explicit_evs.length() == 1 && explicit_evs[0] == FileCardSlotEvent::Host(FileCardHostMessage::Closed("exp-1", "timeout")), "exp-1 received single closed callback with external card_id")
+
+  // BB-5: re-enable sensor, set computer_use=true BEFORE stopping sensor -> StopSensor clears computer_use!
+  host.apply_config(cfg)
+  presenter.set_explicit_surface("computer_use", true)
+  debug_assert(!presenter.present_explicit_file(sample_presenter_card("blocked-cu")), "blocked while computer_use=true")
+  host.apply_config(ProactivityConfig::{ ..cfg, sensor_enabled: false })
+  debug_assert(!presenter.arbiter.explicit_active(), "computer_use cleared on sensor stop")
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("after-cu")), "explicit card succeeds after sensor stop cleared computer_use")
+
+  host.dispose()
+  presenter.dispose()
+  debug_assert(!presenter.present_explicit_file(sample_presenter_card("after-dispose")), "disposed presenter rejects show")
+  debug_assert(!presenter.is_host_running(), "disposed presenter never leaves host_state stuck running")
+}
+
+test "file_card_presenter: same-ID stale receipt, crash, owner isolation, single-slot drag refusal, 128-char cardId, re-entrancy" {
+  let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let presenter = FileCardPresenter::new(Some(fc_w), supported=true)
+  presenter.set_helper_path("/App/ProactiveFileCardHost")
+
+  // 1. Same-ID delayed closed/skipped does not clear newer card; crash releases arbiter & notifies owner.
+  let same1 : Array[FileCardSlotEvent] = []
+  let same2 : Array[FileCardSlotEvent] = []
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("same-id"), on_event=Some(fn(e) { same1.push(e) })), "same-id #1 shown")
+  let gen1 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen1, "{\"type\":\"ready\"}")
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("same-id"), on_event=Some(fn(e) { same2.push(e) })), "same-id #2 replaces #1")
+  debug_assert(same1 == [FileCardSlotEvent::Host(FileCardHostMessage::Closed("same-id", "replaced"))], "#1 got replaced")
+  presenter.on_stdout_line(gen1, "{\"type\":\"closed\",\"cardId\":\"exp:1\",\"reason\":\"timeout\"}")
+  presenter.on_stdout_line(gen1, "{\"type\":\"skipped\",\"cardId\":\"exp:1\",\"reason\":\"occluded\"}")
+  debug_assert(presenter.active_card_id() == Some("same-id") && presenter.arbiter.explicit_file_card_visible(), "#2 intact after stale #1 receipts")
+  presenter.on_exited(gen1)
+  debug_assert(presenter.active_card_id().is_none() && !presenter.arbiter.explicit_file_card_visible(), "crash cleared slot and arbiter")
+  debug_assert(same2 == [FileCardSlotEvent::Exited], "#2 notified of crash")
+
+  // 2. 128-char external cardId uses compact wire ID `exp:3` (<128) and restores full 128-char cardId.
+  let mut long_id = ""
+  for _ in 0..<128 { long_id = long_id + "x" }
+  let long_evs : Array[FileCardSlotEvent] = []
+  debug_assert(presenter.present_explicit_file(sample_presenter_card(long_id), on_event=Some(fn(e) { long_evs.push(e) })), "128-char card shown")
+  let gen2 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen2, "{\"type\":\"ready\"}")
+  presenter.on_stdout_line(gen2, "{\"type\":\"shown\",\"cardId\":\"exp:3\"}")
+  presenter.on_stdout_line(gen2, "{\"type\":\"closed\",\"cardId\":\"exp:3\",\"reason\":\"timeout\"}")
+  debug_assert(long_evs == [FileCardSlotEvent::Host(FileCardHostMessage::Shown(long_id)), FileCardSlotEvent::Host(FileCardHostMessage::Closed(long_id, "timeout"))], "128-char cardId restored")
+  debug_assert(!presenter.is_host_running(), "idle host quit after 128-char card closed")
+
+  // 3. Single-slot drag refusal: while A is dragging, B returns false with no hide; after drag ends, C replaces A.
+  let evs_a : Array[FileCardSlotEvent] = []
+  let evs_b : Array[FileCardSlotEvent] = []
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("A"), on_event=Some(fn(e) { evs_a.push(e) })), "A shown")
+  let gen3 = presenter.host_state.current_generation()
+  presenter.on_stdout_line(gen3, "{\"type\":\"ready\"}")
+  presenter.on_stdout_line(gen3, "{\"type\":\"action\",\"cardId\":\"exp:4\",\"action\":\"drag_started\"}")
+  debug_assert(!presenter.present_explicit_file(sample_presenter_card("B"), on_event=Some(fn(e) { evs_b.push(e) })), "B refused while A is dragging")
+  debug_assert(presenter.active_card_id() == Some("A") && evs_b.length() == 0, "A undisturbed and B not cached")
+  presenter.on_stdout_line(gen3, "{\"type\":\"action\",\"cardId\":\"exp:4\",\"action\":\"drag_completed\"}")
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("C")), "C replaces A after drag ends")
+  debug_assert(presenter.active_card_id() == Some("C"), "C active")
+  debug_assert(evs_a.contains(FileCardSlotEvent::Host(FileCardHostMessage::Closed("A", "replaced"))), "A got replaced after drag ended")
+  debug_assert(presenter.hide_explicit_file(card_id=Some("C")), "hide C without reason succeeds")
+
+  // 4. Re-entrant present_explicit_file inside replaced/closed callbacks + default cancelled without reason + dispose guard.
+  let log : Array[String] = []
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("E1"), on_event=Some(fn(e) {
+    if e == FileCardSlotEvent::Host(FileCardHostMessage::Closed("E1", "replaced")) {
+      log.push("E1:replaced")
+      let _ = presenter.present_explicit_file(sample_presenter_card("E3"), on_event=Some(fn(e3) {
+        if e3 == FileCardSlotEvent::Host(FileCardHostMessage::Closed("E3", "cancelled")) { log.push("E3:cancelled") }
+      }))
+    }
+  })), "E1 shown")
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("E2"), on_event=Some(fn(e2) {
+    if e2 == FileCardSlotEvent::Host(FileCardHostMessage::Closed("E2", "replaced")) { log.push("E2:replaced") }
+  })), "E2 replaces E1")
+  debug_assert(presenter.active_card_id() == Some("E3") && log == ["E1:replaced", "E2:replaced"], "re-entrant E3 won slot cleanly")
+  debug_assert(presenter.hide_explicit_file(card_id=Some("E3")), "hide E3 without reason succeeds")
+  debug_assert(log == ["E1:replaced", "E2:replaced", "E3:cancelled"], "default cancelled emitted without reason")
+
+  // 5. Reverse owner isolation: explicit hide must NOT kill a proactivity card.
+  debug_assert(presenter.present_proactivity_file(sample_presenter_card("pf-2")), "pf-2 shown")
+  debug_assert(!presenter.hide_file(FileCardOwner::Explicit, "pf-2", immediate=true), "explicit hide_file refused on proactivity card")
+  debug_assert(!presenter.hide_explicit_file(card_id=Some("pf-2")), "hide_explicit_file refused on proactivity card")
+  debug_assert(presenter.active_card_id() == Some("pf-2"), "pf-2 stays active")
+  let _ = presenter.hide_file(FileCardOwner::Proactivity, "pf-2", immediate=true)
+
+  // 6. Re-entrant present inside dispose() is rejected cleanly.
+  let reentered = signals::ref_new(true)
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("Q1"), on_event=Some(fn(e) {
+    if e == FileCardSlotEvent::Host(FileCardHostMessage::Closed("Q1", "quit")) {
+      reentered.v = presenter.present_explicit_file(sample_presenter_card("Q2"))
+    }
+  })), "Q1 shown")
+  presenter.dispose()
+  debug_assert(!reentered.v && !presenter.is_host_running(), "re-entrant show inside dispose() rejected")
+}
+
+test "nearby_host + file_card_presenter: invite skips explicit surface; file offer holds through receiving until settled (BB-3)" {
+  let (fc_w, _fc_ctx) : (ui::Worker[FileCardWorkerCmd, FileCardWorkerEv], ui::WorkerCtx[FileCardWorkerCmd, FileCardWorkerEv]) = ui::Worker::pair()
+  let presenter = FileCardPresenter::new(Some(fc_w), supported=true)
+  presenter.set_helper_path("/App/ProactiveFileCardHost")
+  let r = rig()
+  r.host.set_on_prompting(fn(active : Bool) { presenter.set_explicit_surface("nearby", active) })
+  r.listening()
+
+  // 1. Connect/pairing invite does NOT activate explicit surface.
+  r.line(NearbyLane::Receive, offer_line("inv-1", files="[]", links="[\"https://app.comma.surf/?invite=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcde\"]"))
+  debug_assert(!presenter.arbiter.explicit_active(), "connect invite does not suppress explicit file card")
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("exp-ok")), "explicit file card allowed during invite")
+  r.wind(25000.0)
+
+  // 2. File transfer offer activates explicit surface (hiding exp-ok) and stays active during receiving.
+  r.line(NearbyLane::Receive, offer_line("file-offer-1"))
+  debug_assert(presenter.arbiter.explicit_active(), "file offer activates nearby explicit surface")
+  debug_assert(presenter.active_card_id().is_none(), "file offer hides active explicit file card")
+  r.host.act("accept", "file-offer-1")
+  debug_assert(presenter.arbiter.explicit_active(), "nearby explicit surface stays active during receiving")
+  debug_assert(!presenter.present_explicit_file(sample_presenter_card("blocked-rx")), "explicit card suppressed during receiving")
+
+  // 3. Transfer fails/settles -> releases nearby explicit surface so explicit file cards work again.
+  r.line(NearbyLane::Receive, "{\"version\":1,\"type\":\"transfer_failed\",\"requestId\":\"file-offer-1\",\"message\":\"cancelled\"}")
+  debug_assert(!presenter.arbiter.explicit_active(), "nearby explicit surface released once transfer settles")
+  debug_assert(presenter.present_explicit_file(sample_presenter_card("exp-after")), "explicit card allowed again after transfer settles")
+  presenter.dispose()
+}

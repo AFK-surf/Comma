@@ -17,6 +17,9 @@
 // - Starts desktop audio ONLY after HTTP 101 upgrade + opening frame succeed, binds each logical call (`call_gen`) to
 //   an isolated `VoiceCallSlot` (preserved across `session.resume`, immediately revoked on hangup/new call), drops
 //   outbound PCM while detached during reconnect, and drains `session.end` + Close(1000) on graceful hangup.
+// - A text-only call (Quick Control Computer's) starts no desktop audio: it sends 20 ms of silence every 15 s once the
+//   session started (Salix ends a call with no audio for 60 s), drops the Router's audio, and answers each
+//   `output.mark` with `output.played` at once.
 
 import "comma_core"
 import "comma_protocol"
@@ -31,6 +34,11 @@ let VOICE_HANDSHAKE_TIMEOUT_MS : Int64 = 15000L
 let VOICE_GRACEFUL_CLOSE_TIMEOUT_MS : Int64 = 1000L
 
 let VOICE_MAX_PCM_QUEUE : Int = 64
+
+// A text-only call's keep-alive: 20 ms of `pcm16_24k` silence, every 15 s.
+let VOICE_KEEP_ALIVE_MS : Int64 = 15000L
+
+let VOICE_SILENCE_BYTES : Int = 960
 
 // --- URL & RFC 6455 Adapters (delegating to the single authoritative `comma_net/src/ws.pion`) ------------------------
 
@@ -297,14 +305,19 @@ fn VoiceOutboundQueue::has_pending(self : VoiceOutboundQueue) -> Bool {
 // or when a new call starts, making cross-call audio/mark leakage impossible.
 struct VoiceCallSlot {
   call_gen : Int
+  // No desktop audio: silence keeps the socket alive, and marks are played at once.
+  text_only : Bool
+  keep_alive : AtomicInt
   revoked : AtomicInt
   audio_started : Mutex[Array[Int]]
   conn : Mutex[Array[(Int, VoiceOutboundQueue)]]
 }
 
-fn VoiceCallSlot::new(call_gen : Int) -> VoiceCallSlot {
+fn VoiceCallSlot::new(call_gen : Int, text_only~ : Bool = false) -> VoiceCallSlot {
   VoiceCallSlot::{
     call_gen,
+    text_only,
+    keep_alive: AtomicInt::new(0),
     revoked: AtomicInt::new(0),
     audio_started: Mutex::new([0]),
     conn: Mutex::new([]),
@@ -587,6 +600,7 @@ fn VoiceSocketManager::open(
   url : String,
   api_key : String,
   first_frame : String,
+  text_only~ : Bool = false,
 ) -> Unit {
   // Determine whether this is a `session.resume` of the active logical call or a brand-new call.
   let slot = match self.active_slot {
@@ -598,7 +612,7 @@ fn VoiceSocketManager::open(
     _ => {
       // Brand-new logical call: revoke and stop any previous call cleanly.
       self.close_call(false)
-      let fresh = VoiceCallSlot::new(call_gen)
+      let fresh = VoiceCallSlot::new(call_gen, text_only~)
       self.active_slot = Some(fresh)
       fresh
     }
@@ -787,7 +801,7 @@ fn dispatch_ws_step(
       Some((opt_code, reason))
     }
     WsParseStep::Frame(WsFrame::Binary(pcm)) => {
-      if slot.revoked.load() == 0 && pcm.length() > 0 && pcm.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && pcm.length() % 2 == 0 {
+      if slot.revoked.load() == 0 && !slot.text_only && pcm.length() > 0 && pcm.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && pcm.length() % 2 == 0 {
         send_voice_audio(slot.call_gen, VoiceAudioCmd::Pcm(slot.call_gen, pcm.to_imm()))
       }
       None
@@ -796,9 +810,16 @@ fn dispatch_ws_step(
       if slot.revoked.load() == 0 {
         match comma_protocol::decode_voice_server_frame(text) {
           Some(comma_protocol::VoiceServerFrame::OutputClear) =>
-            send_voice_audio(slot.call_gen, VoiceAudioCmd::Clear(slot.call_gen))
+            if !slot.text_only {
+              send_voice_audio(slot.call_gen, VoiceAudioCmd::Clear(slot.call_gen))
+            }
+          // Nothing plays a text-only call's audio: its marks are played at once.
           Some(comma_protocol::VoiceServerFrame::OutputMark(name)) =>
-            send_voice_audio(slot.call_gen, VoiceAudioCmd::Mark(slot.call_gen, name))
+            if slot.text_only {
+              let _ = out_q.push_control(VoiceOutMsg::Text(comma_protocol::encode_voice_output_played(name)))
+            } else {
+              send_voice_audio(slot.call_gen, VoiceAudioCmd::Mark(slot.call_gen, name))
+            }
           _ => ()
         }
       }
@@ -816,17 +837,43 @@ fn publish_and_start_audio(
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
 ) -> Bool {
-  let _ = (w, s)
   out_q.mark_established()
   if !slot.attach(conn_id, out_q) {
     // Call was already hung up while handshake was finishing: do NOT start audio.
     return false
   }
   events.send(NetEvent::VoiceCallOpened(conn_id))
-  if slot.try_start_audio() {
+  if slot.text_only {
+    // One keep-alive per call, across reopens; it ends when the call is revoked.
+    if slot.keep_alive.fetch_add(1) == 0 {
+      spawn(s, fn() -> Unit { run_voice_keep_alive(w, slot) })
+    }
+  } else if slot.try_start_audio() {
     send_voice_audio(slot.call_gen, VoiceAudioCmd::Start(VoiceMediaBridge::{ slot }))
   }
   true
+}
+
+fn run_voice_keep_alive(w : World, slot : VoiceCallSlot) -> Unit {
+  let silence = Bytes::new(VOICE_SILENCE_BYTES).to_imm()
+  let mut due = clock_monotonic_us() + VOICE_KEEP_ALIVE_MS * 1000L
+  while slot.revoked.load() == 0 {
+    due = voice_keep_alive_tick(slot, clock_monotonic_us(), due, silence)
+    sleep_ms(w, 100)
+  }
+}
+
+// One look of the keep-alive at `now_us`: once `due_us` passed, silence goes on the call's socket (if attached); the
+// next due time.
+fn voice_keep_alive_tick(slot : VoiceCallSlot, now_us : Int64, due_us : Int64, silence : ImmBytes) -> Int64 {
+  if now_us < due_us || slot.revoked.load() != 0 {
+    return due_us
+  }
+  match slot.current_q() {
+    Some(q) => { let _ = q.push_pcm(silence) }
+    None => ()
+  }
+  due_us + VOICE_KEEP_ALIVE_MS * 1000L
 }
 
 fn run_voice_ws_conn(
@@ -2348,4 +2395,34 @@ test "voice wss tls duplex and full Core+NetHost loopback e2e" {
   q2.request_graceful_close(Some(1000))
   vc_ok(q2.is_aborted())
   vc_ok(intr2.fired())
+}
+
+test "voice text-only call: no Router audio, marks played at once, silence every 15 s" {
+  let intr = comma_tls::Interrupt::new()
+  let q = VoiceOutboundQueue::new(intr)
+  let slot = VoiceCallSlot::new(7, text_only=true)
+  let events : Channel[NetEvent] = Channel::new(8)
+  q.mark_established()
+  debug_assert(slot.attach(1, q), "attached")
+  // The Router's audio is dropped; its mark is acknowledged on the socket at once.
+  let _ = dispatch_ws_step(WsParseStep::Frame(WsFrame::Binary(Bytes::new(960))), 1, slot, q, events)
+  let _ = dispatch_ws_step(WsParseStep::Frame(WsFrame::Text("{\"type\":\"output.mark\",\"name\":\"m1\"}")), 1, slot, q, events)
+  match q.pop_next() {
+    Some(VoiceOutMsg::Text(t)) => debug_assert(t == "{\"type\":\"output.played\",\"name\":\"m1\"}", "played at once")
+    _ => debug_assert(false, "expected output.played")
+  }
+  debug_assert(q.pop_next().is_none(), "no audio queued")
+  // Silence goes only once 15 s passed, then every 15 s; none after the call ends.
+  let silence = Bytes::new(VOICE_SILENCE_BYTES).to_imm()
+  let due = voice_keep_alive_tick(slot, 1000L, 15000000L, silence)
+  debug_assert(due == 15000000L && q.pop_next().is_none(), "not before 15 s")
+  let next = voice_keep_alive_tick(slot, 15000000L, due, silence)
+  debug_assert(next == 30000000L, "next in 15 s")
+  match q.pop_next() {
+    Some(VoiceOutMsg::Binary(b)) => debug_assert(b.length() == 960, "20 ms of silence")
+    _ => debug_assert(false, "expected silence")
+  }
+  slot.revoke()
+  let _ = voice_keep_alive_tick(slot, 30000000L, next, silence)
+  debug_assert(q.pop_next().is_none(), "none after the call ended")
 }

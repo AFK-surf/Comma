@@ -15,8 +15,8 @@ enum LiveReq {
   // (feed key, request id)
   RequestAction(String, String)
   AutoLocation(String)
-  // (widget key, attempt)
-  DynamicUi(String, Int)
+  // (widget key, read, attempt)
+  DynamicUi(String, Int, Int)
   // (load epoch, cursor)
   DriveTree(Int, String)
   // (load epoch, page)
@@ -119,7 +119,7 @@ enum LiveReq {
   // (workspace, owner/name, the read's number)
   CodingBranches(String, String, Int)
   // (workspace, stations | devices)
-  TaskMachines(String, String)
+  TaskMachines(String, Int)
   // Quick Chat (`quick_chat.pion`)
   QuickChatEnsureHome(String, String, String, String)
   QuickChatSend(String, String, String, String, String, Int)
@@ -134,7 +134,8 @@ enum LiveTimer {
   // (feed key, incarnation)
   RequestsReconnect(String, Int)
   LocationReconnect
-  DynamicUiRetry(String)
+  // (lease generation, widget key, read)
+  DynamicUiRetry(Int, String, Int)
   PluginsRetry(String)
   // (Routines' epoch)
   RecPoll(Int)
@@ -202,6 +203,9 @@ struct UiEntry {
   message : String
   index : Int
   mut status : DynamicUiStatus
+  // The read under way (dynamic-ui.ts `#inFlight`), numbered once in the run (`fresh_id`): an answer or retry of any
+  // read before it, of this account or another, is let go.
+  mut read : Int
 }
 
 pub enum DriveSource {
@@ -397,11 +401,15 @@ struct LiveState {
   qc_sends : Map[String, QuickChatSendStatus]
   qc_send_files : Map[String, Array[QuickChatSendFile]]
   qc_point_bindings : Map[String, PointAskBinding]
+  // The message each Quick Chat send became, by its request, oldest first: kept past the send's status (the Notch
+  // binds a row to the Task of that message, `quick-chat.ts` #followTasks), at most 64.
+  qc_message_ids : Array[(String, String)]
   qc_tickets : Map[String, QuickChatTicketStatus]
   mut ver_qc : Int
   // The Router's messages to notify of, each read's together (`ChatAppended`), oldest first, until taken
   // (`Core::take_chat_notices`; the newest 50 reads' should nobody take them, index.ts `RING`).
   mut chat_notices : Array[Array[ChatNotice]]
+  mut call_file_deliveries : Array[CallFileDelivery]
   // The local files each committed user message carried, every one kept until taken (`Core::take_committed_local_files`,
   // each sync), and the refs already noted, the newest 1000 (conversationChannel.ts `committedLocalFileRefs`,
   // `PRESENTATION_INDEX_LIMIT`), so a read again tells none twice.
@@ -565,9 +573,11 @@ fn new_live_state() -> LiveState {
     qc_sends: Map::new(),
     qc_send_files: Map::new(),
     qc_point_bindings: Map::new(),
+    qc_message_ids: [],
     qc_tickets: Map::new(),
     ver_qc: 0,
     chat_notices: [],
+    call_file_deliveries: [],
     committed_local_files: [],
     committed_local_refs: Map::new(),
     committed_local_order: [],
@@ -659,8 +669,10 @@ fn Core::forget_live(self : Core) -> Unit {
   l.qc_sends.clear()
   l.qc_send_files.clear()
   l.qc_point_bindings.clear()
+  l.qc_message_ids.clear()
   l.qc_tickets.clear()
   l.chat_notices = []
+  l.call_file_deliveries = []
   l.bump_all()
   self.forget_mini_apps()
   self.forget_extra()
@@ -795,6 +807,8 @@ fn Core::reopen_live(self : Core) -> Unit {
   self.reopen_upcoming_meetings()
   self.reopen_connectors()
   self.reopen_worker_steps()
+  self.reopen_compute()
+  self.reopen_dynamic_uis()
 }
 
 fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
@@ -929,8 +943,10 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::PanelDismissMany(entries) => self.panel_dismissed(entries.to_array())
     CoreCmd::UpdateRuntime(key, ws, target, runtime, lang) => self.update_runtime(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, target, runtime, lang)
     CoreCmd::OpenScreenView(key, ws, device, screen, headers) => self.open_screen_view(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, headers.to_array())
+    CoreCmd::OpenScreenDebug(key, ws, device, screen, action, query) => self.open_screen_debug(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, action, query.to_array())
     CoreCmd::DuplexWrite(key, bytes) => self.duplex_write(key, bytes.to_bytes())
     CoreCmd::DuplexCloseWrite(key) => self.duplex_close_write(key)
+    CoreCmd::DuplexAckRead(key, n) => self.duplex_ack_read(key, n)
     CoreCmd::DuplexClose(key) => self.duplex_close(key)
     CoreCmd::KeepSandboxScreen(key, task) => self.keep_sandbox_screen(key, task)
     CoreCmd::ReadRuntimeUpdate(key, ws, station, runtime, lang) => self.read_runtime_update(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, station, runtime, lang)
@@ -951,10 +967,10 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
 
 fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
   match t {
-    LiveTimer::HomeRetry(gen, ws) => if gen == self.lease_gen() && ws == self.live.home.workspace { self.resolve_home() }
+    LiveTimer::HomeRetry(gen, ws) => if gen == self.lease_gen() && ws == self.live.home.workspace && (self.live.home.open || self.voice_call.home_keepalive || self.home_queued_count() > 0) { self.resolve_home() }
     LiveTimer::RequestsReconnect(key, inc) => self.on_feed_reconnect(key, inc)
     LiveTimer::LocationReconnect => self.live.locations.timer = None
-    LiveTimer::DynamicUiRetry(key) => self.request_dynamic_ui(key, 1)
+    LiveTimer::DynamicUiRetry(gen, key, read) => if gen == self.lease_gen() { self.retry_dynamic_ui(key, read) }
     LiveTimer::PluginsRetry(ws) =>
     if ws == self.live.plugins.workspace && self.live.plugins.open && !self.live.plugins.loaded {
       self.request_catalog()
@@ -988,7 +1004,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
         _ => ()
       }
     }, fn(_e : comma_protocol::ApiError) { () })
-    LiveReq::DynamicUi(key, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, attempt, Err(e)) })
+    LiveReq::DynamicUi(key, read, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, read, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, read, attempt, Err(e)) })
     LiveReq::DriveTree(epoch, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, cursor, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, cursor, Err(e.code)) })
     LiveReq::TaskFiles(epoch, page) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_files(epoch, page, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_task_files(epoch, page, Err(e.code)) })
     LiveReq::DriveRead(id, seq) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, seq, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, seq, Err(e.code)) })
@@ -1063,7 +1079,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::TaskRequest(key) => self.on_task_request(gen, key, r, timed_out)
     LiveReq::CodingRepos(ws, page, epoch) => self.on_coding_repos(gen, ws, page, epoch, r, timed_out)
     LiveReq::CodingBranches(ws, key, epoch) => self.on_coding_branches(gen, ws, key, epoch, r, timed_out)
-    LiveReq::TaskMachines(ws, which) => self.on_task_machines(gen, ws, which, r, timed_out)
+    LiveReq::TaskMachines(ws, epoch) => self.on_task_machines(gen, ws, epoch, r, timed_out)
     LiveReq::WorkspaceKeepaliveRead(ws, ka_gen) => self.on_workspace_keepalive_read(gen, ws, ka_gen, r, timed_out)
     LiveReq::WorkspaceKeepaliveRelease(ws) => self.on_workspace_keepalive_release(gen, ws, r, timed_out)
     LiveReq::QuickChatEnsureHome(crid, ws_id, group_id, text) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_quick_chat_ensure_home(crid, ws_id, group_id, text, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_quick_chat_ensure_home(crid, ws_id, group_id, text, Err(e)) })

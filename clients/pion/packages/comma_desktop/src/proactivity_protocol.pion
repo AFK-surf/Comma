@@ -918,9 +918,15 @@ pub fn FileCardActionMode::to_wire(self : FileCardActionMode) -> String {
 
 ///|
 #derive(Eq)
-pub struct FileCardPlacement {
-  pub kind : String
-  pub avoid_rect : Option[SensorRect]
+pub enum FileCardPlacement {
+  Inside(Option[SensorRect])
+}
+
+///|
+#derive(Eq)
+pub enum FileCardTarget {
+  Anchored(SensorRect, Option[FileCardPlacement], Int)
+  WindowCorner
 }
 
 ///|
@@ -937,9 +943,7 @@ pub struct FileCardShow {
   pub thumbnail_png_base64 : Option[String]
   pub action_mode : FileCardActionMode
   pub primary_action_label : String
-  pub anchor_rect : SensorRect
-  pub placement : Option[FileCardPlacement]
-  pub target_window_number : Int
+  pub target : FileCardTarget
   pub appearance : String
   pub preview : Option[Bool]
   pub dismiss_label : Option[String]
@@ -1026,6 +1030,7 @@ pub enum MainToFileCardHost {
   HideProposals(Bool)
   RepositionProposals(SensorRect, Int)
   UpdateMode(String, String, String)
+  UpdateThumbnail(String, String)
   Reposition(String, SensorRect, Option[FileCardPlacement])
   Hide(String, Bool)
   OcrImage(String, String)
@@ -1033,13 +1038,15 @@ pub enum MainToFileCardHost {
 }
 
 fn encode_placement(p : FileCardPlacement) -> json::Json {
-  comma_protocol::jobj([
-    ("kind", comma_protocol::jstr(p.kind)),
-    ("avoidRect", match p.avoid_rect {
-      Some(r) => encode_sensor_rect(r)
-      None => json::Json::Null
-    }),
-  ])
+  match p {
+    FileCardPlacement::Inside(avoid_rect) => comma_protocol::jobj([
+      ("kind", comma_protocol::jstr("inside")),
+      ("avoidRect", match avoid_rect {
+        Some(r) => encode_sensor_rect(r)
+        None => json::Json::Null
+      }),
+    ])
+  }
 }
 
 ///|
@@ -1064,13 +1071,20 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
         }),
         ("actionMode", comma_protocol::jstr(c.action_mode.to_wire())),
         ("primaryActionLabel", comma_protocol::jstr(c.primary_action_label)),
-        ("anchorRect", encode_sensor_rect(c.anchor_rect)),
       ]
-      match c.placement {
-        Some(p) => pairs.push(("placement", encode_placement(p)))
-        None => ()
+      match c.target {
+        FileCardTarget::Anchored(rect, placement, win_no) => {
+          pairs.push(("anchorRect", encode_sensor_rect(rect)))
+          match placement {
+            Some(p) => pairs.push(("placement", encode_placement(p)))
+            None => ()
+          }
+          pairs.push(("targetWindowNumber", json::Json::Int(win_no.to_int64())))
+        }
+        FileCardTarget::WindowCorner => {
+          pairs.push(("placement", comma_protocol::jstr("windowCorner")))
+        }
       }
-      pairs.push(("targetWindowNumber", json::Json::Int(c.target_window_number.to_int64())))
       pairs.push(("appearance", comma_protocol::jstr(c.appearance)))
       match c.preview {
         Some(b) => pairs.push(("preview", json::Json::Bool(b)))
@@ -1161,6 +1175,11 @@ pub fn encode_main_to_file_card_host(cmd : MainToFileCardHost) -> String {
       ("primaryActionLabel", comma_protocol::jstr(primary_label)),
       ("notice", comma_protocol::jstr(notice)),
     ])
+    MainToFileCardHost::UpdateThumbnail(card_id, png) => comma_protocol::jobj([
+      ("type", comma_protocol::jstr("updateThumbnail")),
+      ("cardId", comma_protocol::jstr(card_id)),
+      ("thumbnailPngBase64", comma_protocol::jstr(png)),
+    ])
     MainToFileCardHost::Reposition(card_id, rect, placement) => {
       let pairs : Array[(String, json::Json)] = [
         ("type", comma_protocol::jstr("reposition")),
@@ -1201,6 +1220,8 @@ pub enum FileCardAction {
   Attach
   Copy
   DragStarted
+  DragCompleted
+  DragCancelled
   Dismiss
 }
 
@@ -1286,6 +1307,8 @@ pub fn parse_file_card_host_line(line : String) -> Option[FileCardHostMessage] {
         Some("attach") => FileCardAction::Attach
         Some("copy") => FileCardAction::Copy
         Some("drag_started") => FileCardAction::DragStarted
+        Some("drag_completed") => FileCardAction::DragCompleted
+        Some("drag_cancelled") => FileCardAction::DragCancelled
         Some("dismiss") => FileCardAction::Dismiss
         _ => return None
       }

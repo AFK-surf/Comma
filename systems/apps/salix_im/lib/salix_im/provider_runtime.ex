@@ -132,31 +132,86 @@ defmodule SalixIM.ProviderRuntime do
   def init(opts) do
     interval_ms = Keyword.get(opts, :interval_ms, @default_interval_ms)
     providers = Keyword.get(opts, :providers, ["telegram", "wechat"])
+    indexed? = Keyword.get(opts, :indexed?, false)
     schedule_poll(interval_ms)
-    {:ok, %{interval_ms: interval_ms, providers: providers}}
+
+    {:ok,
+     %{
+       interval_ms: interval_ms,
+       providers: providers,
+       indexed?: indexed?,
+       failed_index_keys: nil
+     }}
   end
 
   @impl true
   def handle_info(:poll, state) do
-    poll_pass(state.providers)
+    {state, index_error} = index(state)
+    poll_pass(state.providers, index_error)
     schedule_poll(state.interval_ms)
     {:noreply, state}
+  end
+
+  defp index(%{indexed?: true} = state), do: {state, nil}
+
+  defp index(%{failed_index_keys: [_ | _] = failed_keys} = state) do
+    case ProviderConnects.retry_index_polled_connects(failed_keys) do
+      :ok ->
+        {state |> Map.put(:indexed?, true) |> Map.put(:failed_index_keys, nil), nil}
+
+      {:partial, remaining_keys, {:error, reason}} ->
+        Logger.warning("polled connects retry incomplete: #{inspect(reason)}")
+
+        {state |> Map.put(:indexed?, false) |> Map.put(:failed_index_keys, remaining_keys),
+         reason}
+    end
+  catch
+    kind, reason ->
+      Logger.warning(
+        "polled connects retry crashed: " <> Exception.format(kind, reason, __STACKTRACE__)
+      )
+
+      {Map.put(state, :indexed?, false), {:index_crashed, kind, reason}}
+  end
+
+  defp index(state) do
+    case ProviderConnects.index_polled_connects_pass() do
+      :ok ->
+        {state |> Map.put(:indexed?, true) |> Map.put(:failed_index_keys, nil), nil}
+
+      {:partial, failed_keys, {:error, reason}} ->
+        Logger.warning("polled connects partially indexed: #{inspect(reason)}")
+        {state |> Map.put(:indexed?, false) |> Map.put(:failed_index_keys, failed_keys), reason}
+
+      {:error, reason} ->
+        Logger.warning("polled connects not indexed: #{inspect(reason)}")
+        {state |> Map.put(:indexed?, false) |> Map.put(:failed_index_keys, nil), reason}
+    end
+  catch
+    kind, reason ->
+      Logger.warning(
+        "polled connects indexing crashed: " <> Exception.format(kind, reason, __STACKTRACE__)
+      )
+
+      {state |> Map.put_new(:indexed?, false) |> Map.put_new(:failed_index_keys, nil),
+       {:index_crashed, kind, reason}}
   end
 
   # One observable pass. Returns :ok for every outcome — the caller must
   # always reschedule (see the moduledoc: a raising pass becomes a restart
   # loop that stops polling entirely).
-  defp poll_pass(providers) do
+  defp poll_pass(providers, index_error) do
     # `started` must be a parameter of the function that owns the catch —
     # an implicit-try body's bindings are not visible inside its own catch.
-    do_poll_pass(providers, SystemsClock.monotonic_time())
+    do_poll_pass(providers, index_error, SystemsClock.monotonic_time())
   end
 
-  defp do_poll_pass(providers, started) do
+  defp do_poll_pass(providers, index_error, started) do
     case poll_once(providers) do
       {:ok, results} ->
         log_connect_failures(results)
-        emit_poll(started, "ok")
+        outcome = if is_nil(index_error), do: "ok", else: poll_outcome(index_error)
+        emit_poll(started, outcome)
 
       {:error, reason} ->
         Logger.warning("provider poll pass failed: #{inspect(reason)}")
@@ -186,6 +241,7 @@ defmodule SalixIM.ProviderRuntime do
   # neither should tell an operator to shrink the corpus.
   defp poll_outcome(:connect_scan_limit_exceeded), do: "scan_error"
   defp poll_outcome({:connect_scan_failed, _}), do: "error"
+  defp poll_outcome({:index_crashed, _, _}), do: "error"
   defp poll_outcome(_reason), do: "unavailable"
 
   # One line per failed connect, naming it and the reason: a count alone

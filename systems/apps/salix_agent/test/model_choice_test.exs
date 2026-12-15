@@ -11,6 +11,20 @@ defmodule SalixAgent.ModelChoiceTest do
     %{tenant: SalixAgent.TestSupport.new_tenant_id()}
   end
 
+  test "a bare OpenAI GPT-6 record defaults to Responses unless it chose a protocol" do
+    for model <- ["gpt-6.1-terra", "gpt-6-sol"] do
+      record = %{"provider" => "openai", "model" => model, "provider_config" => %{}}
+      assert {:ok, %{"protocol" => "responses"}} = ModelChoice.llm_config(record)
+
+      chosen = put_in(record["provider_config"], %{"protocol" => "chat_completions"})
+      assert {:ok, %{"protocol" => "chat_completions"}} = ModelChoice.llm_config(chosen)
+    end
+
+    record = %{"provider" => "openai", "model" => "gpt-60", "provider_config" => %{}}
+    assert {:ok, config} = ModelChoice.llm_config(record)
+    refute Map.has_key?(config, "protocol")
+  end
+
   test "a catalog model with one of its efforts is stored without unset fields", %{tenant: tenant} do
     subscription(tenant, "codex")
 

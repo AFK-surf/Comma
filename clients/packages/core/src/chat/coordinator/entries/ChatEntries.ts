@@ -48,6 +48,7 @@ export class ChatEntries {
       | "getClientDeviceId"
       | "locale"
       | "onCanonicalMessagesAppended"
+      | "onInitialCanonicalSnapshot"
       | "onLocalFilesCommitted"
       | "onStateChanged"
       | "store"
@@ -57,6 +58,7 @@ export class ChatEntries {
     const {
       getClientDeviceId,
       onCanonicalMessagesAppended,
+      onInitialCanonicalSnapshot,
       onLocalFilesCommitted,
       onStateChanged,
       transcodeAttachment,
@@ -70,6 +72,7 @@ export class ChatEntries {
         return options.locale ?? baseLocale;
       },
       onCanonicalMessagesAppended,
+      onInitialCanonicalSnapshot,
       onLocalFilesCommitted,
       transcodeAttachment,
       store: options.store,

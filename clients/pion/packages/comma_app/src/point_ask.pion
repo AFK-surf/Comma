@@ -210,10 +210,13 @@ fn point_drag_rect(sx : Double, sy : Double, ex : Double, ey : Double) -> (Doubl
 
 pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAskUiState],
   on_hover : () -> Unit, on_pick : () -> Unit, on_cancel : () -> Unit,
-  on_select_region~ : ((Double, Double, Double, Double)) -> Unit = fn(_) { () }) -> Unit {
+  on_select_region~ : ((Double, Double, Double, Double)) -> Unit = fn(_) { () },
+  ended~ : signals::Signal[Int] = signals::signal(0)) -> Unit {
   let drag_box : signals::Signal[Option[(Double, Double, Double, Double)]] = signals::signal(None)
   let drag_start : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
   let drag_active : signals::Ref[Bool] = signals::ref_new(false)
+  // (a window kept for the next selection: no drag of the last one carried into it)
+  root.reacts(fn() { ended.get() }, fn(_) { drag_start.v = None; drag_active.v = false; drag_box.set(None) }, at_start=false)
   let active_drag = fn() -> Option[(Double, Double, Double, Double)] {
     let s = state.get()
     if s.input_top.is_some() {
@@ -725,7 +728,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   on_interactive~ : (Bool) -> Unit = fn(_) { () },
   on_voice_guard~ : () -> Bool = fn() { true },
   on_fill_back~ : (String) -> Unit = fn(_) { () },
-  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set(text) }) -> Unit {
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set(text) },
+  ended~ : signals::Signal[Int] = signals::signal(0)) -> Unit {
   let (side,top,bottom) = point_shadow_insets
   let pad = comma_tokens::space_xl; let gap = comma_tokens::space_lg
   let field = ui::Field::new()
@@ -798,6 +802,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     }
     None => ()
   }
+  // (a panel kept for the next selection: none of the last one's words, dictation or error carried into it)
+  root.reacts(fn() { ended.get() }, fn(_) { cancel_voice(); field.set(""); voice_error.set("") }, at_start=false)
   let submit_wrapped = fn(text : String) -> Unit {
     cancel_voice()
     voice_error.set("")
@@ -1023,7 +1029,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
                     1.0 + 0.0125 * (1.0 - (breath.phase() * 6.283185307179586).cos())
                   }))
                   let _ = comma_ui::product_mark_node(b, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary })
-                  slot_words(b, thinking_label, thinking_label, true, scroll, breath)
+                  slot_words(b, thinking_label, thinking_label, true, scroll, [breath])
                 })
                 match morph {
                   Some(m) => point_morph_look(row, m.thinking, 8.0, 0.0, from_scale=0.97, about=view::Pivot::At(0.0, 1.0))

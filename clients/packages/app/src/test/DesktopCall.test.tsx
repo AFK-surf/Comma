@@ -1,4 +1,5 @@
 import type { VoiceCallValue, VoiceValue, WorkspacesValue } from "@comma/core/contract";
+import { getNativeBridge } from "@comma/native-bridge";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { uiClock } from "@comma/ui/clock";
@@ -41,12 +42,17 @@ const workspace = "wsp_call";
 const idleCall: VoiceCallValue = {
   available: true,
   phase: "idle",
+  generation: null,
+  callId: null,
+  textOnly: false,
   workspace: null,
   muted: false,
   connectedAt: null,
   agentName: null,
   routerCall: null,
   callState: null,
+  callMode: "voice",
+  callDeviceId: null,
   transcripts: [],
   delegations: [],
 };
@@ -172,7 +178,7 @@ it("calls the Router, shows the card while it rings and talks, and leaves nothin
   );
 
   await t.user.click(screen.getByRole("button", { name: "Hang up" }));
-  expect(t.called("voiceCall.end")).toEqual([{}]);
+  expect(t.called("voiceCall.end")).toEqual([{ textOnly: false }]);
   await waitFor(() => expect(screen.queryByTestId("voice-call-card")).toBeNull());
   expect(screen.getByRole("button", { name: "Call" })).toBeInTheDocument();
 });
@@ -268,6 +274,7 @@ it("expands to captions and work, opens the work's Task without hanging up, and 
           summary: "Reading the auth logs",
           taskId: "tsk_1",
           taskTitle: "Fix the login timeout",
+          clientRequestId: null,
         },
       ],
     },
@@ -568,7 +575,7 @@ it("shows the call's surface without the rail's item, with mute and hang up", as
   });
   expect(await screen.findByTestId("voice-call-card")).toHaveAccessibleName("Bocchi");
   await t.user.click(screen.getByRole("button", { name: "Hang up" }));
-  expect(t.called("voiceCall.end")).toEqual([{}]);
+  expect(t.called("voiceCall.end")).toEqual([{ textOnly: false }]);
 });
 
 it("brings the call's surface forward, expanded, from the rail's item while a call is up", async () => {
@@ -731,4 +738,66 @@ it("shows a billing toast once for lastEnd, dismisses it in core, and does not r
   expect(screen.queryByText(/Unable to start voice call:/i)).toBeNull();
   toast.dismissAll();
   second.unmount();
+});
+
+it("isolates textOnly QCC calls from sidebar phone UI and DesktopCall card, and stops CallAudio on preemption", async () => {
+  const startSpy = vi.spyOn(CallAudio.prototype, "start").mockResolvedValue(undefined);
+  const stopSpy = vi.spyOn(CallAudio.prototype, "stop").mockImplementation(() => {});
+  try {
+    // 1. textOnly QCC call is active: sidebar stays in start state, no floating call card rendered.
+    const t = open({
+      call: {
+        phase: "connected",
+        generation: 1,
+        workspace,
+        textOnly: true,
+        muted: true,
+        connectedAt: uiClock.now(),
+        agentName: "Bocchi",
+      },
+    });
+    expect(screen.queryByTestId("voice-call-card")).toBeNull();
+    const startBtn = await screen.findByRole("button", { name: "Call" });
+    expect(startBtn).not.toHaveClass("comma-sidebar-call-active");
+
+    // Clicking sidebar phone button during textOnly QCC call directly invokes voiceCall.start.
+    await t.user.click(startBtn);
+    expect(t.called("voiceCall.start")).toEqual([{ workspace }]);
+
+    // 2. Active voice call with CallAudio started -> preempted by textOnly QCC call -> CallAudio stops immediately.
+    t.answer({
+      phase: "connected",
+      generation: 2,
+      workspace,
+      textOnly: false,
+      muted: false,
+      connectedAt: uiClock.now(),
+      agentName: "Bocchi",
+    });
+    expect(await screen.findByTestId("voice-call-card")).toBeInTheDocument();
+    const onAudio = (
+      getNativeBridge().voiceCall.onAudio as unknown as {
+        mock: { calls: [[(ev: { kind: string }) => void]] };
+      }
+    ).mock.calls[0]?.[0];
+    expect(onAudio).toBeTypeOf("function");
+    act(() => onAudio!({ kind: "start" }));
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    stopSpy.mockClear();
+
+    t.answer({
+      phase: "calling",
+      generation: 3,
+      workspace,
+      textOnly: true,
+      muted: true,
+      connectedAt: null,
+    });
+    await waitFor(() => expect(screen.queryByTestId("voice-call-card")).toBeNull());
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole("button", { name: "Call" })).toBeInTheDocument();
+  } finally {
+    startSpy.mockRestore();
+    stopSpy.mockRestore();
+  }
 });

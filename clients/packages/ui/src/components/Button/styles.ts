@@ -49,17 +49,17 @@ export const hierarchyClasses: Record<ButtonHierarchy, string> = {
 };
 
 export const sizeClasses: Record<ButtonSize, string> = {
-  xs: "h-4xl px-md text-sm rounded-md [--button-press-scale:0.97]",
-  sm: "h-9 px-3 text-sm rounded-md [--button-press-scale:0.97]",
-  md: "h-10 px-[14px] py-2.5 text-sm rounded-md [--button-press-scale:0.98]",
-  lg: "h-11 px-4 text-md rounded-md [--button-press-scale:0.98]",
+  xs: "h-4xl px-md text-sm rounded-md",
+  sm: "h-9 px-3 text-sm rounded-md",
+  md: "h-10 px-[14px] py-2.5 text-sm rounded-md",
+  lg: "h-11 px-4 text-md rounded-md",
 };
 
 export const iconOnlySizeClasses: Record<ButtonSize, string> = {
-  xs: "h-4xl w-4xl p-sm rounded-sm [--button-press-scale:0.94]",
-  sm: "h-9 w-9 p-2 rounded-sm [--button-press-scale:0.94]",
-  md: "h-10 w-10 p-2.5 rounded-sm [--button-press-scale:0.95]",
-  lg: "h-11 w-11 p-3 rounded-sm [--button-press-scale:0.95]",
+  xs: "h-4xl w-4xl p-sm rounded-sm",
+  sm: "h-9 w-9 p-2 rounded-sm",
+  md: "h-10 w-10 p-2.5 rounded-sm",
+  lg: "h-11 w-11 p-3 rounded-sm",
 };
 
 export const linkSizeClasses: Record<ButtonSize, string> = {

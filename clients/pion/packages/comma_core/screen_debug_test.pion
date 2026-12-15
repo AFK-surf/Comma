@@ -1,0 +1,119 @@
+// A device's debug actions over the mesh (screen_debug.pion, `screen-debug.ts`): only a device of the computer, only
+// an action a station takes with only what it takes and the instance first; the device's station read, no list asked,
+// the action's body sent as soon as its stream is (the station reads all of it before it answers) and never sent
+// again; and a device's view asking for the instance its station listed.
+
+import "json"
+
+test "screen debug: a device's path with its instance first; no path for another screen, action, or query" {
+  debug_assert(screen_debug_path("simulator:A1", "restart", [("instance", "i 1")]) == Ok("/screens/simulator%3AA1/debug/restart?instance=i%201"), "restart")
+  debug_assert(screen_debug_path("android:emu-5554", "appearance", [("instance", "x"), ("value", "dark")]) == Ok("/screens/android%3Aemu-5554/debug/appearance?instance=x&value=dark"), "its value after the instance")
+  debug_assert(screen_debug_path("simulator:A1", "record", [("instance", "x"), ("panel", "cover")]) is Ok(_) && screen_debug_path("simulator:A1", "record", [("instance", "x")]) is Ok(_), "a panel, or none")
+  debug_assert(screen_debug_path("simulator:A1", "install", [("instance", "x"), ("name", "a.ipa")]) is Ok(_), "install with its name")
+  debug_assert(screen_debug_path("display", "restart", [("instance", "x")]) == Err("screen is required") && screen_debug_path("simulator:a/b", "restart", [("instance", "x")]) is Err(_), "no device")
+  debug_assert(screen_debug_path("simulator:A1", "shutdown", [("instance", "x")]) == Err("action is required"), "no such action")
+  debug_assert(screen_debug_path("simulator:A1", "restart", []) == Err("instance is required") && screen_debug_path("simulator:A1", "restart", [("instance", "")]) is Err(_), "no instance")
+  debug_assert(screen_debug_path("simulator:A1", "restart", [("value", "dark"), ("instance", "x")]) is Err(_), "the instance first")
+  debug_assert(screen_debug_path("simulator:A1", "appearance", [("instance", "x"), ("value", "blue")]) is Err(_) && screen_debug_path("simulator:A1", "appearance", [("instance", "x")]) is Err(_), "light or dark, said")
+  debug_assert(screen_debug_path("simulator:A1", "record", [("instance", "x"), ("panel", "side")]) is Err(_), "no such panel")
+  debug_assert(screen_debug_path("simulator:A1", "install", [("instance", "x"), ("name", "")]) is Err(_) && screen_debug_path("simulator:A1", "install", [("instance", "x")]) is Err(_), "a name to install")
+  debug_assert(screen_debug_path("simulator:A1", "restart", [("instance", "x"), ("instance", "y")]) is Err(_) && screen_debug_path("simulator:A1", "appearance", [("instance", "x"), ("value", "dark"), ("value", "light")]) is Err(_), "nothing more, nothing twice")
+}
+
+test "screen debug: the device's station read, the action's body sent before its head, then its answer; bad asks fail first" {
+  let h = signed_in_host()
+  // (the mesh linked once, by a view's list)
+  let _ = dx_asked(h, "v")
+  let streams = h.mesh_duplexes.length()
+  h.cmd(CoreCmd::OpenScreenDebug("d1", "", "dev_1", "simulator:A1", "install", [("instance", "i-1"), ("name", "a.ipa")].to_imm()))
+  debug_assert(dx_view(h, "d1").phase == DuplexPhase::Resolving, "the device's station read first")
+  dx_write(h, "d1", "body1")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  debug_assert(h.mesh_duplexes.length() == streams + 1, "no list asked: the action itself")
+  let (id, req) = h.mesh_duplexes[streams]
+  debug_assert(req.method == "POST" && req.path == "/screens/simulator%3AA1/debug/install?instance=i-1&name=a.ipa" && req.station == "mac-1", "its path: \{req.path}")
+  debug_assert(dx_writes(h).contains(id.to_string() + ":body1;"), "what waited goes as the stream is sent, no head yet")
+  dx_write(h, "d1", "body2")
+  h.cmd(CoreCmd::DuplexCloseWrite("d1"))
+  debug_assert(dx_writes(h).contains(id.to_string() + ":body2;") && h.mesh_write_closes == [id], "the rest at once, then its end: all before any head")
+  // (the station answers once it read the whole body)
+  h.mesh_head(id, 200, [])
+  debug_assert(h.mesh_write_closes == [id], "its end not sent twice")
+  h.mesh_chunk(id, "{\"app\":\"x\"}")
+  h.mesh_done(id, MeshResult::MeshAnswered(200, [], Bytes::new(0)))
+  let got = h.core.duplex_take("d1")
+  debug_assert(got.length() == 1 && got[0].to_string() == "{\"app\":\"x\"}" && dx_view(h, "d1").phase == DuplexPhase::Ended, "its answer, then ended")
+  h.cmd(CoreCmd::OpenScreenDebug("d2", "", "dev_1", "display", "restart", [("instance", "x")].to_imm()))
+  debug_assert(dx_view(h, "d2").error == "invalid" && dx_view(h, "d2").message == "screen is required", "not a device")
+  h.cmd(CoreCmd::OpenScreenDebug("d3", "", "dev_1", "android:emu-1", "wipe", [("instance", "x")].to_imm()))
+  debug_assert(dx_view(h, "d3").message == "action is required", "no such action")
+  h.cmd(CoreCmd::OpenScreenDebug("d4", "", "dev_1", "android:emu-1", "restart", [].to_imm()))
+  debug_assert(dx_view(h, "d4").message == "instance is required", "no instance")
+  debug_assert(h.mesh_duplexes.length() == streams + 1, "nothing asked for any of them")
+}
+
+test "screen debug: an action whose end went is not sent again; its credential goes, and the next takes a fresh one" {
+  let h = signed_in_host()
+  let _ = dx_asked(h, "v")
+  // (as the desktop asks one: its writing side finished before its station is even read)
+  h.cmd(CoreCmd::OpenScreenDebug("a", "", "dev_1", "simulator:A1", "restart", [("instance", "i")].to_imm()))
+  h.cmd(CoreCmd::DuplexCloseWrite("a"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  let (a, _) = h.mesh_duplexes[h.mesh_duplexes.length() - 1]
+  debug_assert(h.mesh_write_closes.contains(a), "its end went with it")
+  let streams = h.mesh_duplexes.length()
+  h.mesh_done(a, MeshResult::MeshRefused("unauthorized", "The credential was refused."))
+  debug_assert(h.mesh_duplexes.length() == streams && dx_view(h, "a").phase == DuplexPhase::Failed, "failed, not restarted twice")
+  h.cmd(CoreCmd::OpenScreenDebug("b", "", "dev_1", "simulator:A1", "restart", [("instance", "i")].to_imm()))
+  h.cmd(CoreCmd::DuplexCloseWrite("b"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_2\",\"expires_at\":9999999999}"), "the refused credential gone: a fresh one asked")
+  let (b, req) = h.mesh_duplexes[h.mesh_duplexes.length() - 1]
+  debug_assert(req.credential == "cred_2" && h.mesh_write_closes.contains(b), "the next goes with it")
+  h.mesh_head(b, 200, [])
+  h.mesh_chunk(b, "{\"name\":\"Notes\"}")
+  h.mesh_done(b, MeshResult::MeshAnswered(200, [], Bytes::new(0)))
+  debug_assert(dx_view(h, "b").phase == DuplexPhase::Ended, "and is answered")
+}
+
+test "screen debug: a recording is paced; what the mesh wrote of a body is said" {
+  let h = signed_in_host()
+  let _ = dx_asked(h, "v")
+  h.cmd(CoreCmd::OpenScreenDebug("r", "", "dev_1", "simulator:A1", "record-stop", [("instance", "i")].to_imm()))
+  debug_assert(h.core.station_duplex("r") is Some(d) && !d.sent, "not sent while its station is read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  let (r, _) = h.mesh_duplexes[h.mesh_duplexes.length() - 1]
+  debug_assert(h.mesh_paces == [(r, SCREEN_DEBUG_WINDOW)] && dx_view(h, "r").sent, "sent, paced")
+  h.cmd(CoreCmd::DuplexAckRead("r", 7))
+  debug_assert(h.mesh_read_acks == [(r, 7)], "what was taken up said")
+  h.cmd(CoreCmd::OpenScreenDebug("i", "", "dev_1", "simulator:A1", "install", [("instance", "i"), ("name", "a.ipa")].to_imm()))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  let (i, _) = h.mesh_duplexes[h.mesh_duplexes.length() - 1]
+  debug_assert(h.mesh_paces.length() == 1, "an install is not paced")
+  h.inputs.push(Input::MeshWrote(i, 1048576))
+  h.pump()
+  debug_assert(dx_view(h, "i").written == 1048576L, "what the mesh wrote of it")
+}
+
+test "screen debug: a device's view asks for the instance its station listed, one it named stays" {
+  let listed = match json::parse("{\"id\":\"simulator:A1\",\"instance\":\"i-1\"}") { Ok(v) => v; Err(_) => abort("json") }
+  let hs = [("x-comma-screen", "{\"codecs\":[\"h264\"],\"control\":false}")]
+  screen_ask_instance(hs, "simulator:A1", listed)
+  debug_assert(hs[0].1 == "{\"codecs\":[\"h264\"],\"control\":false,\"instance\":\"i-1\"}", "named: \{hs[0].1}")
+  let again = [("x-comma-screen", "{\"codecs\":[\"h264\"],\"instance\":\"i-0\"}")]
+  screen_ask_instance(again, "simulator:A1", listed)
+  debug_assert(again[0].1 == "{\"codecs\":[\"h264\"],\"instance\":\"i-0\"}", "the one it named before: the station says if it was replaced")
+  let display = [("x-comma-screen", "{\"codecs\":[\"h264\"]}")]
+  screen_ask_instance(display, "display", listed)
+  debug_assert(display[0].1 == "{\"codecs\":[\"h264\"]}", "not a device: as it was")
+  // Through a view: the stream asks with it.
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenScreenView("v", "", "dev_1", "android:emu-1", [("x-comma-screen", "{\"control\":true}")].to_imm()))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"station_id\":\"mac-1\"}"), "read")
+  debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, DX_ME), "me")
+  h.mesh_opened(h.mesh_opens[0].0, Ok(("ep_1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
+  h.mesh_done(dx_last(h).0, MeshResult::MeshAnswered(200, [], "{\"screens\":[{\"id\":\"android:emu-1\",\"instance\":\"boot-7\"}]}".to_bytes()))
+  let (_, req) = h.mesh_duplexes[h.mesh_duplexes.length() - 1]
+  debug_assert(req.headers == [("x-comma-screen", "{\"control\":true,\"instance\":\"boot-7\"}")], "the view asks for that instance")
+}

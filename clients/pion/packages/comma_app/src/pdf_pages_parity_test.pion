@@ -187,3 +187,50 @@ test "P2-157 pdf: the reader's sums: the page a height falls in, the pages made,
   debug_assert((pdf_scale(PdfZoom::ZoomFit, 644.0, 612.0) - 1.0).abs() < 1.0e-9, "fit: the view less its gutters")
   debug_assert(pdf_percent(2.0) == 150, "the percent: \{pdf_percent(2.0)}")
 }
+
+test "P-93 pdf: of equal pages all in the view the first is read, at any float offset; past half a page the next is" {
+  // (pages 792 pt tall at 9/97 px a point: the third one's top plus its height, less its top, rounds one ulp above its
+  // height, so a page's shown part taken as its foot less its top had the third page fill most of the view)
+  let s = 9.0 / 97.0
+  let h = 792.0 * s
+  let sizes = [(612.0, 792.0), (612.0, 792.0), (612.0, 792.0)]
+  let tops = pdf_offsets([h, h, h], 16.0, 12.0)
+  debug_assert(tops[2] + h - tops[2] > h, "the float case: \{tops[2] + h - tops[2]} > \{h}")
+  let foot = tops[2] + h + 16.0
+  debug_assert(pdf_page_read(tops, sizes, s, 0.0, foot) == 0, "all three whole: page 1 (\{pdf_page_read(tops, sizes, s, 0.0, foot) + 1})")
+  for k in 1..<400 {
+    let sk = k.to_double() / 97.0
+    let hk = 792.0 * sk
+    let tk = pdf_offsets([hk, hk, hk], 16.0, 12.0)
+    let read = pdf_page_read(tk, sizes, sk, 0.0, tk[2] + hk + 16.0)
+    debug_assert(read == 0, "\{k}/97 px a point, all three whole: page 1 (\{read + 1})")
+  }
+  // (scrolled: the view 100 px tall; the first page shows more until the view's top is past its middle)
+  let vh = 100.0
+  let y1 = tops[0] + h * 0.25
+  debug_assert(pdf_page_read(tops, sizes, s, y1, y1 + vh) == 0, "a quarter down: page 1")
+  let y2 = tops[0] + h * 0.75
+  debug_assert(pdf_page_read(tops, sizes, s, y2, y2 + vh) == 1, "three quarters down: page 2 (\{pdf_page_read(tops, sizes, s, y2, y2 + vh) + 1})")
+  debug_assert(pdf_page_read(tops, sizes, s, tops[2], tops[2] + vh) == 2, "at page 3's top: page 3")
+  debug_assert(pdf_page_read([], [], s, 0.0, vh) == 0, "no pages: 0")
+}
+
+test "P-93 pdf: a narrow reader showing several whole pages says page 1; a thumbnail gone to stays while all of it shows" {
+  let out : Array[PdfReader] = []
+  let asked : Array[PdfAsk] = []
+  let t = pdfp_tree(pdfp_doc(12), out, asked, w=200.0, h=800.0)
+  t.run_for(400.0)
+  let r = out[0]
+  debug_assert(r.current.get() == 0, "several whole pages: page 1 (\{r.current.get() + 1})")
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:1/12") is Some(_), "the pill at 1/12")
+  // (gone to near the end, where the view cannot scroll its top to the page's: the page gone to stays, not the first
+  // whole one above it)
+  (r.go)(10)
+  t.run_for(400.0)
+  debug_assert(r.current.get() == 10, "gone to page 11: \{r.current.get() + 1}")
+  debug_assert(t.query(view::Role::Status, label="pdf-page-pill:11/12") is Some(_), "the pill at 11/12")
+  (r.go)(0)
+  t.run_for(400.0)
+  debug_assert(r.current.get() == 0, "back to page 1: \{r.current.get() + 1}")
+  t.dispose()
+}

@@ -235,9 +235,21 @@ pub fn AppModel::stillfail_run_now(self : AppModel, dev_id : String) -> (String,
 /// The run a new Task on computer `station` goes on: the one chosen while its station still offers it, else its
 /// first; none until the station said its runs (or when it has none).
 pub fn AppModel::new_task_computer_run_now(self : AppModel, station : String) -> Option[NewTaskComputerRun] {
+  // (read again: what was said before makes no Task)
+  if self.new_task_computer.get().loading {
+    return None
+  }
+  self.new_task_computer_run_shown(station)
+}
+
+///|
+/// The run the model chip shows for computer `station`: `new_task_computer_run_now`'s, and still while its station's
+/// runs are read again (the window reopened), so the chip never falls back to "Model" over runs already said; none once
+/// its station failed or is another.
+pub fn AppModel::new_task_computer_run_shown(self : AppModel, station : String) -> Option[NewTaskComputerRun] {
   let c = self.new_task_computer.get()
-  // (read again, or its station gone: what was said before makes no Task)
-  if c.station != station || c.runs.length() == 0 || c.loading || c.failed != "" {
+  // (its station gone: what was said before is not shown)
+  if c.station != station || c.runs.length() == 0 || c.failed != "" {
     return None
   }
   let pick = self.new_task_computer_pick.get()

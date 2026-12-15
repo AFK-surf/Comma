@@ -38,15 +38,17 @@ struct ScriptedScreen {
   // (the picture the host draws, 1600 × 1000 in a 400 × 300 box of the stage, once `shows`)
   pic : signals::Ref[Option[view::View]]
   shows : signals::Ref[Bool]
+  mut debug : Option[ScreenDebugPort]
+  facts : signals::Signal[ScreenFacts]
 }
 
 fn scripted_screen() -> ScriptedScreen {
-  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false) }
+  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()) }
 }
 
 fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
   ScreenPort::{
-    mount: fn(slot : view::View, _device : String, _task : String, _screen : String) {
+    mount: fn(slot : view::View, _device : String, _task : String, _screen : String, _apps : Array[String]) {
       let _ = slot.box(fn(b : view::View) {
         let _ = b.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
         self.pic.v = Some(b)
@@ -65,18 +67,21 @@ fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
     stats: fn(_d : String) { self.stats.get() },
     picture: fn(_d : String) { match self.pic.v { Some(n) if self.shows.v => Some((n, 1600, 1000)); _ => None } },
     copied: fn(_d : String) { self.copied.get() },
+    facts: fn(_d : String) { self.facts.get() },
+    debug: self.debug,
+    look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
   }
 }
 
-fn screen_rig(sc : ScriptedScreen, task : String, screen~ : String = "display", m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[])) -> ui::Tester {
+fn screen_rig(sc : ScriptedScreen, task : String, screen~ : String = "display", m~ : comma_app_state::AppModel = comma_app_state::AppModel::new(tasks=[]), w~ : Double = 480.0, h~ : Double = 360.0) -> ui::Tester {
   set_locale(comma_i18n::Locale::En)
   set_screen_view(Some(sc.port()))
   ui::Tester::tree(fn(root : view::View) {
     let _ = root.fill()
     follow_device_prefs(root, m)
     let layer = own_layer(root, None)
-    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task, screen })
-  }, w=480.0, h=360.0)
+    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task, screen, apps: [] })
+  }, w~, h~)
 }
 
 test "screen panel: connecting, then live with Watch and Control; Control chosen is said to the host, a refusal is shown" {
@@ -113,7 +118,7 @@ test "screen panel: failed says why and offers Try again; a Task's sandbox has n
     let _ = root.fill()
     let m = comma_app_state::AppModel::new(tasks=[])
     let layer = own_layer(root, None)
-    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display" })
+    side_screen_panel(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display", apps: [] })
   }, w=480.0, h=360.0)
   debug_assert(t2.find(msg("remote_screen_unsupported_build")).is_some() && t2.find(msg("remote_screen_retry")).is_none(), "no stream here: said, nothing to try")
   t2.dispose()
@@ -127,7 +132,7 @@ test "screen links: comma:screen/<device>/<screen> parses as screenLinks.ts does
   let m = comma_app_state::AppModel::new(tasks=[])
   open_link_url(Some(m), "comma:screen/dev_1/display")
   let tabs = m.sidebar.tabs.get()
-  debug_assert(tabs.length() == 1 && tabs[0] == comma_app_state::SideTab::Screen(comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display" }), "a computer's own screen: Watch or Control")
+  debug_assert(tabs.length() == 1 && tabs[0] == comma_app_state::SideTab::Screen(comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display", apps: [] }), "a computer's own screen: Watch or Control")
   open_link_url(Some(m), "comma:screen/dev_1/display")
   debug_assert(m.sidebar.tabs.get().length() == 1, "one tab for it")
 }
@@ -252,8 +257,24 @@ fn sp_attached(fx : Array[comma_app_state::Effect]) -> Array[(String, String, By
   out
 }
 
-test "screen panel: Ask Comma puts the frame, cut out of its letterbox at its own size, into the chat beside it; from a page, Home's" {
-  // (1600 × 1000 fitted in 400 × 300: 400 × 250 from y 25; read back at 4 times, 1600 × 1200, the picture rows 100..1100)
+// (a host that draws off the screen, as the desktop's does, read back as `sp_read_hook` says; `undo` puts it back)
+fn sp_offscreen(w : Int, top : Int, rows : Int) -> () -> Unit {
+  let ext = hostapi::host_ext()
+  let was_supported = ext.layer_supported
+  let was_render = ext.layer_render
+  ext.layer_supported = fn() -> Bool { true }
+  ext.layer_render = fn(_id, _pw, _ph, _sc, _inst, _cnt) { true }
+  sp_read_hook(w, top, rows)
+  fn() {
+    hostapi::set_layer_read_hook(fn(_id : Int, _out : FixedArray[Byte], _n : Int) -> Int { 0 })
+    ext.layer_supported = was_supported
+    ext.layer_render = was_render
+  }
+}
+
+test "screen panel: Ask Comma holds the frame; pressed, the whole screen, cut out of its letterbox at its own size, goes to the chat beside it; from a page, Home's" {
+  // (1600 × 1000 fitted in the 400 × 300 stage under the 40 high toolbar: 400 × 250 from y 65; read back at 4 times,
+  // 1600 × 1200, the picture rows 100..1100)
   let sc = scripted_screen()
   sc.now.set(ScreenNow::ScreenLive)
   sc.shows.v = true
@@ -262,15 +283,15 @@ test "screen panel: Ask Comma puts the frame, cut out of its letterbox at its ow
   m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-42")))
   m.sidebar.host.set("c-42")
-  let t = screen_rig(sc, "", m~)
-  // (a host that draws off the screen, as the desktop's does)
-  let ext = hostapi::host_ext()
-  let was_supported = ext.layer_supported
-  let was_render = ext.layer_render
-  ext.layer_supported = fn() -> Bool { true }
-  ext.layer_render = fn(_id, _pw, _ph, _sc, _inst, _cnt) { true }
-  sp_read_hook(1600, 100, 1000)
+  let t = screen_rig(sc, "", m~, w=400.0, h=340.0)
+  let undo = sp_offscreen(1600, 100, 1000)
   t.tap_by_name(msg("remote_screen_ask_comma"))
+  debug_assert(sp_attached(fx).length() == 0 && t.find(msg("remote_screen_inspect_hint")).is_some(), "held: how to select said, nothing sent yet")
+  t.tap(200.0, 190.0)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none(), "a press: the whole screen, its composer by it")
+  t.type_text("why so red")
+  t.key(ui::key_enter)
   let got = sp_attached(fx)
   debug_assert(got.length() == 1 && got[0].0 == "c-42" && got[0].1 == "screen.png", "into the conversation beside it: \{got.length()}")
   match pixels::decode_png(got[0].2) {
@@ -282,18 +303,494 @@ test "screen panel: Ask Comma puts the frame, cut out of its letterbox at its ow
     }
     None => abort("a PNG")
   }
+  let notes = m.more.screen_notes.get()
+  debug_assert(notes.length() == 1 && notes[0].thread == "c-42" && notes[0].note == "why so red" && m.quotes_for("c-42").length() == 0, "what was written staged with its picture, no quote")
+  // (which screen, by the panel's name, at the model's clock: named by its link as the message goes)
+  debug_assert(notes[0].device == "dev_1" && notes[0].screen == "display" && notes[0].name == msg("remote_screen_desktop") && notes[0].at_ms == m.clock.get(), "the screen it is, and when")
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(comma_app_state::compose_with_screen_notes("", notes) == "why so red\n\n[" + msg("remote_screen_desktop") + " · 09:46:40](comma:screen/dev_1/display)", "the note, then the screen's line: \{comma_app_state::compose_with_screen_notes("", notes)}")
   debug_assert(m.route.get() == comma_app_state::Route::Chat("c-42") && m.ui.notice_queue.get().length() == 0, "the chat stays where it is, nothing said")
-  // From a page beside no conversation: Home's chat, opened.
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "the frame stays held for the next")
+  // From a page beside no conversation: Home's chat, opened; with no words, the picture alone.
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
   m.sidebar.host.set("place:drive")
   t.draw()
-  t.tap_by_name(msg("remote_screen_ask_comma"))
+  t.tap(200.0, 190.0)
+  t.draw()
+  t.key(ui::key_enter)
   let got2 = sp_attached(fx)
-  debug_assert(got2.length() == 2 && got2[1].0 == "home", "Home's chat")
+  let notes2 = m.more.screen_notes.get()
+  debug_assert(got2.length() == 2 && got2[1].0 == "home" && notes2.length() == 2 && notes2[1].thread == "home" && notes2[1].note == "", "Home's chat, no words")
   debug_assert(m.route.get() == comma_app_state::Route::Home, "and Home opened")
+  // Pressed again, Ask Comma puts it away.
+  t.draw()
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none(), "put away")
   t.dispose()
   set_screen_view(None)
-  hostapi::set_layer_read_hook(fn(_id : Int, _out : FixedArray[Byte], _n : Int) -> Int { 0 })
-  ext.layer_supported = was_supported
-  ext.layer_render = was_render
+  undo()
+}
+
+test "screen mark: a drag selects an area at the frame's pixels, a press the whole, a slip nothing; the composer by it, kept in the panel" {
+  debug_assert(screen_mark_pick((10.0, 20.0), (50.0, 60.0), 0.25) == ScreenPick::PickArea(ScreenMark::{ x: 10.0, y: 20.0, width: 40.0, height: 40.0 }), "10 × 10 points: an area")
+  debug_assert(screen_mark_pick((50.0, 60.0), (10.0, 20.0), 1.0) == ScreenPick::PickArea(ScreenMark::{ x: 10.0, y: 20.0, width: 40.0, height: 40.0 }), "dragged back: the same")
+  debug_assert(screen_mark_pick((10.0, 10.0), (30.0, 33.0), 0.25) == ScreenPick::PickWhole, "under 6 points both ways: the whole")
+  debug_assert(screen_mark_pick((10.0, 10.0), (100.0, 12.0), 1.0) == ScreenPick::PickSlip, "under 6 one way alone: a slip")
+  debug_assert(screen_mark_pick((0.0, 0.0), (6.0, 6.0), 1.0) is ScreenPick::PickArea(_), "6 on both: an area")
+  // (a 1000 × 600 panel, the composer 80 tall)
+  debug_assert(screen_mark_composer_at(1000.0, 600.0, (100.0, 50.0, 100.0), Some(80.0)) == (100.0, 162.0, 440.0, true), "under it, 12 off, 440 wide")
+  debug_assert(screen_mark_composer_at(1000.0, 600.0, (800.0, 400.0, 150.0), Some(80.0)) == (548.0, 308.0, 440.0, true), "no room under: over it; its left kept 12 in")
+  debug_assert(screen_mark_composer_at(1000.0, 600.0, (0.0, 20.0, 560.0), Some(80.0)) == (12.0, 508.0, 440.0, true), "room for neither: over its foot")
+  debug_assert(screen_mark_composer_at(300.0, 600.0, (0.0, 20.0, 100.0), None) == (12.0, 0.0, 276.0, false), "a narrow panel: as wide as it, not laid till measured")
+}
+
+test "screen mark: a drag's area cut from the frame; Escape lets the selection go, then the frame; the bars under it take nothing meanwhile" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  sc.shows.v = true
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.sidebar.host.set("c-7")
+  let t = screen_rig(sc, "", m~, w=400.0, h=380.0)
+  t.run_for(100.0)
+  let undo = sp_offscreen(1600, 100, 1000)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  let asked = d.asks.length()
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  debug_assert(d.asks.length() == asked, "the bar under the frame takes no press")
+  // (from 100, 115 to 300, 215 in the window: 400, 200 at the frame's pixels, 800 × 400)
+  t.drag(100.0, 115.0, 300.0, 215.0, steps=6)
+  t.draw()
+  t.key(ui::key_enter)
+  let got = sp_attached(fx)
+  match pixels::decode_png(got[0].2) {
+    Some((w, h, _)) => debug_assert(got.length() == 1 && got[0].0 == "c-7" && w == 800 && h == 400, "the area at its pixels: \{w}×\{h}")
+    None => abort("a PNG")
+  }
+  t.drag(100.0, 115.0, 300.0, 215.0, steps=6)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none(), "selected")
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "Escape: the selection let go, the frame still held")
+  t.drag(100.0, 115.0, 300.0, 117.0, steps=6)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "a slip selects nothing")
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none() && sp_attached(fx).length() == 1, "Escape again: the frame put away")
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  debug_assert(d.asks.length() == asked + 1, "the bar takes presses again")
+  t.dispose()
+  set_screen_view(None)
+  undo()
+}
+
+test "screen shot: a screenshot taken lands in the stage's corner, goes after its while; pressed, it is held and its area cut" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.sidebar.host.set("c-7")
+  let t = screen_rig(sc, "", m~, w=400.0, h=380.0)
+  t.run_for(100.0)
+  (d.ends[0])(sd_answer())
+  let png = sp_quarters_png()
+  let take = fn() {
+    t.tap_by_name(msg("remote_screen_debug_screenshot"))
+    (d.ends[d.ends.length() - 1])(sd_answer(body=png))
+    t.draw()
+  }
+  take()
+  let name = msg("remote_screen_ask_comma") + ": iPhone 17 " + screen_stamp(m.clock.untracked()) + ".png"
+  debug_assert(t.drawn_by_name(name) is Some(_), "in the corner")
+  t.run_for(screen_shot_stays_ms + 400.0)
+  debug_assert(t.drawn_by_name(name) is None, "gone after its while")
+  take()
+  t.run_for(1000.0)
+  t.tap_by_name(name)
+  t.draw()
+  debug_assert(t.drawn_by_name(name) is None && t.find(msg("remote_screen_inspect_hint")).is_some(), "pressed: held to ask about")
+  t.tap(200.0, 190.0)
+  t.draw()
+  t.key(ui::key_enter)
+  match pixels::decode_png(sp_attached(fx)[0].2) {
+    Some((w, h, out)) => debug_assert(w == 40 && h == 20 && out[0].to_int() == 220, "the whole screenshot, as it was")
+    None => abort("a PNG")
+  }
+  // (fitted 400 × 200 from y 50 under the 40 high toolbar: 10 points a pixel; from 250, 100 to 390, 180 is x 25..39,
+  // y 1..9, all in its green upper right)
+  t.drag(250.0, 100.0, 390.0, 180.0, steps=6)
+  t.draw()
+  t.key(ui::key_enter)
+  match pixels::decode_png(sp_attached(fx)[1].2) {
+    Some((w, h, out)) => {
+      debug_assert(w == 14 && h == 8, "the area at the screenshot's pixels: \{w}×\{h}")
+      for i in 0..<(w * h) {
+        debug_assert(out[i * 4].to_int() == 0 && out[i * 4 + 1].to_int() == 200 && out[i * 4 + 3].to_int() == 255, "all of it the upper right's")
+      }
+    }
+    None => abort("a PNG")
+  }
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none() && t.drawn_by_name(name) is None, "put away: the screenshot asked about is not back in its corner")
+  t.dispose()
+  set_screen_view(None)
+}
+
+// (a 40 × 20 picture in four: red upper left, green upper right, blue lower left, white lower right)
+fn sp_quarters_png() -> Bytes {
+  let px = FixedArray::make(40 * 20 * 4, 0.to_byte())
+  for y in 0..<20 {
+    for x in 0..<40 {
+      let i = (y * 40 + x) * 4
+      let (r, g, b) = if y < 10 { if x < 20 { (220, 0, 0) } else { (0, 200, 0) } } else if x < 20 { (0, 0, 200) } else { (255, 255, 255) }
+      px[i] = r.to_byte()
+      px[i + 1] = g.to_byte()
+      px[i + 2] = b.to_byte()
+      px[i + 3] = 255.to_byte()
+    }
+  }
+  pixels::png(40, 20, px)
+}
+
+// (a snapshot 1600 px wide read back: its picture's rows from `top`, `rows` of them, in four colours as
+// `sp_quarters_png`'s, what is round it nothing)
+fn sp_quarters_hook(top : Int, rows : Int) -> Unit {
+  hostapi::set_layer_read_hook(fn(_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+    let w = 1600
+    let h = max_len / (w * 4)
+    for y in 0..<h {
+      for x in 0..<w {
+        let i = (y * w + x) * 4
+        let on = y >= top && y < top + rows
+        let upper = y < top + rows / 2
+        let (r, g, b) = if !on { (0, 0, 0) } else if upper { if x < w / 2 { (220, 0, 0) } else { (0, 200, 0) } } else if x < w / 2 { (0, 0, 200) } else { (255, 255, 255) }
+        out[i] = r.to_byte()
+        out[i + 1] = g.to_byte()
+        out[i + 2] = b.to_byte()
+        out[i + 3] = (if on { 255 } else { 0 }).to_byte()
+      }
+    }
+    w * h * 4
+  })
+}
+
+test "screen mark: a live frame held, the panel made wider: shown, hit and cut on one place; a press beside the picture selects nothing" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.sidebar.host.set("c-7")
+  let t = screen_rig(sc, "", m~, w=400.0, h=340.0)
+  let undo = sp_offscreen(1600, 100, 1000)
+  sp_quarters_hook(100, 1000)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  t.resize(600.0, 340.0)
+  t.draw()
+  t.draw()
+  // (the frame shown on the picture's place: its snapshot 480 wide from x 60, its letterbox (25 of 300) above the
+  // stage's top, 40, cut by the picture's box)
+  let mut shown = false
+  for d in t.drawn() {
+    if d.image is Some(_) && (d.x - 60.0).abs() < 0.5 && (d.y - 10.0).abs() < 0.5 && (d.w - 480.0).abs() < 0.5 && (d.h - 360.0).abs() < 0.5 {
+      shown = true
+    }
+  }
+  debug_assert(shown, "the frame shown where the picture is laid now")
+  // (1600 × 1000 now fitted in 600 × 300: 480 × 300 from x 60; beside it, nothing to select)
+  t.tap(20.0, 200.0)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "a press beside the picture: nothing selected")
+  // (from 70, 50 to 200, 120: x 33..467, y 33..267 at the frame's pixels, all in its red upper left)
+  t.drag(70.0, 50.0, 200.0, 120.0, steps=6)
+  t.draw()
+  t.key(ui::key_enter)
+  let got = sp_attached(fx)
+  match pixels::decode_png(got[0].2) {
+    Some((w, h, out)) => {
+      debug_assert(got.length() == 1 && w == 434 && h == 234, "the area dragged round, at the frame's pixels: \{w}×\{h}")
+      for i in 0..<(w * h) {
+        debug_assert(out[i * 4].to_int() == 220 && out[i * 4 + 1].to_int() == 0 && out[i * 4 + 3].to_int() == 255, "all of it the upper left's, no letterbox")
+      }
+    }
+    None => abort("a PNG")
+  }
+  t.dispose()
+  set_screen_view(None)
+  undo()
+}
+
+test "screen shot: Ask Comma on its notice holds it to mark: put away, nothing staged; a selection sent, one" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-7")))
+  m.sidebar.host.set("c-7")
+  let t = screen_rig(sc, "", m~, w=400.0, h=380.0)
+  t.run_for(100.0)
+  (d.ends[0])(sd_answer())
+  t.tap_by_name(msg("remote_screen_debug_screenshot"))
+  (d.ends[d.ends.length() - 1])(sd_answer(body=sp_quarters_png()))
+  t.draw()
+  let n = m.ui.notice_queue.get()
+  let ask = n[n.length() - 1].actions[0].1
+  m.act(ask)
+  t.draw()
+  let name = msg("remote_screen_ask_comma") + ": iPhone 17 " + screen_stamp(m.clock.untracked()) + ".png"
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some() && sp_attached(fx).length() == 0 && t.drawn_by_name(name) is None, "held to mark, nothing staged, the corner's gone")
+  debug_assert(m.ui.screen_asked.get().2.length() == 0, "its bytes let go of as it is taken")
+  t.key(ui::key_escape)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none() && sp_attached(fx).length() == 0 && t.drawn_by_name(name) is None, "put away: still nothing staged, the corner's not back")
+  m.act(ask)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_some(), "asked again: held again")
+  t.tap(200.0, 190.0)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none(), "a press: the whole screen")
+  t.key(ui::key_enter)
+  debug_assert(sp_attached(fx).length() == 1 && sp_attached(fx)[0].0 == "c-7", "a selection sent: one, into the chat beside it")
+  t.dispose()
+  set_screen_view(None)
+}
+
+// (a screen's selection of the computer dev_1's display, "Desktop", at the fixture's clock)
+fn sp_note(key : String, note : String) -> comma_app_state::DraftScreenNote {
+  comma_app_state::DraftScreenNote::{ thread: "c-1", key, note, device: "dev_1", screen: "display", name: "Desktop", at_ms: comma_app_state::fixture_now_ms }
+}
+
+test "screen link: what screen_link_of writes parse_screen_link reads back as it was" {
+  for x in [("dev_1", "display"), ("dev 1", "android:emu-5554"), ("设备/甲%:#?", "simulator:UDID-1"), ("a+b&c=d", "android:192.168.1.5:5555")] {
+    let link = comma_app_state::screen_link_of(x.0, x.1)
+    debug_assert(parse_screen_link(link) == Some(x), "round trip: \{link}")
+  }
+  debug_assert(comma_app_state::screen_link_of("设备", "display") == "comma:screen/%E8%AE%BE%E5%A4%87/display", "UTF-8 escaped")
+}
+
+test "screen notes: folded after the words as composeMessageWithSelections does, never as a quote; gone with their picture; none staged where the message is full" {
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  let line = "[Desktop · 09:46:40](comma:screen/dev_1/display)"
+  debug_assert(comma_app_state::compose_with_screen_notes("hi", [sp_note("k", "why red")]) == "hi\n\nwhy red\n\n" + line, "one: as it is, then its screen")
+  let two = [sp_note("a", "why red"), sp_note("b", "")]
+  debug_assert(comma_app_state::compose_with_screen_notes("", two) == "1. why red\n2. \n\n" + line, "several: numbered as their pictures are, their one screen once")
+  debug_assert(comma_app_state::compose_with_screen_notes("hi", []) == "hi", "none: the words")
+  let m = comma_app_state::AppModel::new(tasks=[])
+  for k in [("screen-a", "why red"), ("screen-b", "look here")] {
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(sp_note(k.0, k.1)))))
+  }
+  let (a0, _) = comma_app_state::Attachments::new().add([("screen-a", "screen.png", 64L), ("screen-b", "screen.png", 64L)], true)
+  let a = a0.uploaded("screen-a", Ok("/uploads/a.png")).uploaded("screen-b", Ok("/uploads/b.png"))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("c-1", a)))))
+  let sent : Array[String] = []
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = compact_composer(root, field, fn(w : String) { sent.push(w) }, model=m, thread="c-1", keeps_draft=false)
+  }, w=480.0, h=200.0)
+  // (the first picture taken away: what was written about it with it)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("screen-a"))))
+  debug_assert(m.screen_notes_for("c-1", ["screen-a", "screen-b"]).length() == 1, "its note gone with it")
+  field.focus()
+  t.type_text("hi")
+  t.key(ui::key_enter)
+  debug_assert(sent.length() == 1 && sent[0].starts_with("hi\n\nlook here\n\n" + line) && !sent[0].contains("why red") && !sent[0].contains("Quoted from this conversation"), "the words, then its note and its screen")
+  debug_assert(sent[0].contains("- screen.png (workspace file: /uploads/b.png)"), "the only one: screen.png: \{sent[0]}")
+  t.dispose()
+  // Several staged: numbered after the words.
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  for k in [("screen-a", "why red"), ("screen-b", "look here")] {
+    m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(sp_note(k.0, k.1)))))
+  }
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("c-1", a)))))
+  let sent2 : Array[String] = []
+  let field2 = ui::Field::new()
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = compact_composer(root, field2, fn(w : String) { sent2.push(w) }, model=m2, thread="c-1", keeps_draft=false)
+  }, w=480.0, h=200.0)
+  field2.focus()
+  t2.type_text("hi")
+  t2.key(ui::key_enter)
+  debug_assert(sent2.length() == 1 && sent2[0].starts_with("hi\n\n1. why red\n2. look here\n\n" + line + "\n\n") && !sent2[0].contains("Quoted from this conversation"), "numbered, their one screen once")
+  debug_assert(sent2[0].contains("- screen-1.png (workspace file: /uploads/a.png)") && sent2[0].contains("- screen-2.png (workspace file: /uploads/b.png)"), "the pictures numbered as their notes: \{sent2[0]}")
+  t2.dispose()
+  // A message with no room for another file: said, nothing staged, Home not opened.
+  let m3 = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m3.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m3.sidebar.host.set("place:drive")
+  let full : Array[(String, String, Int64)] = []
+  for i in 0..<comma_app_state::ATTACHMENTS_MAX {
+    full.push(("k-" + i.to_string(), "f.txt", 4L))
+  }
+  let (af, _) = comma_app_state::Attachments::new().add(full, true)
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", af)))))
+  let route = m3.route.get()
+  debug_assert(!screen_send_to_chat(m3, sp_quarters_png(), "why", ("dev_1", "display", "Desktop")), "refused")
+  let q = m3.ui.notice_queue.get()
+  debug_assert(sp_attached(fx).length() == 0 && m3.more.screen_notes.get().length() == 0 && q[q.length() - 1].said == "chat_selections_full" && m3.route.get() == route, "said full, nothing staged, no orphan note, Home not opened")
+}
+
+test "screen shot: a notice of a panel gone, asked about, leaves the panel shown now and what is written in it as they are" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let take = fn(t : ui::Tester) {
+    t.run_for(100.0)
+    (d.ends[d.ends.length() - 1])(sd_answer())
+    t.tap_by_name(msg("remote_screen_debug_screenshot"))
+    (d.ends[d.ends.length() - 1])(sd_answer(body=sp_quarters_png()))
+    t.draw()
+  }
+  // (A1's screenshot, its notice kept; A1 shown no more)
+  let ta = screen_rig(sc, "", screen="simulator:A1", m~, w=400.0, h=380.0)
+  take(ta)
+  let n = m.ui.notice_queue.get()
+  let ask_a = n[n.length() - 1].actions[0].1
+  ta.dispose()
+  // (B2's own, held, an area selected and words written)
+  let tb = screen_rig(sc, "", screen="simulator:B2", m~, w=400.0, h=380.0)
+  take(tb)
+  tb.tap_by_name(msg("remote_screen_ask_comma") + ": iPhone 17 " + screen_stamp(m.clock.untracked()) + ".png")
+  tb.draw()
+  debug_assert(tb.find(msg("remote_screen_inspect_hint")).is_some(), "B2's screenshot held")
+  tb.drag(100.0, 100.0, 300.0, 200.0, steps=6)
+  tb.draw()
+  debug_assert(tb.find(msg("remote_screen_inspect_hint")).is_none(), "B2's area selected")
+  tb.type_text("keep me")
+  tb.draw()
+  m.act(ask_a)
+  tb.draw()
+  debug_assert(tb.find(msg("remote_screen_inspect_hint")).is_none(), "B2's selection as it was")
+  debug_assert(sp_attached(fx).length() == 0, "nothing staged")
+  debug_assert(m.ui.screen_asked.get().2.length() == 0, "the gone panel's screenshot let go of")
+  // (B2's words, as they were: sent with its selection)
+  tb.key(ui::key_enter)
+  let notes = m.more.screen_notes.get()
+  debug_assert(sp_attached(fx).length() == 1 && notes.length() == 1 && notes[0].note == "keep me", "B2's words as they were")
+  tb.dispose()
+  set_screen_view(None)
+}
+
+test "screen mark: a selection the message has no room for keeps what is written; with room again, Enter sends it as it was" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  // (a host that takes the files attached as it is asked and tells them back, as the bridge does)
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    fx.push(e)
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(th, files, pasted)) => {
+        let fresh : Array[(String, String, Int64)] = []
+        for f in files {
+          fresh.push((f.0, f.1, f.2.length().to_int64()))
+        }
+        let (next, _) = signals::untracked(fn() { m.pasted_for(th) }).add(fresh, pasted)
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with(th, next)))))
+      }
+      _ => ()
+    }
+  })
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-7")))
+  m.sidebar.host.set("c-7")
+  let full : Array[(String, String, Int64)] = []
+  for i in 0..<comma_app_state::ATTACHMENTS_MAX {
+    full.push(("k-" + i.to_string(), "f.txt", 4L))
+  }
+  let (af, _) = comma_app_state::Attachments::new().add(full, true)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("c-7", af)))))
+  let t = screen_rig(sc, "", m~, w=400.0, h=340.0)
+  let undo = sp_offscreen(1600, 100, 1000)
+  t.tap_by_name(msg("remote_screen_ask_comma"))
+  t.drag(100.0, 115.0, 300.0, 215.0, steps=6)
+  t.draw()
+  t.type_text("keep this note")
+  t.key(ui::key_enter)
+  t.draw()
+  let q = m.ui.notice_queue.get()
+  debug_assert(q[q.length() - 1].said == "chat_selections_full" && sp_attached(fx).length() == 0, "full: said, nothing staged")
+  debug_assert(t.find(msg("remote_screen_inspect_hint")).is_none(), "the selection stays")
+  // (room again: Enter, nothing typed again)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("k-0"))))
+  t.draw()
+  t.key(ui::key_enter)
+  let notes = m.more.screen_notes.get()
+  debug_assert(sp_attached(fx).length() == 1 && notes.length() == 1 && notes[0].note == "keep this note", "sent as it was written")
+  t.dispose()
+  set_screen_view(None)
+  undo()
+}
+
+// (the files a message waiting for its uploads goes with, as `SendAfterUploads` says them: name, upload key)
+fn sp_queued(fx : Array[comma_app_state::Effect]) -> Option[(String, Array[(String, String)])] {
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendAfterUploads(_, words, files) => return Some((words, files))
+      _ => ()
+    }
+  }
+  None
+}
+
+test "screen notes: still uploading, the message waits for its pictures, named as their notes are numbered; the first taken away, the other alone" {
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  let line = "[Desktop · 09:46:40](comma:screen/dev_1/display)"
+  let (up, _) = comma_app_state::Attachments::new().add([("screen-a", "screen.png", 64L), ("screen-b", "screen.png", 64L)], true)
+  let queued = fn(take_first : Bool) {
+    let m = comma_app_state::AppModel::new(tasks=[])
+    let fx : Array[comma_app_state::Effect] = []
+    m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+    for k in [("screen-a", "why red"), ("screen-b", "look here")] {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(sp_note(k.0, k.1)))))
+    }
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("c-1", up)))))
+    if take_first {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("screen-a"))))
+    }
+    let field = ui::Field::new()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      let _ = compact_composer(root, field, fn(_w : String) { () }, model=m, thread="c-1", keeps_draft=false)
+    }, w=480.0, h=200.0)
+    field.focus()
+    t.type_text("hi")
+    t.key(ui::key_enter)
+    t.dispose()
+    sp_queued(fx)
+  }
+  match queued(false) {
+    Some((words, files)) => {
+      debug_assert(words.starts_with("hi\n\n1. why red\n2. look here\n\n" + line), "the notes numbered, the screen's line: \{words}")
+      debug_assert(files == [("screen-1.png", "screen-a"), ("screen-2.png", "screen-b")], "queued as screen-1.png and screen-2.png: \{files.length()}")
+    }
+    None => abort("queued till the uploads are done")
+  }
+  match queued(true) {
+    Some((words, files)) => {
+      debug_assert(words.starts_with("hi\n\nlook here\n\n" + line) && !words.contains("why red"), "its note alone: \{words}")
+      debug_assert(files == [("screen.png", "screen-b")], "the other alone: screen.png")
+    }
+    None => abort("queued till the upload is done")
+  }
 }

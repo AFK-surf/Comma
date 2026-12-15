@@ -21,6 +21,7 @@ defmodule SalixVoice do
       `{:voice_call, :identity, agent_name, router_call?}`,
       `{:voice_call, :state, :listening | :speaking | :thinking | :working}`,
       `{:voice_call, :delegation, %{delegation_id, status, summary, task_id, task_title}}`,
+      `{:voice_call, :file, %{id, device_id, path, label?}}` (show a local file),
       `{:voice_call, :replaced}` (a resumed socket took the call over),
       `{:voice_call, :end, reason}`
 
@@ -45,7 +46,8 @@ defmodule SalixVoice do
   (`:pcmu_8k | :pcm16_24k`). Optional: `key_id`, `key_name`, `principal`
   (the voice key's principal string: the caller acts with the key creator's
   authority), `key_expires_at` (`DateTime` or unix ms: the call ends as
-  revoked then), `display_name`.
+  revoked then), `display_name`, `local_device_id` (the desktop client's own
+  station device).
 
   A Twilio admission also returns the stream token for `<Stream url>`.
   """
@@ -55,12 +57,11 @@ defmodule SalixVoice do
     with :ok <- not_draining(),
          {:ok, settings} <- load_settings(),
          :ok <- enabled(settings),
-         :ok <- configured(settings),
+         :ok <- configured(settings, attrs),
          :ok <- node_capacity(settings),
          :ok <- group_free(attrs.group_id),
          :ok <- admit_operator_audience(attrs),
-         {:ok, billing_admission} <-
-           authorize_decision(Map.put(attrs, :sku, settings["gpt_live_model"])) do
+         {:ok, billing_admission} <- voice_admission(attrs, settings) do
       call_id = new_call_id()
       carrier_call_id = attrs[:carrier_call_id] || call_id
 
@@ -78,7 +79,9 @@ defmodule SalixVoice do
             :key_expires_at,
             :key_name,
             :principal,
-            :display_name
+            :display_name,
+            :local_device_id,
+            :text_only?
           ])
           |> Map.merge(%{
             call_id: call_id,
@@ -557,7 +560,7 @@ defmodule SalixVoice do
     with :ok <- not_draining(),
          {:ok, settings} <- load_settings(),
          :ok <- enabled(settings),
-         :ok <- configured(settings) do
+         :ok <- configured(settings, %{}) do
       node_capacity(settings)
     end
   end
@@ -592,9 +595,18 @@ defmodule SalixVoice do
   defp enabled(%{"enabled" => true}), do: :ok
   defp enabled(_settings), do: {:error, :disabled}
 
-  defp configured(settings) do
+  # A text-only channel runs no voice model: it needs no voice model key, and no voice-seconds admission (the
+  # Router's own model turns are metered by the agent as always).
+  defp configured(_settings, %{text_only?: true}), do: :ok
+
+  defp configured(settings, _attrs) do
     if present?(settings["openai_api_key"]), do: :ok, else: {:error, :not_configured}
   end
+
+  defp voice_admission(%{text_only?: true}, _settings), do: {:ok, %{}}
+
+  defp voice_admission(attrs, settings),
+    do: authorize_decision(Map.put(attrs, :sku, settings["gpt_live_model"]))
 
   defp node_capacity(settings) do
     if local_call_count() >= settings["max_calls_per_node"],

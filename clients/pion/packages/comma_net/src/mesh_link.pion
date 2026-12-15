@@ -18,6 +18,9 @@ pub enum MeshJob {
   Duplex(Int, String, String, ImmArray[String], ImmArray[String], String, String, String, ImmArray[(String, String)], Int)
   Write(Int, ImmBytes)
   CloseWrite(Int)
+  // A stream paced (id, window bytes), and so much of its body taken up (id, bytes).
+  Pace(Int, Int)
+  AckRead(Int, Int)
   Cancel(Int)
   // A socket through Salix: id, its URL, its single-use ticket; and its close.
   Carry(Int, String, String)
@@ -95,6 +98,7 @@ fn mesh_said(id : Int, o : comma_mesh::MeshOutcome) -> NetEvent {
     comma_mesh::MeshOutcome::Failed(code, message) => NetEvent::MeshDone(id, 2, 0, [].to_imm(), "", code, message)
     comma_mesh::MeshOutcome::Head(status, headers) => NetEvent::MeshHead(id, status, headers.to_imm())
     comma_mesh::MeshOutcome::Chunk(b) => NetEvent::MeshData(id, b.to_string())
+    comma_mesh::MeshOutcome::Wrote(n) => NetEvent::MeshWrote(id, n)
   }
 }
 
@@ -197,6 +201,16 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
         MeshJob::CloseWrite(id) =>
         match hub {
           Some(h) => h.close_write(id)
+          None => ()
+        }
+        MeshJob::Pace(id, window) =>
+        match hub {
+          Some(h) => h.pace(id, window)
+          None => ()
+        }
+        MeshJob::AckRead(id, n) =>
+        match hub {
+          Some(h) => h.ack_read(id, n)
           None => ()
         }
         MeshJob::Cancel(id) =>

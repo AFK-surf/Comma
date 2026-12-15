@@ -156,11 +156,40 @@ defmodule SalixAgent.AgentActor.SessionDelivery do
   defp note_external_source(agent_id, session_id, entry) do
     case Map.get(entry, :source_message_id) do
       source_id when is_binary(source_id) and source_id != "" ->
-        SalixAgent.ExternalTurnSources.taken(agent_id, session_id, source_id)
+        SalixAgent.ExternalTurnSources.taken(
+          agent_id,
+          session_id,
+          source_id,
+          trusted_origin: entry_trusted_origin(entry)
+        )
+
         SalixAgent.SessionActivity.notify(agent_id, session_id)
 
       _none ->
         :ok
+    end
+  end
+
+  defp entry_trusted_origin(entry) when is_map(entry) do
+    payload = Map.get(entry, :payload) || Map.get(entry, "payload")
+
+    payload_origin =
+      if is_map(payload) do
+        Map.get(payload, :trusted_origin) || Map.get(payload, "trusted_origin")
+      end
+
+    cond do
+      is_map(payload_origin) ->
+        payload_origin
+
+      is_map(Map.get(entry, :trusted_origin)) ->
+        Map.get(entry, :trusted_origin)
+
+      is_map(Map.get(entry, "trusted_origin")) ->
+        Map.get(entry, "trusted_origin")
+
+      true ->
+        nil
     end
   end
 

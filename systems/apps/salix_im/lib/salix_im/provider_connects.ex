@@ -301,9 +301,7 @@ defmodule SalixIM.ProviderConnects do
   before the connect.
   """
   def list_socket_connects do
-    with {:ok, %{objects: objects, next: nil}}
-         when length(objects) <= @connect_scan_max_records <-
-           S3.list(Keys.ctl_im_socket_connects_prefix(), max_keys: @connect_scan_max_records) do
+    with {:ok, objects} <- list_s3_objects_paginated(Keys.ctl_im_socket_connects_prefix()) do
       {:ok,
        objects
        |> Enum.flat_map(&indexed_socket_connect/1)
@@ -312,10 +310,6 @@ defmodule SalixIM.ProviderConnects do
        |> Enum.sort_by(&{&1["provider"] || "", &1["created_at"] || 0, &1["connect_id"] || ""})
        |> Enum.map(&with_socket_secret/1)
        |> Enum.filter(&(trim(&1["app_secret"]) != ""))}
-    else
-      {:ok, %{next: _continuation}} -> {:error, :connect_scan_limit_exceeded}
-      {:error, _reason} = error -> error
-      other -> {:error, {:connect_scan_failed, other}}
     end
   end
 
@@ -342,48 +336,51 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  defp socket_connect?(rec),
-    do: rec["provider"] in ["lark", "feishu"] and lark_events(rec) == "socket"
+  defp socket_connect?(%{"provider" => provider, "events" => events})
+       when provider in ["lark", "feishu"] and is_binary(events),
+       do: String.trim(events) == "socket"
+
+  defp socket_connect?(_rec), do: false
 
   @doc """
   Indexes a Lark or Feishu connect whose events come through a long
   connection, for `list_socket_connects/0`. Any other connect is left out.
   """
-  def index_socket_connect(rec) do
+  def index_socket_connect(rec) when is_map(rec) do
     if socket_connect?(rec) do
-      connect_id = trim(rec["connect_id"])
-
-      case CasRecord.ensure(Keys.ctl_im_socket_connect(connect_id), fn ->
-             %{
-               "group_id" => trim(rec["group_id"]),
-               "connect_id" => connect_id,
-               "created_at" => now()
-             }
-           end) do
-        {:ok, _entry} -> :ok
-        other -> other
+      with group_id when is_binary(group_id) <- rec["group_id"],
+           connect_id when is_binary(connect_id) <- rec["connect_id"],
+           group_id = String.trim(group_id),
+           connect_id = String.trim(connect_id),
+           true <- group_id != "" and connect_id != "" do
+        case CasRecord.ensure(Keys.ctl_im_socket_connect(connect_id), fn ->
+               %{
+                 "group_id" => group_id,
+                 "connect_id" => connect_id,
+                 "created_at" => now()
+               }
+             end) do
+          {:ok, %{"group_id" => ^group_id, "connect_id" => ^connect_id}} -> :ok
+          {:ok, _other} -> {:error, :connect_index_conflict}
+          other -> other
+        end
+      else
+        _ -> {:error, :invalid_connect_record}
       end
     else
       :ok
     end
   end
 
+  def index_socket_connect(_rec), do: {:error, :invalid_connect_record}
+
   @doc """
-  Indexes every socket connect stored before the index existed: one bounded
+  Indexes every socket connect stored before the index existed: one paginated
   scan of all connects. `SalixIM.LarkSocketRuntime` runs it once when it
   starts, never in its passes.
   """
   def index_socket_connects do
-    with {:ok, records} <- scan_connect_records(Keys.ctl_im_connects_all_prefix()) do
-      records
-      |> Enum.filter(&(socket_connect?(&1) and is_nil(&1["deleted_at"])))
-      |> Enum.reduce_while(:ok, fn rec, :ok ->
-        case index_socket_connect(rec) do
-          :ok -> {:cont, :ok}
-          error -> {:halt, error}
-        end
-      end)
-    end
+    unwrap_index_pass(index_all_connects_detailed(&index_socket_connect/1))
   end
 
   defp with_socket_secret(%{"provider" => "feishu"} = connect),
@@ -391,15 +388,182 @@ defmodule SalixIM.ProviderConnects do
 
   defp with_socket_secret(connect), do: connect
 
+  defp polled_connect?(rec),
+    do:
+      rec["provider"] in ["telegram", "wechat"] and
+        rec["runtime_mode"] != "webhook" and
+        rec["status"] != "pending"
+
+  @doc """
+  Indexes a polled Telegram or WeChat connect for
+  `list_runtime_provider_connects/1`. Any other connect is left out.
+  """
+  def index_polled_connect(rec) when is_map(rec) do
+    if polled_connect?(rec) do
+      with group_id when is_binary(group_id) <- rec["group_id"],
+           connect_id when is_binary(connect_id) <- rec["connect_id"],
+           group_id = String.trim(group_id),
+           connect_id = String.trim(connect_id),
+           true <- group_id != "" and connect_id != "" do
+        case CasRecord.ensure(Keys.ctl_im_polled_connect(connect_id), fn ->
+               %{
+                 "group_id" => group_id,
+                 "connect_id" => connect_id,
+                 "created_at" => now()
+               }
+             end) do
+          {:ok, %{"group_id" => ^group_id, "connect_id" => ^connect_id}} -> :ok
+          {:ok, _other} -> {:error, :connect_index_conflict}
+          other -> other
+        end
+      else
+        _ -> {:error, :invalid_connect_record}
+      end
+    else
+      :ok
+    end
+  end
+
+  def index_polled_connect(_rec), do: {:error, :invalid_connect_record}
+
+  @doc """
+  Indexes every polled connect (and legacy Slack `oauth_state` entry) stored
+  before the indexes existed: one paginated scan of all connects.
+  """
+  def index_polled_connects do
+    unwrap_index_pass(index_polled_connects_pass())
+  end
+
+  @doc """
+  One startup backfill pass that indexes polled connects and legacy Slack
+  `oauth_state` entries, returning `{:partial, failed_keys, first_error}` when
+  specific connect keys failed so the caller can retry only those keys without
+  re-listing `ctl/im_connects/`.
+  """
+  def index_polled_connects_pass do
+    index_all_connects_detailed(&index_polled_and_oauth_record/1)
+  end
+
+  @doc """
+  Retries indexing only the specific `ctl/im_connects/` keys that failed during
+  a previous startup backfill pass, without listing `ctl/im_connects/`.
+  """
+  def retry_index_polled_connects(failed_keys) when is_list(failed_keys) do
+    {remaining_rev, first_error} =
+      Enum.reduce(failed_keys, {[], nil}, fn key, {rem_acc, err_acc} ->
+        case index_connect_key(key, &index_polled_and_oauth_record/1, allow_not_found?: true) do
+          :ok -> {rem_acc, err_acc}
+          {:error, _} = err -> {[key | rem_acc], err_acc || err}
+        end
+      end)
+
+    case remaining_rev do
+      [] -> :ok
+      keys -> {:partial, Enum.reverse(keys), first_error}
+    end
+  end
+
+  @doc """
+  Indexes every live Slack connect's `oauth_state` for O(1) OAuth callback
+  resolution.
+  """
+  def index_slack_oauth_states do
+    unwrap_index_pass(index_all_connects_detailed(&index_slack_oauth_record/1))
+  end
+
+  defp index_polled_and_oauth_record(rec) do
+    polled_res = index_polled_connect(rec)
+    oauth_res = index_slack_oauth_record(rec)
+
+    case {polled_res, oauth_res} do
+      {:ok, :ok} -> :ok
+      {{:error, _} = err, _} -> err
+      {_, {:error, _} = err} -> err
+    end
+  end
+
+  defp index_slack_oauth_record(%{"provider" => "slack"} = rec) do
+    case rec["oauth_state"] do
+      nil ->
+        :ok
+
+      state when is_binary(state) ->
+        case String.trim(state) do
+          "" -> :ok
+          trimmed -> index_slack_oauth_state(rec["group_id"], rec["connect_id"], trimmed)
+        end
+
+      _non_binary ->
+        {:error, :invalid_connect_record}
+    end
+  end
+
+  defp index_slack_oauth_record(_rec), do: :ok
+
+  defp unwrap_index_pass(:ok), do: :ok
+  defp unwrap_index_pass({:partial, _failed_keys, first_error}), do: first_error
+  defp unwrap_index_pass({:error, _reason} = error), do: error
+
+  defp load_indexed_polled_connects(objects) do
+    Enum.reduce_while(objects, {:ok, []}, fn object, {:ok, acc} ->
+      case indexed_polled_connect(object) do
+        {:ok, :skip} -> {:cont, {:ok, acc}}
+        {:ok, rec} -> {:cont, {:ok, [rec | acc]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, records} -> {:ok, Enum.reverse(records)}
+      error -> error
+    end
+  end
+
+  defp indexed_polled_connect(%{key: key}) do
+    case CasRecord.get(key, :invalid_connect_index) do
+      {:ok, %{"group_id" => group_id, "connect_id" => connect_id} = entry}
+      when is_binary(group_id) and group_id != "" and is_binary(connect_id) and connect_id != "" ->
+        connect_key = Keys.ctl_im_connect(group_id, connect_id)
+
+        case CasRecord.get(connect_key, :invalid_connect_record) do
+          {:ok, rec} ->
+            if polled_connect?(rec) and is_nil(rec["deleted_at"]) and
+                 rec["group_id"] == group_id and rec["connect_id"] == connect_id do
+              {:ok, rec}
+            else
+              _ = S3.delete(key)
+              {:ok, :skip}
+            end
+
+          {:error, :not_found} ->
+            if now() - num(entry["created_at"]) > @socket_index_grace_ms do
+              _ = S3.delete(key)
+            end
+
+            {:ok, :skip}
+
+          {:error, reason} ->
+            {:error, {:connect_record_unavailable, connect_key, reason}}
+        end
+
+      {:ok, _malformed} ->
+        {:error, {:connect_record_unavailable, key, :invalid_connect_index}}
+
+      {:error, :not_found} ->
+        {:ok, :skip}
+
+      {:error, reason} ->
+        {:error, {:connect_record_unavailable, key, reason}}
+    end
+  end
+
   def list_runtime_provider_connects(providers \\ ["telegram", "wechat"]) do
     providers = providers |> List.wrap() |> Enum.map(&trim/1)
 
-    with {:ok, records} <- scan_connect_records(Keys.ctl_im_connects_all_prefix()) do
+    with {:ok, objects} <- list_s3_objects_paginated(Keys.ctl_im_polled_connects_prefix()),
+         {:ok, records} <- load_indexed_polled_connects(objects) do
       {:ok,
        records
-       |> Enum.reject(& &1["deleted_at"])
        |> Enum.reject(& &1["disabled_at"])
-       |> Enum.reject(&(&1["runtime_mode"] == "webhook"))
        |> Enum.filter(&(&1["provider"] in providers))
        |> Enum.filter(&tool_visible_connect?/1)
        |> Enum.sort_by(&{&1["provider"] || "", &1["created_at"] || 0, &1["connect_id"] || ""})}
@@ -420,6 +584,7 @@ defmodule SalixIM.ProviderConnects do
          :ok <- ProviderIdentity.ensure_available("slack", app_id) do
       now = now()
       connect_id = Ids.new_connect_id()
+      oauth_state = random_id()
 
       rec =
         %{
@@ -442,7 +607,7 @@ defmodule SalixIM.ProviderConnects do
           "connect_generation" => ULID.generate(),
           "triage_activation_generation" => ULID.generate(),
           "triage_enabled" => false,
-          "oauth_state" => random_id(),
+          "oauth_state" => oauth_state,
           "oauth_completed_at" => 0,
           "member_scope" => Members.initial_scope(attrs),
           "created_at" => now,
@@ -457,10 +622,18 @@ defmodule SalixIM.ProviderConnects do
 
       with :ok <-
              ProviderIdentity.reserve_provider("slack", app_id, tenant_id, group_id, connect_id),
-           {:ok, rec} <- CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
-        InstallationCache.changed(rec)
-        observe_search_connect(rec)
-        {:ok, im_connect_public(rec)}
+           :ok <- index_slack_oauth_state(group_id, connect_id, oauth_state) do
+        case CasRecord.create(Keys.ctl_im_connect(group_id, connect_id), rec) do
+          {:ok, rec} ->
+            InstallationCache.changed(rec)
+            observe_search_connect(rec)
+            {:ok, im_connect_public(rec)}
+
+          other ->
+            delete_slack_oauth_state_index(oauth_state)
+            _ = ProviderIdentity.release_provider("slack", app_id, connect_id)
+            other
+        end
       else
         other ->
           _ = ProviderIdentity.release_provider("slack", app_id, connect_id)
@@ -476,50 +649,65 @@ defmodule SalixIM.ProviderConnects do
          next_app_id <- nonblank(attrs["app_id"], current["app_id"]),
          {:ok, inbound_agent, inbound_tasks} <- resolve_slack_inbound(group, attrs, current),
          :ok <- ProviderIdentity.ensure_available("slack", next_app_id, connect_id) do
-      ProviderIdentity.update(
-        "slack",
-        tenant_id,
-        group_id,
-        connect_id,
-        current["app_id"],
-        next_app_id,
-        fn ->
-          # Test pause point INSIDE the protocol's in-flight window: the
-          # NEW identity is reserved, the canonical CAS has not landed.
-          ProviderIdentityBarrier.hit(:connect_update_canonical)
+      new_oauth_state = if attrs["reset_oauth"] == true, do: random_id(), else: nil
 
-          update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
-            rec
-            |> maybe_revoke_slack_triage_on_update(
-              next_app_id,
-              inbound_agent["agent_id"],
-              attrs
-            )
-            |> maybe_put_nonblank("app_name", attrs["app_name"])
-            |> then(fn record ->
-              if current["app_id"] == next_app_id,
-                do: record,
-                else:
-                  Map.put(record, "slack_commands", %{
-                    "app_id" => next_app_id,
-                    "revision" => 0,
-                    "commands" => [],
-                    "status" => "not_configured"
-                  })
+      with :ok <-
+             if(new_oauth_state,
+               do: index_slack_oauth_state(group_id, connect_id, new_oauth_state),
+               else: :ok
+             ) do
+        ProviderIdentity.update(
+          "slack",
+          tenant_id,
+          group_id,
+          connect_id,
+          current["app_id"],
+          next_app_id,
+          fn ->
+            # Test pause point INSIDE the protocol's in-flight window: the
+            # NEW identity is reserved, the canonical CAS has not landed.
+            ProviderIdentityBarrier.hit(:connect_update_canonical)
+
+            update_existing(Keys.ctl_im_connect(group_id, connect_id), fn rec ->
+              rec
+              |> maybe_revoke_slack_triage_on_update(
+                next_app_id,
+                inbound_agent["agent_id"],
+                attrs
+              )
+              |> maybe_put_nonblank("app_name", attrs["app_name"])
+              |> then(fn record ->
+                if current["app_id"] == next_app_id,
+                  do: record,
+                  else:
+                    Map.put(record, "slack_commands", %{
+                      "app_id" => next_app_id,
+                      "revision" => 0,
+                      "commands" => [],
+                      "status" => "not_configured"
+                    })
+              end)
+              |> Map.put("app_id", next_app_id)
+              |> maybe_put_nonblank("client_id", attrs["client_id"])
+              |> maybe_put_nonblank("client_secret", attrs["client_secret"])
+              |> maybe_put_nonblank("signing_secret", attrs["signing_secret"])
+              |> Map.put("inbound_agent_id", inbound_agent["agent_id"])
+              |> put_inbound_tasks(inbound_tasks)
+              |> maybe_reset_slack_oauth(new_oauth_state)
+              |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
+              |> Map.put("updated_at", now())
             end)
-            |> Map.put("app_id", next_app_id)
-            |> maybe_put_nonblank("client_id", attrs["client_id"])
-            |> maybe_put_nonblank("client_secret", attrs["client_secret"])
-            |> maybe_put_nonblank("signing_secret", attrs["signing_secret"])
-            |> Map.put("inbound_agent_id", inbound_agent["agent_id"])
-            |> put_inbound_tasks(inbound_tasks)
-            |> maybe_reset_slack_oauth(attrs["reset_oauth"] == true)
-            |> maybe_put_slack_auto_join(attrs["auto_join_public_channels"])
-            |> Map.put("updated_at", now())
-          end)
+          end
+        )
+        |> case do
+          {:ok, _rec} = ok ->
+            public_result(ok)
+
+          other ->
+            if new_oauth_state, do: delete_slack_oauth_state_index(new_oauth_state)
+            other
         end
-      )
-      |> public_result()
+      end
     else
       false -> {:error, :not_found}
       other -> other
@@ -541,7 +729,8 @@ defmodule SalixIM.ProviderConnects do
                |> put_telegram_bot_fields(attrs, bot)
                |> put_telegram_allowed_chats(allowed)
              end,
-             identity: {"telegram", trim(bot["id"])}
+             identity: {"telegram", trim(bot["id"])},
+             index: &index_polled_connect/1
            ) do
       sync_telegram_commands(rec, attrs)
       {:ok, rec}
@@ -1592,19 +1781,13 @@ defmodule SalixIM.ProviderConnects do
   `@socket_index_grace_ms`: the entry is written before the connect.
   """
   def list_wecom_connects do
-    with {:ok, %{objects: objects, next: nil}}
-         when length(objects) <= @connect_scan_max_records <-
-           S3.list(Keys.ctl_im_wecom_connects_prefix(), max_keys: @connect_scan_max_records) do
+    with {:ok, objects} <- list_s3_objects_paginated(Keys.ctl_im_wecom_connects_prefix()) do
       {:ok,
        objects
        |> Enum.flat_map(&indexed_wecom_connect/1)
        |> Enum.reject(& &1["disabled_at"])
        |> Enum.filter(&tool_visible_connect?/1)
        |> Enum.sort_by(&{&1["created_at"] || 0, &1["connect_id"] || ""})}
-    else
-      {:ok, %{next: _continuation}} -> {:error, :connect_scan_limit_exceeded}
-      {:error, _reason} = error -> error
-      other -> {:error, {:connect_scan_failed, other}}
     end
   end
 
@@ -1669,6 +1852,14 @@ defmodule SalixIM.ProviderConnects do
 
   defdelegate update_voice_preferences(tenant_id, group_id, changes), to: SalixIM.VoiceConnects
   defdelegate voice_preferences(group_id, connect_id), to: SalixIM.VoiceConnects
+
+  defdelegate dispatch_quick_cua_task(group_id, router_agent_id, attrs),
+    to: SalixIM.QuickCuaTask,
+    as: :dispatch
+
+  defdelegate cancel_quick_cua_task(group_id, conversation_id),
+    to: SalixIM.QuickCuaTask,
+    as: :cancel
 
   # ---- signal (SalixIM.SignalConnects owns the Signal connect contract) ----
 
@@ -1792,6 +1983,10 @@ defmodule SalixIM.ProviderConnects do
         # not strand the provider reservation permanently.
         {:ok, deleted} ->
           drop_directory_copy(deleted)
+
+          if deleted["provider"] == "slack",
+            do: delete_slack_oauth_state_index(deleted["oauth_state"])
+
           # Both run on every retry; neither waits for the other.
           identity = ProviderIdentity.release(deleted)
           triage = retire_group_triage(deleted)
@@ -1865,52 +2060,140 @@ defmodule SalixIM.ProviderConnects do
   defp drop_directory_copy(_connect), do: :ok
 
   def find_slack_im_connect_by_oauth_state(state) do
-    state = trim(state)
+    case non_blank_binary(state) do
+      nil ->
+        {:error, :not_found}
 
-    with {:ok, records} <- scan_connect_records(Keys.ctl_im_connects_all_prefix()) do
-      records
-      |> Enum.find(fn rec ->
-        rec["provider"] == "slack" and rec["oauth_state"] == state and is_nil(rec["deleted_at"])
-      end)
-      |> case do
-        nil -> {:error, :not_found}
-        rec -> {:ok, rec}
-      end
+      state ->
+        index_key = Keys.ctl_im_slack_oauth_state(state)
+
+        case CasRecord.get(index_key, :invalid_connect_index) do
+          {:ok, %{"group_id" => group_id, "connect_id" => connect_id}}
+          when is_binary(group_id) and group_id != "" and is_binary(connect_id) and
+                 connect_id != "" ->
+            connect_key = Keys.ctl_im_connect(group_id, connect_id)
+
+            case CasRecord.get(connect_key, :invalid_connect_record) do
+              {:ok, rec} ->
+                if rec["provider"] == "slack" and rec["oauth_state"] == state and
+                     is_nil(rec["deleted_at"]) and rec["group_id"] == group_id and
+                     rec["connect_id"] == connect_id do
+                  {:ok, rec}
+                else
+                  _ = S3.delete(index_key)
+                  {:error, :not_found}
+                end
+
+              {:error, :not_found} ->
+                _ = S3.delete(index_key)
+                {:error, :not_found}
+
+              {:error, reason} ->
+                {:error, {:connect_record_unavailable, connect_key, reason}}
+            end
+
+          {:ok, _malformed} ->
+            {:error, {:connect_record_unavailable, index_key, :invalid_connect_index}}
+
+          {:error, :not_found} ->
+            {:error, :not_found}
+
+          {:error, reason} ->
+            {:error, {:connect_record_unavailable, index_key, reason}}
+        end
     end
   end
 
+  defp index_slack_oauth_state(group_id, connect_id, state)
+       when is_binary(group_id) and is_binary(connect_id) and is_binary(state) do
+    state = String.trim(state)
+    group_id = String.trim(group_id)
+    connect_id = String.trim(connect_id)
+
+    cond do
+      state == "" ->
+        :ok
+
+      group_id == "" or connect_id == "" ->
+        {:error, :invalid_connect_record}
+
+      true ->
+        case CasRecord.ensure(Keys.ctl_im_slack_oauth_state(state), fn ->
+               %{
+                 "group_id" => group_id,
+                 "connect_id" => connect_id,
+                 "created_at" => now()
+               }
+             end) do
+          {:ok, %{"group_id" => ^group_id, "connect_id" => ^connect_id}} -> :ok
+          {:ok, _other} -> {:error, :connect_index_conflict}
+          other -> other
+        end
+    end
+  end
+
+  defp index_slack_oauth_state(_group_id, _connect_id, nil), do: :ok
+
+  defp index_slack_oauth_state(_group_id, _connect_id, _state),
+    do: {:error, :invalid_connect_record}
+
+  defp delete_slack_oauth_state_index(state) do
+    case non_blank_binary(state) do
+      nil ->
+        :ok
+
+      trimmed ->
+        _ = S3.delete(Keys.ctl_im_slack_oauth_state(trimmed))
+        :ok
+    end
+  end
+
+  defp non_blank_binary(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp non_blank_binary(_value), do: nil
+
   def complete_slack_im_connect_oauth(connect, oauth) do
     key = Keys.ctl_im_connect(connect["group_id"], connect["connect_id"])
+    expected_state = non_blank_binary(connect["oauth_state"])
     now = now()
 
     update_existing(key, fn current ->
-      case prepare_slack_triage_oauth_completion(current, oauth) do
-        {:error, _reason} = error ->
-          error
+      if expected_state != nil and current["oauth_state"] != expected_state do
+        {:error, :stale_oauth_state}
+      else
+        case prepare_slack_triage_oauth_completion(current, oauth) do
+          {:error, _reason} = error ->
+            error
 
-        rec ->
-          rec
-          |> Map.put("bot_token", oauth["bot_token"])
-          |> Map.put("bot_id", oauth["bot_id"])
-          |> Map.put("bot_user_id", oauth["bot_user_id"])
-          |> Map.put("bot_username", oauth["bot_username"])
-          |> Map.put("workspace_id", oauth["workspace_id"])
-          |> Map.put("workspace_name", oauth["workspace_name"])
-          |> put_optional_slack_workspace_url(oauth["workspace_url"])
-          |> Map.put("enterprise_id", oauth["enterprise_id"])
-          |> Map.put("owner_user_id", oauth["owner_user_id"])
-          # `oauth_completed_at` is a Triage-authority member and every captured
-          # pin compares the authority map byte-exactly, so a completion that
-          # moves the timestamp — including a plain re-completion of the SAME
-          # Slack identity — must retire those pins under a fresh generation.
-          # Fencing it here is what makes the reply-settlement model's premise
-          # true: every connect-owned change that retires a pinnable authority
-          # carries a generation rotation, so no captured pin can survive a
-          # change it cannot see.
-          |> Map.put("oauth_completed_at", now)
-          |> Map.put("updated_at", now)
-          |> fence_slack_triage_authority_change(current)
-          |> put_slack_scope_snapshot(oauth)
+          rec ->
+            rec
+            |> Map.put("bot_token", oauth["bot_token"])
+            |> Map.put("bot_id", oauth["bot_id"])
+            |> Map.put("bot_user_id", oauth["bot_user_id"])
+            |> Map.put("bot_username", oauth["bot_username"])
+            |> Map.put("workspace_id", oauth["workspace_id"])
+            |> Map.put("workspace_name", oauth["workspace_name"])
+            |> put_optional_slack_workspace_url(oauth["workspace_url"])
+            |> Map.put("enterprise_id", oauth["enterprise_id"])
+            |> Map.put("owner_user_id", oauth["owner_user_id"])
+            # `oauth_completed_at` is a Triage-authority member and every captured
+            # pin compares the authority map byte-exactly, so a completion that
+            # moves the timestamp — including a plain re-completion of the SAME
+            # Slack identity — must retire those pins under a fresh generation.
+            # Fencing it here is what makes the reply-settlement model's premise
+            # true: every connect-owned change that retires a pinnable authority
+            # carries a generation rotation, so no captured pin can survive a
+            # change it cannot see.
+            |> Map.put("oauth_completed_at", now)
+            |> Map.put("updated_at", now)
+            |> fence_slack_triage_authority_change(current)
+            |> put_slack_scope_snapshot(oauth)
+        end
       end
     end)
     |> public_result()
@@ -2625,15 +2908,14 @@ defmodule SalixIM.ProviderConnects do
   def find_active_im_connect_by_id(connect_id) do
     connect_id = trim(connect_id)
 
-    with {:ok, records} <- scan_connect_records(Keys.ctl_im_connects_all_prefix()) do
-      records
-      |> Enum.find(fn rec ->
-        rec["connect_id"] == connect_id and is_nil(rec["deleted_at"]) and
-          is_nil(rec["disabled_at"])
-      end)
-      |> case do
-        nil -> {:error, :not_found}
-        rec -> {:ok, rec}
+    if connect_id == "" do
+      {:error, :not_found}
+    else
+      with {:ok, active} <- find_active_im_connects_by_ids([connect_id]) do
+        case Map.fetch(active, connect_id) do
+          {:ok, rec} -> {:ok, rec}
+          :error -> {:error, :not_found}
+        end
       end
     end
   end
@@ -2641,7 +2923,7 @@ defmodule SalixIM.ProviderConnects do
   defp maybe_start_after(opts, nil), do: opts
   defp maybe_start_after(opts, key), do: Keyword.put(opts, :start_after, key)
 
-  @doc "Resolve configured connect ids with one bounded scan, never one global scan per id."
+  @doc "Resolve configured connect ids with one bounded paginated scan, never one global scan per id."
   def find_active_im_connects_by_ids(connect_ids, provider \\ nil) do
     requested =
       connect_ids
@@ -2653,24 +2935,25 @@ defmodule SalixIM.ProviderConnects do
     if MapSet.size(requested) == 0 do
       {:ok, %{}}
     else
-      case S3.list(Keys.ctl_im_connects_all_prefix(), max_keys: @active_connect_lookup_max_keys) do
-        {:ok, %{objects: objects, next: next}} ->
-          with {:ok, seen, active} <- collect_requested_connects(objects, requested, provider) do
-            unresolved = MapSet.difference(requested, seen)
-
-            if next && MapSet.size(unresolved) > 0,
-              do: {:error, :active_connect_lookup_limit_exceeded},
-              else: {:ok, active}
-          end
-
-        {:error, _} = error ->
-          error
+      with {:ok, {_seen, active}} <-
+             reduce_s3_pages(
+               Keys.ctl_im_connects_all_prefix(),
+               active_connect_lookup_page_size(),
+               {MapSet.new(), %{}},
+               fn objects, {seen, active} ->
+                 case collect_requested_connects(objects, requested, provider, seen, active) do
+                   {:ok, next_seen, next_active} -> {:cont, {next_seen, next_active}}
+                   {:error, _reason} = error -> {:halt, error}
+                 end
+               end
+             ) do
+        {:ok, active}
       end
     end
   end
 
-  defp collect_requested_connects(objects, requested, provider) do
-    Enum.reduce_while(objects, {:ok, MapSet.new(), %{}}, fn object, {:ok, seen, active} ->
+  defp collect_requested_connects(objects, requested, provider, seen, active) do
+    Enum.reduce_while(objects, {:ok, seen, active}, fn object, {:ok, seen, active} ->
       connect_id = connect_id_from_key(object.key)
 
       if MapSet.member?(requested, connect_id) do
@@ -2699,6 +2982,156 @@ defmodule SalixIM.ProviderConnects do
       end
     end)
   end
+
+  defp connect_scan_page_size,
+    do: SystemsRuntime.get_env(:salix_im, :connect_scan_page_size, @connect_scan_max_records)
+
+  defp active_connect_lookup_page_size,
+    do:
+      SystemsRuntime.get_env(
+        :salix_im,
+        :active_connect_lookup_page_size,
+        @active_connect_lookup_max_keys
+      )
+
+  defp reduce_s3_pages(prefix, page_size, initial_acc, fun) do
+    do_reduce_s3_pages(prefix, page_size, nil, nil, MapSet.new(), initial_acc, fun)
+  end
+
+  defp do_reduce_s3_pages(prefix, page_size, token, last_key, seen_tokens, acc, fun) do
+    opts =
+      [max_keys: page_size] ++
+        if(continuation?(token), do: [continuation_token: token], else: [])
+
+    case S3.list(prefix, opts) do
+      {:ok, %{objects: objects, next: next}} when is_list(objects) ->
+        with :ok <- validate_s3_page(objects, last_key, token, next, seen_tokens) do
+          next_last_key =
+            case List.last(objects) do
+              %{key: key} -> key
+              _ -> last_key
+            end
+
+          case fun.(objects, acc) do
+            {:cont, next_acc} ->
+              if continuation?(next) do
+                do_reduce_s3_pages(
+                  prefix,
+                  page_size,
+                  next,
+                  next_last_key,
+                  MapSet.put(seen_tokens, next),
+                  next_acc,
+                  fun
+                )
+              else
+                {:ok, next_acc}
+              end
+
+            {:halt, result} ->
+              result
+          end
+        end
+
+      {:error, _reason} = error ->
+        error
+
+      other ->
+        {:error, {:connect_scan_failed, other}}
+    end
+  end
+
+  defp validate_s3_page(objects, last_key, token, next, seen_tokens) do
+    keys = Enum.map(objects, &Map.get(&1, :key))
+
+    valid_keys? =
+      Enum.all?(keys, &is_binary/1) and
+        keys == Enum.sort(keys) and
+        keys == Enum.uniq(keys) and
+        (is_nil(last_key) or Enum.all?(keys, &(&1 > last_key)))
+
+    valid_next? =
+      if continuation?(next) do
+        objects != [] and next != token and not MapSet.member?(seen_tokens, next)
+      else
+        true
+      end
+
+    if valid_keys? and valid_next?,
+      do: :ok,
+      else: {:error, {:connect_scan_failed, :invalid_continuation_page}}
+  end
+
+  defp list_s3_objects_paginated(prefix, page_size \\ connect_scan_page_size()) do
+    with {:ok, pages} <-
+           reduce_s3_pages(prefix, page_size, [], fn objects, acc ->
+             {:cont, [objects | acc]}
+           end) do
+      {:ok, pages |> Enum.reverse() |> List.flatten()}
+    end
+  end
+
+  defp index_all_connects_detailed(indexer) do
+    case reduce_s3_pages(
+           Keys.ctl_im_connects_all_prefix(),
+           connect_scan_page_size(),
+           {[], nil},
+           fn objects, {failed_rev, first_error} ->
+             {next_failed, next_error} =
+               Enum.reduce(objects, {failed_rev, first_error}, fn %{key: key}, {f_acc, err} ->
+                 case index_connect_key(key, indexer, allow_not_found?: false) do
+                   :ok -> {f_acc, err}
+                   {:error, _} = key_err -> {[key | f_acc], err || key_err}
+                 end
+               end)
+
+             {:cont, {next_failed, next_error}}
+           end
+         ) do
+      {:ok, {[], nil}} -> :ok
+      {:ok, {failed_rev, first_error}} -> {:partial, Enum.reverse(failed_rev), first_error}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp index_connect_key(key, indexer, opts) do
+    allow_not_found? = Keyword.get(opts, :allow_not_found?, false)
+
+    case CasRecord.get(key, :invalid_connect_record) do
+      {:ok, rec} ->
+        cond do
+          not valid_connect_key_coordinates?(rec, key) ->
+            {:error, {:connect_record_unavailable, key, :invalid_connect_record}}
+
+          not is_nil(rec["deleted_at"]) ->
+            :ok
+
+          true ->
+            indexer.(rec)
+        end
+
+      {:error, :not_found} when allow_not_found? ->
+        :ok
+
+      {:error, reason} ->
+        {:error, {:connect_record_unavailable, key, reason}}
+    end
+  rescue
+    exception ->
+      {:error,
+       {:connect_record_unavailable, key, {:index_record_exception, exception.__struct__}}}
+  end
+
+  defp valid_connect_key_coordinates?(
+         %{"group_id" => group_id, "connect_id" => connect_id},
+         key
+       )
+       when is_binary(group_id) and group_id != "" and is_binary(connect_id) and
+              connect_id != "" and is_binary(key) do
+    Keys.ctl_im_connect(group_id, connect_id) == key
+  end
+
+  defp valid_connect_key_coordinates?(_rec, _key), do: false
 
   defp scan_connect_records(prefix) do
     with {:ok, %{objects: objects, next: nil}}
@@ -3356,6 +3789,10 @@ defmodule SalixIM.ProviderConnects do
       {:ok, {previous, rec}} ->
         InstallationCache.changed(previous, rec)
         observe_search_connect(rec)
+
+        if previous["provider"] == "slack" and previous["oauth_state"] != rec["oauth_state"] do
+          delete_slack_oauth_state_index(previous["oauth_state"])
+        end
 
         # A connect that became a socket connect. One whose index entry is
         # not written is found by the next start of the socket runtime.
@@ -4224,11 +4661,11 @@ defmodule SalixIM.ProviderConnects do
     end
   end
 
-  defp maybe_reset_slack_oauth(rec, false), do: rec
+  defp maybe_reset_slack_oauth(rec, nil), do: rec
 
-  defp maybe_reset_slack_oauth(rec, true) do
+  defp maybe_reset_slack_oauth(rec, new_oauth_state) when is_binary(new_oauth_state) do
     rec
-    |> Map.put("oauth_state", random_id())
+    |> Map.put("oauth_state", new_oauth_state)
     |> Map.put("oauth_completed_at", 0)
     |> Map.put("triage_enabled", false)
     |> Map.delete("approved_channel_id")

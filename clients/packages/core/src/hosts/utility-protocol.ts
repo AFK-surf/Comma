@@ -493,9 +493,12 @@ export type VoiceCallSocketEvent =
   | { kind: "message"; text: string }
   | { kind: "closed"; code: number; reason: string };
 
-/** What the core asks of the voice call socket: open one with a voice key, send a text message, or close it. */
+/**
+ * What the core asks of the voice call socket: open one with a voice key (`textOnly`: Main keeps it alive with silence
+ * and acknowledges its audio, and the window's audio stays off), send a text message, or close it.
+ */
 export type VoiceCallSocketOp =
-  | { op: "open"; url: string; key: string }
+  | { op: "open"; url: string; key: string; textOnly?: boolean }
   | { op: "send"; text: string }
   | { op: "close" };
 

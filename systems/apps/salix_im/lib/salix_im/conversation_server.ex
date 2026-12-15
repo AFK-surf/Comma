@@ -138,6 +138,15 @@ defmodule SalixIM.ConversationServer do
   def set_task_status(_group_id, _conversation_id, _status, _version, _user_id),
     do: {:error, {:bad_request, "expected_updated_at must be a positive integer"}}
 
+  @doc false
+  def cancel_quick_cua_if_active(group_id, conversation_id)
+      when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and
+             conversation_id != "",
+      do: call(group_id, conversation_id, :cancel_quick_cua_if_active)
+
+  def cancel_quick_cua_if_active(_group_id, _conversation_id),
+    do: {:error, :invalid_conversation}
+
   @doc """
   Records where a Task runs now and its Worker participant as it is from now
   on, and writes the Worker its `notice` (`SalixIM.TaskRun`): `run` carries
@@ -602,6 +611,52 @@ defmodule SalixIM.ConversationServer do
 
   def mail_interaction(group_id, conversation_id, owner_id, agent_id, command),
     do: call(group_id, conversation_id, {:mail_interaction, owner_id, agent_id, command})
+
+  @doc """
+  Atomically marks a matching active automatic Home matter handled when its owner
+  dismisses its card.
+
+  Dispatches over the existing `:mail_interaction` actor tuple with an un-JSON-able
+  atom marker and no `generation` so older actors during a rolling deploy return a
+  clean rejection instead of crashing on an unknown command; those rejections are
+  mapped to a retryable `:owner_unreachable` error so the caller can retry safely.
+  """
+  def dismiss_mail_interaction_for_question(
+        group_id,
+        conversation_id,
+        owner_id,
+        key,
+        question_message_id,
+        dismiss_kind,
+        request_id,
+        agent_id \\ nil
+      ) do
+    command = %{
+      :internal_question_dismiss => true,
+      "action" => "dismiss_for_question",
+      "key" => key,
+      "question_message_id" => question_message_id,
+      "dismiss_kind" => dismiss_kind,
+      "request_id" => request_id
+    }
+
+    case call(group_id, conversation_id, {:mail_interaction, owner_id, agent_id, command}) do
+      {:error, reason}
+      when reason in [
+             :mail_source_changed,
+             :invalid_mail_source,
+             :mail_request_conflict,
+             :mail_operation_pending,
+             :mail_source_not_found,
+             :mail_owner_mismatch
+           ] ->
+        {:error,
+         {:owner_unreachable, group_id <> ":" <> conversation_id, :unsupported_mail_dismiss}}
+
+      other ->
+        other
+    end
+  end
 
   @doc "Applies one desktop T/R proposal command to the owner's Home matter."
   def mail_tr(group_id, conversation_id, owner_id, command) when is_map(command),

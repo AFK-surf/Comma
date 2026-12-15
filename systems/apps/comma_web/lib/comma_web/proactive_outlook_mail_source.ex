@@ -268,7 +268,7 @@ defmodule CommaWeb.ProactiveOutlookMailSource do
   defp outlook_url?(url) do
     case URI.parse(url) do
       %URI{scheme: "https", host: host, userinfo: nil} ->
-        host in ~w(outlook.office.com outlook.office365.com outlook.live.com)
+        host in ~w(outlook.office.com outlook.office365.com outlook.live.com outlook.cloud.microsoft)
 
       _ ->
         false

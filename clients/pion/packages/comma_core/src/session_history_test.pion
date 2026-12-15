@@ -358,3 +358,98 @@ test "tasks: sort_by_updated preserves descending order and tie stability for >3
     bucket = bucket - 1
   }
 }
+
+test "session_history: the computer-use card's history is read and followed apart from the panel's; each lets go of its own" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let a_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
+  let b_path = "/v1/comma/groups/g1/conversations/c1/participants/pb/history/events"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+  debug_assert(h.stream_open(a_path), "the card's stream")
+  // (the panel opens another participant's history: the card's stays)
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "pb", None)))
+  debug_assert(h.stream_open(a_path) && h.stream_open(b_path), "both streams open")
+  debug_assert(h.stream_accept(a_path, 200, ""), "the card's accepted")
+  let frame = "{\"conversation_id\":\"c1\",\"participant_id\":\"pa\",\"records\":[{\"id\":\"20\",\"kind\":\"user\",\"input_text\":\"go\",\"timestamp_ms\":1720000005000,\"content\":\"go\"}],\"live_records\":[],\"server_time_ms\":1720000007000,\"phase\":\"update\",\"checkpoint\":null}"
+  debug_assert(h.stream_push(a_path, "event: history\ndata: " + frame + "\n\n"), "the card's frame")
+  match (h.core.computer_use_history(), h.core.session_history()) {
+    (Some(a), Some(b)) => debug_assert(a.participant == "pa" && a.records.length() == 1 && b.participant == "pb" && b.records.length() == 0, "each its own")
+    _ => debug_assert(false, "both read")
+  }
+  // (the panel let go: the card's history and stream stay; the card's let go: gone, the panel's stays)
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearSessionHistory))
+  debug_assert(!h.stream_open(b_path) && h.stream_open(a_path) && h.core.computer_use_history() is Some(_), "the card's kept")
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "pb", None)))
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearComputerUseHistory))
+  debug_assert(!h.stream_open(a_path) && h.core.computer_use_history() is None && h.stream_open(b_path), "the card's gone, the panel's kept")
+}
+
+test "session_history: the card's stream that fails reconnects on its own timer, and nothing of it is left once let go" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let a_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+  debug_assert(h.stream_accept(a_path, 503, "{}"), "failed")
+  match h.core.computer_use_history() {
+    Some(v) => debug_assert(v.stream_status == "reconnecting", "reconnecting")
+    None => debug_assert(false, "view")
+  }
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::ClearComputerUseHistory))
+  h.advance(30000L)
+  debug_assert(!h.stream_open(a_path) && h.core.computer_use_history() is None, "no timer left to open it again")
+}
+
+test "session_history: signing out closes the card's history stream with the panel's" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let a_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+  debug_assert(h.stream_open(a_path), "open")
+  h.cmd(CoreCmd::SignOut)
+  h.advance(30000L)
+  debug_assert(!h.stream_open(a_path) && h.core.computer_use_history() is None, "closed, not opened again")
+}
+
+test "session_history: the card's history refused for good (403) keeps saying so; a page still on its way does not clear it" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let a_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
+  let page = "/v1/comma/groups/g1/conversations/c1/participants/pa/history?limit=50"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+  debug_assert(h.stream_accept(a_path, 403, "{}"), "refused")
+  debug_assert(h.respond("GET", page, 200, "{\"conversation_id\":\"c1\",\"participant_id\":\"pa\",\"records\":[{\"id\":\"9\",\"kind\":\"user\",\"input_text\":\"x\",\"timestamp_ms\":1720000009000,\"content\":\"x\"}],\"has_more\":false,\"next_before\":null}"), "the page, late")
+  match h.core.computer_use_history() {
+    Some(v) => debug_assert(v.stream_status == "closed" && v.error == "forbidden" && v.records.length() == 0, "still refused: \{v.stream_status} \{v.error} \{v.records.length()}")
+    None => debug_assert(false, "view")
+  }
+  h.advance(30000L)
+  debug_assert(!h.stream_open(a_path), "not opened again")
+}
+
+test "session_history: beside the panel's, the card's stream that failed opens again on its own and goes live" {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  let a_path = "/v1/comma/groups/g1/conversations/c1/participants/pa/history/events"
+  let b_path = "/v1/comma/groups/g1/conversations/c1/participants/pb/history/events"
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadSessionHistory("g1", "c1", "pb", None)))
+  h.cmd(CoreCmd::ChatMore(ChatMoreCmd::LoadComputerUseHistory("g1", "c1", "pa")))
+  debug_assert(h.stream_accept(b_path, 200, "") && h.stream_accept(a_path, 503, "{}"), "the panel's open, the card's failed")
+  h.advance(1000L)
+  debug_assert(h.stream_open(a_path) && h.stream_open(b_path), "the card's opened again, the panel's kept")
+  debug_assert(h.stream_accept(a_path, 200, ""), "accepted")
+  let frame = "{\"conversation_id\":\"c1\",\"participant_id\":\"pa\",\"records\":[],\"live_records\":[],\"server_time_ms\":1720000007000,\"phase\":\"update\",\"checkpoint\":null}"
+  debug_assert(h.stream_push(a_path, "event: history\ndata: " + frame + "\n\n"), "a frame")
+  match h.core.computer_use_history() {
+    Some(v) => debug_assert(v.stream_status == "live", "live again")
+    None => debug_assert(false, "view")
+  }
+  // (signing out: both closed, neither opened again)
+  h.cmd(CoreCmd::SignOut)
+  h.advance(30000L)
+  debug_assert(!h.stream_open(a_path) && !h.stream_open(b_path) && h.core.computer_use_history() is None && h.core.session_history() is None, "both gone")
+}

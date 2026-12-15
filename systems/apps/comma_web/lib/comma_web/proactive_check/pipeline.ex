@@ -17,6 +17,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
   alias CommaWeb.{
     MemberPortrait,
     ProactiveCheck,
+    ProactiveDirectHome,
     ProactiveEvidence,
     ProactiveOtpFastPath,
     ProactiveResearch,
@@ -373,7 +374,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
     permitted_sources =
       ProactiveTrust.allowed_research_sources(matter)
       |> then(fn list ->
-        if ProactiveEvidence.unfurl_allowed_item?(matter),
+        if ProactiveEvidence.unfurl_allowed_matter?(matter),
           do: list,
           else: Enum.reject(list, &(&1 == "web_read"))
       end)
@@ -395,7 +396,8 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
     with {:ok, answer} <-
            llm_port.(round_input,
              allow_investigate: can_investigate?,
-             allowed_research_sources: permitted_sources
+             allowed_research_sources: permitted_sources,
+             allow_card: ProactiveDirectHome.card_allowed?(matter)
            ),
          {:ok, decision} <-
            ProactiveCheck.decide(answer, matter, now, known,
@@ -487,7 +489,7 @@ defmodule CommaWeb.ProactiveCheck.Pipeline do
             research_opts =
               [
                 allowed_sources: ProactiveTrust.allowed_research_sources(matter),
-                allow_web_read: ProactiveEvidence.unfurl_allowed_item?(matter)
+                allow_web_read: ProactiveEvidence.unfurl_allowed_matter?(matter)
               ]
               |> then(fn opts ->
                 if is_integer(remaining_ms),

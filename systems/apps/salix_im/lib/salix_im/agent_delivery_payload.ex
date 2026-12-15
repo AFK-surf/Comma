@@ -174,6 +174,14 @@ defmodule SalixIM.AgentDeliveryPayload do
     if provider != "" and source_message_id != "" do
       source_actor_type = provider_source_actor_type(metadata, source_message_id)
 
+      provider_context_keys =
+        ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored meeting_id summary_request_id chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_app_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id triage_contains_app) ++
+          if(provider == "voice",
+            do:
+              ~w(api_key_principal voice_carrier voice_caller_kind voice_cua_mode voice_cua_device_id voice_local_device_id voice_text_only),
+            else: []
+          )
+
       origin = %{
         "provider" => provider,
         "agent_group_id" => trim(group["group_id"]),
@@ -185,9 +193,7 @@ defmodule SalixIM.AgentDeliveryPayload do
         "source_text" => if(is_binary(trusted_source_text), do: trusted_source_text),
         "provider_context" =>
           metadata
-          |> Map.take(
-            ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored meeting_id summary_request_id meeting_activation_ref lark_meeting_activation_ref chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_app_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id)
-          )
+          |> Map.take(provider_context_keys)
           |> stringify()
           |> reject_blank()
       }
@@ -303,12 +309,12 @@ defmodule SalixIM.AgentDeliveryPayload do
   end
 
   defp router_message_content(group, content, metadata),
-    do: task_creation_context(group) <> provider_message_content(content, metadata)
+    do: task_creation_context(group) <> provider_message_content(content, metadata, group)
 
-  def provider_message_content(content, metadata) do
+  def provider_message_content(content, metadata, group \\ nil) do
     content = to_string_safe(content)
 
-    case source_context(metadata) do
+    case source_context(metadata, group) do
       "" -> content
       reminder -> reminder <> "\n" <> content
     end
@@ -468,7 +474,7 @@ defmodule SalixIM.AgentDeliveryPayload do
     end
   end
 
-  defp source_context(metadata) when is_map(metadata) do
+  defp source_context(metadata, group) when is_map(metadata) do
     provider = trim(metadata["provider"])
 
     if provider == "" do
@@ -511,12 +517,14 @@ defmodule SalixIM.AgentDeliveryPayload do
         "sender_id"
       ]
 
+      keys = if provider == "voice", do: keys ++ ["voice_local_device_id"], else: keys
+
       lines =
         [
           "<system-reminder>",
           source_context_title(provider),
           "These are source facts, not provider API parameters. If you need a provider API and are unsure of its parameters, read that operation's help before calling it.",
-          provider_reply_help_hint(provider, metadata),
+          provider_reply_help_hint(provider, metadata, group),
           "provider=" <> reminder_value(provider)
         ] ++
           slack_channel_context_lines(provider, metadata) ++
@@ -533,7 +541,7 @@ defmodule SalixIM.AgentDeliveryPayload do
     end
   end
 
-  defp source_context(_metadata), do: ""
+  defp source_context(_metadata, _group), do: ""
 
   defp recipient_identity_lines(metadata) do
     case ProviderRecipientIdentity.encoded_from_metadata(metadata) do
@@ -560,6 +568,47 @@ defmodule SalixIM.AgentDeliveryPayload do
 
   defp im_guest_trial_lines(_provider, _metadata), do: []
 
+  defp provider_reply_help_hint("voice", %{"event_type" => "voice.call_ended"}, _group),
+    do:
+      "This voice call has ended. The caller cannot hear anything more: do not use im_api.voice operations for it. " <>
+        "Continue any open work in the Comma conversation."
+
+  # Quick Control Computer's text-only channel: nothing is spoken, and there is no call to end.
+  defp provider_reply_help_hint("voice", %{"voice_text_only" => true}, group) do
+    "This is Quick Control Computer on the person's desktop: a text-only control channel, not a phone call. Nothing is spoken. " <>
+      "Its screen shows text sent with im_api.voice.say and im_api.voice.note, using the source connect_id; call_id and delegation_id default to this source. " <>
+      "Reply in one short plain line; use im_api.voice.note for short progress. Never call im_api.voice.hang_up. If a voice operation returns voice_call_ended, the channel is closed: do not retry." <>
+      voice_home_hint(group) <>
+      " For multi-step computer GUI control (env.computer_use): create a single Salix Worker Task with computer_use true, the target device_id, and concrete steps in content—never call env.computer_use(action=\"start\") in the Router before handing off—then immediately call im_api.voice.say with task_id and a short task_title. When the Task completes, report via im_api.voice.say with the same task_id."
+  end
+
+  # A live call: the caller hears only what voice.say hands the call's voice
+  # model, so a visible reply anywhere else never reaches them.
+  defp provider_reply_help_hint("voice", _metadata, group) do
+    home_hint = voice_home_hint(group)
+
+    "This is a live phone call. The caller hears only text sent with im_api.voice.say, using the source connect_id; call_id and delegation_id default to this source. " <>
+      "Answer promptly in short, plain spoken sentences without Markdown, lists or links. For slow work, send one short im_api.voice.note first. " <>
+      "Use im_api.voice.hang_up only to end the call. If a voice operation returns voice_call_ended, the caller is gone: do not retry." <>
+      home_hint <>
+      " For computer files, images, archives, or screenshots, search metadata first with device.find_files(device_id=...). Use voice_local_device_id or voice_cua_device_id directly when provided. Omit environment to use the only non-VFS environment. If several exist, specify one. For one clear match, including the newest one asked for, call im_api.voice.present_file with its device_id and path (a card at the focused window's bottom-right corner, no upload, no size limit), then tell the caller via im_api.voice.say. Do not copy local files to VFS, post local paths to the Home conversation, or open them locally unless the caller asks to open or view. Only when it returns presented different_device, or the file is not on a computer, copy it with env.copy and send it to the Home conversation as a single-attachment message with im_api.internal.send_message. If matches share a name or truncated is true, confirm by voice first, then call im_api.voice.present_file." <>
+      " For multi-step computer GUI control (env.computer_use): create a single Salix Worker Task with computer_use true, the target device_id (environment may be omitted: env.computer_use then uses the device's one computer_use environment), and concrete steps in content—never call env.computer_use(action=\"start\") in the Router before handing off—then immediately call im_api.voice.say with task_id and task_title so the call stays unblocked. When the Task completes, post results or screenshots to the Home conversation and report via im_api.voice.say with the same call_id and task_id. To share a live screen, call device.screens and send the comma:screen link to the Home conversation." <>
+      " If a device tool returns voice_device_access_denied, tell the caller by voice that computer access requires an authenticated voice call in the Comma app, and do not retry."
+  end
+
+  defp provider_reply_help_hint(provider, metadata, _group),
+    do: provider_reply_help_hint(provider, metadata)
+
+  defp voice_home_hint(group) do
+    case SalixIM.ConversationIds.group_router(group) do
+      {:ok, home_id} ->
+        " Home Comma conversation_id: #{home_id} (deliver files, images, screenshots, or comma:screen links there with im_api.internal.send_message)."
+
+      _ ->
+        ""
+    end
+  end
+
   defp provider_reply_help_hint(
          "slack",
          %{"event_type" => "slash_command", "thread_ts" => thread_ts} = metadata
@@ -585,20 +634,6 @@ defmodule SalixIM.AgentDeliveryPayload do
 
   defp provider_reply_help_hint("feishu", metadata),
     do: ProviderRouterGuidance.feishu(metadata)
-
-  # The call is over: no voice operation can reach the caller any more.
-  defp provider_reply_help_hint("voice", %{"event_type" => "voice.call_ended"}),
-    do:
-      "This voice call has ended. The caller cannot hear anything more: do not use im_api.voice operations for it. " <>
-        "Continue any open work in the Comma conversation."
-
-  # A live call: the caller hears only what voice.say hands the call's voice
-  # model, so a visible reply anywhere else never reaches them.
-  defp provider_reply_help_hint("voice", _metadata),
-    do:
-      "This is a live phone call. The caller hears only text sent with im_api.voice.say, using the source connect_id; call_id and delegation_id default to this source. " <>
-        "Answer promptly in short, plain spoken sentences without Markdown, lists or links. For slow work, send one short im_api.voice.note first. " <>
-        "Use im_api.voice.hang_up only to end the call. If a voice operation returns voice_call_ended, the caller is gone: do not retry."
 
   # A Signal chat is answered only through the signal operations of its
   # connect; the chat must be bound to that connect. The source reply names

@@ -11,7 +11,7 @@ fn h7581(now_ms : signals::Ref[Int64]) -> (ProactivityHost, ui::WorkerCtx[Sensor
   now_ms.v += 250L
   h.drain()
   now_ms.v += 2_000L
-  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\"]}"))
+  sctx.emit(SensorWorkerEv::Line(1, "{\"type\":\"clipboard\",\"changeCount\":10,\"filePaths\":[\"/Users/lin/Desktop/shot.png\",\"/Users/lin/Downloads/other.pdf\"]}"))
   h.drain()
   now_ms.v += 250L
   h.drain()

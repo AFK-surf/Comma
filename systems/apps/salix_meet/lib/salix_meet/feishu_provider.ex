@@ -263,19 +263,8 @@ defmodule SalixMeet.FeishuProvider do
 
     with {:ok, requested_url} <- requested_meet_url(params) do
       cond do
-        requested_url != "" and requested_url in current_urls ->
-          {:ok, request(requested_url, [text], ref)}
-
         requested_url != "" ->
-          with {:ok, resolved} <- resolve_thread_request(connect, message, text, ref),
-               true <-
-                 trim(resolved["meet_url"]) == requested_url ||
-                   {:error, :meet_url_not_in_current_source} do
-            {:ok, resolved}
-          else
-            {:prompt, _text, _ref} -> {:error, :meet_url_not_in_current_source}
-            {:error, _} = error -> error
-          end
+          {:ok, request(requested_url, [text], ref)}
 
         length(current_urls) > 1 ->
           {:error, :ambiguous_meet_urls}

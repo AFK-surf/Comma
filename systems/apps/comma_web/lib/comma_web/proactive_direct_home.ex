@@ -20,7 +20,16 @@ defmodule CommaWeb.ProactiveDirectHome do
   """
 
   alias CommaWeb.{Proactive, ProactiveTrust, ProactiveUnreadFallback}
-  alias SalixIM.{ConversationQuestion, Conversations, MailInteraction}
+
+  alias SalixIM.{
+    ControlCommand,
+    ConversationQuestion,
+    Conversations,
+    MailInteraction,
+    ModelMentionTask,
+    RequestMention,
+    ShareMention
+  }
 
   @max_link_label_graphemes 48
   @max_reason_chars 240
@@ -29,9 +38,60 @@ defmodule CommaWeb.ProactiveDirectHome do
   @max_text_chars 1_600
   @max_fact_chars 160
   @max_linked_entries 4
+  @max_card_choices 3
+  @max_card_prompt_graphemes 140
+  @max_card_prompt_bytes 600
+  @max_card_label_graphemes 60
+  @max_card_label_bytes 240
+  @max_card_desc_graphemes 120
+  @max_card_desc_bytes 480
   @gate_page_limit 30
   @history_limit 12
   @fact_keys ~w(from author repo channelName sender)
+
+  @comma_marker_re ~r/\{comma:[^}]*(?:\}|$)/iu
+  @markdown_link_re ~r/\[([^\]]+)\]\((?:[^()\s]+|\([^()\s]*\))*\)/u
+  @bare_url_re ~r/(?<![A-Za-z0-9_])(?:(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|ftp|file|mailto|javascript|data|comma|tel):)(?:\[[^\s<>()\[\]"'）】，。；、]*\]|[^\s<>)\[\]"'）】，。；、])+|www\.(?:\[[^\s<>()\[\]"'）】，。；、]*\]|[^\s<>)\[\]"'）】，。；、])+)/iu
+  @slack_chan_labeled_re ~r/<#[CGD][A-Z0-9]{7,}\|([^>]+)>/
+  @slack_chan_bare_re ~r/<#[CGD][A-Z0-9]{7,}>/
+  @slack_user_labeled_re ~r/<@[UW][A-Z0-9]{7,}\|([^>]+)>/
+  @slack_user_bare_re ~r/<@[UW][A-Z0-9]{7,}>/
+  @raw_slack_prefixed_id_re ~r/(?<![A-Za-z0-9_])(?:#[CDG]|@[UW])(?=[A-Z0-9]*\d)[A-Z0-9]{7,}(?![A-Za-z0-9_])/
+  @raw_slack_bare_id_re ~r/(?<![A-Za-z0-9_])[CDGWU]\d[A-Z0-9]{6,}(?![A-Za-z0-9_])/
+  @raw_feishu_id_re ~r/(?<![A-Za-z0-9_])o[cu]_[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/
+  @invisible_format_re ~r/(?!\x{200D})[\p{Cf}\x{00AD}\x{034F}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180E}\x{3164}\x{FE00}-\x{FE0E}\x{FFA0}]+/u
+  @stray_zwj_re ~r/(?<![\p{Extended_Pictographic}\x{FE0F}\x{1F3FB}-\x{1F3FF}\x{20E3}])\x{200D}|\x{200D}(?![\p{Extended_Pictographic}\x{FE0F}])/u
+  @control_and_space_re ~r/[\x00-\x1F\x7F\p{Cc}\p{Zl}\p{Zp}\p{Zs}\s]+/u
+  @match_strip_re ~r/[\p{C}\p{Mn}\p{Me}\p{P}\p{S}\p{Z}\x{200D}\x{FE00}-\x{FE0F}]+/u
+
+  @dismiss_like_labels MapSet.new([
+                         "dismiss",
+                         "ignore",
+                         "skip",
+                         "close",
+                         "cancel",
+                         "nothanks",
+                         "notnow",
+                         "nevermind",
+                         "none",
+                         "nothing",
+                         "noaction",
+                         "noactionneeded",
+                         "先不用",
+                         "不用",
+                         "不用了",
+                         "不需要",
+                         "忽略",
+                         "关闭",
+                         "跳过",
+                         "算了",
+                         "暂不",
+                         "暂不处理",
+                         "先不管",
+                         "先不处理",
+                         "无需处理",
+                         "不需要处理"
+                       ])
 
   @doc "Whether routine Arm-C direct Home delivery is enabled."
   @spec enabled?() :: boolean()
@@ -112,7 +172,10 @@ defmodule CommaWeb.ProactiveDirectHome do
   @doc """
   Builds the `direct_home` payload for a routine Arm-C direct delivery,
   including shortened source link, optional Notebook footer, optional native
-  independent `ConversationQuestion` card, and bounded `router_context`.
+  independent `ConversationQuestion` card (preferring a sanitized contextual
+  `item["card"]` authored by screening, falling back to grounded execution
+  targets `sandbox_pr`, `sandbox_repo`, or `new_station_task`), and bounded
+  `router_context`.
   """
   @spec build(map()) :: map()
   def build(
@@ -146,7 +209,7 @@ defmodule CommaWeb.ProactiveDirectHome do
         base_text
       end
 
-    content = build_content(visible_text, pool, evidence["execution"], zh?)
+    content = build_content(visible_text, item, pool, evidence["execution"], zh?)
 
     direct_meta =
       %{
@@ -252,10 +315,215 @@ defmodule CommaWeb.ProactiveDirectHome do
   defp notebook_footer(false),
     do: "\n\nEverything else is in [Notebook.md](comma:system-file/Comma/Notebook.md)."
 
-  defp build_content(text, pool, execution, zh?) do
+  @doc """
+  Whether a proactive matter is eligible to carry a direct-delivery question
+  card. Blocks untrusted/junk items, verification codes, pre-meeting prep,
+  Gmail promotions rescues (`mentions_your_work`), `someday` items, and
+  non-deliverable decisions.
+  """
+  @spec card_allowed?(term()) :: boolean()
+  def card_allowed?(item) when is_map(item) do
+    decision = item["decision"]
+    role = item["role"] || get_in(item, ["assessment", "role"])
+    members = [item | List.wrap(item["members"])]
+
+    not ProactiveTrust.untrusted?(item) and
+      not Enum.any?(members, &code_pool?/1) and
+      not Enum.any?(members, &prep_item?/1) and
+      not Enum.any?(members, &(is_map(&1) and &1["relationship"] == "mentions_your_work")) and
+      role != "someday" and
+      decision in [nil, "interrupt", "ask", "signal"]
+  end
+
+  def card_allowed?(_item), do: false
+
+  @doc """
+  Validates and sanitizes an optional model-authored question card (`prompt`
+  plus 1 to 3 concrete `choices`) for direct Home delivery.
+
+  Returns `nil` when the matter is ineligible (`card_allowed?/1` is false),
+  when `card` is absent or malformed, or when no valid non-dismiss choice
+  remains after stripping URLs, raw provider IDs, internal `{comma:...}`
+  markers, control characters, and duplicates.
+  """
+  @spec sanitize_card(term(), term()) :: map() | nil
+  def sanitize_card(card, matter) when is_map(card) and is_map(matter) do
+    if card_allowed?(matter) do
+      prompt =
+        sanitize_card_text(
+          card["prompt"],
+          matter,
+          @max_card_prompt_graphemes,
+          @max_card_prompt_bytes
+        )
+
+      choices =
+        if is_binary(prompt) and is_list(card["choices"]) do
+          sanitize_card_choices(card["choices"], matter)
+        else
+          []
+        end
+
+      if is_binary(prompt) and choices != [] do
+        %{"prompt" => prompt, "choices" => choices}
+      else
+        nil
+      end
+    else
+      nil
+    end
+  end
+
+  def sanitize_card(_card, _matter), do: nil
+
+  defp sanitize_card_choices(raw_choices, matter) do
+    raw_choices
+    |> Enum.reduce({[], MapSet.new()}, fn
+      %{"label" => raw_label} = choice, {acc, seen} when length(acc) < @max_card_choices ->
+        label =
+          sanitize_card_text(
+            raw_label,
+            matter,
+            @max_card_label_graphemes,
+            @max_card_label_bytes
+          )
+
+        norm = if is_binary(label), do: normalize_for_match(label), else: ""
+
+        if is_binary(label) and norm != "" and safe_choice_label?(label) and
+             not MapSet.member?(@dismiss_like_labels, norm) and
+             not MapSet.member?(seen, norm) do
+          desc =
+            sanitize_card_text(
+              choice["description"],
+              matter,
+              @max_card_desc_graphemes,
+              @max_card_desc_bytes
+            )
+
+          entry =
+            if is_binary(desc) and normalize_for_match(desc) != norm,
+              do: %{"label" => label, "description" => desc},
+              else: %{"label" => label}
+
+          {[entry | acc], MapSet.put(seen, norm)}
+        else
+          {acc, seen}
+        end
+
+      _other, acc ->
+        acc
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp safe_choice_label?(label) when is_binary(label) do
+    content = [%{"type" => "text", "text" => label}]
+
+    ControlCommand.parse(label) == :none and
+      ModelMentionTask.parse(label, content) == :none and
+      ShareMention.parse(label, content) == :none and
+      RequestMention.parse(label, content) == :none
+  end
+
+  defp sanitize_card_text(value, matter, max_graphemes, max_bytes) when is_binary(value) do
+    if String.valid?(value) do
+      clean =
+        value
+        |> strip_invisible_chars()
+        |> strip_comma_markers()
+        |> Comma.ProviderDisplay.replace_raw_ids(matter)
+        |> then(&Regex.replace(@markdown_link_re, &1, "\\1"))
+        |> then(&Regex.replace(@bare_url_re, &1, ""))
+        |> then(&Regex.replace(@slack_chan_labeled_re, &1, "#\\1"))
+        |> then(&Regex.replace(@slack_chan_bare_re, &1, ""))
+        |> then(&Regex.replace(@slack_user_labeled_re, &1, "@\\1"))
+        |> then(&Regex.replace(@slack_user_bare_re, &1, ""))
+        |> then(&Regex.replace(@raw_slack_prefixed_id_re, &1, ""))
+        |> then(&Regex.replace(@raw_slack_bare_id_re, &1, ""))
+        |> then(&Regex.replace(@raw_feishu_id_re, &1, ""))
+        |> strip_comma_markers()
+        |> strip_invisible_chars()
+        |> then(&Regex.replace(@control_and_space_re, &1, " "))
+        |> String.trim()
+        |> strip_comma_markers()
+
+      cond do
+        clean == "" ->
+          nil
+
+        Regex.match?(@comma_marker_re, clean) or Regex.match?(@bare_url_re, clean) ->
+          nil
+
+        true ->
+          case clip_utf8_graphemes(clean, max_graphemes, max_bytes) do
+            nil ->
+              nil
+
+            clipped ->
+              if Regex.match?(@comma_marker_re, clipped) or Regex.match?(@bare_url_re, clipped),
+                do: nil,
+                else: clipped
+          end
+      end
+    else
+      nil
+    end
+  end
+
+  defp sanitize_card_text(_value, _matter, _max_graphemes, _max_bytes), do: nil
+
+  defp strip_invisible_chars(text) do
+    text
+    |> then(&Regex.replace(@invisible_format_re, &1, ""))
+    |> strip_stray_zwj()
+  end
+
+  defp strip_stray_zwj(text) do
+    next = Regex.replace(@stray_zwj_re, text, "")
+    if next == text, do: text, else: strip_stray_zwj(next)
+  end
+
+  defp strip_comma_markers(text) do
+    next = Regex.replace(@comma_marker_re, text, "")
+    if next == text, do: text, else: strip_comma_markers(next)
+  end
+
+  defp clip_utf8_graphemes(text, max_graphemes, max_bytes) do
+    text
+    |> String.graphemes()
+    |> Enum.take(max_graphemes)
+    |> Enum.reduce_while({[], 0}, fn g, {acc, used} ->
+      size = byte_size(g)
+
+      if used + size <= max_bytes do
+        {:cont, {[g | acc], used + size}}
+      else
+        {:halt, {acc, used}}
+      end
+    end)
+    |> elem(0)
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+    |> String.trim()
+    |> case do
+      "" -> nil
+      clipped -> clipped
+    end
+  end
+
+  defp normalize_for_match(text) when is_binary(text) do
+    text
+    |> String.normalize(:nfkc)
+    |> String.downcase()
+    |> then(&Regex.replace(@match_strip_re, &1, ""))
+  end
+
+  defp build_content(text, item, pool, execution, zh?) do
     text_block = %{"type" => "text", "text" => text}
 
-    case build_question_block(pool, execution, zh?) do
+    case build_question_block(item, pool, execution, zh?) do
       nil ->
         [text_block]
 
@@ -267,80 +535,137 @@ defmodule CommaWeb.ProactiveDirectHome do
     end
   end
 
-  defp build_question_block(pool, %{"actionable" => true, "suggested_actions" => actions}, zh?)
-       when pool not in ~w(code prep) and is_list(actions) and actions != [] do
-    action_choices =
-      actions
-      |> Enum.take(2)
-      |> Enum.with_index(1)
-      |> Enum.map(fn {suggestion, idx} ->
-        choice_from_suggestion(suggestion, idx, zh?)
-      end)
-      |> Enum.reject(&is_nil/1)
+  defp build_question_block(item, pool, execution, zh?) do
+    if pool in ~w(code prep) or not card_allowed?(item) do
+      nil
+    else
+      case sanitize_card(item["card"], item) do
+        %{"prompt" => prompt, "choices" => choices} ->
+          build_native_question(prompt, choices, zh?)
 
-    case action_choices do
-      [] ->
-        nil
-
-      choices ->
-        dismiss_choice = %{
-          "id" => "dismiss",
-          "label" => if(zh?, do: "先不用", else: "Dismiss"),
-          "action" => "close"
-        }
-
-        %{
-          "type" => "question",
-          "prompt" => if(zh?, do: "需要我怎么跟进？", else: "How would you like to proceed?"),
-          "choices" => choices ++ [dismiss_choice],
-          "multi_select" => false,
-          "allow_other" => true,
-          "skip_behavior" => "dismiss"
-        }
+        nil ->
+          build_grounded_question(execution, zh?)
+      end
     end
   end
 
-  defp build_question_block(_pool, _execution, _zh?), do: nil
+  defp build_grounded_question(%{"actionable" => true, "suggested_actions" => actions}, zh?)
+       when is_list(actions) and actions != [] do
+    choices =
+      actions
+      |> Enum.flat_map(&grounded_choice_parts(&1, zh?))
+      |> Enum.take(2)
+      |> Enum.map(fn {label, description} ->
+        case clip_text(description, 240) do
+          nil -> %{"label" => label}
+          desc -> %{"label" => label, "description" => desc}
+        end
+      end)
 
-  defp choice_from_suggestion(%{"kind" => kind} = suggestion, idx, zh?) do
+    case choices do
+      [] ->
+        nil
+
+      _ ->
+        prompt = if(zh?, do: "需要我怎么跟进？", else: "How would you like to proceed?")
+        build_native_question(prompt, choices, zh?)
+    end
+  end
+
+  defp build_grounded_question(_execution, _zh?), do: nil
+
+  defp build_native_question(prompt, choices, zh?) do
+    action_choices =
+      choices
+      |> Enum.with_index(1)
+      |> Enum.map(fn {choice, idx} ->
+        %{
+          "id" => "action_#{idx}",
+          "label" => choice["label"]
+        }
+        |> then(fn map ->
+          if idx == 1, do: Map.put(map, "recommended", true), else: map
+        end)
+        |> then(fn map ->
+          case choice["description"] do
+            desc when is_binary(desc) and desc != "" -> Map.put(map, "description", desc)
+            _ -> map
+          end
+        end)
+      end)
+
+    dismiss_choice = %{
+      "id" => "dismiss",
+      "label" => if(zh?, do: "先不用", else: "Dismiss"),
+      "action" => "close"
+    }
+
+    %{
+      "type" => "question",
+      "prompt" => prompt,
+      "choices" => action_choices ++ [dismiss_choice],
+      "multi_select" => false,
+      "allow_other" => true,
+      "skip_behavior" => "dismiss"
+    }
+  end
+
+  # Only grounded execution targets become direct-delivery buttons. The generic
+  # `draft_task` fallback stays in `router_context.execution` for the Router
+  # when the owner replies, instead of slapping a "Draft and follow up" card
+  # onto monitoring alerts, invites, or non-draftable reminders.
+  defp grounded_choice_parts(%{"kind" => kind} = suggestion, zh?) do
     {label, description} =
       case kind do
         "sandbox_pr" ->
-          repo = suggestion["repo"] || %{}
-          pr = repo["pull_request"]
-          repo_name = format_repo_name(repo)
+          case suggestion["repo"] do
+            %{"pull_request" => pr} = repo when is_integer(pr) and pr > 0 ->
+              case format_repo_name(repo) do
+                "" ->
+                  {nil, nil}
 
-          if zh? do
-            {"云端 Sandbox 处理 PR ##{pr}",
-             if(repo_name != "", do: "拉取 #{repo_name} PR ##{pr} 分支排查或评审", else: nil)}
-          else
-            {"Work on PR ##{pr} in Sandbox",
-             if(repo_name != "", do: "Inspect or review #{repo_name} PR ##{pr}", else: nil)}
+                repo_name ->
+                  if zh? do
+                    {"云端 Sandbox 处理 PR ##{pr}", "拉取 #{repo_name} PR ##{pr} 分支排查或评审"}
+                  else
+                    {"Work on PR ##{pr} in Sandbox", "Inspect or review #{repo_name} PR ##{pr}"}
+                  end
+              end
+
+            _ ->
+              {nil, nil}
           end
 
         "sandbox_repo" ->
-          repo_name = format_repo_name(suggestion["repo"] || %{})
+          case format_repo_name(suggestion["repo"]) do
+            "" ->
+              {nil, nil}
 
-          if zh? do
-            {"云端 Sandbox 查看 #{if(repo_name != "", do: repo_name, else: "仓库")}", nil}
-          else
-            {"Inspect #{if(repo_name != "", do: repo_name, else: "repository")} in Sandbox", nil}
+            repo_name ->
+              if zh? do
+                {"云端 Sandbox 查看 #{repo_name}", nil}
+              else
+                {"Inspect #{repo_name} in Sandbox", nil}
+              end
           end
 
         "new_station_task" ->
+          device_id =
+            case suggestion["runs_on"] do
+              %{"device_id" => id} when is_binary(id) -> String.trim(id)
+              _ -> ""
+            end
+
           station = clip_text(suggestion["station"], 40)
 
-          if zh? do
-            {"在 #{if(station, do: station, else: "本机站点")} 上开任务处理", nil}
+          if device_id != "" and is_binary(station) do
+            if zh? do
+              {"在 #{station} 上开任务处理", nil}
+            else
+              {"Start task on #{station}", nil}
+            end
           else
-            {"Start task on #{if(station, do: station, else: "station")}", nil}
-          end
-
-        "draft_task" ->
-          if zh? do
-            {"帮我起草并跟进", nil}
-          else
-            {"Draft and follow up", nil}
+            {nil, nil}
           end
 
         _ ->
@@ -348,31 +673,19 @@ defmodule CommaWeb.ProactiveDirectHome do
       end
 
     case clip_text(label, 120) do
-      nil ->
-        nil
-
-      clean_label ->
-        %{
-          "id" => "action_#{idx}",
-          "label" => clean_label
-        }
-        |> then(fn map ->
-          if idx == 1, do: Map.put(map, "recommended", true), else: map
-        end)
-        |> then(fn map ->
-          case clip_text(description, 240) do
-            nil -> map
-            desc -> Map.put(map, "description", desc)
-          end
-        end)
+      nil -> []
+      clean_label -> [{clean_label, description}]
     end
   end
 
-  defp choice_from_suggestion(_suggestion, _idx, _zh?), do: nil
+  defp grounded_choice_parts(_suggestion, _zh?), do: []
 
   defp format_repo_name(%{"owner" => owner, "name" => name})
-       when is_binary(owner) and owner != "" and is_binary(name) and name != "",
-       do: "#{owner}/#{name}"
+       when is_binary(owner) and is_binary(name) do
+    owner = String.trim(owner)
+    name = String.trim(name)
+    if owner != "" and name != "", do: "#{owner}/#{name}", else: ""
+  end
 
   defp format_repo_name(_repo), do: ""
 
@@ -387,9 +700,19 @@ defmodule CommaWeb.ProactiveDirectHome do
       "key and generation above; member timezone is #{tz}."
   end
 
-  defp code_pool?(item) do
+  defp code_pool?(item) when is_map(item) do
     item["pool"] == "code" or get_in(item, ["assessment", "code"]) == true
   end
+
+  defp code_pool?(_item), do: false
+
+  defp prep_item?(item) when is_map(item) do
+    item["pool"] == "prep" or item["meeting_prep"] == true or
+      item["relationship"] == "upcoming_meeting_prep" or
+      get_in(item, ["assessment", "prep"]) == true
+  end
+
+  defp prep_item?(_item), do: false
 
   defp blank_binary?(text) when is_binary(text), do: String.trim(text) == ""
   defp blank_binary?(_text), do: true

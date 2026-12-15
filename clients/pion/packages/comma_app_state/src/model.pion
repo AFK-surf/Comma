@@ -201,6 +201,8 @@ pub enum Effect {
   AnswerCard(String, String)
   // A request card's values sent: the card and its fields' values.
   FillRequest(String, Array[(String, String)])
+  // A generated UI that failed read again (WidgetFailureNotice's Retry): its card.
+  RetryUi(String)
   // What an Agent's request card asks of the host (surfaces.pion `AskFx`).
   Ask(AskFx)
   // A plugin installed (`plugin.install`, pluginInstall.tsx:76): the plugin, where it was asked from (plugins |
@@ -298,7 +300,12 @@ pub let home_resolution_notice : String = "workspace-resolution"
 #derive(Eq)
 pub enum AppAction {
   Navigate(Route)
+  // The computer-use card's history to follow again (its chat, its Worker, the switch changed): `computer_use_read`.
+  FollowComputerUse
   ReplaceRoute(Route)
+  // A screenshot asked about (the screen panel it was taken in, its PNG): held to mark in that panel, as the corner's
+  // thumbnail is (ScreenStreamPanel.tsx `holdPicture`).
+  AskScreenShot(Int, Bytes)
   Back
   Forward
   OpenSettings(SettingsTab)
@@ -560,6 +567,9 @@ pub enum AppAction {
   // The message the next send of its thread replies to, or none.
   SetReplyTarget(ReplyTarget)
   ClearReplyTarget
+  // A conversation's reply thread has a layer to show in (true as one is made over it, false as it is let go): only
+  // there does a thread stay open after its first reply (`AppModel::take_reply_to`).
+  ReplyThreadLayer(String, Bool)
   // Home's Routines as the core reads them; started (first GET); refreshed; a row (its id) handled or dismissed.
   RecommendationsLoaded(RoutinesFeed)
   // The empty Router chat's onboarding tasks as the core reads them; what its thread does (router_onboarding.pion).
@@ -809,6 +819,9 @@ pub struct AppModel {
   suggestions_hidden : Map[String, String]
   composer_fill : signals::Signal[(Int, String, String)]
   reply_target : signals::Signal[Option[ReplyTarget]]
+  reply_thread : signals::Signal[Option[ReplyThread]]
+  // How many layers each conversation's reply thread may show in (`AppAction::ReplyThreadLayer`).
+  reply_layers : Map[String, Int]
   recommendations : signals::Signal[RoutinesFeed]
   // The empty Router chat's onboarding tasks and what its thread keeps (router_onboarding.pion).
   onboarding_tasks : signals::Signal[Option[OnboardingTasks]]
@@ -1055,6 +1068,8 @@ pub fn AppModel::new(
     suggestions_hidden: Map::new(),
     composer_fill: signals::signal((0, "", "")),
     reply_target: signals::signal(None),
+    reply_thread: signals::signal(None),
+    reply_layers: Map::new(),
     recommendations: signals::signal(routines_none),
     onboarding_tasks: signals::signal(None),
     router_onboarding: signals::signal(router_onboarding_none),
@@ -1213,12 +1228,9 @@ fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) ->
   match self.pending_send_files {
     Some((t, real_words, files)) if t == thread => {
       self.pending_send_files = None
-      match signals::untracked(fn() { self.reply_target.get() }) {
-        Some(rt) if rt.thread == thread => {
-          self.reply_target.set(None)
-          return [Effect::SendReplyAfterUploads(thread, real_words, files, rt.message_id)]
-        }
-        _ => return [Effect::SendAfterUploads(thread, real_words, files)]
+      match self.take_reply_to(thread) {
+        Some(to) => return [Effect::SendReplyAfterUploads(thread, real_words, files, to)]
+        None => return [Effect::SendAfterUploads(thread, real_words, files)]
       }
     }
     _ => ()
@@ -1229,15 +1241,9 @@ fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) ->
   }
   match self.words_with_attachments(thread, w) {
     Some(all) =>
-      // (a reply target set for this thread: the message goes as its reply, once)
-      match signals::untracked(fn() { self.reply_target.get() }) {
-        Some(t) =>
-          if t.thread == thread {
-            self.reply_target.set(None)
-            [Effect::SendReply(thread, all, t.message_id)]
-          } else {
-            [Effect::SendMessage(thread, all)]
-          }
+      // (a reply thread open on this thread: the message goes as a reply in it (`AppModel::take_reply_to`))
+      match self.take_reply_to(thread) {
+        Some(to) => [Effect::SendReply(thread, all, to)]
         None => [Effect::SendMessage(thread, all)]
       }
     None => []
@@ -1466,11 +1472,19 @@ fn shortcut_effect(self : AppModel, s : Shortcut) -> Array[Effect] {
   }
 }
 
+// (the conversation the open reply thread is in, "" none)
+fn AppModel::reply_conversation(self : AppModel) -> String {
+  match signals::untracked(fn() { self.reply_thread.get() }) {
+    Some(t) => t.thread
+    None => ""
+  }
+}
+
 ///|
 /// Whether a reply thread is open on the conversation the route shows (Home's Router chat, the Task open, the Inbox's
 /// conversation open): only there does Escape close it.
 pub fn AppModel::reply_open_here(self : AppModel) -> Bool {
-  match signals::untracked(fn() { self.reply_target.get() }) {
+  match signals::untracked(fn() { self.reply_thread.get() }) {
     Some(t) =>
       match signals::untracked(fn() { self.route.get() }) {
         // (Router Chat's: on Home embedded, or in the floating window while open on another route)
@@ -1495,7 +1509,17 @@ pub fn AppModel::dispatch(self : AppModel, a : AppAction) -> Array[Effect] {
 /// (the model's own or one its changes set). `rev` moves with every dispatch and is not counted.
 pub fn AppModel::dispatch_said(self : AppModel, a : AppAction) -> (Array[Effect], Bool) {
   let sets = signals::sets_said()
+  // (a reply thread open on the conversation shown goes with it as another is shown in its place: a Task selected, a
+  // route gone to or back from, the floating Router closed (ConversationView.tsx's effect on `conversationId`); one
+  // open where the route never showed it is the place's that shows it, let go as that goes: `ReplyThreadLayer`)
+  let replying_here = self.reply_open_here()
+  let replying_in = self.reply_conversation()
   let fx = self.apply(a)
+  // (never the thread `a` itself chose in another conversation, one that shows it elsewhere: only the one that was
+  // open here, no longer shown here)
+  if replying_here && self.reply_conversation() == replying_in && !self.reply_open_here() {
+    self.reply_closed()
+  }
   // (a route gone to another conversation shows that conversation's sidebar)
   for x in self.sidebar_follow() {
     fx.push(x)
@@ -1534,6 +1558,11 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       if self.thread_now() != thread {
         self.more_thread_left()
       }
+      none
+    }
+    AppAction::AskScreenShot(panel, png) => {
+      let n = signals::untracked(fn() { self.ui.screen_asked.get() }).0 + 1
+      self.ui.screen_asked.set((n, panel, png))
       none
     }
     AppAction::ReplaceRoute(r) => {
@@ -2179,6 +2208,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.ui.notice.set(None)
       self.ui.notice_queue.set([])
       self.ui.notices_gone.set([])
+      self.ui.screen_asked.set((0, 0, Bytes::new(0)))
       self.ui.sent_backfill_suppressed = []
       self.ui.request_arrivals_seen = None
       self.ui.voice.set(VoiceState::VoiceIdle)
@@ -2536,6 +2566,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       fx
     }
+    AppAction::FollowComputerUse => self.computer_use_read()
     AppAction::SetSidebarTab(t) => {
       self.sidebar_tab.set(t)
       self.sidebar_opened(true)
@@ -2619,6 +2650,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
             none
           }
         Card::Stages(_, _, _, _) => none
+        // (a failed generated UI: read again each time, its card never answered)
+        Card::UiFailed(_, _) => [Effect::RetryUi(id)]
         // (an Agent's request answers through `AppAction::Ask`)
         Card::Agent(_) | Card::MiniApp(_) | Card::MacAppItem(_) => none
         // (a question's whole answer stays in its state, which the host reads: its picks and Other words)
@@ -3067,7 +3100,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
     AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_, _) | AppAction::ChooseSuggestion(_, _) |
-    AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::RecommendationsLoaded(_) |
+    AppAction::SetReplyTarget(_) | AppAction::ClearReplyTarget | AppAction::ReplyThreadLayer(_, _) | AppAction::RecommendationsLoaded(_) |
     AppAction::UpcomingMeetingsLoaded(_) |
     AppAction::PersonalMeetingBotsLoaded(_) | AppAction::PersonalMeetingFailedLoaded(_, _, _) |
     AppAction::PersonalMeetingJoiningLoaded(_) |
@@ -3734,5 +3767,18 @@ pub fn AppModel::drive_node_space(self : AppModel, id : String) -> Bool {
       false
     }
     None => false
+  }
+}
+
+///|
+/// The chat a screen beside sidebar host `host` asks (`screenToChat.ts`): the conversation it shows beside, else the
+/// workspace's (Home's) chat, which is then opened (the second, true).
+pub fn screen_chat_thread(host : String) -> (String, Bool) {
+  if host == "" || host == "home" {
+    ("home", false)
+  } else if host.starts_with("place:") {
+    ("home", true)
+  } else {
+    (host, false)
   }
 }

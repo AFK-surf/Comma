@@ -263,3 +263,64 @@ test "personal IM settings: two trusted targets and sends of one name each say t
   debug_assert(titles.length() == 2 && titles.contains(chat + " (oc_a)") && titles.contains(chat + " (oc_b)"), "each target its own id: " + titles.join("|"))
   debug_assert(pim_titles(t, "ou_a") == [msg("agent_request_personal_im_target_type_user") + " (ou_a)"], "the send's row its whole id")
 }
+
+test "personal IM card and settings: Slack provider renders Slack title and mounts settings on Slack plugin page" {
+  let slack_im = comma_app_state::PersonalImAsk::{
+    provider: "slack",
+    sender_name: "Lin Chen",
+    sender_open_id: "U0TEST123",
+    target_type: "chat_id",
+    target_id: "C0TEST123",
+    target_label: "#engineering",
+    target_label_verified: true,
+    reply_to: "",
+    reply_in_thread: false,
+    text: "Deploying Phase 3C after review.",
+    attribution_applied: true,
+    attribution_text: "",
+    content_sha256: "slackdigest123",
+    digest_matches: true,
+    message_id: "",
+    error: "",
+  }
+  let slack_ask = comma_app_state::AgentAsk::{
+    ..comma_app_state::agent_ask("rq:pim-slack", comma_app_state::AskKind::AskPersonalIm(slack_im), msg("agent_request_personal_im_title_slack")),
+    brand: "slack",
+    name: "Slack",
+    status: "pending",
+    outcome: "",
+    failure: "",
+  }
+  let (_m, fx, t) = rp_card_page(comma_app_state::Card::Agent(slack_ask))
+  debug_assert(shows(t, msg("agent_request_personal_im_title_slack")), "titled for Slack")
+  debug_assert(shows(t, "#engineering") && shows(t, "Lin Chen"), "Slack channel label and sender")
+  t.click(view::Role::Button, label=msg("agent_request_personal_im_confirm"))
+  t.run_for(100.0)
+  debug_assert(pim_sent(fx).contains(comma_app_state::AskFx::PersonalImSend("rq:pim-slack", true, false, "slackdigest123")), "Slack card approved with digest")
+
+  let m2 = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Plugins))
+  let fx2 = effects_of(m2)
+  let _ = m2.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_lin", name: "Lin's workspace", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_lin")))
+  let slack_plugin = comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[0], id: "slack", status: comma_app_state::PluginStatus::Connected, installed: true }
+  let _ = m2.dispatch(comma_app_state::AppAction::PluginsFed([slack_plugin], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+  let _ = m2.dispatch(comma_app_state::AppAction::OpenPlugin(Some("slack")))
+  let slack_feed = comma_app_state::PersonalImFeed::{
+    ..pim_feed(),
+    targets: [
+      comma_app_state::PersonalImTargetRow::{ provider: "slack", target_type: "chat_id", target_id: "C0TEST123", label: "#engineering" },
+      comma_app_state::PersonalImTargetRow::{ provider: "feishu", target_type: "chat_id", target_id: "oc_1", label: "Feishu only" },
+    ],
+    audits: [
+      comma_app_state::PersonalImAuditRow::{ id: "a-slack", provider: "slack", target_type: "chat_id", target_id: "C0TEST123", approval_mode: "card", status: "sent", inserted_at: "2026-12-14T10:00:00Z" },
+    ],
+  }
+  let _ = m2.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PersonalIm(Some(slack_feed)))))
+  let t2 = page(m2, h=1600.0)
+  t2.set_a11y(true)
+  t2.run_for(300.0)
+  debug_assert(shows(t2, msg("personal_im_settings_title")), "Slack plugin page mounts personal IM settings")
+  debug_assert(shows(t2, "#engineering") && !shows(t2, "Feishu only"), "filters trusted targets to Slack")
+  t2.click(view::Role::Button, label=msg("personal_im_settings_trusted_remove"))
+  t2.run_for(100.0)
+  debug_assert(pim_more(fx2).contains(comma_app_state::MoreCmd::RemovePersonalImTarget("ws_lin", "slack", "chat_id", "C0TEST123")), "removes Slack trusted target")
+}

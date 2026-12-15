@@ -7,12 +7,13 @@
 //
 // Bounds: one read in flight per widget, at most one retry each; at most 64 answers kept (the least recently shown go
 // first, never one a mounted message holds now).
-import { CoreError, type Topic, type Value } from "@comma/core-kernel";
+import { CoreError, topicKey, type Topic, type Value } from "@comma/core-kernel";
 import { Duration, Effect, Option, Result } from "effect";
 import { route } from "./api.ts";
-import { conversationBasePath } from "./collaborations.ts";
+import { conversationBasePath, membershipsKnown } from "./collaborations.ts";
 import type { DynamicUiValue } from "./contract.ts";
 import { type Ctx, Live } from "./ctx.ts";
+import type { SessionLease } from "./host.ts";
 
 export const DYNAMIC_UI_RETRY_MS = 2_000;
 const MAX_BYTES = 262_144;
@@ -39,11 +40,16 @@ export class DynamicUis {
   readonly #kept = new Map<string, Ready>();
   /** Failures by topic (its `read` included): a new `read` reads again. */
   readonly #failed = new Map<string, Failed>();
-  #accountKey: string | null = null;
+  /** Live topics with an active read fiber under the current lease. */
+  readonly #inFlight = new Set<string>();
+  #accountKey: string | null;
+  #lease: SessionLease | null;
 
   constructor(ctx: Ctx) {
     this.#ctx = ctx;
     this.#live = new Live(ctx.runner);
+    this.#accountKey = ctx.session.accountKey();
+    this.#lease = ctx.session.lease();
     const { kernel } = ctx;
     kernel.source("dynamicUi", {
       start: (topic) => {
@@ -55,10 +61,11 @@ export class DynamicUis {
           this.#kept.set(widget, kept);
           return;
         }
-        this.#live.run(topic, this.#read(topic));
+        if (ctx.session.lease() !== null) this.#startRead(topic);
       },
       stop: (topic) => {
         this.#live.stop(topic);
+        this.#inFlight.delete(topicKey(topic));
         this.#failed.delete(JSON.stringify(topic));
         this.#evict();
       },
@@ -69,33 +76,79 @@ export class DynamicUis {
     });
     ctx.session.onChange(() => {
       const key = ctx.session.accountKey();
-      if (key === this.#accountKey) return;
+      const lease = ctx.session.lease();
+      if (key === this.#accountKey) {
+        if (lease === this.#lease) return;
+        this.#lease = lease;
+        if (lease === null) return;
+        // A topic started while no lease was open (startup before admission, or a
+        // transient session phase) could not read; read unsettled live topics now.
+        for (const topic of kernel.store.liveTopics()) {
+          if (topic.topic !== "dynamicUi") continue;
+          if (
+            this.#kept.has(widgetOf(topic)) ||
+            this.#failed.has(JSON.stringify(topic))
+          )
+            continue;
+          this.#live.stop(topic);
+          this.#inFlight.delete(topicKey(topic));
+          this.#startRead(topic);
+        }
+        return;
+      }
       this.#accountKey = key;
+      this.#lease = lease;
       // Nothing one account read is shown to another.
       this.#kept.clear();
       this.#failed.clear();
+      this.#inFlight.clear();
       for (const topic of kernel.store.liveTopics()) {
         if (topic.topic !== "dynamicUi") continue;
         this.#live.stop(topic);
         kernel.store.invalidate(topic);
-        this.#live.run(topic, this.#read(topic));
+        if (lease !== null) this.#startRead(topic);
       }
     });
   }
 
+  #startRead(topic: Topic): void {
+    const key = topicKey(topic);
+    if (this.#inFlight.has(key)) return;
+    this.#inFlight.add(key);
+    this.#live.run(
+      topic,
+      this.#read(topic).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            this.#inFlight.delete(key);
+          })
+        )
+      )
+    );
+  }
+
   #read(topic: Topic): Effect.Effect<void> {
     const ctx = this.#ctx;
-    // A Task together the account joined reads its cards by the member's own route.
-    const path = `${conversationBasePath(ctx, { groupId: String(topic.group), conversationId: String(topic.conversation) })}${route`/messages/${String(topic.message)}/attachments/${String(topic.index)}`}`;
     return Effect.gen({ self: this }, function* () {
       const account = yield* ctx.session.account().pipe(Effect.option);
       if (Option.isNone(account)) return;
+      const lease = account.value.lease;
+      yield* membershipsKnown(ctx, String(topic.group));
+      if (ctx.session.lease() !== lease) return;
+      // A Task together the account joined reads its cards by the member's own route.
+      const path = `${conversationBasePath(ctx, { groupId: String(topic.group), conversationId: String(topic.conversation) })}${route`/messages/${String(topic.message)}/attachments/${String(topic.index)}`}`;
       const once = ctx.api.raw(account.value, "GET", path);
       let answer = yield* once.pipe(Effect.result);
-      if (Result.isFailure(answer) && transient(answer.failure)) {
+      if (
+        Result.isFailure(answer) &&
+        ctx.session.lease() === lease &&
+        transient(answer.failure)
+      ) {
         yield* Effect.sleep(Duration.millis(DYNAMIC_UI_RETRY_MS));
+        if (ctx.session.lease() !== lease) return;
         answer = yield* once.pipe(Effect.result);
       }
+      if (ctx.session.lease() !== lease) return;
       const settled = Result.isSuccess(answer)
         ? parse(answer.success.body)
         : ({

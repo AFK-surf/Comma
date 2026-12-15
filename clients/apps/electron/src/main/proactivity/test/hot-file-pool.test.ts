@@ -143,4 +143,22 @@ describe("HotFilePool", () => {
     expect(tight.get(oldPath)).toBeUndefined();
     expect(tight.get(newPath)?.context).toHaveLength(160);
   });
+
+  it("caps ephemeral clipboard screenshots at 8 entries and evicts the oldest first", () => {
+    const { pool: hot } = pool();
+    const clipDir = "/tmp/comma-clip-shots-cap";
+    for (let i = 1; i <= 12; i++) {
+      const res = hot.admit({
+        path: `${clipDir}/shot-${i}.png`,
+        source: "screenshot",
+        allowedTempDir: clipDir,
+      });
+      expect(typeof res).toBe("object");
+    }
+    expect(hot.size).toBe(8);
+    for (let i = 1; i <= 4; i++)
+      expect(hot.get(`${clipDir}/shot-${i}.png`)).toBeUndefined();
+    for (let i = 5; i <= 12; i++)
+      expect(hot.get(`${clipDir}/shot-${i}.png`)).toBeDefined();
+  });
 });

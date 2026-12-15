@@ -28,6 +28,7 @@ import {
   useSessionLifecycleSnapshot,
 } from "../../../session/react";
 import { ChatLinkHoverCard } from "../thread/inline/ChatLinkHoverCard";
+import { ThreadFileSourceContext } from "../thread/threadContexts";
 import { cardBrandIcons, cardCopy, cardIconMarkup, cardTokenProbe } from "./cardHost";
 import { WidgetFailureNotice, type WidgetFailure } from "./WidgetFailureNotice";
 import { useReportWidgetPresence } from "./widgetPresence";
@@ -153,6 +154,8 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
     setReleased(undefined);
     setAttempt((value) => value + 1);
   }, []);
+  const fileSource = useContext(ThreadFileSourceContext);
+  const conversationId = part.conversationId || fileSource?.conversationId || "";
   const user = snapshot.principal?.userId;
   const stateKey = user
     ? JSON.stringify([
@@ -166,7 +169,7 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
   const loadScope = JSON.stringify([
     stateKey,
     groupId,
-    part.conversationId,
+    conversationId,
     part.messageId,
     part.attachmentIndex,
   ]);
@@ -177,12 +180,12 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
   // ahead of the viewport, the widget never waits on the network in view. A retry is a new
   // read.
   const reading = live && !!user;
-  const { value: load } = useTopic(
+  const { value: load, error: loadError } = useTopic(
     reading
       ? {
           topic: "dynamicUi",
           group: groupId,
-          conversation: part.conversationId,
+          conversation: conversationId,
           message: part.messageId,
           index: String(part.attachmentIndex),
           read: String(attempt),
@@ -192,11 +195,13 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
   const payload = load?.status === "ready" ? load.ui : undefined;
   // What this widget saved before, as the core keeps it for the account: every
   // window that shows the widget sees a save at once.
-  const { value: saved } = useTopic(
+  const { value: saved, error: savedError } = useTopic(
     reading && stateKey ? { topic: "dynamicUiState", key: stateKey } : null
   );
-  const savedRef = useRef(saved);
-  savedRef.current = saved;
+  const resolvedSaved =
+    saved ?? (savedError ? { state: null, cards: null } : undefined);
+  const savedRef = useRef(resolvedSaved);
+  savedRef.current = resolvedSaved;
   const call = useCall();
   const save = useRef<(kind: "state" | "cards", value: unknown) => void>(() => {});
   save.current = (kind, value) => {
@@ -218,7 +223,11 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
   const ownCards = useRef<string | undefined>(undefined);
   const port = useRef<MessagePort | undefined>(undefined);
   const loadFailure: WidgetFailure | undefined =
-    load?.status === "failed" ? { kind: load.kind, reason: load.reason } : undefined;
+    load?.status === "failed"
+      ? { kind: load.kind, reason: load.reason }
+      : loadError
+        ? { kind: "load", reason: loadError.message }
+        : undefined;
   const failure = error ?? loadFailure;
   // A failure is the same one while its kind and reason stay.
   const failureKind = failure?.kind;
@@ -231,7 +240,7 @@ function NativeDynamicUiWidget({ part, live, groupId, workspaceId }: Props) {
     visible &&
     payload !== undefined &&
     !!stateKey &&
-    saved !== undefined &&
+    resolvedSaved !== undefined &&
     !failure;
   // The widget's frame runs only once it holds one of the three places, so a widget that gets
   // none never boots a frame.

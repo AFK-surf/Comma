@@ -28,6 +28,8 @@ pub enum MeshOutcome {
   // A stream's head (status, headers) and each piece of its body, before it ends.
   Head(Int, Array[(String, String)])
   Chunk(Bytes)
+  // A two-way stream's writes done: how much of what was written on it they carried.
+  Wrote(Int)
   // The station refused the credential (at hello, or a renewal): code, message.
   Refused(String, String)
   // No answer: code (`unreachable`, `disconnected`, `timeout`, `protocol`, …), message.
@@ -83,6 +85,8 @@ struct AskState {
   duplex : Bool
   out : Array[Bytes]
   mut out_closed : Bool
+  // Its pace (`pace`, 0 none) and what of its body was taken up before its exchange began.
+  mut window : Int
 }
 
 enum LinkStep {
@@ -307,14 +311,14 @@ fn MeshHub::finish(self : MeshHub, id : Int, outcome : MeshOutcome) -> Unit {
 ///|
 /// Starts request `id`.
 pub fn MeshHub::ask(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: false, duplex: false, out: [], out_closed: false })
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: false, duplex: false, out: [], out_closed: false, window: 0 })
   self.route(id)
 }
 
 ///|
 /// Starts stream `id`: its head and body said as they come (`Head`, `Chunk`), then how it ended; `cancel` ends it.
 pub fn MeshHub::stream(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: false, out: [], out_closed: false })
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: false, out: [], out_closed: false, window: 0 })
   self.route(id)
 }
 
@@ -322,7 +326,7 @@ pub fn MeshHub::stream(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
 /// Starts two-way stream `id` (`stream`, its writing side kept open): `write` gives it bytes, `close_write` finishes
 /// its writing side, `cancel` ends it.
 pub fn MeshHub::duplex(self : MeshHub, id : Int, a : MeshAsk) -> Unit {
-  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: true, out: [], out_closed: false })
+  self.asks.set(id, AskState::{ ask: a, x: None, redialed: false, deadline: hub_now() + a.timeout_ms.to_int64(), streaming: true, duplex: true, out: [], out_closed: false, window: 0 })
   self.route(id)
 }
 
@@ -353,6 +357,27 @@ pub fn MeshHub::close_write(self : MeshHub, id : Int) -> Unit {
         None => st.out_closed = true
       }
     }
+    None => ()
+  }
+}
+
+///|
+/// Paces stream `id`: it reads no more once `window` bytes of its body were said and not taken up (`ack_read`).
+pub fn MeshHub::pace(self : MeshHub, id : Int, window : Int) -> Unit {
+  match self.asks.get(id) {
+    Some(st) => {
+      st.window = window
+      match st.x { Some(x) => x.pace(window); None => () }
+    }
+    None => ()
+  }
+}
+
+///|
+/// `n` bytes of stream `id`'s body taken up: a read held back by its pace goes again.
+pub fn MeshHub::ack_read(self : MeshHub, id : Int, n : Int) -> Unit {
+  match self.asks.get(id) {
+    Some(st) => match st.x { Some(x) => self.asked(id, x.ack_read(n)); None => () }
     None => ()
   }
 }
@@ -435,6 +460,7 @@ fn MeshHub::send(self : MeshHub, id : Int, l : Link) -> Unit {
   let a = st.ask
   let x = Exchange::new(l.conn, MeshRequest::{ method: a.method, path: a.path, headers: a.headers }, a.body, stream=st.streaming, duplex=st.duplex)
   st.x = Some(x)
+  x.pace(st.window)
   // (what was written before: held by the exchange until its stream opens)
   for b in st.out {
     let _ = x.write(b)
@@ -480,6 +506,10 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
     }
     for p in pieces {
       self.done.push((id, MeshOutcome::Chunk(p)))
+    }
+    let wrote = x.take_wrote()
+    if wrote > 0 {
+      self.done.push((id, MeshOutcome::Wrote(wrote)))
     }
   }
   match x.result {

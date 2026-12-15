@@ -254,7 +254,9 @@ enum SnapshotRenderer {
         model.increasedContrast = scene.increasedContrast
         let scheme: ColorScheme = scene.dark ? .dark : .light
 
-        let contentRenderer = ImageRenderer(content: CardView(model: model).environment(\.colorScheme, scheme))
+        let contentRenderer = ImageRenderer(
+            content: CardView(model: model).padding(8).environment(\.colorScheme, scheme)
+        )
         contentRenderer.scale = scene.scale
         contentRenderer.isOpaque = false
         let stage = ImageRenderer(content: StageView(scene: scene))
@@ -291,7 +293,7 @@ enum SnapshotRenderer {
         root.addSublayer(field.root)
 
         let contentLayer = CALayer()
-        contentLayer.frame = Stage.layerFrame(contentRect)
+        contentLayer.frame = Stage.layerFrame(contentRect.insetBy(dx: -8, dy: -8))
         contentLayer.contents = contentImage
         contentLayer.contentsScale = scene.scale
         contentLayer.contentsGravity = .topLeft

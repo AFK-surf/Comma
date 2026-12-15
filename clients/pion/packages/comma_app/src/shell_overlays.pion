@@ -1650,6 +1650,7 @@ fn upcoming_button(
   trailing? : comma_icons::Icon,
   disabled~ : () -> Bool = fn() { false },
   hover_ground? : () -> Int64,
+  held_ground? : () -> Int64,
 ) -> Unit {
   let _ = parent.box(fn(cell : view::View) -> Unit {
     let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
@@ -1664,6 +1665,7 @@ fn upcoming_button(
       disabled~,
       full_width=true,
       hover_ground?=hover_ground,
+      held_ground?=held_ground,
       height=high,
       words=comma_tokens::type_mini,
       icon_side=glyph,
@@ -1834,8 +1836,12 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
               // (once the deck made anew is in the tree: at the moment the arrow was pressed, after it is committed)
               let _ = peek.at_moment(0.0, fn() { let _ = peek.ask_focus(visible=true) })
             }
+            // (held, it goes down `xxs` (`.comma-upcoming-meeting-peek:active`: translateY over spatial-move on the drawer's
+            // curve): never a scale)
+            let sunk = comma_ui::eased_by(peek, fn() { peek.pressed() }, comma_tokens::ms_spatial_move, comma_tokens::ease_drawer)
             let _ = peek
             .fill()
+            .offset(view::Live::By(fn() { (0.0, comma_tokens::space_xxs * sunk.shown(peek)) }))
             .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl + comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
             .row(view::Live::Is(true))
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -2046,7 +2052,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
               let can_start_local = can_local
               if can_send || can_start_local {
                 let split = can_send && can_start_local
-                let send_bot = fn(a : view::View, hierarchy : comma_ui::Hierarchy, high : Double, hover : Option[() -> Int64]) {
+                let send_bot = fn(a : view::View, hierarchy : comma_ui::Hierarchy, high : Double, hover : Option[() -> Int64], held : Option[() -> Int64]) {
                   let bot_url = it.meeting_url
                   upcoming_button(
                     a,
@@ -2062,6 +2068,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                     leading=comma_icons::brand_comma_mark,
                     disabled=fn() { sending_bot },
                     hover_ground?=hover,
+                    held_ground?=held,
                   )
                 }
                 let record = fn() {
@@ -2072,7 +2079,8 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                   let _ = rail.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
                   if split {
                     // (one control: both segments tertiary on the rail's ground, the bot's taking the room, a 1px rule
-                    // between, each lit bg-secondary-hover under the pointer)
+                    // between, each lit bg-secondary-hover under the pointer and bg-quaternary held
+                    // (`.comma-upcoming-meeting-capture-segment:active`))
                     let _ = rail
                     .height(view::Live::Is(Some(comma_tokens::space_4xl)))
                     .gap(view::Live::Is(0.0))
@@ -2081,7 +2089,8 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("upcoming_meeting_reminder_label")))))
                     comma_ui::face(rail, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().button_secondary_bg }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) })
                     let hover = Some(fn() { comma_ui::colors().bg_secondary_hover })
-                    send_bot(rail, comma_ui::Hierarchy::TertiaryGray, comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default, hover)
+                    let held = Some(fn() { comma_ui::colors().bg_quaternary })
+                    send_bot(rail, comma_ui::Hierarchy::TertiaryGray, comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default, hover, held)
                     let _ = rail.box(fn(rule : view::View) -> Unit {
                       let _ = rule.width(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().button_secondary_border }))
                     })
@@ -2096,6 +2105,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                         leading=ic("MicrophoneIcon"),
                         disabled=fn() { sending_bot },
                         hover_ground=fn() { comma_ui::colors().bg_secondary_hover },
+                        held_ground=fn() { comma_ui::colors().bg_quaternary },
                         height=comma_tokens::space_4xl - 2.0 * comma_tokens::border_width_default,
                         words=comma_tokens::type_mini,
                         icon_side=comma_ui::tw(3.5),
@@ -2103,7 +2113,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
                       )
                     })
                   } else if can_send {
-                    send_bot(rail, comma_ui::Hierarchy::SecondaryGray, comma_tokens::space_4xl, None)
+                    send_bot(rail, comma_ui::Hierarchy::SecondaryGray, comma_tokens::space_4xl, None, None)
                   } else {
                     upcoming_button(rail, fn() { msg("upcoming_meeting_record_locally") }, fn() { if !sending_bot { record() } }, leading=ic("MicrophoneIcon"), disabled=fn() { sending_bot })
                   }
@@ -2130,6 +2140,7 @@ pub fn upcoming_meeting_reminder_host(f : Frame) -> Unit {
 pub fn status_bars(f : Frame) -> Unit {
   let m = f.model
   floating_router(f)
+  computer_use_screen(f)
   let _ = f.layer.node().box(fn(h : view::View) -> Unit {
     let _ = h
     .over(view::Live::Is(true), edges=(None, None, Some(comma_tokens::space_xl), Some(comma_tokens::space_xl)))

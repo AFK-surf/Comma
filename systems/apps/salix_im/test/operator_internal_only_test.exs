@@ -129,12 +129,6 @@ defmodule SalixIM.OperatorInternalOnlyTest do
     def swarm_paused?(_group_id), do: {:ok, false}
   end
 
-  defmodule LeadVoice do
-    @moduledoc false
-    def triage_voice(_group_id), do: {:ok, :lead}
-    def swarm_paused?(_group_id), do: {:ok, false}
-  end
-
   defmodule OperatorVoice do
     @moduledoc false
     def triage_voice(_group_id), do: {:ok, :operator}
@@ -2130,7 +2124,7 @@ defmodule SalixIM.OperatorInternalOnlyTest do
         {:ok, %{"decision" => "silence"}}
       end
 
-      for voice_mod <- [TriageVoice, RouterVoice, LeadVoice, OperatorVoice] do
+      for voice_mod <- [TriageVoice, RouterVoice, OperatorVoice] do
         batch = %{
           batch_id: "b_missing_#{inspect(voice_mod)}",
           tenant_id: tenant_id,

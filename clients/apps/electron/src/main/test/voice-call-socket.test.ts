@@ -2,6 +2,7 @@ import type { VoiceCallSocketEvent } from "@comma/core/utility-protocol";
 import type { VoiceCallAudio } from "@comma/native-bridge";
 import { expect, it } from "vitest";
 import { VoiceCallSocket, type VoiceSocketLike } from "../modules/voice-call";
+import { ManualMainClock } from "../test-clock";
 
 // Main's end of the desktop voice call: the key goes to the socket only, audio and the marks around it reach the
 // window in the order Salix sent them, every text message reaches the core, and the window's microphone and played
@@ -28,13 +29,14 @@ class FakeSocket implements VoiceSocketLike {
   }
 }
 
-function setup() {
+function setup(clock?: ManualMainClock) {
   const told: VoiceCallSocketEvent[] = [];
   const heard: VoiceCallAudio[] = [];
   const opened: { url: string; key: string; socket: FakeSocket }[] = [];
   const voice = new VoiceCallSocket({
     tell: (event) => told.push(event),
     audio: (event) => heard.push(event),
+    ...(clock ? { clock } : {}),
     connect: (url, key) => {
       const socket = new FakeSocket();
       opened.push({ url: url.href, key, socket });
@@ -100,16 +102,25 @@ it("passes audio, marks and text in order, and the window's microphone and playe
   expect(t.heard.at(-1)).toEqual({ kind: "stop" });
 });
 
-it("keeps the window's audio across a reopen of a dropped call", () => {
+it("keeps audio running across a reconnect but sends session.resume first", () => {
   const t = setup();
   t.voice.command({ op: "open", url, key: "salix_vk_secret" });
   t.opened[0]!.socket.emit("open");
+  t.voice.command({ op: "send", text: '{"type":"session.start"}' });
   t.opened[0]!.socket.emit("close", 1006, Buffer.from(""));
   t.voice.command({ op: "open", url, key: "salix_vk_secret" });
   const again = t.opened[1]!.socket;
   again.emit("open");
+  t.voice.microphone(new Uint8Array(960));
+  t.voice.played("old");
   t.voice.command({ op: "send", text: '{"type":"session.resume"}' });
-  expect(again.sent).toEqual(['{"type":"session.resume"}']);
+  t.voice.microphone(new Uint8Array(960));
+  t.voice.played("new");
+  expect(again.sent).toEqual([
+    '{"type":"session.resume"}',
+    960,
+    JSON.stringify({ type: "output.played", name: "new" }),
+  ]);
   // One start for the whole call: the caller hears no restart.
   expect(t.heard).toEqual([{ kind: "start" }]);
   expect(t.told.map((event) => event.kind)).toEqual(["open", "closed", "open"]);
@@ -144,4 +155,36 @@ it("refuses a URL that is not a socket's", () => {
   });
   expect(t.opened).toEqual([]);
   expect(t.told).toEqual([{ kind: "closed", code: 0, reason: "bad_url" }]);
+});
+
+it("keeps a text-only call alive with silence and plays its marks itself, with no window audio", async () => {
+  const clock = new ManualMainClock();
+  const t = setup(clock);
+  t.voice.command({ op: "open", url, key: "salix_vk_secret", textOnly: true });
+  const { socket } = t.opened[0]!;
+  socket.emit("open");
+  // Silence only after the session's first message: Salix reads audio before it as out of order.
+  socket.emit("message", Buffer.from('{"type":"output.mark","name":"old"}'), false);
+  await clock.advanceTo(clock.now() + 30_000);
+  expect(socket.sent).toEqual([]);
+  t.voice.command({ op: "send", text: '{"type":"session.start"}' });
+  await clock.advanceTo(clock.now() + 30_000);
+  expect(socket.sent).toEqual(['{"type":"session.start"}', 960, 960]);
+  // The Router's audio has no speaker: its marks are played at once, and the microphone is never used.
+  socket.emit("message", Buffer.alloc(480), true);
+  socket.emit(
+    "message",
+    Buffer.from(JSON.stringify({ type: "output.mark", name: "m1" })),
+    false
+  );
+  t.voice.microphone(new Uint8Array(960));
+  expect(socket.sent.at(-1)).toBe(
+    JSON.stringify({ type: "output.played", name: "m1" })
+  );
+  expect(t.heard).toEqual([]);
+  // Closed, no silence follows.
+  t.voice.command({ op: "close" });
+  const sent = socket.sent.length;
+  await clock.advanceTo(clock.now() + 60_000);
+  expect(socket.sent).toHaveLength(sent);
 });

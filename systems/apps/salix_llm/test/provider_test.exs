@@ -509,6 +509,8 @@ defmodule SalixLlm.ProviderTest do
   @max_token_field_cases [
     {"chat-completions uses max_completion_tokens for newer OpenAI models", "gpt-5-mini",
      "max_completion_tokens", "max_tokens"},
+    {"chat-completions uses max_completion_tokens for GPT-6 models", "openai/gpt-6.1-terra",
+     "max_completion_tokens", "max_tokens"},
     {"chat-completions keeps max_tokens for legacy chat models", "gpt-4o", "max_tokens",
      "max_completion_tokens"}
   ]

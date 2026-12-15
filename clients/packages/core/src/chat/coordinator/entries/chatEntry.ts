@@ -6,11 +6,9 @@ import type {
   ConversationProjection,
 } from "@comma/chat-contract";
 import type { CommaLocale } from "@comma/i18n";
-import type { CommaConversation } from "../../api";
 import {
   ConversationChannel,
   channelEnv,
-  type ChatMessage,
   type ConversationChannelState,
 } from "../../runtime";
 import type { ChatCoordinatorOptions } from "../hostContract";
@@ -69,6 +67,7 @@ export type ChatChannelHost = {
   getClientDeviceId: ChatCoordinatorOptions["getClientDeviceId"];
   locale: CommaLocale;
   onCanonicalMessagesAppended: ChatCoordinatorOptions["onCanonicalMessagesAppended"];
+  onInitialCanonicalSnapshot: ChatCoordinatorOptions["onInitialCanonicalSnapshot"];
   onLocalFilesCommitted: ChatCoordinatorOptions["onLocalFilesCommitted"];
   transcodeAttachment: ChatCoordinatorOptions["transcodeAttachment"];
   store: ChatCoordinatorOptions["store"];
@@ -99,12 +98,14 @@ export function createChatEntry(
       : {}),
     ...(host.onCanonicalMessagesAppended
       ? {
-          onCanonicalMessagesAppended: (input: {
-            conversation: CommaConversation;
-            messages: readonly ChatMessage[];
-          }) => {
-            host.onCanonicalMessagesAppended?.({ ...input, target });
-          },
+          onCanonicalMessagesAppended: (input) =>
+            host.onCanonicalMessagesAppended?.({ ...input, target }),
+        }
+      : {}),
+    ...(host.onInitialCanonicalSnapshot
+      ? {
+          onInitialCanonicalSnapshot: (input) =>
+            host.onInitialCanonicalSnapshot?.({ ...input, target }),
         }
       : {}),
     workspaceId: target.workspaceId,

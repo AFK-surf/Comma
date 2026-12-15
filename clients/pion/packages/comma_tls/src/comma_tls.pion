@@ -35,6 +35,9 @@ extern "C" fn comma_mactls_close(h : Int) -> Unit
 extern "C" fn comma_test_tls_listen(host : Ptr, port : Int, cert : Ptr, key : Ptr, out_port : Ptr, err_buf : Ptr, err_cap : Int) -> Int
 extern "C" fn comma_test_tls_accept(lh : Int, err_buf : Ptr, err_cap : Int) -> Int
 extern "C" fn comma_test_tls_listener_close(lh : Int) -> Unit
+extern "C" fn comma_sock_loop_pair(out : Ptr) -> Int
+extern "C" fn comma_tls_pump(h : Int, fd : Int) -> Int
+extern "C" fn comma_mactls_read_timeout(h : Int, buf : Ptr, cap : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_connect(addr : Ptr, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_write(h : Int, buf : Ptr, len : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_local_ipc_read(h : Int, buf : Ptr, cap : Int, timeout_ms : Int) -> Int
@@ -46,13 +49,14 @@ extern "C" fn comma_local_ipc_serve_once_async(lh : Int, resp : Ptr, resp_len : 
 
 // A cancel that reaches a socket blocked in a read. One per connection; fired at most once matters.
 pub struct Interrupt {
-  // [the open socket (-1: none), fired (0/1)]: the socket is shut down only while it is registered here, under this
-  // lock, so a descriptor already closed (and perhaps reused by another connection) is never touched.
+  // [the open socket (-1: none), fired (0/1), a second socket (-1: none; a nested TLS's proxy connection)]: a socket is
+  // shut down only while it is registered here, under this lock, so a descriptor already closed (and perhaps reused by
+  // another connection) is never touched.
   state : Mutex[Array[Int]]
 }
 
 pub fn Interrupt::new() -> Interrupt {
-  let s : Array[Int] = [-1, 0]
+  let s : Array[Int] = [-1, 0, -1]
   Interrupt::{ state: Mutex::new(s) }
 }
 
@@ -60,10 +64,29 @@ pub fn Interrupt::new() -> Interrupt {
 pub fn Interrupt::fire(self : Interrupt) -> Unit {
   self.state.with_lock(fn(s : Array[Int]) -> Unit {
     s[1] = 1
-    if s[0] >= 0 {
-      let _ = comma_sock_shutdown(s[0])
+    for i in [0, 2] {
+      if s[i] >= 0 {
+        let _ = comma_sock_shutdown(s[i])
+      }
     }
   })
+}
+
+// Registers a second socket, shut down with the first; false when the interrupt already fired.
+pub fn Interrupt::attach_also(self : Interrupt, fd : Int) -> Bool {
+  let mut ok = false
+  self.state.with_lock(fn(s : Array[Int]) -> Unit {
+    if s[1] == 0 {
+      s[2] = fd
+      ok = true
+    }
+  })
+  ok
+}
+
+// Before the second socket is closed.
+pub fn Interrupt::detach_also(self : Interrupt) -> Unit {
+  self.state.with_lock(fn(s : Array[Int]) -> Unit { s[2] = -1 })
 }
 
 pub fn Interrupt::fired(self : Interrupt) -> Bool {
@@ -371,13 +394,30 @@ pub fn secure_write_bytes(w : World, c : SecureConn, data : Bytes) -> Result[Uni
   }
 }
 
-// Up to 64 KiB; empty at the end of the stream (or once the interrupt fired).
-pub fn secure_read(w : World, c : SecureConn) -> Bytes {
+// Up to `cap` bytes (64 KiB); empty at the end of the stream (or once the interrupt fired).
+pub fn secure_read(w : World, c : SecureConn, cap~ : Int = 65536) -> Bytes {
   let _ = w
-  let cap = 65536
   let buf = ptr_alloc(cap.to_int64())
   let n = comma_mactls_read(c.handle, buf, cap)
   let out = if n > 0 { bytes_from_ptr(buf, n) } else { Bytes::new(0) }
+  ptr_free(buf)
+  out
+}
+
+///|
+/// A read of `c` within `timeout_ms` (up to `cap` bytes): from the TLS stack itself, so what it holds (decrypted, or
+/// taken off the socket by Network.framework's relay) is never missed for a socket that looks idle.
+pub enum TlsReadStep {
+  Data(Bytes)
+  Timeout
+  Eof
+}
+
+pub fn secure_read_timeout(w : World, c : SecureConn, timeout_ms : Int, cap~ : Int = 65536) -> TlsReadStep {
+  let _ = w
+  let buf = ptr_alloc(cap.to_int64())
+  let n = comma_mactls_read_timeout(c.handle, buf, cap, timeout_ms)
+  let out = if n > 0 { TlsReadStep::Data(bytes_from_ptr(buf, n)) } else if n == -2 { TlsReadStep::Timeout } else { TlsReadStep::Eof }
   ptr_free(buf)
   out
 }
@@ -402,6 +442,55 @@ pub fn secure_protocol(c : SecureConn) -> String {
   let out = if slen > 0 { bytes_from_ptr(buf, slen).to_string() } else { "" }
   ptr_free(buf)
   out
+}
+
+// --- TLS inside TLS (an HTTPS proxy's CONNECT tunnel) ----------------------------------------------------------------
+
+///|
+/// A TLS connection to an HTTPS proxy that said 200 to CONNECT, and the far end of a loopback TCP pair whose near end
+/// stands for the tunnel: TLS to the server behind the proxy is opened over the near end as over any socket
+/// (`secure_over*`), and `Nest::pump`, on a thread of the caller's, carries its bytes to and from the proxy.
+pub struct Nest {
+  outer : SecureConn
+  far : Int
+  intr : Interrupt
+}
+
+///|
+/// `outer` nested: `intr` (its interrupt) now on the near end returned and still on `outer`'s socket, so firing it ends
+/// the TLS over the near end and the pump at once, even in a write to a proxy that reads nothing. Err, `outer` closed,
+/// when no pair is made or `intr` has fired.
+pub fn nest_open(w : World, outer : SecureConn, intr : Interrupt) -> Result[(Nest, Int), String] {
+  let out = ptr_alloc(8L)
+  let made = comma_sock_loop_pair(out) == 0
+  let near = ptr_read_i32(out, 0L)
+  let far = ptr_read_i32(out, 4L)
+  ptr_free(out)
+  if made && intr.attach(near) {
+    if intr.attach_also(outer.fd) {
+      // (`outer` let go of `intr`'s first socket, now the near end's: `secure_close` detaches a fresh one)
+      outer.intr.set(Interrupt::new())
+      return Ok((Nest::{ outer, far, intr }, near))
+    }
+    intr.detach()
+  }
+  if made {
+    tcp_close(w, near)
+    tcp_close(w, far)
+  }
+  secure_close(w, outer)
+  Err(if made { "cancelled" } else { "no loopback pair for the proxy's tunnel" })
+}
+
+///|
+/// Carries the tunnel's bytes both ways until the near end closes or the proxy's connection ends (the near end then
+/// reads its end), then closes the proxy's connection and the far end.
+pub fn Nest::pump(self : Nest, w : World) -> Unit {
+  let _ = comma_tls_pump(self.outer.handle, self.far)
+  // (the proxy's socket let go of before it is closed)
+  self.intr.detach_also()
+  secure_close(w, self.outer)
+  tcp_close(w, self.far)
 }
 
 // --- Socket readability, timeouts, and full-duplex non-blocking TLS/TCP streams --------------------------------------
@@ -757,6 +846,11 @@ pub fn test_tls_write(w : World, c : TestTlsConn, data : Bytes) -> Result[Int, S
   }
 }
 
+// (a test proxy's tunnel: `c`'s bytes to and from `fd` until either ends, as `Nest::pump` carries them)
+pub fn test_tls_carry(c : TestTlsConn, fd : Int) -> Unit {
+  let _ = comma_tls_pump(c.handle, fd)
+}
+
 pub fn test_tls_close(w : World, c : TestTlsConn) -> Unit {
   let _ = w
   comma_mactls_close(c.handle)
@@ -821,6 +915,21 @@ pub fn LocalIpcConn::read(self : LocalIpcConn, cap : Int, timeout_ms : Int) -> R
     ptr_free(buf)
     Err(if n == -2 { "timeout" } else { "read_failed" })
   }
+}
+
+extern "C" fn comma_local_ipc_listener_fd(h : Int) -> Int
+
+/// Wake a Unix listener on shutdown. The owner detaches before closing.
+pub fn LocalIpcListener::interrupt_with(self : LocalIpcListener, stop : Interrupt) -> Bool {
+  let fd = comma_local_ipc_listener_fd(self.handle)
+  fd >= 0 && stop.attach(fd)
+}
+
+extern "C" fn comma_local_ipc_hung_up(h : Int) -> Int
+
+/// Unix only. Observe a full disconnect without consuming request bytes.
+pub fn LocalIpcConn::hung_up(self : LocalIpcConn) -> Bool {
+  comma_local_ipc_hung_up(self.handle) != 0
 }
 
 pub fn LocalIpcConn::close(self : LocalIpcConn) -> Unit {

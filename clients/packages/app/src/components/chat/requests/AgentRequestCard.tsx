@@ -124,6 +124,9 @@ export function agentRequestTitle(
     case "task_create":
       return request.taskCreate.title || messages.agent_request_task_create_title();
     case "personal_im_send":
+      if (request.personalImSend.provider === "slack") {
+        return messages.agent_request_personal_im_title_slack();
+      }
       return request.personalImSend.provider === "lark"
         ? messages.agent_request_personal_im_title_lark()
         : messages.agent_request_personal_im_title_feishu();

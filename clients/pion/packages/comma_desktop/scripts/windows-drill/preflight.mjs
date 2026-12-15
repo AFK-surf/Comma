@@ -4,10 +4,17 @@
 //    and writes trimmed, normalized values to GITHUB_OUTPUT.
 // 2. Verifies package filename/version parsing against real live-shape/releases.staging.json and -staging-full.nupkg samples.
 // 3. When pwsh is installed (e.g. GitHub ubuntu-latest), runs PowerShell parse + Set-StrictMode behavioral checks.
+// 4. On workflow_run (a completed push run of Comma Pion Desktop Staging on main): plans realhop only when that run's
+//    publish-inherit job succeeded (autoRealhopWanted); a run that published nothing (superseded, or the Windows build
+//    cancelled) plans nothing and exits 0. --resolve-auto-realhop, run by the realhop job once it holds the drill's
+//    slot, reads realhop_expect from the two public staging feeds (resolveAutoRealhop).
 //
 // Usage:
 //   node preflight.mjs --self-test
 //   ASKED=... TRANSITION_RUN=... HOP1_OVERRIDE=true node preflight.mjs --github-output "$GITHUB_OUTPUT"
+//   EVENT_NAME=workflow_run TRIGGER_RUN_ID=... TRIGGER_RUN_NUMBER=... GITHUB_REPOSITORY=... GITHUB_TOKEN=... \
+//     node preflight.mjs --github-output "$GITHUB_OUTPUT"
+//   TRIGGER_RUN_NUMBER=... PUBLIC_BASE=https://... node preflight.mjs --resolve-auto-realhop --github-output "$GITHUB_OUTPUT"
 
 import { appendFileSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -203,6 +210,110 @@ export function planAndValidateInputs(raw) {
   };
 }
 
+// The publish job of comma-pion-desktop-staging.yml whose success means a new follow-up is on the inherit feed.
+export const PUBLISH_INHERIT_JOB = "Publish Windows Staging inherit to R2";
+export const BRIDGE_FEED = "comma/electron/staging/win32/releases.staging.json";
+export const FOLLOWUP_FEED = "comma/pion/staging-inherit/win-x64/releases.staging.json";
+export const AUTO_REALHOP_CAP_MINUTES = "25";
+
+// The newest Full 2.0.0-pion.<n> asset of a Velopack releases.<channel>.json, or null.
+export function latestPionFull(releasesJson) {
+  let best = null;
+  for (const a of Array.isArray(releasesJson?.Assets) ? releasesJson.Assets : []) {
+    if (a?.Type !== "Full") continue;
+    const n = pionNumber(String(a.Version ?? ""));
+    if (n < 1 || !/^[0-9A-Fa-f]{64}$/.test(String(a.SHA256 ?? ""))) continue;
+    if (!best || n > best.n) best = { version: a.Version, sha256: a.SHA256, n };
+  }
+  return best;
+}
+
+// Whether the triggering run's publish-inherit job succeeded (absent, skipped or failed: no).
+export function publishInheritSucceeded(jobs) {
+  return jobs.some((j) => j?.name === PUBLISH_INHERIT_JOB && j.conclusion === "success");
+}
+
+// All jobs of a run (latest attempt), page by page.
+export async function runJobs({ api, repo, runId }) {
+  const jobs = [];
+  for (let page = 1; page <= 10; page++) {
+    const d = await api(`repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100&page=${page}`);
+    const got = Array.isArray(d?.jobs) ? d.jobs : [];
+    jobs.push(...got);
+    if (got.length < 100) return jobs;
+  }
+  throw new Error(`run ${runId} has more than 1000 jobs`);
+}
+
+// Whether a completed push run of the staging workflow published a follow-up: { skip } when it did not.
+export async function autoRealhopWanted({ api, repo, runId, runNumber }) {
+  if (!/^[0-9]+$/.test(String(runId)) || !/^[1-9][0-9]*$/.test(String(runNumber))) {
+    throw new Error(`workflow_run needs a numeric run id and run number (got '${runId}', '${runNumber}')`);
+  }
+  const jobs = await runJobs({ api, repo, runId });
+  if (publishInheritSucceeded(jobs)) return {};
+  const j = jobs.find((x) => x?.name === PUBLISH_INHERIT_JOB);
+  return { skip: `run #${runNumber} did not publish (${PUBLISH_INHERIT_JOB}: ${j ? j.conclusion || j.status : "absent"})` };
+}
+
+// realhop_expect for the automatic realhop, read once its job holds the drill's slot: the newest bridge and follow-up
+// on the public feeds, the follow-up at least the triggering run's own (bounded rereads for the release host's edge to
+// catch up; still older fails), checked as a run by hand's input is.
+export async function resolveAutoRealhop({ fetchJson, sleep, log = () => {}, runNumber, base, attempts = 7, delayMs = 5000 }) {
+  if (!/^[1-9][0-9]*$/.test(String(runNumber))) throw new Error(`the triggering run number is not a number: '${runNumber}'`);
+  const root = String(base ?? "").trim().replace(/\/+$/, "");
+  if (!/^https:\/\/[^/\s]+/.test(root)) throw new Error(`the public release base must be an https URL (got '${base}')`);
+  const want = Number(runNumber);
+  let follow = null;
+  for (let i = 1; ; i++) {
+    follow = latestPionFull(await fetchJson(`${root}/${FOLLOWUP_FEED}`));
+    if (follow && follow.n >= want) break;
+    const seen = follow ? follow.version : "no 2.0.0-pion Full asset";
+    if (i >= attempts) {
+      throw new Error(`the follow-up feed still shows ${seen} after ${attempts} reads; run #${runNumber} published 2.0.0-pion.${want}`);
+    }
+    log(`follow-up feed shows ${seen}, waiting for 2.0.0-pion.${want} (read ${i}/${attempts})`);
+    await sleep(delayMs);
+  }
+  const bridge = latestPionFull(await fetchJson(`${root}/${BRIDGE_FEED}`));
+  if (!bridge) throw new Error(`the bridge feed ${BRIDGE_FEED} has no 2.0.0-pion Full asset`);
+  const planned = planAndValidateInputs({
+    scenarios: "realhop",
+    hop1_override: "false",
+    realhop_cap_minutes: AUTO_REALHOP_CAP_MINUTES,
+    realhop_expect: [bridge.version, bridge.sha256, follow.version, follow.sha256].join(","),
+  });
+  return planned.normalized.realhop_expect;
+}
+
+const emptyPlan = (twohop, cap) => ({
+  scenarios: [],
+  twohop,
+  normalized: { transition_run: "", fix_run: "", third_run: "", hop1_override: "false", realhop_cap_minutes: cap, realhop_expect: "" },
+});
+
+// The plan job's outputs for any event: workflow_dispatch reads the inputs; workflow_run plans realhop (its
+// realhop_expect resolved later, by resolveAutoRealhop) or nothing.
+export async function planFromEnv(env, deps) {
+  if (env.EVENT_NAME === "workflow_run") {
+    const auto = await autoRealhopWanted({ ...deps, repo: env.GITHUB_REPOSITORY, runId: env.TRIGGER_RUN_ID, runNumber: env.TRIGGER_RUN_NUMBER });
+    if (auto.skip) {
+      deps.log?.(`nothing to drill: ${auto.skip}`);
+      return emptyPlan([], "");
+    }
+    return emptyPlan(["realhop"], AUTO_REALHOP_CAP_MINUTES);
+  }
+  return planAndValidateInputs({
+    scenarios: env.ASKED ?? env.SCENARIOS ?? "",
+    transition_run: env.TRANSITION_RUN ?? "",
+    fix_run: env.FIX_RUN ?? "",
+    third_run: env.THIRD_RUN ?? "",
+    hop1_override: env.HOP1_OVERRIDE ?? "false",
+    realhop_cap_minutes: env.REALHOP_CAP_MINUTES ?? "25",
+    realhop_expect: env.REALHOP_EXPECT ?? "",
+  });
+}
+
 export function verifyPackageParsing(liveReleasesJson) {
   const assets = Array.isArray(liveReleasesJson?.Assets) ? liveReleasesJson.Assets : [];
   if (assets.length === 0) {
@@ -277,7 +388,7 @@ if ($errors -and $errors.Count -gt 0) {
   $msg = ($errors | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
   throw "PowerShell syntax error(s): $msg"
 }
-$funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare")
+$funcs = @("Test-IsMainAppProcess", "Test-RestWindowComplete", "Format-Invariant", "Pion-Number", "Ver-Compare", "Test-RealHop2", "Real-ReadCap")
 foreach ($fn in $funcs) {
   $node = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
   if (-not $node) { throw "missing function $fn in twohop.ps1" }
@@ -300,6 +411,39 @@ if ((Format-Invariant -1.0 1) -cne "-1.0") { throw "Format-Invariant -1.0 1 fail
 if ((Pion-Number "2.0.0-pion.11") -ne 11) { throw "Pion-Number 2.0.0-pion.11 failed" }
 if ((Pion-Number "1.0.24-staging.6271") -ne -1) { throw "Pion-Number non-pion failed" }
 if ((Ver-Compare "2.0.0-pion.11" "2.0.0-pion.9") -ne 1) { throw "Ver-Compare 11 > 9 failed" }
+# realhop T7: a follow-up published while the drill ran (expected .259, the bridge made .260 ready)
+$s258 = "d" * 64; $s259 = "a" * 64; $s260 = "B" * 64; $bad = "c" * 64
+$live = ConvertFrom-Json ('{"Assets":[{"Type":"Full","Version":"2.0.0-pion.260","SHA256":"' + $s260 + '"},{"Type":"Delta","Version":"2.0.0-pion.260","SHA256":"' + $bad + '"},{"Type":"Full","Version":"2.0.0-pion.258","SHA256":"' + $s258 + '"}]}')
+if (-not (Test-RealHop2 "2.0.0-pion.259" $s259.ToUpper() "2.0.0-pion.259" $s259 $false $null).ok) { throw "T7 exact match must pass" }
+if (-not (Test-RealHop2 "2.0.0-pion.260" $s260.ToLower() "2.0.0-pion.259" $s259 $true $live).ok) { throw "T7 verified advance must pass" }
+if ((Test-RealHop2 "2.0.0-pion.260" $bad "2.0.0-pion.259" $s259 $true $live).ok) { throw "T7 advance with a SHA-256 the feed lacks must fail" }
+if ((Test-RealHop2 "2.0.0-pion.259" $bad "2.0.0-pion.259" $s259 $true $live).ok) { throw "T7 expected version with another SHA-256 must fail" }
+if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $false $live).ok) { throw "T7 by hand must stay exact" }
+if ((Test-RealHop2 "2.0.0-pion.258" $s258 "2.0.0-pion.259" $s259 $true $live).ok) { throw "T7 an older follow-up must fail" }
+if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $null).ok) { throw "T7 an unread live feed must fail" }
+if ((Test-RealHop2 "2.0.0-pion.261" $s260 "2.0.0-pion.259" $s259 $true $live).ok) { throw "T7 a version the feed lacks must fail" }
+if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true (ConvertFrom-Json '{"x":1}')).ok) { throw "T7 a feed with no Assets must fail" }
+if ((Test-RealHop2 "" "" "2.0.0-pion.259" $s259 $true $live).ok) { throw "T7 no ledger version must fail" }
+# (each T7 read's whole-request limit: what is left to the drill's limit, 1..300 s and never past it, none once less
+# than a second is left)
+$RealDeadline = (Get-Date).AddSeconds(120.5); if ((Real-ReadCap) -ne 120) { throw "Real-ReadCap within the limit: $(Real-ReadCap)" }
+$RealDeadline = (Get-Date).AddSeconds(5.5); if ((Real-ReadCap) -ne 5) { throw "Real-ReadCap near the limit: $(Real-ReadCap)" }
+$RealDeadline = (Get-Date).AddSeconds(1.5); if ((Real-ReadCap) -ne 1) { throw "Real-ReadCap last second: $(Real-ReadCap)" }
+$RealDeadline = (Get-Date).AddSeconds(0.5); if ((Real-ReadCap) -ne 0) { throw "Real-ReadCap under a second: $(Real-ReadCap)" }
+$RealDeadline = (Get-Date).AddMinutes(40); if ((Real-ReadCap) -ne 300) { throw "Real-ReadCap ceiling: $(Real-ReadCap)" }
+$RealDeadline = (Get-Date).AddSeconds(-1); if ((Real-ReadCap) -ne 0) { throw "Real-ReadCap past the limit: $(Real-ReadCap)" }
+# (the feed moved on to .261, or an edge still serves .259: the published .260 package decides)
+$moved = ConvertFrom-Json ('{"Assets":[{"Type":"Full","Version":"2.0.0-pion.261","SHA256":"' + $bad + '"}]}')
+$edge = ConvertFrom-Json ('{"Assets":[{"Type":"Full","Version":"2.0.0-pion.259","SHA256":"' + $s259 + '"}]}')
+$r = Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $moved $s260.ToLower()
+if (-not $r.ok -or $r.note -notmatch "immutable published nupkg") { throw "T7 feed moved on, published package matches, must pass" }
+if (-not (Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $edge $s260).ok) { throw "T7 stale edge, published package matches, must pass" }
+if (-not (Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $null $s260).ok) { throw "T7 unread feed, published package matches, must pass" }
+if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $moved $bad).ok) { throw "T7 published package with another SHA-256 must fail" }
+if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $true $moved "").ok) { throw "T7 unread published package must fail" }
+if ((Test-RealHop2 "2.0.0-pion.260" $s260 "2.0.0-pion.259" $s259 $false $moved $s260).ok) { throw "T7 by hand must stay exact with a published package" }
+if ((Test-RealHop2 "2.0.0-pion.258" $s258 "2.0.0-pion.259" $s259 $true $moved $s258).ok) { throw "T7 an older follow-up must fail with a published package" }
+if ((Test-RealHop2 "2.0.0-pion.259" $bad "2.0.0-pion.259" $s259 $true $moved $bad).ok) { throw "T7 expected version with another SHA-256 must fail with a published package" }
 Write-Output "pwsh-preflight-ok"
 `;
   const res = spawnSync("pwsh", ["-NoProfile", "-Command", psCheck], {
@@ -312,7 +456,158 @@ Write-Output "pwsh-preflight-ok"
   return { ran: true, version: probe.stdout.trim() };
 }
 
-function runSelfTest() {
+// workflow_run planning over a scripted API and feeds (no network): plan realhop only when the run published; resolve
+// realhop_expect from the newest Full Pion asset of each feed once the drill holds its slot, a stale follow-up feed
+// reread and then refused; the API and feed readers' retries.
+async function autoRealhopSelfTest() {
+  const fail = (label, got) => {
+    throw new Error(`self-test FAIL [${label}]: ${typeof got === "string" ? got : JSON.stringify(got)}`);
+  };
+  const rejects = async (label, p, substr) => {
+    let msg = null;
+    try {
+      await p;
+    } catch (e) {
+      msg = e.message;
+    }
+    if (msg === null) fail(label, "accepted");
+    if (substr && !msg.includes(substr)) fail(label, msg);
+  };
+  const SHA_B = "B2AC3A8A442B9196C1160D2DB7372A3F609F2A87F6C5A7A1F89D27F26A385EF5";
+  const sha = (n) => n.toString(16).padStart(64, "0");
+  const full = (n, h = sha(n)) => ({ Type: "Full", Version: `2.0.0-pion.${n}`, SHA256: h, FileName: `surf.comma.desktop.staging-2.0.0-pion.${n}-staging-full.nupkg` });
+  const bridgeFeed = {
+    Assets: [
+      { Type: "Full", Version: "1.0.24-staging.6271", SHA256: sha(1), FileName: "Comma-1.0.24-staging.6271-full.nupkg" },
+      full(3),
+      full(9, SHA_B),
+      { Type: "Delta", Version: "2.0.0-pion.11", SHA256: sha(2), FileName: "surf.comma.desktop.staging-2.0.0-pion.11-staging-delta.nupkg" },
+    ],
+  };
+  const jobsOk = { jobs: [{ name: "Pion CI of this commit", conclusion: "success" }, { name: PUBLISH_INHERIT_JOB, conclusion: "success" }] };
+  const scripted = ({ jobs = [jobsOk], follow = [{ Assets: [full(258)] }] } = {}) => {
+    const calls = [];
+    let slept = 0;
+    return {
+      calls,
+      slept: () => slept,
+      deps: {
+        api: async (path) => {
+          calls.push(path);
+          return jobs.length > 1 ? jobs.shift() : jobs[0];
+        },
+        fetchJson: async (url) => {
+          calls.push(url);
+          if (url.endsWith(BRIDGE_FEED)) return bridgeFeed;
+          if (url.endsWith(FOLLOWUP_FEED)) return follow.length > 1 ? follow.shift() : follow[0];
+          throw new Error(`unexpected ${url}`);
+        },
+        sleep: async (ms) => {
+          slept += ms;
+        },
+      },
+    };
+  };
+  const env = { EVENT_NAME: "workflow_run", GITHUB_REPOSITORY: "o/r", TRIGGER_RUN_ID: "123", TRIGGER_RUN_NUMBER: "258" };
+  const BASE = "https://release.example.com/";
+  const resolveWith = (s, runNumber = "258", base = BASE) => resolveAutoRealhop({ ...s.deps, runNumber, base });
+
+  if (latestPionFull(bridgeFeed)?.version !== "2.0.0-pion.9") fail("bridge newest Full pion", latestPionFull(bridgeFeed));
+  if (latestPionFull({ Assets: [] }) !== null) fail("empty feed", "not null");
+
+  // Published: the plan is realhop alone, by realhop's limit, with no realhop_expect yet and no feed read.
+  const ok = scripted();
+  const p = await planFromEnv(env, ok.deps);
+  if (
+    JSON.stringify(p.twohop) !== '["realhop"]' ||
+    p.scenarios.length !== 0 ||
+    p.normalized.hop1_override !== "false" ||
+    p.normalized.realhop_cap_minutes !== "25" ||
+    p.normalized.realhop_expect !== "" ||
+    !ok.calls[0].startsWith("repos/o/r/actions/runs/123/jobs?") ||
+    ok.calls.some((c) => c.startsWith("https://"))
+  ) {
+    fail("auto realhop plan", { p, calls: ok.calls });
+  }
+
+  // Nothing published (superseded: publish-inherit skipped, absent or failed): no scenario.
+  for (const jobs of [
+    { jobs: [{ name: "Pion CI of this commit", conclusion: "success" }, { name: PUBLISH_INHERIT_JOB, conclusion: "skipped" }] },
+    { jobs: [{ name: "Pion CI of this commit", conclusion: "success" }] },
+    { jobs: [{ name: PUBLISH_INHERIT_JOB, conclusion: "failure" }] },
+  ]) {
+    const q = await planFromEnv(env, scripted({ jobs: [jobs] }).deps);
+    if (q.scenarios.length !== 0 || q.twohop.length !== 0) fail("superseded run plans nothing", q);
+  }
+
+  // The jobs list is read page by page.
+  const many = Array.from({ length: 100 }, (_, i) => ({ name: `job ${i}`, conclusion: "success" }));
+  const paged = scripted({ jobs: [{ jobs: many }, jobsOk] });
+  const pp = await planFromEnv(env, paged.deps);
+  if (!paged.calls.some((c) => c.includes("page=2")) || pp.twohop.length !== 1) fail("jobs pagination", paged.calls);
+  await rejects("no run number", planFromEnv({ ...env, TRIGGER_RUN_NUMBER: "" }, scripted().deps), "run number");
+
+  // Resolved once the slot is held: both feeds' newest Full assets, through the dispatch validation.
+  const r = await resolveWith(scripted());
+  if (r !== `2.0.0-pion.9,${SHA_B},2.0.0-pion.258,${sha(258)}`) fail("resolve", r);
+
+  // Queued behind an earlier drill: triggered by #259, the feed already at #260 when the slot comes: #260 is drilled.
+  const queued = await resolveWith(scripted({ follow: [{ Assets: [full(259), full(260)] }] }), "259");
+  if (queued !== `2.0.0-pion.9,${SHA_B},2.0.0-pion.260,${sha(260)}`) fail("queued resolve takes the newest", queued);
+
+  // The edge still serves the previous follow-up: read again, then pass once it catches up.
+  const lag = scripted({ follow: [{ Assets: [full(257)] }, { Assets: [full(257)] }, { Assets: [full(258)] }] });
+  const lr = await resolveWith(lag);
+  if (!lr.endsWith(`2.0.0-pion.258,${sha(258)}`) || lag.slept() !== 10000) fail("lagging feed recovers", { lr, slept: lag.slept() });
+
+  // Still stale after every read: fail closed, never an older follow-up.
+  const stale = scripted({ follow: [{ Assets: [full(257)] }] });
+  await rejects("stale feed refused", resolveWith(stale), "still shows 2.0.0-pion.257 after 7 reads");
+  if (stale.slept() !== 30000) fail("stale feed rereads for 30 s", stale.slept());
+
+  // A follow-up not newer than the bridge, a non-https base: refused.
+  await rejects("follow-up not newer than bridge", resolveWith(scripted({ follow: [{ Assets: [full(9)] }] }), "9"), "must be newer than bridge version");
+  await rejects("http base", resolveWith(scripted(), "258", "http://release.example.com"), "https");
+
+  // The readers: a network error and a 5xx are retried, a 404 (and 401/403) never; the API needs a token.
+  const resp = (status, body) => ({ ok: status === 200, status, json: async () => body });
+  const flaky = () => {
+    const seq = [new Error("reset"), resp(503), resp(200, { Assets: [], jobs: [] })];
+    const st = { n: 0, auth: [] };
+    st.fetchImpl = async (_url, init) => {
+      st.n++;
+      st.auth.push(init?.headers?.authorization);
+      const x = seq.shift();
+      if (x instanceof Error) throw x;
+      return x;
+    };
+    return st;
+  };
+  const f1 = flaky();
+  const got = await fetchFeedJson("https://x/f.json", { fetchImpl: f1.fetchImpl, sleep: async () => {} });
+  if (f1.n !== 3 || !Array.isArray(got.Assets)) fail("feed read retries", f1.n);
+  const f2 = flaky();
+  const gj = await githubApi("repos/o/r/actions/runs/1/jobs", { token: "t0k", fetchImpl: f2.fetchImpl, sleep: async () => {} });
+  if (f2.n !== 3 || !Array.isArray(gj.jobs) || f2.auth.some((a) => a !== "Bearer t0k")) fail("api retries", f2);
+  for (const status of [401, 403, 404]) {
+    let n = 0;
+    const once = async () => (n++, resp(status));
+    await rejects(`feed ${status} not retried`, fetchFeedJson("https://x/f.json", { fetchImpl: once, sleep: async () => {} }), `HTTP ${status}`);
+    await rejects(`api ${status} not retried`, githubApi("p", { token: "t", fetchImpl: once, sleep: async () => {} }), `HTTP ${status}`);
+    if (n !== 2) fail(`${status} not retried`, n);
+  }
+  let called = 0;
+  for (const token of ["", undefined, null, "  "]) {
+    await rejects("api without a token", githubApi("p", { token, fetchImpl: async () => (called++, resp(200, {})) }), "no GITHUB_TOKEN");
+  }
+  if (called !== 0) fail("api without a token sends nothing", called);
+  const f3 = flaky();
+  f3.fetchImpl = async () => (f3.n++, resp(502));
+  await rejects("api 5xx gives up after 3", githubApi("p", { token: "t", fetchImpl: f3.fetchImpl, sleep: async () => {} }), "HTTP 502");
+  if (f3.n !== 3) fail("api 5xx tries", f3.n);
+}
+
+async function runSelfTest() {
   const mustThrow = (label, fn, expectedSubstr) => {
     let threw = false;
     let msg = "";
@@ -444,6 +739,8 @@ function runSelfTest() {
     "unknown scenario",
   );
 
+  await autoRealhopSelfTest();
+
   const liveReleases = JSON.parse(readFileSync(DEFAULT_LIVE_RELEASES, "utf8"));
   const parseCheck = verifyPackageParsing(liveReleases);
   const pwshResult = verifyWithPwshIfAvailable(DEFAULT_TWOHOP);
@@ -461,27 +758,81 @@ function runSelfTest() {
   );
 }
 
+// A GitHub REST read with the job's token: none fails at once; a network error, a 5xx or 429 is tried three times;
+// any other status (401, 403, 404) fails at once.
+export async function githubApi(path, opts = {}) {
+  const token = "token" in opts ? opts.token : process.env.GITHUB_TOKEN;
+  const { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), tries = 3 } = opts;
+  if (!String(token ?? "").trim()) throw new Error(`GET ${path}: no GITHUB_TOKEN`);
+  for (let i = 1; ; i++) {
+    let res;
+    let err;
+    try {
+      res = await fetchImpl(`https://api.github.com/${path}`, {
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (e) {
+      err = `GET ${path}: ${e.message}`;
+    }
+    if (res) {
+      if (res.ok) return res.json();
+      err = `GET ${path}: HTTP ${res.status}`;
+      if (res.status < 500 && res.status !== 429) throw new Error(err);
+    }
+    if (i >= tries) throw new Error(err);
+    await sleep(2000 * i);
+  }
+}
+
+// A public feed read: no credential, past any cache, three tries on a network error, a 5xx or 429.
+export async function fetchFeedJson(url, { fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), tries = 3 } = {}) {
+  for (let i = 1; ; i++) {
+    let res;
+    let err;
+    try {
+      res = await fetchImpl(url, { headers: { "cache-control": "no-cache" }, cache: "no-store", signal: AbortSignal.timeout(15000) });
+    } catch (e) {
+      err = `${url}: ${e.message}`;
+    }
+    if (res) {
+      if (res.ok) return res.json();
+      err = `${url}: HTTP ${res.status}`;
+      if (res.status < 500 && res.status !== 429) throw new Error(err);
+    }
+    if (i >= tries) throw new Error(err);
+    await sleep(2000 * i);
+  }
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
+    let githubOutput = "";
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--github-output") githubOutput = args[++i] ?? "";
+    }
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     if (args.includes("--self-test")) {
-      runSelfTest();
+      await runSelfTest();
+    } else if (args.includes("--resolve-auto-realhop")) {
+      const expect = await resolveAutoRealhop({
+        fetchJson: (u) => fetchFeedJson(u),
+        sleep,
+        log: (l) => console.log(l),
+        runNumber: process.env.TRIGGER_RUN_NUMBER,
+        base: process.env.PUBLIC_BASE,
+      });
+      console.log(`realhop_expect=${expect}`);
+      if (githubOutput) appendFileSync(githubOutput, `realhop_expect=${expect}\n`);
     } else {
-      let githubOutput = "";
-      for (let i = 0; i < args.length; i++) {
-        if (args[i] === "--github-output") githubOutput = args[++i] ?? "";
-      }
       const liveReleases = JSON.parse(readFileSync(DEFAULT_LIVE_RELEASES, "utf8"));
       const parseCheck = verifyPackageParsing(liveReleases);
       const pwshCheck = verifyWithPwshIfAvailable(DEFAULT_TWOHOP);
-      const planned = planAndValidateInputs({
-        scenarios: process.env.ASKED ?? process.env.SCENARIOS ?? "",
-        transition_run: process.env.TRANSITION_RUN ?? "",
-        fix_run: process.env.FIX_RUN ?? "",
-        third_run: process.env.THIRD_RUN ?? "",
-        hop1_override: process.env.HOP1_OVERRIDE ?? "false",
-        realhop_cap_minutes: process.env.REALHOP_CAP_MINUTES ?? "25",
-        realhop_expect: process.env.REALHOP_EXPECT ?? "",
+      const planned = await planFromEnv(process.env, {
+        api: (path) => githubApi(path),
+        sleep,
+        log: (l) => console.log(l),
       });
       const outLines = [
         `scenarios=${JSON.stringify(planned.scenarios)}`,

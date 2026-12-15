@@ -449,6 +449,11 @@ defmodule SalixIM.ConversationMessage do
   @spec request_identity(map()) :: String.t() | nil
   def request_identity(attrs) when is_map(attrs) do
     cond do
+      attrs[:comma_owner_interaction] == true and
+        is_binary(attrs[:canonical_request_identity]) and
+          trim(attrs[:canonical_request_identity]) != "" ->
+        trim(attrs[:canonical_request_identity])
+
       trim(attrs["idempotency_key"]) != "" ->
         "idempotency:" <> trim(attrs["idempotency_key"])
 
@@ -577,6 +582,12 @@ defmodule SalixIM.ConversationMessage do
       # A group triage investigation's chat scope, which its Worker's tools are
       # held to (`SalixAgent.GroupTriagePolicy`).
       "conversation_group_triage" => get_in(conversation, ["metadata", "group_triage"]),
+      "conversation_voice_device_access_denied" =>
+        get_in(conversation, ["metadata", "voice_device_access_denied"]),
+      "conversation_voice_caller_user_id" =>
+        get_in(conversation, ["metadata", "voice_caller_user_id"]),
+      "conversation_voice_cua_device_id" =>
+        get_in(conversation, ["metadata", "voice_cua_device_id"]),
       "conversation_title" => conversation["title"],
       "conversation_status" => conversation["status"],
       "conversation_message_tail_seq" =>

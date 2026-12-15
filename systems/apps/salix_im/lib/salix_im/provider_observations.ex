@@ -3,7 +3,7 @@ defmodule SalixIM.ProviderObservations do
 
   alias SalixStore.{CasRecord, Keys, S3}
 
-  @scan_max_records 500
+  @scan_page_size 500
   # How many message ids a QQ chat remembers to recognize a redelivery.
   @qq_recent_message_ids 32
   @qq_message_refs 64
@@ -786,24 +786,47 @@ defmodule SalixIM.ProviderObservations do
     end
   end
 
-  defp scan_records(prefix) do
-    with {:ok, %{objects: objects, next: nil}} when length(objects) <= @scan_max_records <-
-           S3.list(prefix, max_keys: @scan_max_records) do
-      Enum.reduce_while(objects, {:ok, []}, fn %{key: key}, {:ok, records} ->
-        case CasRecord.get(key, :invalid_observation_record) do
-          {:ok, record} -> {:cont, {:ok, [record | records]}}
-          {:error, reason} -> {:halt, {:error, {:observation_record_unavailable, key, reason}}}
+  defp scan_records(prefix), do: scan_records_page(prefix, nil, MapSet.new(), [])
+
+  defp scan_records_page(prefix, token, seen, acc) do
+    opts = [max_keys: @scan_page_size]
+    opts = if token, do: Keyword.put(opts, :continuation_token, token), else: opts
+
+    case S3.list(prefix, opts) do
+      {:ok, %{objects: objects, next: next}} ->
+        case load_observation_records(objects, acc) do
+          {:ok, records} when is_nil(next) ->
+            {:ok, Enum.reverse(records)}
+
+          {:ok, records} when is_binary(next) and next != "" ->
+            if MapSet.member?(seen, next) do
+              {:error, :invalid_pagination}
+            else
+              scan_records_page(prefix, next, MapSet.put(seen, next), records)
+            end
+
+          {:ok, _records} ->
+            {:error, :invalid_pagination}
+
+          {:error, _reason} = error ->
+            error
         end
-      end)
-      |> then(fn
-        {:ok, records} -> {:ok, Enum.reverse(records)}
-        error -> error
-      end)
-    else
-      {:ok, %{next: _continuation}} -> {:error, :observation_scan_limit_exceeded}
-      {:error, _reason} = error -> error
-      other -> {:error, {:observation_scan_failed, other}}
+
+      {:error, _reason} = error ->
+        error
+
+      other ->
+        {:error, {:observation_scan_failed, other}}
     end
+  end
+
+  defp load_observation_records(objects, acc) do
+    Enum.reduce_while(objects, {:ok, acc}, fn %{key: key}, {:ok, records} ->
+      case CasRecord.get(key, :invalid_observation_record) do
+        {:ok, record} -> {:cont, {:ok, [record | records]}}
+        {:error, reason} -> {:halt, {:error, {:observation_record_unavailable, key, reason}}}
+      end
+    end)
   end
 
   defp upsert(key, attrs) do

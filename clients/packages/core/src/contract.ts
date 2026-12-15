@@ -2141,7 +2141,7 @@ export interface AgentPersonalImSendRequest extends AgentRequestBase {
   type: "personal_im_send";
   outcome: "sent" | "declined" | "failed" | null;
   personalImSend: {
-    provider: "feishu" | "lark";
+    provider: "feishu" | "lark" | "slack";
     senderOpenId: string | null;
     senderName: string | null;
     targetType: "chat_id" | "open_id";
@@ -2163,7 +2163,7 @@ export interface AgentPersonalImSendRequest extends AgentRequestBase {
 }
 
 export interface PersonalImTrustedTarget {
-  provider: "feishu" | "lark";
+  provider: "feishu" | "lark" | "slack";
   targetType: "chat_id" | "open_id";
   targetId: string;
   label: string;
@@ -2181,7 +2181,7 @@ export interface PersonalImSettings {
 
 export interface PersonalImSendAudit {
   id: string;
-  provider: "feishu" | "lark";
+  provider: "feishu" | "lark" | "slack";
   senderOpenId: string | null;
   targetType: "chat_id" | "open_id";
   targetId: string;
@@ -2331,6 +2331,12 @@ export interface VoicePreferences {
 export type VoiceCallState = "listening" | "speaking" | "thinking" | "working";
 
 /**
+ * How the Router takes a call (`call.mode`): talking (`voice`), or doing work on a computer with little speech, its
+ * steps shown as text (`cua`).
+ */
+export type VoiceCallMode = "voice" | "cua";
+
+/**
  * One turn of a call's live captions: consecutive transcript fragments of one speaker (`caller` or `agent`), newest
  * last. `final` is false while the turn's latest fragment may still change.
  */
@@ -2348,6 +2354,16 @@ export interface VoiceCallDelegation {
   summary: string | null;
   taskId: string | null;
   taskTitle: string | null;
+  /** The `id` of the `voiceCall.sendCommand` that made it, as Salix echoes it; null for spoken requests. */
+  clientRequestId: string | null;
+}
+
+/** A local file on the caller's computer presented during a voice call (`call.file`). */
+export interface VoiceCallFile {
+  id: string;
+  deviceId: string;
+  path: string;
+  label?: string;
 }
 
 /**
@@ -2358,6 +2374,15 @@ export interface VoiceCallDelegation {
 export interface VoiceCallValue {
   available: boolean;
   phase: "idle" | "calling" | "connected" | "reconnecting";
+  /** This app's number for the call, new for each; null while idle. A request or a hang-up can name it. */
+  generation: number | null;
+  /** The server's id for the active voice call (`session.started.call_id`); null while idle or calling. */
+  callId: string | null;
+  /**
+   * The call takes text only (`initialMode` `cua`): the window plays and records nothing, and Main keeps the socket
+   * alive. False while idle.
+   */
+  textOnly: boolean;
   workspace: string | null;
   muted: boolean;
   connectedAt: number | null;
@@ -2367,10 +2392,16 @@ export interface VoiceCallValue {
   routerCall: boolean | null;
   /** What the Router is doing; null until Salix says. */
   callState: VoiceCallState | null;
+  /** How the Router takes the call, as Salix last said (`call.mode`); `voice` until it says otherwise. */
+  callMode: VoiceCallMode;
+  /** The computer a `cua` call works on, as Salix last said; null when it said none or the call is `voice`. */
+  callDeviceId: string | null;
   /** The newest turns of the call's captions, oldest first (at most 40). */
   transcripts: readonly VoiceCallTranscript[];
   /** The call's delegations, oldest first: every one still running and the 8 newest finished. */
   delegations: readonly VoiceCallDelegation[];
+  /** Local files presented during the call (`call.file`, at most 8, deduplicated by id). */
+  files?: readonly VoiceCallFile[];
   /** Why the last call ended unexpectedly (e.g. `"billing_unavailable"`), cleared on next start, hang-up, account change, or `voiceCall.dismissEnd`. */
   lastEnd?: {
     id: number;
@@ -7258,10 +7289,62 @@ export interface Calls {
     params: { workspace: string; voice: VoiceChoice | null; language?: string };
     result: VoicePreview;
   };
-  /** Calls the Router of `workspace` from this app (the desktop's): answers once the call is dialled. */
-  "voiceCall.start": { params: { workspace: string }; result: null };
-  /** Hangs up the call, if any. */
-  "voiceCall.end": { params: Record<string, never>; result: null };
+  /**
+   * Calls the Router of `workspace` from this app (the desktop's): answers with the call's number once it is dialled.
+   * With `initialMode` `cua` the call asks for `cua` mode (on `deviceId`, when given) as soon as Salix answers, and is
+   * text only: its requests come as text (`voiceCall.sendCommand`), and no microphone or speaker is used.
+   */
+  "voiceCall.start": {
+    params: {
+      workspace: string;
+      initialMode?: VoiceCallMode;
+      deviceId?: string | null;
+    };
+    result: { generation: number };
+  };
+  /** Asks Salix to take the call in `mode` (`call.mode`); the topic changes when Salix says it did. */
+  "voiceCall.setMode": {
+    params: { mode: VoiceCallMode; deviceId?: string | null };
+    result: null;
+  };
+  /**
+   * Hands `text` (at most 4,096 UTF-8 bytes) to the Router as a request, with no speech (`call.command`): answers once
+   * it is sent. Until Salix says the call speaks as the Router it waits (at most 8 do); it fails if the call ends
+   * first, does not speak as the Router, is not call `generation` (when given), or is withdrawn by its `id`.
+   */
+  "voiceCall.sendCommand": {
+    params: {
+      text: string;
+      deviceId?: string | null;
+      id?: string;
+      generation?: number;
+      activeApp?: string;
+    };
+    result: null;
+  };
+  /**
+   * Takes back a request that still waits (`id` of `voiceCall.sendCommand`; of call `generation`, when given): true if
+   * it had not gone.
+   */
+  "voiceCall.withdrawCommand": {
+    params: { id: string; generation?: number };
+    result: boolean;
+  };
+  /**
+   * Tells Salix that the Task `taskId` of delegation `delegationId` (each at most 256 UTF-8 bytes; of call
+   * `generation`, when given) was cancelled (`call.task_cancelled`), so the delegation frees its place among the call's
+   * requests. Sent while connected, and again on a resume until Salix says the delegation ended; with no call, or for
+   * another call, it does nothing.
+   */
+  "voiceCall.taskCancelled": {
+    params: { delegationId: string; taskId: string; generation?: number };
+    result: null;
+  };
+  /** Hangs up the call, if any (with `generation`, only that call). */
+  "voiceCall.end": {
+    params: { generation?: number; textOnly?: boolean; workspace?: string };
+    result: null;
+  };
   /** Acknowledges `voiceCall.lastEnd` once the UI has presented it so remounts or other windows do not re-toast. */
   "voiceCall.dismissEnd": { params: { id: number }; result: null };
   /** Mutes or unmutes this side of the call. */
@@ -7314,7 +7397,7 @@ export interface Calls {
   "personalIm.removeTrustedTarget": {
     params: {
       group: string;
-      provider: "feishu" | "lark";
+      provider: "feishu" | "lark" | "slack";
       targetType: "chat_id" | "open_id";
       targetId: string;
     };
@@ -8893,7 +8976,7 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
       keys: { key: ["key_id"] },
     },
   },
-  voiceCall: { fields: { transcripts: byId, delegations: byId } },
+  voiceCall: { fields: { transcripts: byId, delegations: byId, files: byId } },
   signal: {
     fields: {
       integration: {
@@ -8991,6 +9074,18 @@ export interface SessionHistoryValue {
   error: "unavailable" | "forbidden" | null;
 }
 
+/** One single-attachment file message the Router sent in Home during the active voice call. */
+export interface CallFileDelivery {
+  groupId: string;
+  conversationId: string;
+  messageId: string;
+  voiceCallId: string;
+  attachmentIndex: number;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
 /** The notices for the messages one conversation gained (`chatAppended`): one per message the Router sent. */
 export interface ChatAppendedValue {
   seq: number;
@@ -9004,6 +9099,7 @@ export interface ChatAppendedValue {
     /** The banner's reply field, in the language the core words chat in. */
     replyPlaceholder: string;
   }[];
+  callFileDeliveries?: CallFileDelivery[];
 }
 
 /** The room a draft has for an intake's files (`chat.intake.check`). */

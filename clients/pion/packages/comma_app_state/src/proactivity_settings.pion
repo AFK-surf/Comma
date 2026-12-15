@@ -22,15 +22,6 @@ pub let proactivity_doc_roots_pref : String = "proactivityDocRoots"
 pub let proactivity_max_doc_roots : Int = 16
 
 ///|
-/// An app muted after three dismissals in a row, until `muted_until_ms` (Unix ms).
-#derive(Eq)
-pub struct ProactivityMutedApp {
-  pub bundle_id : String
-  pub app_name : String
-  pub muted_until_ms : Int64
-}
-
-///|
 /// A coding tool on this Mac (`LocalCliPreference`): turned on for this account here, and whether this Mac can run it.
 #derive(Eq)
 pub struct ProactivityLocalTool {
@@ -63,6 +54,35 @@ pub struct ProactivityReadyDraft {
 }
 
 ///|
+/// The live trigger diagnostics (`ProactivityState.diagnostics`, #7536), read only: status, never user text, paths,
+/// titles or URLs.
+#derive(Eq)
+pub struct ProactivityDiagnosticsView {
+  pub last_focus_bundle_id : Option[String]
+  pub last_focus_role : Option[String]
+  pub last_focus_veto : Option[String]
+  pub last_focus_eligible : Bool
+  pub pool_t0_count : Int
+  pub pool_total_count : Int
+  pub last_eval_decision : Option[String]
+  pub last_eval_reason : Option[String]
+  pub last_eval_at_ms : Option[Int64]
+}
+
+///|
+pub let proactivity_diagnostics_none : ProactivityDiagnosticsView = ProactivityDiagnosticsView::{
+  last_focus_bundle_id: None,
+  last_focus_role: None,
+  last_focus_veto: None,
+  last_focus_eligible: false,
+  pool_t0_count: 0,
+  pool_total_count: 0,
+  last_eval_decision: None,
+  last_eval_reason: None,
+  last_eval_at_ms: None,
+}
+
+///|
 /// What the sensor on this Mac reports now (`ProactivityRuntimeSnapshot`), with the page's host-only parts beside it:
 /// `reported` false until the host first says it (the web, another system). `sensor_status` is one of `off starting
 /// running permission_required paused_screen_share error`.
@@ -74,7 +94,6 @@ pub struct ProactivityRuntime {
   pub paused_by_user : Bool
   pub shown_today : Int
   pub daily_show_limit : Int
-  pub muted : ImmArray[ProactivityMutedApp]
   // (the apps where Apply keeps the file as an unsent draft, checked: their names)
   pub paste_apps : ImmArray[String]
   // (names of apps the host knows, by bundle id, for the excluded apps)
@@ -85,6 +104,7 @@ pub struct ProactivityRuntime {
   pub picking : Bool
   pub local_cli : Option[ProactivityLocalCli]
   pub drafts : ImmArray[ProactivityReadyDraft]
+  pub diagnostics : ProactivityDiagnosticsView
 }
 
 ///|
@@ -95,13 +115,13 @@ pub let proactivity_runtime_none : ProactivityRuntime = ProactivityRuntime::{
   paused_by_user: false,
   shown_today: 0,
   daily_show_limit: 0,
-  muted: [].to_imm(),
   paste_apps: [].to_imm(),
   app_names: [].to_imm(),
   pausing: false,
   picking: false,
   local_cli: None,
   drafts: [].to_imm(),
+  diagnostics: proactivity_diagnostics_none,
 }
 
 ///|
@@ -112,8 +132,6 @@ pub enum ProactivityCmd {
   PickDocFolder
   // The app picker: an app picked is added to `proactivityBlockedApps` (`pickExcludedApp`).
   PickApp
-  // An app's mute ended now (`unmuteApp`).
-  Unmute(String)
   // The Accessibility grant asked for (`openAccessibilityPermission`).
   RequestAccessibility
   // The sample suggestion once on the desktop: "file" or "image" (`previewFileCard`).
@@ -233,34 +251,6 @@ pub fn proactivity_with_doc_folder(roots : Array[String], path : String) -> Arra
   }
   let out = roots.copy()
   out.push(path)
-  out
-}
-
-///|
-/// Muted apps, the soonest to come back first, each once (`mutedAppsByReturn`).
-pub fn proactivity_muted_by_return(muted : ImmArray[ProactivityMutedApp]) -> Array[ProactivityMutedApp] {
-  let out : Array[ProactivityMutedApp] = []
-  for m in muted {
-    let mut seen = false
-    for o in out {
-      if o.bundle_id == m.bundle_id {
-        seen = true
-      }
-    }
-    if !seen {
-      out.push(m)
-    }
-  }
-  // (a stable insertion sort: the lists are short)
-  for i in 1..<out.length() {
-    let cur = out[i]
-    let mut j = i
-    while j > 0 && out[j - 1].muted_until_ms > cur.muted_until_ms {
-      out[j] = out[j - 1]
-      j -= 1
-    }
-    out[j] = cur
-  }
   out
 }
 

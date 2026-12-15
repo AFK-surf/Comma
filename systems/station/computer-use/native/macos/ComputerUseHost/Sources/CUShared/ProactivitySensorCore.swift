@@ -1505,9 +1505,19 @@ public enum ProactivityClipboardScreenshot {
 
     public enum PasteboardPayload: Sendable, Equatable { case fileAndPNG(url: URL, png: Data), fileOnly(url: URL) }
 
-    public static func pasteboardPayload(atPath path: String, inDir dir: String) -> PasteboardPayload {
+    public static func pasteboardPayload(atPath path: String, inDir dir: String) -> PasteboardPayload? {
         let url = URL(fileURLWithPath: path)
-        return readPrivatePNG(atPath: path, inDir: dir).map { .fileAndPNG(url: url, png: $0) } ?? .fileOnly(url: url)
+        let base = URL(fileURLWithPath: dir).resolvingSymlinksInPath().standardizedFileURL.path
+        let basePrefix = base.hasSuffix("/") ? base : base + "/"
+        let normalized = (path as NSString).standardizingPath
+        let parent = URL(fileURLWithPath: (normalized as NSString).deletingLastPathComponent)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let candidate = (parent as NSString).appendingPathComponent((normalized as NSString).lastPathComponent)
+        if candidate.hasPrefix(basePrefix) {
+            return readPrivatePNG(atPath: path, inDir: dir).map { .fileAndPNG(url: url, png: $0) }
+        }
+        guard FileManager.default.isReadableFile(atPath: path) else { return nil }
+        return .fileOnly(url: url)
     }
 
     public static func evictExpired(

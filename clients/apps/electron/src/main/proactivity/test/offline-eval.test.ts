@@ -57,7 +57,7 @@ describe("evaluateBlindSet", () => {
             split: "tuning",
             opportunity: true,
             expectedFile: "f5",
-            decision: { kind: "shown", file: "f5", via: "T0-B" },
+            decision: { kind: "shown", file: "f5", via: "T0-A" },
           },
         ])
       )
@@ -153,9 +153,9 @@ describe("the generalization regression fixtures (replayed, the labelled file wr
       "Documents/2025/budget.xlsx",
       "Documents/2026/budget.xlsx",
     ]);
-    // Whether a bare `ppt` or `xls` means the new `.pptx` or `.xlsx`, or a fresh untitled screenshot, is the ranker's to say.
-    for (const id of ["ppt-means-pptx", "xls-means-xlsx", "untitled-screenshot"])
-      shown(id, "T1");
+    // A single fresh T0 file with an explicit send cue hits the 0 RTT L0 fast path (T0-A); bare "send the xls file" routes to T1.
+    for (const id of ["ppt-means-pptx", "untitled-screenshot"]) shown(id, "T0-A");
+    shown("xls-means-xlsx", "T1");
     // Token-overlapping target ranks ahead of decoy files.
     expect(byId["modified-date-decoy"]!.t1Candidates?.[0]).toBe("预算-final.xlsx");
     // An offer without a file named reaches the ranker with working set, token overlap, or recent fallback.

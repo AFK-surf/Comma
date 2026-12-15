@@ -258,3 +258,53 @@ test "decode_station_profiles filters uninstalled runtimes from overview updates
     Err(e) => debug_assert(false, e.to_string())
   }
 }
+
+test "decode_task_line_status decodes active tool fields, prioritizes worker over router, and strips tool fields on non-active" {
+  let active = json::parse(
+    "{\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"participants\":[{\"conversation_id\":\"t1\",\"participant_id\":\"p_r\",\"name\":\"Router\",\"actor_role\":\"router\",\"state\":\"active\",\"status\":\"thinking\",\"updated_at\":1},{\"conversation_id\":\"t1\",\"participant_id\":\"p_w\",\"name\":\"Worker\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":2,\"wait_tool\":\"web.read_pages\",\"wait_started_at\":1780000000000,\"tool_name\":\"web.read_pages\",\"tool_goal\":\"Reading docs.example.com\",\"tool_target\":\"docs.example.com\"}]}"
+  ).unwrap_or(json::Json::Null)
+  match decode_task_line_status(active, "$") {
+    Ok(Some(ps)) => {
+      debug_assert(ps.participant_id == "p_w", "worker active wins over router active")
+      debug_assert(ps.actor_role == "worker", "actor_role decoded")
+      debug_assert(ps.wait_tool == "web.read_pages", "wait_tool decoded")
+      debug_assert(ps.wait_started_at == 1780000000000L, "wait_started_at decoded")
+      debug_assert(ps.tool_name == "web.read_pages", "tool_name decoded")
+      debug_assert(ps.tool_goal == "Reading docs.example.com", "tool_goal decoded")
+      debug_assert(ps.tool_target == "docs.example.com", "tool_target decoded")
+    }
+    _ => debug_assert(false, "expected Some(ParticipantStatus)")
+  }
+
+  let stopped = json::parse(
+    "{\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"participants\":[{\"conversation_id\":\"t1\",\"participant_id\":\"p_w\",\"name\":\"Worker\",\"actor_role\":\"worker\",\"state\":\"stopped\",\"status\":\"\",\"updated_at\":2,\"wait_tool\":\"web.read_pages\",\"wait_started_at\":1780000000000,\"tool_name\":\"web.read_pages\",\"tool_goal\":\"Reading docs.example.com\",\"tool_target\":\"docs.example.com\"}]}"
+  ).unwrap_or(json::Json::Null)
+  match decode_task_line_status(stopped, "$") {
+    Ok(Some(ps)) => {
+      debug_assert(ps.state == "stopped", "stopped state")
+      debug_assert(ps.wait_tool == "" && ps.tool_name == "" && ps.tool_goal == "" && ps.tool_target == "", "non-active strips tool fields")
+    }
+    _ => debug_assert(false, "expected stopped ParticipantStatus")
+  }
+
+  let repeat_str = fn(s : String, n : Int) -> String {
+    let mut out = ""
+    for _ in 0..<n { out = out + s }
+    out
+  }
+  let mk_goal = fn(goal : String) -> Option[ParticipantStatus] {
+    let raw = "{\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"t1\",\"participants\":[{\"conversation_id\":\"t1\",\"participant_id\":\"p_w\",\"name\":\"Worker\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":2,\"tool_name\":\"env.exec\",\"tool_goal\":\"" + goal + "\"}]}"
+    match decode_task_line_status(json::parse(raw).unwrap_or(json::Json::Null), "$") {
+      Ok(ps) => ps
+      Err(_) => None
+    }
+  }
+  let zh512 = repeat_str("中", 512)
+  let zh513 = repeat_str("中", 513)
+  let emoji512 = repeat_str("🚀", 512)
+  let emoji513 = repeat_str("🚀", 513)
+  debug_assert(match mk_goal(zh512) { Some(ps) => ps.tool_goal == zh512; None => false }, "512 CJK codepoints accepted")
+  debug_assert(match mk_goal(zh513) { Some(ps) => ps.tool_goal == ""; None => false }, "513 CJK codepoints rejected")
+  debug_assert(match mk_goal(emoji512) { Some(ps) => ps.tool_goal == emoji512; None => false }, "512 emoji codepoints accepted")
+  debug_assert(match mk_goal(emoji513) { Some(ps) => ps.tool_goal == ""; None => false }, "513 emoji codepoints rejected")
+}

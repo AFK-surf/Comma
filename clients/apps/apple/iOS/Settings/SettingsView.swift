@@ -543,12 +543,16 @@ private struct PerfLogShareSheet: UIViewControllerRepresentable {
 
 enum DebugFeatureFlags {
     static let personalMeetingBotKey = "comma.debug.personal-meeting-bot"
+    /// Quick Control Computer (`quickControlComputerEnabled` on the desktop): the call's computer screen, typed
+    /// commands and the shortcut. Read by `CallController`.
+    static let quickControlComputerKey = "comma.debug.quick-control-computer"
 }
 
 /// Settings › Advanced › Debug: device-local feature flags, matching desktop Settings › Debug. Off by default.
 struct PhoneDebugSettingsView: View {
     let store: CommaStore
     @AppStorage(DebugFeatureFlags.personalMeetingBotKey) private var personalMeetingBotEnabled = false
+    @AppStorage(DebugFeatureFlags.quickControlComputerKey) private var quickControlComputerEnabled = false
 
     var body: some View {
         SettingsPage {
@@ -558,6 +562,13 @@ struct PhoneDebugSettingsView: View {
             ) {
                 SettingsToggle(title: Text("Enable cloud meeting bot"), isOn: $personalMeetingBotEnabled)
                     .accessibilityIdentifier("debugPersonalMeetingBotToggle")
+            }
+            SettingsSection(
+                Text("Quick Control Computer"),
+                footer: Text("Shows your computer’s screen during a call, takes typed requests for it, and adds Quick Control Computer to the Call button and Shortcuts. Off by default.")
+            ) {
+                SettingsToggle(title: Text("Enable Quick Control Computer"), isOn: $quickControlComputerEnabled)
+                    .accessibilityIdentifier("debugQuickControlComputerToggle")
             }
         }
         .pageTitle("Debug")

@@ -24,6 +24,7 @@ final class FakeCore: CoreAPI, @unchecked Sendable {
     private var streams: [String: Streamed] = [:]
     private var made: [(name: String, params: [String: Any])] = []
     private var sources: [String: Source] = [:]
+    private var topicFailures: [String: CoreError] = [:]
     private var subscribers: [UUID: Subscriber] = [:]
     private var waiting: [(name: String, matches: @Sendable ([String: Any]) -> Bool, continuation: CheckedContinuation<[String: Any], Never>)] = []
 
@@ -58,6 +59,9 @@ final class FakeCore: CoreAPI, @unchecked Sendable {
 
     /// What a new subscriber to `topic` (by name) first gets; nothing until `publish` when there is no source.
     func serve(_ topic: String, _ source: @escaping Source) { lock.withLock { sources[topic] = source } }
+
+    /// Makes the next subscription to `topic` emit `.failed(error)` immediately and end.
+    func failNext(_ topic: String, _ error: CoreError) { lock.withLock { topicFailures[topic] = error } }
 
     /// The params of each `name` call so far, oldest first.
     func calls(_ name: String) -> [[String: Any]] { lock.withLock { made.filter { $0.name == name }.map(\.params) } }
@@ -125,10 +129,16 @@ final class FakeCore: CoreAPI, @unchecked Sendable {
     func subscribe<T: Sendable>(_ topic: [String: Any], read: @escaping @Sendable (Any?) -> T) -> AsyncStream<TopicValue<T>> {
         nonisolated(unsafe) let topic = topic
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let name = topic["topic"] as? String ?? ""
+            if let error = lock.withLock({ topicFailures.removeValue(forKey: name) }) {
+                continuation.yield(.failed(error))
+                continuation.finish()
+                return
+            }
             let id = UUID()
             let source = lock.withLock { () -> Source? in
                 subscribers[id] = Subscriber(topic: topic) { value in continuation.yield(.value(read(value))) }
-                return sources[topic["topic"] as? String ?? ""]
+                return sources[name]
             }
             if let first = source?(topic) { continuation.yield(.value(read(Self.foundation(first)))) }
             continuation.onTermination = { [weak self] _ in _ = self?.lock.withLock { self?.subscribers.removeValue(forKey: id) } }

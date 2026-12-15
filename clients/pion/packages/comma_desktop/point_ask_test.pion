@@ -103,25 +103,53 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   t.close_window_beside(h.panel)
   debug_assert(h.overlay == 0 && h.context.is_none() && h.home == "" && h.account == "","external close synchronously clears owner")
   h.enter_selection(); hit("Second","60",false); h.read(true); emit(true,snapshot)
+  // (Escape in the panel closes the panel and the overlay in one event: both let every click through at once, and
+  // both really closed, the overlay never dropped as the panel it was closed from goes first)
+  let (esc_overlay, esc_panel) = (h.overlay, h.panel)
+  let told : Array[(Int, Bool)] = []
+  let host_mouse = comma_host::aux_window_ignores_mouse.v
+  comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { told.push((wid, on)) }
   t.in_window(h.panel,fn() { t.key(ui::key_escape) }); t.run_for(64.0)
+  comma_host::aux_window_ignores_mouse.v = host_mouse
   debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"Escape closes both windows")
+  debug_assert(told.contains((esc_overlay, true)) && told.contains((esc_panel, true)), "both let clicks through as they close: \{told.length()}")
+  for w in t.windows_beside() {
+    debug_assert((w.0 != esc_overlay && w.0 != esc_panel) || !ui::window_visible_of(w.0), "Escape left window \{w.0} (\{w.1}) on the screen")
+  }
   h.enter_selection(); hit("Second","60",false); h.read(true); emit(true,snapshot)
   debug_assert(h.overlay > 0 && h.panel > 0,"anchored before blur")
   h.on_blur(h.overlay)
   debug_assert(h.panel > 0 && h.overlay > 0,"overlay blur when panel opens keeps anchored session")
   h.on_blur(h.panel)
   debug_assert(h.panel == 0 && h.overlay == 0 && h.context.is_none(),"blur closes unsubmitted anchored session")
+  // (the hidden panel made ahead lets every click through till it shows, takes them as it shows, lets them through
+  // again as it closes)
+  let warm_told : Array[(Int, Bool)] = []
+  let warm_host_mouse = comma_host::aux_window_ignores_mouse.v
+  comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { warm_told.push((wid, on)) }
   h.enter_selection(); hit("Second","60",false)
   let warm = h.warm
   debug_assert(warm > 0 && h.panel == 0,"eligible hover prepares a hidden panel")
+  let mut warm_spec = ""
+  for w in t.windows_beside() { if w.0 == warm { warm_spec = w.1 } }
+  debug_assert(warm_spec.contains("\"visible\":false") && warm_spec.contains("\"ignoresMouseEvents\":true"), "made hidden, letting every click through: \{warm_spec}")
+  debug_assert(!warm_told.contains((warm, false)), "takes no click while hidden")
   h.read(true); t.run_for(32.0)
   debug_assert(h.panel == warm && h.picking && h.context.is_none(),"panel opens before snapshot")
+  debug_assert(warm_told.contains((warm, false)), "shown, it takes its clicks")
   t.in_window(h.panel,fn() { debug_assert(t.focused().is_some(),"ready to type while picking") })
   let before_pick = app.host.sent.length()
   h.submit("discard"); h.sync_from_core()
   debug_assert(h.request == "" && h.state.untracked().awaiting,"no send until verified")
   emit(true,""); h.sync_from_core()
   debug_assert(h.panel == 0 && h.request == "" && h.state.untracked().question == "","failed pick drops pending text")
+  comma_host::aux_window_ignores_mouse.v = warm_host_mouse
+  let mut shown_at = -1
+  let mut let_through_after = false
+  for i, e in warm_told {
+    if e == (warm, false) { shown_at = i } else if e == (warm, true) && shown_at >= 0 && i > shown_at { let_through_after = true }
+  }
+  debug_assert(let_through_after, "closed, it lets every click through first")
   debug_assert(app.host.sent.length() == before_pick,"invalid snapshot never posts")
   h.enter_selection(); hit("Second","60",false); h.read(true)
   h.submit("abandon"); let old = h.latest.load()
@@ -171,6 +199,97 @@ test "point_ask: two live window kinds, hover changes, cancellation, stale and l
   debug_assert(keys.length() == registered+3 && keys[registered+2] == "clear","unregister on sign out")
   debug_assert(h.overlay == 0 && h.account == "", "sign out")
   h.shutdown(); debug_assert(!worker.send(queue[0]),"worker closed")
+  t.dispose()
+}
+
+test "point_ask: a selection ends hiding both windows, kept for the next with nothing of it; turning off closes them (#7435)" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },comma_app_state::Platform::MacOS,false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+  let hosts : Array[PointAskHost] = []
+  let full = signals::ref_new((0.0,0.0,440.0,360.0))
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { full.v }
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+  app.settle(); h.sync_from_core()
+  let emit = fn(pick : Bool, raw : String) {
+    h.accept(PointEv::{ gen: queue[queue.length()-1].gen,picking: pick,region: false,fill_back: false,fill_msg_id: "",icon_bundle_id: "",raw })
+    t.run_for(64.0)
+  }
+  let pick = fn() {
+    h.read(false)
+    emit(false,"{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Second\",\"protected\":false,\"window_only\":false,\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}}")
+    h.read(true)
+    emit(true,"{\"app\":{\"bundle_id\":\"app.charts\",\"name\":\"Charts\"},\"window\":{},\"target\":{\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}},\"siblings\":[]}")
+  }
+  let ours = fn() -> Int {
+    let mut n = 0
+    for w in t.windows_beside() { if w.1.contains("point-ask") { n = n + 1 } }
+    n
+  }
+  let mouse : Array[(Int, Bool)] = []
+  let host_mouse = comma_host::aux_window_ignores_mouse.v
+  comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { mouse.push((wid, on)) }
+  h.enter_selection(); pick()
+  let (overlay, panel) = (h.overlay, h.panel)
+  debug_assert(overlay > 0 && panel > 0 && ours() == 2, "one overlay, one panel")
+  t.in_window(panel,fn() { t.type_text("Quarterly") }); t.run_for(32.0)
+  t.in_window(panel,fn() { debug_assert(t.field_words() == "Quarterly","typed in the panel: \{t.field_words()}") })
+  // 1. Blur ends the selection: both hidden, letting every click through, kept open.
+  h.on_blur(panel); t.run_for(64.0)
+  debug_assert(h.overlay == 0 && h.panel == 0 && h.context.is_none(), "the selection ended")
+  debug_assert(ours() == 2 && !ui::window_visible_of(overlay) && !ui::window_visible_of(panel), "both hidden")
+  debug_assert(mouse.contains((overlay, true)) && mouse.contains((panel, true)), "hidden, no click taken")
+  // 2. The next selection, on another screen, takes the same two windows, none of the last one's words in them.
+  full.v = (1440.0,0.0,800.0,600.0); mouse.clear()
+  h.enter_selection(); t.run_for(32.0)
+  debug_assert(h.overlay == overlay && ui::window_visible_of(overlay) && mouse.contains((overlay, false)), "the same overlay shown again")
+  debug_assert(h.state.untracked().ox == 1440.0, "moved to the cursor's screen")
+  pick()
+  debug_assert(h.panel == panel && ours() == 2, "the same panel: no window opened again")
+  t.in_window(panel,fn() { debug_assert(t.focused().is_some() && t.field_words() == "" && !point_words(t,"Quarterly"), "nothing of the last selection: \{t.field_words()}") })
+  // 3. The host closed a kept window (its id maybe given to another since): never used, a new one made.
+  h.cancel(); t.close_window_beside(overlay); t.run_for(32.0)
+  debug_assert(ours() == 1, "a closed window forgotten")
+  h.enter_selection(); t.run_for(32.0)
+  debug_assert(h.overlay > 0 && ours() == 2, "a new overlay made")
+  // 4. Turning Point to Ask off really closes both.
+  h.cancel(); t.run_for(32.0)
+  debug_assert(ours() == 2, "kept while on")
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", false))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":false}"), "opt out")
+  app.settle(); h.sync_from_core(); t.run_for(64.0)
+  debug_assert(ours() == 0, "closed when turned off: \{ours()}")
+  // 5. Kept for an account no longer the one in use: closed at the next sync, with no selection made.
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in again")
+  app.settle(); h.sync_from_core()
+  h.enter_selection(); pick(); h.cancel(); t.run_for(32.0)
+  debug_assert(ours() == 2, "kept again")
+  // (the account switch itself, as the core tells it: what the windows were kept for is no longer the account)
+  h.kept_for = "u_someone_else"
+  h.sync_from_core(); t.run_for(64.0)
+  debug_assert(ours() == 0, "another account's windows closed at once: \{ours()}")
+  // 6. An id now another window's (the system gave it back): never hidden, let through or closed as Point to Ask's.
+  let other = ui::window_open_here("other-aux:1")
+  t.run_for(32.0)
+  mouse.clear()
+  h.overlay = other; h.cancel()
+  h.kept = other; h.warm = other; h.close_windows(); t.run_for(64.0)
+  debug_assert(ui::window_shows(other) == Some("other-aux:1"), "the other window stays open")
+  debug_assert(!mouse.contains((other, true)) && !mouse.contains((other, false)), "and keeps taking its clicks")
+  comma_host::aux_window_ignores_mouse.v = host_mouse
+  h.shutdown()
   t.dispose()
 }
 

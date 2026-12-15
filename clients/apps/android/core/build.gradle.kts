@@ -2,52 +2,11 @@
 // (clients/packages/core/native/engine.cpp, which the iOS app shares, through src/main/cpp/jni.cpp); what it needs of
 // the platform (requests, the credential store, SQLite) is in Kotlin; its iroh, which reaches stations, is in Rust
 // (clients/packages/mesh/native), linked into the engine.
-// `bundleCore` compiles the core's script to Hermes bytecode with the repository's Node tools, so `pnpm install`
-// must have run at the repository root.
+// The app's `bundleCore` task compiles the core's script to Hermes bytecode (app/build.gradle.kts).
 import java.io.ByteArrayOutputStream
 
 plugins {
     alias(libs.plugins.android.library)
-}
-
-/**
- * Runs the core's bundle script: its bytecode is an asset of every variant. The Mini App and Dynamic UI WebView host
- * pages' scripts (`mini-app-host.js`, `dynamic-ui-host.js`) are built from the same sources beside it.
- */
-@CacheableTask
-abstract class BundleCore @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val sources: ConfigurableFileCollection
-
-    @get:Internal
-    abstract val packageDir: DirectoryProperty
-
-    @get:OutputDirectory
-    abstract val assets: DirectoryProperty
-
-    @get:Internal
-    abstract val scratch: DirectoryProperty
-
-    @TaskAction
-    fun bundle() {
-        exec.exec {
-            workingDir = packageDir.get().asFile
-            commandLine(
-                "node", "scripts/mobile-bundle.ts",
-                scratch.get().file("core.js").asFile.path,
-                assets.get().file("core.hbc").asFile.path,
-            )
-        }
-        exec.exec {
-            workingDir = packageDir.get().asFile
-            commandLine("node", "scripts/mini-app-android-bundle.mjs", assets.get().file("mini-app-host.js").asFile.path)
-        }
-        exec.exec {
-            workingDir = packageDir.get().asFile
-            commandLine("node", "scripts/dynamic-ui-android-bundle.mjs", assets.get().file("dynamic-ui-host.js").asFile.path)
-        }
-    }
 }
 
 /**
@@ -109,23 +68,6 @@ tasks.configureEach {
     if (name.startsWith("configureCMake") || name.startsWith("buildCMake")) dependsOn(meshNative)
 }
 
-val bundleCore = tasks.register<BundleCore>("bundleCore") {
-    description = "Compiles the client core to Hermes bytecode."
-    val packages = repositoryRoot.dir("clients/packages")
-    sources.from(fileTree(packages) {
-        include("core/src/**", "core/scripts/**", "core/package.json")
-        include("core-kernel/src/**", "chat-contract/src/**", "session-contract/src/**")
-        include("recommendation-contract/src/**", "mesh/src/**", "i18n/src/**")
-        include("miniapp-sdk/src/**")
-        exclude("**/*.test.ts", "**/test/**", "**/testing/**")
-    })
-    sources.from(fileTree(repositoryRoot.dir("clients/shared/i18n/messages")))
-    sources.from(repositoryRoot.file("pnpm-lock.yaml"))
-    sources.from(rootProject.layout.projectDirectory.file("gradle/libs.versions.toml"))
-    packageDir.set(repositoryRoot.dir("clients/packages/core"))
-    scratch.set(layout.buildDirectory.dir("intermediates/core-script"))
-}
-
 android {
     namespace = "surf.comma.android.core"
     compileSdk {
@@ -161,14 +103,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-}
-
-// `-Pcomma.clientCore=false` builds without the core's bytecode (and so without Node): the unit tests run a test core
-// and never load it, and CI runs them so.
-val withClientCore = providers.gradleProperty("comma.clientCore").orNull != "false"
-
-androidComponents.onVariants { variant ->
-    if (withClientCore) variant.sources.assets?.addGeneratedSourceDirectory(bundleCore, BundleCore::assets)
 }
 
 dependencies {

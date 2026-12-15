@@ -205,15 +205,19 @@ defmodule CommaWeb.ProactiveMailTest do
       {:ok, %{"status" => status, "data" => data}}
     end
 
+    defp gmail_proxy_execute(%{mode: {:gmail_proxy, fun}}, url) when is_function(fun, 1),
+      do: fun.(url)
+
     defp gmail_proxy_execute(s, url) do
       second = String.contains?(url, "/messages/m2?") or String.contains?(url, "/threads/t2?")
+      non_inbox? = s.mode == :non_inbox and not second
 
       message = %{
         "id" =>
           if(s.mode == :fresh_thread_message, do: "m3", else: if(second, do: "m2", else: "m1")),
         "threadId" => if(second, do: "t2", else: "t1"),
         "internalDate" => "1000",
-        "labelIds" => ~w(INBOX UNREAD),
+        "labelIds" => if(non_inbox?, do: ~w(UNREAD Label_Support), else: ~w(INBOX UNREAD)),
         "payload" => %{
           "mimeType" => "text/plain",
           "headers" => [
@@ -1862,17 +1866,6 @@ defmodule CommaWeb.ProactiveMailTest do
     refute Enum.any?(home_texts, &(&1 =~ "Chat 23"))
     assert Enum.any?(home_texts, &(&1 =~ "Chat 27"))
 
-    {:ok, _, _ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
-    {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
-
-    assert {:open, 118} =
-             SalixIM.MailInteraction.agent_budget(
-               conv,
-               f.user["id"],
-               :handoff,
-               SystemsClock.system_time(:millisecond)
-             )
-
     # Closing the primary item on leave and a co-presented tracked item via
     # router_replied both work individually.
     assert [%{"state" => "handled"}, %{"state" => "active"}] =
@@ -2013,16 +2006,72 @@ defmodule CommaWeb.ProactiveMailTest do
     assert length(router_inputs(f)) == before
   end
 
-  test "still.fail agent budget caps bursts and isolates inbox/code budgets while keeping link-only system cards in Routine",
+  test "still.fail reconcile does not enqueue a continuation job when Home tracking capacity blocks every admitted ordinary stop",
        f do
     {station, send_rows} = station_task_sender(f)
-    {:ok, _, _ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+    {:ok, _, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+
+    for idx <- 1..128 do
+      key = SalixIM.MailInteraction.key("internal", "cap-manual-#{idx}")
+
+      assert {:ok, _} =
+               SalixIM.ConversationServer.mail_interaction(
+                 f.ctx.group_id,
+                 home,
+                 f.user["id"],
+                 ctx.agent_id,
+                 %{
+                   "action" => "track",
+                   "automatic" => false,
+                   "key" => key,
+                   "request_id" => "cap-fill-#{idx}",
+                   "account_id" => "internal",
+                   "thread_id" => "cap-manual-#{idx}",
+                   "message_id" => "m-#{idx}"
+                 }
+               )
+    end
+
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveStationTask"))
+
+    full_rows =
+      for i <- 1..4 do
+        {"full-cap-#{i}", "needs_review", f.user["email"], 6_000 + i,
+         %{
+           "attention" => "need",
+           "waits_for" => [f.user["email"]],
+           "labels" => ["card:approval"],
+           "note" => "Blocked by capacity #{i}",
+           "url" => "https://still.fail/c/full-cap-#{i}"
+         }}
+      end
+
+    after_full = send_rows.(full_rows)
+
+    for i <- 1..4 do
+      ref = SalixIM.Ports.StationHostedTasks.ref(station.id, "full-cap-#{i}")
+      refute Enum.any?(after_full, &(&1["thread_id"] == ref))
+    end
+
+    assert Comma.Repo.all(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "CommaWeb.ProactiveStationTask" and
+                   j.state in ["available", "scheduled"] and
+                   fragment("?->>'group_id' = ?", j.args, ^f.ctx.group_id)
+             )
+           ) == []
+  end
+
+  test "still.fail reconcile bounds bursts per pass with no daily cap while keeping link-only system cards out of Home chat",
+       f do
+    {station, send_rows} = station_task_sender(f)
     now = SystemsClock.system_time(:millisecond)
 
-    # One reconcile admits at most 3 ordinary stops per pass (spending 3 slots
-    # of the 120/day agent circuit-breaker), then spend the remaining 117 slots
-    # so the agent pool closes while passive inbox & email OTP code pools stay
-    # completely untouched.
+    # One reconcile admits at most 3 ordinary stops per pass and enqueues a continuation job
+    # when progress was made; running the continuation delivers the remaining 2 cleanly (3 + 2).
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveStationTask"))
+
     burst_rows =
       for i <- 1..5 do
         {"burst-#{i}", "needs_review", f.user["email"], 1_000 + i,
@@ -2037,17 +2086,45 @@ defmodule CommaWeb.ProactiveMailTest do
 
     assert length(send_rows.(burst_rows)) == 3
 
-    # Clear the burst rows and spend the remaining 117 agent slots across
-    # reusable active threads so Home conversation metadata stays bounded.
+    [continuation_job] =
+      Comma.Repo.all(
+        from(j in Oban.Job,
+          where:
+            j.worker == "CommaWeb.ProactiveStationTask" and
+              j.state in ["available", "scheduled"] and
+              fragment("?->>'group_id' = ?", j.args, ^f.ctx.group_id)
+        )
+      )
+
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveStationTask"))
+
+    assert :ok = CommaWeb.ProactiveStationTask.perform(continuation_job)
+
+    {:ok, after_burst_status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
+
+    burst_delivered =
+      Enum.filter(after_burst_status["sources"], &(&1["account_id"] == "station_task"))
+
+    assert length(burst_delivered) == 5
+
+    # No further continuation job once all 5 stops are delivered.
+    assert Comma.Repo.all(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "CommaWeb.ProactiveStationTask" and
+                   j.state in ["available", "scheduled"] and
+                   fragment("?->>'group_id' = ?", j.args, ^f.ctx.group_id)
+             )
+           ) == []
+
+    # Clear burst rows and deliver >30 additional stops across passes with no daily cap.
     send_rows.(for i <- 1..5, do: {"burst-#{i}", "in_progress", f.user["email"], 2_000 + i})
 
-    # Spend the remaining 117 agent slots in 39 batches of 3 (the per-reconcile
-    # burst cap verified above) across reusable active threads.
-    for batch <- 0..38 do
+    for batch <- 0..10 do
       rows =
         for j <- 1..3 do
           i = batch * 3 + j
-          thread = "exhaust-#{j}"
+          thread = "pass-#{j}"
 
           {thread, "needs_review", f.user["email"], 2_100 + i,
            %{
@@ -2059,50 +2136,26 @@ defmodule CommaWeb.ProactiveMailTest do
            }}
         end
 
-      send_rows.(rows)
+      sources_after_batch = send_rows.(rows)
+
+      for j <- 1..3 do
+        i = batch * 3 + j
+        ref = SalixIM.Ports.StationHostedTasks.ref(station.id, "pass-#{j}")
+        entry = Enum.find(sources_after_batch, &(&1["thread_id"] == ref))
+        assert entry["message_id"] == "needs_review:#{now + 2_100 + i}"
+      end
     end
 
-    {:ok, exhausted_status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
+    {:ok, status} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
+    assert status["automatic_enabled"] == true
+    refute Map.has_key?(status, "agent_budget")
 
-    assert %{"remaining" => 16} = exhausted_status["automatic_budget"]
-    assert %{"handoff" => %{"remaining" => 0}} = exhausted_status["agent_budget"]
-    assert %{"handoff" => %{"remaining" => 40}} = exhausted_status["agent_code_budget"]
-
-    {:ok, exhausted_conv} =
-      SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
-
-    exhausted_now = SystemsClock.system_time(:millisecond)
-
-    assert {:closed, _} =
-             SalixIM.MailInteraction.agent_budget(
-               exhausted_conv,
-               f.user["id"],
-               :handoff,
-               exhausted_now
-             )
-
-    assert {:open, 16} =
-             SalixIM.MailInteraction.automatic_budget(
-               exhausted_conv,
-               f.user["id"],
-               exhausted_now
-             )
-
-    assert {:open, 6} =
-             SalixIM.MailInteraction.code_budget(
-               exhausted_conv,
-               f.user["id"],
-               :handoff,
-               exhausted_now
-             )
-
-    before_ids = MapSet.new(router_inputs(f), & &1["message_id"])
     login_ref = SalixIM.Ports.StationHostedTasks.ref(station.id, "login-card")
     ordinary_ref = SalixIM.Ports.StationHostedTasks.ref(station.id, "ordinary-card")
 
     sources =
       send_rows.(
-        for(i <- 1..39, do: {"exhaust-#{i}", "in_progress", f.user["email"], 3_000 + i}) ++
+        for(i <- 1..3, do: {"pass-#{i}", "in_progress", f.user["email"], 3_000 + i}) ++
           [
             {"login-card", "needs_review", f.user["email"], 5_000,
              %{
@@ -2116,21 +2169,16 @@ defmodule CommaWeb.ProactiveMailTest do
              %{
                "attention" => "need",
                "waits_for" => [f.user["email"]],
-               "labels" => ["card:options"],
+               "labels" => ["card:approval"],
                "note" => "Pick rollout region",
                "url" => "https://still.fail/c/ordinary-card"
              }}
           ]
       )
 
-    # Link-only system cards stay out of Home chat completely, and ordinary
-    # stops wait for the `agent` pool to reopen; `code` and `agent_code` pools
-    # remain untouched.
+    # Link-only system cards stay out of Home chat completely, while ordinary stops continue admitting.
     refute Enum.any?(sources, &(&1["thread_id"] == login_ref))
-    refute Enum.any?(sources, &(&1["thread_id"] == ordinary_ref))
-
-    assert [] ==
-             Enum.reject(router_inputs(f), &MapSet.member?(before_ids, &1["message_id"]))
+    assert Enum.any?(sources, &(&1["thread_id"] == ordinary_ref))
 
     refute Enum.any?(home_messages(f), fn m ->
              Enum.any?(m["content"] || [], fn b ->
@@ -2139,29 +2187,7 @@ defmodule CommaWeb.ProactiveMailTest do
              end)
            end)
 
-    {:ok, after_login_conv} =
-      SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
-
-    after_now = SystemsClock.system_time(:millisecond)
-
-    assert {:open, 6} =
-             SalixIM.MailInteraction.code_budget(
-               after_login_conv,
-               f.user["id"],
-               :handoff,
-               after_now
-             )
-
-    assert {:open, 40} =
-             SalixIM.MailInteraction.agent_code_budget(
-               after_login_conv,
-               f.user["id"],
-               :handoff,
-               after_now
-             )
-
-    # Routine still projects both the system login card and the pending options
-    # card as a contract-valid card.
+    # Routine still projects the snapshot as a contract-valid envelope.
     {:ok, workspace} = Comma.Workspaces.get_by_group(f.ctx.group_id)
     {:ok, _, _ctx, _home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
 
@@ -2523,9 +2549,8 @@ defmodule CommaWeb.ProactiveMailTest do
     assert length(router_inputs(f)) == before
 
     {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
-
-    assert {:open, 120} =
-             SalixIM.MailInteraction.agent_budget(conv, f.user["id"], :handoff, now)
+    assert SalixIM.MailInteraction.entries(conv) == %{}
+    assert is_integer(now)
   end
 
   test "stillfail notification level filters stops across off, action_needed, issues, and all",
@@ -3904,7 +3929,8 @@ defmodule CommaWeb.ProactiveMailTest do
              })
 
     {:ok, after_notify} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
-    assert after_notify["notification_budget"]["remaining"] == 8
+    assert after_notify["automatic_enabled"] == true
+    refute Map.has_key?(after_notify, "notification_budget")
 
     # Long evidence is kept bounded in Home and says it was cut.
     long = String.duplicate("evidence ", 900)
@@ -3957,13 +3983,12 @@ defmodule CommaWeb.ProactiveMailTest do
     assert after_retry["sources"] == before_retry["sources"]
   end
 
-  test "a retried notify on the same observation spends the notification budget once", f do
+  test "a retried notify on the same observation is idempotent; a new observation records a fresh decision",
+       f do
     {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
     key = SalixIM.MailInteraction.key("slack", "notify-retry")
     now = SystemsClock.system_time(:millisecond)
 
-    # A reserve-eligible matter skips the notification spacing, so only the
-    # matter itself can stop a retried notify from spending twice.
     record = fn ->
       {:ok, conversation} =
         SalixIM.Conversations.get_group_conversation_record(
@@ -3972,17 +3997,6 @@ defmodule CommaWeb.ProactiveMailTest do
         )
 
       conversation
-    end
-
-    # Notifications recorded on the independent reserve pool in its 24-hour window.
-    spent = fn ->
-      length(
-        get_in(record.(), ["metadata", "proactive", f.user["id"], "reserve_notified_at"]) || []
-      )
-    end
-
-    ordinary_spent = fn ->
-      length(get_in(record.(), ["metadata", "proactive", f.user["id"], "notified_at"]) || [])
     end
 
     present = fn request_id, message_id ->
@@ -4028,25 +4042,26 @@ defmodule CommaWeb.ProactiveMailTest do
     end
 
     present.("check:notify-retry-1", "obs-1")
-    assert spent.() == 0
 
     assert %{"decision" => %{"decision" => "notify", "decided_at" => decided_at}} =
              notify.("call_notify_1")
 
-    assert spent.() == 1
-
     # After an uncertain result the model retries in a new tool call: the
-    # recorded decision comes back and nothing is spent again.
+    # recorded decision comes back unchanged.
     assert %{"decision" => %{"decision" => "notify", "decided_at" => ^decided_at}} =
              notify.("call_notify_2")
 
-    assert spent.() == 1
-
-    # A new observation is a new decision and may notify again.
+    # A new observation is a new decision and records a fresh entry generation.
     present.("check:notify-retry-2", "obs-2")
-    assert %{"decision" => %{"decision" => "notify"}} = notify.("call_notify_3")
-    assert spent.() == 2
-    assert ordinary_spent.() == 0
+
+    assert %{
+             "message_id" => "obs-2",
+             "decision" => %{"decision" => "notify", "decided_at" => decided_at_2}
+           } = notify.("call_notify_3")
+
+    assert is_integer(decided_at_2) and decided_at_2 >= decided_at
+    refute get_in(record.(), ["metadata", "proactive", f.user["id"], "reserve_notified_at"])
+    refute get_in(record.(), ["metadata", "proactive", f.user["id"], "notified_at"])
   end
 
   test "Home MailInteraction links preview live for Outlook and Gmail and fail closed on revoke or other links",
@@ -5176,7 +5191,7 @@ defmodule CommaWeb.ProactiveMailTest do
     end
   end
 
-  test "single-handoff automatic alert finishes in one Router round via end_turn reply and cancels send when notification pool closes",
+  test "single-handoff automatic alert finishes in one Router round via end_turn reply and cancels send on stale generation or disabled automatic messages",
        f do
     SystemsClock.manual()
     prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
@@ -5305,16 +5320,10 @@ defmodule CommaWeb.ProactiveMailTest do
     {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
     entry = SalixIM.MailInteraction.entries(conv)[key]
     assert get_in(entry, ["decision", "decision"]) == "notify"
-    now = SystemsClock.system_time(:millisecond)
 
-    assert {:closed, _next_at} =
-             SalixIM.MailInteraction.notification_budget(conv, f.user["id"], now)
-
-    # Case 2: Notification pool closes after handoff -> single-round end_turn cancels Home send and wakes Router.
-    # Present a signal handoff while signal pool is open, then close the signal notification pool via another matter
-    # before responding to the Router's Round 1 request.
-    sig_key = SalixIM.MailInteraction.key("slack", "single-round-closed")
-    other_sig = SalixIM.MailInteraction.key("slack", "single-round-blocker")
+    # Case 2: Matter generation changes concurrently after handoff -> single-round end_turn
+    # cancels Home send atomically and wakes Router with :mail_source_changed.
+    sig_key = SalixIM.MailInteraction.key("slack", "single-round-stale")
 
     assert {:ok, _} =
              SalixIM.ConversationServer.mail_interaction(
@@ -5331,9 +5340,9 @@ defmodule CommaWeb.ProactiveMailTest do
                  "reason" => "Interesting product signal.",
                  "assessment" => %{"role" => "act", "signal" => true, "code" => false},
                  "key" => sig_key,
-                 "request_id" => "check:single-round-closed",
+                 "request_id" => "check:single-round-stale",
                  "account_id" => "slack",
-                 "thread_id" => "single-round-closed",
+                 "thread_id" => "single-round-stale",
                  "message_id" => "obs-sig-1",
                  "subject" => "Signal A",
                  "source_url" => "https://example.test/sig-a",
@@ -5343,11 +5352,8 @@ defmodule CommaWeb.ProactiveMailTest do
 
     {llm_pid_2, _messages, _tools} = await_single_round_llm!()
 
-    # Advance past the 90s inflight TTL so another signal can notify and close the 2h signal spacing window.
-    SystemsClock.advance(95_000)
-
-    # Simulate the signal notification pool closing concurrently (e.g. another signal notified).
-    assert {:ok, _} =
+    # Concurrently bump sig_key's generation via `track` before Round 1 responds.
+    assert {:ok, %{"generation" => 2}} =
              SalixIM.ConversationServer.mail_interaction(
                f.ctx.group_id,
                home,
@@ -5355,59 +5361,20 @@ defmodule CommaWeb.ProactiveMailTest do
                f.ctx.agent_id,
                %{
                  "action" => "track",
-                 "key" => other_sig,
-                 "request_id" => "track:blocker",
-                 "account_id" => "slack",
-                 "thread_id" => "single-round-blocker",
-                 "message_id" => "obs-blocker",
-                 "subject" => "Blocker",
-                 "source_url" => "https://example.test/blocker",
-                 "read" => %{
-                   "tool" => "recommendation.read",
-                   "arguments" => %{"source_id" => "slack"}
-                 }
+                 "key" => sig_key,
+                 "generation" => 1,
+                 "request_id" => "track:bump-sig-a"
                }
              )
 
-    # Force-record a signal notification spend on conv so signal pool spacing (2h) is closed.
-    {:ok, _} =
-      SalixIM.ConversationServer.mail_interaction(
-        f.ctx.group_id,
-        home,
-        f.user["id"],
-        f.ctx.agent_id,
-        %{
-          "action" => "present",
-          "automatic" => true,
-          "urgency" => "high",
-          "decision" => "signal",
-          "pool" => "signal",
-          "reason" => "Blocker signal.",
-          "assessment" => %{"role" => "act", "signal" => true, "code" => false},
-          "key" => other_sig,
-          "generation" => 1,
-          "request_id" => "check:blocker-direct",
-          "account_id" => "slack",
-          "thread_id" => "single-round-blocker",
-          "message_id" => "obs-blocker-2",
-          "subject" => "Blocker",
-          "source_url" => "https://example.test/blocker",
-          "text" => "Blocker",
-          "direct_home" => %{
-            "content" => [%{"type" => "text", "text" => "Blocker"}],
-            "reason" => "test_close_signal"
-          }
-        }
-      )
-
-    # Now Router attempts single-round end_turn reply for Signal A while signal notification pool is closed.
+    # Now Router attempts single-round end_turn reply for Signal A with stale generation 1.
     SystemsRuntime.Proc.send(
       llm_pid_2,
       {:single_round_llm_response,
        {:assistant, "",
         [
           %{
-            id: "single-round-closed-end",
+            id: "single-round-stale-end",
             name: "end_turn",
             args: %{
               "outcome" => "done",
@@ -5424,13 +5391,13 @@ defmodule CommaWeb.ProactiveMailTest do
         ]}}
     )
 
-    # Router wakes for Round 2 with the exact budget-closed error and ZERO Home message sent for Signal A.
+    # Router wakes for Round 2 with the exact stale-generation error and ZERO Home message sent.
     {llm_pid_3, retry_messages, _tools} = await_single_round_llm!()
 
     assert Enum.any?(retry_messages, fn m ->
              content = to_string(m[:content] || m["content"] || "")
 
-             content =~ "proactive_notification_budget_exhausted" and
+             content =~ "mail_source_changed" and
                content =~ "nothing was sent"
            end)
 
@@ -5441,7 +5408,7 @@ defmodule CommaWeb.ProactiveMailTest do
              Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NEVER BE SENT"))
            end)
 
-    # Round 2 snoozes cleanly, then Round 3 settles with no_reply.
+    # Round 2 snoozes cleanly at generation 2, then Round 3 settles with no_reply.
     future_ms = SystemsClock.system_time(:millisecond) + 3 * 60 * 60 * 1_000
 
     SystemsRuntime.Proc.send(
@@ -5457,9 +5424,9 @@ defmodule CommaWeb.ProactiveMailTest do
               "params" => %{
                 "action" => "snooze",
                 "key" => sig_key,
-                "generation" => 1,
+                "generation" => 2,
                 "run_at" => future_ms,
-                "reason" => "signal pool closed"
+                "reason" => "recheck later"
               }
             }
           }
@@ -5494,6 +5461,799 @@ defmodule CommaWeb.ProactiveMailTest do
     refute Enum.any?(home_msgs_final, fn m ->
              Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NEVER BE SENT"))
            end)
+
+    # Case 3: Owner disables automatic messages mid-turn (without changing generation) ->
+    # single-round end_turn refuses with :proactive_disabled, sends nothing to Home, and leaves
+    # the matter unnotified; explicit (automatic: false) reminders still notify while off.
+    off_key = SalixIM.MailInteraction.key("slack", "single-round-disabled-midturn")
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home,
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "urgency" => "high",
+                 "decision" => "interrupt",
+                 "pool" => "ordinary",
+                 "reason" => "Needs quick decision.",
+                 "assessment" => %{"role" => "act", "reversible" => true, "cost" => "blocked"},
+                 "key" => off_key,
+                 "request_id" => "check:single-round-disabled-midturn",
+                 "account_id" => "slack",
+                 "thread_id" => "single-round-disabled-midturn",
+                 "message_id" => "obs-off-1",
+                 "subject" => "Disabled Midturn",
+                 "source_url" => "https://example.test/off-1",
+                 "text" => "Owner disabled automatic messages mid-turn."
+               }
+             )
+
+    {llm_pid_off_1, _messages, _tools} = await_single_round_llm!()
+
+    assert {:ok, %{"enabled" => false}} =
+             CommaWeb.Proactive.configure(f.user, %{}, f.ctx.group_id, %{
+               "enabled" => false,
+               "request_id" => "disable-mid-single-round"
+             })
+
+    SystemsRuntime.Proc.send(
+      llm_pid_off_1,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "single-round-disabled-end",
+            name: "end_turn",
+            args: %{
+              "outcome" => "done",
+              "reply" => %{
+                "tool" => "im_api.internal.send_message",
+                "params" => %{
+                  "connect_id" => "internal",
+                  "conversation_id" => home,
+                  "content" => [%{"type" => "text", "text" => "SHOULD NOT SEND WHILE OFF"}]
+                }
+              }
+            }
+          }
+        ]}}
+    )
+
+    {llm_pid_off_2, disabled_retry_messages, _tools} = await_single_round_llm!()
+
+    assert Enum.any?(disabled_retry_messages, fn m ->
+             content = to_string(m[:content] || m["content"] || "")
+             content =~ "proactive_disabled" and content =~ "nothing was sent"
+           end)
+
+    # Confirm nothing was committed or posted to Home when single-round end_turn was refused.
+    {:ok, conv_off} =
+      SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+
+    entry_off = SalixIM.MailInteraction.entries(conv_off)[off_key]
+    assert entry_off["generation"] == 1
+    assert is_nil(entry_off["decision"])
+
+    {:ok, home_msgs_off} =
+      SalixIM.Conversations.list_group_conversation_messages(f.ctx.group_id, home)
+
+    refute Enum.any?(home_msgs_off, fn m ->
+             Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NOT SEND WHILE OFF"))
+           end)
+
+    # Round 2 records quiet so ProactiveHandoffGuard lets Round 3 finish the turn cleanly.
+    SystemsRuntime.Proc.send(
+      llm_pid_off_2,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "quiet-after-disabled",
+            name: "call",
+            args: %{
+              "tool" => "proactive.act",
+              "params" => %{
+                "action" => "quiet",
+                "key" => off_key,
+                "generation" => 1,
+                "reason" => "automatic messages disabled"
+              }
+            }
+          }
+        ]}}
+    )
+
+    {llm_pid_off_3, _messages, _tools} = await_single_round_llm!()
+
+    SystemsRuntime.Proc.send(
+      llm_pid_off_3,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "end-after-disabled",
+            name: "end_turn",
+            args: %{"outcome" => "done", "no_reply" => true}
+          }
+        ]}}
+    )
+
+    wait_session_ack! = fn ->
+      wait_until!(fn ->
+        :ok = SalixAgent.TestSupport.join_session_owner(f.ctx.agent_id, router_session_id)
+
+        case SalixAgent.InternalSessionStore.read(f.ctx.agent_id, router_session_id) do
+          {:ok, session} ->
+            last = List.last(SalixAgent.InternalSession.get(session, :messages) || [])
+            is_map(last) and SalixAgent.InternalSession.last_ack_message_id(session) == last.id
+
+          _ ->
+            false
+        end
+      end)
+    end
+
+    wait_session_ack!.()
+
+    # Explicit (non-automatic) reminder still commits notify while automatic messages are off.
+    explicit_key = SalixIM.MailInteraction.key("internal", "explicit-while-off")
+
+    assert {:ok, %{"generation" => 1}} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home,
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => false,
+                 "key" => explicit_key,
+                 "request_id" => "present-explicit-while-off",
+                 "account_id" => "internal",
+                 "thread_id" => "explicit-while-off",
+                 "message_id" => "obs-explicit-1",
+                 "subject" => "Explicit Reminder",
+                 "text" => "User-scheduled reminder."
+               }
+             )
+
+    {llm_pid_exp, _messages, _tools} = await_single_round_llm!()
+
+    SystemsRuntime.Proc.send(
+      llm_pid_exp,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "end-explicit",
+            name: "end_turn",
+            args: %{"outcome" => "done", "no_reply" => true}
+          }
+        ]}}
+    )
+
+    wait_session_ack!.()
+
+    assert {:ok, %{"decision" => %{"decision" => "notify"}}} =
+             CommaWeb.HomeMail.action(f.user, %{}, f.ctx.group_id, %{
+               "action" => "notify",
+               "key" => explicit_key,
+               "generation" => 1,
+               "request_id" => "notify-explicit-while-off",
+               "reason" => "user asked"
+             })
+
+    # Re-enabling lets two consecutive independent automatic reminders deliver against budget-free state.
+    assert {:ok, %{"enabled" => true}} =
+             CommaWeb.Proactive.configure(f.user, %{}, f.ctx.group_id, %{
+               "enabled" => true,
+               "request_id" => "reenable-for-consecutive"
+             })
+
+    {:ok, live_state} = CommaWeb.HomeMail.status(f.user, %{}, f.ctx.group_id)
+    assert live_state["automatic_enabled"] == true
+    refute Map.has_key?(live_state, "automatic_budget")
+    refute Map.has_key?(live_state, "notification_budget")
+
+    for i <- 1..2 do
+      consec_key = SalixIM.MailInteraction.key("gmail", "consec-auto-#{i}")
+      reply_text = "Consecutive reminder #{i} sent."
+
+      assert {:ok, %{"generation" => 1}} =
+               SalixIM.ConversationServer.mail_interaction(
+                 f.ctx.group_id,
+                 home,
+                 f.user["id"],
+                 f.ctx.agent_id,
+                 %{
+                   "action" => "present",
+                   "automatic" => true,
+                   "urgency" => "high",
+                   "decision" => "interrupt",
+                   "pool" => "ordinary",
+                   "reason" => "Independent follow-up #{i}.",
+                   "assessment" => %{"role" => "act", "reversible" => true, "cost" => "blocked"},
+                   "key" => consec_key,
+                   "request_id" => "present-consec-#{i}",
+                   "account_id" => "gmail",
+                   "thread_id" => "consec-auto-#{i}",
+                   "message_id" => "obs-c-#{i}",
+                   "subject" => "Consecutive #{i}",
+                   "text" => "Independent automatic reminder #{i}."
+                 }
+               )
+
+      {llm_pid_c, _messages, _tools} = await_single_round_llm!()
+
+      SystemsRuntime.Proc.send(
+        llm_pid_c,
+        {:single_round_llm_response,
+         {:assistant, "",
+          [
+            %{
+              id: "end-consec-#{i}",
+              name: "end_turn",
+              args: %{
+                "outcome" => "done",
+                "reply" => %{
+                  "tool" => "im_api.internal.send_message",
+                  "params" => %{
+                    "connect_id" => "internal",
+                    "conversation_id" => home,
+                    "content" => [%{"type" => "text", "text" => reply_text}]
+                  }
+                }
+              }
+            }
+          ]}}
+      )
+
+      wait_session_ack!.()
+
+      {:ok, conv_c} =
+        SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+
+      assert get_in(SalixIM.MailInteraction.entries(conv_c), [consec_key, "decision", "decision"]) ==
+               "notify"
+    end
+  end
+
+  test "first-time Home schedule then handle closes pooled due_at and OpenThread for non-inbox #all Gmail replies and mid-poll moves",
+       f do
+    now = SystemsClock.utc_now()
+    due_future = DateTime.to_unix(DateTime.add(now, 7200, :second), :millisecond)
+    run_at = now |> DateTime.add(3600, :second) |> DateTime.to_iso8601()
+
+    profile =
+      Comma.Repo.insert!(%Comma.Data.RecommendationProfile{
+        workspace_id: f.workspace.id,
+        user_id: f.user["id"],
+        relevance_mode: "member",
+        sources:
+          Enum.map(~w(ca_owner ca_other), fn sid ->
+            %{
+              "enabled" => true,
+              "connectionId" => sid,
+              "appId" => "gmail",
+              "toolkit" => "gmail",
+              "appName" => "Gmail"
+            }
+          end),
+        source_revision: 1,
+        snapshot_source_revision: 1
+      })
+
+    url_m1 = "https://mail.google.com/mail/?authuser=owner%40example.test#all/m1"
+    url_m2 = "https://mail.google.com/mail/?authuser=owner%40example.test#all/m2"
+
+    for {sid, key, mid, tid, url} <- [
+          {"ca_owner", "gm-m1", "m1", "t1", url_m1},
+          {"ca_owner", "gm-m2", "m2", "t2", url_m2},
+          {"ca_other", "gm-m2-other", "m2", "t2", url_m2}
+        ] do
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        id: SystemsRuntime.Proc.uuid(),
+        profile_id: profile.id,
+        source_id: sid,
+        item_key: key,
+        toolkit: "gmail",
+        url: url,
+        app: "Gmail",
+        title: "Contract approval",
+        excerpt: "Please approve",
+        prompt_context: "",
+        relationship: "replied_in_your_thread",
+        facts: %{},
+        provider_ids: %{"messageId" => mid, "threadId" => tid},
+        fingerprint: "v3:#{key}",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "due_at" => due_future},
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      {:ok, :ok} =
+        Comma.OpenThreads.upsert_assigned(profile.id, %{
+          source_id: sid,
+          toolkit: "gmail",
+          thread_key: "gmail:#{key}",
+          summary: "Approve #{key}",
+          url: url,
+          due_on: Date.add(DateTime.to_date(now), 7),
+          evidence_at: now
+        })
+    end
+
+    # 1) m1 is still outside Inbox (no prior MailInteraction): schedule stores #all/m1, handle closes due_at and OpenThread.
+    Provider.mode(:non_inbox)
+
+    assert {:ok, sched1} =
+             ProactiveMail.schedule(
+               %{"message_id" => "m1", "run_at" => run_at, "reason" => "Follow up"},
+               f.ctx
+             )
+
+    assert sched1["source"]["url"] == url_m1
+
+    assert {:ok, _} =
+             ProactiveMail.handle(%{"message_id" => "m1", "request_id" => "h-m1"}, f.ctx)
+
+    item_m1 =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem, profile_id: profile.id, item_key: "gm-m1")
+
+    assert item_m1.attention["outcome"] == "resolved"
+    assert item_m1.attention["due_at"] == nil
+
+    # 2) m2 already moved to Inbox before the next poll (live read returns #inbox/m2 while pool holds #all/m2):
+    # handle still closes ca_owner's #all/m2 due_at and OpenThread without touching ca_other.
+    assert {:ok, sched2} =
+             ProactiveMail.schedule(
+               %{"message_id" => "m2", "run_at" => run_at, "reason" => "Follow up m2"},
+               f.ctx
+             )
+
+    assert sched2["source"]["url"] ==
+             "https://mail.google.com/mail/?authuser=owner%40example.test#inbox/m2"
+
+    assert {:ok, _} =
+             ProactiveMail.handle(%{"message_id" => "m2", "request_id" => "h-m2"}, f.ctx)
+
+    item_m2 =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem, profile_id: profile.id, item_key: "gm-m2")
+
+    item_m2_other =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem,
+        profile_id: profile.id,
+        item_key: "gm-m2-other"
+      )
+
+    assert item_m2.attention["outcome"] == "resolved"
+    assert item_m2.attention["due_at"] == nil
+    assert item_m2_other.attention["outcome"] == "quiet"
+    assert item_m2_other.attention["due_at"] == due_future
+
+    statuses =
+      Comma.OpenThreads.list(profile.id, now)
+      |> Map.new(&{&1.thread_key, &1.status})
+
+    assert statuses["gmail:gm-m1"] == "resolved"
+    assert statuses["gmail:gm-m2"] == "resolved"
+    assert statuses["gmail:gm-m2-other"] == "open"
+
+    # 3) Same-source conflict, different-mailbox authuser, and already-matched URL never union/cross-close a distinct message.
+    {:ok, home} = SalixIM.RouterConversationInput.ensure(f.ctx.group_id)
+    url_a = "https://mail.google.com/mail/?authuser=owner%40example.test#all/msgA"
+    url_b = "https://mail.google.com/mail/?authuser=owner%40example.test#all/msgB"
+    url_m3_pool = "https://mail.google.com/mail/?authuser=owner%40example.test#all/msgM3"
+    url_m3_other_mb = "https://mail.google.com/mail/?authuser=other%40example.test#inbox/msgM3"
+    url_m4_inbox = "https://mail.google.com/mail/?authuser=owner%40example.test#inbox/msgM4"
+    url_m4_all = "https://mail.google.com/mail/?authuser=owner%40example.test#all/msgM4"
+    url_m5_inbox = "https://mail.google.com/mail/?authuser=owner%40example.test#inbox/msgM5"
+    url_m5_all = "https://mail.google.com/mail/?authuser=owner%40example.test#all/msgM5"
+
+    for {key, mid, tid, url} <- [
+          {"gm-a", "msgA", "thA", url_a},
+          {"gm-b", "msgB", "thB", url_b},
+          {"gm-m3", "msgM3", "thM3", url_m3_pool},
+          {"gm-m4-in", "msgOther", "thM4in", url_m4_inbox},
+          {"gm-m4-all", "msgM4", "thM4all", url_m4_all},
+          {"gm-m5-ok", "msgM5", "thM5", url_m5_all},
+          {"gm-m5-dup", "msgOther5", "thM5dup", url_m5_all}
+        ] do
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        id: SystemsRuntime.Proc.uuid(),
+        profile_id: profile.id,
+        source_id: "ca_owner",
+        item_key: key,
+        toolkit: "gmail",
+        url: url,
+        app: "Gmail",
+        title: key,
+        excerpt: key,
+        prompt_context: "",
+        relationship: "replied_in_your_thread",
+        facts: %{},
+        provider_ids: %{"messageId" => mid, "threadId" => tid},
+        fingerprint: "v3:#{key}",
+        baseline: false,
+        attention: %{"outcome" => "quiet", "due_at" => due_future},
+        first_seen_at: now,
+        last_seen_at: now,
+        changed_at: now
+      })
+
+      {:ok, :ok} =
+        Comma.OpenThreads.upsert_assigned(profile.id, %{
+          source_id: "ca_owner",
+          toolkit: "gmail",
+          thread_key: "gmail:#{key}",
+          summary: "Thread #{key}",
+          url: url,
+          due_on: Date.add(DateTime.to_date(now), 7),
+          evidence_at: now
+        })
+    end
+
+    for {tag, tid, mid, source_url} <- [
+          {"conflict", "thB", "msgB", url_a},
+          {"mailbox", "thM3", "msgM3", url_m3_other_mb},
+          {"matched", "thM4all", "msgM4", url_m4_inbox},
+          {"cand_dup", "thM5", "msgM5", url_m5_inbox}
+        ] do
+      k = SalixIM.MailInteraction.key("ca_owner", tid)
+
+      {:ok, tracked} =
+        SalixIM.ConversationServer.mail_interaction(
+          f.ctx.group_id,
+          home["conversation_id"],
+          f.user["id"],
+          f.ctx.agent_id,
+          %{
+            "action" => "track",
+            "key" => k,
+            "request_id" => "track-#{tag}",
+            "account_id" => "ca_owner",
+            "thread_id" => tid,
+            "message_id" => mid,
+            "source_url" => source_url,
+            "subject" => tag
+          }
+        )
+
+      assert {:ok, _} =
+               CommaWeb.HomeMail.action(f.user, %{}, f.ctx.group_id, %{
+                 "action" => "handled",
+                 "key" => k,
+                 "generation" => tracked["generation"],
+                 "request_id" => "handled-#{tag}"
+               })
+    end
+
+    # Conflict, mailbox mismatch, and already-matched conflicting messageId close NEITHER side
+    # (leaving both the target URL row and the messageId row quiet with open, uncorrected OpenThreads).
+    for untouched_key <- ~w(gm-a gm-b gm-m3 gm-m4-in gm-m4-all gm-m5-ok gm-m5-dup) do
+      row =
+        Comma.Repo.get_by!(Comma.Data.MemberSourceItem,
+          profile_id: profile.id,
+          item_key: untouched_key
+        )
+
+      assert row.attention["outcome"] == "quiet", "expected #{untouched_key} to remain quiet"
+      assert row.attention["due_at"] == due_future
+    end
+
+    after_threads =
+      Comma.OpenThreads.list(profile.id, now)
+      |> Map.new(&{&1.thread_key, {&1.status, &1.corrected_at}})
+
+    for untouched_key <- ~w(gm-a gm-b gm-m3 gm-m4-in gm-m4-all gm-m5-ok gm-m5-dup) do
+      assert after_threads["gmail:#{untouched_key}"] == {"open", nil}
+    end
+
+    # Synthetic routine: observation retains the original source_url closing path.
+    url_syn = "https://mail.google.com/mail/?authuser=owner%40example.test#inbox/msgSyn"
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+      id: SystemsRuntime.Proc.uuid(),
+      profile_id: profile.id,
+      source_id: "ca_owner",
+      item_key: "gm-syn",
+      toolkit: "gmail",
+      url: url_syn,
+      app: "Gmail",
+      title: "syn",
+      excerpt: "syn",
+      prompt_context: "",
+      relationship: "awaiting_your_reply",
+      facts: %{},
+      provider_ids: %{"messageId" => "msgSyn", "threadId" => "thSyn"},
+      fingerprint: "v3:gm-syn",
+      baseline: false,
+      attention: %{"outcome" => "quiet", "due_at" => due_future},
+      first_seen_at: now,
+      last_seen_at: now,
+      changed_at: now
+    })
+
+    {:ok, :ok} =
+      Comma.OpenThreads.upsert_assigned(profile.id, %{
+        source_id: "ca_owner",
+        toolkit: "gmail",
+        thread_key: "gmail:gm-syn",
+        summary: "Thread gm-syn",
+        url: url_syn,
+        due_on: Date.add(DateTime.to_date(now), 7),
+        evidence_at: now
+      })
+
+    syn_key = SalixIM.MailInteraction.key("ca_owner", "routine:syn-hash")
+
+    {:ok, syn_tracked} =
+      SalixIM.ConversationServer.mail_interaction(
+        f.ctx.group_id,
+        home["conversation_id"],
+        f.user["id"],
+        f.ctx.agent_id,
+        %{
+          "action" => "track",
+          "key" => syn_key,
+          "request_id" => "track-syn",
+          "account_id" => "ca_owner",
+          "thread_id" => "routine:syn-hash",
+          "message_id" => "deadbeef1234",
+          "source_url" => url_syn,
+          "subject" => "syn"
+        }
+      )
+
+    assert {:ok, _} =
+             CommaWeb.HomeMail.action(f.user, %{}, f.ctx.group_id, %{
+               "action" => "handled",
+               "key" => syn_key,
+               "generation" => syn_tracked["generation"],
+               "request_id" => "handled-syn"
+             })
+
+    syn_row =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem, profile_id: profile.id, item_key: "gm-syn")
+
+    assert syn_row.attention["outcome"] == "resolved"
+    assert syn_row.attention["due_at"] == nil
+
+    syn_thread =
+      Comma.OpenThreads.list(profile.id, now)
+      |> Enum.find(&(&1.thread_key == "gmail:gm-syn"))
+
+    assert syn_thread.status == "resolved"
+  end
+
+  test "RecommendationComposioMemberSource.read does not retry optional Gmail sent-reply 429s and halts chunk 2",
+       f do
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+    twelve = Enum.map(1..12, &"cand_#{&1}")
+    calls = start_supervised!({Agent, fn -> %{} end}, id: :composio_429_calls)
+
+    bump = fn key ->
+      Agent.get_and_update(calls, fn map ->
+        next = Map.get(map, key, 0) + 1
+        {next, Map.put(map, key, next)}
+      end)
+    end
+
+    make_msg = fn id, at_ms, labels, body ->
+      %{
+        "id" => id,
+        "internalDate" => Integer.to_string(at_ms),
+        "labelIds" => labels,
+        "snippet" => body,
+        "payload" => %{
+          "mimeType" => "text/plain",
+          "headers" => [
+            %{"name" => "From", "value" => "Peer <peer@example.test>"},
+            %{"name" => "Subject", "value" => "Update"}
+          ],
+          "body" => %{"data" => Base.url_encode64(body, padding: false)}
+        }
+      }
+    end
+
+    Provider.mode(
+      {:gmail_proxy,
+       fn url ->
+         uri = URI.parse(url)
+         query = URI.decode_query(uri.query || "")
+
+         cond do
+           String.ends_with?(uri.path, "/profile") ->
+             {:ok, %{"status" => 200, "data" => %{"emailAddress" => "owner@example.test"}}}
+
+           String.ends_with?(uri.path, "/threads") ->
+             {:ok, %{"status" => 200, "data" => %{}}}
+
+           String.ends_with?(uri.path, "/messages") ->
+             prefix = if query["q"] =~ "is:unread", do: "r_", else: "s_"
+
+             {:ok,
+              %{
+                "status" => 200,
+                "data" => %{
+                  "messages" => Enum.map(twelve, &%{"id" => prefix <> &1, "threadId" => &1})
+                }
+              }}
+
+           String.contains?(uri.path, "/threads/cand_") ->
+             id = uri.path |> String.split("/threads/") |> List.last()
+             attempt = bump.(id)
+
+             if id == "cand_2" and attempt == 1 do
+               {:ok, %{"status" => 429, "data" => %{}}}
+             else
+               {:ok,
+                %{
+                  "status" => 200,
+                  "data" => %{
+                    "id" => id,
+                    "messages" => [
+                      make_msg.("s_" <> id, now_ms - 60_000, ~w(SENT), "Ping"),
+                      make_msg.("r_" <> id, now_ms - 5_000, ~w(UNREAD), "Reply")
+                    ]
+                  }
+                }}
+             end
+         end
+       end}
+    )
+
+    workspace = %{
+      "id" => f.workspace.id,
+      "owner_user_id" => f.user["id"],
+      "default_group_id" => f.ctx.group_id,
+      "salix_tenant_id" => f.ctx.tenant_id
+    }
+
+    source = %{"kind" => "composio", "toolkit" => "gmail", "connectionId" => "ca_owner"}
+
+    assert {:ok, data, _} =
+             CommaWeb.RecommendationComposioMemberSource.read(
+               workspace,
+               f.user["id"],
+               source,
+               now,
+               CommaWeb.RecommendationMemberRead.deadline(10_000)
+             )
+
+    recorded = Agent.get(calls, & &1)
+    assert recorded["cand_2"] == 1
+    assert map_size(recorded) == 5
+    assert Enum.sum(Map.values(recorded)) == 5
+    assert length(data["messages"]) == 4
+    refute Map.has_key?(data, :source_lanes)
+
+    # Optional messages.list 429 is also never retried (even when a 2nd attempt would return 200)
+    # and leaves healthy inbox mail intact.
+    Agent.update(calls, fn _ -> %{} end)
+
+    Provider.mode(
+      {:gmail_proxy,
+       fn url ->
+         uri = URI.parse(url)
+         query = URI.decode_query(uri.query || "")
+
+         cond do
+           String.ends_with?(uri.path, "/profile") ->
+             {:ok, %{"status" => 200, "data" => %{"emailAddress" => "owner@example.test"}}}
+
+           String.ends_with?(uri.path, "/threads") ->
+             if query["q"] =~ "in:inbox" and not (query["q"] =~ "is:important"),
+               do: {:ok, %{"status" => 200, "data" => %{"threads" => [%{"id" => "t_in"}]}}},
+               else: {:ok, %{"status" => 200, "data" => %{}}}
+
+           String.ends_with?(uri.path, "/threads/t_in") ->
+             {:ok,
+              %{
+                "status" => 200,
+                "data" => %{
+                  "id" => "t_in",
+                  "messages" => [make_msg.("in1", now_ms - 5_000, ~w(INBOX UNREAD), "Inbox ok")]
+                }
+              }}
+
+           String.ends_with?(uri.path, "/messages") ->
+             key = if query["q"] =~ "is:unread", do: "unread_list", else: "sent_list"
+             attempt = bump.(key)
+
+             if key == "unread_list" and attempt == 1 do
+               {:ok, %{"status" => 429, "data" => %{}}}
+             else
+               {:ok, %{"status" => 200, "data" => %{}}}
+             end
+         end
+       end}
+    )
+
+    assert {:ok, %{"messages" => [%{"messageId" => "in1"}]} = data2, _} =
+             CommaWeb.RecommendationComposioMemberSource.read(
+               workspace,
+               f.user["id"],
+               source,
+               now,
+               CommaWeb.RecommendationMemberRead.deadline(10_000)
+             )
+
+    assert Agent.get(calls, & &1)["unread_list"] == 1
+    refute Map.has_key?(data2, :source_lanes)
+
+    # Outer proxy HTTP 401 (`{:error, {:http, 401}}`) also halts chunk 2 immediately.
+    Agent.update(calls, fn _ -> %{} end)
+
+    Provider.mode(
+      {:gmail_proxy,
+       fn url ->
+         uri = URI.parse(url)
+         query = URI.decode_query(uri.query || "")
+
+         cond do
+           String.ends_with?(uri.path, "/profile") ->
+             {:ok, %{"status" => 200, "data" => %{"emailAddress" => "owner@example.test"}}}
+
+           String.ends_with?(uri.path, "/threads") ->
+             {:ok, %{"status" => 200, "data" => %{}}}
+
+           String.ends_with?(uri.path, "/messages") ->
+             prefix = if query["q"] =~ "is:unread", do: "r_", else: "s_"
+
+             {:ok,
+              %{
+                "status" => 200,
+                "data" => %{
+                  "messages" => Enum.map(twelve, &%{"id" => prefix <> &1, "threadId" => &1})
+                }
+              }}
+
+           String.contains?(uri.path, "/threads/cand_") ->
+             id = uri.path |> String.split("/threads/") |> List.last()
+             bump.(id)
+
+             if id == "cand_2" do
+               {:error, {:http, 401}}
+             else
+               {:ok,
+                %{
+                  "status" => 200,
+                  "data" => %{
+                    "id" => id,
+                    "messages" => [
+                      make_msg.("s_" <> id, now_ms - 60_000, ~w(SENT), "Ping"),
+                      make_msg.("r_" <> id, now_ms - 5_000, ~w(UNREAD), "Reply")
+                    ]
+                  }
+                }}
+             end
+         end
+       end}
+    )
+
+    assert {:ok, data_401, _} =
+             CommaWeb.RecommendationComposioMemberSource.read(
+               workspace,
+               f.user["id"],
+               source,
+               now,
+               CommaWeb.RecommendationMemberRead.deadline(10_000)
+             )
+
+    recorded_401 = Agent.get(calls, & &1)
+    assert recorded_401["cand_2"] == 1
+    assert map_size(recorded_401) == 5
+    assert Enum.sum(Map.values(recorded_401)) == 5
+    assert length(data_401["messages"]) == 4
+    refute Map.has_key?(data_401, :source_lanes)
   end
 
   defp await_single_round_llm! do

@@ -222,7 +222,8 @@ defmodule CommaWeb.MemberSourceIngest do
         {:ok, %{new: 0, changed: 0}}
       else
         with {:ok, collection} <- read(workspace, profile, owner, read, opts),
-             {:ok, counts} <- record(profile.id, pool(collection), enabled) do
+             {:ok, counts} <-
+               record(profile.id, pool(collection), enabled, profile.proactive_reset_generation) do
           # Triggers and the proactive consumer serve the owner's automatic
           # messages. Arrivals that Routine records wait for the next chain run.
           if opts[:proactive] == true do
@@ -301,9 +302,9 @@ defmodule CommaWeb.MemberSourceIngest do
 
   defp permanent_reconnect_state?(_state), do: false
 
-  defp healthy_webhook_state?(%{failure: nil, trigger_id: trigger_id})
+  defp healthy_webhook_state?(%{failure: nil, trigger_id: trigger_id} = state)
        when is_binary(trigger_id) and trigger_id != "",
-       do: true
+       do: MemberSourceTriggers.full_coverage?(Map.get(state, :toolkit))
 
   defp healthy_webhook_state?(_state), do: false
 
@@ -388,32 +389,63 @@ defmodule CommaWeb.MemberSourceIngest do
     end)
   end
 
-  # Binding checks and recording share the lock used by settings and source
-  # purges. A read that completed before a rebind cannot restore old evidence.
-  defp record(profile_id, collection, enabled) do
+  # Binding and reset-generation checks share the lock used by settings and
+  # source purges. A read that completed before a rebind or reset cannot restore
+  # old evidence or stamp fresh lane baselines.
+  defp record(profile_id, collection, enabled, expected_reset_generation) do
     Comma.Repo.transaction(fn ->
       profile =
         Comma.Repo.one!(
           from(p in RecommendationProfile, where: p.id == ^profile_id, lock: "FOR UPDATE")
         )
 
-      collected =
-        Map.filter(collection.collected, fn {id, source} ->
-          RecommendationRuntime.member_subjects_valid?(profile, %{id => source["subject"]})
-        end)
+      if is_integer(expected_reset_generation) and
+           profile.proactive_reset_generation != expected_reset_generation do
+        %{new: 0, changed: 0}
+      else
+        watermarks = MemberSourceItems.read_watermarks(profile_id)
+        batch_collected_at = collection[:collected_at_ms]
 
-      withdrawn = Map.keys(collection.collected) -- Map.keys(collected)
+        fresh_collected =
+          Map.filter(collection.collected, fn {id, source} ->
+            read_ms = source["collected_at"] || batch_collected_at
+            prev_ms = watermarks[id]
+            not (is_integer(read_ms) and is_integer(prev_ms) and read_ms < prev_ms)
+          end)
 
-      :ok =
-        MemberSourceItems.retain_sources(
-          profile.id,
-          MemberSourceItems.enabled_source_ids(profile) -- withdrawn
-        )
+        fresh_failed =
+          Map.filter(collection.failed, fn {id, failure} ->
+            read_ms = failure["collected_at"] || batch_collected_at
+            prev_ms = watermarks[id]
+            not (is_integer(read_ms) and is_integer(prev_ms) and read_ms < prev_ms)
+          end)
 
-      {:ok, counts} =
-        MemberSourceItems.record(profile_id, %{collection | collected: collected}, enabled)
+        collected =
+          Map.filter(fresh_collected, fn {id, source} ->
+            RecommendationRuntime.member_subjects_valid?(profile, %{id => source["subject"]})
+          end)
 
-      counts
+        withdrawn = Map.keys(fresh_collected) -- Map.keys(collected)
+
+        :ok =
+          MemberSourceItems.retain_sources(
+            profile.id,
+            MemberSourceItems.enabled_source_ids(profile) -- withdrawn
+          )
+
+        {:ok, counts} =
+          MemberSourceItems.record(
+            profile_id,
+            %{
+              collected: collected,
+              failed: fresh_failed,
+              collected_at_ms: batch_collected_at
+            },
+            enabled
+          )
+
+        counts
+      end
     end)
   end
 
@@ -531,31 +563,63 @@ defmodule CommaWeb.MemberSourceIngest do
   defp fact(%{state: state, items: items}) do
     eligible = Enum.filter(items, &SalixStore.ProactiveKernel.routine_candidate?(&1.attention))
 
-    %{
+    bound =
+      if is_map(state.bound),
+        do: Map.drop(state.bound, ~w(answeredThreads)),
+        else: state.bound
+
+    prior_urls =
+      eligible
+      |> Enum.reduce(%{}, fn item, acc ->
+        case item.provider_ids do
+          %{"_prior_urls" => [_ | _] = urls} -> Map.put(acc, item.url, urls)
+          _ -> acc
+        end
+      end)
+
+    fact = %{
       "sourceId" => state.source_id,
       "appId" => state.toolkit,
       "toolkit" => state.toolkit,
       "appName" => state.app,
       "memberSubject" => state.subject,
-      "bound" => state.bound,
+      "bound" => bound,
       "items" => Enum.map(eligible, &candidate/1),
       "itemUpdatedAtMs" =>
         Map.new(eligible, &{&1.url, Comma.Recommendations.handled_item_version_ms(&1)}),
       "data" =>
         if(state.toolkit in ~w(gmail outlook),
-          do: %{
-            "messages" =>
-              Enum.map(eligible, fn item ->
-                %{
-                  "webUrl" => item.url,
-                  "threadId" => item.provider_ids["threadId"],
-                  "messageId" => item.provider_ids["messageId"]
-                }
-              end)
-          },
+          do: fact_mail_data(eligible),
           else: %{}
         )
     }
+
+    if map_size(prior_urls) > 0, do: Map.put(fact, "priorUrls", prior_urls), else: fact
+  end
+
+  defp fact_mail_data(eligible) do
+    {events, mails} = Enum.split_with(eligible, &calendar_pool_item?/1)
+
+    %{
+      "messages" =>
+        Enum.map(mails, fn item ->
+          %{
+            "webUrl" => item.url,
+            "threadId" => item.provider_ids["threadId"],
+            "messageId" => item.provider_ids["messageId"]
+          }
+        end),
+      "items" =>
+        Enum.map(events, fn item ->
+          %{"webUrl" => item.url, "id" => item.provider_ids["eventId"]}
+        end)
+    }
+  end
+
+  defp calendar_pool_item?(item) do
+    facts = if is_map(item.facts), do: item.facts, else: %{}
+    pids = if is_map(item.provider_ids), do: item.provider_ids, else: %{}
+    facts["kind"] == "event" or (is_binary(pids["eventId"]) and pids["eventId"] != "")
   end
 
   defp candidate(item) do
@@ -596,7 +660,11 @@ defmodule CommaWeb.MemberSourceIngest do
       Enum.map(collection.facts, fn
         %{"toolkit" => toolkit, "items" => items, "data" => data} = fact
         when toolkit in ~w(gmail outlook) ->
-          urls = MapSet.new(data["messages"] || [], & &1["webUrl"])
+          inner = mail_data(data)
+
+          mail_urls = MapSet.new(inner["messages"] || [], & &1["webUrl"])
+          event_urls = MapSet.new(inner["items"] || [], & &1["webUrl"])
+          urls = MapSet.union(mail_urls, event_urls)
           Map.put(fact, "items", Enum.filter(items, &MapSet.member?(urls, &1["url"])))
 
         fact ->
@@ -639,12 +707,19 @@ defmodule CommaWeb.MemberSourceIngest do
            "app" => fact["appName"],
            "subject" => fact["memberSubject"],
            "bound" => fact["bound"],
+           "lanes" => fact["lanes"] || [],
+           "answered_threads" => fact["answeredThreads"] || %{},
+           "collected_at" => fact["collectedAt"],
            "warning" => failures[fact["sourceId"]],
            "items" => items[fact["sourceId"]] || []
          }}
       end)
 
-    %{collected: collected, failed: Map.drop(failures, Map.keys(collected))}
+    %{
+      collected: collected,
+      failed: Map.drop(failures, Map.keys(collected)),
+      collected_at_ms: collection[:collected_at_ms]
+    }
   end
 
   @doc """

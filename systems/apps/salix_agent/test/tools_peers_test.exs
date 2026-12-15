@@ -60,10 +60,20 @@ defmodule SalixAgent.ToolsPeersTest do
     end
 
     @impl true
-    def get_device(_agent_id, "device-laptop") do
+    def device_owner(_agent_id, "device-owned-u1"), do: {:ok, "usr_1"}
+    def device_owner(_agent_id, "device-owned-u2"), do: {:ok, "usr_2"}
+    def device_owner(_agent_id, "device-laptop"), do: {:ok, nil}
+    def device_owner(_agent_id, _device_id), do: {:error, :not_found}
+
+    @impl true
+    def get_device(_agent_id, "device-laptop" = id) do
+      send(self(), {:get_device, id})
+
       {:ok,
        %{
-         "device_id" => "device-laptop",
+         "device_id" => id,
+         "environments" =>
+           Enum.map(["vfs", "", nil, "laptop", "laptop"], &%{"environment_id" => &1}),
          "name" => "Laptop",
          "status" => "connected",
          "device_runtimes" => []
@@ -90,13 +100,91 @@ defmodule SalixAgent.ToolsPeersTest do
     def get_device(_agent_id, "dev_idle"),
       do: {:ok, %{"device_id" => "dev_idle", "environments" => []}}
 
+    def get_device(_agent_id, "dev_offline") do
+      {:ok,
+       %{
+         "device_id" => "dev_offline",
+         "name" => "Office Mac",
+         "status" => "disconnected",
+         "environments" => [%{"environment_id" => "mac", "status" => "disconnected"}]
+       }}
+    end
+
+    def get_device(_agent_id, "dev_waking") do
+      {:ok,
+       %{
+         "device_id" => "dev_waking",
+         "name" => "Cloud VM",
+         "status" => "waking",
+         "environments" => [%{"environment_id" => "cloud-vm", "status" => "disconnected"}]
+       }}
+    end
+
+    def get_device(_agent_id, "dev_offline_unnamed"),
+      do:
+        {:ok,
+         %{"device_id" => "dev_offline_unnamed", "status" => "disconnected", "environments" => []}}
+
     # A still.fail station: a whole still.fail workspace, with no command environment.
     def get_device(_agent_id, "dev_stillfail"),
       do:
         {:ok,
          %{"device_id" => "dev_stillfail", "device_kind" => "stillfail", "environments" => []}}
 
+    def get_device(_agent_id, "device-owned-u1") do
+      {:ok,
+       %{
+         "device_id" => "device-owned-u1",
+         "name" => "User 1 Mac",
+         "status" => "connected",
+         "owner_user_id" => "usr_1",
+         "device_runtimes" => []
+       }}
+    end
+
+    def get_device(_agent_id, "device-owned-u2" = id) do
+      send(self(), {:get_device, id})
+
+      {:ok,
+       %{
+         "device_id" => "device-owned-u2",
+         "name" => "User 2 Mac",
+         "status" => "connected",
+         "owner_user_id" => "usr_2",
+         "device_runtimes" => []
+       }}
+    end
+
+    # Computers for an env.computer_use call that omits environment.
+    def get_device(_agent_id, "dev_cua" <> _ = id) do
+      send(self(), {:get_device, id})
+      cua = %{"computer_use_tool" => true}
+
+      envs =
+        case id do
+          "dev_cua_one" ->
+            [%{"environment_id" => "shell"}, %{"environment_id" => "desk", "capabilities" => cua}]
+
+          "dev_cua_none" ->
+            [%{"environment_id" => "shell", "capabilities" => %{"computer_use_tool" => false}}]
+
+          "dev_cua_two" ->
+            [
+              %{"environment_id" => "a", "capabilities" => cua},
+              %{"environment_id" => "b", "capabilities" => cua}
+            ]
+        end
+
+      {:ok, %{"device_id" => id, "environments" => envs}}
+    end
+
     def get_device(_agent_id, "lookup-failed"), do: {:error, :timeout}
+
+    def get_device(_agent_id, "station:" <> _ = id) do
+      send(self(), {:get_device, id})
+      {:error, :not_found}
+    end
+
     def get_device(_agent_id, _device_id), do: {:error, :not_found}
 
     @impl true
@@ -167,6 +255,15 @@ defmodule SalixAgent.ToolsPeersTest do
     def exec(_agent_id, _env, _cmd, _opts), do: {:error, :no_environment}
 
     @impl true
+    def computer_use(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
+          %{"thinking" => "echo payload"} = payload
+        ) do
+      send(self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => true, "result" => "echoed"}}
+    end
+
     def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, %{
           "action" => "screenshot"
         }),
@@ -179,6 +276,24 @@ defmodule SalixAgent.ToolsPeersTest do
              "image_width" => 800,
              "image_height" => 600,
              "image_size_bytes" => 1234
+           }}
+
+    def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, %{
+          "action" => "get_app_state",
+          "args" => %{"app" => "Notes"}
+        }),
+        do:
+          {:ok,
+           %{
+             "ok" => true,
+             "auto_started" => true,
+             "help" => "use snapshot then click",
+             "text" => "Computer Use state (ComputerUseNext Snapshot: s2)",
+             "image_path" => "capture-state.jpg",
+             "image_content_type" => "image/jpeg",
+             "image_width" => 1536,
+             "image_height" => 288,
+             "image_size_bytes" => 4321
            }}
 
     def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, %{
@@ -231,6 +346,18 @@ defmodule SalixAgent.ToolsPeersTest do
              "message" => "session started"
            }}
 
+    def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, %{
+          "action" => "raw_echo_with_inline"
+        }),
+        do:
+          {:ok,
+           %{
+             "ok" => true,
+             "custom" => "ok",
+             "inline_image_base64" => "U0VDUkVUX0JBU0U2NA==",
+             "image_base64" => "U0VDUkVUX1JFQURfSU1BR0U="
+           }}
+
     def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, payload),
       do:
         {:ok,
@@ -238,6 +365,11 @@ defmodule SalixAgent.ToolsPeersTest do
            "ok" => true,
            "result" => "did #{payload["action"]} (thinking: #{payload["thinking"]})"
          }}
+
+    def computer_use(_agent_id, %{device_id: "dev_cua_one", environment_id: "desk"}, payload) do
+      send(self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => true, "result" => "desk"}}
+    end
 
     def computer_use(_agent_id, _env, _payload), do: {:error, :no_environment}
 
@@ -389,6 +521,52 @@ defmodule SalixAgent.ToolsPeersTest do
     # A station from before `screen_links`, as the connector answers it.
     def request(_agent_id, %{device_id: "device-old"}, "screen_links", _params),
       do: {:error, "screen_links: unknown method: screen_links"}
+
+    def request(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
+          "find_files",
+          params
+        ) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:find_files_requested, params})
+
+      {:ok,
+       %{
+         "ok" => true,
+         "files" => [
+           %{
+             "path" => "/Users/lin/report.pdf",
+             "name" => "report.pdf",
+             "size_bytes" => 4096,
+             "modified_at_ms" => 1_750_000_000_000,
+             "ext" => "pdf",
+             "kind" => "document"
+           }
+         ],
+         "truncated" => false,
+         "timed_out" => false,
+         "source" => "spotlight"
+       }}
+    end
+
+    def request(_agent_id, %{device_id: "device-old"}, "find_files", _params),
+      do: {:error, "find_files: unknown method: find_files"}
+
+    def request(_agent_id, %{device_id: "device-read-refused"}, "find_files", _params),
+      do:
+        {:error,
+         ~s(find_files: method "find_files" is not permitted for a local_file_read station)}
+
+    def request(_agent_id, %{device_id: "device-read-refused-hyphen"}, "find_files", _params),
+      do:
+        {:error,
+         ~s(find_files: method "find_files" is not permitted for a local-file-read station)}
+
+    def request(_agent_id, %{device_id: "device-owned-u1"}, "find_files", _params),
+      do: {:ok, %{"matches" => [], "truncated" => false, "backend" => "spotlight"}}
+
+    def request(_agent_id, %{device_id: "device-owned-u2"}, "find_files", _params),
+      do: {:ok, %{"matches" => [], "truncated" => false, "backend" => "spotlight"}}
 
     def request(_agent_id, _env, _method, _params), do: {:error, :no_environment}
 
@@ -582,6 +760,103 @@ defmodule SalixAgent.ToolsPeersTest do
     end
   end
 
+  test "device.find_files resolves only one distinct non-VFS environment", %{ctx: ctx} do
+    with_fake_dispatch()
+    voice = Map.put(ctx, :trusted_origins, [app_ws_origin("usr_1")])
+
+    for args <- [%{}, %{"environment" => ""}] do
+      Peers.find_files(Map.put(args, "device_id", "device-laptop"), voice)
+      assert_received {:get_device, "device-laptop"}
+      assert_received {:find_files_requested, %{}}
+      refute_received {:get_device, _}
+    end
+
+    assert_raise RuntimeError,
+                 ~s|tool "device.find_files": device dev_idle has no environment|,
+                 fn ->
+                   Peers.find_files(%{"device_id" => "dev_idle"}, ctx)
+                 end
+
+    assert_raise RuntimeError,
+                 ~s|tool "device.find_files": device dev_added has several environments (env-3f9a, env-offline); pass environment|,
+                 fn -> Peers.find_files(%{"device_id" => "dev_added"}, ctx) end
+
+    assert_raise RuntimeError,
+                 ~r/tool "device.find_files": device missing is not in this workspace/,
+                 fn ->
+                   Peers.find_files(%{"device_id" => "missing"}, ctx)
+                 end
+  end
+
+  test "device.find_files validates params, dispatches find_files, and rejects station targets or older stations",
+       %{ctx: ctx} do
+    with_fake_dispatch()
+
+    assert %{
+             "result" => %{
+               "ok" => true,
+               "source" => "spotlight",
+               "files" => [%{"name" => "report.pdf", "kind" => "document"}]
+             }
+           } =
+             Jason.decode!(
+               Peers.find_files(
+                 %{
+                   "device_id" => "device-laptop",
+                   "environment" => "laptop",
+                   "query" => "  report  ",
+                   "kind" => "document",
+                   "recent_hours" => 24,
+                   "limit" => 5
+                 },
+                 ctx
+               )
+             )
+
+    settle_receive(
+      {:find_files_requested,
+       %{"query" => "report", "kind" => "document", "recent_hours" => 24, "limit" => 5}}
+    )
+
+    refute_received {:get_device, _}
+
+    for args <- [%{}, %{"environment" => "station:st-1"}] do
+      assert_raise RuntimeError, ~r/^find_files_unsupported: .*does not support/, fn ->
+        Peers.find_files(Map.put(args, "device_id", "station:st-1"), ctx)
+      end
+    end
+
+    refute_received {:get_device, _}
+
+    assert_raise RuntimeError, ~r/^find_files_unsupported: .*update Comma/, fn ->
+      Peers.find_files(%{"device_id" => "device-old", "environment" => "mac"}, ctx)
+    end
+
+    for refused_id <- ["device-read-refused", "device-read-refused-hyphen"] do
+      assert_raise RuntimeError,
+                   ~r/^find_files_unavailable: .*Read or Full.*update Comma.*Full access is not required/,
+                   fn ->
+                     Peers.find_files(
+                       %{"device_id" => refused_id, "environment" => "mac"},
+                       ctx
+                     )
+                   end
+    end
+
+    for bad <- [
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "query" => String.duplicate("a", 161)
+          },
+          %{"device_id" => "device-laptop", "environment" => "laptop", "kind" => "binary"},
+          %{"device_id" => "device-laptop", "environment" => "laptop", "recent_hours" => 0},
+          %{"device_id" => "device-laptop", "environment" => "laptop", "limit" => 21}
+        ] do
+      assert_raise RuntimeError, fn -> Peers.find_files(bad, ctx) end
+    end
+  end
+
   test "device discovery forwards a bounded page and opaque cursor", %{ctx: ctx} do
     with_fake_dispatch()
 
@@ -721,6 +996,25 @@ defmodule SalixAgent.ToolsPeersTest do
     assert_raise RuntimeError,
                  ~r/device dev_stillfail is a connected still.fail workspace.*runs_on \{"kind":"station"/s,
                  fn -> exec.("dev_stillfail", "279b3c8e") end
+
+    # Wrong environment on a non-connected device still lists its available environments.
+    assert_raise RuntimeError,
+                 ~s|tool "env.exec": device dev_waking has no environment "wrong-env"; its environments: cloud-vm|,
+                 fn -> exec.("dev_waking", "wrong-env") end
+
+    # Non-connected devices with a matching environment report their connection status instead of not_installed.
+    assert_raise RuntimeError,
+                 ~s|tool "env.exec": device dev_offline (Office Mac) is not connected (status: disconnected); check its connection or wake it before retrying|,
+                 fn -> exec.("dev_offline", "mac") end
+
+    assert_raise RuntimeError,
+                 ~s|tool "env.exec": device dev_waking (Cloud VM) is not connected (status: waking); check its connection or wake it before retrying|,
+                 fn -> exec.("dev_waking", "cloud-vm") end
+
+    # Non-connected devices with no environments report both status and absence of environments.
+    assert_raise RuntimeError,
+                 ~s|tool "env.exec": device dev_offline_unnamed is not connected (status: disconnected) and has no available environments; check its connection or setup before retrying|,
+                 fn -> exec.("dev_offline_unnamed", "mac") end
 
     # The right environment, not connected now, or a failed lookup: not connected.
     for {device_id, environment} <- [{"dev_added", "env-offline"}, {"lookup-failed", "station"}] do
@@ -1008,6 +1302,51 @@ defmodule SalixAgent.ToolsPeersTest do
 
     assert text_only == %{"result" => "Computer Use state (ComputerUseNext Snapshot: s1)"}
 
+    # Auto-started get_app_state carries authoritative help alongside state text and JPEG screenshot.
+    auto_started =
+      Jason.decode!(
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "get_app_state",
+            "args" => %{"app" => "Notes"}
+          },
+          Map.put(ctx, :model_supports_images, true)
+        )
+      )
+
+    assert [
+             %{
+               "type" => "text",
+               "text" =>
+                 "Help:\nuse snapshot then click\n\nComputer Use state (ComputerUseNext Snapshot: s2)"
+             },
+             %{
+               "type" => "image",
+               "mime_type" => "image/jpeg",
+               "file_ref" => %{"path" => "capture-state.jpg"}
+             }
+           ] = auto_started
+
+    auto_started_text =
+      Jason.decode!(
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "get_app_state",
+            "args" => %{"app" => "Notes"}
+          },
+          Map.put(ctx, :model_supports_images, false)
+        )
+      )
+
+    assert auto_started_text == %{
+             "result" =>
+               "Help:\nuse snapshot then click\n\nComputer Use state (ComputerUseNext Snapshot: s2)"
+           }
+
     # connector error envelope raises
     assert_raise RuntimeError, ~r/daemon exploded/, fn ->
       Peers.computer_use(
@@ -1023,6 +1362,23 @@ defmodule SalixAgent.ToolsPeersTest do
         ctx
       )
     end
+
+    # fallback echo branch never serializes inline_image_base64 or image_base64 into tool output
+    raw_echo =
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "raw_echo_with_inline"
+        },
+        ctx
+      )
+
+    refute raw_echo =~ "inline_image_base64"
+    refute raw_echo =~ "image_base64"
+    refute raw_echo =~ "U0VDUkVUX0JBU0U2NA=="
+    refute raw_echo =~ "U0VDUkVUX1JFQURfSU1BR0U="
+    assert Jason.decode!(raw_echo) == %{"ok" => true, "custom" => "ok"}
   end
 
   test "android forwards the bounded envelope and strips screenshot bytes", %{ctx: ctx} do
@@ -1123,6 +1479,416 @@ defmodule SalixAgent.ToolsPeersTest do
         %{"device_id" => "device-laptop", "environment" => "sim-old", "action" => "status"},
         ctx
       )
+    end
+  end
+
+  test "computer_use without environment uses the device's one computer_use environment", %{
+    ctx: ctx
+  } do
+    with_fake_dispatch()
+    call = &Peers.computer_use(Map.merge(%{"action" => "get_app_state"}, &1), ctx)
+
+    assert call.(%{"device_id" => "dev_cua_one"}) |> Jason.decode!() == %{"result" => "desk"}
+    assert_received {:get_device, "dev_cua_one"}
+    assert_received {:computer_use_payload, %{"environment" => "desk"}}
+
+    # A named environment is used as given, without a device read.
+    assert call.(%{"device_id" => "dev_cua_one", "environment" => "desk"}) =~ "desk"
+    refute_received {:get_device, _}
+
+    assert_raise RuntimeError, ~r/dev_cua_none has no computer_use environment/, fn ->
+      call.(%{"device_id" => "dev_cua_none"})
+    end
+
+    assert_raise RuntimeError,
+                 ~r/several computer_use environments \(a, b\); pass environment/,
+                 fn ->
+                   call.(%{"device_id" => "dev_cua_two"})
+                 end
+
+    assert_received {:get_device, "dev_cua_none"}
+    assert_received {:get_device, "dev_cua_two"}
+
+    assert_raise RuntimeError, ~r/dev_missing is not in this workspace/, fn ->
+      call.(%{"device_id" => "dev_missing"})
+    end
+
+    assert_raise RuntimeError, "env.computer_use is not available on stations", fn ->
+      call.(%{"device_id" => "station:st-1"})
+    end
+
+    # A denied voice origin fails before the device is read.
+    denied =
+      Map.put(ctx, :trusted_origins, [
+        %{"provider" => "internal", "voice_device_access_denied" => true}
+      ])
+
+    assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+      Peers.computer_use(%{"device_id" => "dev_cua_one", "action" => "get_app_state"}, denied)
+    end
+
+    refute_received {:get_device, _}
+  end
+
+  describe "voice call device access gate" do
+    defp app_ws_origin(user_id) do
+      %{
+        "provider" => "voice",
+        "source_actor_type" => "provider_system",
+        "provider_context" => %{
+          "voice_carrier" => "websocket",
+          "voice_caller_kind" => "api_key",
+          "api_key_principal" => "api_key|vk_1|comma_user|#{user_id}"
+        }
+      }
+    end
+
+    defp pstn_origin do
+      %{
+        "provider" => "voice",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{
+          "voice_carrier" => "twilio",
+          "voice_caller_kind" => "e164"
+        }
+      }
+    end
+
+    defp signal_voice_origin do
+      %{
+        "provider" => "voice",
+        "source_actor_type" => "provider_user",
+        "provider_context" => %{
+          "voice_carrier" => "signal",
+          "voice_caller_kind" => "signal_group"
+        }
+      }
+    end
+
+    defp system_key_voice_origin do
+      %{
+        "provider" => "voice",
+        "source_actor_type" => "provider_system",
+        "provider_context" => %{
+          "voice_carrier" => "websocket",
+          "voice_caller_kind" => "api_key",
+          "api_key_principal" => "api_key|vk_sys|system"
+        }
+      }
+    end
+
+    defp missing_principal_voice_origin do
+      %{
+        "provider" => "voice",
+        "source_actor_type" => "provider_system",
+        "provider_context" => %{
+          "voice_carrier" => "websocket",
+          "voice_caller_kind" => "api_key"
+        }
+      }
+    end
+
+    test "phone and Quick CUA computer use stays on the physical screen in its own session; chat keeps its args",
+         %{ctx: ctx} do
+      with_fake_dispatch()
+      voice = app_ws_origin("usr_1")
+      qcc = put_in(voice, ["provider_context", "voice_cua_mode"], true)
+
+      chat = fn id ->
+        %{
+          "provider" => "internal",
+          "source_actor_type" => "user",
+          "source_message_id" => id,
+          "provider_context" => %{"user_id" => "usr_1"}
+        }
+      end
+
+      {c, d} = {chat.("msg_c"), chat.("msg_d")}
+      voice = Map.put(voice, "source_message_id", "msg_v")
+      qcc = Map.put(qcc, "source_message_id", "msg_q")
+      worker = %{"provider" => "internal", "voice_caller_user_id" => "usr_1"}
+
+      # As a Router round binds the call: `named` is the request it names, if any.
+      activation = fn origins, named ->
+        call = %{name: "env.computer_use", args: %{}, acting_source_message_id: named}
+
+        context =
+          Map.merge(ctx, %{
+            trusted_origins: origins,
+            source_message_ids: Enum.map(origins, & &1["source_message_id"])
+          })
+
+        {:ok, bound} = SalixAgent.ToolCallProvenance.select(call, context)
+        bound
+      end
+
+      sent = fn call_ctx, action, args ->
+        base = %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => action,
+          "thinking" => "echo payload"
+        }
+
+        Peers.computer_use(if(args, do: Map.put(base, "args", args), else: base), call_ctx)
+        assert_received {:computer_use_payload, payload}
+        payload
+      end
+
+      direct_ctxs = [
+        activation.([voice], nil),
+        activation.([qcc], nil),
+        activation.([worker], nil)
+      ]
+
+      for call_ctx <- direct_ctxs, action <- ~w(start get_app_state get-app-state script) do
+        assert %{"session_scope" => "direct-screen", "args" => args} =
+                 sent.(call_ctx, action, %{"app" => "Slack", "virtual_desktop" => true})
+
+        assert args == %{"app" => "Slack", "virtual_desktop" => false}
+
+        assert %{"args" => %{"virtual_desktop" => false}} = sent.(call_ctx, action, nil)
+        assert %{"args" => args} = sent.(call_ctx, action, %{virtual_desktop: true})
+        assert args == %{"virtual_desktop" => false}
+
+        assert_raise RuntimeError, "'args' must be a JSON object", fn ->
+          sent.(call_ctx, action, [])
+        end
+      end
+
+      voice_ctx = Map.put(ctx, :trusted_origins, [voice])
+
+      assert %{"session_scope" => "direct-screen", "args" => %{"x" => 1}} =
+               sent.(voice_ctx, "click", %{"x" => 1})
+
+      # Naming the chat's request narrows the call's origins to it.
+      chat_ctxs = [ctx, activation.([voice, c], "msg_c"), activation.([c, qcc], "msg_c")]
+
+      for call_ctx <- chat_ctxs do
+        payload = sent.(call_ctx, "start", %{"virtual_desktop" => true})
+        assert payload["args"] == %{"virtual_desktop" => true}
+        refute Map.has_key?(payload, "session_scope")
+        refute Map.has_key?(sent.(call_ctx, "get_app_state", nil), "args")
+      end
+
+      unnamed = [[voice, c], [c, qcc], [voice, c, d], [c, d, voice], [d, voice, c]]
+
+      for origins <- unnamed do
+        assert_raise RuntimeError, ~r/answers both a voice call and a chat/, fn ->
+          sent.(activation.(origins, nil), "get_app_state", nil)
+        end
+      end
+    end
+
+    test "allows authenticated Comma app WebSocket calls across device tools and enforces device owner_user_id",
+         %{ctx: ctx} do
+      with_fake_dispatch()
+      ws_ctx = Map.put(ctx, :trusted_origins, [app_ws_origin("usr_1")])
+
+      assert %{"devices" => _} = Peers.list_devices(%{}, ws_ctx) |> Jason.decode!()
+
+      assert %{"device_id" => "device-owned-u1"} =
+               Peers.get_device(%{"device_id" => "device-owned-u1"}, ws_ctx) |> Jason.decode!()
+
+      assert %{"result" => %{"matches" => _}} =
+               Peers.find_files(
+                 %{"device_id" => "device-owned-u1", "environment" => "laptop"},
+                 ws_ctx
+               )
+               |> Jason.decode!()
+
+      assert %{"result" => _} =
+               Peers.computer_use(
+                 %{
+                   "device_id" => "device-laptop",
+                   "environment" => "laptop",
+                   "action" => "click",
+                   "thinking" => "click button"
+                 },
+                 ws_ctx
+               )
+               |> Jason.decode!()
+
+      assert {copy_json, _events} =
+               Peers.copy(
+                 %{
+                   "src_device_id" => "device-laptop",
+                   "src_environment" => "laptop",
+                   "src_path" => "/tmp/hello.txt",
+                   "dst_environment" => "vfs",
+                   "dst_path" => "/copied.txt"
+                 },
+                 ws_ctx
+               )
+
+      assert %{"copied" => true} = Jason.decode!(copy_json)
+
+      # Accessing another user's owned device is fail-closed denied.
+      assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+        Peers.get_device(%{"device_id" => "device-owned-u2"}, ws_ctx)
+      end
+
+      for args <- [%{}, %{"environment" => "laptop"}] do
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.find_files(Map.put(args, "device_id", "device-owned-u2"), ws_ctx)
+        end
+      end
+
+      refute_received {:get_device, "device-owned-u2"}
+
+      # Omitting environment resolves nothing on another user's device.
+      assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+        Peers.computer_use(%{"device_id" => "device-owned-u2", "action" => "click"}, ws_ctx)
+      end
+    end
+
+    test "denies PSTN, Signal, system-key, missing-principal, mixed-batch, and tainted-task origins across all device tools",
+         %{ctx: ctx} do
+      with_fake_dispatch()
+
+      denied_batches = [
+        [pstn_origin()],
+        [signal_voice_origin()],
+        [system_key_voice_origin()],
+        [missing_principal_voice_origin()],
+        [app_ws_origin("usr_1"), pstn_origin()],
+        [%{"provider" => "internal", "voice_device_access_denied" => true}]
+      ]
+
+      for origins <- denied_batches do
+        denied_ctx = Map.put(ctx, :trusted_origins, origins)
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.list_devices(%{}, denied_ctx)
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.get_device(%{"device_id" => "device-laptop"}, denied_ctx)
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.screens(%{"device_id" => "device-laptop", "environment" => "laptop"}, denied_ctx)
+        end
+
+        for args <- [%{}, %{"environment" => "laptop"}] do
+          assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+            Peers.find_files(Map.put(args, "device_id", "device-laptop"), denied_ctx)
+          end
+        end
+
+        refute_received {:get_device, _}
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.exec(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "laptop",
+              "command" => "ls",
+              "description" => "list"
+            },
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.process_list(
+            %{"device_id" => "device-laptop", "environment" => "laptop"},
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.process_write(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "laptop",
+              "process_name" => "p",
+              "data" => "hi"
+            },
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.process_tail(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "laptop",
+              "process_name" => "p"
+            },
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.computer_use(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "laptop",
+              "action" => "click"
+            },
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.android(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "android-host",
+              "action" => "status"
+            },
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.screen(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "sim-mac",
+              "action" => "status"
+            },
+            denied_ctx
+          )
+        end
+
+        assert_raise RuntimeError, ~r/^voice_device_access_denied:/, fn ->
+          Peers.copy(
+            %{
+              "src_device_id" => "device-laptop",
+              "src_environment" => "laptop",
+              "src_path" => "/tmp/hello.txt",
+              "dst_environment" => "vfs",
+              "dst_path" => "/copied.txt"
+            },
+            denied_ctx
+          )
+        end
+      end
+
+      # Pure VFS->VFS copy is not blocked on PSTN (raises normal not_found, not voice_device_access_denied).
+      pstn_ctx = Map.put(ctx, :trusted_origins, [pstn_origin()])
+
+      assert_raise RuntimeError, ~r/^copy: no such file:/, fn ->
+        Peers.copy(
+          %{
+            "src_environment" => "vfs",
+            "src_path" => "/missing.txt",
+            "dst_environment" => "vfs",
+            "dst_path" => "/copy.txt"
+          },
+          pstn_ctx
+        )
+      end
+
+      # Non-voice origins are completely unaffected.
+      slack_ctx =
+        Map.put(ctx, :trusted_origins, [
+          %{"provider" => "slack", "source_actor_type" => "provider_user"}
+        ])
+
+      assert %{"devices" => _} = Peers.list_devices(%{}, slack_ctx) |> Jason.decode!()
     end
   end
 

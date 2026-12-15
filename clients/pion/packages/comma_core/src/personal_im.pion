@@ -223,7 +223,7 @@ fn Core::personal_im_cmd(self : Core, cmd : PersonalImCmd) -> Unit {
     }
     PersonalImCmd::RemoveTarget(ws, provider, target_type, target_id) => {
       let id = comma_protocol::js_trim(target_id)
-      if (provider == "feishu" || provider == "lark") && (target_type == "chat_id" || target_type == "open_id") && id != "" && id.length() <= 256 {
+      if (provider == "feishu" || provider == "lark" || provider == "slack") && (target_type == "chat_id" || target_type == "open_id") && id != "" && id.length() <= 256 {
         self.change_personal_im(ws, "DELETE", fn(group : String) { comma_protocol::personal_im_trusted_target_path(group, provider, target_type, id) }, None)
       }
     }

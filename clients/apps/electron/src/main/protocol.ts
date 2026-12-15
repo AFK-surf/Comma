@@ -398,7 +398,8 @@ export async function proxyCommaApiRequest(
   fetchImpl?: CommaNetFetch,
   /** A body sent as it is read (an upload from a file), in place of `request`'s; never sent twice. */
   streamedBody?: ReadableStream<Uint8Array>,
-  clock: MainClock = realMainClock
+  clock: MainClock = realMainClock,
+  options?: { preserveContentLength?: boolean }
 ): Promise<Response> {
   const send = fetchImpl ?? (streamedBody ? uploadCommaApi : fetchCommaApi);
   const expected = readRendererSessionExpectation(request.headers);
@@ -479,7 +480,7 @@ export async function proxyCommaApiRequest(
     return unauthorizedResponse();
   }
 
-  return rebuildRendererResponse(response, lease, authority, upstream);
+  return rebuildRendererResponse(response, lease, authority, upstream, options);
 }
 
 /**
@@ -608,7 +609,8 @@ function rebuildRendererResponse(
   response: Response,
   lease: MainProductCredentialLease,
   authority: CommaApiCredentialAuthority,
-  upstream: AbortController
+  upstream: AbortController,
+  options?: { preserveContentLength?: boolean }
 ) {
   if (!authority.isCurrentProductCredential(lease)) {
     upstream.abort();
@@ -624,6 +626,10 @@ function rebuildRendererResponse(
     ) {
       headers.append(normalized, value);
     }
+  }
+  if (options?.preserveContentLength && !response.headers.has("content-encoding")) {
+    const cl = response.headers.get("content-length");
+    if (cl !== null) headers.set("content-length", cl);
   }
 
   if (nullBodyStatuses.has(response.status))

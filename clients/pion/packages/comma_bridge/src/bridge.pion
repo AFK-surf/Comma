@@ -50,6 +50,8 @@ enum CardRef {
   AskRef(String, String, String)
   // Generated UI shown as a card (no answer goes to the core).
   UiRef
+  // Generated UI that failed: group, conversation, message, index (Retry reads it again).
+  UiRetry(String, String, String, Int)
 }
 
 pub struct Bridge {
@@ -472,6 +474,11 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       Some(CardRef::AskRef(group, conv, req)) => send(comma_core::CoreCmd::SubmitRequest(group, conv, req, values.to_imm()))
       _ => ()
     }
+    comma_app_state::Effect::RetryUi(id) =>
+    match self.card_ref(id) {
+      Some(CardRef::UiRetry(group, conv, message, index)) => send(comma_core::CoreCmd::LoadDynamicUi(group, conv, message, index))
+      _ => ()
+    }
     comma_app_state::Effect::Ask(fx) => self.ask_effect(fx)
     comma_app_state::Effect::InstallPlugin(id, origin, ws) => self.install_plugin(id, origin, ws)
     comma_app_state::Effect::UninstallPlugin(id, ws) => self.uninstall_plugin(id, ws)
@@ -559,7 +566,7 @@ fn Bridge::answer_card(self : Bridge, id : String, pick : String) -> Unit {
         send(comma_core::CoreCmd::AnswerCard(conv, question, picks.to_imm(), None, pick == ""))
       }
     }
-    Some(CardRef::AskRef(_, _, _)) | Some(CardRef::UiRef) | None => ()
+    Some(CardRef::AskRef(_, _, _)) | Some(CardRef::UiRef) | Some(CardRef::UiRetry(_, _, _, _)) | None => ()
   }
 }
 
@@ -723,7 +730,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   if self.follow.bot_sync_key != "" {
     (self.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::UnsubscribeCloudBotReminder))
   }
-  self.follow.forget()
+  self.forget_follow()
   self.more.forget()
   self.wire.forget()
   self.forget_quick_chat()
@@ -1020,7 +1027,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       if self.follow.bot_sync_key != "" {
         (self.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::UnsubscribeCloudBotReminder))
       }
-      self.follow.forget()
+      self.forget_follow()
       self.new_task_draft_key = ""
       self.task_models_seen = []
       self.task_models_loading_seen = false

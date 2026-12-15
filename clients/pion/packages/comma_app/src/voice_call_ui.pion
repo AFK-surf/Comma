@@ -349,7 +349,7 @@ fn call_work_row(
       .shrink(view::Live::Is(0.0))
       let iv = comma_ui::icon_node(ib, ic(icon_name), comma_tokens::space_xl, icon_ink)
       if running {
-        let _ = iv.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { iv.cycle(1200.0) * 360.0 } }))
+        ui::cycle_spin(iv, 1200.0)
       }
     })
     let _ = row.box(fn(tb : view::View) -> Unit {
@@ -995,6 +995,17 @@ test "desktop voice call sidebar entry and floating card lifecycle" {
     }
   }
   debug_assert(saw_open_task && !saw_hangup, "clicking delegation opens task without hanging up")
+
+  // A text-only call (Quick Control Computer's) is isolated from the main-window phone UI:
+  // sidebar button stays in idle start state, floating call card is hidden.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedTextOnly(true))))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is Some(_), "text-only call keeps sidebar in start state")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_show")) is None, "text-only call does not light up sidebar")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_end")) is None, "text-only call hides floating call card")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_mute")) is None, "text-only call hides mute control")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedTextOnly(false))))
+  t.run_shown(250.0)
 
   // Mute and Hang up emit expected commands.
   fx.clear()

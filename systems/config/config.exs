@@ -192,7 +192,6 @@ config :salix_web,
 config :salix_im,
   protected_source_ref_contracts: [
     SalixIM.TaskReplySource,
-    SalixIM.MeetingActivationSourceRefs,
     SalixIM.TaskRequesterRefs,
     SalixIM.TaskExecution,
     SalixIM.ChildTaskReport,

@@ -684,6 +684,35 @@ body {
   min-height: 0;
 }
 
+/* The Swarm's lists fill the screen below the header. */
+.bft-overview-fill {
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+}
+
+/*
+ * An AI colleague's overview: its badge, then the Swarm's lists, scroll as
+ * one page, with room for the scrollbar beside the panels and for the last
+ * panel's edge. The lists keep their own height there.
+ */
+.bft-operator-scroll {
+  --bft-operator-gutter: 14px;
+
+  margin-right: calc(-1 * var(--bft-operator-gutter));
+}
+
+.bft-operator-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xl);
+  padding: 0 var(--bft-operator-gutter) var(--spacing-xs) 0;
+}
+
+.bft-operator-page > .bft-overview-grid {
+  flex: none;
+}
+
 .bft-onboarding .bft-panel-header .bft-btn {
   margin-left: auto;
 }

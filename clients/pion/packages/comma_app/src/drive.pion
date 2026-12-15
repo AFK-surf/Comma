@@ -341,7 +341,9 @@ pub fn view_switch(parent : view::View, is_list : () -> Bool, choose : (Bool) ->
       let btn = plain_button(g, fn() { label }, fn() { choose(list) }, fn(b : view::View) {
         let _ = b.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
         .ground(view::Live::By(fn() { if on() && !seg.is_ready() { comma_ui::colors().bg_secondary } else { 0L } }))
-        let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { c.text_quaternary } })
+        // (an unchosen one's glyph lit text-primary under the hand)
+        let hd = comma_ui::hand(b)
+        let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { hd.ink(c.text_quaternary, c.text_primary) } })
       })
       seg.register(key, btn)
     }
@@ -420,10 +422,13 @@ fn space_rail(parent : view::View, f : Frame, writable : () -> Bool, system : si
       .alpha(view::Live::By(fn() { 1.0 - e.shown(slot) }))
       .offset(view::Live::By(fn() { (-comma_tokens::space_md * e.shown(slot), 0.0) }))
       let _ = comma_ui::scroll_area_node(rail, fn(s : view::View) {
-        let _ = s.gap(view::Live::Is(comma_tokens::space_xxs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
+        // (`px-md py-lg`)
+        let _ = s.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg)))
         // (the spaces in the core's order (drive/index.ts `#value`): the device's or the workspace's own, then System Files
         // once read, then Task Files. Every space reads as a folder, the open one as the open folder.)
         s.switch_by(fn() { m.drive_spaces.get() }, fn(s : view::View, spaces : Array[comma_app_state::DriveSpace]) -> Unit {
+          // (DriveSpaceRail.tsx `flex flex-col gap-xxs`: the rows are this node's, so the gap between them is too)
+          let _ = s.gap(view::Live::Is(comma_tokens::space_xxs))
           let row_of = fn(sp : comma_app_state::DriveSpace) {
             let id = sp.id
             let open = fn() { m.drive.get().space == id && !system.get() }
@@ -1389,7 +1394,7 @@ fn pane_note(v : view::View, m : comma_app_state::AppModel, src : PaneSource, st
         let _ = col.box(fn(spin : view::View) -> Unit {
           let _ = spin.shrink(view::Live::Is(0.0))
           let ring = comma_ui::icon_node(spin, ic("LoadingCircleIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
-          let _ = ring.turn(view::Live::By(fn() { 2.0 * 3.141592653589793 * ring.cycle(comma_tokens::ms_task_status_spin) }))
+          ui::cycle_spin(ring, comma_tokens::ms_task_status_spin)
         })
         middle_words(col, fn() { msg("drive_loading") }, fn() { comma_ui::colors().text_quaternary })
       }
@@ -3253,7 +3258,7 @@ fn transfer_row(parent : view::View, m : comma_app_state::AppModel, t : comma_ap
       match t.stage {
         comma_app_state::TransferStage::Moving => {
           let ring = comma_ui::icon_node(g, ic("LoadingCircleIcon"), comma_ui::tw(7.0), fn() { comma_ui::colors().text_quaternary })
-          let _ = ring.turn(view::Live::By(fn() { 2.0 * 3.141592653589793 * ring.cycle(comma_tokens::ms_task_status_spin) }))
+          ui::cycle_spin(ring, comma_tokens::ms_task_status_spin)
         }
         _ => { let _ = comma_ui::icon_node(g, ic(if t.way == comma_app_state::TransferWay::Download { "DownloadIcon" } else { "FileIcon" }), comma_ui::tw(5.0), fn() { comma_ui::colors().text_quaternary }) }
       }

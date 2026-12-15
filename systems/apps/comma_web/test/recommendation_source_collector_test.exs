@@ -548,6 +548,238 @@ defmodule CommaWeb.RecommendationSourceCollectorTest do
     assert total_excerpt_bytes <= 196_608
   end
 
+  test "member_fact bounds expanded memberLane messages into remaining bytes without flipping primary truncation" do
+    now = ~U[2026-12-15 10:00:00Z]
+    pad = String.duplicate("a", 400)
+
+    primary =
+      for n <- 1..38 do
+        %{
+          "messageId" => "in-#{n}",
+          "threadId" => "t-in-#{n}",
+          "subject" => "Inbox #{n} #{pad}",
+          "sender" => "a@example.com",
+          "messageTimestamp" => "2026-12-15T09:00:00Z",
+          "webUrl" => "https://outlook.office.com/mail/in-#{n}"
+        }
+      end
+
+    junk = %{
+      "messageId" => "j-1",
+      "threadId" => "t-j-1",
+      "subject" => "Junk",
+      "sender" => "j@example.com",
+      "messageTimestamp" => "2026-12-15T09:00:00Z",
+      "webUrl" => "https://outlook.office.com/mail/j-1",
+      "memberRelation" => "in_your_junk_folder"
+    }
+
+    extra =
+      for n <- 1..15 do
+        %{
+          "messageId" => "ex-#{n}",
+          "threadId" => "t-ex-#{n}",
+          "subject" => "Folder #{n} #{pad}",
+          "sender" => "b@example.com",
+          "messageTimestamp" => "2026-12-15T09:30:00Z",
+          "webUrl" => "https://outlook.office.com/mail/ex-#{n}",
+          "memberRelation" =>
+            if(n == 1, do: "replied_in_your_thread", else: "in_your_mail_folder"),
+          "memberLane" => if(n == 1, do: "outlook_sent_replies", else: "outlook_folders")
+        }
+      end
+
+    data = %{
+      "messages" => primary ++ extra ++ [junk],
+      "items" => [],
+      "memberRelation" => "your_recent_inbox_and_upcoming_events",
+      source_lanes: ~w(outlook_sent_replies outlook_folders)
+    }
+
+    assert {:ok, fact, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               data,
+               %{"provider_user_id" => "u1"},
+               now
+             )
+
+    assert fact["bound"]["truncated"] == false
+    assert fact["bound"]["dropped"] == 0
+    assert fact["bound"]["extraKept"] >= 1
+    assert fact["bound"]["extraDropped"] >= 1
+    assert fact["lanes"] == ~w(outlook_sent_replies outlook_folders)
+
+    ids = Enum.map(fact["data"]["messages"], & &1["messageId"])
+    assert "in-38" in ids
+    assert "ex-1" in ids
+    assert List.last(ids) == "j-1"
+    refute Enum.any?(fact["data"]["messages"], &Map.has_key?(&1, "memberLane"))
+
+    # Paired ~9 -> ~10 boundary test: primary at exactly 20,000 bytes stays identical
+    # (bound, warnings, and same-thread junk survival) when an extra message does not fit.
+    make_msg = fn id, thread, subj, rel, extra? ->
+      base = %{
+        "messageId" => id,
+        "threadId" => thread,
+        "subject" => subj,
+        "sender" => "a@example.com",
+        "messageTimestamp" => "2026-12-15T09:00:00Z",
+        "webUrl" => "https://outlook.office.com/mail/#{id}"
+      }
+
+      base = if rel, do: Map.put(base, "memberRelation", rel), else: base
+      if extra?, do: Map.put(base, "memberLane", "outlook_folders"), else: base
+    end
+
+    inbox8 =
+      for n <- 1..8, do: make_msg.("p-#{n}", "tp-#{n}", String.duplicate("x", 2_000), nil, false)
+
+    junk9 = make_msg.("p-9", "tp-shared", "J", "in_your_junk_folder", false)
+
+    base_only = %{
+      "messages" => inbox8 ++ [junk9],
+      "items" => [],
+      "memberRelation" => "your_recent_inbox_and_upcoming_events"
+    }
+
+    assert {:ok, probe_fact, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               base_only,
+               %{},
+               now
+             )
+
+    gap = 20_000 - probe_fact["bound"]["originalBytes"]
+    assert gap > 0
+    junk9_exact = %{junk9 | "subject" => "J" <> String.duplicate("z", gap)}
+    exact_primary = %{base_only | "messages" => inbox8 ++ [junk9_exact]}
+
+    extra_overflow = make_msg.("ex-big", "tp-shared", "Newer", "in_your_mail_folder", true)
+    exact_with_extra = %{exact_primary | "messages" => inbox8 ++ [extra_overflow, junk9_exact]}
+
+    assert {:ok, f_without, w_without} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               exact_primary,
+               %{},
+               now
+             )
+
+    assert {:ok, f_with, w_with} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               exact_with_extra,
+               %{},
+               now
+             )
+
+    assert f_without["bound"]["originalBytes"] == 20_000
+    assert f_with["bound"]["originalBytes"] == 20_000
+    assert f_with["bound"]["truncated"] == false
+    assert f_with["bound"]["dropped"] == 0
+    assert f_with["bound"]["extraKept"] == 0
+    assert f_with["bound"]["extraDropped"] == 1
+    assert w_without == []
+    assert w_with == []
+
+    assert Enum.map(f_with["data"]["messages"], & &1["messageId"]) ==
+             Enum.map(f_without["data"]["messages"], & &1["messageId"])
+
+    # When extra fits, it supersedes strictly older same-thread inbox and same-thread junk post-pack.
+    small_inbox = make_msg.("in-old", "t-sup", "Old", nil, false)
+    small_junk = make_msg.("j-dup", "t-sup", "Junk", "in_your_junk_folder", false)
+
+    small_extra =
+      make_msg.("ex-new", "t-sup", "New", "in_your_mail_folder", true)
+      |> Map.put("messageTimestamp", "2026-12-15T10:00:00Z")
+
+    assert {:ok, f_fit, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               %{base_only | "messages" => [small_inbox, small_extra, small_junk]},
+               %{},
+               now
+             )
+
+    assert Enum.map(f_fit["data"]["messages"], & &1["messageId"]) == ["ex-new"]
+
+    # Exact byte fit check: 1 extra fits at <= 20,000 tokenized bytes, 1 byte over is dropped.
+    small_pad = make_msg.("p-1", "tp-1", String.duplicate("x", 100), nil, false)
+    ex_probe = make_msg.("ex-1", "te-1", "E", "in_your_mail_folder", true)
+
+    ex_probe_bytes =
+      byte_size(
+        Jason.encode!(
+          ex_probe
+          |> Map.delete("memberLane")
+          |> Map.drop(~w(id messageId threadId))
+          |> Map.put("webUrl", "~2")
+        )
+      )
+
+    assert {:ok, f_one, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               %{base_only | "messages" => [small_pad]},
+               %{},
+               now
+             )
+
+    exact_gap = 20_000 - f_one["bound"]["originalBytes"] - 1 - ex_probe_bytes
+    assert exact_gap > 0
+    ex_exact = %{ex_probe | "subject" => "E" <> String.duplicate("y", exact_gap)}
+    ex_over = %{ex_probe | "subject" => "E" <> String.duplicate("y", exact_gap + 1)}
+
+    assert {:ok, f_exact, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               %{base_only | "messages" => [small_pad, ex_exact]},
+               %{},
+               now
+             )
+
+    assert f_exact["bound"]["extraKept"] == 1
+    assert f_exact["bound"]["extraDropped"] == 0
+
+    retokenized =
+      f_exact["data"]
+      |> Map.update!("messages", fn msgs ->
+        msgs
+        |> Enum.with_index(1)
+        |> Enum.map(fn {m, i} ->
+          m |> Map.drop(~w(id messageId threadId)) |> Map.put("webUrl", "~#{i}")
+        end)
+      end)
+
+    assert byte_size(Jason.encode!(retokenized)) == 20_000
+
+    assert {:ok, f_over, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               %{base_only | "messages" => [small_pad, ex_over]},
+               %{},
+               now
+             )
+
+    assert f_over["bound"]["extraKept"] == 0
+    assert f_over["bound"]["extraDropped"] == 1
+
+    # Empty-subject extra (unselectable downstream) must NOT supersede an older Inbox item.
+    blank_extra = %{small_extra | "messageId" => "ex-blank", "subject" => "   "}
+
+    assert {:ok, f_blank, []} =
+             RecommendationSourceCollector.member_fact(
+               source("outlook", "ca-out"),
+               %{base_only | "messages" => [small_inbox, blank_extra]},
+               %{},
+               now
+             )
+
+    assert "in-old" in Enum.map(f_blank["data"]["messages"], & &1["messageId"])
+  end
+
   defp slack_match(id, text) do
     %{
       "text" => text,

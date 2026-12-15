@@ -43,11 +43,16 @@ public enum NotchActivityText {
             return "Checking open apps"
         case let .getAppState(app, _):
             return "Looking at \(target?.appName.flatMap(nonEmpty) ?? app)"
-        case let .click(_, elementIndex, _, _):
+        case let .click(_, elementIndex, _, _, _, _, _):
             if let name = elementName(target?.element(elementIndex)) {
                 return "Clicking \(name)\(suffix)"
             }
             return "Clicking\(suffix)"
+        case let .hover(_, elementIndex, _, _):
+            if let name = elementName(target?.element(elementIndex)) {
+                return "Hovering \(name)\(suffix)"
+            }
+            return "Hovering\(suffix)"
         case let .typeText(_, text, elementIndex):
             guard let element = target?.element(elementIndex) else {
                 return "Typing\(suffix)"
@@ -71,7 +76,11 @@ public enum NotchActivityText {
             return "Setting a value\(suffix)"
         case let .pressKey(_, key):
             return "Pressing \(key)\(suffix)"
-        case let .scroll(_, _, direction, _):
+        case let .pressGlobalKey(key):
+            return "Pressing \(key)"
+        case let .pointToAsk(op, _, _, _, _, _, _, _):
+            return "Point to Ask (\(op.rawValue))"
+        case let .scroll(_, _, _, _, direction, _):
             return "Scrolling \(direction)\(suffix)"
         case let .performSecondaryAction(_, elementIndex, action):
             let verb = displayName(forAction: action)

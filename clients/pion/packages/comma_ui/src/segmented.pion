@@ -1,8 +1,11 @@
 // Sliding active-state pill indicator for segmented controls and pill tab rows
 // (`clients/packages/ui/src/components/Button/SegmentedIndicator.tsx`, #7086 + #7356):
-// - Measures the active item relative to its track in untransformed track-local coordinates, accounting for cumulative
-//   ancestor/container scale (including small scales like `0.99` where `|rect - layout| <= 1`) and stripping the active
-//   button's own press scale.
+// - Measures the active item relative to its track in their layout terms as last placed
+//   (View::placed_window_base_now: grown or shrunk by nothing, a pure read: it never lays the tree out ahead of the
+//   frame, which would hand what other hooks read before the frame boxes measured but not placed), so a scale on what
+//   holds them (a dialog's 0.99 entrance) or on the item itself (a press) never moves or resizes the pill: what React
+//   works out from the DOM's transforms (#7356 `measureActiveItem`) is not there to undo. A sibling's reflow is
+//   followed on the frame after it, which it asks for.
 // - Snaps without motion on mount, resize, sibling label growth, and when reduced motion is enabled.
 // - Glides smoothly on selection changes over `--motion-duration-spatial-move` (`ms_spatial_move`, 200ms) with
 //   `--motion-easing-drawer` (`ease_drawer`), requesting 0 frames once settled at rest.
@@ -36,58 +39,16 @@ fn seg_same_rect(a : Option[SegmentedRect], b : SegmentedRect) -> Bool {
   }
 }
 
-fn seg_ancestor_scale_fits(rect_size : Double, layout_size : Double, scale : Double) -> Bool {
-  let tol = if scale > 1.0 { scale } else { 1.0 }
-  layout_size <= 0.0 || (rect_size - layout_size * scale).abs() <= tol
-}
-
-fn seg_resolve_container_scale(rect_size : Double, layout_size : Double, ancestor_scale : Double) -> Double {
-  let fallback = if layout_size > 0.0 && (rect_size - layout_size).abs() > 1.0 {
-    rect_size / layout_size
-  } else {
-    1.0
-  }
-  if ancestor_scale > 0.0 && (ancestor_scale - 1.0).abs() > 0.0001 && seg_ancestor_scale_fits(rect_size, layout_size, ancestor_scale) {
-    ancestor_scale
-  } else {
-    fallback
-  }
-}
-
 ///|
-/// Compute the untransformed track-local bounds of `item_rect` inside `track_rect` (`SegmentedIndicator.tsx`
-/// `measureActiveItem`, #7086 + #7356):
-/// - Prefers explicit `ancestor_scale` when it differs from `1.0` and fits `track_layout` (handles small dialog
-///   entrance scales like `0.99` where `|rect - layout| <= 1`), falling back to `rect / layout` ratio otherwise while
-///   ignoring sub-pixel layout rounding (`<= 1px`).
-/// - Strips `item_scale` (e.g. button press scale around center) so the pill settles on the resting layout bounds.
-pub fn measure_segmented_rect(
-  track_rect : (Double, Double, Double, Double),
-  item_rect : (Double, Double, Double, Double),
-  ancestor_scale~ : (Double, Double) = (1.0, 1.0),
-  item_scale~ : (Double, Double) = (1.0, 1.0),
-  track_layout~ : Option[(Double, Double)] = None,
-) -> Option[SegmentedRect] {
-  let (tx, ty, tw, th) = track_rect
-  let (ix, iy, iw, ih) = item_rect
+/// Where `item` is in `track`, and how big, as they were last placed (View::placed_window_base_now: no scale on them or
+/// what holds them counted); None until both are placed.
+fn seg_laid_rect(track : view::View, item : view::View) -> Option[SegmentedRect] {
+  let (tx, ty, tw, th) = track.placed_window_base_now()
+  let (ix, iy, iw, ih) = item.placed_window_base_now()
   if tw <= 0.0 || th <= 0.0 || iw <= 0.0 || ih <= 0.0 {
     return None
   }
-  let (lw, lh) = match track_layout {
-    Some(sz) => sz
-    None => (0.0, 0.0)
-  }
-  let sx = seg_resolve_container_scale(tw, lw, ancestor_scale.0)
-  let sy = seg_resolve_container_scale(th, lh, ancestor_scale.1)
-  let isx = if item_scale.0 > 0.0 { item_scale.0 } else { 1.0 }
-  let isy = if item_scale.1 > 0.0 { item_scale.1 } else { 1.0 }
-  let w = iw / sx / isx
-  let h = ih / sy / isy
-  let origin_x = w * 0.5
-  let origin_y = h * 0.5
-  let x = (ix - tx) / sx - origin_x * (1.0 - isx)
-  let y = (iy - ty) / sy - origin_y * (1.0 - isy)
-  Some(SegmentedRect::{ x, y, w, h })
+  Some(SegmentedRect::{ x: ix - tx, y: iy - ty, w: iw, h: ih })
 }
 
 ///|
@@ -101,9 +62,24 @@ pub struct SegmentedTrack {
 }
 
 ///|
-/// Register a segment button `v` under `key`.
+/// Register a segment button `v` under `key`: one button a key, a key's again (its row made anew) in its place, and
+/// buttons gone since let go, so a row coming and going leaves nothing behind.
 pub fn SegmentedTrack::register(self : SegmentedTrack, key : String, v : view::View) -> Unit {
-  self.items.push((key, v))
+  let kept : Array[(String, view::View)] = []
+  for e in self.items {
+    if e.0 != key && e.1.alive() {
+      kept.push(e)
+    }
+  }
+  kept.push((key, v))
+  self.items.clear()
+  self.items.extend(kept)
+}
+
+///|
+/// How many buttons it tracks (for tests: rows that came and went leave none).
+pub fn SegmentedTrack::tracked(self : SegmentedTrack) -> Int {
+  self.items.length()
 }
 
 ///|
@@ -128,7 +104,6 @@ pub fn segmented_indicator_node(
   ground : () -> Int64,
   edge? : () -> (Double, Int64),
   shadow? : () -> Array[comma_tokens::ShadowLayer],
-  ancestor_scale~ : () -> (Double, Double) = fn() { (1.0, 1.0) },
 ) -> SegmentedTrack {
   let items : Array[(String, view::View)] = []
   let ready : signals::Signal[Bool] = signals::signal(false)
@@ -175,17 +150,9 @@ pub fn segmented_indicator_node(
         }
       }
       Some(item) => {
-        let tr = track.rect()
-        let ir = item.rect()
-        if tr.2 <= 0.0 || tr.3 <= 0.0 || ir.2 <= 0.0 || ir.3 <= 0.0 {
-          // Layout not committed yet: measure on the next frame.
-          hostapi::request_frame()
-          return
-        }
-        let scale = signals::untracked(ancestor_scale)
-        let layout_sz = track.laid_size_told()
-        match measure_segmented_rect(tr, ir, ancestor_scale=scale, track_layout=layout_sz) {
-          None => ()
+        match seg_laid_rect(track, item) {
+          // (not laid out yet: measured on the next frame)
+          None => hostapi::request_frame()
           Some(rect) => {
             let key_changed = has_measured.v && last_key.v != key
             if !key_changed && has_measured.v && seg_same_rect(last_rect.v, rect) {
@@ -199,12 +166,12 @@ pub fn segmented_indicator_node(
               way_w.go(ind, rect.w, spec)
               way_h.go(ind, rect.h, spec)
             } else {
-              // Snap immediately (1ms tween or instant set): zero motion on mount/resize/reflow/reduced-motion.
-              let snap = motion::tween_to(duration=0.001, ease=curve(comma_tokens::ease_drawer))
-              way_x.go(ind, rect.x, snap)
-              way_y.go(ind, rect.y, snap)
-              way_w.go(ind, rect.w, snap)
-              way_h.go(ind, rect.h, snap)
+              // (there at once: mount, resize, reflow, reduced motion; the frame that draws it there asked for)
+              way_x.put(rect.x)
+              way_y.put(rect.y)
+              way_w.put(rect.w)
+              way_h.put(rect.h)
+              hostapi::request_frame()
             }
             last_key.v = key
             last_rect.v = Some(rect)
@@ -238,7 +205,6 @@ pub fn segmented_button_group_node(
   labels : Array[String],
   chosen : signals::Signal[Int],
   label~ : String = "",
-  ancestor_scale~ : () -> (Double, Double) = fn() { (1.0, 1.0) },
   dark? : Bool,
 ) -> SegmentedTrack {
   // (`dark`: drawn in the dark theme's colours whatever the window is, as on a media preview's dark ground)
@@ -262,7 +228,6 @@ pub fn segmented_button_group_node(
         fn() { comma_tokens::radius_md },
         fn() { let c = cs(); if dk() { c.bg_quaternary } else { c.bg_primary } },
         shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
-        ancestor_scale~,
       )
       track_ref.v = Some(seg)
       let mut i = 0

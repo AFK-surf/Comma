@@ -17,8 +17,9 @@ struct NtHold {
 }
 
 // Signed in on macOS over the demo; while `hold.on` the core's commands go without the scripted API answering them
-// (the test answers); what the host is asked to do (the file picker) kept in `shell`.
-fn nt_run(hold : NtHold, shell : Array[comma_app_state::Effect]) -> Run {
+// (the test answers); what the host is asked to do (the file picker) kept in `shell`; without `mesh`, signed in on a
+// host that reaches no station (the test turns it on).
+fn nt_run(hold : NtHold, shell : Array[comma_app_state::Effect], mesh~ : Bool = true) -> Run {
   let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
   let cmds : Array[String] = []
   let opened : Array[String] = []
@@ -41,6 +42,9 @@ fn nt_run(hold : NtHold, shell : Array[comma_app_state::Effect]) -> Run {
   b.on_shell(fn(e : comma_app_state::Effect) { shell.push(e) })
   app.on_step(fn() { b.sync() })
   app.start()
+  if !mesh {
+    app.host.core.set_station_mesh(false)
+  }
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))

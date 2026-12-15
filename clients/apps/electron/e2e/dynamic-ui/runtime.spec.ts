@@ -60,14 +60,32 @@ let server: ElectronTestServer;
 let built: string;
 test.beforeAll(async () => {
   built = await sharedBuildDir("dynamic-ui-runtime", async (output) => {
-    await build({
-      entryPoints: [resolve("packages/chat-contract/src/dynamic-ui/runtime.ts")],
-      outfile: join(output, "runtime.cjs"),
-      bundle: true,
-      minify: true,
-      platform: "node",
-      format: "cjs",
-    });
+    await Promise.all([
+      build({
+        entryPoints: [resolve("packages/chat-contract/src/dynamic-ui/runtime.ts")],
+        outfile: join(output, "runtime.cjs"),
+        bundle: true,
+        minify: true,
+        platform: "node",
+        format: "cjs",
+      }),
+      build({
+        entryPoints: [resolve("apps/electron/src/main/security.ts")],
+        outfile: join(output, "security.cjs"),
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        external: ["electron"],
+      }),
+      build({
+        entryPoints: [resolve("apps/electron/src/preload/index.ts")],
+        outfile: join(output, "preload.cjs"),
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        external: ["electron"],
+      }),
+    ]);
     const productionRuntime = createRequire(resolve("package.json"))(
       join(output, "runtime.cjs")
     ) as { dynamicUiDocument: typeof dynamicUiDocument };
@@ -75,22 +93,6 @@ test.beforeAll(async () => {
       join(output, "runtime.html"),
       productionRuntime.dynamicUiDocument()
     );
-    await build({
-      entryPoints: [resolve("apps/electron/src/main/security.ts")],
-      outfile: join(output, "security.cjs"),
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      external: ["electron"],
-    });
-    await build({
-      entryPoints: [resolve("apps/electron/src/preload/index.ts")],
-      outfile: join(output, "preload.cjs"),
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      external: ["electron"],
-    });
     await writeFile(
       join(output, "main.cjs"),
       `

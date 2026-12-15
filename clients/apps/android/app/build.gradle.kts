@@ -6,6 +6,8 @@ import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.provider.MapProperty
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
@@ -40,13 +42,97 @@ abstract class GenerateFixtureImagesTask : DefaultTask() {
     }
 }
 
+// AGP's BuildConfig also holds the version name and code, which change with each staging
+// and Play build: every class compiled against it would then be rebuilt and re-shrunk.
+// This BuildConfig holds only the fixed build facts; the app reads its version from PackageManager.
+@CacheableTask
+abstract class GenerateBuildConfigTask : DefaultTask() {
+    @get:Input
+    abstract val booleans: MapProperty<String, Boolean>
+
+    @get:Input
+    abstract val strings: MapProperty<String, String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    private fun String.javaLiteral(): String = buildString {
+        append('"')
+        for (char in this@javaLiteral) when {
+            char == '\\' -> append("\\\\")
+            char == '"' -> append("\\\"")
+            // A \u escape of a line break would end the literal: control characters use octal.
+            char < ' ' -> append("\\%03o".format(char.code))
+            char > '~' -> append("\\u%04x".format(char.code))
+            else -> append(char)
+        }
+        append('"')
+    }
+
+    @TaskAction
+    fun generate() {
+        val directory = outputDir.dir("surf/comma/android").get().asFile
+        outputDir.get().asFile.deleteRecursively()
+        directory.mkdirs()
+        val fields = booleans.get().toSortedMap().map { (name, value) ->
+            // As AGP: a debuggable build's DEBUG is not a compile-time constant.
+            val literal = if (name == "DEBUG" && value) "Boolean.parseBoolean(\"true\")" else value.toString()
+            "  public static final boolean $name = $literal;"
+        } + strings.get().toSortedMap().map { (name, value) ->
+            "  public static final String $name = ${value.javaLiteral()};"
+        }
+        File(directory, "BuildConfig.java").writeText(
+            "package surf.comma.android;\n\npublic final class BuildConfig {\n" +
+                fields.joinToString("\n", postfix = "\n") + "}\n",
+        )
+    }
+}
+
+/**
+ * Runs the client core's bundle script: its Hermes bytecode (`core.hbc`) is an asset of every variant. The Mini App
+ * and Dynamic UI WebView host pages' scripts (`mini-app-host.js`, `dynamic-ui-host.js`) are built from the same
+ * sources beside it. `pnpm install` must have run at the repository root.
+ */
+@CacheableTask
+abstract class BundleCore @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: ConfigurableFileCollection
+
+    @get:Internal
+    abstract val packageDir: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val assets: DirectoryProperty
+
+    @get:Internal
+    abstract val scratch: DirectoryProperty
+
+    @TaskAction
+    fun bundle() {
+        exec.exec {
+            workingDir = packageDir.get().asFile
+            commandLine(
+                "node", "scripts/mobile-bundle.ts",
+                scratch.get().file("core.js").asFile.path,
+                assets.get().file("core.hbc").asFile.path,
+            )
+        }
+        exec.exec {
+            workingDir = packageDir.get().asFile
+            commandLine("node", "scripts/mini-app-android-bundle.mjs", assets.get().file("mini-app-host.js").asFile.path)
+        }
+        exec.exec {
+            workingDir = packageDir.get().asFile
+            commandLine("node", "scripts/dynamic-ui-android-bundle.mjs", assets.get().file("dynamic-ui-host.js").asFile.path)
+        }
+    }
+}
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.aboutlibraries)
 }
-
-fun String.asBuildConfigString(): String =
-    "\"${replace("\\", "\\\\").replace("\"", "\\\"")}\""
 
 val localProperties = providers.fileContents(rootProject.layout.projectDirectory.file("local.properties"))
     .asText.map { Properties().apply { load(it.reader()) } }.orElse(Properties())
@@ -159,8 +245,6 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The client core is built for arm64 alone; another ABI's libraries could not run without it.
         ndk { abiFilters += "arm64-v8a" }
-        // Sync traffic counters in logcat (no ids, text or credentials); on in debug and internal only.
-        buildConfigField("boolean", "SYNC_DIAGNOSTICS", "false")
     }
     flavorDimensions += "environment"
     productFlavors {
@@ -171,8 +255,6 @@ android {
             // A development backend has no web origin: its builds claim no shared app links.
             manifestPlaceholders["miniAppLinkHost"] = "app-dev.comma.invalid"
             manifestPlaceholders["appUrlScheme"] = "comma-dev"
-            buildConfigField("String", "APP_URL_SCHEME", "\"comma-dev\"")
-            buildConfigField("String", "BACKEND_BASE_URL", devBaseUrl.get().asBuildConfigString())
         }
         create("staging") {
             dimension = "environment"
@@ -180,16 +262,12 @@ android {
             resValue("string", "app_name", "Comma Staging")
             manifestPlaceholders["miniAppLinkHost"] = "app-staging.comma.surf"
             manifestPlaceholders["appUrlScheme"] = "comma-staging"
-            buildConfigField("String", "APP_URL_SCHEME", "\"comma-staging\"")
-            buildConfigField("String", "BACKEND_BASE_URL", "\"https://salix-staging.cue.surf\"")
         }
         create("prod") {
             dimension = "environment"
             resValue("string", "app_name", "Comma")
             manifestPlaceholders["miniAppLinkHost"] = "app.comma.surf"
             manifestPlaceholders["appUrlScheme"] = "comma"
-            buildConfigField("String", "APP_URL_SCHEME", "\"comma\"")
-            buildConfigField("String", "BACKEND_BASE_URL", "\"https://salix.comma.surf\"")
         }
     }
     signingConfigs {
@@ -201,9 +279,6 @@ android {
         }
     }
     buildTypes {
-        debug {
-            buildConfigField("boolean", "SYNC_DIAGNOSTICS", "true")
-        }
         // AGP 9.3 enables code shrinking, obfuscation and resource shrinking together.
         release { optimization { enable = true } }
         create("internal") {
@@ -211,7 +286,6 @@ android {
             isDebuggable = false
             signingConfig = signingConfigs.getByName("internal")
             matchingFallbacks += "release"
-            buildConfigField("boolean", "SYNC_DIAGNOSTICS", "true")
         }
         create("benchmark") {
             initWith(getByName("release"))
@@ -230,7 +304,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    buildFeatures { buildConfig = true; resValues = true }
+    buildFeatures { buildConfig = false; resValues = true }
     // The client core's module and the libraries it links (Hermes, fbjni) each bring the same shared libraries.
     packaging {
         jniLibs {
@@ -270,12 +344,65 @@ androidComponents.onVariants { variant ->
         variant.sources.res?.addGeneratedSourceDirectory(taskProvider, GenerateFixtureImagesTask::outputDir)
     }
 }
+// The client core's assets belong to the app, not to the :core library. Lint reads each library's AAR whole,
+// assets included, so core assets in :core would invalidate the app's cached lint on every core-only change.
+// `-Pcomma.clientCore=false` builds without them (and so without Node): the unit tests run a test core and never
+// load it, and CI's unit tests and lint run so.
+val withClientCore = providers.gradleProperty("comma.clientCore").orNull != "false"
+val clientPackages = rootProject.layout.projectDirectory.dir("../../../clients/packages")
+val bundleCore = tasks.register<BundleCore>("bundleCore") {
+    description = "Compiles the client core to Hermes bytecode."
+    sources.from(fileTree(clientPackages) {
+        include("core/src/**", "core/scripts/**", "core/package.json")
+        include("core-kernel/src/**", "chat-contract/src/**", "session-contract/src/**")
+        include("recommendation-contract/src/**", "mesh/src/**", "i18n/src/**")
+        include("miniapp-sdk/src/**")
+        exclude("**/*.test.ts", "**/test/**", "**/testing/**")
+    })
+    sources.from(fileTree(rootProject.layout.projectDirectory.dir("../../../clients/shared/i18n/messages")))
+    sources.from(rootProject.layout.projectDirectory.file("../../../pnpm-lock.yaml"))
+    sources.from(rootProject.layout.projectDirectory.file("gradle/libs.versions.toml"))
+    packageDir.set(clientPackages.dir("core"))
+    scratch.set(layout.buildDirectory.dir("intermediates/core-script"))
+}
+androidComponents.onVariants { variant ->
+    if (withClientCore) variant.sources.assets?.addGeneratedSourceDirectory(bundleCore, BundleCore::assets)
+}
+// Each environment's URL scheme (as its appUrlScheme placeholder) and backend.
+val flavorEndpoints = mapOf(
+    "dev" to ("comma-dev" to devBaseUrl),
+    "staging" to ("comma-staging" to providers.provider { "https://salix-staging.cue.surf" }),
+    "prod" to ("comma" to providers.provider { "https://salix.comma.surf" }),
+)
+// Sync traffic counters in logcat (no ids, text or credentials); on in debug and internal only.
+val syncDiagnosticsBuildTypes = setOf("debug", "internal")
+androidComponents.onVariants { variant ->
+    val flavor = variant.flavorName.orEmpty()
+    val buildType = variant.buildType.orEmpty()
+    val debuggable = android.buildTypes.getByName(buildType).isDebuggable
+    val (urlScheme, backendBaseUrl) = flavorEndpoints.getValue(flavor)
+    val taskName = "generate${variant.name.replaceFirstChar { it.uppercase() }}FixedBuildConfig"
+    val taskProvider = tasks.register<GenerateBuildConfigTask>(taskName) {
+        booleans.put("DEBUG", debuggable)
+        booleans.put("SYNC_DIAGNOSTICS", buildType in syncDiagnosticsBuildTypes)
+        strings.put("APPLICATION_ID", variant.applicationId)
+        strings.put("BUILD_TYPE", buildType)
+        strings.put("FLAVOR", flavor)
+        strings.put("APP_URL_SCHEME", urlScheme)
+        strings.put("BACKEND_BASE_URL", backendBaseUrl)
+    }
+    variant.sources.java?.addGeneratedSourceDirectory(taskProvider, GenerateBuildConfigTask::outputDir)
+}
 androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
     if (variant.productFlavors.any { it.second == "prod" } && playBuildCode.isPresent) {
         variant.outputs.forEach { it.versionCode.set(playBuildCode) }
     }
 }
+// CI passes `-Pcomma.fixedInternalVersion=true` to run lintVitalStagingInternal with the repository
+// version, so its outputs stay cacheable; the APK build then skips that lint.
+val fixedInternalVersion = providers.gradleProperty("comma.fixedInternalVersion").orNull == "true"
 androidComponents.onVariants(androidComponents.selector().withBuildType("internal")) {
+    if (fixedInternalVersion) return@onVariants
     it.outputs.forEach { output ->
         output.versionName.set(internalVersionName)
         if (stagingBuildCode.isPresent) output.versionCode.set(stagingBuildCode)

@@ -114,6 +114,125 @@ test "desktop shell: system events route and Drive saves go through the native h
 // Old: a link of the app's opened its place but left the window where it was: minimized, put away to the tray or
 // behind another app, nothing came up. New: every link the app takes brings the main window out and to the front
 // first (the Electron app's `openMainApp`); one not the app's moves nothing.
+
+test "desktop shell: the onboarding takes Open Comma's shortcut off the system, and it is held again as the onboarding goes" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  // (what the system holds for Comma, as the host is asked)
+  let held : signals::Ref[String] = signals::ref_new("")
+  let asked : Array[String] = []
+  let prior_set : signals::Ref[(String, String) -> Bool] = signals::ref_new(fn(_id : String, _keys : String) { false })
+  let prior_clear : signals::Ref[(String) -> Unit] = signals::ref_new(fn(_id : String) { () })
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let native = hostapi::host()
+    prior_set.v = native.hotkey_set
+    prior_clear.v = native.hotkey_clear
+    native.hotkey_set = fn(id : String, keys : String) {
+      if id == "open-comma" {
+        held.v = keys
+        asked.push("set " + keys)
+      }
+      true
+    }
+    native.hotkey_clear = fn(id : String) {
+      if id == "open-comma" {
+        held.v = ""
+        asked.push("clear")
+      }
+    }
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    shell.follow(root)
+  })
+  tester.frame(ms=16.0)
+  let before = held.v
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  tester.frame(ms=16.0)
+  tester.frame(ms=16.0)
+  let during = held.v
+  let status_during = signals::untracked(fn() { bridge.model.pref("openCommaShortcutStatus", "") })
+  let kept_during = signals::untracked(fn() { bridge.model.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) })
+  let asked_during = asked.length()
+  // (held off through every step, the shortcut's own included)
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+  tester.frame(ms=16.0)
+  let steady = asked.length() == asked_during && held.v == ""
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  tester.frame(ms=16.0)
+  tester.frame(ms=16.0)
+  let after = held.v
+  let status_after = signals::untracked(fn() { bridge.model.pref("openCommaShortcutStatus", "") })
+
+  let native = hostapi::host()
+  native.hotkey_set = prior_set.v
+  native.hotkey_clear = prior_clear.v
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  tester.dispose()
+
+  debug_assert(before == "Alt+,", "the shell holds its default shortcut before the onboarding: " + before)
+  debug_assert(during == "", "the onboarding open, the system holds no Open Comma shortcut: its keys reach the onboarding's window, held " + during)
+  debug_assert(kept_during == "Alt+," && status_during == "", "the shortcut this device keeps stays, nothing said refused: " + kept_during + " / " + status_during)
+  debug_assert(steady, "held off through the onboarding's steps, asked once")
+  debug_assert(after == "Alt+," && status_after == "", "the onboarding gone, the shortcut is held again: " + after + " / " + status_after)
+}
+
+test "desktop shell: a shortcut the system refused, cleared during the onboarding, is said refused no more once the onboarding goes" {
+  let channel = comma_protocol::CommaChannel::Staging
+  let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_url : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let prior_set : signals::Ref[(String, String) -> Bool] = signals::ref_new(fn(_id : String, _keys : String) { false })
+  let tester = ui::Tester::tree(fn(root : view::View) {
+    let native = hostapi::host()
+    prior_set.v = native.hotkey_set
+    // (another app has the chord: the system gives Open Comma's to no one)
+    native.hotkey_set = fn(id : String, keys : String) { if id == "open-comma" { false } else { (prior_set.v)(id, keys) } }
+    let mini = comma_host::install_mini_app_host(bridge, windows=false)
+    let shell = install_shell(bridge, channel, "", updates, mini)
+    shell.follow(root)
+  })
+  tester.frame(ms=16.0)
+  let status = fn() { signals::untracked(fn() { bridge.model.pref("openCommaShortcutStatus", "") }) }
+  let before = status()
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  tester.frame(ms=16.0)
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+  tester.frame(ms=16.0)
+  let during = status()
+  bridge.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app_state::open_comma_pref, ""))))
+  tester.frame(ms=16.0)
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  tester.frame(ms=16.0)
+  tester.frame(ms=16.0)
+  let after = status()
+
+  hostapi::host().hotkey_set = prior_set.v
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  updates.close()
+  tester.dispose()
+
+  debug_assert(before == "unavailable", "the system refused the shortcut before the onboarding: " + before)
+  debug_assert(during == "unavailable", "what the system said stands while the onboarding is open: " + during)
+  debug_assert(after == "", "none kept once the onboarding goes: nothing is said refused, got " + after)
+}
+
 test "desktop shell: a link of the app's brings the main window out and to the front, another moves nothing" {
   let channel = comma_protocol::CommaChannel::Staging
   let app = comma_bridge::DemoApp::new(host_info(channel, 7L), fn(_settings) { () })

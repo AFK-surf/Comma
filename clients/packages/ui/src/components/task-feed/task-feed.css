@@ -45,10 +45,6 @@
       transform 180ms var(--motion-easing-smooth-out);
   }
 
-  .comma-task-feed-icon-action:active {
-    transform: scale(var(--motion-scale-tactile-pressed));
-  }
-
   /* One row's height moves; containment keeps that layout out of the composer. */
   .comma-task-feed-reply {
     display: grid;

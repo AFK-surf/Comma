@@ -1,11 +1,17 @@
 // The desktop's carrying of a phone passkey request (passkey_host.pion): a tunnel generation per lookup and tunnel,
-// late words of an earlier one dropped; the system proxy as Chromium writes it; the proxies a tunnel goes through.
+// late words of an earlier one dropped; the system proxy as Chromium writes it; the proxies a tunnel goes through; the
+// Bluetooth scan started and stopped with the requests that show a QR code, what it heard handed over a frame's worth
+// at a time. The page's side: its guard's words heard only from the main frame under the web view's own origin, each
+// document's requests ended as the next begins, an outcome handed back only to the document that asked; through
+// Invar's browser view (its preload and `said`) end to end.
 
 import "comma_app"
 import "comma_host"
 import "comma_net"
 import "crypto"
+import "signals"
 import "ui"
+import "view"
 
 fn pk_fill(b : Int, n : Int) -> Bytes {
   let out = Bytes::new(n)
@@ -50,19 +56,19 @@ let pk_origin : String = "https://login.example.com"
 // (a request of tab 1 taken to its tunnel's opening, directly; the commands sent)
 fn pk_to_open(book : comma_host::BrowserPasskeys, gens : PasskeyGens, sent : Array[PasskeyTunnelCmd], id : Int) -> Int {
   book.ask(1, "d", id, pk_origin, pk_origin, pk_signing, false, true)
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   let uri = match book.prompt(1) {
     Some(p) => p.qr
     None => abort("no QR code")
   }
   book.advert(pk_advert(uri))
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   let look = match sent[sent.length() - 1] {
     PasskeyTunnelCmd::LookUp(1, g, _) => g
     _ => abort("no lookup")
   }
   passkey_deliver(book, gens, PasskeyTunnelEv::LookedUp(1, look, "DIRECT"))
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   match sent[sent.length() - 1] {
     PasskeyTunnelCmd::Open(1, g, _, _, "") => g
     _ => abort("not opened directly")
@@ -80,7 +86,7 @@ test "passkey tunnels: a request cancelled and another started at once in the ta
   let a = pk_to_open(book, gens, sent, 1)
   // (A cancelled: its tunnel closed under its own generation)
   book.dismiss(1)
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   match sent[sent.length() - 1] {
     PasskeyTunnelCmd::Close(1, g) => debug_assert(g == a, "A's tunnel closed")
     _ => abort("no close")
@@ -93,7 +99,7 @@ test "passkey tunnels: a request cancelled and another started at once in the ta
   passkey_deliver(book, gens, PasskeyTunnelEv::OpenFailed(1, a, "late"))
   passkey_deliver(book, gens, PasskeyTunnelEv::Closed(1, a))
   passkey_deliver(book, gens, PasskeyTunnelEv::Broke(1, a, "late"))
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   debug_assert(book.take_settled().length() == 0, "B runs on")
   match book.prompt(1) {
     Some(p) => debug_assert(p.phase == comma_app::BrowserPasskeyPhase::Connecting, "B still connecting")
@@ -103,25 +109,25 @@ test "passkey tunnels: a request cancelled and another started at once in the ta
   passkey_deliver(book, gens, PasskeyTunnelEv::OpenFailed(1, b, "The tunnel answered HTTP 404."))
   let s = book.take_settled()
   debug_assert(s.length() == 1 && s[0].id == 2 && s[0].outcome == comma_host::PasskeyOutcome::Error("NotAllowedError", "The tunnel answered HTTP 404."), "B failed with its own tunnel")
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   // (no Bluetooth LE scan here: said so while the code shows)
   book.dismiss(1)
   book.ask(1, "d", 3, pk_origin, pk_origin, pk_signing, false, true)
-  passkey_carry(book, gens, fn(c : PasskeyTunnelCmd) { sent.push(c) })
+  passkey_carry(book, gens, cable_scan_none(), fn(c : PasskeyTunnelCmd) { sent.push(c) })
   match book.prompt(1) {
     Some(p) => debug_assert(p.bluetooth == comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported, "Bluetooth said unsupported")
     None => abort("no dialog")
   }
 }
 
-test "passkey tunnels: the system's proxy comes as PROXY host:port or DIRECT; an https: proxy URL given to a tunnel goes directly, as before a 200" {
+test "passkey tunnels: the system's proxy comes as PROXY host:port or DIRECT; a tunnel goes through an HTTP or HTTPS proxy, another directly" {
   let p = fn(host : String) { Some(comma_net::ProxyServer::{ host, port: 8080, authorization: None }) }
   debug_assert(passkey_proxy_word(p("10.0.0.1")) == "PROXY 10.0.0.1:8080", "IPv4")
   debug_assert(passkey_proxy_word(p("::1")) == "PROXY [::1]:8080" && passkey_proxy_word(p("[::1]")) == "PROXY [::1]:8080", "IPv6 in brackets, once")
   debug_assert(passkey_proxy_word(None) == "DIRECT", "none")
   debug_assert(comma_host::tunnel_proxy(passkey_proxy_word(p("::1"))) == Some("http://[::1]:8080"), "read back by the route")
   // (the system's settings, through the word, to the route's proxy; a host it bypasses: directly)
-  let settings = comma_net::ProxySettings::{ https: p("proxy.example"), http: None, bypass: ["cable.ua5v.com"] }
+  let settings = comma_net::ProxySettings::{ https: p("proxy.example"), http: None, secure: None, bypass: ["cable.ua5v.com"] }
   let route = fn(url : String) -> Option[String] {
     match comma_net::parse_origin(url) {
       Ok(o) => comma_host::tunnel_proxy(passkey_proxy_word(settings.for_origin(o)))
@@ -131,7 +137,8 @@ test "passkey tunnels: the system's proxy comes as PROXY host:port or DIRECT; an
   debug_assert(route("https://cable.auth.com") == Some("http://proxy.example:8080"), "through the system's HTTPS proxy, by CONNECT")
   debug_assert(route("https://cable.ua5v.com") is None && passkey_proxy_word(comma_net::ProxySettings::direct().for_origin(comma_net::Origin::{ scheme: "https", host: "cable.auth.com", port: 443 })) == "DIRECT", "bypassed or none: DIRECT, directly")
   debug_assert(passkey_proxy_of("http://10.0.0.1:8080") is Ok(_), "an HTTP proxy")
-  debug_assert(passkey_proxy_of("https://proxy.example") is Err((0, _)), "an HTTPS proxy: as one that failed before its 200")
+  debug_assert(passkey_proxy_of("https://proxy.example") is Ok(_), "an HTTPS proxy: TLS inside TLS")
+  debug_assert(passkey_proxy_of("socks5://proxy.example:1080") is Err((0, _)), "another: as one that failed before its 200")
   // (the head's end found byte by byte, a binary frame after it)
   let raw = Bytes::new(0).concat("HTTP/1.1 101 Switching Protocols\r\n\r\n".to_bytes()).concat(comma_host::cable_bytes([0x82, 0x02, 0xFF, 0xC3]))
   debug_assert(passkey_head_end(raw) == 32 && passkey_head_end(comma_host::cable_bytes([0xFF, 13, 10, 13])) == -1, "the head's end")
@@ -152,4 +159,366 @@ test "passkey tunnels: the thread ends once its worker is closed, a tunnel under
     worker.close()
   })
   debug_assert(done.load() == 1, "the tunnels' thread ended (the app's quit waits on it)")
+}
+
+// (a scanner played by the test: its starts and stops counted, what it heard queued as the native one keeps it, the
+// oldest advert let go past `cap`, one state (the latest); a start or a stop lets go of what was not drained)
+struct PkRadio {
+  mut starts : Int
+  mut stops : Int
+  mut on : Bool
+  adverts : Array[Bytes]
+  mut state : Option[comma_app::BrowserPasskeyBluetooth]
+  cap : Int
+}
+
+fn PkRadio::new(cap : Int) -> PkRadio {
+  PkRadio::{ starts: 0, stops: 0, on: false, adverts: [], state: None, cap }
+}
+
+fn PkRadio::hear(self : PkRadio, b : Bytes) -> Unit {
+  if !self.on {
+    return
+  }
+  if self.adverts.length() == self.cap {
+    let _ = self.adverts.remove(0)
+  }
+  self.adverts.push(b)
+}
+
+fn PkRadio::say(self : PkRadio, s : comma_app::BrowserPasskeyBluetooth) -> Unit {
+  if self.on {
+    self.state = Some(s)
+  }
+}
+
+fn PkRadio::port(self : PkRadio) -> CableScanPort {
+  CableScanPort::{
+    here: true,
+    start: fn() {
+      self.starts = self.starts + 1
+      self.on = true
+      self.adverts.clear()
+      self.state = None
+    },
+    stop: fn() {
+      self.stops = self.stops + 1
+      self.on = false
+      self.adverts.clear()
+      self.state = None
+    },
+    poll: fn() {
+      match self.state {
+        Some(s) => {
+          self.state = None
+          Some(CableScanEv::State(s))
+        }
+        None => if self.adverts.length() > 0 { Some(CableScanEv::Advert(self.adverts.remove(0))) } else { None }
+      }
+    },
+  }
+}
+
+fn pk_bt(book : comma_host::BrowserPasskeys, tab : Int) -> comma_app::BrowserPasskeyBluetooth {
+  match book.prompt(tab) {
+    Some(p) => p.bluetooth
+    None => abort("no dialog")
+  }
+}
+
+test "passkey scan: started with the QR code, Bluetooth's state shown as it changes, stopped once the phone's advert is heard" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let gens = PasskeyGens::new()
+  let radio = PkRadio::new(64)
+  let scan = radio.port()
+  let sent : Array[PasskeyTunnelCmd] = []
+  let carry = fn() { passkey_carry(book, gens, scan, fn(c : PasskeyTunnelCmd) { sent.push(c) }) }
+  book.ask(1, "d", 1, pk_origin, pk_origin, pk_signing, false, true)
+  carry()
+  debug_assert(radio.starts == 1 && radio.on, "the scan started with the QR code")
+  debug_assert(pk_bt(book, 1) == comma_app::BrowserPasskeyBluetooth::BluetoothPending, "pending until the radio says")
+  for s in [comma_app::BrowserPasskeyBluetooth::BluetoothOff, comma_app::BrowserPasskeyBluetooth::BluetoothDenied, comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported, comma_app::BrowserPasskeyBluetooth::BluetoothPending, comma_app::BrowserPasskeyBluetooth::BluetoothOn] {
+    radio.say(s)
+    debug_assert(!passkey_scan_drain(book, scan), "all drained")
+    carry()
+    debug_assert(pk_bt(book, 1) == s, "the dialog says the radio's state")
+  }
+  // (the native states as the scanner's C ABI says them)
+  debug_assert(cable_bluetooth_of(0) == comma_app::BrowserPasskeyBluetooth::BluetoothOn && cable_bluetooth_of(1) == comma_app::BrowserPasskeyBluetooth::BluetoothOff && cable_bluetooth_of(2) == comma_app::BrowserPasskeyBluetooth::BluetoothDenied && cable_bluetooth_of(3) == comma_app::BrowserPasskeyBluetooth::BluetoothUnsupported && cable_bluetooth_of(4) == comma_app::BrowserPasskeyBluetooth::BluetoothPending && cable_bluetooth_of(-1) == comma_app::BrowserPasskeyBluetooth::BluetoothPending, "state codes")
+  // (another phone's advert passes; this QR code's phone's is found)
+  radio.hear(pk_fill(0x55, 20))
+  let qr = match book.prompt(1) {
+    Some(p) => p.qr
+    None => abort("qr")
+  }
+  radio.hear(pk_advert(qr))
+  debug_assert(!passkey_scan_drain(book, scan), "drained")
+  carry()
+  debug_assert(radio.stops == 1 && !radio.on, "the scan stopped once the phone was found")
+  match sent[sent.length() - 1] {
+    PasskeyTunnelCmd::LookUp(1, _, _) => ()
+    _ => abort("the tunnel's way looked up")
+  }
+  match book.prompt(1) {
+    Some(p) => debug_assert(p.phase == comma_app::BrowserPasskeyPhase::Connecting, "connecting")
+    None => abort("no dialog")
+  }
+}
+
+test "passkey scan: one scan for every tab, started and stopped once however often requests come and go; what was not drained let go" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let gens = PasskeyGens::new()
+  let radio = PkRadio::new(64)
+  let scan = radio.port()
+  let carry = fn() { passkey_carry(book, gens, scan, fn(_c : PasskeyTunnelCmd) {}) }
+  for round in 0..<3 {
+    book.ask(1, "d", 10 + round, pk_origin, pk_origin, pk_signing, false, true)
+    carry()
+    book.ask(2, "d", 20 + round, pk_origin, pk_origin, pk_signing, false, true)
+    carry()
+    debug_assert(radio.starts == round + 1 && radio.stops == round, "one start for both tabs")
+    radio.hear(pk_fill(0x01, 20))
+    book.dismiss(1)
+    carry()
+    debug_assert(radio.on && radio.stops == round, "tab 2 still scans")
+    book.dismiss(2)
+    carry()
+    debug_assert(!radio.on && radio.stops == round + 1, "stopped once none shows a QR code")
+    debug_assert(!passkey_scan_drain(book, scan) && radio.adverts.length() == 0, "nothing left of the stopped scan")
+    debug_assert(book.take_settled().length() == 2, "both ended")
+  }
+  // (a dismiss with nothing asked, and a carry with nothing to do: no start, no stop)
+  book.dismiss(1)
+  carry()
+  carry()
+  debug_assert(radio.starts == 3 && radio.stops == 3, "idempotent")
+}
+
+test "passkey scan: what was heard comes a frame's worth at a time, the scanner's oldest adverts let go past its bound" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let gens = PasskeyGens::new()
+  let radio = PkRadio::new(64)
+  let scan = radio.port()
+  book.ask(1, "d", 1, pk_origin, pk_origin, pk_signing, false, true)
+  passkey_carry(book, gens, scan, fn(_c : PasskeyTunnelCmd) {})
+  // (100 adverts of other phones: the radio keeps the newest 64)
+  for i in 0..<100 {
+    radio.hear(pk_fill(i, 20))
+  }
+  debug_assert(radio.adverts.length() == 64 && radio.adverts[0] == pk_fill(36, 20), "the oldest let go")
+  radio.say(comma_app::BrowserPasskeyBluetooth::BluetoothOn)
+  debug_assert(passkey_scan_drain(book, scan, max=40), "more waits after 40")
+  debug_assert(radio.adverts.length() == 25, "the state and 39 adverts taken")
+  debug_assert(!passkey_scan_drain(book, scan), "the rest on the next frame")
+  debug_assert(radio.adverts.length() == 0, "all drained")
+  debug_assert(pk_bt(book, 1) == comma_app::BrowserPasskeyBluetooth::BluetoothOn, "the state handed over")
+  match book.prompt(1) {
+    Some(p) => debug_assert(p.phase == comma_app::BrowserPasskeyPhase::Scan, "other phones' adverts pass: still scanning")
+    None => abort("no dialog")
+  }
+  // (no scanner: nothing drained)
+  debug_assert(!passkey_scan_drain(book, cable_scan_none()), "none")
+}
+
+test "passkey scan: every request ended (sign out, the window closing) stops the scan and lets go of what it heard" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let gens = PasskeyGens::new()
+  let radio = PkRadio::new(64)
+  let scan = radio.port()
+  let carry = fn() { passkey_carry(book, gens, scan, fn(_c : PasskeyTunnelCmd) {}) }
+  book.ask(1, "d", 1, pk_origin, pk_origin, pk_signing, false, true)
+  book.ask(2, "d", 2, pk_origin, pk_origin, pk_signing, false, true)
+  carry()
+  radio.hear(pk_fill(0x09, 20))
+  radio.say(comma_app::BrowserPasskeyBluetooth::BluetoothOn)
+  book.close_all()
+  carry()
+  debug_assert(!radio.on && radio.starts == 1 && radio.stops == 1, "stopped once")
+  debug_assert(radio.adverts.length() == 0 && !passkey_scan_drain(book, scan), "nothing heard left")
+  debug_assert(book.tabs_asking().length() == 0 && !book.busy(), "no request runs")
+  debug_assert(book.take_settled().length() == 0, "both ended, none handed over to a page going away")
+}
+
+let pk_d1 : String = "6f1d2c3b-0a00-4000-8000-000000000001"
+let pk_d2 : String = "6f1d2c3b-0a00-4000-8000-000000000002"
+let pk_get : String = "{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\",\"rpId\":\"example.com\"}}"
+
+fn pk_began(doc : String) -> String {
+  "{\"type\":\"document\",\"document\":\"" + doc + "\"}"
+}
+
+fn pk_asks(doc : String, id : Int, origin~ : String = pk_origin, request~ : String = pk_get) -> String {
+  "{\"type\":\"request\",\"document\":\"" + doc + "\",\"origin\":\"" + origin + "\",\"id\":" + id.to_string() + ",\"request\":" + request + ",\"securityKey\":false}"
+}
+
+fn pk_cancels(doc : String, id : Int) -> String {
+  "{\"type\":\"cancel\",\"document\":\"" + doc + "\",\"id\":" + id.to_string() + "}"
+}
+
+// (one request said from tab 1's main frame under the web view's `origin`, in a book of its own: what it was settled with)
+fn pk_refused(words : String, origin : String, main_frame~ : Bool = true, can_prompt~ : Bool = true) -> Array[comma_host::PasskeySettled] {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let pages = PasskeyPages::new()
+  passkey_page_said(book, pages, 1, pk_began(pk_d1), origin, main_frame, can_prompt)
+  passkey_page_said(book, pages, 1, words, origin, main_frame, can_prompt)
+  debug_assert(book.prompt(1) is None, "no dialog for a request refused")
+  book.take_settled()
+}
+
+fn pk_named(s : Array[comma_host::PasskeySettled], name : String) -> Bool {
+  s.length() == 1 && (match s[0].outcome { comma_host::PasskeyOutcome::Error(n, _) => n == name; _ => false })
+}
+
+test "passkey page: a request from the main frame shows the dialog; the page's cancel ends it, handed back to that document alone" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let pages = PasskeyPages::new()
+  passkey_page_said(book, pages, 1, pk_began(pk_d1), pk_origin, true, true)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d1, 1), pk_origin, true, true)
+  match book.prompt(1) {
+    Some(p) => debug_assert(p.site == "example.com" && !p.create, "the dialog for the page's relying party")
+    None => abort("no dialog")
+  }
+  // (one at a time in a tab, as in Chromium)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d1, 2), pk_origin, true, true)
+  let busy = book.take_settled()
+  debug_assert(busy.length() == 1 && busy[0].id == 2 && busy[0].outcome == comma_host::PasskeyOutcome::Error("NotAllowedError", "A request is already pending."), "a second request refused")
+  // (a cancel from an iframe, or under another document's id, reaches nothing)
+  passkey_page_said(book, pages, 1, pk_cancels(pk_d1, 1), pk_origin, false, true)
+  passkey_page_said(book, pages, 1, pk_cancels(pk_d2, 1), pk_origin, true, true)
+  debug_assert(book.prompt(1) is Some(_) && book.take_settled().length() == 0, "the request runs on")
+  passkey_page_said(book, pages, 1, pk_cancels(pk_d1, 1), pk_origin, true, true)
+  let done = book.take_settled()
+  debug_assert(pk_named(done, "NotAllowedError") && done[0].document == pk_d1 && done[0].id == 1 && book.prompt(1) is None, "the page's cancel ends it")
+  match passkey_settle_script(pages, done[0]) {
+    Some(js) => debug_assert(js == "globalThis.__commaPasskeys?.settle(\"" + pk_d1 + "\", 1, " + comma_host::passkey_outcome_json(done[0].outcome) + ")", "the outcome as JSON to the document that asked: \{js}")
+    None => abort("not handed back")
+  }
+}
+
+test "passkey page: fail-closed: an iframe, no origin to trust, an insecure page, another site's relying party, the page's own word of its origin, a tab in the background" {
+  // (an iframe's words: not heard at all, not even its document)
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let pages = PasskeyPages::new()
+  passkey_page_said(book, pages, 1, pk_began(pk_d1), pk_origin, false, true)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d1, 1), pk_origin, false, true)
+  debug_assert(book.prompt(1) is None && book.take_settled().length() == 0 && pages.of(1) == "", "an iframe is never the broker")
+  // (the web view gives no origin to trust ("null": an opaque one, file:, data:, Windows', Linux'), whatever the page says)
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1), "null"), "NotAllowedError"), "\"null\" refused")
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1, origin="null"), "null"), "NotAllowedError"), "\"null\" said by both refused")
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1, origin=""), ""), "NotAllowedError"), "none refused")
+  // (a page not secure, as Chromium and webauthn.ts have it: HTTP but on localhost)
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1, origin="http://login.example.com"), "http://login.example.com"), "SecurityError"), "plain HTTP refused")
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1, origin="http://127.0.0.1:8080", request="{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\"}}"), "http://127.0.0.1:8080"), "SecurityError"), "127.0.0.1 is not localhost")
+  // (a relying party of another site than the frame's)
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1, origin="https://evil.example.net"), "https://evil.example.net"), "SecurityError"), "another site's rpId refused")
+  // (the page saying the origin of another than the web view gives: refused, never believed)
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1, origin=pk_origin), "https://evil.example.net"), "NotAllowedError"), "the page's word of its origin refused")
+  // (a tab that cannot show its dialog now)
+  debug_assert(pk_named(pk_refused(pk_asks(pk_d1, 1), pk_origin, can_prompt=false), "NotAllowedError"), "a hidden tab refused")
+  // (words that are not the guard's: a document id that would be more than itself in a script, no id, too long)
+  debug_assert(pk_refused(pk_asks("x\\\");alert(1)//", 1), pk_origin).length() == 0, "a document id with a quote not heard")
+  debug_assert(pk_refused(pk_asks(pk_d1, 0), pk_origin).length() == 0 && pk_refused("not json", pk_origin).length() == 0, "no id, no JSON: not heard")
+  let long = StringBuilder::new()
+  long.write_string(pk_asks(pk_d1, 1))
+  while long.to_string().length() <= passkey_said_max {
+    long.write_string("                                                                                                ")
+  }
+  debug_assert(pk_refused(long.to_string(), pk_origin).length() == 0, "over the most a word may be: not heard")
+}
+
+test "passkey page: a new document, a closed tab or another account ends the request, its late outcome never handed to the page after it" {
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let pages = PasskeyPages::new()
+  passkey_page_said(book, pages, 1, pk_began(pk_d1), pk_origin, true, true)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d1, 1), pk_origin, true, true)
+  debug_assert(book.prompt(1) is Some(_), "asking")
+  // (the tab goes to another document: the request ends at once, nothing handed over, the dialog gone)
+  passkey_page_said(book, pages, 1, pk_began(pk_d2), pk_origin, true, true)
+  debug_assert(book.prompt(1) is None && book.take_settled().length() == 0 && pages.of(1) == pk_d2, "ended with its document")
+  // (an outcome of the document before, however late: never a script in the one after)
+  let late = comma_host::PasskeySettled::{ tab: 1, document: pk_d1, id: 1, outcome: comma_host::PasskeyOutcome::Credential("{}") }
+  debug_assert(passkey_settle_script(pages, late) is None, "not handed to the new document")
+  // (the new document asks; its tab closes: ended, the tab's document forgotten)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d2, 1), pk_origin, true, true)
+  debug_assert(book.prompt(1) is Some(_), "the new document's request runs")
+  book.close_tab(1)
+  pages.keep_only([])
+  debug_assert(book.prompt(1) is None && book.take_settled().length() == 0 && pages.of(1) == "", "the tab closed")
+  // (another account: every tab's ends)
+  passkey_page_said(book, pages, 2, pk_asks(pk_d1, 1), pk_origin, true, true)
+  debug_assert(book.prompt(2) is Some(_) && pages.of(2) == pk_d1, "a request asked before its document said it began starts it")
+  book.close_all()
+  pages.forget_all()
+  debug_assert(book.prompt(2) is None && book.take_settled().length() == 0 && passkey_settle_script(pages, comma_host::PasskeySettled::{ ..late, tab: 2 }) is None, "every request let go of")
+}
+
+test "passkey page: through Invar's browser view: the guard as its preload, the page's words with the web view's origin, the outcome run in its main frame" {
+  debug_assert(browser_passkey_bridged(0) && !browser_passkey_bridged(3) && !browser_passkey_bridged(5), "a bridge only where the web view gives the origin (macOS)")
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let pages = PasskeyPages::new()
+  let preload = browser_passkey_preload(0)
+  let made : signals::Ref[Option[ui::NativeView]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let v = ui::NativeView::browser("https://login.example.com/sign-in", preload~, said=fn(words : String, origin : String, main_frame : Bool) { passkey_page_said(book, pages, 1, words, origin, main_frame, true) })
+    made.v = Some(v)
+    let _ = ui::native(root, v).fill()
+  }, w=320.0, h=240.0)
+  let v = match made.v {
+    Some(v) => v
+    None => abort("no view")
+  }
+  debug_assert(v.here() && v.page_error() == "", "opened with the guard: \{v.page_error()}")
+  debug_assert(t.browser_preload(v.id()) == Some(preload) && t.browser_bridged(v.id()), "its host given the guard and the bridge")
+  // (an iframe of another site asks: nothing)
+  t.browser_page_says(v.id(), pk_asks(pk_d1, 1, origin="https://ads.example.org"), origin="https://ads.example.org", main_frame=false)
+  t.frame()
+  debug_assert(book.prompt(1) is None && pages.of(1) == "", "an iframe not heard")
+  // (the main frame begins and asks, its origin the web view's own)
+  t.browser_page_says(v.id(), pk_began(pk_d1))
+  t.browser_page_says(v.id(), pk_asks(pk_d1, 1))
+  t.frame()
+  debug_assert(book.prompt(1) is Some(_), "the dialog shows")
+  book.dismiss(1)
+  for s in book.take_settled() {
+    match passkey_settle_script(pages, s) {
+      Some(js) => v.script(js)
+      None => ()
+    }
+  }
+  t.frame()
+  let ran = t.view_scripts(v.id())
+  let shown = ran.join(" | ")
+  debug_assert(ran.length() == 1 && ran[0].starts_with("globalThis.__commaPasskeys?.settle(\"" + pk_d1 + "\", 1, {\"error\":"), "the outcome run in the page: \{shown}")
+  t.dispose()
+}
+
+test "passkey page: an address with no guard's word (about:blank, another origin) ends the request; a fragment, pushState or a late address of the new document does not" {
+  debug_assert(passkey_address_origin("http://localhost:8080/x") == "http://localhost:8080" && passkey_address_origin("https://u:p@Login.Example.com:443/a?b#c") == "https://login.example.com", "an address's origin as a web view gives a frame's")
+  debug_assert(passkey_address_origin("about:blank") == "" && passkey_address_origin("data:text/html,x") == "" && passkey_address_origin("file:///etc/hosts") == "", "no origin of an address not http(s)")
+  let book = comma_host::BrowserPasskeys::new(pk_keys)
+  let pages = PasskeyPages::new()
+  pages.address(book, 1, "https://login.example.com/a")
+  passkey_page_said(book, pages, 1, pk_began(pk_d1), pk_origin, true, true)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d1, 1), pk_origin, true, true)
+  // (within the document: a fragment, pushState, the same origin written another way)
+  pages.address(book, 1, "https://login.example.com/a#step2")
+  pages.address(book, 1, "https://LOGIN.example.com:443/b?x=1")
+  debug_assert(book.prompt(1) is Some(_) && pages.of(1) == pk_d1, "the request runs on")
+  // (a page whose guard never ran)
+  pages.address(book, 1, "about:blank")
+  debug_assert(book.prompt(1) is None && book.take_settled().length() == 0 && pages.of(1) == "", "about:blank ends it, nothing handed over")
+  // (another origin, its document not heard)
+  passkey_page_said(book, pages, 1, pk_began(pk_d2), pk_origin, true, true)
+  pages.address(book, 1, "https://login.example.com/")
+  passkey_page_said(book, pages, 1, pk_asks(pk_d2, 1), pk_origin, true, true)
+  debug_assert(book.prompt(1) is Some(_), "asking again")
+  pages.address(book, 1, "https://other.example.org/")
+  debug_assert(book.prompt(1) is None && book.take_settled().length() == 0, "another origin ends it")
+  // (the new document's guard heard before its address: the address catching up ends nothing)
+  let next = "https://next.example.net"
+  passkey_page_said(book, pages, 1, pk_began(pk_d1), next, true, true)
+  passkey_page_said(book, pages, 1, pk_asks(pk_d1, 1, origin=next, request="{\"kind\":\"get\",\"options\":{\"challenge\":\"Z2V0\"}}"), next, true, true)
+  debug_assert(book.prompt(1) is Some(_), "the new document asks")
+  pages.address(book, 1, next + "/sign-in")
+  debug_assert(book.prompt(1) is Some(_) && pages.of(1) == pk_d1, "its own address ends nothing")
 }

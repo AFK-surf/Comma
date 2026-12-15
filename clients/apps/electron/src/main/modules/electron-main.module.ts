@@ -6,8 +6,8 @@ import { ComputeNodeInstallAuthorization } from "./compute-node/install-authoriz
 import { LocalHostMaintenance } from "./compute-node/host-maintenance";
 import { PointToAskController, type PointToAskDeps } from "../point-to-ask";
 import { pointToAskChangedEvent } from "@comma/native-bridge";
-import type { ChatViewValue } from "@comma/core/contract";
-import type { ChatWorkspaceResolution } from "@comma/chat-contract";
+import type { ChatViewValue, VoiceCallValue } from "@comma/core/contract";
+import type { ChatTarget, ChatWorkspaceResolution } from "@comma/chat-contract";
 import { homedir, hostname, tmpdir } from "node:os";
 import { AccountComputeNodeService } from "./compute-node/account-service";
 import { getCommaReleaseConfig } from "../../release-config";
@@ -77,6 +77,7 @@ import { mkdir, mkdtemp, rename as renameFile, rm, writeFile } from "node:fs/pro
 import { dirname, isAbsolute, join } from "node:path";
 import { baseLocale, type CommaLocale } from "@comma/i18n";
 import {
+  sessionPresenceExpectationHeader,
   sessionProductLease,
   type SessionLifecycleSnapshot,
 } from "@comma/session-contract";
@@ -138,7 +139,10 @@ import {
   type NotchBridgeConfig,
   type NotchPresentation,
 } from "../notch";
+import { PointToAskBridge } from "../point-to-ask-bridge";
 import { QuickChatService, type QuickChatNotch } from "../quick-chat";
+import { QuickCua } from "../quick-cua";
+import { localApps } from "../quick-cua-local";
 import {
   openSystemNotificationSettings,
   systemNotificationsMayPost,
@@ -213,7 +217,10 @@ import { authorizationReturnCsp } from "../authorization-return";
 import { loopbackAuthorizationPages } from "../subscription-authorization-page";
 import { MeetingPresenceService } from "./meeting-presence";
 import {
+  CallDeliveryPresenter,
+  createMacFileCardPresenter,
   createMacProactivityService,
+  type FileCardPresenter,
   gatedProactivityProvider,
   proactivityFeatureEnabled,
   type MacProactivityOptions,
@@ -306,6 +313,7 @@ export interface ElectronMainRuntimeDeps {
         | "cardHostPath"
         | "createThumbnail"
         | "copyFileFallback"
+        | "onScreenLock"
         | "appearance"
         | "chooseApp"
         | "pickDocFolder"
@@ -565,6 +573,7 @@ export interface ElectronMainContext {
   appPreferences: AppPreferencesRuntime;
   audioCapture: AudioCaptureRuntime;
   meetingPresence: MeetingPresenceService;
+  fileCardPresenter: FileCardPresenter | undefined;
   proactivity: ProactivityService | undefined;
   proactiveProposals: ProactiveProposalsService | undefined;
   /** An e2e's draft preview (`COMMA_ELECTRON_E2E_PROACTIVE_PREVIEW`), answered where lanes T and R do not run. */
@@ -597,6 +606,8 @@ export interface ElectronMainContext {
    * while it is not running (another platform, signed out, or its helper is down).
    */
   startQuickChat(): boolean;
+  /** Quick CUA listens for work on this Mac: its menu-bar row and shortcut. False while it cannot run. */
+  startQuickCua(): boolean;
   pointToAsk: PointToAskController | undefined;
   readAppIcon: (bundleId: string) => Promise<string | undefined>;
   /** The menu-bar menu opened: its usage is read again when a minute old. */
@@ -648,6 +659,8 @@ const onboardingWindowNativePermissions = [
       .map(({ permission }) => permission)
   ),
 ];
+const callDeliveryNoop = () => {};
+
 export async function createElectronMainContext(
   deps: ElectronMainRuntimeDeps
 ): Promise<ElectronMainContext> {
@@ -835,6 +848,7 @@ export async function createElectronMainContext(
       ...statusTrayPreferenceContent(statusTrayPreferences),
       inProgressTasks: statusTrayTasks.tasks,
       quickChat: quickChatAvailable,
+      quickCua: quickChatAvailable && quickChat?.cuaAvailable === true,
       pointToAskEnabled: pointToAsk?.enabled,
       usage: statusTrayUsage?.snapshot,
     });
@@ -845,8 +859,13 @@ export async function createElectronMainContext(
   let chatLocaleChanged: ((locale: CommaLocale) => void) | undefined;
   const currentMainLocale = () => mainLocale;
   let pointToAsk: PointToAskController | undefined;
+  let pointToAskBridge: PointToAskBridge | undefined;
   let activeWorkspaceId: string | undefined;
   let quickChat: QuickChatService | undefined;
+  let quickCua: QuickCua | undefined;
+  let fileCardPresenter: FileCardPresenter | undefined;
+  let callDelivery: CallDeliveryPresenter | undefined;
+  let stopCallDelivery: (() => void) | undefined;
   let proactivity: ProactivityService | undefined;
   let proactiveProposals: ProactiveProposalsService | undefined;
   let proposalWorkspaceName = "";
@@ -889,6 +908,9 @@ export async function createElectronMainContext(
         .catch(() => undefined);
       quickChat?.setEnabled(preferences.quickChatEnabled);
       quickChat?.setShortcut(preferences.clientSettings?.quickChatShortcut ?? null);
+      quickChat?.setCuaEnabled(
+        preferences.clientSettings?.quickControlComputerEnabled === true
+      );
       statusTrayPreferences = preferences;
       followStatusTrayTasks();
       publishStatusTray();
@@ -1117,6 +1139,7 @@ export async function createElectronMainContext(
       session.state().phase === "signed_in";
     if (!pointToAsk || enabled === pointToAsk.enabled) return;
     pointToAsk.setEnabled(enabled);
+    void pointToAskBridge?.sync(enabled);
     publishStatusTray();
   }
   const teamBrowserPartitionsPath = join(
@@ -1189,6 +1212,11 @@ export async function createElectronMainContext(
         syncLanNearby?.();
       }
       followStatusTrayTasks();
+      callDelivery?.onAccountChanged(
+        state.phase === "signed_in"
+          ? `${state.session.audience}:${state.principal.userId}`
+          : null
+      );
       nativeEventBus.emit(sessionStateChangedEvent, state);
       return deps.onSessionStateChanged?.(state);
     },
@@ -1298,6 +1326,8 @@ export async function createElectronMainContext(
             : undefined;
         if (nextWorkspaceId !== activeWorkspaceId) pointToAsk?.cancel();
         activeWorkspaceId = nextWorkspaceId;
+        // Quick Control Computer listens only in the workspace it began in.
+        quickChat?.workspaceChanged();
         if (nextWorkspaceId) {
           workspaceKinds.set(nextWorkspaceId, kind);
         }
@@ -1426,6 +1456,7 @@ export async function createElectronMainContext(
     chat.setClientDevices(clientDevices(snapshot));
     // This computer's device in a workspace is the local run's scope: another device is another scope.
     proactiveProposals?.localRunScopeChanged();
+    callDelivery?.onLocalDeviceChanged();
   };
   const connectorRuntime =
     deps.connectorRuntime ??
@@ -1534,9 +1565,12 @@ export async function createElectronMainContext(
     ],
   });
   const stopFollowingChat = chat.follow({
-    ...(messageNotifications
+    ...(messageNotifications || deps.proactivity
       ? {
-          onAppended: (appended) => void messageNotifications.show(appended),
+          onAppended: (appended) => {
+            if (messageNotifications) void messageNotifications.show(appended);
+            callDelivery?.onAppended(appended);
+          },
         }
       : {}),
     onCommitted: (committed) =>
@@ -1707,12 +1741,94 @@ export async function createElectronMainContext(
           }
         }),
     });
+    if (deps.connectorRuntimeRoot) {
+      pointToAskBridge = new PointToAskBridge({
+        runtimeRoot: deps.connectorRuntimeRoot,
+        controller: pointToAsk,
+        clock,
+        logger: deps.logger,
+      });
+    }
     syncPointToAsk(latestWorkspaces);
   }
   if (deps.quickChat && coreHost) {
     const host = coreHost;
+    if (process.platform === "darwin")
+      quickCua = new QuickCua({
+        clock,
+        locale: currentMainLocale,
+        call: async (name, params) =>
+          await sessionAdmissionGuard.runOwned(() =>
+            host.client().call(name as never, params as never)
+          ),
+        subscribeCall: (listener) =>
+          host.client().subscribe(
+            { topic: "voiceCall" },
+            (value) => {
+              if (value) listener(value as VoiceCallValue);
+            },
+            () => undefined
+          ),
+        workspace: () => activeWorkspaceId,
+        // This computer's device where its station connected to the workspace.
+        deviceId: (workspace) =>
+          connectorRuntimeRef
+            ?.scopeSnapshot()
+            .scopes.find((scope) => scope.workspaceId === workspace && scope.available)
+            ?.deviceId,
+        openTask: (workspace, group, task) =>
+          deps.quickChat?.openRoute(
+            `/tasks/${[workspace, group, task].map(encodeURIComponent).join("/")}`
+          ),
+        tell: (command) => quickChat?.tellCua(command),
+        taskSummary: (group, task, opts) =>
+          new Promise((resolve) => {
+            let settled = false;
+            let unsubscribe: (() => void) | undefined;
+            const finish = (
+              summary: import("@comma/core/contract").TaskSummary | null
+            ) => {
+              if (settled) return;
+              settled = true;
+              cancelTimer();
+              unsubscribe?.();
+              resolve(summary);
+            };
+            const cancelTimer = clock.setTimer(5_000, () => finish(null));
+            const sub = host.client().subscribe(
+              { topic: "taskSummaries", group, ids: task },
+              (value) => {
+                if (!value || settled) return;
+                const val = value as import("@comma/core/contract").TaskSummariesValue;
+                const found = val.summaries.find((s) => s.id === task) ?? null;
+                if (val.pending && !found) return;
+                if (
+                  found &&
+                  opts?.afterVersion !== undefined &&
+                  found.updated_at === opts.afterVersion &&
+                  found.status !== "completed" &&
+                  found.status !== "cancelled" &&
+                  found.status !== "failed" &&
+                  found.status !== "archived"
+                ) {
+                  return;
+                }
+                if (!val.pending || found) finish(found);
+              },
+              () => finish(null)
+            );
+            unsubscribe = sub;
+            if (settled) sub();
+          }),
+        local: localApps(),
+      });
     quickChat = new QuickChatService({
       clock,
+      cua: quickCua,
+      // Settings › Debug, off by default.
+      cuaEnabled:
+        appPreferencesService.state().clientSettings?.quickControlComputerEnabled ===
+        true,
       sendMessage: async (params) =>
         (await sessionAdmissionGuard.runOwned(() =>
           host.client().call("quickChat.sendMessage", params)
@@ -1866,6 +1982,7 @@ export async function createElectronMainContext(
     const socket = new VoiceCallSocket({
       tell: (event) => host.voiceCallEvent(event),
       audio: (event) => nativeEventBus.emit(voiceCallAudioEvent, event),
+      clock,
       ...(deps.logger ? { logger: deps.logger } : {}),
     });
     voiceCall = socket;
@@ -1902,13 +2019,94 @@ export async function createElectronMainContext(
   });
   if (deps.proactivity) {
     const proactivityDeps = deps.proactivity;
+    fileCardPresenter = createMacFileCardPresenter({ ...proactivityDeps, clock });
     const proactivityTransport: Parameters<typeof createSlackResolver>[0] = {
       lease: () => sessionProductLease(session.state()),
       send: (request, url) =>
         proxyCommaApiRequest(request, url, session, undefined, undefined, clock),
     };
+    const cdClient = coreHost?.client();
+    const keepHome = (workspace: string) => {
+      if (!cdClient) return callDeliveryNoop;
+      let stopView: (() => void) | undefined;
+      let bound = "";
+      const stopWs = cdClient.subscribe(
+        { topic: "workspaceChat", workspace },
+        (v) => {
+          const wc = v as { status?: string; chat?: ChatTarget | null } | null;
+          if (wc?.status !== "ready" || !wc.chat) return;
+          const k = `${wc.chat.groupId}:${wc.chat.conversationId}`;
+          if (k === bound) return;
+          stopView?.();
+          bound = k;
+          const c = wc.chat;
+          const viewTopic = {
+            topic: "chatView",
+            surface: "call-delivery",
+            workspace: c.workspaceId,
+            group: c.groupId,
+            conversation: c.conversationId,
+          };
+          stopView = cdClient.subscribe(viewTopic, callDeliveryNoop, callDeliveryNoop);
+        },
+        callDeliveryNoop
+      );
+      return () => {
+        stopWs();
+        stopView?.();
+      };
+    };
+    callDelivery = new CallDeliveryPresenter({
+      clock,
+      cacheDir: dirname(deps.appPreferencesFilePath),
+      fileCardPresenter,
+      keepHomeAlive: keepHome,
+      deviceId: (ws) => clientDevices(connectorRuntime.scopeSnapshot())[ws],
+      createThumbnail: proactivityDeps.createThumbnail,
+      locale: currentMainLocale,
+      copyFile: proactivityDeps.copyFileFallback,
+      appearance: proactivityDeps.appearance,
+      fetchAttachment: async (path, signal) => {
+        const l = proactivityTransport.lease();
+        if (!l) return new Response(null, { status: 401 });
+        const url = new URL(path, "https://comma.invalid");
+        const exp = JSON.stringify({
+          authorityInstanceId: l.authorityInstanceId,
+          expectedAudience: l.audience,
+          expectedSessionId: l.sessionId,
+          generation: l.generation,
+        });
+        const req = new Request(url, {
+          method: "GET",
+          signal,
+          headers: { [sessionPresenceExpectationHeader]: exp },
+        });
+        return proxyCommaApiRequest(req, url, session, undefined, undefined, clock, {
+          preserveContentLength: true,
+        });
+      },
+    });
+    const s0 = session.state();
+    callDelivery.onAccountChanged(
+      s0.phase === "signed_in" ? `${s0.session.audience}:${s0.principal.userId}` : null
+    );
+    const stopVoice = cdClient?.subscribe(
+      { topic: "voiceCall" },
+      (v) => v && callDelivery?.onVoiceCall(v as VoiceCallValue),
+      callDeliveryNoop
+    );
+    const stopLock = proactivityDeps.onScreenLock?.((l) =>
+      callDelivery?.onLockScreen(l)
+    );
+    stopCallDelivery = () => {
+      stopVoice?.();
+      stopLock?.();
+      callDelivery?.dispose();
+    };
+    void callDelivery.cleanupExpired();
     proactivity = createMacProactivityService({
       ...proactivityDeps,
+      fileCardPresenter,
       onDocFolderPicked: (path) => appPreferencesService.confirmDocFolder(path),
       clock,
       governanceStatePath: join(
@@ -2436,6 +2634,7 @@ export async function createElectronMainContext(
     audioCapture,
     browserSidebar,
     meetingPresence,
+    fileCardPresenter,
     proactivity,
     proactiveProposals,
     e2eProactivePreview: deps.e2eProactivePreview,
@@ -2472,6 +2671,7 @@ export async function createElectronMainContext(
     pointToAsk,
     readAppIcon,
     startQuickChat: () => quickChat?.listen() ?? false,
+    startQuickCua: () => quickChat?.listenCua() ?? false,
     statusTrayUsageOpened: () => statusTrayUsage?.opened(),
     refreshStatusTrayUsage: () => statusTrayUsage?.refresh(),
     surfaces,
@@ -2483,6 +2683,7 @@ export async function createElectronMainContext(
     async close() {
       stopWorkspacesPartitionWatch?.();
       pointToAsk?.setEnabled(false);
+      await pointToAskBridge?.dispose();
       // Seal admission and drain every accepted preference mutation before
       // teardown can complete.
       await appPreferences.close();
@@ -2497,6 +2698,8 @@ export async function createElectronMainContext(
       proactivityWorkspace.close();
       proactiveProposals?.close();
       await proactivity?.close();
+      stopCallDelivery?.();
+      fileCardPresenter?.quit();
       await audioCapture.close();
       stopLocalFileCleanup();
       await localFileStartupCleanup.close();
@@ -2519,6 +2722,7 @@ export async function createElectronMainContext(
       statusTrayTasks?.follow(undefined);
       // The helper takes ⌘ and the microphone; it must not outlive Main.
       quickChat?.close();
+      quickCua?.close();
       stopFollowingTaskRequests();
       stopOnboardingDiscovery();
       stopFollowingChat();

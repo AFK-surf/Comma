@@ -119,9 +119,7 @@ export const operatorSchema = z.object({
     /** Day 1 started: it has a chat app and works from then on. */
     day1_started: z.boolean().catch(true),
     // A state this client does not know reads as unknown, never as active.
-    // `probation` comes from a server of an earlier release during a rollout:
-    // the colleague works as any other.
-    status: z.enum(["active", "probation", "paused", "unknown"]).catch("unknown"),
+    status: z.enum(["active", "paused", "unknown"]).catch("unknown"),
   }),
   lead: personSchema.nullable(),
   /** Missing from a server that predates mentors: then nothing is shown. */
@@ -218,27 +216,17 @@ export const operatorSchema = z.object({
   }),
   schedules: z.object({
     status: z.enum(["ok", "unavailable"]).catch("unavailable"),
-    // A node of an earlier release may still list its one-shot probation
-    // review during a rollout: dropped here. Any other kind is still refused.
-    items: z.preprocess(
-      (items) =>
-        Array.isArray(items)
-          ? items.filter(
-              (item) => (item as { kind?: unknown } | null)?.kind !== "probation"
-            )
-          : items,
-      z.array(
-        z.object({
-          kind: z.enum(scheduleKinds),
-          id: z.string(),
-          paused: z.boolean(),
-          cron: z.string().nullable().optional(),
-          timezone: z.string().nullable().optional(),
-          run_at: z.number().nullable().optional(),
-          next_fire_at: z.number().nullable().optional(),
-          last_run: z.number().nullable().optional(),
-        })
-      )
+    items: z.array(
+      z.object({
+        kind: z.enum(scheduleKinds),
+        id: z.string(),
+        paused: z.boolean(),
+        cron: z.string().nullable().optional(),
+        timezone: z.string().nullable().optional(),
+        run_at: z.number().nullable().optional(),
+        next_fire_at: z.number().nullable().optional(),
+        last_run: z.number().nullable().optional(),
+      })
     ),
   }),
 });
@@ -277,19 +265,19 @@ export interface HireForm {
   beatHour: number;
   /** A colleague who left, whose handover the new one takes over. */
   handoverFrom: string | null;
+  /** Name and charter still come from an agent's `#hire=` draft. */
+  drafted: boolean;
 }
 
 const t = () => messages.operators;
 
 /**
- * A template's default charter: its responsibilities and red lines, then how
- * it works and speaks. The persona's name is shown in the form only: in the
- * charter it could lead the colleague to make up a past for itself.
+ * A template's default charter: its responsibilities and red lines only. How
+ * the colleague speaks is not preset per role: it works that out from its
+ * role and its team.
  */
 export function templateCharter(template: OperatorTemplate): string {
-  const defaults = t().templates[template];
-  const style = `${t().styleTitle}\n${defaults.style}`;
-  return defaults.charter ? `${defaults.charter}\n\n${style}` : style;
+  return t().templates[template].charter;
 }
 
 /** The form after picking a template: its default name and charter. */
@@ -299,6 +287,7 @@ export function applyTemplate(form: HireForm, template: OperatorTemplate): HireF
     template,
     name: t().templates[template].name,
     charter: templateCharter(template),
+    drafted: false,
   };
 }
 
@@ -319,9 +308,104 @@ export function initialHireForm(
       timezone,
       beatHour: 9,
       handoverFrom: null,
+      drafted: false,
     },
     template
   );
+}
+
+/**
+ * A role an agent drafted for a person to check and hire: the only fields a
+ * `#hire=` link may set. The lead, mentor and tools stay the person's choice.
+ */
+export interface HireDraft {
+  template: OperatorTemplate;
+  name: string;
+  charter: string;
+}
+
+/** The hire form filled from a draft, with the signed-in member as lead. */
+export function draftedHireForm(
+  leadUserId: string,
+  draft: HireDraft,
+  timezone = browserTimezone()
+): HireForm {
+  return {
+    ...initialHireForm(leadUserId, draft.template, timezone),
+    name: draft.name,
+    charter: draft.charter,
+    drafted: true,
+  };
+}
+
+const draftKeys = new Set(["v", "role_template", "name", "charter"]);
+const draftNameLimit = 80;
+const draftCharterBytes = 2048;
+const draftLinkLimit = 16_384;
+// Characters a person cannot see in the form: C0 and C1 controls, the
+// bidirectional controls, zero-width and other invisible format characters
+// (ZWJ U+200D included, so no joined emoji), and Unicode tags. A charter keeps
+// tab, line feed and carriage return. The server refuses the same in a name or
+// charter.
+const hiddenInvisible =
+  "\\u007F-\\u009F\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2060\\u2066-\\u2069\\uFEFF\\u{E0000}-\\u{E007F}";
+const hiddenInName = new RegExp(`[\\u0000-\\u001F${hiddenInvisible}]`, "u");
+const hiddenInCharter = new RegExp(
+  `[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F${hiddenInvisible}]`,
+  "u"
+);
+
+/** User-perceived characters, as the server counts a name (`String.length/1`). */
+const graphemes = (text: string) =>
+  [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].length;
+
+/**
+ * The draft of a `#hire=` link: base64url (padding optional) of the UTF-8 JSON
+ * `{v?: 1, role_template, name, charter}`. The link comes from outside the
+ * dashboard, so anything else in it (another key, an unknown role, a name over
+ * 80 characters, a charter over 2,048 bytes, a hidden character, text that is
+ * not base64url JSON) drops the whole draft: null.
+ */
+export function parseHireDraft(encoded: string): HireDraft | null {
+  if (encoded.length > draftLinkLimit || !/^[A-Za-z0-9_-]+={0,2}$/.test(encoded))
+    return null;
+  let value: unknown;
+  try {
+    const binary = atob(encoded.replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    return null;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const draft = value as Record<string, unknown>;
+  if (Object.keys(draft).some((key) => !draftKeys.has(key))) return null;
+  if ("v" in draft && draft.v !== 1) return null;
+  const template = operatorTemplates.find((known) => known === draft.role_template);
+  if (!template || typeof draft.name !== "string" || typeof draft.charter !== "string")
+    return null;
+  const name = draft.name.trim();
+  const charter = draft.charter.trim();
+  if (!name || graphemes(name) > draftNameLimit || hiddenInName.test(name)) return null;
+  if (
+    !charter ||
+    new TextEncoder().encode(charter).length > draftCharterBytes ||
+    hiddenInCharter.test(charter)
+  )
+    return null;
+  return { template, name, charter };
+}
+
+/**
+ * Takes a `#hire=` draft off the address: the fragment is removed at once,
+ * whether the draft is usable or not, so a reload or the history never opens
+ * it again. Undefined when the address holds no `#hire=`.
+ */
+export function takeHireDraft(): HireDraft | null | undefined {
+  const { hash, pathname, search } = window.location;
+  if (!hash.startsWith("#hire=")) return undefined;
+  window.history.replaceState(window.history.state, "", `${pathname}${search}`);
+  return parseHireDraft(hash.slice("#hire=".length));
 }
 
 export function browserTimezone(): string {

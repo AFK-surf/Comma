@@ -1254,10 +1254,6 @@ span.comma-document-image {
   color: var(--color-fg-primary);
 }
 
-.comma-document-format-button:is(:active, [data-pressed]) {
-  scale: var(--motion-scale-pressed);
-}
-
 .comma-document-format-button:focus-visible {
   box-shadow: var(--shadow-focus-gray);
 }
@@ -1478,11 +1474,6 @@ span.comma-document-image {
     scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
 }
 
-/* A press is answered at once: the pill gives a little. */
-.comma-document-table-handle > button:is(:active, [data-pressed]) {
-  scale: var(--motion-scale-tactile-pressed);
-}
-
 /* The pill is short: a press a little off it is still the handle's. */
 .comma-document-table-handle > button::before {
   position: absolute;
@@ -1591,10 +1582,6 @@ span.comma-document-image {
 
 .comma-document-table-corner:is(:hover, [data-hovered]) {
   color: var(--color-fg-secondary);
-}
-
-.comma-document-table-corner:active {
-  scale: var(--motion-scale-tactile-pressed);
 }
 
 .comma-document-table-corner:focus-visible {

@@ -5,7 +5,7 @@ import {
   APP_COOLDOWN_MS,
   DAILY_SHOW_LIMIT,
   DISMISS_TTL_MS,
-  MUTE_MS,
+  isPersistedGovernance,
   ProactivityGovernance,
 } from "../arbiter-and-governance";
 import { testClock } from "./fakes";
@@ -36,6 +36,39 @@ describe("ActiveProposalArbiter", () => {
     expect(events).toEqual(["rows-down"]);
     expect(arbiter.requestProposalFloat()).toBe("suppressed");
   });
+
+  it("lets explicit file cards preempt proactivity cards and proposal rows while yielding to other explicit surfaces", () => {
+    const events: string[] = [];
+    const arbiter = new ActiveProposalArbiter({
+      hideFileCard: () => events.push("hide-proactive"),
+      hideExplicitFileCard: () => events.push("hide-explicit"),
+    });
+    arbiter.onProposalFloatPreempted(() => events.push("rows-down"));
+
+    // Active proactivity card + proposal row: explicit file card preempts both.
+    arbiter.setProposalFloatVisible(true);
+    expect(arbiter.requestFileCard()).toBe("show");
+    arbiter.setProposalFloatVisible(true);
+    events.length = 0;
+
+    expect(arbiter.requestExplicitFileCard()).toBe("show");
+    expect(events).toEqual(["hide-proactive", "rows-down"]);
+    expect(arbiter.explicitFileCardVisible).toBe(true);
+    expect(arbiter.requestFileCard()).toBe("suppressed");
+    expect(arbiter.requestProposalFloat()).toBe("suppressed");
+
+    // Another explicit surface (airdrop / computer_use) preempts the explicit file card.
+    arbiter.setExplicit("airdrop", true);
+    expect(events).toEqual(["hide-proactive", "rows-down", "hide-explicit"]);
+    expect(arbiter.explicitFileCardVisible).toBe(false);
+    expect(arbiter.requestExplicitFileCard()).toBe("suppressed");
+
+    arbiter.setExplicit("airdrop", false);
+    expect(arbiter.requestExplicitFileCard()).toBe("show");
+    arbiter.explicitFileCardHidden();
+    expect(arbiter.explicitFileCardVisible).toBe(false);
+    expect(arbiter.requestFileCard()).toBe("show");
+  });
 });
 
 describe("ProactivityGovernance", () => {
@@ -53,21 +86,37 @@ describe("ProactivityGovernance", () => {
     expect(governance.isDismissed(key)).toBe(false);
   });
 
-  it("mutes an app for 7 days after three rejections in a row, and an accept resets the count", async () => {
+  it("does not auto-mute after repeated rejections; 30 min cooldown still lifts", async () => {
     const clock = testClock();
     const governance = new ProactivityGovernance(clock);
-    governance.recordRejected(key, "App", { explicit: true });
-    governance.recordRejected(key, "App", { explicit: true });
-    governance.recordAccepted(key);
-    governance.recordRejected(key, "App", { explicit: true });
-    expect(governance.mutedApps()).toEqual([]);
-    governance.recordRejected(key, "App", { explicit: true });
-    governance.recordRejected(key, "App", { explicit: true });
-    expect(governance.mutedApps()).toEqual([
-      { bundleId: "app", appName: "App", mutedUntilMs: clock.now() + MUTE_MS },
-    ]);
-    expect(governance.unmute("app")).toBe(true);
+    for (let i = 0; i < 4; i++) {
+      governance.recordRejected(key, "App", { explicit: true });
+    }
+    expect(governance.showBlocked("app")).toBe("cooldown");
+    await clock.advanceTo(clock.now() + APP_COOLDOWN_MS);
     expect(governance.showBlocked("app")).toBeNull();
+  });
+
+  it("ignores legacy mutes on load while preserving daily counters and omitting mutes on write", () => {
+    const clock = testClock();
+    const governance = new ProactivityGovernance(clock);
+    const legacy = {
+      version: 2 as const,
+      day: governance.persisted().day,
+      shownToday: 3,
+      t1Today: 7,
+      mutes: [{ bundleId: "app", mutedUntilMs: clock.now() + 86_400_000 }],
+    };
+    expect(isPersistedGovernance(legacy)).toBe(true);
+    governance.restore(legacy);
+    expect(governance.stats()).toMatchObject({ shownCount: 3, t1Calls: 7 });
+    expect(governance.showBlocked("app")).toBeNull();
+    expect(governance.persisted()).toEqual({
+      version: 2,
+      day: governance.persisted().day,
+      shownToday: 3,
+      t1Today: 7,
+    });
   });
 
   it("saves the budget under the local calendar day", async () => {
@@ -80,7 +129,7 @@ describe("ProactivityGovernance", () => {
     const clock = testClock();
     await clock.advanceTo(new Date(2026, 11, 11, 9).getTime());
     // The old writer: a zero-based month, no padding, so 11 December 2026 was "2026-11-11".
-    const old = { version: 1 as const, shownToday: 8, t1Today: 5, mutes: [] };
+    const old = { version: 1 as const, shownToday: 8, t1Today: 5 };
     const today = new ProactivityGovernance(clock);
     today.restore({ ...old, day: "2026-11-11" });
     expect(today.stats()).toMatchObject({ shownCount: 8, t1Calls: 5 });

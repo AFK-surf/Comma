@@ -25,7 +25,6 @@ const runtime: ProactivityRuntimeSnapshot = {
   accessibilityGranted: false,
   filesAndFoldersScope: "electron_main",
   screenRecordingRequested: false,
-  mutedApps: [],
   allowlistedPasteApps: [
     { bundleId: "com.tinyspeck.slackmacgap", appName: "Slack", verified: true },
   ],
@@ -165,7 +164,7 @@ it("renders the Devices titleAction without width collapse and hides optional se
   render(
     <CommaI18nProvider locale="zh-CN" documentLanguage={false}>
       <Page
-        runtimeOverride={{ ...runtime, accessibilityGranted: true, mutedApps: [] }}
+        runtimeOverride={{ ...runtime, accessibilityGranted: true }}
         shown={(shown) => (category = shown)}
       />
     </CommaI18nProvider>
@@ -176,9 +175,6 @@ it("renders the Devices titleAction without width collapse and hides optional se
   // Granted accessibility and empty optional lists take zero rows.
   expect(
     document.querySelector('[data-setting-id="proactivity.permissions.accessibility"]')
-  ).toBeNull();
-  expect(
-    document.querySelector('[data-setting-id^="proactivity.muted-apps"]')
   ).toBeNull();
   expect(
     document.querySelector('[data-setting-id^="proactivity.excluded-windows"]')

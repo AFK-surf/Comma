@@ -14,6 +14,7 @@ import "json"
 pub let LANE_F_MAX_CANDIDATES : Int = 8
 pub let LANE_F_WORKING_SET_ACTIVE_MS : Int64 = 600000L // 10m
 pub let LANE_F_T0A_WINDOW_MS : Int64 = 180000L // 3m
+pub let LANE_F_L0_FRESH_T0_WINDOW_MS : Int64 = 120000L // 2m
 pub let LANE_F_MAX_T1_CALLS_PER_SCOPE : Int = 6
 pub let LANE_F_MAX_BROWSER_T1_CALLS_PER_SCOPE : Int = 2
 /// A desktop scope's T1 calls, given back or not, at most (`MAX_T1_ATTEMPTS_PER_SCOPE`, #7538).
@@ -453,38 +454,147 @@ fn has_ascii_word(lower : String, word : String) -> Bool {
   false
 }
 
+fn cp_match_at(cps : Array[Int], idx : Int, s : String) -> Int {
+  let pat = proactivity_decode_codepoints(s)
+  if idx < 0 || idx + pat.length() > cps.length() { return -1 }
+  for i in 0..<pat.length() { if cps[idx + i] != pat[i] { return -1 } }
+  idx + pat.length()
+}
+
+fn is_clause_break(cp : Int) -> Bool {
+  [0xFF0C, 0x3002, 0xFF01, 0xFF1F, 0xFF1B, 44, 33, 63, 59, 10].contains(cp)
+}
+
+fn cn_neg_end_at(cps : Array[Int], i : Int) -> Int {
+  let c = cps[i]
+  if c == 0x522B {
+    return if (i > 0 && [0x7279, 0x5206, 0x533A, 0x7EA7, 0x7C7B, 0x4E2A, 0x8BC6, 0x5DEE, 0x6027].contains(cps[i - 1])) || (i + 1 < cps.length() && [0x4EBA, 0x5904, 0x7684].contains(cps[i + 1])) { -1 } else { i + 1 }
+  }
+  if c == 0x4E0D {
+    let mut j = i + 1
+    while j < cps.length() && is_ws_cp(cps[j]) { j += 1 }
+    if j < cps.length() && cps[j] == 0x8981 { return j + 1 }
+    if i + 1 < cps.length() && cps[i + 1] == 0x7528 { return if i + 2 < cps.length() && cps[i + 2] == 0x8C22 { -1 } else { i + 2 } }
+  }
+  for neg in ["严禁", "禁止", "不必", "无需", "无须", "不需要", "没必要", "不能", "不可以", "不准", "不许", "切勿", "先不", "暂不", "暂时不", "不打算", "不想"] {
+    let e = cp_match_at(cps, i, neg)
+    if e >= 0 { return e }
+  }
+  -1
+}
+
+fn has_cn_refusal_window(norm : String) -> Bool {
+  let cps = proactivity_decode_codepoints(norm); let n = cps.length()
+  for i in 0..<n {
+    let end = cn_neg_end_at(cps, i)
+    if end >= 0 {
+      for step in 0..<13 {
+        if end + step >= n { break }
+        let ch = cps[end + step]
+        if [0x53D1, 0x4F20, 0x9644, 0x7ED9, 0x8D34].contains(ch) { return true }
+        for v in ["分享", "上传", "转发", "打开", "同步"] { if cp_match_at(cps, end + step, v) >= 0 { return true } }
+        if is_clause_break(ch) || ch == 0x4E86 { break }
+      }
+    }
+    if cps[i] == 0x7B49 {
+      let mut j = i + 1; let mut span = 0
+      while j < n && span < 12 && !is_clause_break(cps[j]) { j += 1; span += 1; for tail in ["以后", "之后", "再发", "再传", "再给"] { if cp_match_at(cps, j, tail) >= 0 { return true } } }
+    }
+    for p in ["明天", "明早", "明晚", "后天", "下周", "下次", "之后", "以后"] {
+      let mut e = cp_match_at(cps, i, p)
+      if e >= 0 { if e < n && cps[e] == 0x6211 && p != "之后" && p != "以后" { e += 1 }; for t in ["再发", "再传", "再给"] { if cp_match_at(cps, e, t) >= 0 { return true } } }
+    }
+    for p in ["回头", "晚点", "晚些", "稍后", "改天", "过两天", "待会", "等会儿", "等会"] {
+      let mut e = cp_match_at(cps, i, p)
+      if e >= 0 { if e < n && cps[e] == 0x6211 { e += 1 }; if e < n && cps[e] == 0x518D { e += 1 }; if e < n && [0x53D1, 0x4F20, 0x7ED9].contains(cps[e]) { return true } }
+    }
+  }
+  false
+}
+
+fn match_en_cps(cps : Array[Int], idx : Int, phrase : String) -> Int {
+  let pat = proactivity_decode_codepoints(phrase); let mut li = idx; let mut pi = 0; let n = cps.length()
+  while pi < pat.length() {
+    if pat[pi] == 32 { if li >= n || !is_ws_cp(cps[li]) { return -1 }; while li < n && is_ws_cp(cps[li]) { li += 1 } }
+    else { if li >= n || cps[li] != pat[pi] { return -1 }; li += 1 }
+    pi += 1
+  }
+  li
+}
+
+fn has_en_refusal_window(lower : String) -> Bool {
+  let cps = proactivity_decode_codepoints(lower); let n = cps.length()
+  let negs = ["don't", "dont", "do not", "never", "no need to", "stop", "won't", "wont", "will not", "shouldn't", "shouldnt", "can't", "cant", "cannot"]
+  let verbs = ["send", "attach", "share", "upload", "forward", "open", "post", "paste", "give"]
+  let exts = ["pdf", "png", "jpg", "jpeg", "webp", "heic", "gif", "tif", "tiff", "bmp", "svg", "m4a", "mp3", "wav", "mp4", "mov", "m4v", "avi", "mkv", "webm", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "tsv", "md", "markdown", "txt", "rtf", "odt", "ods", "odp", "zip", "tar", "gz", "tgz", "7z", "rar", "fig", "sketch", "key", "pages", "numbers", "psd", "ai", "json", "yaml", "yml", "log", "epub"]
+  for i in 0..<n {
+    if i > 0 && is_word_cp(cps[i - 1]) { continue }
+    for neg in negs {
+      let mut pos = match_en_cps(cps, i, neg)
+      if pos < 0 || pos >= n || !is_ws_cp(cps[pos]) { continue }
+      while pos < n && is_ws_cp(cps[pos]) { pos += 1 }
+      for _ in 0..<3 {
+        let ws = pos; while pos < n && is_word_cp(cps[pos]) { pos += 1 }
+        if pos == ws { break }
+        if verbs.contains(proactivity_encode_codepoints(cps, start=ws, end=pos)) { return true }
+        if pos >= n || !is_ws_cp(cps[pos]) { break }
+        while pos < n && is_ws_cp(cps[pos]) { pos += 1 }
+      }
+    }
+    for ph in ["not sending", "not attaching", "not sharing", "not uploading", "no attachment", "no attachments", "no file", "no files", "no pdf", "no pdfs", "no image", "no images", "no screenshot", "no screenshots", "no doc", "no docs"] {
+      let pe = match_en_cps(cps, i, ph)
+      if pe >= 0 && (pe == n || !is_word_cp(cps[pe])) { return true }
+    }
+    let no_e = match_en_cps(cps, i, "no")
+    if no_e >= 0 && (no_e == n || !is_word_cp(cps[no_e])) {
+      let mut p = no_e; while p < n && is_ws_cp(cps[p]) { p += 1 }
+      if p < n && [44, 0xFF0C, 59, 0xFF1B, 33, 0xFF01].contains(cps[p]) { return true }
+      if p > no_e && p < n {
+        if [34, 0x300C, 96].contains(cps[p]) { return true }
+        let mut q = p; while q < n && !is_ws_cp(cps[q]) { q += 1 }
+        for dot in (p + 1)..<q {
+          if cps[dot] != 46 { continue }
+          for ext in exts { let ee = match_en_cps(cps, dot + 1, ext); if ee >= 0 && (ee == q || !is_word_cp(cps[ee])) { return true } }
+        }
+      }
+    }
+    for v in ["send", "share", "attach", "forward"] {
+      let ve = match_en_cps(cps, i, v)
+      if ve < 0 || (ve < n && is_word_cp(cps[ve])) { continue }
+      for k in 0..<31 {
+        let p = ve + k
+        if p >= n || [46, 33, 63, 59, 10].contains(cps[p]) { break }
+        if p > ve && is_word_cp(cps[p - 1]) { continue }
+        for tail in ["later", "tomorrow", "next week", "next time"] {
+          let mut te = match_en_cps(cps, p, tail)
+          if te >= 0 && (te == n || !is_word_cp(cps[te])) {
+            while te < n && is_ws_cp(cps[te]) { te += 1 }
+            if te == n || [46, 33, 63, 59, 44, 0xFF0C, 0x3002, 0xFF01, 0xFF1F, 0xFF1B].contains(cps[te]) { return true }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
 pub fn has_hard_refusal(text : String) -> Bool {
   let norm = normalize_quotes_dashes(text)
   let lower = proactivity_ascii_lower(norm)
   let cn_direct = [
     "算了", "取消", "免了", "不发了", "不传了", "不给了",
-    "不要发", "不要传", "不要附", "不要给", "不要分享", "不要上传", "不要转发",
-    "不用发", "不用传", "不用给", "不必发", "无需发", "不需要发", "没必要发",
-    "不能发", "不可以发", "不准发", "不许发", "切勿发", "严禁发", "禁止发",
-    "先不发", "暂不发", "暂时不发", "不打算发", "不想发",
-    "别发", "别传", "别附", "别给", "别分享", "别上传", "别转发",
-    "明天再发", "明天我再发", "明早再发", "明晚再发", "后天再发", "下周再发", "下次再发",
-    "回头再发", "晚点再发", "晚些再发", "稍后再发", "改天再发", "过两天再发", "待会再发", "等会再发", "等会儿再发",
-    "之后再发", "以后再发", "已经发", "已经传", "已经给", "刚才发", "刚刚发", "早就发", "发过了", "发过去了", "传过了",
+    "已经发", "已经传", "已经给", "刚才发", "刚刚发", "早就发", "刚才传", "刚刚传", "早就传", "刚才给", "刚刚给", "早就给", "发过了", "发过去了", "传过了", "传过去了",
   ]
-  if contains_any(norm, cn_direct) {
+  if contains_any(norm, cn_direct) || has_cn_refusal_window(norm) {
     return true
   }
   let en_direct = [
-    "don't send", "dont send", "do not send", "never send", "no need to send", "won't send", "will not send", "shouldn't send", "can't send", "cannot send",
-    "don't attach", "do not attach", "never attach", "won't attach", "will not attach",
-    "don't share", "do not share", "never share", "won't share", "will not share",
-    "don't upload", "do not upload", "never upload", "don't forward", "do not forward",
     "never mind", "nevermind", "forget it", "forget that", "forget about it",
-    "not sending", "not attaching", "not sharing", "not uploading",
     "already sent", "already shared", "already attached", "already uploaded", "already forwarded",
     "sent already", "sent it already", "shared already", "shared it already",
     "not sure if i should", "not sure whether i should", "not sure if we should", "not sure whether we should",
-    "no attachment", "no attachments", "no file", "no files", "no pdf", "no image", "no screenshot", "no doc",
-    "send later", "send it later", "send tomorrow", "send it tomorrow", "send next week", "send next time",
-    "share later", "share tomorrow", "attach later", "forward later",
   ]
-  if contains_any(lower, en_direct) {
+  if contains_any(lower, en_direct) || has_en_refusal_window(lower) {
     return true
   }
   if has_ascii_word(lower, "cancel") {
@@ -515,7 +625,7 @@ pub fn has_send_or_file_cue(text : String) -> Bool {
     "pdf", "ppt", "docx", "xlsx", "csv", "zip", "png", "jpg", "jpeg", "mov", "mp4",
   ]
   for w in en_words {
-    if has_ascii_word(lower, w) {
+    if has_ascii_word(lower, w) || has_ascii_word(lower, w + "s") {
       return true
     }
   }
@@ -546,6 +656,21 @@ pub fn lane_f_entry(text : String, allow_short~ : Bool = false) -> LaneFEntry {
     return LaneFEntry::Refused
   }
   LaneFEntry::Evaluate
+}
+
+fn is_ascii_word_byte(c : Int) -> Bool { is_ascii_alnum(c) || c == 95 }
+pub fn is_benign_append(prev_text : String, next_text : String) -> Bool {
+  if has_hard_refusal(next_text) || proactivity_decode_codepoints(next_text.trim().to_string()).length() > LANE_F_MAX_TEXT_CHARS { return false }
+  let (pm, nm) = (parse_file_mention(prev_text), parse_file_mention(next_text))
+  if pm.has_explicit_mention != nm.has_explicit_mention || pm.targets.length() != nm.targets.length() { return false }
+  for i in 0..<pm.targets.length() { if pm.targets[i].name != nm.targets[i].name { return false } }
+  if has_send_or_file_cue(prev_text) && !has_send_or_file_cue(next_text) { return false }
+  if lane_f_substance(next_text) == lane_f_substance(prev_text) { return true }
+  if !next_text.starts_with(prev_text) || prev_text.trim().to_string() == "" { return false }
+  let suffix = next_text.slice(prev_text.length(), next_text.length()).to_string(); let (pb, sb) = (prev_text.to_bytes(), suffix.to_bytes())
+  if pb.length() > 0 && sb.length() > 0 && is_ascii_word_byte(pb[pb.length() - 1].to_int() & 0xFF) && is_ascii_word_byte(sb[0].to_int() & 0xFF) { return false }
+  for cp in proactivity_decode_codepoints(suffix) { if is_clause_break(cp) { return false } }
+  proactivity_decode_codepoints(suffix.trim().to_string()).length() <= 12 && lane_f_entry(next_text) == LaneFEntry::Evaluate
 }
 
 // --- Explicit file-name parsing (1:1 with file-target.ts) ---
@@ -913,7 +1038,10 @@ fn str_has_digit(s : String) -> Bool {
 }
 
 pub fn simple_token_overlap(text : String, file_name : String) -> Int {
-  let haystack = nfkc_lower(text)
+  token_overlap_lower(nfkc_lower(text), file_name)
+}
+
+fn token_overlap_lower(haystack : String, file_name : String) -> Int {
   let ext = proactivity_extname(file_name)
   let stem_raw = if ext != "" && file_name.length() >= ext.length() {
     file_name.slice(0, file_name.length() - ext.length()).to_string()
@@ -1051,6 +1179,7 @@ pub struct FileDecideResponse {
   pub pick : String
   pub top1_bp : Int
   pub margin_bp : Int
+  pub skipped_reason : Option[String]
 }
 
 pub fn file_decide_request_to_json(req : FileDecideRequest) -> String {
@@ -1134,6 +1263,12 @@ pub fn file_decide_response_from_json(raw : String) -> Option[FileDecideResponse
     Ok(v) =>
       match v {
         json::Json::Object(_) => {
+          if v.get("ok") is Some(json::Json::Bool(false)) {
+            return match json_field_str(v, "skipped_reason") {
+              Some(sr) if sr != "" => Some(FileDecideResponse::{ need_bp: 0, pick: "", top1_bp: 0, margin_bp: 0, skipped_reason: Some(sr) })
+              _ => None
+            }
+          }
           let need_bp = match json_field_int(v, "need_bp") {
             Some(n) => n
             None => return None
@@ -1150,7 +1285,7 @@ pub fn file_decide_response_from_json(raw : String) -> Option[FileDecideResponse
             Some(n) => n
             None => return None
           }
-          Some(FileDecideResponse::{ need_bp, pick, top1_bp, margin_bp })
+          Some(FileDecideResponse::{ need_bp, pick, top1_bp, margin_bp, skipped_reason: None })
         }
         _ => None
       }
@@ -1174,7 +1309,6 @@ pub struct LaneFCandidate {
 #derive(Eq)
 pub enum LaneFVia {
   T0A
-  T0B
   T1
 }
 
@@ -1242,7 +1376,11 @@ pub struct LaneFEngine {
   working_set : Option[WorkingSet]
   home_directory : String
   stat_probe : (String) -> Option[HotFileStat]
+  verify_batch : Option[(Array[String], (Option[Array[Option[HotFileStat]]]) -> Unit) -> Unit]
   spotlight_probe : (String) -> LaneFSpotlightResult
+  // (the Spotlight query run off the render thread, its paths already made real: answered once, `None` past its
+  // deadline or once let go; what it gives back lets it go)
+  spotlight_async : Option[(String, (Option[LaneFSpotlightResult]) -> Unit) -> (() -> Unit)]
   realpath_probe : (String) -> Option[String]
   file_decide : Option[(FileDecideRequest, (Option[FileDecideResponse]) -> Unit) -> Unit]
   set_timer : (Int64, () -> Unit) -> () -> Unit
@@ -1259,7 +1397,7 @@ pub struct LaneFEngine {
 }
 
 ///|
-/// Status-only record of Lane F's last decision: `show` with its via (`T0-A`, `T0-B`, `T1`) or `abstain` with its
+/// Status-only record of Lane F's last decision: `show` with its via (`T0-A`, `T1`) or `abstain` with its
 /// reason (at most 64 code points), and when (wall-clock ms).
 #derive(Eq)
 pub struct LaneFEvalDiag {
@@ -1283,7 +1421,6 @@ pub fn proactivity_diag_clip(s : String, max : Int) -> String {
 pub fn LaneFVia::to_wire(self : LaneFVia) -> String {
   match self {
     LaneFVia::T0A => "T0-A"
-    LaneFVia::T0B => "T0-B"
     LaneFVia::T1 => "T1"
   }
 }
@@ -1294,7 +1431,9 @@ pub fn LaneFEngine::new(
   pool : HotFilePool,
   home_directory : String,
   stat_probe : (String) -> Option[HotFileStat],
+  verify_batch~ : Option[(Array[String], (Option[Array[Option[HotFileStat]]]) -> Unit) -> Unit] = None,
   spotlight_probe~ : (String) -> LaneFSpotlightResult = fn(_q) { LaneFSpotlightResult::{ paths: [], truncated: false } },
+  spotlight_async~ : Option[(String, (Option[LaneFSpotlightResult]) -> Unit) -> (() -> Unit)] = None,
   realpath_probe~ : (String) -> Option[String] = fn(p) { Some(p) },
   file_decide~ : Option[(FileDecideRequest, (Option[FileDecideResponse]) -> Unit) -> Unit] = None,
   set_timer~ : (Int64, () -> Unit) -> () -> Unit = fn(_ms, _run) { fn() { () } },
@@ -1314,7 +1453,9 @@ pub fn LaneFEngine::new(
     working_set,
     home_directory,
     stat_probe,
+    verify_batch,
     spotlight_probe,
+    spotlight_async,
     realpath_probe,
     file_decide,
     set_timer,
@@ -1345,10 +1486,18 @@ pub fn LaneFEngine::reset(self : LaneFEngine) -> Unit {
   self.last_eval = None
 }
 
+fn sanitize_skipped_reason(raw : String) -> String {
+  match raw {
+    "budget_exhausted" | "yielded" | "rate_limited" | "timeout" | "no_thread_context" | "no_peer_turn" => raw
+    _ => "unknown"
+  }
+}
+
 fn lane_f_funnel_stage(decision : LaneFDecision) -> String {
   match decision {
-    LaneFDecision::Show(LaneFVia::T1, _) => "t1_shown"
-    LaneFDecision::Show(_, _) => "t0_direct"
+    LaneFDecision::Show(LaneFVia::T1, _) => "t1_selected"
+    LaneFDecision::Show(_, _) => "t0_selected"
+    LaneFDecision::Abstain(reason, _) if reason.starts_with("t1_skipped:") => "t1_skipped"
     LaneFDecision::Abstain(reason, timed_out) =>
       match reason {
         "hard_refusal" => "hard_refusal"
@@ -1439,36 +1588,81 @@ fn LaneFEngine::verify(self : LaneFEngine, files : Array[HotFile], via_spotlight
   out
 }
 
-fn LaneFEngine::spotlight_candidates(
+fn LaneFEngine::verify_files(self : LaneFEngine, input : LaneFInput, files : Array[HotFile], via_spotlight : Bool, expected_hot_rev : Option[Int], k : (Array[LaneFCandidate], Bool) -> Unit) -> Unit {
+  if files.length() == 0 { return k([], false) }
+  match self.verify_batch {
+    None => k(self.verify(files, via_spotlight), false)
+    Some(batch_fn) => {
+      let paths : Array[String] = []
+      for f in files { paths.push(f.path) }
+      let mut settled = false
+      self.next_flight += 1
+      let fid = self.next_flight
+      let rm = fn() { for i in 0..<self.in_flight.length() { if self.in_flight[i].0 == fid { let _ = self.in_flight.remove(i); break } } }
+      self.in_flight.push((fid, fn() { if !settled { settled = true; rm(); (self.on_funnel)("abstained_other") } }))
+      batch_fn(paths, fn(stats_opt : Option[Array[Option[HotFileStat]]]) {
+        if settled { return }
+        settled = true; rm()
+        let stats = match stats_opt { Some(s) => s; None => { (self.on_funnel)("abstained_other"); return } }
+        if !(input.is_guard_current)(input.decision_guard) { return k([], true) }
+        let rev_ok = !via_spotlight && expected_hot_rev == Some(self.pool.rev)
+        let out : Array[LaneFCandidate] = []
+        let n = if stats.length() < files.length() { stats.length() } else { files.length() }
+        for i in 0..<n {
+          if stats[i] is Some(stat) {
+            if rev_ok { self.pool.set_stat(files[i].path, Some(stat)) }
+            out.push(LaneFCandidate::{ file: files[i], stat, via_spotlight })
+          }
+        }
+        k(out, stats.length() < files.length())
+      })
+    }
+  }
+}
+
+fn LaneFEngine::spotlight_candidates_async(
   self : LaneFEngine,
+  input : LaneFInput,
   query : String,
-  input_text : String,
   targets : Array[FileTarget],
-  is_dismissed : (String) -> Bool,
-) -> (Array[LaneFCandidate], Bool) {
+  k : (Array[LaneFCandidate], Bool) -> Unit,
+) -> Unit {
+  match self.spotlight_async {
+    Some(ask) => {
+      // (as `verify_files`: one answer, and a decision let go settles it without one)
+      let mut settled = false
+      self.next_flight += 1
+      let fid = self.next_flight
+      let rm = fn() { for i in 0..<self.in_flight.length() { if self.in_flight[i].0 == fid { let _ = self.in_flight.remove(i); break } } }
+      let mut cancel : () -> Unit = fn() { () }
+      self.in_flight.push((fid, fn() { if !settled { settled = true; rm(); (self.on_funnel)("abstained_other"); cancel() } }))
+      cancel = ask(query, fn(res : Option[LaneFSpotlightResult]) {
+        if settled { return }
+        settled = true; rm()
+        if !(input.is_guard_current)(input.decision_guard) { return k([], true) }
+        self.spotlight_found(input, res.unwrap_or(LaneFSpotlightResult::{ paths: [], truncated: false }), targets, k)
+      })
+    }
+    None => self.spotlight_found(input, (self.spotlight_probe)(query), targets, k)
+  }
+}
+
+fn LaneFEngine::spotlight_found(
+  self : LaneFEngine,
+  input : LaneFInput,
+  res : LaneFSpotlightResult,
+  targets : Array[FileTarget],
+  k : (Array[LaneFCandidate], Bool) -> Unit,
+) -> Unit {
   let now = (self.now_ms)()
-  let res = (self.spotlight_probe)(query)
   let seen : Map[String, Bool] = Map::new()
   let paths : Array[String] = []
   for raw_p in res.paths {
     match (self.realpath_probe)(raw_p) {
       Some(canonical) => {
-        if seen.get(canonical) is Some(_) {
-          continue
-        }
+        if seen.get(canonical) is Some(_) { continue }
         seen.set(canonical, true)
-        if hot_file_rejection(canonical, self.home_directory, []) is Some(_) {
-          continue
-        }
-        if self.pool.get(canonical) is Some(_) {
-          continue
-        }
-        if is_dismissed(canonical) {
-          continue
-        }
-        if !file_matches_targets(proactivity_basename(canonical), input_text, targets) {
-          continue
-        }
+        if hot_file_rejection(canonical, self.home_directory, []) is Some(_) || self.pool.get(canonical) is Some(_) || (input.is_dismissed)(canonical) || !file_matches_targets(proactivity_basename(canonical), input.text, targets) { continue }
         paths.push(canonical)
       }
       None => ()
@@ -1481,30 +1675,15 @@ fn LaneFEngine::spotlight_candidates(
     let p = paths[i]
     let file_name = proactivity_basename(p)
     let raw_ext = proactivity_extname(file_name)
-    let ext = if raw_ext.starts_with(".") {
-      proactivity_ascii_lower(raw_ext.slice(1, raw_ext.length()).to_string())
-    } else {
-      ""
-    }
+    let ext = if raw_ext.starts_with(".") { proactivity_ascii_lower(raw_ext.slice(1, raw_ext.length()).to_string()) } else { "" }
     files.push(HotFile::{
-      direct_path: false,
-      path: p,
-      file_name,
-      ext,
-      tier: HotFileTier::T1,
-      sources: [],
-      first_seen_ms: now,
-      last_seen_ms: now,
-      t0_seen_ms: None,
-      source_edges: [],
-      stat: None,
-      recommended: false,
-      opened_at_ms: None,
-      modified_at_ms: None,
-      context: None,
+      direct_path: false, path: p, file_name, ext, tier: HotFileTier::T1, sources: [],
+      first_seen_ms: now, last_seen_ms: now, t0_seen_ms: None, source_edges: [],
+      stat: None, recommended: false, opened_at_ms: None, modified_at_ms: None, context: None,
+      ephemeral_expires_at_ms: None,
     })
   }
-  (self.verify(files, true), truncated)
+  self.verify_files(input, files, true, None, fn(verified, incomplete) { k(verified, truncated || incomplete) })
 }
 
 fn LaneFEngine::decide_named(
@@ -1520,81 +1699,58 @@ fn LaneFEngine::decide_named(
       all_named.push(file)
     }
   }
-  let mut truncated = all_named.length() > LANE_F_MAX_CANDIDATES
+  let truncated0 = all_named.length() > LANE_F_MAX_CANDIDATES
   let head : Array[HotFile] = []
   let take_n = if all_named.length() < LANE_F_MAX_CANDIDATES { all_named.length() } else { LANE_F_MAX_CANDIDATES }
   for i in 0..<take_n {
     head.push(all_named[i])
   }
-  let mut candidates = self.verify(head, false)
-  if !(input.is_guard_current)(input.decision_guard) {
-    return k(LaneFDecision::Abstain("context_moved", false))
-  }
-  let query = match mention.spotlight_query {
-    Some(q) => Some(q)
-    None => spotlight_query_of(mention.targets)
-  }
-  if candidates.length() == 0 {
-    match query {
-      Some(q) => {
-        let (found, found_trunc) = self.spotlight_candidates(q, input.text, mention.targets, input.is_dismissed)
-        if !(input.is_guard_current)(input.decision_guard) {
-          return k(LaneFDecision::Abstain("context_moved", false))
-        }
-        candidates = found
-        truncated = truncated || found_trunc
+  let after_spotlight = fn(candidates : Array[LaneFCandidate], truncated : Bool) {
+    if input.local_match_enabled && !truncated && mention.mention_count <= 1 && mention.targets.length() <= 1 && candidates.length() == 1 && (candidates[0].file.tier == HotFileTier::T0 || candidates[0].via_spotlight) {
+      (self.on_funnel)("t0_exact_selected")
+      return k(LaneFDecision::Show(LaneFVia::T0A, candidates[0]))
+    }
+    if input.cloud_rank_enabled && self.recall_pool is Some(rp) {
+      let seen : Map[String, Bool] = Map::new()
+      for c in candidates { seen.set(c.file.path, true) }
+      let extra : Array[HotFile] = []
+      let room = LANE_F_MAX_CANDIDATES - candidates.length()
+      for file in rp.entries() {
+        if extra.length() >= room { break }
+        if file_matches_targets(file.file_name, input.text, mention.targets) && seen.get(file.path) is None && !(input.is_dismissed)(file.path) { extra.push(file) }
       }
-      None => ()
-    }
-  }
-  if input.local_match_enabled &&
-    !truncated &&
-    mention.mention_count <= 1 &&
-    mention.targets.length() <= 1 &&
-    candidates.length() == 1 {
-    let only = candidates[0]
-    if only.file.tier == HotFileTier::T0 || only.via_spotlight {
-      return k(LaneFDecision::Show(LaneFVia::T0A, only))
-    }
-  }
-  if input.cloud_rank_enabled {
-    match self.recall_pool {
-      Some(rp) => {
-        let seen : Map[String, Bool] = Map::new()
-        for c in candidates {
-          seen.set(c.file.path, true)
-        }
-        let extra : Array[HotFile] = []
-        let room = LANE_F_MAX_CANDIDATES - candidates.length()
-        if room > 0 {
-          for file in rp.entries() {
-            if extra.length() >= room {
-              break
-            }
-            if file_matches_targets(file.file_name, input.text, mention.targets) &&
-              seen.get(file.path) is None &&
-              !(input.is_dismissed)(file.path) {
-              extra.push(file)
-            }
-          }
-        }
-        if extra.length() > 0 {
-          let extra_verified = self.verify(extra, false)
-          for c in extra_verified {
-            candidates.push(c)
-          }
-          if !(input.is_guard_current)(input.decision_guard) {
-            return k(LaneFDecision::Abstain("context_moved", false))
-          }
-        }
+      if extra.length() > 0 {
+        self.verify_files(input, extra, false, None, fn(extra_v, _) {
+          if !(input.is_guard_current)(input.decision_guard) { return k(LaneFDecision::Abstain("context_moved", false)) }
+          for c in extra_v { candidates.push(c) }
+          if candidates.length() == 0 { return k(LaneFDecision::Abstain("named_file_not_found", false)) }
+          self.rank_remotely(input, candidates, started_mono, k)
+        })
+        return
       }
-      None => ()
     }
+    if candidates.length() == 0 { return k(LaneFDecision::Abstain("named_file_not_found", false)) }
+    self.rank_remotely(input, candidates, started_mono, k)
   }
-  if candidates.length() == 0 {
-    return k(LaneFDecision::Abstain("named_file_not_found", false))
-  }
-  self.rank_remotely(input, candidates, started_mono, k)
+  let hot_rev = self.pool.rev
+  let recall_rev = match self.recall_pool { Some(rp) => rp.rev; None => 0 }
+  self.verify_files(input, head, false, Some(hot_rev), fn(head_cands, head_incomplete) {
+    if !(input.is_guard_current)(input.decision_guard) { return k(LaneFDecision::Abstain("context_moved", false)) }
+    let cur_recall_rev = match self.recall_pool { Some(rp) => rp.rev; None => 0 }
+    if self.pool.rev != hot_rev || cur_recall_rev != recall_rev { return k(LaneFDecision::Abstain("pool_changed", false)) }
+    let truncated = truncated0 || head_incomplete
+    let query = match mention.spotlight_query { Some(q) => Some(q); None => spotlight_query_of(mention.targets) }
+    if head_cands.length() == 0 && query is Some(q) {
+      self.spotlight_candidates_async(input, q, mention.targets, fn(found, found_trunc) {
+        if !(input.is_guard_current)(input.decision_guard) { return k(LaneFDecision::Abstain("context_moved", false)) }
+        let cur_r2 = match self.recall_pool { Some(rp) => rp.rev; None => 0 }
+        if self.pool.rev != hot_rev || cur_r2 != recall_rev { return k(LaneFDecision::Abstain("pool_changed", false)) }
+        after_spotlight(found, truncated || found_trunc)
+      })
+      return
+    }
+    after_spotlight(head_cands, truncated)
+  })
 }
 
 fn is_fresh_t0(file : HotFile, at_ms : Int64) -> Bool {
@@ -1642,7 +1798,68 @@ fn scored_before(a : ScoredHotFile, b : ScoredHotFile) -> Bool {
   a.file.last_seen_ms > b.file.last_seen_ms
 }
 
-fn LaneFEngine::decide_unnamed(
+pub fn is_l0_fresh_t0(file : HotFile, at_ms : Int64) -> Bool { file.tier == HotFileTier::T0 && (match file.t0_seen_ms { Some(t0) => at_ms - t0 <= LANE_F_L0_FRESH_T0_WINDOW_MS && t0 <= at_ms + 5000L; None => false }) }
+fn has_any_ascii_word(lower : String, words : Array[String]) -> Bool { for w in words { if has_ascii_word(lower, w) || has_ascii_word(lower, w + "s") { return true } }; false }
+fn has_any_exact_ascii_word(lower : String, words : Array[String]) -> Bool { for w in words { if has_ascii_word(lower, w) { return true } }; false }
+fn l0_objects() -> Array[(String, Array[String], Array[String])] { [("image", ["截图", "截屏", "图片", "照片", "原图", "配图", "大图", "长图", "发张图", "发一张图", "发个图", "附个图"], ["screenshot", "image", "photo", "picture", "png", "jpg", "jpeg", "webp", "heic", "gif"]), ("video", ["视频", "录屏"], ["video", "recording", "mp4", "mov", "m4v", "avi", "mkv", "webm"]), ("audio", ["音频", "录音"], ["audio", "mp3", "m4a", "wav"]), ("archive", ["压缩包"], ["archive", "zip", "tar", "gz", "tgz", "7z", "rar"]), ("pdf", [], ["pdf"]), ("sheet", ["表格"], ["spreadsheet", "sheet", "xls", "xlsx", "csv"]), ("slide", ["幻灯片"], ["slide", "deck", "ppt", "pptx"]), ("doc", ["文档", "报告", "合同", "报价", "发票", "简历", "账单", "方案"], ["doc", "document", "docx", "contract", "invoice", "resume", "report"]), ("any", ["文件", "附件"], ["file", "attachment"])] }
+fn l0_en_fam(w : String) -> Option[String] { for r in l0_objects() { if list_has(r.2, w) || (w != "audios" && w.ends_with("s") && list_has(r.2, w.slice(0, w.length() - 1).to_string())) { return Some(r.0) } }; None }
+fn l0_compat(fam : String, req : String) -> Bool { req == "any" || req == fam || (fam == "pdf" && req == "doc") }
+fn l0_eval_clause(c : String, fam : Option[String]) -> Int {
+  let cl = proactivity_ascii_lower(c); let b = cl.to_bytes(); let n = b.length(); let t : Array[String] = []; let mut i = 0
+  while i < n { if is_ascii_alnum(b[i].to_int() & 0xFF) { let s = i; i += 1; while i < n && (is_ascii_alnum(b[i].to_int() & 0xFF) || ((b[i].to_int() & 0xFF) == 39 && i + 1 < n && is_ascii_alnum(b[i + 1].to_int() & 0xFF))) { i += 1 }; let w = Bytes::new(i - s); for k in 0..<(i - s) { w[k] = b[s + k] }; t.push(w.to_string()) } else { i += 1 } }
+  let fams : Array[String] = []; for r in l0_objects() { if contains_any(c, r.1) { fams.push(r.0) } }; for w in t { if l0_en_fam(w) is Some(f) && !list_has(fams, f) { fams.push(f) } }
+  let mut hit = false; let mut cc = c; for ns in ["沙发", "开发", "头发", "出发", "爆发", "启发", "研发", "批发"] { while cc.contains(ns) { cc = cc.replace(ns, " ") } }; if (contains_any(cc, ["发你", "发给你", "发一下", "发过去", "发过来", "发出来", "发张", "发一张", "发份", "发个", "传你", "传给你", "传一下", "传过去", "附上", "附个", "附一下", "贴一下", "贴给你", "甩你", "转你", "转给你", "给你看", "同步给你"]) && fams.length() > 0) || has_any_exact_ascii_word(cl, ["please see attached", "please find attached", "attached is", "attached are", "attached here"]) { hit = true; if fam is Some(fm) { for req in fams { if !l0_compat(fm, req) { return -1 } } } }
+  let m = t.length(); for p in 0..<m { let (a, b1, c1) = (t[p], if p + 1 < m { t[p + 1] } else { "" }, if p + 2 < m { t[p + 2] } else { "" }); let end = if p == 0 && list_has(["sending", "attaching", "attach", "sharing", "uploading"], a) { 1 } else if a == "here's" { p + 1 } else if (a == "here" && (b1 == "is" || b1 == "are")) || (a == "i'll" && list_has(["send", "attach", "share"], b1)) || (a == "i'm" && list_has(["sending", "attaching", "sharing", "uploading"], b1)) { p + 2 } else if a == "i" && ((b1 == "will" && list_has(["send", "attach", "share"], c1)) || (b1 == "am" && list_has(["sending", "attaching", "sharing", "uploading"], c1))) { p + 3 } else { -1 }; if end < 0 { continue }; let mut j = end; if j < m && (t[j] == "you" || t[j] == "over") { j += 1 }; if j < m && list_has(["the", "my", "our", "this", "that", "a", "an"], t[j]) { j += 1 }; if j < m && l0_en_fam(t[j]) is Some(req) { hit = true; if fam is Some(fm) { if req == "any" { for r in fams { if !l0_compat(fm, r) { return -1 } } } else if !l0_compat(fm, req) { return -1 } } } }; if hit { 1 } else { 0 }
+}
+fn l0_eval_text(text : String, fam : Option[String]) -> Bool {
+  let norm = normalize_quotes_dashes(text); let lower = proactivity_ascii_lower(norm); if contains_any(norm, ["?", "？", "怎么", "如何", "咋", "能不能", "能否", "要不", "吗", "可以发", "可以传", "可以给", "可以帮"]) || has_any_exact_ascii_word(lower, ["how to", "can i", "can you", "could you", "should i", "would you", "will you", "do you", "did you", "have you", "are you", "thanks for", "thank you for"]) { return false }
+  let mut s = norm; for d in ["，", "。", "！", "？", "；", ",", ";", "!", "\r"] { while s.contains(d) { s = s.replace(d, "\n") } }; let b = s.to_bytes(); let n = b.length(); let mut start = 0; let mut hit = false; for i in 0..<(n + 1) { let nx = if i + 1 < n { b[i + 1].to_int() & 0xFF } else { 32 }; if i == n || (b[i].to_int() & 0xFF) == 10 || ((b[i].to_int() & 0xFF) == 46 && (nx == 32 || nx == 9 || nx == 10 || nx == 13)) { if i > start { let seg = Bytes::new(i - start); for k in 0..<(i - start) { seg[k] = b[start + k] }; let r = l0_eval_clause(seg.to_string(), fam); if r < 0 { return false }; if r > 0 { hit = true } }; start = i + 1 } }; hit
+}
+pub fn has_strong_l0_send_cue(text : String) -> Bool { l0_eval_text(text, None) }
+pub fn matches_l0_for_file(text : String, file : HotFile) -> Bool { !has_dotted_ext_conflict(proactivity_ascii_lower(normalize_quotes_dashes(text)), file.ext) && l0_eval_text(text, Some(file_family_of(file))) }
+fn has_dotted_ext_conflict(lower : String, ext : String) -> Bool {
+  let b = lower.to_bytes(); let n = b.length(); let mut i = 0
+  while i < n {
+    let prev = if i > 0 { b[i - 1].to_int() & 0xFF } else { 0 }
+    if (b[i].to_int() & 0xFF) == 46 && (i == 0 || (!is_word_cp(prev) && prev != 46)) {
+      let s = i + 1; let mut j = s; while j < n && is_ascii_alnum(b[j].to_int() & 0xFF) { j += 1 }
+      if j - s >= 2 && j - s <= 8 && is_ascii_alpha(b[s].to_int() & 0xFF) && (j == n || (b[j].to_int() & 0xFF) != 95) {
+        let eb = Bytes::new(j - s); for k in 0..<(j - s) { eb[k] = b[s + k] }; if eb.to_string() != ext { return true }
+      }
+      i = j
+    } else { i += 1 }
+  }
+  false
+}
+fn file_family_of(file : HotFile) -> String {
+  if is_thumbnail_candidate(file.ext) || file.sources.contains(HotFileSource::Screenshot) { return "image" }
+  if file.ext == "pdf" { return "pdf" }
+  for p in [("video", ["mp4", "mov", "m4v", "avi", "mkv", "webm"]), ("audio", ["m4a", "mp3", "wav"]), ("archive", ["zip", "tar", "gz", "tgz", "7z", "rar"]), ("sheet", ["xls", "xlsx", "csv", "tsv", "numbers", "ods"]), ("slide", ["ppt", "pptx", "key", "odp"]), ("doc", ["doc", "docx", "pages", "rtf", "txt", "md", "markdown", "odt", "epub"])] { if list_has(p.1, file.ext) { return p.0 } }
+  "other"
+}
+pub fn has_l0_media_conflict(text : String, file : HotFile) -> Bool {
+  let lower = proactivity_ascii_lower(normalize_quotes_dashes(text)); if has_dotted_ext_conflict(lower, file.ext) { return true }
+  let fam = file_family_of(file); let mut any_req = false
+  for r in l0_objects() { if r.0 != "any" && (contains_any(text, r.1) || has_any_ascii_word(lower, r.2)) { any_req = true; if l0_compat(fam, r.0) { return false } } }
+  any_req
+}
+fn LaneFEngine::decide_unnamed(self : LaneFEngine, input : LaneFInput, started_mono : Int64, k : (LaneFDecision) -> Unit) -> Unit {
+  if input.local_match_enabled && input.text.trim().to_string() != "" && has_strong_l0_send_cue(input.text) {
+    let now = (self.now_ms)(); let fresh_t0s : Array[HotFile] = []
+    for file in self.pool.entries() { if is_l0_fresh_t0(file, now) && !(input.is_dismissed)(file.path) { fresh_t0s.push(file); if fresh_t0s.length() > 1 { break } } }
+    if fresh_t0s.length() == 1 && matches_l0_for_file(input.text, fresh_t0s[0]) {
+      let (target_path, hot_rev) = (fresh_t0s[0].path, self.pool.rev)
+      self.verify_files(input, fresh_t0s, false, Some(hot_rev), fn(verified, incomplete) {
+        if !(input.is_guard_current)(input.decision_guard) { return k(LaneFDecision::Abstain("context_moved", false)) }
+        if !incomplete && self.pool.rev == hot_rev && verified.length() == 1 && verified[0].file.path == target_path && is_l0_fresh_t0(verified[0].file, (self.now_ms)()) && matches_l0_for_file(input.text, verified[0].file) { (self.on_funnel)("t0_l0_selected"); return k(LaneFDecision::Show(LaneFVia::T0A, verified[0])) }
+        self.decide_unnamed_cloud(input, started_mono, k)
+      }); return
+    }
+  }
+  self.decide_unnamed_cloud(input, started_mono, k)
+}
+
+fn LaneFEngine::decide_unnamed_cloud(
   self : LaneFEngine,
   input : LaneFInput,
   started_mono : Int64,
@@ -1678,7 +1895,9 @@ fn LaneFEngine::decide_unnamed(
     return k(LaneFDecision::Abstain("no_evidence", false))
   }
 
-  let scored : Array[ScoredHotFile] = []
+  let text_lower = nfkc_lower(input.text)
+  let probe_cap = LANE_F_MAX_CANDIDATES * 2
+  let top : Array[ScoredHotFile] = []
   let mut any_fresh = false
   let mut any_overlap = false
   for file in files {
@@ -1692,7 +1911,7 @@ fn LaneFEngine::decide_unnamed(
       None => (false, 0L, false)
     }
     let working = fresh || front_active
-    let name_overlap = simple_token_overlap(input.text, file.file_name)
+    let name_overlap = token_overlap_lower(text_lower, file.file_name)
     let ctx_overlap = context_token_overlap(input.text, file.context)
     let mod_ms = file.modified_at_ms.unwrap_or(0L)
     let open_ms = file.opened_at_ms.unwrap_or(0L)
@@ -1709,7 +1928,7 @@ fn LaneFEngine::decide_unnamed(
     if name_overlap > 0 || ctx_overlap > 0 {
       any_overlap = true
     }
-    scored.push(ScoredHotFile::{
+    let cand = ScoredHotFile::{
       file,
       fresh,
       working,
@@ -1718,7 +1937,13 @@ fn LaneFEngine::decide_unnamed(
       name_overlap,
       ctx_overlap,
       recency,
-    })
+    }
+    if top.length() < probe_cap || scored_before(cand, top[top.length() - 1]) {
+      let mut j = top.length() - 2
+      if top.length() < probe_cap { top.push(cand); j = top.length() - 2 }
+      while j >= 0 && scored_before(cand, top[j]) { top[j + 1] = top[j]; j = j - 1 }
+      top[j + 1] = cand
+    }
   }
 
   let admitted = (input.anchor is Some(_)) ||
@@ -1729,54 +1954,40 @@ fn LaneFEngine::decide_unnamed(
     return k(LaneFDecision::Abstain("no_evidence", false))
   }
 
-  // Stable insertion sort by scored_before
-  for i in 1..<scored.length() {
-    let key = scored[i]
-    let mut j = i - 1
-    while j >= 0 && scored_before(key, scored[j]) {
-      scored[j + 1] = scored[j]
-      j = j - 1
-    }
-    scored[j + 1] = key
-  }
-
-  let probe_limit = if scored.length() < LANE_F_MAX_CANDIDATES * 2 {
-    scored.length()
-  } else {
-    LANE_F_MAX_CANDIDATES * 2
-  }
   let to_probe : Array[HotFile] = []
-  for i in 0..<probe_limit {
-    to_probe.push(scored[i].file)
+  for item in top {
+    to_probe.push(item.file)
   }
-  let verified = self.verify(to_probe, false)
-  if !(input.is_guard_current)(input.decision_guard) {
-    return k(LaneFDecision::Abstain("context_moved", false))
-  }
-  let candidates : Array[LaneFCandidate] = []
-  let take_n = if verified.length() < LANE_F_MAX_CANDIDATES { verified.length() } else { LANE_F_MAX_CANDIDATES }
-  for i in 0..<take_n {
-    candidates.push(verified[i])
-  }
-  if candidates.length() == 0 {
-    return k(LaneFDecision::Abstain("no_candidates", false))
-  }
-  let post_now = (self.now_ms)()
-  let mut post_evidence = (input.anchor is Some(_)) || has_send_or_file_cue(input.text)
-  if !post_evidence {
-    for c in candidates {
-      if is_fresh_t0(c.file, post_now) ||
-        simple_token_overlap(input.text, c.file.file_name) > 0 ||
-        context_token_overlap(input.text, c.file.context) > 0 {
-        post_evidence = true
-        break
+  let unnamed_hot_rev = self.pool.rev
+  self.verify_files(input, to_probe, false, Some(unnamed_hot_rev), fn(verified, _) {
+    if !(input.is_guard_current)(input.decision_guard) {
+      return k(LaneFDecision::Abstain("context_moved", false))
+    }
+    let candidates : Array[LaneFCandidate] = []
+    let take_n = if verified.length() < LANE_F_MAX_CANDIDATES { verified.length() } else { LANE_F_MAX_CANDIDATES }
+    for i in 0..<take_n {
+      candidates.push(verified[i])
+    }
+    if candidates.length() == 0 {
+      return k(LaneFDecision::Abstain("no_candidates", false))
+    }
+    let post_now = (self.now_ms)()
+    let mut post_evidence = (input.anchor is Some(_)) || has_send_or_file_cue(input.text)
+    if !post_evidence {
+      for c in candidates {
+        if is_fresh_t0(c.file, post_now) ||
+          simple_token_overlap(input.text, c.file.file_name) > 0 ||
+          context_token_overlap(input.text, c.file.context) > 0 {
+          post_evidence = true
+          break
+        }
       }
     }
-  }
-  if !post_evidence {
-    return k(LaneFDecision::Abstain("no_evidence", false))
-  }
-  self.rank_remotely(input, candidates, started_mono, k)
+    if !post_evidence {
+      return k(LaneFDecision::Abstain("no_evidence", false))
+    }
+    self.rank_remotely(input, candidates, started_mono, k)
+  })
 }
 
 fn parse_pick_index(pick : String) -> Int {
@@ -1993,6 +2204,13 @@ fn LaneFEngine::rank_remotely(
         }
         return LaneFDecision::Abstain("t1_no_answer", false)
       }
+    }
+    match response.skipped_reason {
+      Some(sr) => {
+        if !browser { refund_scope_call(true) }
+        return LaneFDecision::Abstain("t1_skipped:" + sanitize_skipped_reason(sr), false)
+      }
+      None => ()
     }
     if !(input.is_guard_current)(input.decision_guard) {
       refund_scope_call(false)

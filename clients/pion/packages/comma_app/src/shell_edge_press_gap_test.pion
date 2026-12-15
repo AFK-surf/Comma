@@ -1,0 +1,420 @@
+// The shell's small parts as the React app has them: the left rail's edge (SidebarPanel.tsx SidebarEdgeToggle,
+// sidebar.css `.comma-sidebar-edge-toggle`) with its hairline and its hint by the pointer, the rail's places' tooltips
+// (SidebarChrome.tsx SidebarItemTooltip), the window bar's history glyphs' press (icon-press-motion.css
+// `.comma-icon-press`), and the gap between Drive's spaces (DriveSpaceRail.tsx `gap-xxs`).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn sep_page(m : comma_app_state::AppModel) -> ui::Tester {
+  let t = page(m, w=1440.0, h=900.0)
+  t.run_for(300.0)
+  t
+}
+
+fn sep_pref(m : comma_app_state::AppModel, key : String, value : String) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, value))))
+}
+
+// (how far the content panel's left edge is in: where the rail's slot ends, read from the window bar's foot down)
+fn sep_edge_x(m : comma_app_state::AppModel) -> Double {
+  if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
+}
+
+// (the edge's hairline as it is drawn now: 1 wide, centred on `x`, most of the window tall; its top, foot and opacity,
+// none drawn (0, 0, 0))
+fn sep_line(t : ui::Tester, x : Double) -> (Double, Double, Double) {
+  let mut out = (0.0, 0.0, 0.0)
+  let mut top = 1.0e9
+  let mut foot = -1.0
+  let mut seen = 0.0
+  for d in t.drawn() {
+    if (d.w - 1.0).abs() < 0.01 && (d.x + 0.5 - x).abs() < 0.01 && d.h > 100.0 {
+      if d.y < top { top = d.y }
+      if d.y + d.h > foot { foot = d.y + d.h }
+      if d.alpha > seen { seen = d.alpha }
+    }
+  }
+  if foot > 0.0 {
+    out = (top, foot, seen)
+  }
+  out
+}
+
+// (a tooltip's bubble where it is drawn: its box and opacity; none (0, 0, 0, 0, 0))
+fn sep_bubble(t : ui::Tester, label : String) -> (Double, Double, Double, Double, Double) {
+  match t.query(view::Role::Tooltip, label=label) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      let mut a = 0.0
+      for d in t.drawn() {
+        if d.words == label && d.x >= x - 0.5 && d.x <= x + w && d.y >= y - 0.5 && d.y <= y + h && d.alpha > a {
+          a = d.alpha
+        }
+      }
+      (x, y, w, h, a)
+    }
+    None => (0.0, 0.0, 0.0, 0.0, 0.0)
+  }
+}
+
+// (the keycaps a tooltip's bubble shows after its words: every other word drawn in it, in the order drawn, a space
+// between them)
+fn sep_caps(t : ui::Tester, label : String) -> String {
+  let out : Array[String] = []
+  match t.query(view::Role::Tooltip, label=label) {
+    Some(n) => {
+      let (x, y, w, h) = n.rect
+      for d in t.drawn() {
+        if d.words != "" && d.words != label && d.alpha > 0.5 && d.x >= x && d.x + d.w <= x + w + 0.5 && d.y >= y && d.y + d.h <= y + h + 0.5 {
+          out.push(d.words)
+        }
+      }
+    }
+    None => ()
+  }
+  out.join(" ")
+}
+
+test "left rail edge: its hairline and its hint follow the pointer, a press folds the rail and its gutter unfolds it" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  let t = sep_page(m)
+  let collapse = msg("shell_collapse_sidebar")
+  let expand = msg("shell_expand_sidebar")
+  let edge = comma_app_state::left_rail_width
+  // (`w-2` inside the rail's slot: the strip is the slot's last 8, nothing of it past the panel's edge)
+  let x = edge - 4.0
+  debug_assert(sep_line(t, edge).2 == 0.0, "no hairline at rest: \{sep_line(t, edge).2}")
+  let strip = t.get(view::Role::Button, label=collapse)
+  debug_assert((strip.rect.0 - (edge - 8.0)).abs() < 0.01 && (strip.rect.2 - 8.0).abs() < 0.01, "the strip is the slot's last 8: \{strip.rect.0} \{strip.rect.2}")
+  t.move_to(x, 400.0)
+  t.run_for(200.0)
+  // (`cursor-col-resize`, whatever Pointer cursors says of ordinary buttons)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "the sidebar-edge cursor")
+  let (top, foot, seen) = sep_line(t, edge)
+  debug_assert(seen == 1.0, "the hairline whole 140ms on: \{seen}")
+  // (short of the panel's corners by --comma-window-inner-corner-radius: the panel runs from the window bar's 42 to the
+  // window's gutter)
+  debug_assert((top - (42.0 + comma_tokens::radius_xl)).abs() < 0.01 && (foot - (900.0 - comma_tokens::space_xs - comma_tokens::radius_xl)).abs() < 0.01, "the hairline stops short of the panel's corners: \{top} \{foot}")
+  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None, "no hint before 300ms")
+  t.run_for(150.0)
+  t.run_for(200.0)
+  let (bx, by, _bw, bh, ba) = sep_bubble(t, collapse)
+  debug_assert(ba == 1.0, "the hint drawn whole: \{ba}")
+  // (`edgeTooltipPointerOffset` 14 to the pointer's right, its middle level with it)
+  debug_assert((bx - (x + 14.0)).abs() < 0.01 && (by + bh / 2.0 - 400.0).abs() < 0.01, "14 right of the pointer, level with it: \{bx} \{by} \{bh}")
+  debug_assert(sep_caps(t, collapse) == "⌘ B", "ToggleLeftSidebar's keycaps after its words: \{sep_caps(t, collapse)}")
+  // (it rides the pointer down the border)
+  t.move_to(x, 620.0)
+  t.run_for(32.0)
+  let (bx2, by2, _bw2, bh2, ba2) = sep_bubble(t, collapse)
+  debug_assert(ba2 == 1.0 && (bx2 - (x + 14.0)).abs() < 0.01 && (by2 + bh2 / 2.0 - 620.0).abs() < 0.01, "it follows the pointer: \{bx2} \{by2} \{ba2}")
+  // (a press hides it at once, and it stays away while the pointer stays)
+  t.press_at(x, 620.0)
+  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None, "gone at the press")
+  t.release(x, 620.0)
+  debug_assert(!m.left_rail_open.get() && !m.rail_shown(), "the press folds the rail")
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None && t.query(view::Role::Tooltip, label=expand) is None, "no hint left behind")
+  debug_assert(sep_line(t, edge).2 == 0.0, "no hairline where the edge was")
+  // (folded, the strip fills the slot's gutter and no more: the panel's own first points are not it)
+  t.move_to(comma_tokens::space_xs + 6.0, 400.0)
+  t.run_for(500.0)
+  debug_assert(t.query(view::Role::Tooltip, label=expand) is None && t.cursor() != view::Cursor::ResizeX, "past the gutter is the panel's")
+  // (`w-2 max-w-full`: the slot's 4 and no more, nothing of it past the window's left edge)
+  let folded = t.get(view::Role::Button, label=expand)
+  debug_assert(folded.rect.0 == 0.0 && folded.rect.2 == comma_tokens::space_xs, "folded, the strip is the gutter's 4 from the window's edge: \{folded.rect.0} \{folded.rect.2}")
+  t.move_to(2.0, 400.0)
+  t.run_for(200.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "the gutter is the edge")
+  debug_assert(sep_line(t, comma_tokens::space_xs).2 == 1.0, "its hairline on the panel's edge: \{sep_line(t, comma_tokens::space_xs).2}")
+  t.run_for(350.0)
+  let (ex, _ey, _ew, _eh, ea) = sep_bubble(t, expand)
+  debug_assert(ea == 1.0 && (ex - 16.0).abs() < 0.01, "Expand sidebar by the pointer: \{ex} \{ea}")
+  debug_assert(sep_caps(t, expand) == "⌘ B", "the same keys unfold it: \{sep_caps(t, expand)}")
+  t.tap(2.0, 400.0)
+  debug_assert(m.left_rail_open.get() && m.rail_shown(), "the gutter unfolds the rail")
+  t.run_for(800.0)
+  debug_assert(t.query(view::Role::Tooltip, label=expand) is None, "its hint gone with the press")
+  t.dispose()
+}
+
+test "left rail edge: its hint shows the shortcut as it is bound now, and keeps its cursor with Pointer cursors on" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  let t = sep_page(m)
+  let collapse = msg("shell_collapse_sidebar")
+  let x = comma_app_state::left_rail_width - 4.0
+  sep_pref(m, "pointerCursors", "true")
+  sep_pref(m, comma_app_state::shortcuts_pref, "toggle-left-sidebar=chord:cmd+shift:KeyL")
+  t.run_for(100.0)
+  t.move_to(x, 300.0)
+  t.run_for(500.0)
+  debug_assert(t.cursor() == view::Cursor::ResizeX, "the edge's cursor is not a button's hand")
+  debug_assert(sep_bubble(t, collapse).4 == 1.0, "the hint")
+  debug_assert(sep_caps(t, collapse) == "⇧ ⌘ L", "the keys it is bound to now: \{sep_caps(t, collapse)}")
+  t.move_to(700.0, 300.0)
+  t.run_for(100.0)
+  debug_assert(t.query(view::Role::Tooltip, label=collapse) is None, "gone as the pointer leaves")
+  sep_pref(m, comma_app_state::shortcuts_pref, "toggle-left-sidebar=-")
+  t.move_to(x, 300.0)
+  t.run_for(500.0)
+  debug_assert(sep_bubble(t, collapse).4 == 1.0 && sep_caps(t, collapse) == "", "unbound: its words alone: \{sep_caps(t, collapse)}")
+  t.dispose()
+}
+
+test "left rail places: each says where it goes beside its icon slot, with its shortcut's keycaps" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  let t = sep_page(m)
+  let inbox = t.get(view::Role::Button, label=msg("nav_inbox"))
+  let (ix, iy, iw, ih) = inbox.rect
+  t.move_to(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_for(200.0)
+  let tip = msg("nav_go_inbox")
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "not before 300ms")
+  t.run_for(400.0)
+  let (bx, by, _bw, bh, ba) = sep_bubble(t, tip)
+  debug_assert(ba == 1.0, "the Inbox's tooltip drawn whole: \{ba}")
+  // (`placement="right"` of the icon slot (`triggerRef`), not of the row: its middle level with the slot's (the 28
+  // under the row's `py-sm`; the row's own middle is its name's first line, 10 lower), to the right of the slot)
+  debug_assert(bx > ix + iw * 0.5 && bx < comma_app_state::left_rail_width + 12.0, "to the right of the slot: \{bx}")
+  debug_assert((by + bh / 2.0 - (iy + comma_tokens::space_sm + 14.0)).abs() < 0.6 && ih > 56.0, "level with the icon slot, not the row: \{by} \{bh} \{iy} \{ih}")
+  let caps = comma_app_state::binding_caps(comma_app_state::binding_in(m.shortcut_table(), comma_app_state::Shortcut::GoInbox), m.platform)
+  debug_assert(caps.length() > 0 && sep_caps(t, tip) == caps.join(" "), "the Inbox's shortcut's keycaps: \{sep_caps(t, tip)}")
+  // (the next place's at once, the first one's gone: the handoff every tooltip has)
+  let home = t.get(view::Role::Button, label=msg("nav_home"))
+  t.move_to(home.rect.0 + home.rect.2 * 0.5, home.rect.1 + home.rect.3 * 0.5)
+  t.run_for(50.0)
+  debug_assert(sep_bubble(t, msg("nav_go_home")).4 > 0.0 && t.query(view::Role::Tooltip, label=tip) is None, "Home's at once, the Inbox's gone")
+  // (a press goes there and takes the tooltip with it)
+  t.move_to(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_for(50.0)
+  t.tap(ix + iw * 0.5, iy + ih * 0.5)
+  t.run_for(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Inbox), "the press goes to the Inbox")
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "no tooltip left over the page")
+  t.dispose()
+}
+
+// (the glyph of the window bar's button named `label`: where it is drawn and its ink)
+fn sep_glyph(t : ui::Tester, label : String) -> (Double, Int64) {
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+  let mut out = (-1.0, 0L)
+  for d in t.drawn() {
+    if (d.w - 20.0).abs() < 0.01 && (d.h - 20.0).abs() < 0.01 && d.x >= bx - 4.0 && d.x + d.w <= bx + bw + 4.0 && d.y >= by && d.y + d.h <= by + bh {
+      out = (d.x, d.tint)
+    }
+  }
+  out
+}
+
+fn sep_history(m : comma_app_state::AppModel) -> Unit {
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  m.act(comma_app_state::AppAction::Back)
+}
+
+test "window bar history: a press slides the glyph the way it points and lights it, and lets it recoil past rest" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  sep_history(m)
+  let t = sep_page(m)
+  debug_assert(m.can_back() && m.can_forward(), "both ways open")
+  let c = comma_ui::colors()
+  let shift = comma_tokens::motion_distance_nav_press_shift
+  for way in [(msg("shell_back"), -1.0), (msg("shell_forward"), 1.0)] {
+    let (label, toward) = way
+    let (bx, by, bw, bh) = t.get(view::Role::Button, label=label).rect
+    let (rest_x, rest_ink) = sep_glyph(t, label)
+    debug_assert((rest_x - (bx + 4.0)).abs() < 0.01 && rest_ink == c.sidebar_icon_primary, "\{label} at rest: centred, sidebar-icon-primary: \{rest_x} \{rest_ink}")
+    t.press_at(bx + bw * 0.5, by + bh * 0.5)
+    // (half way down its 50ms: on its way, neither at rest nor there)
+    t.run_shown(25.0)
+    let (mid_x, _mid_ink) = sep_glyph(t, label)
+    debug_assert((mid_x - rest_x) * toward > 0.2 && (mid_x - rest_x) * toward < shift - 0.2, "\{label} travels: \{mid_x - rest_x}")
+    t.run_shown(40.0)
+    let (held_x, held_ink) = sep_glyph(t, label)
+    debug_assert((held_x - (rest_x + toward * shift)).abs() < 0.01, "\{label} held: \{shift} the way it points: \{held_x - rest_x}")
+    debug_assert(held_ink == c.fg_primary, "\{label} held: fg-primary: \{held_ink}")
+    // (no scale of the button: its box stays its `size-7`)
+    let (_hx, _hy, hw, hh) = t.get(view::Role::Button, label=label).rect
+    debug_assert(hw == comma_ui::tw(7.0) && hh == comma_ui::tw(7.0), "\{label} keeps its size while held")
+    // (let go off the button, so the press goes nowhere: the glyph recoils over 150ms, past rest on its way)
+    t.hold_move(bx + bw * 0.5, by + 300.0)
+    t.release(bx + bw * 0.5, by + 300.0)
+    let mut past = 0.0
+    for _i in 0..<12 {
+      t.run_shown(16.0)
+      let d = (sep_glyph(t, label).0 - rest_x) * toward
+      if d < past { past = d }
+    }
+    debug_assert(past < -0.02 && past > -0.3, "\{label} recoils a little past rest (press-recoil's overshoot): \{past}")
+    t.run_shown(100.0)
+    let (end_x, end_ink) = sep_glyph(t, label)
+    debug_assert((end_x - rest_x).abs() < 0.01 && end_ink == rest_ink, "\{label} back at rest: \{end_x - rest_x} \{end_ink}")
+  }
+  t.dispose()
+}
+
+test "window bar history: Reduce motion keeps the glyph's colour and drops its travel; one that cannot go does neither" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let t = sep_page(m)
+  debug_assert(m.can_back() && !m.can_forward(), "back alone open")
+  let c = comma_ui::colors()
+  // (Forward cannot go: disabled, its glyph stays where and as it is)
+  let fwd = msg("shell_forward")
+  let (fx, fy, fw, fh) = t.get(view::Role::Button, label=fwd).rect
+  let (f_rest_x, f_rest_ink) = sep_glyph(t, fwd)
+  debug_assert(f_rest_ink == c.sidebar_icon_disabled, "Forward disabled: sidebar-icon-disabled: \{f_rest_ink}")
+  t.press_at(fx + fw * 0.5, fy + fh * 0.5)
+  t.run_shown(80.0)
+  debug_assert(sep_glyph(t, fwd) == (f_rest_x, f_rest_ink), "a disabled glyph neither moves nor lights")
+  t.release(fx + fw * 0.5, fy + fh * 0.5)
+  sep_pref(m, "reducedMotion", "true")
+  t.run_for(100.0)
+  let back = msg("shell_back")
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=back).rect
+  let (rest_x, rest_ink) = sep_glyph(t, back)
+  t.press_at(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(80.0)
+  let (held_x, held_ink) = sep_glyph(t, back)
+  debug_assert(held_x == rest_x, "Reduce motion: no travel: \{held_x - rest_x}")
+  debug_assert(held_ink == c.fg_primary && rest_ink == c.sidebar_icon_primary, "Reduce motion: the colour still says it: \{held_ink}")
+  t.hold_move(bx + bw * 0.5, by + 300.0)
+  t.release(bx + bw * 0.5, by + 300.0)
+  t.run_shown(200.0)
+  debug_assert(sep_glyph(t, back) == (rest_x, rest_ink), "back at rest")
+  sep_pref(m, "reducedMotion", "false")
+  t.dispose()
+}
+
+test "window bar history: the last step back leaves its glyph at rest and disabled, never held where the press had it" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[])
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let t = sep_page(m)
+  debug_assert(m.can_back() && !m.can_forward(), "one step back, no more")
+  let c = comma_ui::colors()
+  let back = msg("shell_back")
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=back).rect
+  let (rest_x, rest_ink) = sep_glyph(t, back)
+  debug_assert(rest_ink == c.sidebar_icon_primary, "Back can go: sidebar-icon-primary")
+  t.press_at(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(80.0)
+  let (held_x, held_ink) = sep_glyph(t, back)
+  debug_assert((held_x - (rest_x - comma_tokens::motion_distance_nav_press_shift)).abs() < 0.01 && held_ink == c.fg_primary, "held: moved and lit: \{held_x - rest_x} \{held_ink}")
+  // (let go on the button: it goes back, and there is nowhere further back)
+  t.release(bx + bw * 0.5, by + bh * 0.5)
+  debug_assert(m.route.get() == comma_app_state::Route::Home && !m.can_back(), "the press went back to the first place")
+  t.run_shown(400.0)
+  let (end_x, end_ink) = sep_glyph(t, back)
+  debug_assert(end_x == rest_x, "disabled by its own press, the glyph is back at rest: \{end_x - rest_x}")
+  debug_assert(end_ink == c.sidebar_icon_disabled, "and in sidebar-icon-disabled: \{end_ink}")
+  debug_assert(t.get(view::Role::Button, label=back).disabled, "Back is disabled")
+  t.dispose()
+}
+
+test "browser toolbar: More actions says its name under the pointer, and not once its popup is open" {
+  let _host = bg_host()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  rs_page(m, "https://example.com/docs")
+  let t = page(m)
+  t.run_for(400.0)
+  let tip = msg("browser_more_actions")
+  let (bx, by, bw, bh) = t.get(view::Role::Button, label=tip).rect
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "not before 300ms")
+  t.run_for(400.0)
+  let (_tx, ty, _tw, _th, ta) = sep_bubble(t, tip)
+  debug_assert(ta == 1.0 && ty >= by + bh, "its tooltip drawn whole under the button: \{ta} \{ty}")
+  t.tap(bx + bw * 0.5, by + bh * 0.5)
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "gone with the press that opens its popup")
+  t.run_for(600.0)
+  debug_assert(t.query(view::Role::Button, label=msg("chat_open_in_default_browser")) is Some(_), "the popup is open")
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "and no tooltip under it while the pointer rests there")
+  t.dispose()
+  set_browser_view(None)
+}
+
+test "Drive's spaces: the Not synced mark, no control itself, says so under the pointer inside its row's button" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let t = sep_page(m)
+  let tip = msg("drive_space_not_synced")
+  let rail = t.get(view::Role::Group, label=msg("drive_spaces"))
+  let mark = t.get(view::Role::Image, label=tip, within=rail)
+  let (mx, my, mw, mh) = mark.rect
+  debug_assert(mw > 0.0 && mh > 0.0, "the mark is laid out: \{mw} \{mh}")
+  t.move_to(mx + mw * 0.5, my + mh * 0.5)
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "not before 300ms")
+  t.run_for(400.0)
+  let (_bx, by, _bw, bh, ba) = sep_bubble(t, tip)
+  debug_assert(ba == 1.0, "the mark's tooltip drawn whole: \{ba}")
+  // (`placement="top"`: over the mark)
+  debug_assert(by + bh <= my, "over the mark: \{by} \{bh} \{my}")
+  // (off the mark but still on its row: the row has no tooltip of its own)
+  t.move_to(mx + mw + 40.0, my + mh * 0.5)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Tooltip, label=tip) is None, "gone as the pointer leaves the mark")
+  t.dispose()
+}
+
+test "Drive's spaces: gap-xxs between the rows, each its own ground, their names regular whether open or not" {
+  let m = comma_app_state::AppModel::new(platform=comma_app_state::Platform::MacOS, tasks=[], route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
+  let t = sep_page(m)
+  let names : Array[String] = []
+  for sp in m.drive_spaces.get() {
+    if sp.id != drive_task_files_space {
+      names.push(sp.name)
+    }
+  }
+  names.push(msg("drive_system_files_space"))
+  debug_assert(names.length() >= 2, "at least a space and System Files: \{names.length()}")
+  let rail = t.get(view::Role::Group, label=msg("drive_spaces"))
+  let rows : Array[(Double, Double, Double, Double)] = []
+  for n in names {
+    rows.push(t.get(view::Role::Button, label=n, within=rail).rect)
+  }
+  // (`px-md py-sm` round a 20 line: 32 tall; `gap-xxs` from one row's foot to the next one's top)
+  for i in 0..<rows.length() {
+    debug_assert((rows[i].3 - (comma_tokens::type_small.line + 2.0 * comma_tokens::space_sm)).abs() < 0.01, "row \{i} is 32 tall: \{rows[i].3}")
+    if i > 0 {
+      let gap = rows[i].1 - (rows[i - 1].1 + rows[i - 1].3)
+      debug_assert((gap - comma_tokens::space_xxs).abs() < 0.01, "gap-xxs between row \{i - 1} and row \{i}: \{gap}")
+    }
+  }
+  // (the rail's `px-md py-lg`: the first row that far in)
+  debug_assert((rows[0].0 - rail.rect.0 - comma_tokens::space_md).abs() < 0.01 && (rows[0].1 - rail.rect.1 - comma_tokens::space_lg).abs() < 0.01, "px-md py-lg round the rows: \{rows[0].0 - rail.rect.0} \{rows[0].1 - rail.rect.1}")
+  // (the open space on sidebar-bg-item in sidebar-text-highlight; the row under the pointer on the same ground, its
+  // name still sidebar-text-secondary; `text-sm` at the regular weight either way, none heavier for being open)
+  let c = comma_ui::colors()
+  let last = rows.length() - 1
+  t.move_to(rows[last].0 + 60.0, rows[last].1 + rows[last].3 * 0.5)
+  t.run_for(100.0)
+  let ground_of = fn(r : (Double, Double, Double, Double)) -> Int64 {
+    let mut g = 0L
+    for d in t.drawn() {
+      if (d.x - r.0).abs() < 0.01 && (d.y - r.1).abs() < 0.01 && (d.w - r.2).abs() < 0.01 && (d.h - r.3).abs() < 0.01 && d.ground != 0L {
+        g = d.ground
+      }
+    }
+    g
+  }
+  debug_assert(ground_of(rows[0]) == c.sidebar_bg_item, "the open space's ground: \{ground_of(rows[0])}")
+  debug_assert(ground_of(rows[last]) == c.sidebar_bg_item, "the hovered row's ground: \{ground_of(rows[last])}")
+  debug_assert(c.sidebar_bg_item != c.main_panel_bg, "which is not the panel's own")
+  let mut read = 0
+  for d in t.drawn() {
+    for i in 0..<names.length() {
+      if d.words == names[i] && d.y >= rows[i].1 && d.y + d.h <= rows[i].1 + rows[i].3 && d.x < rows[i].0 + rows[i].2 {
+        read += 1
+        debug_assert(d.words_look.weight == comma_tokens::weight_regular && d.words_look.size == comma_tokens::type_small.size, "\{names[i]}: text-sm regular: \{d.words_look.weight} \{d.words_look.size}")
+        debug_assert(d.ink == (if i == 0 { c.sidebar_text_highlight } else { c.sidebar_text_secondary }), "\{names[i]}: its ink: \{d.ink}")
+      }
+    }
+  }
+  debug_assert(read == names.length(), "every row's name read: \{read}")
+  t.dispose()
+}

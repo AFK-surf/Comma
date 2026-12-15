@@ -302,10 +302,10 @@ defmodule SalixAgent.ProactiveSingleRoundTest do
 
     refute_received {:fake_proactive_act, _, _}
 
-    # Closed notification pool raises actionable guidance before any Home send executes.
+    # Proactive disabled / unexpected notify error raises actionable guidance before any Home send executes.
     FakeAdapter.configure(
       SystemsRuntime.Proc.self(),
-      {:error, :proactive_notification_budget_exhausted}
+      {:error, :proactive_disabled}
     )
 
     err =
@@ -318,8 +318,8 @@ defmodule SalixAgent.ProactiveSingleRoundTest do
       end
 
     assert err.message =~ "nothing was sent"
-    assert err.message =~ "proactive_notification_budget_exhausted"
-    assert err.message =~ "snooze"
+    assert err.message =~ "proactive_disabled"
+    assert err.message =~ "proactive.state"
 
     # Stale generation raises actionable guidance before any Home send executes.
     FakeAdapter.configure(SystemsRuntime.Proc.self(), {:error, :mail_source_changed})

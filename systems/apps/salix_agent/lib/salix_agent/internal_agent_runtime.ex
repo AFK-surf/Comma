@@ -151,23 +151,72 @@ defmodule SalixAgent.InternalAgentRuntime do
 
   @doc false
   def project_session_activity(agent_id, session) do
+    raw_wait = InternalSession.wait(session)
+    active_source_ids = InternalSession.current_activation_key(session)
+    loop_origins = active_loop_origins(session, active_source_ids)
+
+    wait_call_id =
+      case raw_wait do
+        %{"tool_call_id" => id} when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
     activity =
       agent_id
       |> session_json(session)
-      |> Map.put("wait", InternalSession.wait(session))
+      |> Map.put("wait", raw_wait)
       |> put_funding(session)
       |> put_failure_trigger(session)
       |> SessionActivity.project()
 
     activity
-    |> Map.put(
-      "_active_source_message_ids",
-      InternalSession.current_activation_key(session)
-    )
+    |> Map.put("_active_source_message_ids", active_source_ids)
     |> Map.put(
       "_conversation_sources",
       InternalSession.conversation_sources(session)
     )
+    |> then(fn map ->
+      if loop_origins == %{}, do: map, else: Map.put(map, "_active_loop_origins", loop_origins)
+    end)
+    |> then(fn map ->
+      if is_nil(wait_call_id), do: map, else: Map.put(map, "_wait_tool_call_id", wait_call_id)
+    end)
+  end
+
+  defp active_loop_origins(session, source_ids) when is_list(source_ids) do
+    source_ids
+    |> Enum.filter(&match?("loop:" <> rest when rest != "", &1))
+    |> Enum.uniq()
+    |> Enum.reduce(%{}, fn source_id, acc ->
+      origins =
+        session
+        |> InternalSession.current_turn_trusted_origins([source_id])
+        |> Enum.filter(&is_map/1)
+
+      case Enum.uniq_by(origins, &origin_binding_key/1) do
+        [single] -> Map.put(acc, source_id, single)
+        _none_or_conflict -> acc
+      end
+    end)
+  end
+
+  defp active_loop_origins(_session, _source_ids), do: %{}
+
+  defp origin_binding_key(origin) when is_map(origin) do
+    {
+      loop_message_value(origin, :provider, "provider"),
+      loop_message_value(origin, :conversation_kind, "conversation_kind"),
+      loop_message_value(origin, :agent_group_id, "agent_group_id"),
+      loop_message_value(origin, :conversation_id, "conversation_id"),
+      loop_message_value(origin, :participant_id, "participant_id")
+    }
+  end
+
+  defp loop_message_value(message, atom_key, string_key) do
+    case Map.get(message, string_key) do
+      nil -> Map.get(message, atom_key)
+      value -> value
+    end
   end
 
   # The Profile named by the latest provider-funding refusal, so the member can

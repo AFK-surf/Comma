@@ -507,6 +507,17 @@ defmodule SalixStore.Keys do
 
   def ctl_im_wecom_connects_prefix, do: "ctl/im_wecom_connects/"
 
+  # The index of polled IM connects (Telegram non-webhook and WeChat), whose
+  # inbound updates `SalixIM.ProviderRuntime` polls.
+  def ctl_im_polled_connect(connect_id),
+    do: ctl_im_polled_connects_prefix() <> "#{Crypto.hex(connect_id)}.json"
+
+  def ctl_im_polled_connects_prefix, do: "ctl/im_polled_connects/"
+
+  # O(1) lookup index from Slack OAuth state to its IM connect record.
+  def ctl_im_slack_oauth_state(state),
+    do: "ctl/im_slack_oauth_states/#{Crypto.hex(state)}.json"
+
   def ctl_im_slack_thread_binding(group_id, connect_id, channel_id, thread_ts) do
     identity = Enum.join([connect_id, channel_id, thread_ts], ":")
     "ctl/im_slack_thread_bindings/#{group_id}/#{Crypto.hex(identity)}.json"

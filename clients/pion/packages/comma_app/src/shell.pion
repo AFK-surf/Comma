@@ -21,15 +21,21 @@ import "view"
 // (`inbox_dot`: the Inbox's dot while a notification is unread)
 // (`home_dot`: Home's dot while a Router chat reply is unread)
 // (`order`: the places in the order the person left them, `rail_order`)
+// (`tip`: a place's tooltip, hung on its item and its icon slot as they are made: `rail_item_tip`)
 fn rail_items(
   inbox_dot~ : () -> Bool = fn() { true },
   home_dot~ : () -> Bool = fn() { false },
   order~ : Array[comma_app_state::Nav] = rail_default_order(),
+  tip? : (comma_app_state::Nav, view::View, view::View) -> Unit,
 ) -> Array[(comma_app_state::Nav, comma_ui::RailItem)] {
   let no = fn() { false }
   let item = fn(n : comma_app_state::Nav, rest : String, filled : String, badge : () -> Bool) {
     let key = n.message_key()
-    (n, comma_ui::rail_item_by(fn() { msg(key) }, ic(rest), badge=badge, filled=ic(filled)))
+    let on_icon : Option[(view::View, view::View) -> Unit] = match tip {
+      Some(f) => Some(fn(node : view::View, slot : view::View) { f(n, node, slot) })
+      None => None
+    }
+    (n, comma_ui::rail_item_by(fn() { msg(key) }, ic(rest), badge=badge, filled=ic(filled), on_icon?=on_icon))
   }
   let out : Array[(comma_app_state::Nav, comma_ui::RailItem)] = []
   for n in order {
@@ -44,6 +50,21 @@ fn rail_items(
     })
   }
   out
+}
+
+///|
+/// What a place's tooltip says (SidebarChrome.tsx SidebarNavLink `tooltipLabel`: "Go to Home") and the shortcut that
+/// goes there, its keycaps after the words (`sidebarItems`' `shortcutId`; People and Apps have none).
+pub fn rail_item_tip(n : comma_app_state::Nav) -> (String, Option[comma_app_state::Shortcut]) {
+  match n {
+    comma_app_state::Nav::Home => ("nav_go_home", Some(comma_app_state::Shortcut::GoCommaAssistant))
+    comma_app_state::Nav::Inbox => ("nav_go_inbox", Some(comma_app_state::Shortcut::GoInbox))
+    comma_app_state::Nav::Tasks => ("nav_go_tasks", Some(comma_app_state::Shortcut::GoTasks))
+    comma_app_state::Nav::Drive => ("nav_go_drive", Some(comma_app_state::Shortcut::GoDrive))
+    comma_app_state::Nav::Apps => ("nav_go_apps", None)
+    comma_app_state::Nav::Plugins => ("nav_go_plugins", Some(comma_app_state::Shortcut::GoPlugins))
+    comma_app_state::Nav::People => ("nav_go_people", None)
+  }
 }
 
 ///|
@@ -341,10 +362,8 @@ fn workspace_switcher(r : view::View, f : Frame) -> Unit {
           .over(view::Live::Is(true), edges=(None, Some(comma_ui::tw(0.5)), Some(comma_ui::tw(1.0)), None))
           .width(view::Live::Is(Some(7.2)))
           .height(view::Live::Is(Some(7.2)))
-          .radius(view::Live::Is(3.6))
           .points(view::Live::Is(false))
-          .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
-          .ring(view::Live::By(fn() { (1.5, 0.0, comma_ui::colors().bg_window) }))
+          comma_ui::seat_node(d, 1.5, fn() { comma_ui::colors().bg_window }, fill=fn() { comma_ui::colors().bg_brand_solid })
         })
       })
     }, hover_ground=false)
@@ -635,7 +654,7 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           rail_fold.go(body, target, home_rail_fold_spec(rail_fold_span), marks_turn=true)
         }
       }, at_start=false)
-      let _ = body.box(fn(slot : view::View) -> Unit {
+      let rail_slot = body.box(fn(slot : view::View) -> Unit {
         let _ = slot.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).width(view::Live::By(fn() { Some(rail_slot_width(rail_fold.shown(slot))) }))
         slot.show(fn() { rail_shown.get() || rail_fold.goes(slot) || rail_fold.target() < 0.999 }, at_once=true, fn(rail : view::View) -> Unit {
         let _ = rail.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
@@ -646,7 +665,17 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
         // the account menu open at its foot stays open)
         rail.switch_by(order, fn(rail : view::View, places : Array[comma_app_state::Nav]) -> Unit {
         let _ = rail.row(view::Live::Is(true))
-        let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places)
+        // (SidebarItemTooltip: each place's tooltip to the right of its icon slot (`placement="right"`, `triggerRef`:
+        // the row spans the rail while only its centred slot is painted), its shortcut's keycaps after its words, none
+        // while a place is dragged along the rail (`tooltipDisabled={dragging}`))
+        let items = rail_items(inbox_dot=fn() { inbox_dot.get() }, home_dot=fn() { home_dot.get() }, order=places, tip=fn(n : comma_app_state::Nav, node : view::View, icon_slot : view::View) {
+          let (key, shortcut) = rail_item_tip(n)
+          let keys = match shortcut {
+            Some(sc) => binding_caps(sc)
+            None => fn() -> Array[String] { [] }
+          }
+          comma_ui::tooltip_node(frame.layer, node, fn() { msg(key) }, side=view::Side::Right, shortcut_by=keys, disabled=fn() { dragging.get() != None }, beside=icon_slot)
+        })
         let rail_list : Array[comma_ui::RailItem] = []
         for e in items {
           rail_list.push(e.1)
@@ -709,6 +738,16 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
           resize=fn(w : Double) { m.act(comma_app_state::AppAction::ResizeSidebar(w)) },
           tip=(layer, fn() { msg("shell_sidebar_drag_to_resize") }),
           split=true,
+        )
+        // (SidebarPanel.tsx SidebarEdgeToggle: the rail's edge folds it and, folded to the window's gutter, unfolds it;
+        // its hairline over the panel's edge, its hint by the pointer with ToggleLeftSidebar's keycaps)
+        let _ = comma_ui::rail_edge_toggle_node(
+          rail_slot,
+          panel,
+          fn() { rail_slot_width(rail_fold.shown(rail_slot)) },
+          fn() { if rail_shown.get() { msg("shell_collapse_sidebar") } else { msg("shell_expand_sidebar") } },
+          fn() { m.act(comma_app_state::AppAction::ToggleLeftRail) },
+          tip=(layer, binding_caps(comma_app_state::Shortcut::ToggleLeftSidebar)),
         )
       })
     })

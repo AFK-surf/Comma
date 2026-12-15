@@ -822,10 +822,6 @@ button.comma-task-panel-pill:disabled:hover {
   background: none;
 }
 
-button.comma-task-panel-pill:active {
-  transform: scale(var(--motion-scale-tactile-pressed));
-}
-
 button.comma-task-panel-pill:focus-visible {
   box-shadow: var(--shadow-focus-gray);
 }

@@ -163,6 +163,8 @@ pub struct RecorderWindowPorts {
   pub close : (Int) -> Unit
   pub set_frame : (Int, Double, Double, Double, Double) -> Unit
   pub set_hit_rects : (Int, Array[(Double, Double, Double, Double)]) -> Unit
+  // every click let through (`true`), or taken again where its hit rectangles say
+  pub ignores_mouse : (Int, Bool) -> Unit
   // the work area of window `wid`'s screen, and of the screen under the pointer (x, y, w, h; 0s where unknown)
   pub work : (Int) -> (Double, Double, Double, Double)
   pub work_at_cursor : () -> (Double, Double, Double, Double)
@@ -176,9 +178,10 @@ pub struct RecorderWindowPorts {
 pub fn recorder_window_ports() -> RecorderWindowPorts {
   RecorderWindowPorts::{
     open: fn(spec : String) { ui::window_open_here(spec) },
-    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
     set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
     set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { ui::window_set_hit_rects(wid, rects) },
+    ignores_mouse: fn(wid : Int, on : Bool) { comma_host::aux_window_mouse(wid, on) },
     work: fn(wid : Int) { ui::screen_work_area(wid) },
     work_at_cursor: fn() { ui::screen_work_area_at_cursor() },
     reduced_motion: fn() { ui::reduced_motion() },
@@ -189,13 +192,14 @@ pub fn recorder_window_ports() -> RecorderWindowPorts {
 ///|
 /// The window's spec (window-options.ts `createMeetingRecorderWindowOptions`): a panel (no Dock or taskbar entry, on
 /// every desktop and over full-screen apps on macOS), borderless and clear, at the floating level
-/// (`setAlwaysOnTop(true, "floating")`), never taking the keyboard as it shows (`showInactive`), the whole of it taking
-/// the pointer (comma_app::recorder_window_margin), held by the host until its first frame is drawn; no least size of
+/// (`setAlwaysOnTop(true, "floating")`), never taking the keyboard as it shows (`showInactive`), letting every click
+/// through as it is made, till its card's hit rectangles are set (comma_app::recorder_window_margin: the shadow round
+/// the card never takes one), held by the host until its first frame is drawn; no least size of
 /// its own (`minW`, `minH` 1, as the tray's menu: one not given is the app window's 720 by 520 on Windows), so it is its
 /// card's.
 pub fn recorder_window_spec(f : RecorderFrame) -> String {
   let n = fn(v : Double) { v.to_string() }
-  "{\"what\":\"" + recorder_window_what + "\",\"role\":\"meeting-recorder\",\"title\":\"Meeting recorder\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"floating\",\"ignoresMouseEvents\":false,\"minW\":1,\"minH\":1,\"x\":" + n(f.x) + ",\"y\":" + n(f.y) + ",\"w\":" + n(f.w) + ",\"h\":" + n(f.h) + "}"
+  "{\"what\":\"" + recorder_window_what + "\",\"role\":\"meeting-recorder\",\"title\":\"Meeting recorder\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"floating\",\"ignoresMouseEvents\":true,\"minW\":1,\"minH\":1,\"x\":" + n(f.x) + ",\"y\":" + n(f.y) + ",\"w\":" + n(f.w) + ",\"h\":" + n(f.h) + "}"
 }
 
 ///|
@@ -214,6 +218,8 @@ pub struct RecorderWindow {
   mut broken : Bool
   // the system closed it: the app's window offers a meeting till nothing is recorded or offered
   mut dismissed : Bool
+  // closed for good: the app quits
+  mut shut : Bool
   // the card's anchor on the screen: its middle; None till it first opens
   pub mut center : Option[(Double, Double)]
   // the card's size as last told (418 by 112 before (meeting-recorder-window.ts)), and the size the window is made for
@@ -249,6 +255,7 @@ pub fn RecorderWindow::new(model : comma_app_state::AppModel, ports : RecorderWi
     root: None,
     broken: false,
     dismissed: false,
+    shut: false,
     center: None,
     card: (418.0, 112.0),
     fitted: (418.0, 112.0),
@@ -387,7 +394,9 @@ fn RecorderWindow::open(self : RecorderWindow) -> Unit {
   self.wid = wid
   self.openings += 1
   self.opening = self.openings
+  // (its card's hit rectangles set first, then it takes the clicks on them: never the whole clear window)
   self.apply(true)
+  (self.ports.ignores_mouse)(wid, false)
 }
 
 // (the opening over: its timers stopped, nothing of it heard again)
@@ -405,13 +414,24 @@ fn RecorderWindow::ended(self : RecorderWindow) -> Unit {
   self.last_hit_rects = []
 }
 
-// (closed: what it showed goes with it)
+// (closed: what it showed goes with it. Every click let through first, its hit rectangles left as they are (`[]` would
+// make the whole clear window take clicks till it is gone), then closed through `ports.close`, which never drops it)
 fn RecorderWindow::close(self : RecorderWindow) -> Unit {
   if self.wid != 0 {
-    (self.ports.set_hit_rects)(self.wid, [])
+    (self.ports.ignores_mouse)(self.wid, true)
     (self.ports.close)(self.wid)
   }
   self.ended()
+}
+
+///|
+/// Closed now whatever the recorder's state, as the account resets (`stays_closed`: false; the next state change may
+/// open it again) or as the app quits (`stays_closed`: true; never opened again).
+pub fn RecorderWindow::close_now(self : RecorderWindow, stays_closed~ : Bool = false) -> Unit {
+  self.close()
+  if stays_closed {
+    self.shut = true
+  }
 }
 
 ///|
@@ -430,7 +450,7 @@ pub fn RecorderWindow::host_closed(self : RecorderWindow, wid : Int) -> Unit {
 /// The recorder's state or the setting changed: open or close it; open, back onto its screen.
 pub fn RecorderWindow::state_changed(self : RecorderWindow) -> Unit {
   let now = signals::untracked(fn() { (self.model.more.meeting.get(), self.model.pref_on("meetingHideRecorder", false)) })
-  if self.broken {
+  if self.broken || self.shut {
     return
   }
   if self.dismissed {

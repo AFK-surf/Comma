@@ -312,7 +312,7 @@ export function StepButton({
       <AriaButton
         aria-label={label}
         className={cx(
-          "inline-flex h-full w-7 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-markdown-icon-primary outline-none transition-colors duration-[var(--motion-duration-feedback-out)] hover:bg-secondary-hover focus-visible:shadow-focus-gray-shadow-xs data-[disabled]:cursor-default data-[disabled]:bg-transparent data-[disabled]:text-disabled [&_svg]:size-3 [&_svg]:transition-[scale] data-[pressed]:[&_svg]:scale-[var(--motion-scale-tactile-pressed)] motion-reduce:data-[pressed]:[&_svg]:scale-100",
+          "inline-flex h-full w-7 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-markdown-icon-primary outline-none transition-colors duration-[var(--motion-duration-feedback-out)] hover:bg-secondary-hover focus-visible:shadow-focus-gray-shadow-xs data-[disabled]:cursor-default data-[disabled]:bg-transparent data-[disabled]:text-disabled [&_svg]:size-3",
           className
         )}
         data-testid={testId}

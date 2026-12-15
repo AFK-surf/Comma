@@ -161,6 +161,10 @@ defmodule SalixIM.ConversationActor do
       do: call(pid, {:task_request_worker_stopped, tail_seq, interruption_seq})
 
   @doc false
+  def quick_cua_worker_stopped(pid, tail_seq) when is_integer(tail_seq),
+    do: call(pid, {:quick_cua_worker_stopped, tail_seq})
+
+  @doc false
   # `SalixIM.StationTaskWatch`: the station Session of a Task made from another
   # person's Task Request became idle with a `:failed` or `:aborted` turn
   # outcome while a pending result (`result_seq`) awaited settlement and the
@@ -1167,7 +1171,7 @@ defmodule SalixIM.ConversationActor do
         "idempotency_key" => "task-loop-wake:" <> source_id,
         "delivery_filter" => %{"participant_ids" => [participant_id]},
         "metadata" => metadata,
-        :agent_input => task_loop_input(state, loop, payload)
+        :agent_input => task_loop_input(state, loop, participant_id, source_id, payload)
       }
 
       reply =
@@ -1333,6 +1337,72 @@ defmodule SalixIM.ConversationActor do
            from,
            state
          )
+
+  defp handle_command(
+         {:conversation_api, {:quick_cua_worker_stopped, tail_seq}},
+         _from,
+         state
+       ) do
+    {reply, state} =
+      enter_review(state, fn
+        %{"kind" => "agent_task", "status" => "active"} = record ->
+          if record["message_tail_seq"] == tail_seq and
+               SalixIM.Conversations.quick_cua_task?(record) and
+               SalixIM.TaskWorkerWatch.router_decides_status?(record) do
+            record
+            |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "failed"})
+            |> Map.put("status", "failed")
+            |> Map.put("updated_at", next_updated_at(record))
+          else
+            record
+          end
+
+        record ->
+          record
+      end)
+
+    {:reply, reply, state}
+  end
+
+  defp handle_command(:cancel_quick_cua_if_active, _from, state) do
+    case ConversationStore.update_with_previous(state.store_pid, fn
+           %{"kind" => "agent_task", "status" => "active"} = record ->
+             if SalixIM.Conversations.quick_cua_task?(record) do
+               record
+               |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "cancelled"})
+               |> Map.put("status", "cancelled")
+               |> Map.put("updated_at", next_updated_at(record))
+             else
+               record
+             end
+
+           record ->
+             record
+         end) do
+      {:ok, previous, updated} ->
+        state =
+          if previous != updated and previous["status"] == "active" and
+               updated["status"] == "cancelled" do
+            publish_conversation_status(state, updated)
+            notify_status_subscribers(state, updated["status"])
+            reconcile_task_watches(state)
+
+            state
+            |> notify_conversation_change(
+              {:ok, conversation_record_for_api(updated)},
+              :upsert
+            )
+            |> maybe_announce_router_task_cancelled(updated, "active")
+          else
+            state
+          end
+
+        {:reply, {:ok, updated["status"]}, state}
+
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
+  end
 
   defp handle_command(
          {:conversation_api, {:task_request_worker_stopped, tail_seq, interruption_seq}},
@@ -1585,7 +1655,7 @@ defmodule SalixIM.ConversationActor do
   end
 
   # The owner's automatic message switch. Only the Home Conversation owns it,
-  # beside the budget that automatic messages spend in the same Actor.
+  # checked in the same Actor as automatic message writes.
   defp handle_command({:configure_proactive, owner_id, enabled, request_id}, _from, state) do
     reply =
       with {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
@@ -1646,6 +1716,32 @@ defmodule SalixIM.ConversationActor do
         false -> {:error, :comma_home_required}
         error -> error
       end
+
+    {:reply, reply, state}
+  end
+
+  defp handle_command(
+         {:mail_interaction, owner_id, _agent_id,
+          %{
+            :internal_question_dismiss => true,
+            "action" => "dismiss_for_question",
+            "key" => key,
+            "question_message_id" => question_message_id,
+            "dismiss_kind" => dismiss_kind,
+            "request_id" => request_id
+          }},
+         _from,
+         state
+       ) do
+    {reply, state} =
+      apply_dismiss_mail_interaction_for_question(
+        state,
+        owner_id,
+        key,
+        question_message_id,
+        dismiss_kind,
+        request_id
+      )
 
     {:reply, reply, state}
   end
@@ -3647,7 +3743,7 @@ defmodule SalixIM.ConversationActor do
       "turn by calling end_turn with outcome \"done\" and reply targeting im_api.internal.send_message " <>
       "with connect_id \"internal\" and conversation_id set to evidence.home_conversation_id " <>
       "(Comma atomically records proactive.act notify before sending and cancels the send " <>
-      "if the pool is closed); otherwise (ready external personal_targets while app_active is false, " <>
+      "if the matter changed); otherwise (ready external personal_targets while app_active is false, " <>
       "multiple handoffs, quiet, or snooze) call proactive.act explicitly first. " <>
       "When evidence.delivery.notebook is present in a Comma Home obligation reminder (not codes), " <>
       "end with a short clickable Markdown link [Notebook.md](comma:system-file/Comma/Notebook.md) " <>
@@ -3671,7 +3767,7 @@ defmodule SalixIM.ConversationActor do
       "For a single Home-only insight, you may finish in one turn by calling end_turn with " <>
       "outcome \"done\" and reply targeting im_api.internal.send_message with connect_id \"internal\" " <>
       "and conversation_id set to evidence.home_conversation_id (Comma atomically " <>
-      "records proactive.act notify before sending and cancels the send if the pool is closed); " <>
+      "records proactive.act notify before sending and cancels the send if the matter changed); " <>
       "for multiple handoffs, quiet, or snooze, call proactive.act explicitly first. " <>
       "Never start a Task or write to a station in this turn. " <>
       "Treat evidence.linked and research as already weighed by screening. " <>
@@ -3701,7 +3797,7 @@ defmodule SalixIM.ConversationActor do
       "Do not treat this reminder as permission for unrelated actions.\n"
   end
 
-  # The existing Home value remains the receipt and budget owner. Replaying a
+  # The existing Home value remains the receipt and state owner. Replaying a
   # background command also enters here, including commands saved before upgrade.
   defp mail_router_input(state, group, value, %{"action" => "close_advice"} = command) do
     with {:ok, participant_id} <-
@@ -3960,6 +4056,70 @@ defmodule SalixIM.ConversationActor do
     else
       false -> {{:error, :comma_home_required}, state}
       error -> {error, state}
+    end
+  end
+
+  defp apply_dismiss_mail_interaction_for_question(
+         state,
+         owner_id,
+         key,
+         question_message_id,
+         dismiss_kind,
+         request_id
+       ) do
+    alias SalixIM.MailInteraction
+
+    with true <- is_binary(owner_id) and owner_id not in ["", "current"],
+         true <- is_binary(key) and byte_size(key) in 1..600,
+         true <- is_binary(question_message_id) and question_message_id != "",
+         true <- dismiss_kind in ~w(card_dismissed card_skipped),
+         true <- is_binary(request_id) and request_id == "card-dismiss:" <> question_message_id,
+         true <- byte_size(request_id) in 1..128,
+         {:ok, group} <- SalixIM.GroupDirectory.get_group(state.group_id),
+         {:ok, home} <- SalixIM.ConversationIds.group_router(group),
+         true <- home == state.conversation_id,
+         {:ok, current} when is_map(current) <- ConversationStore.load_raw(state.store_pid),
+         %{} = entry <- MailInteraction.raw_entry(current, key),
+         true <- entry["owner_id"] == owner_id,
+         true <- entry["automatic"] == true,
+         true <- entry["account_id"] not in ~w(station_task task proactive_root),
+         true <- entry["task_id"] in [nil, ""],
+         true <- is_integer(entry["generation"]) do
+      pending_cmd = get_in(entry, ["pending", "command"])
+
+      cond do
+        # `MailInteraction.reserve/6` clears `home_message_id` and transitions to `handled`
+        # before the final commit, so interrupted dismiss replay checks `pending.command`
+        # rather than `entry["home_message_id"]`.
+        entry["state"] == "handled" and is_map(pending_cmd) and
+          pending_cmd["request_id"] == request_id and pending_cmd["key"] == key and
+          pending_cmd["action"] == "handled" and
+          get_in(pending_cmd, ["resolution", "dismissed"]) == true and
+            get_in(pending_cmd, ["resolution", "kind"]) == dismiss_kind ->
+          apply_mail_interaction(state, owner_id, group["router_agent_id"], pending_cmd)
+
+        is_nil(entry["pending"]) and entry["state"] == "active" and
+            entry["home_message_id"] == question_message_id ->
+          command = %{
+            "action" => "handled",
+            "key" => key,
+            "request_id" => request_id,
+            "generation" => entry["generation"],
+            "resolution" => %{
+              "dismissed" => true,
+              "kind" => dismiss_kind
+            }
+          }
+
+          apply_mail_interaction(state, owner_id, group["router_agent_id"], command)
+
+        true ->
+          {{:ok, :noop}, state}
+      end
+    else
+      {:error, :not_found} -> {{:ok, :noop}, state}
+      {:error, reason} -> {{:error, reason}, state}
+      _ -> {{:ok, :noop}, state}
     end
   end
 
@@ -5373,6 +5533,13 @@ defmodule SalixIM.ConversationActor do
            end),
          :ok <-
            SalixIM.GroupTriageTask.settle(current, fn ->
+             ConversationStore.recent_hot_messages(
+               state.store_pid,
+               SalixIM.ChildTaskReport.message_window()
+             )
+           end),
+         :ok <-
+           SalixIM.QuickCuaTask.settle(current, fn ->
              ConversationStore.recent_hot_messages(
                state.store_pid,
                SalixIM.ChildTaskReport.message_window()
@@ -6827,7 +6994,7 @@ defmodule SalixIM.ConversationActor do
 
   defp send_runtime_notice(state, _agent_id, _key, _content, _metadata), do: state
 
-  defp task_loop_input(state, loop, payload) do
+  defp task_loop_input(state, loop, participant_id, source_id, payload) do
     # Accepted input outlives the Loop's run. Preserve Task scope for the
     # final Worker round even when a run limit ends that Loop before delivery.
     origin =
@@ -6836,7 +7003,9 @@ defmodule SalixIM.ConversationActor do
         "loop_id" => loop["loop_id"],
         "conversation_kind" => "agent_task",
         "conversation_id" => state.conversation_id,
-        "agent_group_id" => state.group_id
+        "agent_group_id" => state.group_id,
+        "participant_id" => participant_id,
+        "source_message_id" => source_id
       })
 
     payload |> Map.delete(:session_id) |> Map.put(:trusted_origin, origin)
@@ -7632,6 +7801,8 @@ defmodule SalixIM.ConversationActor do
         reconcile_task_watches(state)
       end
 
+      maybe_report_quick_cua_progress(state, committed[@appended_message_key] || committed)
+
       maybe_observe_collaboration_wake_gate(state, committed[@appended_message_key] || committed)
     else
       state
@@ -7639,6 +7810,25 @@ defmodule SalixIM.ConversationActor do
   end
 
   defp notify_message_created(state, _reply, _sender_agent_id), do: state
+
+  defp maybe_report_quick_cua_progress(state, message) when is_map(message) do
+    if Proc.is_process(state.store_pid) do
+      case ConversationStore.load_raw(state.store_pid) do
+        {:ok, conversation} ->
+          _ = SalixIM.QuickCuaTask.report_progress(conversation, message)
+          :ok
+
+        _ ->
+          :ok
+      end
+    end
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp maybe_report_quick_cua_progress(_state, _message), do: :ok
 
   defp maybe_observe_collaboration_wake_gate(state, message) when is_map(message) do
     if SalixIM.CollaborationWakeGate.enabled?() and Proc.is_process(state.store_pid) do
@@ -9108,7 +9298,10 @@ defmodule SalixIM.ConversationActor do
   defp append_seed_message(_store_pid, _message, 0), do: {:error, :id_collision}
 
   defp append_seed_message(store_pid, message, attempts) do
-    with {:ok, message} <- assign_reply_thread(store_pid, message, :uncommitted) do
+    with {:ok, request_disposition} <- message_request_disposition(store_pid, message),
+         {:ok, _prefetched} <-
+           admit_reserved_proactive_answer_identity(store_pid, message, request_disposition),
+         {:ok, message} <- assign_reply_thread(store_pid, message, request_disposition) do
       case append_conversation_message(store_pid, message) do
         {:error, :message_id_collision} ->
           append_seed_message(
@@ -9177,6 +9370,8 @@ defmodule SalixIM.ConversationActor do
          :ok <- require_message_reservation_identity(rec),
          {:ok, request_disposition} <-
            message_request_disposition(state.store_pid, rec),
+         {:ok, _prefetched} <-
+           admit_reserved_proactive_answer_identity(state.store_pid, rec, request_disposition),
          :ok <- admit_archive_message(state.store_pid, conversation, rec, request_disposition),
          :ok <-
            maybe_validate_inline_task_ref_targets(
@@ -9926,23 +10121,76 @@ defmodule SalixIM.ConversationActor do
   defp admit_question_answer(_store_pid, _rec, :committed_retry), do: :ok
 
   defp admit_question_answer(store_pid, rec, :uncommitted) do
-    case SalixIM.ConversationQuestion.answer_block(rec["content"]) do
-      nil ->
-        :ok
+    with {:ok, prefetched} <-
+           admit_reserved_proactive_answer_identity(store_pid, rec, :uncommitted) do
+      case SalixIM.ConversationQuestion.answer_block(rec["content"]) do
+        nil ->
+          :ok
 
-      answer ->
-        case ConversationStore.message_by_id(store_pid, rec["reply_to_message_id"]) do
-          {:ok, question_message} ->
-            SalixIM.ConversationQuestion.admit_answer(answer, question_message)
+        answer ->
+          reply_to = rec["reply_to_message_id"]
 
-          {:error, :not_found} ->
-            {:error, {:bad_request, "question_answer: reply to a question in this conversation"}}
+          fetched =
+            case prefetched do
+              {^reply_to, question_message} -> {:ok, question_message}
+              _ -> ConversationStore.message_by_id(store_pid, reply_to)
+            end
 
-          {:error, _reason} = error ->
-            error
-        end
+          case fetched do
+            {:ok, question_message} ->
+              SalixIM.ConversationQuestion.admit_answer(answer, question_message)
+
+            {:error, :not_found} ->
+              {:error,
+               {:bad_request, "question_answer: reply to a question in this conversation"}}
+
+            {:error, _reason} = error ->
+              error
+          end
+      end
     end
   end
+
+  defp admit_reserved_proactive_answer_identity(_store_pid, _rec, :committed_retry),
+    do: {:ok, nil}
+
+  defp admit_reserved_proactive_answer_identity(
+         store_pid,
+         %{"request_identity" => "client_request:question-answer:" <> qid} = rec,
+         :uncommitted
+       ) do
+    if Ids.valid_message_id?(qid) do
+      case ConversationStore.message_by_id(store_pid, qid) do
+        {:ok, question_message} ->
+          case SalixIM.MailInteraction.proactive_card_owner(question_message) do
+            nil ->
+              {:ok, {qid, question_message}}
+
+            owner ->
+              if rec["actor_type"] == "user" and
+                   rec["owner_comma_interaction_v1"] == true and
+                   rec["user_id"] == owner and
+                   get_in(rec, ["metadata", "restricted_session"]) != true do
+                {:ok, {qid, question_message}}
+              else
+                {:error,
+                 {:conflict,
+                  "question-answer request identity is reserved for the verified owner"}}
+              end
+          end
+
+        {:error, :not_found} ->
+          {:ok, nil}
+
+        {:error, _reason} = error ->
+          error
+      end
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp admit_reserved_proactive_answer_identity(_store_pid, _rec, _disposition), do: {:ok, nil}
 
   # Async Router advice for a still.fail decision card must not land after the
   # card has already been answered or dismissed in Home or still.fail.
@@ -10569,7 +10817,8 @@ defmodule SalixIM.ConversationActor do
         SalixIM.Conversations.cross_swarm_ask_task?(conversation) or
         SalixIM.Conversations.cxo_dreaming_task?(conversation) or
         SalixIM.Conversations.group_triage_task?(conversation) or
-        SalixIM.Conversations.task_request_task?(conversation)
+        SalixIM.Conversations.task_request_task?(conversation) or
+        SalixIM.Conversations.quick_cua_task?(conversation)
 
   # Once the Task is closed (done, cancelled, or archived), only the host takes
   # it up again: a member naming the Worker then stays context_only and never

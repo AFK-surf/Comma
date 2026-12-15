@@ -1,0 +1,315 @@
+// Windows beside the main one closed by another window as it closes itself (comma_host's aux_window.pion), through
+// Invar's real window slots: a panel whose tree closes it and the meeting recorder's window as a shared signal changes,
+// then a new offer.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_host"
+import "comma_ui"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+fn aux_recorder_windows(t : ui::Tester) -> Array[Int] {
+  let out : Array[Int] = []
+  for w in t.windows_beside() {
+    if comma_host::kind_of(comma_host::spec_what(w.1)) == "meeting-recorder" {
+      out.push(w.0)
+    }
+  }
+  out
+}
+
+test "a window that closes itself and the recorder's window as one: both closed, and the next offer opens one window" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let fired : Array[Int] = []
+  // (a press in the main window sets what the panel's tree follows: one event of the main window, in which the panel's
+  // own reaction closes it and the recorder's window, each told as the panel's)
+  let go = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::button_node(root, fn() { "Go" }, fn() { go.set(true) })
+  })
+  t.set_windows_in_process(true)
+  t.frame(ms=16.0)
+  let rw = RecorderWindow::new(m, recorder_window_ports())
+  comma_host::window_kind("meeting-recorder", fn(r : view::View, wid : Int, _what : String) {
+    if wid == rw.wid {
+      rw.tree(r)
+    }
+  })
+  // (a panel beside the main one, as the tray's: what its tree follows closes it, then the recorder's window, told as
+  // the panel's window: Invar's after_frame drops the second once the first is gone, as the main window's event ends)
+  comma_host::window_kind("aux-panel", fn(r : view::View, wid : Int, _what : String) {
+    let _ = r.reacts(fn() { go.get() }, fn(on : Bool) {
+      if on {
+        fired.push(wid)
+        comma_host::close_aux_window(wid)
+        rw.close_now()
+      }
+    })
+  })
+  rw.follow()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+  t.frame(ms=16.0)
+  let first = rw.wid
+  debug_assert(first > 0 && aux_recorder_windows(t) == [first], "the offer opened the recorder's window: \{first}")
+  let panel = ui::window_open_here("aux-panel:1")
+  debug_assert(panel > 0 && panel != first, "the panel opened: \{panel}")
+  t.run_for(32.0)
+  t.tap_text("Go")
+  t.run_for(48.0)
+  debug_assert(fired == [panel], "what the panel follows closed it and the recorder's window: \{fired.length()}")
+  for w in t.windows_beside() {
+    debug_assert(w.0 != panel, "the panel closed itself")
+  }
+  debug_assert(rw.wid == 0 && aux_recorder_windows(t).length() == 0, "the recorder's window closed too, never dropped as the panel went first: \{aux_recorder_windows(t).length()}")
+  // (the next offer: one window, never a second beside one left behind)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingGone)))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+  t.run_for(48.0)
+  debug_assert(rw.wid > 0 && aux_recorder_windows(t) == [rw.wid], "one recorder window: \{aux_recorder_windows(t).length()}")
+  // (closed twice in one frame: closed once, nothing else closed)
+  let again = rw.wid
+  comma_host::close_aux_window(again)
+  comma_host::close_aux_window(again)
+  rw.close_now()
+  t.run_for(48.0)
+  debug_assert(aux_recorder_windows(t).length() == 0 && t.windows_beside().length() == 0, "closed once, nothing else: \{t.windows_beside().length()}")
+  t.dispose()
+  comma_app::meeting_window_port.set(false)
+}
+
+test "the app reset and the quit close the recorder's window, Quick Chat's and the sheet: the quit's for good, the main window left hidden" {
+  let b = signed_in_bridge()
+  // (the onboarding's sheet through scripted screens)
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t.frame(ms=16.0)
+  // (the meeting recorder's window through scripted ports)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting"]))))
+  let calls : Array[String] = []
+  let rw = RecorderWindow::new(m, RecorderWindowPorts::{
+    open: fn(_spec : String) { calls.push("open 7"); 7 },
+    close: fn(wid : Int) { calls.push("close \{wid}") },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { calls.push("rects \{wid} \{rects.length()}") },
+    ignores_mouse: fn(wid : Int, on : Bool) { calls.push("ignores \{wid} \{on}") },
+    work: fn(_wid : Int) { (0.0, 25.0, 1920.0, 1055.0) },
+    work_at_cursor: fn() { (0.0, 25.0, 1920.0, 1055.0) },
+    reduced_motion: fn() { true },
+    when_closed: fn(_f : (Int) -> Unit) { () },
+  })
+  rw.follow()
+  let meeting = fn(e : comma_app_state::MeetingEvent) { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(e))) }
+  // (Quick Chat through scripted ports)
+  let q = install_quick_chat(b, script_book([], []), Some(default_quick_chat_shortcut(true)))
+  let qc_closed : Array[Int] = []
+  let mut next_wid = 100
+  q.set_ports(QuickChatOverlayPorts::{
+    open: fn(_spec : String) { next_wid = next_wid + 1; next_wid },
+    close: fn(wid : Int) { qc_closed.push(wid) },
+    is_open: fn(_wid : Int) { true },
+    full: fn(_wid : Int) { (0.0, 0.0, 1920.0, 1080.0) },
+    work: fn(_wid : Int) { (0.0, 25.0, 1920.0, 1015.0) },
+    full_at_cursor: fn() { (0.0, 0.0, 1920.0, 1080.0) },
+    work_at_cursor: fn() { (0.0, 25.0, 1920.0, 1015.0) },
+    move_to_cursor: fn(_wid : Int) { true },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+    focus_no_activate: fn(_wid : Int) { true },
+    keyboard: fn(_wid : Int) { true },
+    start_stream: fn(_wid : Int, _target : ui::ShaderTarget) { 0 },
+    stop_stream: fn(_) { () },
+    supports_fx: false,
+    fx_needs_gpu: false,
+  })
+  let aux = AuxWindows::new()
+  aux.recorder = Some(rw)
+  aux.quick = Some(q)
+  aux.sheet = Some(sheets[0])
+  // The reset: the recorder's window and Quick Chat's closed, each letting clicks through first.
+  meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  q.open()
+  let panel = q.panel_wid
+  debug_assert(rw.wid == 7 && panel > 0, "both open")
+  calls.clear()
+  aux.reset_close()
+  debug_assert(calls == ["ignores 7 true", "close 7"] && rw.wid == 0, "reset closed the recorder's window: \{calls.join(", ")}")
+  debug_assert(q.panel_wid == 0 && qc_closed.contains(panel), "reset closed Quick Chat's panel")
+  // (the next offer opens it again)
+  meeting(comma_app_state::MeetingEvent::MeetingGone)
+  meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(rw.wid == 7, "opened again after the reset")
+  // The quit: the recorder's window and the sheet closed, never opened again, the main window left hidden.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  let s = sheets[0]
+  debug_assert(s.wid == 3 && scr.mains == [false], "the sheet over the desktop, the main window aside")
+  calls.clear()
+  aux.quit_close()
+  meeting(comma_app_state::MeetingEvent::MeetingGone)
+  meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))
+  debug_assert(calls == ["ignores 7 true", "close 7"] && rw.wid == 0, "quit closed the recorder's window for good: \{calls.join(", ")}")
+  debug_assert(s.wid == 0 && scr.closed == [3] && scr.mains == [false], "quit closed the sheet, the main window left hidden")
+  q.shutdown()
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+  comma_app::meeting_window_port.set(false)
+}
+
+fn aux_closes_of(t : ui::Tester, wid : Int) -> Int {
+  let mut n = 0
+  for e in t.window_lifecycle() {
+    if e == "window_close_id:\{wid}" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn aux_open(t : ui::Tester, wid : Int) -> Bool {
+  for w in t.windows_beside() {
+    if w.0 == wid {
+      return true
+    }
+  }
+  false
+}
+
+test "a window closed twice is closed once; one not open is neither told nor closed; one a window's teardown closes is closed by the next frame" {
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() })
+  t.set_windows_in_process(true)
+  t.frame(ms=16.0)
+  let told : Array[(Int, Bool)] = []
+  let host_mouse = comma_host::aux_window_ignores_mouse.v
+  comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { told.push((wid, on)) }
+  // (windows open in this run only once a maker of their trees is given)
+  comma_host::window_kind("aux-twice", fn(_r : view::View, _wid : Int, _what : String) { () })
+  comma_host::window_kind("aux-other", fn(_r : view::View, _wid : Int, _what : String) { () })
+  // (twice in one frame: let through, closed once)
+  let a = ui::window_open_here("aux-twice:1")
+  debug_assert(a > 0, "opened")
+  t.run_for(32.0)
+  comma_host::close_aux_window(a)
+  comma_host::close_aux_window(a)
+  t.run_for(32.0)
+  debug_assert(!aux_open(t, a) && aux_closes_of(t, a) == 1, "closed once: \{aux_closes_of(t, a)}")
+  debug_assert(told.contains((a, true)), "clicks let through first")
+  // (closed already, and never opened: nothing told, nothing closed)
+  told.clear()
+  comma_host::close_aux_window(a)
+  comma_host::close_aux_window(9999)
+  t.run_for(32.0)
+  debug_assert(told.length() == 0 && aux_closes_of(t, a) == 1 && aux_closes_of(t, 9999) == 0, "a window not open is left alone: \{told.length()}")
+  // (a window whose own teardown closes another: windows cannot be switched as a tree is let go of; closed at the next
+  // frame's start all the same)
+  let b = ui::window_open_here("aux-other:1")
+  comma_host::window_kind("aux-owner", fn(r : view::View, _wid : Int, _what : String) {
+    let _ = r.owns(fn() { comma_host::close_aux_window(b) })
+  })
+  let owner = ui::window_open_here("aux-owner:1")
+  t.run_for(32.0)
+  debug_assert(aux_open(t, b) && aux_open(t, owner), "both open")
+  comma_host::close_aux_window(owner)
+  t.run_for(64.0)
+  debug_assert(!aux_open(t, owner) && !aux_open(t, b), "the owner's teardown closed the other window: \{t.windows_beside().length()}")
+  debug_assert(aux_closes_of(t, b) == 1 && told.contains((b, true)), "closed once, letting clicks through first")
+  comma_host::aux_window_ignores_mouse.v = host_mouse
+  t.dispose()
+}
+
+// The Tester's host from now on giving the next window it opens the id `same` says (once), as a real host may give a
+// closed window's id again; and how to put it back.
+fn aux_ids_again() -> (signals::Ref[Int], () -> Unit) {
+  let same : signals::Ref[Int] = signals::ref_new(0)
+  let h = hostapi::host()
+  let host_open_id = h.window_open_id
+  h.window_open_id = fn(what : String) {
+    let got = host_open_id(what)
+    if same.v > 0 {
+      let wid = same.v
+      same.v = 0
+      wid
+    } else {
+      got
+    }
+  }
+  (same, fn() { h.window_open_id = host_open_id })
+}
+
+test "a window closed and opened again under the same id, showing the same, before the close asked of it runs: the new one kept open" {
+  let a_ref : signals::Ref[Int] = signals::ref_new(0)
+  let reopened : signals::Ref[Int] = signals::ref_new(0)
+  let left_open : signals::Ref[Bool] = signals::ref_new(false)
+  let same_id : signals::Ref[signals::Ref[Int]] = signals::ref_new(signals::ref_new(0))
+  // (one press in the main window: the close asked, then the window closed at once and opened again under its id,
+  // showing the same, before the press ends and the close asked runs)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_ui::button_node(root, fn() { "Again" }, fn() {
+      let a = a_ref.v
+      comma_host::close_aux_window(a)
+      left_open.v = ui::window_shows(a) == Some("aux-again:1")
+      ui::window_close_here(a)
+      same_id.v.v = a
+      reopened.v = ui::window_open_here("aux-again:1")
+    })
+  })
+  t.set_windows_in_process(true)
+  t.frame(ms=16.0)
+  let (same, ids_back) = aux_ids_again()
+  same_id.v = same
+  comma_host::window_kind("aux-again", fn(_r : view::View, _wid : Int, _what : String) { () })
+  let a = ui::window_open_here("aux-again:1")
+  a_ref.v = a
+  t.run_for(32.0)
+  t.tap_text("Again")
+  ids_back()
+  t.run_for(48.0)
+  debug_assert(a > 0, "opened: \{a}")
+  debug_assert(left_open.v, "the close asked waits for the press to end")
+  debug_assert(reopened.v == a, "opened again under the same id: \{reopened.v}")
+  debug_assert(ui::window_shows(a) == Some("aux-again:1") && aux_open(t, a), "the window opened since kept open")
+  debug_assert(aux_closes_of(t, a) == 1, "the first closed once, the new one never: \{aux_closes_of(t, a)}")
+  t.dispose()
+}
+
+test "a close a window's teardown asks, for the next frame: the window closed and opened again under its id before then is kept open" {
+  let t = ui::Tester::tree(fn(root : view::View) { let _ = root.fill() })
+  t.set_windows_in_process(true)
+  t.frame(ms=16.0)
+  let told : Array[(Int, Bool)] = []
+  let host_mouse = comma_host::aux_window_ignores_mouse.v
+  comma_host::aux_window_ignores_mouse.v = fn(wid : Int, on : Bool) { told.push((wid, on)) }
+  comma_host::window_kind("aux-kept", fn(_r : view::View, _wid : Int, _what : String) { () })
+  let b = ui::window_open_here("aux-kept:1")
+  comma_host::window_kind("aux-closer", fn(r : view::View, _wid : Int, _what : String) {
+    let _ = r.owns(fn() { comma_host::close_aux_window(b) })
+  })
+  let owner = ui::window_open_here("aux-closer:1")
+  t.run_for(32.0)
+  debug_assert(aux_open(t, b) && aux_open(t, owner), "both open")
+  // (between frames: the owner closed, its teardown asking B's close for the next frame; then B closed and opened
+  // again under its id, showing the same, before that frame)
+  let (same, ids_back) = aux_ids_again()
+  ui::window_close_here(owner)
+  debug_assert(told.contains((b, true)) && aux_open(t, b), "B lets clicks through, its close left for the next frame")
+  ui::window_close_here(b)
+  same.v = b
+  let again = ui::window_open_here("aux-kept:1")
+  ids_back()
+  t.run_for(64.0)
+  debug_assert(again == b, "opened again under the same id: \{again}")
+  debug_assert(!aux_open(t, owner), "the owner closed")
+  debug_assert(ui::window_shows(b) == Some("aux-kept:1") && aux_open(t, b), "the window opened since kept open")
+  debug_assert(aux_closes_of(t, b) == 1, "B closed once, the new one never: \{aux_closes_of(t, b)}")
+  comma_host::aux_window_ignores_mouse.v = host_mouse
+  t.dispose()
+}

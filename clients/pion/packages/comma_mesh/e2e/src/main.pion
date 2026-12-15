@@ -639,7 +639,7 @@ pub fn main(world : World) -> Int {
             comma_mesh::MeshOutcome::Refused(code, _) => "refused " + code
             comma_mesh::MeshOutcome::Failed(code, _) => "failed " + code
             // (a request's answer is whole: no head or piece is said of it)
-            comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Chunk(_) => ""
+            comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Chunk(_) | comma_mesh::MeshOutcome::Wrote(_) => ""
             comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ""
           }
         }
@@ -673,6 +673,7 @@ pub fn main(world : World) -> Int {
             }
           }
           comma_mesh::MeshOutcome::Chunk(b) => body = body + b.to_string()
+          comma_mesh::MeshOutcome::Wrote(_) => ()
           _ => ended = true
         }
       }
@@ -692,6 +693,139 @@ pub fn main(world : World) -> Int {
   }
   check(world, !told, "a stream given up says nothing more", failures)
   check(world, hub_ask(4) == "answered 200" && hub.link_count() == 1, "the connection takes the next request after a stream was given up", failures)
+  // A paced stream (`MeshHub::pace`) on the station's real stream: `/drip`'s 64 KiB, written 4 KiB every 20 ms. Once a
+  // window of 4 KiB was said and not taken up nothing more is read: 150 ms on the wall clock (some 7 of its writes)
+  // bring no piece; taken up (`ack_read`), it reads on, held and let go again till it ends whole.
+  hub.stream(11, comma_mesh::MeshAsk::{ link: station_id + "@ws_1", station: station_id, relays: [], ips: [station_addr], credential: "good", method: "GET", path: "/drip", headers: [], body: Bytes::new(0), timeout_ms: 20000 })
+  hub.pace(11, 4096)
+  let mut got = 0
+  let mut acked = 0
+  let mut all_a = true
+  let mut paced_end = ""
+  let mut holds = 0
+  let mut held_at = 0
+  let mut leaked = 0
+  n = 0
+  while paced_end == "" && n < 3000 {
+    for d in hub.step(20) {
+      if d.0 == 11 {
+        match d.1 {
+          comma_mesh::MeshOutcome::Chunk(b) => {
+            got = got + b.length()
+            for i in 0..<b.length() {
+              if b[i].to_int() != 0x61 {
+                all_a = false
+              }
+            }
+          }
+          comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Wrote(_) => ()
+          comma_mesh::MeshOutcome::Answered(st, _, _) => paced_end = "answered " + st.to_string()
+          comma_mesh::MeshOutcome::Refused(code, _) => paced_end = "refused " + code
+          comma_mesh::MeshOutcome::Failed(code, _) => paced_end = "failed " + code
+          comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ()
+        }
+      }
+    }
+    // (the window crossed: held, nothing taken up, for 150 ms of the wall clock; any piece or end meanwhile leaks)
+    if paced_end == "" && got - acked >= 4096 {
+      holds = holds + 1
+      if holds == 1 {
+        held_at = got
+      }
+      let at = got
+      let t0 = clock_monotonic_us()
+      while clock_monotonic_us() - t0 < 150000L {
+        for d in hub.step(20) {
+          if d.0 == 11 {
+            leaked = leaked + 1
+          }
+        }
+      }
+      if got != at {
+        leaked = leaked + 1
+      }
+      hub.ack_read(11, got - acked)
+      acked = got
+    }
+    n = n + 1
+  }
+  check(world, held_at >= 4096 && held_at < 65536 && leaked == 0, "a paced stream held once its window was said and not taken up, nothing read for 150 ms (" + held_at.to_string() + " bytes of 65536, " + leaked.to_string() + " said while held)", failures)
+  check(world, paced_end == "answered 200" && got == 65536 && all_a && holds >= 2 && leaked == 0, "taken up, it read on to its end, whole (" + got.to_string() + " bytes, " + holds.to_string() + " holds, " + paced_end + ")", failures)
+  // A two-way stream (`MeshHub::duplex`) on the station's real stream: each piece written once the one before was said
+  // done (`Wrote`), the done never ahead of what was written, its writing side closed after the last; the station reads
+  // them whole and in order, and answers only then.
+  hub.duplex(12, comma_mesh::MeshAsk::{ link: station_id + "@ws_1", station: station_id, relays: [], ips: [station_addr], credential: "good", method: "POST", path: "/upload", headers: [("content-type", "text/plain")], body: Bytes::new(0), timeout_ms: 20000 })
+  let wb = StringBuilder::new()
+  for _ in 0..<3000 {
+    wb.write_string("b")
+  }
+  let parts = ["first ", "second ", wb.to_string()]
+  let mut given = 0
+  let mut wrote = 0
+  let mut wrote_said = 0
+  let mut ahead = false
+  let mut dstatus = 0
+  let mut dbody = ""
+  let mut dend = ""
+  let mut early = ""
+  let mut step_ok = true
+  let mut late_wrote = false
+  for p in parts {
+    hub.write(12, p.to_bytes())
+    given = given + p.to_bytes().length()
+    n = 0
+    while wrote < given && dend == "" && n < 500 {
+      for d in hub.step(20) {
+        if d.0 == 12 {
+          match d.1 {
+            comma_mesh::MeshOutcome::Wrote(k) => {
+              wrote = wrote + k
+              wrote_said = wrote_said + 1
+            }
+            comma_mesh::MeshOutcome::Head(st, _) => dstatus = st
+            comma_mesh::MeshOutcome::Chunk(b) => dbody = dbody + b.to_string()
+            comma_mesh::MeshOutcome::Answered(st, _, _) => dend = "answered " + st.to_string()
+            comma_mesh::MeshOutcome::Refused(code, _) => dend = "refused " + code
+            comma_mesh::MeshOutcome::Failed(code, _) => dend = "failed " + code
+            comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ()
+          }
+        }
+      }
+      if wrote > given {
+        ahead = true
+      }
+      n = n + 1
+    }
+    if dend != "" && early == "" {
+      early = dend
+    }
+    // (each piece said done before the next goes: else nothing more is written)
+    if wrote != given || dend != "" {
+      step_ok = false
+      break
+    }
+  }
+  hub.close_write(12)
+  n = 0
+  while dend == "" && n < 1000 {
+    for d in hub.step(20) {
+      if d.0 == 12 {
+        match d.1 {
+          // (a write said done only after the writing side closed: late)
+          comma_mesh::MeshOutcome::Wrote(_) => late_wrote = true
+          comma_mesh::MeshOutcome::Head(st, _) => dstatus = st
+          comma_mesh::MeshOutcome::Chunk(b) => dbody = dbody + b.to_string()
+          comma_mesh::MeshOutcome::Answered(st, _, _) => dend = "answered " + st.to_string()
+          comma_mesh::MeshOutcome::Refused(code, _) => dend = "refused " + code
+          comma_mesh::MeshOutcome::Failed(code, _) => dend = "failed " + code
+          comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ()
+        }
+      }
+    }
+    n = n + 1
+  }
+  check(world, wrote_said >= 3 && wrote == given && !ahead && early == "" && step_ok && !late_wrote, "a two-way stream's pieces each said done before the next went, all " + given.to_string() + " bytes (" + wrote.to_string() + " in " + wrote_said.to_string() + ", " + (if early == "" { "no answer before its close" } else { "ended early: " + early }) + (if late_wrote { ", a write said done after its close" } else { "" }) + ")", failures)
+  check(world, dend == "answered 200" && dstatus == 200 && text(field(dbody.to_bytes(), "body")) == parts.join(""), "the station read them whole and in order, and answered (" + dend + ", " + dbody.length().to_string() + " bytes)", failures)
   hub.reset()
   check(world, hub.link_count() == 0 && !hub.busy(), "the account changed: every link let go", failures)
   check(world, hub_ask(3) == "answered 200" && hub.link_count() == 1, "the next request dials anew", failures)
@@ -723,7 +857,7 @@ pub fn main(world : World) -> Int {
           comma_mesh::MeshOutcome::Answered(status, _, _) => "answered " + status.to_string()
           comma_mesh::MeshOutcome::Refused(code, _) => "refused " + code
           comma_mesh::MeshOutcome::Failed(code, _) => "failed " + code
-          comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Chunk(_) | comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ""
+          comma_mesh::MeshOutcome::Head(_, _) | comma_mesh::MeshOutcome::Chunk(_) | comma_mesh::MeshOutcome::Wrote(_) | comma_mesh::MeshOutcome::Carried | comma_mesh::MeshOutcome::Uncarried => ""
         }
       }
     }

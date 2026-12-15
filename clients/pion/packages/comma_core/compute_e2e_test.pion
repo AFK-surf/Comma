@@ -1,0 +1,388 @@
+// Settings › Compute through `FakeHost` (compute.ts): the page and its pages, every 5 s while something prepares (or
+// a read failed) and at most 60 reads a visit; a Shell's creation and a deletion whose request ids are written before
+// they go (nothing sent when the store fails) and asked again with the same id after no answer or a restart; the
+// owner's refusals let the deletion go, any other failure keeps it; an accepted deletion followed across a restart and
+// pages; an older deletion kept as its bare request id sent again only after a fresh confirmation; detail, retry and
+// rename on their paths and bodies; the lease closing and coming back; another workspace or account leaving nothing
+// of the one before; the workload's schema checked. No network, no sleep.
+
+import "comma_protocol"
+import "json"
+
+let CP : String = "/v1/comma/workspaces/ws_1/compute"
+
+fn cp_w(id : String, phase~ : String = "ready", gen~ : Int = 1, rev~ : Int = 1, extra~ : String = "") -> String {
+  "{\"id\":\"" + id + "\",\"environment_id\":\"env-1\",\"kind\":\"shell\",\"desired_state\":\"ready\",\"observed_state\":\"" + (if phase == "ready" { "ready" } else { "pending" }) + "\",\"phase\":\"" + phase + "\",\"generation\":" + gen.to_string() + ",\"revision\":" + rev.to_string() + ",\"actions\":{\"rename\":true,\"delete\":true}" + extra + "}"
+}
+
+fn cp_page(rows : Array[String], next~ : String = "null") -> String {
+  let sb = StringBuilder::new()
+  for i, r in rows {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(r)
+  }
+  "{\"workspace_name\":\"Lin's workspace\",\"environments\":[{\"id\":\"env-1\",\"desired_state\":\"ready\",\"observed_state\":\"ready\",\"can_create\":true}],\"workloads\":[" + sb.to_string() + "],\"next_workload_cursor\":" + next + "}"
+}
+
+fn cp_host(store~ : Map[String, String] = Map::new(), user~ : String = "u_1") -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  for k in store.keys() { match store.get(k) { Some(v) => h.store.set(k, v); None => () } }
+  h.start()
+  cp_login(h, user)
+  h
+}
+
+fn cp_login(h : FakeHost, user : String) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"" + user + "\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Team\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+}
+
+fn cp(c : ComputeCmd) -> CoreCmd {
+  CoreCmd::Compute(c)
+}
+
+fn cp_count(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent { if r.req.method == method && r.req.path == path { n = n + 1 } }
+  n
+}
+
+fn cp_bodies(h : FakeHost, method : String, path : String) -> Array[String] {
+  let out : Array[String] = []
+  for r in h.sent { if r.req.method == method && r.req.path == path { out.push(r.req.body.unwrap_or("")) } }
+  out
+}
+
+fn cp_answer(h : FakeHost, ticket : Int) -> ComputeAnswer {
+  let mut out = ComputeAnswer::{ workload: None, code: "none", status: 0 }
+  for a in h.core.compute().answers { if a.0 == ticket { out = a.1 } }
+  out
+}
+
+fn cp_wid(w : Option[comma_protocol::ComputeWorkload]) -> String {
+  match w { Some(x) => x.id; None => "" }
+}
+
+fn cp_del(h : FakeHost) -> ComputeDeletion {
+  h.core.compute().deletion.unwrap_or(ComputeDeletion::{ workload_id: "", request_id: "", generation: 0L, uncertain: false, can_continue: false, terminal: "", workload: None })
+}
+
+fn cp_rows(h : FakeHost) -> Array[comma_protocol::ComputeWorkload] {
+  match h.core.compute().projection { Some(p) => p.workloads; None => [] }
+}
+
+test "compute e2e: the page read, every 5 s while preparing or failed, at most 60 reads; none once settled or left" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1"), cp_w("w-2", phase="allocating")], next="\"c2\"")), "first page")
+  let v = h.core.compute()
+  match v.projection {
+    Some(p) => debug_assert(v.workspace == "ws_1" && p.workloads.length() == 2 && p.next_cursor == "c2" && p.environments[0].can_create && p.workspace_name == "Lin's workspace", "read")
+    None => debug_assert(false, "read")
+  }
+  // (preparing: read again every 5 s, the budget spent; at 60 the observation pauses)
+  for _ in 0..<59 {
+    h.advance(5000L)
+    debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-2", phase="allocating")])), "polled")
+  }
+  debug_assert(cp_count(h, "GET", CP + "?workload_after=") == 60 && h.core.compute().observation_paused, "60 reads, then paused")
+  h.advance(60000L)
+  debug_assert(cp_count(h, "GET", CP + "?workload_after=") == 60, "no 61st")
+  // (Refresh gives the budget back; once nothing prepares, no further read)
+  h.cmd(cp(ComputeCmd::Refresh))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-2")])), "refreshed")
+  h.advance(30000L)
+  debug_assert(cp_count(h, "GET", CP + "?workload_after=") == 61 && !h.core.compute().observation_paused, "settled: no poll")
+  // (the next page is its own visit)
+  h.cmd(cp(ComputeCmd::Open("", "c2")))
+  debug_assert(h.respond("GET", CP + "?workload_after=c2", 200, cp_page([cp_w("w-9", phase="starting")])), "page two")
+  h.cmd(cp(ComputeCmd::Close))
+  h.advance(30000L)
+  debug_assert(cp_count(h, "GET", CP + "?workload_after=c2") == 1, "left: nothing read")
+  // (shown again: the kept first page at once, then read every 5 s while something starts)
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.core.compute().projection.is_some(), "the kept first page shows at once")
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-2", phase="starting")])), "first read")
+  h.advance(5000L)
+  debug_assert(cp_count(h, "GET", CP + "?workload_after=") == 63, "the core's clock reads")
+  // (a failed read says so, and is read again in 5 s)
+  debug_assert(h.respond("GET", CP + "?workload_after=", 500, "{}"), "refused")
+  debug_assert(h.core.compute().error, "failed read said")
+  h.advance(5000L)
+  debug_assert(cp_count(h, "GET", CP + "?workload_after=") == 64, "read again after a failure")
+}
+
+test "compute e2e: a Shell's request id is kept before it goes, asked again with the same id, settled by its answer" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([])), "page")
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "  Build box  ", "")))
+  let kept = h.store.get("acct:u_1:computeCreation:ws_1").unwrap_or("")
+  debug_assert(kept.contains("\"environmentId\":\"env-1\"") && kept.contains("\"name\":\"Build box\""), "kept before it went")
+  debug_assert(h.fail("POST", CP + "/workloads", "offline"), "no answer")
+  debug_assert(cp_answer(h, 1).code == "network" && h.core.compute().creation.is_some(), "still waiting on it")
+  // (the app restarts: the kept request is shown and asked by its id; a 404 keeps it)
+  let h2 = cp_host(store=h.store)
+  h2.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h2.respond("GET", CP + "?workload_after=", 200, cp_page([])), "page")
+  let rid = match h2.core.compute().creation { Some(c) => c.request_id; None => "" }
+  debug_assert(rid.length() == 36 && rid.code_unit_at(14) == 0x34, "a v4 UUID")
+  debug_assert(h2.respond("GET", CP + "/requests/" + rid, 404, "{\"error\":{\"code\":\"not_found\"}}"), "not yet")
+  debug_assert(h2.core.compute().creation.is_some() && !h2.core.compute().creation_read_error, "kept, no error")
+  // (sent again: the same id; its answer settles it and the Shell shows until the page lists it)
+  h2.cmd(cp(ComputeCmd::Create(2, "ws_1", "env-2", "Other", "")))
+  let bodies = cp_bodies(h2, "POST", CP + "/workloads")
+  debug_assert(bodies.length() == 1 && bodies[0] == "{\"environment_id\":\"env-1\",\"kind\":\"shell\",\"request_id\":\"" + rid + "\",\"name\":\"Build box\"}", "same request")
+  debug_assert(h2.respond("POST", CP + "/workloads", 200, "{\"workload\":" + cp_w("w-new", phase="allocating") + "}"), "created")
+  debug_assert(cp_wid(cp_answer(h2, 2).workload) == "w-new", "answered")
+  debug_assert(h2.core.compute().creation.is_none() && h2.store.get("acct:u_1:computeCreation:ws_1").is_none(), "let go")
+  debug_assert(cp_wid(h2.core.compute().accepted) == "w-new", "accepted shows")
+}
+
+test "compute e2e: a deletion's request id is kept; resent only while the workload stands as asked; owner refusals let it go" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", gen=3)])), "page")
+  h.cmd(cp(ComputeCmd::Delete(1, "ws_1", "w-1", 3L, "", true)))
+  let first = cp_bodies(h, "POST", CP + "/workloads/w-1/deletion")
+  debug_assert(first.length() == 1 && first[0].contains("\"generation\":3"), "sent")
+  debug_assert(h.store.get("acct:u_1:computeDeletion:ws_1:w-1").unwrap_or("").contains("\"uncertain\":true"), "kept before it went")
+  debug_assert(h.respond("POST", CP + "/workloads/w-1/deletion", 503, "{\"error\":{\"code\":\"unavailable\"}}"), "a 503 says nothing of acceptance")
+  debug_assert(cp_del(h).uncertain && h.store.contains("acct:u_1:computeDeletion:ws_1:w-1"), "still kept")
+  // (asked again: checked first; standing as asked, sent with the same id)
+  h.cmd(cp(ComputeCmd::Delete(2, "ws_1", "w-1", 3L, "", false)))
+  debug_assert(h.respond("GET", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=3) + "}"), "checked")
+  let again = cp_bodies(h, "POST", CP + "/workloads/w-1/deletion")
+  debug_assert(again.length() == 2 && again[0] == again[1], "the same request id")
+  let rid = cp_del(h).request_id
+  debug_assert(h.respond("POST", CP + "/workloads/w-1/deletion", 200, "{\"workload\":" + cp_w("w-1", phase="deleting", gen=3, rev=2, extra=",\"deletion\":{\"request_id\":\"" + rid + "\",\"phase\":\"cloud_cleanup\"}") + "}"), "accepted")
+  let d = cp_del(h)
+  debug_assert(!d.uncertain && !d.can_continue && cp_answer(h, 2).workload.is_some(), "its receipt settles it")
+  // (a new generation since: the kept request is only checked, never sent again)
+  h.cmd(cp(ComputeCmd::Delete(3, "ws_1", "w-1", 3L, "", true)))
+  debug_assert(h.respond("GET", CP + "/workloads/w-1", 404, "{\"error\":{\"code\":\"not_found\"}}"), "owner read fails")
+  debug_assert(cp_answer(h, 3).code == "deletion_uncertain" && cp_bodies(h, "POST", CP + "/workloads/w-1/deletion").length() == 2, "only checked")
+  // (an owner refusal of a new request commits nothing: let go)
+  h.cmd(cp(ComputeCmd::Delete(4, "ws_1", "w-2", 1L, "", true)))
+  debug_assert(h.respond("POST", CP + "/workloads/w-2/deletion", 409, "{\"error\":{\"code\":\"stale_generation\"}}"), "refused")
+  debug_assert(cp_answer(h, 4).code == "stale_generation" && !h.store.contains("acct:u_1:computeDeletion:ws_1:w-2"), "let go")
+}
+
+test "compute e2e: detail, retry and rename on their paths and bodies; invalid asks never sent" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", phase="action_required", gen=2)])), "page")
+  h.cmd(cp(ComputeCmd::Workload(1, "ws_1", "w-1")))
+  debug_assert(h.respond("GET", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=2, extra=",\"uses\":[{\"kind\":\"meeting\",\"id\":\"m1\"}],\"problem\":{\"code\":\"something_new\",\"retryable\":true}") + "}"), "detail")
+  let w = match cp_answer(h, 1).workload { Some(w) => w; None => return debug_assert(false, "detail answered") }
+  debug_assert(w.uses[0].kind == "meeting" && w.problem == "other", "detail facts")
+  h.cmd(cp(ComputeCmd::Retry(2, "ws_1", "w-1", 2L)))
+  debug_assert(cp_bodies(h, "POST", CP + "/workloads/w-1/retry") == ["{\"generation\":2}"], "retry body")
+  debug_assert(h.respond("POST", CP + "/workloads/w-1/retry", 200, "{\"workload\":" + cp_w("w-1", phase="allocating", gen=2, rev=3) + "}"), "retried")
+  h.cmd(cp(ComputeCmd::Rename(3, "ws_1", "w-1", "  Box  ")))
+  debug_assert(cp_bodies(h, "PATCH", CP + "/workloads/w-1") == ["{\"name\":\"Box\"}"], "rename trimmed")
+  debug_assert(h.respond("PATCH", CP + "/workloads/w-1", 500, "{}"), "refused")
+  debug_assert(cp_answer(h, 3).status == 500, "its failure answered")
+  h.cmd(cp(ComputeCmd::Rename(4, "ws_1", "w-1", "   ")))
+  h.cmd(cp(ComputeCmd::Retry(5, "ws_1", "w-1", 0L)))
+  h.cmd(cp(ComputeCmd::Rename(6, "ws_1", "w-1", cp_long())))
+  debug_assert(cp_answer(h, 4).code == "invalid" && cp_answer(h, 5).code == "invalid" && cp_answer(h, 6).code == "invalid", "refused here")
+  debug_assert(cp_bodies(h, "PATCH", CP + "/workloads/w-1").length() == 1 && cp_bodies(h, "POST", CP + "/workloads/w-1/retry").length() == 1, "never sent")
+}
+
+test "compute e2e: another workspace's page drops the answers of the one before; another account keeps nothing" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  h.cmd(cp(ComputeCmd::Open("ws_2", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-old")])), "a late answer of ws_1")
+  debug_assert(h.core.compute().projection.is_none() && h.core.compute().workspace == "ws_2", "dropped")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_2/compute?workload_after=", 200, cp_page([cp_w("w-2")])), "ws_2")
+  debug_assert(cp_rows(h)[0].id == "w-2", "ws_2 shown")
+  // (signed out and in as another account: nothing of the first)
+  h.cmd(cp(ComputeCmd::Rename(1, "ws_2", "w-2", "")))
+  debug_assert(h.core.compute().answers.length() == 1, "an answer held")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.compute().projection.is_none() && h.core.compute().answers.length() == 0 && h.core.compute().workspace == "", "forgotten")
+}
+
+fn cp_long() -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<81 { sb.write_string("x") }
+  sb.to_string()
+}
+
+test "compute e2e: a request id the store did not write sends nothing; its ticket says so" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", gen=3)])), "page")
+  h.store_fails = true
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "Box", "")))
+  h.cmd(cp(ComputeCmd::Delete(2, "ws_1", "w-1", 3L, "", true)))
+  debug_assert(cp_answer(h, 1).code == "store_failed" && cp_answer(h, 2).code == "store_failed", "both answered")
+  debug_assert(cp_count(h, "POST", CP + "/workloads") == 0 && cp_count(h, "POST", CP + "/workloads/w-1/deletion") == 0, "zero POST")
+  debug_assert(h.core.compute().creation.is_none() && h.core.compute().deletion.is_none(), "nothing shown as under way")
+  for k in h.store.keys() { debug_assert(!k.contains("computeCreation") && !k.contains("computeDeletion"), "nothing half written: " + k) }
+  // (the store back: the same asks go, each once its id is written)
+  h.store_fails = false
+  h.store_keep_held = true
+  h.cmd(cp(ComputeCmd::Create(3, "ws_1", "env-1", "Box", "")))
+  debug_assert(cp_count(h, "POST", CP + "/workloads") == 0, "not before the store says so")
+  h.answer_kept()
+  debug_assert(cp_count(h, "POST", CP + "/workloads") == 1 && h.core.compute().creation.is_some(), "sent once written")
+}
+
+test "compute e2e: the lease closing answers what is under way and keeps its request ids; back, the page is read again" {
+  let h0 = cp_host()
+  let h = FakeHost::new(test_host_info())
+  for k in h0.store.keys() { match h0.store.get(k) { Some(v) => h.store.set(k, v); None => () } }
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  h.cmd(cp(ComputeCmd::Open("ws_1", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", gen=3)])), "page")
+  h.cmd(cp(ComputeCmd::Rename(1, "ws_1", "w-1", "Box")))
+  h.cmd(cp(ComputeCmd::Create(2, "ws_1", "env-1", "Box", "")))
+  debug_assert(cp_count(h, "PATCH", CP + "/workloads/w-1") == 1 && cp_count(h, "POST", CP + "/workloads") == 1, "both under way")
+  // (the probe refuses the session: the lease closes, the same account stays)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_0\",\"token\":\"leaked\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "probe")
+  debug_assert(h.core.lease().is_none(), "lease closed")
+  debug_assert(cp_answer(h, 1).code == "cancelled" && cp_answer(h, 2).code == "cancelled" && h.core.compute().cancelled == 1, "each answered, the closing counted")
+  debug_assert(h.store.contains("acct:u_1:computeCreation:ws_1") && h.core.compute().creation.is_some(), "the creation's id kept")
+  // (back under a new lease: read again though the page was read)
+  let before = cp_count(h, "GET", CP + "?workload_after=")
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_0\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "probe again")
+  debug_assert(h.core.lease().is_some() && cp_count(h, "GET", CP + "?workload_after=") == before + 1, "read again")
+  // (the next page keeps the count of closings; a change asked there is answered as usual)
+  let closings = h.core.compute().cancelled
+  h.cmd(cp(ComputeCmd::Open("ws_1", "c2")))
+  h.cmd(cp(ComputeCmd::Rename(3, "ws_1", "w-1", "Box")))
+  // (the first PATCH, asked under the lease closed, is answered first and dropped)
+  debug_assert(h.respond("PATCH", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=3, rev=2) + "}"), "the old one")
+  debug_assert(cp_answer(h, 1).code == "cancelled", "still cancelled")
+  debug_assert(h.respond("PATCH", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=3, rev=2) + "}"), "renamed")
+  debug_assert(closings >= 1 && h.core.compute().cancelled == closings, "count kept: \{closings} \{h.core.compute().cancelled}")
+  debug_assert(cp_wid(cp_answer(h, 3).workload) == "w-1", "answer taken: " + cp_answer(h, 3).code)
+}
+
+test "compute e2e: a request id written as the lease closed is known as kept in this run too, and not sent under it" {
+  let h0 = cp_host()
+  let h = FakeHost::new(test_host_info())
+  for k in h0.store.keys() { match h0.store.get(k) { Some(v) => h.store.set(k, v); None => () } }
+  h.seed_credential("bearer-0", "s_0", "u_1", "lin@example.com")
+  h.start()
+  h.cmd(cp(ComputeCmd::Open("ws_1", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([])), "page")
+  h.store_keep_held = true
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "Box", "")))
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_0\",\"token\":\"leaked\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "probe")
+  debug_assert(h.core.lease().is_none() && cp_answer(h, 1).code == "cancelled", "closed, answered")
+  h.cmd(CoreCmd::RetrySession)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_0\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}"), "probe again")
+  // (the page read again under the new lease, empty and settled: no clock left)
+  while h.respond("GET", CP + "?workload_after=", 200, cp_page([])) { () }
+  h.answer_kept()
+  debug_assert(h.core.compute().creation.is_some() && h.store.contains("acct:u_1:computeCreation:ws_1"), "shown as on the device")
+  // (read as at a cold start: the page, then the request by its id; never sent)
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([])), "read again")
+  let rid = match h.core.compute().creation { Some(c) => c.request_id; None => "" }
+  debug_assert(cp_count(h, "GET", CP + "/requests/" + rid) == 1, "its request observed")
+  debug_assert(cp_count(h, "POST", CP + "/workloads") == 0, "never sent under the closed lease")
+}
+
+test "compute e2e: an accepted deletion is followed after a restart and from another page until it ends" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", gen=3, rev=4, extra=",\"name\":\"Build box\",\"location\":{\"provider\":\"cloudflare\"}")])), "page")
+  h.cmd(cp(ComputeCmd::Delete(1, "ws_1", "w-1", 3L, "", true)))
+  let rid = cp_del(h).request_id
+  debug_assert(h.respond("POST", CP + "/workloads/w-1/deletion", 200, "{\"workload\":" + cp_w("w-1", phase="deleting", gen=3, rev=5, extra=",\"name\":\"Build box\",\"deletion\":{\"request_id\":\"" + rid + "\",\"phase\":\"cloud_cleanup\",\"generation\":3}") + "}"), "accepted")
+  // (restarted, on the next page that does not list it: its receipt and name shown, read exactly)
+  let h2 = cp_host(store=h.store)
+  h2.cmd(cp(ComputeCmd::Open("", "c2")))
+  let d = cp_del(h2)
+  let named = match d.workload { Some(w) => w.name == "Build box" && w.revision == 5L && (match w.deletion { Some(r) => r.phase == "cloud_cleanup"; None => false }); None => false }
+  debug_assert(named && !d.uncertain, "kept with its receipt")
+  debug_assert(h2.respond("GET", CP + "?workload_after=c2", 200, cp_page([cp_w("w-9")])), "page two")
+  // (an older listing cannot take it back)
+  debug_assert(h2.respond("GET", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=3, rev=4) + "}"), "stale read")
+  debug_assert(match cp_del(h2).workload { Some(w) => w.revision == 5L; None => false }, "not rolled back")
+  h2.advance(5000L)
+  debug_assert(h2.respond("GET", CP + "?workload_after=c2", 200, cp_page([cp_w("w-9")])), "polled")
+  debug_assert(h2.respond("GET", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", phase="deleted", gen=3, rev=6, extra=",\"deletion\":{\"request_id\":\"" + rid + "\",\"phase\":\"complete\"}") + "}"), "done")
+  debug_assert(cp_del(h2).terminal == "complete" && h2.store.get("acct:u_1:computeDeletion:ws_1:w-1").unwrap_or("").contains("\"terminal\":\"complete\""), "its end kept, in memory too")
+}
+
+test "compute e2e: a deletion kept as a bare request id is resent only after a fresh confirmation the owner allows" {
+  let store : Map[String, String] = Map::new()
+  store.set("acct:u_1:computeDeletion:ws_1:w-1", "\"rid-old\"")
+  // (the older format throughout: the index and the request both bare strings)
+  store.set("acct:u_1:computeDeletion:ws_1", "\"w-1\"")
+  let h = cp_host(store=store)
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  let d = cp_del(h)
+  debug_assert(d.request_id == "rid-old" && d.uncertain && !d.can_continue && d.generation == 0L, "shown before any read")
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([cp_w("w-1", gen=3)])), "page")
+  h.cmd(cp(ComputeCmd::Delete(1, "ws_1", "w-1", 3L, "rid-old", false)))
+  debug_assert(h.respond("GET", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=3) + "}"), "checked")
+  debug_assert(cp_answer(h, 1).code == "deletion_uncertain" && cp_count(h, "POST", CP + "/workloads/w-1/deletion") == 0, "not resent unconfirmed")
+  h.cmd(cp(ComputeCmd::Delete(2, "ws_1", "w-1", 3L, "rid-old", true)))
+  debug_assert(h.respond("GET", CP + "/workloads/w-1", 200, "{\"workload\":" + cp_w("w-1", gen=3) + "}"), "checked again")
+  debug_assert(cp_bodies(h, "POST", CP + "/workloads/w-1/deletion") == ["{\"generation\":3,\"request_id\":\"rid-old\"}"], "confirmed: the same id, this generation")
+  debug_assert(h.respond("POST", CP + "/workloads/w-1/deletion", 200, "{\"workload\":" + cp_w("w-1", phase="deleting", gen=3, rev=2, extra=",\"deletion\":{\"request_id\":\"rid-old\",\"phase\":\"cloud_cleanup\",\"generation\":3}") + "}"), "accepted")
+  debug_assert(cp_del(h).generation == 3L && !cp_del(h).uncertain, "its generation from its own receipt")
+}
+
+test "compute e2e: the workload's schema is checked as computeWorkloadSchema checks it" {
+  let ok = fn(extra : String) -> Bool {
+    match json::parse("{\"id\":\"w\",\"environment_id\":\"e\",\"kind\":\"shell\",\"observed_state\":\"ready\"" + extra + "}") {
+      Ok(v) => comma_protocol::decode_compute_workload(v, "$") is Ok(_)
+      Err(_) => false
+    }
+  }
+  debug_assert(ok("") && ok(",\"revision\":1,\"phase\":\"cloud_retired\",\"actions\":{\"rename\":true,\"delete\":null},\"problem\":{\"code\":\"new\",\"retryable\":false},\"owner\":null"), "valid")
+  for bad in [",\"phase\":\"\"", ",\"revision\":0", ",\"generation\":-2", ",\"phase\":\"sleeping\"", ",\"actions\":{\"delete\":true}", ",\"actions\":{\"rename\":true}", ",\"problem\":{\"code\":\"other\"}", ",\"owner\":{\"kind\":\"meeting\"}"] {
+    debug_assert(!ok(bad), "refused: " + bad)
+  }
+}
+
+test "compute e2e: a request id written for an account or lease gone is never taken as kept nor sent" {
+  let h = cp_host()
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([])), "page")
+  h.store_keep_held = true
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "Box", "")))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  // (the same account back and its page open before the write is answered)
+  cp_login(h, "u_1")
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  let _ = h.respond("GET", CP + "?workload_after=", 200, cp_page([]))
+  h.answer_kept()
+  debug_assert(h.core.compute().creation.is_none() && cp_count(h, "POST", CP + "/workloads") == 0, "nothing revived, nothing sent")
+  for k in h.store.keys() { debug_assert(!k.contains("computeCreation"), "nothing left: " + k) }
+}
+
+test "compute e2e: Retry this creation continues the kept request, and once it was answered makes no new Shell" {
+  let store : Map[String, String] = Map::new()
+  store.set("acct:u_1:computeCreation:ws_1", "{\"requestId\":\"rid-1\",\"environmentId\":\"env-1\",\"name\":\"Box\"}")
+  let h = cp_host(store=store)
+  h.store_keep_held = true
+  h.cmd(cp(ComputeCmd::Open("", "")))
+  debug_assert(h.respond("GET", CP + "?workload_after=", 200, cp_page([])), "page")
+  // (Retry while its answer is read: the same request goes at once, nothing written again)
+  h.cmd(cp(ComputeCmd::Create(1, "ws_1", "env-1", "Box", "rid-1")))
+  debug_assert(cp_bodies(h, "POST", CP + "/workloads").length() == 1 && cp_bodies(h, "POST", CP + "/workloads")[0].contains("\"request_id\":\"rid-1\""), "the same request")
+  debug_assert(h.respond("GET", CP + "/requests/rid-1", 200, "{\"workload\":" + cp_w("w-new", phase="allocating") + "}"), "answered")
+  h.answer_kept()
+  debug_assert(h.core.compute().creation.is_none() && !h.store.contains("acct:u_1:computeCreation:ws_1"), "let go, not revived")
+  // (a Retry of the request answered meanwhile: no new id, no POST)
+  h.cmd(cp(ComputeCmd::Create(2, "ws_1", "env-1", "Box", "rid-1")))
+  h.answer_kept()
+  debug_assert(cp_answer(h, 2).code == "settled" && cp_count(h, "POST", CP + "/workloads") == 1 && !h.store.contains("acct:u_1:computeCreation:ws_1"), "no second Shell")
+}

@@ -391,7 +391,7 @@ defmodule SalixAgent.Tools.Compute do
       schema,
       "description",
       base_desc <>
-        " For feishu-member or lark-member credentials with IM send scopes, Salix automatically mints a short-lived controlled egress proxy token instead of a raw token and injects FEISHU_API_BASE_URL or LARK_API_BASE_URL; scripts must call $FEISHU_API_BASE_URL/open-apis/... or $LARK_API_BASE_URL/open-apis/... (IM write endpoints are blocked by the proxy — use personal_im.send_message instead)."
+        " For feishu-member or lark-member credentials with IM send scopes, Salix automatically mints a short-lived controlled egress proxy token instead of a raw token and injects FEISHU_API_BASE_URL or LARK_API_BASE_URL; scripts must call $FEISHU_API_BASE_URL/open-apis/... or $LARK_API_BASE_URL/open-apis/... (IM write endpoints are blocked by the proxy — use personal_im.send_message instead). For Slack credentials with write scopes, Salix similarly injects a short-lived read-only egress proxy token (`cpx1...`) instead of the raw `xoxp-` token and sets SLACK_API_BASE_URL (pointing to `/v1/oauth/egress-proxy/slack/api`); scripts and SDKs (`slack_sdk` `base_url`, `@slack/web-api` `slackApiUrl`) must point to `$SLACK_API_BASE_URL` for read-only Slack Web API calls (calling `https://slack.com/api` directly with the proxy token returns `invalid_auth`), and all Slack message sends must use personal_im.send_message."
     )
   end
 

@@ -13,6 +13,7 @@ import {
   type FileCardShow,
   type SpawnFileCardHost,
 } from "./file-card-host-bridge";
+import { FileCardPresenter } from "./file-card-presenter";
 import {
   createRealpathProbe,
   createSpotlightProbe,
@@ -37,6 +38,8 @@ export {
   ProactivityService,
   unavailableProactivityProvider,
 } from "./proactivity-service";
+export { FileCardPresenter } from "./file-card-presenter";
+export { CallDeliveryPresenter } from "./call-delivery-presenter";
 export type { ProactivityProvider } from "./proactivity-service";
 
 export function proactivityFeatureEnabled(
@@ -49,6 +52,7 @@ export interface MacProactivityOptions {
   clock: MainClock;
   prepareHelperApp: () => Promise<string>;
   cardHostPath: string;
+  fileCardPresenter?: FileCardPresenter | undefined;
   socketParent?: string;
   governanceStatePath?: string;
   pickDocFolder?: () => Promise<string | null>;
@@ -63,6 +67,7 @@ export interface MacProactivityOptions {
     size: { width: number; height: number }
   ) => Promise<{ isEmpty(): boolean; toPNG(): Buffer }>;
   copyFileFallback?: (path: string) => Promise<boolean>;
+  onScreenLock?: (listener: (locked: boolean) => void) => () => void;
   resolveSlack?: ProactivityServiceDeps["resolveSlack"];
   fileDecide?: FileDecidePort | undefined;
   publish: (state: ProactivityState) => void;
@@ -169,6 +174,22 @@ function execute(command: string, args: string[]) {
   });
 }
 
+export function createMacFileCardPresenter(
+  options: Pick<MacProactivityOptions, "clock" | "cardHostPath" | "machine">
+) {
+  return new FileCardPresenter({
+    createCardHost: (onEvent) =>
+      new FileCardHostBridge({
+        executablePath: options.cardHostPath,
+        onEvent,
+        nowMono: () => options.clock.monotonicNowMs?.() ?? options.clock.now(),
+        ...(options.machine?.spawnCardHost
+          ? { spawnHost: options.machine.spawnCardHost }
+          : {}),
+      }),
+  });
+}
+
 export function createMacProactivityService(options: MacProactivityOptions) {
   const { clock } = options;
   const homeDirectory = homedir();
@@ -220,15 +241,7 @@ export function createMacProactivityService(options: MacProactivityOptions) {
           ? { openListener: options.machine.openSensorListener }
           : {}),
       }),
-    createCardHost: (onEvent) =>
-      new FileCardHostBridge({
-        executablePath: options.cardHostPath,
-        onEvent,
-        nowMono: () => clock.monotonicNowMs?.() ?? clock.now(),
-        ...(options.machine?.spawnCardHost
-          ? { spawnHost: options.machine.spawnCardHost }
-          : {}),
-      }),
+    fileCardPresenter: options.fileCardPresenter ?? createMacFileCardPresenter(options),
     // Accessibility only: the helper's own trust prompt and the Accessibility pane, never the Computer Use
     // permission window (which also asks for Screen Recording).
     openAccessibilityPermission: async () => {

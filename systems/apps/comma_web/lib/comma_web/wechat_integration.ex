@@ -1,7 +1,7 @@
 defmodule CommaWeb.WeChatIntegration do
   @moduledoc "Owner-authorized WeChat QR connection for the current Comma Workspace."
   alias Comma.{WeChatLinks, Workspaces}
-  alias SalixIM.{ProviderIdentity, WeChatAPI, WeChatConnects}
+  alias SalixIM.{ProviderConnects, ProviderIdentity, WeChatAPI, WeChatConnects}
 
   def state(user, session, workspace_id) do
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
@@ -99,13 +99,15 @@ defmodule CommaWeb.WeChatIntegration do
     with {:ok, old} <- fetch_optional(workspace, refs.current),
          :ok <- if(is_nil(old), do: retire(workspace, refs.current), else: :ok),
          :ok <- reserve_replacement(workspace, old, rec),
+         :ok <- ProviderConnects.index_polled_connect(rec),
          :ok <- if(refs.current != id, do: retire(workspace, refs.current), else: :ok),
          :ok <- WeChatLinks.put(workspace, id, pending),
          {:ok, activated} <-
            WeChatConnects.activate(
              workspace["salix_tenant_id"],
              workspace["default_group_id"],
-             id
+             id,
+             indexed: true
            ) do
       {:ok, WeChatConnects.public(activated)}
     end

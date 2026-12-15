@@ -638,6 +638,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
           "/profile" ->
             %{"emailAddress" => "member@example.com"}
 
+          "/messages" ->
+            %{"messages" => []}
+
           "/threads" ->
             stalled = if state[:stalled], do: "stalled", else: "missing"
             arrived = Enum.map(Map.get(state, :arrived, []), &%{"id" => &1.id})
@@ -747,14 +750,23 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
           %URI{path: "/mailFolders/junkemail/messages"} ->
             %{"value" => []}
 
+          %URI{path: "/mailFolders/SentItems/messages"} ->
+            %{"value" => []}
+
+          %URI{path: "/mailFolders/inbox"} ->
+            %{"id" => "inbox", "parentFolderId" => "root"}
+
           %URI{path: "/calendarView"} ->
             %{"value" => []}
 
           %URI{path: "/messages/AAMkReport"} ->
             report
 
-          %URI{path: "/messages"} ->
-            %{"value" => [report]}
+          %URI{path: "/messages", query: query} ->
+            if is_binary(query) and
+                 String.contains?(URI.decode_www_form(query), "isRead eq false"),
+               do: %{"value" => []},
+               else: %{"value" => [report]}
 
           %URI{path: "/messages/AAMkReport/attachments"} ->
             SystemsRuntime.Proc.send(state.owner, :attachments_listed)
@@ -3249,10 +3261,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert %{attention: %{"outcome" => "routed", "urgency" => "high"}} =
              Enum.find(pool.(), &(&1.url =~ "p200"))
 
-    # Each new matter is screened in its own call, earliest due first: the
-    # reserve-eligible approval due today routes right away while the ordinary
-    # review waits behind the still-in-flight ordinary handoff instead of
-    # burning a doomed handoff.
+    # Each new matter is screened in its own call, earliest due / reserve first:
+    # both the reserve-eligible approval and the ordinary review route right away
+    # in priority order without artificial spacing delays.
     SystemsRuntime.put_env(
       :comma_web,
       :member_slack_test,
@@ -3265,27 +3276,19 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     collect.()
     assert length(DraftLLM.requests()) == 3
 
-    assert [_, %{"agent_input" => %{content: approval}}] = router_inputs.()
+    assert [_, %{"agent_input" => %{content: approval}}, %{"agent_input" => %{content: budget}}] =
+             router_inputs.()
 
     assert approval =~ "approve the launch today"
     assert approval =~ ~s("decision":"interrupt")
     assert approval =~ "Comma's screening decided"
+    assert budget =~ "review the budget too"
 
     assert %{attention: %{"outcome" => "routed", "decision" => "interrupt"}} =
              Enum.find(pool.(), &(&1.url =~ "p300"))
 
-    assert %{
-             attention: %{
-               "outcome" => "deferred",
-               "reason" => "notification_budget",
-               "pool" => "ordinary"
-             }
-           } = Enum.find(pool.(), &(&1.url =~ "p400"))
-
-    assert_enqueued(
-      worker: CommaWeb.ProactiveCheck,
-      args: %{"profile_id" => profile.id, "wakeup" => true}
-    )
+    assert %{attention: %{"outcome" => "routed", "decision" => "interrupt"}} =
+             Enum.find(pool.(), &(&1.url =~ "p400"))
 
     ctx = %{
       agent_id: workspace["router_agent_id"],
@@ -3301,26 +3304,19 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          }, nil}
     }
 
-    assert {:ok,
-            %{
-              "automatic_budget" => %{"remaining" => 15, "next_at" => nil},
-              "notification_budget" => %{"remaining" => 8, "next_at" => nil},
-              "reserve_budget" => %{
-                "handoff" => %{"remaining" => 5, "next_at" => nil},
-                "notification" => %{"remaining" => 4, "next_at" => nil}
-              },
-              "prep_budget" => %{
-                "handoff" => %{"remaining" => 12, "next_at" => nil},
-                "notification" => %{"remaining" => 8, "next_at" => nil}
-              },
-              "sources" => sources
-            }} = CommaWeb.Proactive.state(%{}, ctx)
+    assert {:ok, %{"automatic_enabled" => true, "sources" => sources} = state} =
+             CommaWeb.Proactive.state(%{}, ctx)
+
+    for removed_key <-
+          ~w(automatic_budget notification_budget reserve_budget code_budget prep_budget signal_budget agent_budget agent_code_budget) do
+      refute Map.has_key?(state, removed_key)
+    end
 
     key = fn text ->
       Enum.find_value(sources, &(&1["automatic"] and (&1["subject"] || "") =~ text and &1["key"]))
     end
 
-    # Only the Router's decision to notify spends the notification budget.
+    # Router notify records the decision idempotently across identical or retried request_ids.
     notify = %{
       "action" => "notify",
       "key" => key.("review the notes"),
@@ -3333,20 +3329,11 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert {:ok, %{"decision" => %{"decided_at" => ^decided_at}}} =
              CommaWeb.Proactive.act(notify, ctx)
 
-    assert {:ok, %{"notification_budget" => %{"remaining" => 0, "next_at" => next_at}}} =
-             CommaWeb.Proactive.state(%{}, ctx)
-
-    assert next_at > SystemsClock.system_time(:millisecond)
-
-    # A retry of the same decision under a new request_id spends nothing.
+    # A retry of the same decision under a new request_id is also idempotent.
     assert {:ok, %{"decision" => %{"decided_at" => ^decided_at}}} =
              CommaWeb.Proactive.act(%{notify | "request_id" => "decide-2"}, ctx)
 
-    assert {:ok, %{"notification_budget" => %{"remaining" => 0, "next_at" => ^next_at}}} =
-             CommaWeb.Proactive.state(%{}, ctx)
-
-    # A reserve-eligible matter, whose cost lands within the action window,
-    # skips the spacing.
+    # Reserve notifications also succeed immediately.
     assert {:ok, %{"decision" => %{"decision" => "notify"}}} =
              CommaWeb.Proactive.act(
                %{
@@ -3377,9 +3364,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                ctx
              )
 
-    # While the notification spacing is closed, a screened matter that is not
-    # reserve-eligible is not handed to the Router: it could not notify. It
-    # settles as deferred, with the reason and the time it is judged again.
+    # Subsequent ordinary matters route immediately without a spacing window.
     SystemsRuntime.put_env(
       :comma_web,
       :member_slack_test,
@@ -3394,19 +3379,17 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     requests = length(DraftLLM.requests())
     collect.()
     assert length(DraftLLM.requests()) == requests + 1
-    assert length(router_inputs.()) == inputs
+    assert length(router_inputs.()) == inputs + 1
 
     assert %{
              attention: %{
-               "outcome" => "deferred",
-               "reason" => "notification_budget",
-               "next_at" => ^next_at,
+               "outcome" => "routed",
                "pool" => "ordinary",
                "role" => "act"
              }
            } = Enum.find(pool.(), &(&1.url =~ "p500"))
 
-    # Deferred items are not judged again before the budget opens.
+    # Already-routed items are not judged again on the next collection.
     collect.()
     assert length(DraftLLM.requests()) == requests + 1
     refute Comma.MemberSourceItems.pending?(profile.id)
@@ -3447,8 +3430,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert quiet =~ "stayed quiet at"
     assert quiet =~ "Already discussed"
     assert notebook =~ "Source: Slack — last read around"
-    assert notebook =~ "Automatic messages are on. Until "
-    assert notebook =~ ", only urgent matters can interrupt you."
+    assert notebook =~ "Automatic messages are on."
 
     # Repeated on-demand reads are deterministic and the Router can point the owner to the notebook.
     assert {:ok, %{"hash" => hash_1}} =
@@ -3712,7 +3694,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     refute Map.has_key?(Jason.decode!(List.last(messages).content), "notebook")
   end
 
-  test "spent ordinary pools leave the reserve to an urgent arrival and keep organizing the rest" do
+  test "consecutive ordinary handoffs are uncapped while role/link filtering, no-auto-delegation, duplicate suppression, and continues chains stay enforced" do
     f = withdrawal_fixture!()
     group = f.workspace["default_group_id"]
     owner = f.user["id"]
@@ -3732,10 +3714,8 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          }, nil}
     }
 
-    # Spend the ordinary handoff (16) and notification (8) pools while keeping
-    # the first and pool-closing boundary mutations on the production handoff
-    # and decision paths; bulk-seed the interior spend timestamps from item 1.
-    spend_ordinary = fn i, decision ->
+    # Send 10 back-to-back ordinary notifications (> former 8/day cap and 0 spacing): all succeed.
+    for i <- 1..10 do
       key = SalixIM.MailInteraction.key("internal", "earlier-#{i}")
 
       assert {:ok, _} =
@@ -3755,26 +3735,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
       assert {:ok, _} =
                CommaWeb.Proactive.act(
-                 %{"action" => decision, "key" => key, "request_id" => "decide-#{i}"},
+                 %{"action" => "notify", "key" => key, "request_id" => "decide-#{i}"},
                  router_ctx
                )
     end
-
-    spend_ordinary.(1, "notify")
-    seed_proactive_budget_spends!(group, home, owner, %{"sent_at" => 13, "notified_at" => 6})
-    SystemsClock.advance(10 * 60 * 1_000)
-    spend_ordinary.(15, "quiet")
-    spend_ordinary.(16, "notify")
-
-    assert {:ok,
-            %{
-              "automatic_budget" => %{"remaining" => 0},
-              "notification_budget" => %{"remaining" => 0},
-              "reserve_budget" => %{
-                "handoff" => %{"remaining" => 6},
-                "notification" => %{"remaining" => 4}
-              }
-            }} = CommaWeb.Proactive.state(%{}, router_ctx)
 
     inputs = length(f.router_inputs.())
     requests = length(DraftLLM.requests())
@@ -3789,9 +3753,9 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       }
     end
 
-    # New arrivals: an approval due today, another person's pull request the
-    # owner can see, the owner's own request someone else took up, and a
-    # review without a deadline.
+    # New arrivals: an approval due today (reserve), another person's pull request
+    # (subscribed -> quiet), the owner's own request someone else took up (waiting),
+    # and an ordinary review without a deadline (routes immediately after reserve).
     f.collect.([
       f.approval.("610"),
       direct.("620", "FYI the teammate's pull request #12 failed CI, review needed"),
@@ -3801,17 +3765,19 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert :ok = f.check.()
 
-    # The check still screens each matter while the ordinary pools are
-    # closed, and only the reserve-eligible approval reaches the Router.
     assert length(DraftLLM.requests()) == requests + 4
 
-    assert [%{"agent_input" => %{content: handoff, trusted_origin: origin}}] =
-             Enum.drop(f.router_inputs.(), inputs)
+    assert [
+             %{"agent_input" => %{content: handoff, trusted_origin: origin}},
+             %{"agent_input" => %{content: ordinary_handoff}}
+           ] = Enum.drop(f.router_inputs.(), inputs)
 
     assert handoff =~ "approve the launch"
     assert handoff =~ ~s("pool":"reserve")
     # The handoff is evidence, not delegated work.
     assert origin["proactive_handoff"] == true
+    assert ordinary_handoff =~ "review the notes"
+    assert ordinary_handoff =~ ~s("pool":"ordinary")
 
     attention = fn ts ->
       Comma.Repo.one!(
@@ -3823,16 +3789,11 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert %{"outcome" => "routed", "pool" => "reserve", "role" => "act"} = attention.("610")
     assert %{"outcome" => "waiting", "role" => "waiting"} = attention.("630")
-    # The owner's own review cannot be told now: it settles as deferred in the
-    # same check. The teammate's pull request, which only a watched
-    # repository ties to the owner, settles at once and reaches nobody.
-    assert %{"outcome" => "deferred", "reason" => "budgets"} = attention.("640")
+    assert %{"outcome" => "routed", "pool" => "ordinary", "role" => "act"} = attention.("640")
 
     assert %{"outcome" => "quiet", "assessment" => %{"link" => "subscribed"}} =
              attention.("620")
 
-    # The Router's notification spends the reserve; the ordinary pools stay
-    # closed.
     key =
       Enum.find_value(
         elem(CommaWeb.Proactive.state(%{}, router_ctx), 1)["sources"],
@@ -3853,27 +3814,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                router_ctx
              )
 
-    assert {:ok, %{"reserve_budget" => %{"notification" => %{"remaining" => 3}}}} =
-             CommaWeb.Proactive.state(%{}, router_ctx)
-
-    # The ordinary review waits with why and when it is judged again; the
-    # next check does not judge it before then.
+    # Already-settled items do not re-trigger on a subsequent check.
     assert :ok = f.check.()
-    assert length(Enum.drop(f.router_inputs.(), inputs)) == 1
-
-    assert %{
-             "outcome" => "deferred",
-             "reason" => "budgets",
-             "next_at" => next_at,
-             "rechecks" => 1
-           } =
-             attention.("640")
-
-    assert next_at > SystemsClock.system_time(:millisecond)
+    assert length(Enum.drop(f.router_inputs.(), inputs)) == 2
     refute Comma.MemberSourceItems.pending?(profile_id(f))
 
     # The owner handled the approval. A reminder about it brings no new cost
-    # or deadline: it does not revive the matter or spend a handoff.
+    # or deadline: it does not revive the matter or route again.
     SystemsClock.advance(1_000)
 
     assert {:ok, %{"state" => "handled"}} =
@@ -3888,7 +3835,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     f.collect.([reminder])
     assert :ok = f.check.()
-    assert length(Enum.drop(f.router_inputs.(), inputs)) == 1
+    assert length(Enum.drop(f.router_inputs.(), inputs)) == 2
     assert %{"outcome" => "duplicate", "of" => ^key} = attention.("650")
 
     # A later step the judgment does not call a copy is a new event of the
@@ -3903,7 +3850,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert :ok = f.check.()
 
-    assert [_urgent, %{"agent_input" => %{content: later}}] =
+    assert [_urgent, _notes, %{"agent_input" => %{content: later}}] =
              Enum.drop(f.router_inputs.(), inputs)
 
     assert later =~ ~s("continues":{)
@@ -3926,43 +3873,15 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     f.collect.([moved])
     assert :ok = f.check.()
-    assert length(Enum.drop(f.router_inputs.(), inputs)) == 3
+    assert length(Enum.drop(f.router_inputs.(), inputs)) == 4
     assert %{"outcome" => "routed", "pool" => "reserve"} = attention.("660")
 
-    assert {:ok,
-            %{
-              "reserve_budget" => %{"handoff" => %{"remaining" => 3}},
-              "next_actions" => next_actions,
-              "waiting" => [%{"url" => waiting_url}]
-            }} = CommaWeb.Proactive.state(%{}, router_ctx)
+    assert {:ok, %{"waiting" => [%{"url" => waiting_url}]}} =
+             CommaWeb.Proactive.state(%{}, router_ctx)
 
-    # The Router sees what comes up next and what waits on others.
-    assert Enum.any?(next_actions, &(&1["url"] =~ "p640" and &1["outcome"] == "deferred"))
     assert waiting_url =~ "p630"
 
-    # Settle the two prior undecided reserve handoffs as quiet so all 3 remaining
-    # reserve notification slots are free for the 6-way concurrency race below.
-    for url_suffix <- ~w(p655 p660) do
-      source_key =
-        Enum.find_value(
-          elem(CommaWeb.Proactive.state(%{}, router_ctx), 1)["sources"],
-          &((&1["source_url"] || "") =~ url_suffix and &1["key"])
-        )
-
-      assert {:ok, _} =
-               CommaWeb.Proactive.act(
-                 %{
-                   "action" => "quiet",
-                   "key" => source_key,
-                   "request_id" => "quiet-" <> url_suffix,
-                   "reason" => "Checked"
-                 },
-                 router_ctx
-               )
-    end
-
-    # Concurrent handoffs cannot overspend the last reserve handoffs: the Home
-    # Conversation checks and spends each in one write.
+    # Concurrent handoffs serialize cleanly in ConversationActor and all admit without caps.
     attempts =
       for i <- 1..6 do
         Task.async(fn ->
@@ -3989,11 +3908,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       end
 
     results = Enum.map(attempts, &SystemsClock.Test.settled_await/1)
-    assert Enum.count(results, &match?({:ok, _}, &1)) == 3
-    assert Enum.count(results, &(&1 == {:error, :proactive_budget_exhausted})) == 3
+    assert Enum.count(results, &match?({:ok, _}, &1)) == 6
   end
 
-  test "a code reaches the Router through its own pool while the ordinary pools are spent" do
+  test "a fresh verification code projects directly into Home with a no_wake context note after heavy ordinary traffic" do
     f = withdrawal_fixture!()
     group = f.workspace["default_group_id"]
     owner = f.user["id"]
@@ -4013,10 +3931,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
          }, nil}
     }
 
-    # Ordinary matters spend the ordinary handoff pool (quiet releases in-flight
-    # slots without spending notification cap). Keep the first and 12th calls on
-    # the full production paths and bulk-seed the 10 interior spends.
-    spend_ordinary = fn i ->
+    for i <- 1..10 do
       key = SalixIM.MailInteraction.key("internal", "earlier-#{i}")
 
       assert {:ok, _} =
@@ -4041,13 +3956,6 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                )
     end
 
-    spend_ordinary.(1)
-    seed_proactive_budget_spends!(group, home, owner, %{"sent_at" => 14})
-    spend_ordinary.(16)
-
-    assert {:ok, %{"automatic_budget" => %{"remaining" => 0}}} =
-             CommaWeb.Proactive.state(%{}, router_ctx)
-
     inputs = length(f.router_inputs.())
 
     f.collect.([
@@ -4062,8 +3970,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert :ok = f.check.()
 
-    # Fresh verification codes project directly into Home with a no_wake Router
-    # context note and atomically spend both code handoff and notification pools.
+    # Fresh verification codes project directly into Home with a no_wake Router context note.
     assert {:ok, messages} =
              SalixIM.Conversations.list_group_conversation_messages(group, home)
 
@@ -4088,94 +3995,27 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert %{"outcome" => "routed", "pool" => "code", "assessment" => %{"code" => true}} =
              attention
-
-    state_after = elem(CommaWeb.Proactive.state(%{}, router_ctx), 1)
-    assert %{"notification_budget" => %{"remaining" => 8}} = state_after
-
-    assert {:ok, conv_after} = SalixIM.Conversations.get_group_conversation_record(group, home)
-    now_ms = SystemsClock.system_time(:millisecond)
-    assert {:open, 5} = SalixIM.MailInteraction.code_budget(conv_after, owner, :handoff, now_ms)
-
-    assert {:open, 5} =
-             SalixIM.MailInteraction.code_budget(conv_after, owner, :notification, now_ms)
   end
 
-  test "a matter that waits on spent pools is judged again at its due time after the budget rechecks" do
+  test "night quiet hours defer ordinary arrivals until 09:00 local and calendar items still wake at due_at" do
     f = withdrawal_fixture!()
-    group = f.workspace["default_group_id"]
-    owner = f.user["id"]
-    {:ok, _workspace, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, group)
+    profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile_id(f))
     hour = 60 * 60 * 1000
 
-    router_ctx = %{
-      agent_id: f.workspace["router_agent_id"],
-      session_id: nil,
-      tenant_id: f.workspace["salix_tenant_id"],
-      group_id: group,
-      acting:
-        {:person,
-         %{
-           "provider" => "internal",
-           "participant_id" => owner,
-           "source_actor_type" => "user"
-         }, nil}
-    }
+    # Set owner timezone to Asia/Shanghai and advance virtual clock to 23:00 Asia/Shanghai (15:00 UTC).
+    Comma.Repo.update!(Ecto.Changeset.change(profile, timezone: "Asia/Shanghai"))
+    now = SystemsClock.utc_now()
+    shanghai_hour = rem(now.hour + 8, 24)
 
-    # Both handoff pools, the reserve included, are spent: keep the first and
-    # closing mutations for each independent pool on the production paths and
-    # bulk-seed the interior spend timestamps.
-    spend_pool = fn pool, i ->
-      key = SalixIM.MailInteraction.key("internal", "spent-#{pool}-#{i}")
+    advance_hours =
+      if shanghai_hour >= 22 or shanghai_hour < 8 do
+        0
+      else
+        23 - shanghai_hour
+      end
 
-      cmd =
-        %{
-          "action" => "present",
-          "automatic" => true,
-          "urgency" => if(pool == "reserve", do: "critical", else: "high"),
-          "pool" => pool,
-          "key" => key,
-          "request_id" => "spent-#{pool}-#{i}",
-          "account_id" => "internal",
-          "thread_id" => "spent-#{pool}-#{i}",
-          "message_id" => "m#{i}",
-          "subject" => "Spent #{pool} #{i}",
-          "text" => "Spent #{pool} #{i}"
-        }
-        |> then(fn base ->
-          if pool == "reserve" do
-            Map.put(base, "assessment", %{
-              "role" => "act",
-              "cost" => "The account stays exposed",
-              "due" => DateTime.to_iso8601(SystemsClock.utc_now()),
-              "reversible" => false
-            })
-          else
-            base
-          end
-        end)
+    if advance_hours > 0, do: SystemsClock.advance(advance_hours * hour)
 
-      assert {:ok, _} =
-               SalixIM.ConversationServer.mail_interaction(group, home, owner, ctx.agent_id, cmd)
-
-      assert {:ok, _} =
-               CommaWeb.Proactive.act(
-                 %{
-                   "action" => "quiet",
-                   "key" => key,
-                   "request_id" => "quiet-spent-#{pool}-#{i}"
-                 },
-                 router_ctx
-               )
-    end
-
-    spend_pool.("ordinary", 1)
-    seed_proactive_budget_spends!(group, home, owner, %{"sent_at" => 14})
-    spend_pool.("ordinary", 16)
-    spend_pool.("reserve", 1)
-    seed_proactive_budget_spends!(group, home, owner, %{"reserve_sent_at" => 4})
-    spend_pool.("reserve", 6)
-
-    # An approval due in 25 hours: not in the 6-hour reversible reserve window yet.
     due = SystemsClock.utc_now() |> DateTime.add(25, :hour) |> DateTime.truncate(:second)
 
     approval =
@@ -4208,39 +4048,19 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       }
     end
 
-    due_ms = DateTime.to_unix(due, :millisecond)
-    window_ms = due_ms - 6 * hour
-
     assert %{
              "outcome" => "deferred",
-             "reason" => "handoff_budget",
-             "next_at" => next_at,
-             "due_at" => ^window_ms,
-             "rechecks" => 1
-           } = attention.()
+             "reason" => "quiet_hours",
+             "next_at" => next_at
+           } = att = attention.()
+
+    refute Map.has_key?(att, "rechecks")
 
     assert next_at > SystemsClock.system_time(:millisecond)
-
-    # The budget rechecks run out before the due time comes near.
-    :ok =
-      Comma.MemberSourceItems.settle(
-        [Comma.Repo.one!(from(i in Comma.Data.MemberSourceItem, where: like(i.url, "%p710")))],
-        Map.put(attention.(), "rechecks", Comma.MemberSourceItems.rechecks())
-      )
-
     refute Comma.MemberSourceItems.pending?(profile_id(f))
 
-    # Entering the reserve window wakes it once more; the pools are still
-    # spent, so it waits for the due time itself.
-    SystemsClock.advance(window_ms - SystemsClock.system_time(:millisecond))
-    assert Comma.MemberSourceItems.pending?(profile_id(f))
-    assert :ok = f.check.()
-    assert %{"outcome" => "deferred", "due_at" => ^due_ms, "pool" => "reserve"} = attention.()
-    refute Comma.MemberSourceItems.pending?(profile_id(f))
-
-    # The spends of a day ago have left the window: at its due time the matter
-    # reaches the Router.
-    SystemsClock.advance(due_ms - SystemsClock.system_time(:millisecond))
+    # At 09:00 local, quiet hours end and the deferred matter wakes and routes immediately.
+    SystemsClock.advance(next_at - SystemsClock.system_time(:millisecond))
     assert Comma.MemberSourceItems.pending?(profile_id(f))
     assert :ok = f.check.()
     assert %{"outcome" => "routed"} = attention.()
@@ -6929,17 +6749,15 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                now_ms
              )
 
-    # Prep routed cleanly despite active meeting + closed signal pool, marking prep_start_ms.
+    # Prep routed cleanly despite active meeting, marking prep_start_ms and pool "prep".
     refreshed_row = Comma.Repo.get!(Comma.Data.MemberSourceItem, upcoming_row.id)
     assert refreshed_row.attention["prep_start_ms"] == upcoming_start_ms
 
     {:ok, conv_after} = SalixIM.Conversations.get_group_conversation_record(group, home)
 
-    assert {:open, 11} =
-             SalixIM.MailInteraction.prep_budget(conv_after, owner, :handoff, now_ms)
-
-    assert {:closed, _} =
-             SalixIM.MailInteraction.signal_budget(conv_after, owner, :notification, now_ms)
+    assert Enum.any?(SalixIM.MailInteraction.entries(conv_after), fn {_k, v} ->
+             v["pool"] == "prep"
+           end)
   end
 
   test "ProactiveCheck coalesces automated github-run bursts into one screened matter" do
@@ -7284,11 +7102,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
            end)
 
     {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
-    now_ms = SystemsClock.system_time(:millisecond)
-    assert {:open, 5} = SalixIM.MailInteraction.code_budget(conv, user["id"], :handoff, now_ms)
 
-    assert {:open, 5} =
-             SalixIM.MailInteraction.code_budget(conv, user["id"], :notification, now_ms)
+    assert Enum.any?(SalixIM.MailInteraction.entries(conv), fn {_k, v} ->
+             v["pool"] == "code" and get_in(v, ["decision", "decision"]) == "notify"
+           end)
   end
 
   test "ProactiveCheck.enqueue/1 cools down for 2 hours after a billing-denied cancel and resumes once the cooldown passes" do
@@ -8598,16 +8415,15 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
                end)
            end)
 
-    # 4) Code pool budgets spent atomically: fresh direct_home spent 1 handoff + 1 notify,
-    # junk handoff spent 1 handoff (+ 1 inflight), so handoff remaining = 4, notify remaining = 5.
+    # 4) Both fresh direct_home and junk handoff recorded code pool entries in Home metadata.
     {:ok, conv_after} = SalixIM.Conversations.get_group_conversation_record(ctx.group_id, home)
-    now_ms = SystemsClock.system_time(:millisecond)
 
-    assert {:open, 4} =
-             SalixIM.MailInteraction.code_budget(conv_after, user["id"], :handoff, now_ms)
+    code_entries =
+      SalixIM.MailInteraction.entries(conv_after)
+      |> Map.values()
+      |> Enum.filter(&(&1["pool"] == "code"))
 
-    assert {:open, 5} =
-             SalixIM.MailInteraction.code_budget(conv_after, user["id"], :notification, now_ms)
+    assert length(code_entries) == 2
 
     # 5) Followup enqueue: insert an unscreened arrival and verify maybe_enqueue_followup queues one job.
     Comma.Repo.update_all(
@@ -8762,7 +8578,6 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
   test "route_screened prioritizes reserve over nearer-due ordinary items and deferred items do not consume the 3-handoff batch cap" do
     f = withdrawal_fixture!()
     group = f.workspace["default_group_id"]
-    owner = f.user["id"]
     {:ok, workspace, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, group)
     {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(group, home)
     profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile_id(f))
@@ -8855,21 +8670,22 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
              )
 
     new_inputs = Enum.drop(f.router_inputs.(), inputs_before)
-    assert length(new_inputs) == 2
+    assert length(new_inputs) == 3
 
     # Undated irreversible reserve routes FIRST ahead of nearer-due ordinary items,
-    # and the first ordinary item still routes (reserve never consumed ordinary's slot).
-    [first_input, second_input] =
+    # and the next two ordinary items route in order up to the 3-handoff batch cap
+    # without spacing delays; the remaining two stay pending for follow-up.
+    [first_input, second_input, third_input] =
       Enum.map(new_inputs, fn %{"agent_input" => %{content: content}} -> content end)
 
     assert first_input =~ "p914"
     assert first_input =~ ~s("pool":"reserve")
     assert second_input =~ "p910"
     assert second_input =~ ~s("pool":"ordinary")
+    assert third_input =~ "p911"
+    assert third_input =~ ~s("pool":"ordinary")
 
-    # Remaining 3 ordinary items settled cleanly as deferred in the same check
-    # (without consuming the 3-handoff batch limit or staying pending for immediate re-screen).
-    for suffix <- ~w(911 912 913) do
+    for suffix <- ~w(912 913) do
       row =
         Comma.Repo.one!(
           from(i in Comma.Data.MemberSourceItem,
@@ -8877,16 +8693,13 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
           )
         )
 
-      assert row.attention["outcome"] == "deferred"
-      assert row.attention["reason"] == "notification_budget"
-      assert row.attention["pool"] == "ordinary"
+      assert is_nil(row.attention)
     end
   end
 
   test "route_screened isolates single-item :mail_operation_pending conflicts, honors handoff_limit, and keeps pending present out of routed_earlier" do
     f = withdrawal_fixture!()
     group = f.workspace["default_group_id"]
-    owner = f.user["id"]
     {:ok, workspace, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, group)
     profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile_id(f))
     now_dt = SystemsClock.utc_now()
@@ -8939,7 +8752,7 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     existing = Map.get(meta0, "mail_interactions") || %{}
 
     pending_entry = %{
-      "owner_id" => owner,
+      "owner_id" => f.user["id"],
       "key" => key_920,
       "account_id" => item_920["sourceId"],
       "source_ref" => source_ref_920,
@@ -9042,11 +8855,10 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     :ok =
       Comma.MemberSourceItems.settle([row_922], %{
         "outcome" => "deferred",
-        "reason" => "notification_budget",
+        "reason" => "quiet_hours",
         "pool" => "ordinary",
         "at" => now_ms - 60_000,
-        "next_at" => now_ms - 1_000,
-        "rechecks" => 1
+        "next_at" => now_ms - 1_000
       })
 
     assert Comma.MemberSourceItems.ready_followup_pending?(profile.id)
@@ -9058,25 +8870,1090 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
     assert :ok = CommaWeb.ProactiveCheck.maybe_enqueue_followup(profile.id)
   end
 
-  defp seed_proactive_budget_spends!(group, home, owner, extra_counts) do
-    assert {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(group, home)
-    proactive = get_in(conv, ["metadata", "proactive"]) || %{}
-    owner_map = Map.get(proactive, owner) || %{}
-    [seed_ts | _] = Map.fetch!(owner_map, "sent_at")
+  test "ProactiveResearch runtime slack_search runs bounded member search with auth fencing, cached names, and graceful degradation" do
+    {user, workspace, profile, _token} = generation_fixture!()
+    previous = SystemsRuntime.get_env(:comma_web, :recommendation_oauth_http_options)
+    Req.Test.set_req_test_to_shared()
 
-    updated_owner =
-      Enum.reduce(extra_counts, owner_map, fn {field, count}, acc ->
-        existing = Map.get(acc, field) || []
-        Map.put(acc, field, List.duplicate(seed_ts, count) ++ existing)
+    SystemsRuntime.put_env(:comma_web, :recommendation_oauth_http_options,
+      plug: {Req.Test, __MODULE__}
+    )
+
+    on_exit(fn ->
+      CommaWeb.SlackLocalMirror.clear_cache()
+      restore_env(:comma_web, :recommendation_oauth_http_options, previous)
+    end)
+
+    CommaWeb.SlackLocalMirror.clear_cache()
+
+    slack_conn_id = "slack-research-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    github_conn_id = "github-research-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+    connect_live_sources!(user, workspace, profile, slack_conn_id, github_conn_id)
+    profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, profile.id)
+    slack_source = Enum.find(profile.sources, &(&1["appId"] == "slack"))
+
+    # Warm cached display name so runtime formatting resolves U09HEYANG without extra HTTP calls.
+    assert "heyang" ==
+             CommaWeb.SlackLocalMirror.user_name("TWORKSPACE", "U09HEYANG", fn -> "heyang" end)
+
+    candidate_url = "https://acme.slack.com/archives/C0ALERTS/p1797210300000100"
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+      conn = Plug.Conn.fetch_query_params(conn)
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "user_id" => "UMEMBER",
+            "team_id" => "TWORKSPACE"
+          })
+
+        "/api/search.messages" ->
+          assert conn.query_params["sort"] == "timestamp"
+          assert conn.query_params["sort_dir"] == "desc"
+          assert conn.query_params["highlight"] == "false"
+
+          case conn.query_params["query"] do
+            "in:#comma-app-alerts DeepSeek" ->
+              Req.Test.json(conn, %{
+                "ok" => true,
+                "messages" => %{
+                  "matches" => [
+                    %{
+                      "text" => "Candidate itself",
+                      "ts" => "1797210300.000100",
+                      "username" => "cue_alerts",
+                      "permalink" => candidate_url <> "?thread_ts=1797210300.000100",
+                      "channel" => %{"id" => "C0ALERTS", "name" => "comma-app-alerts"}
+                    },
+                    %{
+                      "text" => "",
+                      "ts" => "1797210400.000200",
+                      "user" => "U09HEYANG",
+                      "permalink" => "https://acme.slack.com/archives/C0ALERTS/p1797210400000200",
+                      "channel" => %{"id" => "C0ALERTS", "name" => "comma-app-alerts"},
+                      "attachments" => [
+                        %{"title" => "Alert open: DeepSeek 994.8 CNY", "text" => "Still firing"}
+                      ],
+                      "next" => %{"user" => "U09HEYANG", "text" => "checking key"}
+                    }
+                  ]
+                }
+              })
+
+            "trigger_missing_scope" ->
+              Req.Test.json(conn, %{"ok" => false, "error" => "missing_scope"})
+          end
+      end
+    end)
+
+    ctx = %{group_id: workspace["default_group_id"]}
+    env = CommaWeb.ProactiveResearch.from_runtime(workspace, ctx, profile, candidate_url)
+
+    [%{"source" => "slack_search", "matches" => [match]}] =
+      CommaWeb.ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "in:#comma-app-alerts DeepSeek"}],
+        env
+      )
+
+    assert match["channel"] == "#comma-app-alerts"
+    assert match["author"] == "heyang"
+    assert match["text"] =~ "Alert open: DeepSeek 994.8 CNY"
+    assert match["context"] == ["[next] heyang: checking key"]
+
+    # Slack method errors degrade cleanly to empty matches without crashing screening.
+    assert {:error, {:member_provider_error, "missing_scope"}} =
+             CommaWeb.RecommendationOAuthSource.slack_search(
+               workspace,
+               user["id"],
+               slack_source,
+               "trigger_missing_scope"
+             )
+
+    [%{"source" => "slack_search", "matches" => []}] =
+      CommaWeb.ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "trigger_missing_scope"}],
+        env
+      )
+
+    # Identity mismatch (wrong user_id, same user + wrong team_id, or bot token) fails closed.
+    for {label, auth_payload} <- [
+          {"wrong_user", %{"ok" => true, "user_id" => "UOTHER", "team_id" => "TWORKSPACE"}},
+          {"wrong_team", %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TOTHER"}},
+          {"bot_token",
+           %{
+             "ok" => true,
+             "user_id" => "UMEMBER",
+             "team_id" => "TWORKSPACE",
+             "bot_id" => "B01BOT"
+           }}
+        ] do
+      CommaWeb.SlackLocalMirror.clear_cache()
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+        case path do
+          "/api/auth.test" ->
+            Req.Test.json(conn, auth_payload)
+
+          _ ->
+            flunk("search.messages must not be called on #{label}")
+        end
       end)
 
-    assert {:ok, _} =
-             SalixIM.ConversationServer.update_group_conversation_metadata_key(
-               group,
-               home,
-               "proactive",
-               Map.put(proactive, owner, updated_owner)
+      assert {:error, :member_source_identity_mismatch} =
+               CommaWeb.RecommendationOAuthSource.slack_search(
+                 workspace,
+                 user["id"],
+                 slack_source,
+                 "DeepSeek"
+               )
+
+      [%{"source" => "slack_search", "matches" => []}] =
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "DeepSeek"}],
+          env
+        )
+    end
+
+    # Rate-limited search.messages (HTTP 429) makes exactly ONE HTTP call (no outer retry)
+    # and degrades cleanly to empty matches.
+    CommaWeb.SlackLocalMirror.clear_cache()
+    search_calls = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "user_id" => "UMEMBER",
+            "team_id" => "TWORKSPACE"
+          })
+
+        "/api/search.messages" ->
+          :atomics.add(search_calls, 1, 1)
+
+          conn
+          |> Plug.Conn.put_status(429)
+          |> Req.Test.json(%{"ok" => false, "error" => "ratelimited"})
+      end
+    end)
+
+    [%{"source" => "slack_search", "matches" => []}] =
+      CommaWeb.ProactiveResearch.run(
+        [%{"source" => "slack_search", "query" => "DeepSeek"}],
+        env
+      )
+
+    assert :atomics.get(search_calls, 1) == 1
+
+    # Result cap: Slack returning 5 matches is capped to 3 formatted matches.
+    CommaWeb.SlackLocalMirror.clear_cache()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/search.messages" ->
+          matches =
+            for idx <- 1..5 do
+              %{
+                "text" => "Match #{idx}",
+                "ts" => "1797210#{400 + idx}.000100",
+                "username" => "ops",
+                "permalink" =>
+                  "https://acme.slack.com/archives/C0ALERTS/p1797210#{400 + idx}000100",
+                "channel" => %{"id" => "C0ALERTS", "name" => "comma-app-alerts"}
+              }
+            end
+
+          Req.Test.json(conn, %{"ok" => true, "messages" => %{"matches" => matches}})
+      end
+    end)
+
+    {[%{"source" => "slack_search", "matches" => capped}], ok_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "DeepSeek"}],
+          env
+        )
+      end)
+
+    assert length(capped) == 3
+
+    assert Regex.match?(
+             ~r/proactive_research_slack_search outcome=ok raw_matches=5 kept_matches=3 duration_ms=\d+/,
+             ok_log
+           )
+
+    assert length(Regex.scan(~r/proactive_research_slack_search /, ok_log)) == 1
+
+    refute ok_log =~ "DeepSeek"
+    refute ok_log =~ "Match 1"
+    refute ok_log =~ "comma-app-alerts"
+    refute ok_log =~ "C0ALERTS"
+
+    # Missing `enabled: true` is NOT admitted when building the research environment.
+    missing_enabled_sources =
+      Enum.map(profile.sources, fn s ->
+        if s["appId"] == "slack", do: Map.delete(s, "enabled"), else: s
+      end)
+
+    profile_missing_enabled = %{profile | sources: missing_enabled_sources}
+
+    Req.Test.stub(__MODULE__, fn _conn ->
+      flunk("slack_search must not run when enabled is not explicitly true")
+    end)
+
+    env_missing_enabled =
+      CommaWeb.ProactiveResearch.from_runtime(
+        workspace,
+        ctx,
+        profile_missing_enabled,
+        candidate_url
+      )
+
+    {[%{"source" => "slack_search", "matches" => []}], no_grant_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "DeepSeek"}],
+          env_missing_enabled
+        )
+      end)
+
+    assert Regex.match?(
+             ~r/proactive_research_slack_search outcome=no_grant duration_ms=\d+/,
+             no_grant_log
+           )
+
+    assert length(Regex.scan(~r/proactive_research_slack_search /, no_grant_log)) == 1
+    refute no_grant_log =~ "DeepSeek"
+
+    # Runtime exceptions (including Repo/closure raises), throws, and hard task kills on timeout
+    # each emit exactly one anonymized info log from the parent process; replay emits none.
+    {[%{"source" => "slack_search", "matches" => []}], exc_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "SecretQuery"}],
+          Map.put(env, :slack_search, fn _ -> raise "boom SecretQuery" end)
+        )
+      end)
+
+    assert Regex.match?(
+             ~r/proactive_research_slack_search outcome=exception duration_ms=\d+/,
+             exc_log
+           )
+
+    assert length(Regex.scan(~r/proactive_research_slack_search /, exc_log)) == 1
+    refute exc_log =~ "SecretQuery"
+    refute exc_log =~ "boom"
+
+    {[%{"source" => "slack_search", "matches" => []}], timeout_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "SlowSecret"}],
+          Map.put(env, :slack_search, fn _ ->
+            receive do
+              :never -> :ok
+            end
+          end),
+          timeout_ms: 0
+        )
+      end)
+
+    assert Regex.match?(
+             ~r/proactive_research_slack_search outcome=timeout duration_ms=\d+/,
+             timeout_log
+           )
+
+    assert length(Regex.scan(~r/proactive_research_slack_search /, timeout_log)) == 1
+    refute timeout_log =~ "SlowSecret"
+
+    replay_env =
+      CommaWeb.ProactiveResearch.from_replay(%{}, nil, slack_search: fn _ -> [] end)
+
+    {[%{"source" => "slack_search", "matches" => []}], replay_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "ReplayQuery"}],
+          replay_env
+        )
+      end)
+
+    assert Regex.scan(~r/proactive_research_slack_search /, replay_log) == []
+
+    # Disabling Slack source in DB (while keeping OAuth active) mid-check blocks subsequent
+    # searches on an already-constructed `env` without making any Slack HTTP call.
+    enabled_sources = profile.sources
+
+    disabled_sources =
+      Enum.map(enabled_sources, fn s ->
+        if s["appId"] == "slack", do: Map.put(s, "enabled", false), else: s
+      end)
+
+    profile =
+      Comma.Repo.update!(
+        Ecto.Changeset.change(Comma.Repo.reload!(profile), sources: disabled_sources)
+      )
+
+    assert Enum.find(Comma.Repo.reload!(profile).sources, &(&1["appId"] == "slack"))["enabled"] ==
+             false
+
+    pre_disable_calls = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      :atomics.add(pre_disable_calls, 1, 1)
+      Req.Test.json(conn, %{"ok" => true})
+    end)
+
+    {[%{"source" => "slack_search", "matches" => []}], disabled_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "DeepSeek"}],
+          env
+        )
+      end)
+
+    assert disabled_log =~ "proactive_research_slack_search outcome=source_disabled duration_ms="
+    refute disabled_log =~ "DeepSeek"
+
+    assert :atomics.get(pre_disable_calls, 1) == 0
+
+    # Re-enable Slack from the persisted DB struct, verify DB enabled == true, then disable
+    # mid-flight (inside search.messages) and assert search ran once, DB is disabled, and
+    # the post-call check abandoned the returned result.
+    profile =
+      Comma.Repo.update!(
+        Ecto.Changeset.change(Comma.Repo.reload!(profile), sources: enabled_sources)
+      )
+
+    assert Enum.find(Comma.Repo.reload!(profile).sources, &(&1["appId"] == "slack"))["enabled"] ==
+             true
+
+    CommaWeb.SlackLocalMirror.clear_cache()
+    mid_flight_search_calls = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TWORKSPACE"})
+
+        "/api/search.messages" ->
+          :atomics.add(mid_flight_search_calls, 1, 1)
+
+          _ =
+            Comma.Repo.update!(
+              Ecto.Changeset.change(Comma.Repo.reload!(profile), sources: disabled_sources)
+            )
+
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "messages" => %{
+              "matches" => [
+                %{
+                  "text" => "Should be abandoned after mid-flight disable",
+                  "ts" => "1797210900.000100",
+                  "username" => "ops",
+                  "permalink" => "https://acme.slack.com/archives/C0ALERTS/p1797210900000100",
+                  "channel" => %{"id" => "C0ALERTS", "name" => "comma-app-alerts"}
+                }
+              ]
+            }
+          })
+      end
+    end)
+
+    {[%{"source" => "slack_search", "matches" => []}], mid_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "DeepSeek"}],
+          env
+        )
+      end)
+
+    assert mid_log =~ "proactive_research_slack_search outcome=revoked_mid_request duration_ms="
+    refute mid_log =~ "DeepSeek"
+
+    assert :atomics.get(mid_flight_search_calls, 1) == 1
+
+    assert Enum.find(Comma.Repo.reload!(profile).sources, &(&1["appId"] == "slack"))["enabled"] ==
+             false
+
+    # Re-enable Slack from persisted DB struct, then rebind the SAME binding_id to a different
+    # Slack team: assert the binding now resolves to TOTHERTEAM, old pinned `env` makes 0 HTTP
+    # calls and returns [], while a fresh `env_rebound` succeeds against TOTHERTEAM.
+    profile =
+      Comma.Repo.update!(
+        Ecto.Changeset.change(Comma.Repo.reload!(profile), sources: enabled_sources)
+      )
+
+    assert Enum.find(Comma.Repo.reload!(profile).sources, &(&1["appId"] == "slack"))["enabled"] ==
+             true
+
+    other_conn_id = "slack-rebound-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      SalixStore.OAuth.put(other_conn_id, %{
+        "connection_id" => other_conn_id,
+        "provider" => "slack",
+        "tenant" => workspace["salix_tenant_id"],
+        "status" => "active",
+        "access_token" => "slack-token-other-team",
+        "scopes" => ["search:read", "channels:history", "chat:write"],
+        "comma_member" => %{"user_id" => user["id"], "workspace_id" => workspace["id"]},
+        "metadata" => %{
+          "metadata" => %{"authed_user_id" => "UMEMBER", "team_id" => "TOTHERTEAM"}
+        }
+      })
+
+    {:ok, _, _} =
+      Salix.Control.OAuthBindings.put(
+        workspace["salix_tenant_id"],
+        workspace["default_group_id"],
+        "slack",
+        "slack",
+        other_conn_id
+      )
+
+    assert {:ok, %{"provider_workspace_id" => "TOTHERTEAM", "connection_id" => ^other_conn_id}} =
+             CommaWeb.RecommendationMemberIdentity.resolve(workspace, user["id"], slack_source)
+
+    CommaWeb.SlackLocalMirror.clear_cache()
+    rebind_http_calls = :atomics.new(1, signed: false)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      :atomics.add(rebind_http_calls, 1, 1)
+      path = String.replace_prefix(conn.request_path, "/v1/local-oauth/slack", "")
+
+      case path do
+        "/api/auth.test" ->
+          Req.Test.json(conn, %{"ok" => true, "user_id" => "UMEMBER", "team_id" => "TOTHERTEAM"})
+
+        "/api/search.messages" ->
+          Req.Test.json(conn, %{
+            "ok" => true,
+            "messages" => %{
+              "matches" => [
+                %{
+                  "text" => "Fresh search after rebind",
+                  "ts" => "1797210950.000100",
+                  "username" => "ops",
+                  "permalink" => "https://other.slack.com/archives/C0NEWTEAM/p1797210950000100",
+                  "channel" => %{"id" => "C0NEWTEAM", "name" => "ops"}
+                }
+              ]
+            }
+          })
+      end
+    end)
+
+    {[%{"source" => "slack_search", "matches" => []}], rebind_log} =
+      ExUnit.CaptureLog.with_log([level: :info], fn ->
+        CommaWeb.ProactiveResearch.run(
+          [%{"source" => "slack_search", "query" => "DeepSeek"}],
+          env
+        )
+      end)
+
+    assert rebind_log =~ "proactive_research_slack_search outcome=search_error duration_ms="
+    refute rebind_log =~ "DeepSeek"
+
+    assert :atomics.get(rebind_http_calls, 1) == 0
+
+    env_rebound =
+      CommaWeb.ProactiveResearch.from_runtime(workspace, ctx, profile, candidate_url)
+
+    assert [%{"source" => "slack_search", "matches" => [rebound_match]}] =
+             CommaWeb.ProactiveResearch.run(
+               [%{"source" => "slack_search", "query" => "DeepSeek"}],
+               env_rebound
              )
+
+    assert rebound_match["text"] == "Fresh search after rebind"
+    assert :atomics.get(rebind_http_calls, 1) == 2
+  end
+
+  test "legacy budget-deferred rows with rechecks=4 and no due_at wake at next_at, survive night re-deferral, and deliver once while withdrawn mail stays silent" do
+    f = withdrawal_fixture!()
+    pid = profile_id(f)
+    profile = Comma.Repo.get!(Comma.Data.RecommendationProfile, pid)
+    hour = 60 * 60 * 1000
+
+    # Put owner in Asia/Shanghai, register the Gmail test source on profile, and advance to 23:00 local (quiet hours).
+    Comma.Repo.update!(
+      Ecto.Changeset.change(profile,
+        timezone: "Asia/Shanghai",
+        sources:
+          (profile.sources || []) ++
+            [%{"connectionId" => "ca-mail-legacy", "toolkit" => "gmail", "enabled" => true}]
+      )
+    )
+
+    now = SystemsClock.utc_now()
+    shanghai_hour = rem(now.hour + 8, 24)
+    advance_hours = if shanghai_hour >= 22 or shanghai_hour < 8, do: 0, else: 23 - shanghai_hour
+    if advance_hours > 0, do: SystemsClock.advance(advance_hours * hour)
+
+    due = SystemsClock.utc_now() |> DateTime.add(25, :hour) |> DateTime.truncate(:second)
+
+    reasons = [
+      {"801", "notification_budget"},
+      {"802", "handoff_budget"},
+      {"803", "budgets"},
+      {"804", "screen_cap"}
+    ]
+
+    f.collect.(
+      Enum.map(reasons, fn {ts, _reason} ->
+        f.approval.(ts)
+        |> Map.put(
+          "text",
+          "<@UCOMMALOCAL> can you approve launch #{ts} by #{DateTime.to_iso8601(due)}?"
+        )
+      end)
+    )
+
+    # Also seed a non-truncated Gmail item, mark it legacy budget-deferred (rechecks=4, no due_at),
+    # then withdraw it via a clean empty inbox collection (e.g. answered/archived mail).
+    t_mail = SystemsClock.utc_now()
+
+    {:ok, _} =
+      Comma.MemberSourceItems.record(
+        pid,
+        %{
+          collected: %{
+            "ca-mail-legacy" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => false},
+              "items" => []
+            }
+          },
+          failed: %{}
+        },
+        [f.account, "ca-mail-legacy"],
+        t_mail
+      )
+
+    {:ok, _} =
+      Comma.MemberSourceItems.record(
+        pid,
+        %{
+          collected: %{
+            "ca-mail-legacy" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => false},
+              "items" => [
+                %{
+                  "item_key" => "legacy-withdrawn-1",
+                  "toolkit" => "gmail",
+                  "app" => "Gmail",
+                  "url" => "https://mail.google.com/mail/u/0/#inbox/legacy-withdrawn-1",
+                  "title" => "Withdrawn legacy mail",
+                  "excerpt" => "Please confirm invoice",
+                  "relationship" => "awaiting_your_reply",
+                  "facts" => %{"threadId" => "legacy-withdrawn-1", "messageId" => "m-w1"}
+                }
+              ]
+            }
+          },
+          failed: %{}
+        },
+        [f.account, "ca-mail-legacy"],
+        DateTime.add(t_mail, 1, :second)
+      )
+
+    now_ms = SystemsClock.system_time(:millisecond)
+    due_next = now_ms + 60_000
+
+    for {ts, reason} <- reasons do
+      row =
+        Comma.Repo.one!(
+          from(i in Comma.Data.MemberSourceItem,
+            where: i.profile_id == ^pid and like(i.url, ^"%p#{ts}")
+          )
+        )
+
+      :ok =
+        Comma.MemberSourceItems.settle([row], %{
+          "outcome" => "deferred",
+          "reason" => reason,
+          "pool" => "ordinary",
+          "at" => now_ms - 30_000,
+          "next_at" => due_next,
+          "rechecks" => 4
+        })
+    end
+
+    mail_row =
+      Comma.Repo.one!(
+        from(i in Comma.Data.MemberSourceItem,
+          where: i.profile_id == ^pid and i.source_id == "ca-mail-legacy"
+        )
+      )
+
+    :ok =
+      Comma.MemberSourceItems.settle([mail_row], %{
+        "outcome" => "deferred",
+        "reason" => "notification_budget",
+        "pool" => "ordinary",
+        "at" => now_ms - 30_000,
+        "next_at" => due_next,
+        "rechecks" => 4
+      })
+
+    # Withdraw the Gmail item in a non-truncated collection.
+    {:ok, _} =
+      Comma.MemberSourceItems.record(
+        pid,
+        %{
+          collected: %{
+            "ca-mail-legacy" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "bound" => %{"truncated" => false},
+              "items" => []
+            }
+          },
+          failed: %{}
+        },
+        [f.account, "ca-mail-legacy"],
+        DateTime.add(t_mail, 2, :second)
+      )
+
+    # Before next_at: wakeup scheduler sees the legacy rechecks=4 rows.
+    assert Comma.MemberSourceItems.next_wakeup_at(pid) == due_next
+    refute Comma.MemberSourceItems.pending?(pid)
+
+    # At next_at (still 23:01 Asia/Shanghai): only the 4 active Slack rows wake (not withdrawn mail),
+    # and ProactiveCheck re-defers them for quiet_hours without carrying legacy rechecks=4.
+    SystemsClock.advance(60_000)
+    pending_urls = f.pending.()
+    assert length(pending_urls) == 4
+    refute Enum.any?(pending_urls, &String.contains?(&1, "legacy-withdrawn-1"))
+
+    assert :ok = f.check.()
+    assert f.router_inputs.() == []
+
+    morning_times =
+      for {ts, _reason} <- reasons do
+        row =
+          Comma.Repo.one!(
+            from(i in Comma.Data.MemberSourceItem,
+              where: i.profile_id == ^pid and like(i.url, ^"%p#{ts}")
+            )
+          )
+
+        assert %{"outcome" => "deferred", "reason" => "quiet_hours", "next_at" => morning_at} =
+                 row.attention
+
+        refute Map.has_key?(row.attention, "rechecks")
+        morning_at
+      end
+
+    morning_at = Enum.min(morning_times)
+    assert Comma.MemberSourceItems.next_wakeup_at(pid) == morning_at
+
+    # At 09:00 Asia/Shanghai: all 4 wake and deliver once each across 3 + 1 passes; withdrawn mail never delivers.
+    SystemsClock.advance(morning_at - SystemsClock.system_time(:millisecond))
+    assert :ok = f.check.()
+    assert length(f.router_inputs.()) == 3
+    assert Comma.MemberSourceItems.ready_followup_pending?(pid)
+
+    assert :ok = f.check.()
+    assert length(f.router_inputs.()) == 4
+    refute Comma.MemberSourceItems.pending?(pid)
+
+    # Another check delivers nothing extra.
+    assert :ok = f.check.()
+    assert length(f.router_inputs.()) == 4
+
+    for {ts, _reason} <- reasons do
+      row =
+        Comma.Repo.one!(
+          from(i in Comma.Data.MemberSourceItem,
+            where: i.profile_id == ^pid and like(i.url, ^"%p#{ts}")
+          )
+        )
+
+      assert row.attention["outcome"] == "routed"
+    end
+
+    reloaded_mail = Comma.Repo.get!(Comma.Data.MemberSourceItem, mail_row.id)
+    assert reloaded_mail.attention["outcome"] == "deferred"
+    refute Enum.any?(f.router_inputs.(), &String.contains?(inspect(&1), "legacy-withdrawn-1"))
+  end
+
+  test "real pooled Outlook collection splits calendar events into data.items, reserves reply slots, hides dismissed moved URLs, and omits answeredThreads from bound metrics" do
+    f = withdrawal_fixture!()
+    {:ok, profile} = Recommendations.get_runtime_profile(f.workspace["id"], f.user["id"])
+    now = SystemsClock.utc_now()
+    t0 = DateTime.add(now, -600, :second)
+    t1 = DateTime.add(now, -300, :second)
+
+    profile =
+      profile
+      |> Ecto.Changeset.change(
+        sources: [
+          %{
+            "connectionId" => "ca-out-pool",
+            "appId" => "outlook",
+            "appName" => "Outlook",
+            "enabled" => true,
+            "memberSubject" => %{"provider_user_id" => "ou-1"}
+          }
+        ]
+      )
+      |> Comma.Repo.update!()
+
+    make_mail = fn key, rel, title ->
+      %{
+        "item_key" => key,
+        "toolkit" => "outlook",
+        "url" => "https://outlook.office.com/mail/#{key}",
+        "title" => title,
+        "excerpt" => title,
+        "context" => %{"text" => title},
+        "relationship" => rel,
+        "facts" => %{"messageTimestamp" => "2026-12-15T09:00:00Z", "sender" => "a@x.test"},
+        "provider_ids" => %{"messageId" => key, "threadId" => "th-#{key}"}
+      }
+    end
+
+    rec = fn items, at, answered ->
+      Comma.MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-out-pool" => %{
+              "toolkit" => "outlook",
+              "app" => "Outlook",
+              "subject" => %{"provider_user_id" => "ou-1"},
+              "bound" => %{"truncated" => false, "kept" => length(items), "dropped" => 0},
+              "items" => items,
+              "answered_threads" => answered,
+              "collected_at" => DateTime.to_unix(at, :millisecond)
+            }
+          }
+        },
+        ["ca-out-pool"],
+        at
+      )
+    end
+
+    assert {:ok, _} = rec.([], t0, %{})
+    orig_dismissed = make_mail.("dis-1", "your_recent_inbox_and_upcoming_events", "Dismiss me")
+    assert {:ok, %{new: 1}} = rec.([orig_dismissed], t1, %{})
+
+    assert {:ok, _} =
+             Recommendations.dismiss(
+               f.user,
+               %{},
+               f.workspace["id"],
+               "ca-out-pool",
+               orig_dismissed["url"]
+             )
+
+    moved_dismissed = %{
+      orig_dismissed
+      | "item_key" => "dis-2",
+        "url" => "https://outlook.office.com/mail/dis-2",
+        "relationship" => "in_your_mail_folder",
+        "provider_ids" => %{"messageId" => "dis-2", "threadId" => "th-dis-1"}
+    }
+
+    inbox_39 =
+      for n <- 1..39,
+          do: make_mail.("in-#{n}", "your_recent_inbox_and_upcoming_events", "Inbox #{n}")
+
+    reply = make_mail.("rep-1", "replied_in_your_thread", "Reply in thread")
+
+    event = %{
+      "item_key" => "ev-1",
+      "toolkit" => "outlook",
+      "url" => "https://outlook.office.com/calendar/ev-1",
+      "title" => "Design sync",
+      "excerpt" => "Sync",
+      "context" => %{"text" => "Sync"},
+      "relationship" => "your_recent_inbox_and_upcoming_events",
+      "facts" => %{"kind" => "event"},
+      "provider_ids" => %{"eventId" => "ev-1"}
+    }
+
+    assert {:ok, _} =
+             rec.(
+               [moved_dismissed] ++ inbox_39 ++ [reply, event],
+               now,
+               %{"th-closed" => DateTime.to_unix(now, :microsecond)}
+             )
+
+    {:ok, profile} = Recommendations.get_runtime_profile(f.workspace["id"], f.user["id"])
+
+    assert {:ok, collection} =
+             CommaWeb.MemberSourceIngest.collection(f.workspace, profile, max_age_s: 900)
+
+    [raw_fact] = collection.facts
+    assert length(raw_fact["data"]["messages"]) == 41
+    assert [%{"id" => "ev-1"}] = raw_fact["data"]["items"]
+    refute Map.has_key?(raw_fact["bound"], "answeredThreads")
+    assert raw_fact["priorUrls"][moved_dismissed["url"]] == [orig_dismissed["url"]]
+
+    kept =
+      collection
+      |> CommaWeb.RecommendationMailTasks.prepare(f.workspace)
+      |> CommaWeb.MemberSourceIngest.keep_mail()
+
+    [fact] = kept.facts
+    assert length(fact["data"]["messages"]) == 40
+    kept_urls = MapSet.new(fact["items"], & &1["url"])
+    assert MapSet.member?(kept_urls, event["url"])
+    assert MapSet.member?(kept_urls, reply["url"])
+    assert MapSet.size(kept_urls) == 41
+
+    evidence = Recommendations.source_evidence(kept.facts)
+    assert moved_dismissed["url"] in evidence["ca-out-pool"]
+    refute orig_dismissed["url"] in evidence["ca-out-pool"]
+    filtered = CommaWeb.RecommendationRuntime.undismissed(profile, evidence, kept.facts)
+    refute moved_dismissed["url"] in filtered["ca-out-pool"]
+    assert reply["url"] in filtered["ca-out-pool"]
+
+    # MemberSourceItems.find resolves the relocated item via its old URL within the same source.
+    assert %{item_key: "dis-2"} =
+             Comma.MemberSourceItems.find(
+               f.workspace["id"],
+               f.user["id"],
+               "ca-out-pool",
+               orig_dismissed["url"]
+             )
+
+    # ProactiveCheck shares the same source-scoped alias dismissal rule (zero screening/delivery
+    # for the moved dismissed item, while a truly newer reply in the same thread still enters),
+    # and auto-resolved closes pre-move assigned OpenThreads via source-scoped aliases only.
+    new_in_thread = %{
+      make_mail.(
+        "dis-new",
+        "your_recent_inbox_and_upcoming_events",
+        "New follow-up in thread — please review"
+      )
+      | "facts" => %{"messageTimestamp" => "2026-12-15T11:00:00Z", "sender" => "a@x.test"},
+        "provider_ids" => %{"messageId" => "dis-new", "threadId" => "th-dis-1"}
+    }
+
+    res_orig = %{
+      make_mail.(
+        "res-1",
+        "your_recent_inbox_and_upcoming_events",
+        "Launch checklist — already resolved"
+      )
+      | "facts" => %{"messageTimestamp" => "2026-12-15T09:30:00Z", "sender" => "res@x.test"}
+    }
+
+    res_moved = %{
+      res_orig
+      | "item_key" => "res-2",
+        "url" => "https://outlook.office.com/mail/res-2",
+        "relationship" => "in_your_mail_folder",
+        "provider_ids" => %{"messageId" => "res-2", "threadId" => "th-res-1"}
+    }
+
+    t_res = DateTime.add(now, 30, :second)
+    assert {:ok, _} = rec.([moved_dismissed, res_orig], t_res, %{})
+
+    t_check = DateTime.add(now, 60, :second)
+    assert {:ok, _} = rec.([moved_dismissed, new_in_thread, res_moved], t_check, %{})
+
+    profile
+    |> Ecto.Changeset.change(
+      sources:
+        profile.sources ++
+          [
+            %{
+              "connectionId" => "ca-out-pool-2",
+              "appId" => "outlook",
+              "appName" => "Outlook",
+              "enabled" => true,
+              "memberSubject" => %{"provider_user_id" => "ou-2"}
+            }
+          ]
+    )
+    |> Comma.Repo.update!()
+
+    assert {:ok, _} =
+             Comma.MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   "ca-out-pool-2" => %{
+                     "toolkit" => "outlook",
+                     "app" => "Outlook",
+                     "items" => [],
+                     "bound" => %{"truncated" => false},
+                     "collected_at" => DateTime.to_unix(t0, :millisecond)
+                   }
+                 }
+               },
+               ["ca-out-pool", "ca-out-pool-2"],
+               t0
+             )
+
+    for sid <- ["ca-out-pool", "ca-out-pool-2"] do
+      {:ok, :ok} =
+        Comma.OpenThreads.upsert_assigned(profile.id, %{
+          source_id: sid,
+          toolkit: "outlook",
+          thread_key: "outlook:th-res-1",
+          summary: "Launch checklist",
+          url: res_orig["url"],
+          due_on: ~D[2026-12-24],
+          evidence_at: now
+        })
+    end
+
+    assert :ok = f.check.()
+
+    screened_titles =
+      DraftLLM.requests()
+      |> Enum.flat_map(fn {messages, _tools, _opts} ->
+        case List.last(messages) do
+          %{role: "user", content: body} when is_binary(body) ->
+            case Jason.decode(body) do
+              {:ok, %{"candidates" => candidates}} when is_list(candidates) ->
+                Enum.map(candidates, & &1["title"])
+
+              _ ->
+                []
+            end
+
+          _ ->
+            []
+        end
+      end)
+
+    assert Enum.sort(screened_titles) ==
+             Enum.sort([new_in_thread["title"], res_moved["title"]])
+
+    refute moved_dismissed["title"] in screened_titles
+
+    dis_row =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem, profile_id: profile.id, item_key: "dis-2")
+
+    assert dis_row.attention["outcome"] == "dismissed"
+
+    new_row =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem, profile_id: profile.id, item_key: "dis-new")
+
+    assert new_row.attention["outcome"] == "routed"
+    assert Enum.any?(f.router_inputs.(), &String.contains?(inspect(&1), new_in_thread["url"]))
+    refute Enum.any?(f.router_inputs.(), &String.contains?(inspect(&1), moved_dismissed["url"]))
+
+    res_threads =
+      Comma.OpenThreads.list(profile.id)
+      |> Enum.filter(&(&1.url == res_orig["url"]))
+      |> Map.new(&{&1.source_id, &1.status})
+
+    assert res_threads["ca-out-pool"] == "resolved"
+    assert res_threads["ca-out-pool-2"] == "open"
+
+    # Real HomeMail.action(handled) extracts account_id to scope alias closing and OpenThread resolution.
+    group = f.workspace["default_group_id"]
+    {:ok, _ws, ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, group)
+    shared_old_url = "https://outlook.office.com/mail/hm-shared-old"
+    due_future = DateTime.to_unix(DateTime.add(t_check, 3600, :second), :millisecond)
+
+    for {sid, cur_key} <- [{"ca-out-pool", "hm-a-new"}, {"ca-out-pool-2", "hm-b-new"}] do
+      Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+        id: SystemsRuntime.Proc.uuid(),
+        profile_id: profile.id,
+        source_id: sid,
+        item_key: cur_key,
+        toolkit: "outlook",
+        url: "https://outlook.office.com/mail/#{cur_key}",
+        app: "Outlook",
+        title: cur_key,
+        excerpt: cur_key,
+        prompt_context: "",
+        relationship: "in_your_mail_folder",
+        facts: %{},
+        provider_ids: %{"_prior_urls" => [shared_old_url]},
+        fingerprint: "v3:#{cur_key}",
+        baseline: false,
+        attention: %{"outcome" => "deferred", "due_at" => due_future},
+        first_seen_at: t_check,
+        last_seen_at: t_check,
+        changed_at: t_check
+      })
+
+      {:ok, :ok} =
+        Comma.OpenThreads.upsert_assigned(profile.id, %{
+          source_id: sid,
+          toolkit: "outlook",
+          thread_key: "outlook:hm-shared",
+          summary: "Shared old obligation",
+          url: shared_old_url,
+          due_on: ~D[2026-12-24],
+          evidence_at: t_check
+        })
+    end
+
+    hm_key = SalixIM.MailInteraction.key("ca-out-pool", "th-hm-shared")
+
+    {:ok, presented} =
+      SalixIM.ConversationServer.mail_interaction(group, home, f.user["id"], ctx.agent_id, %{
+        "action" => "present",
+        "automatic" => true,
+        "key" => hm_key,
+        "request_id" => "present-hm-shared",
+        "text" => "Shared old obligation",
+        "subject" => "Shared old obligation",
+        "account_id" => "ca-out-pool",
+        "thread_id" => "th-hm-shared",
+        "message_id" => "hm-msg-1",
+        "source_url" => shared_old_url
+      })
+
+    assert {:ok, _} =
+             CommaWeb.HomeMail.action(f.user, %{}, group, %{
+               "action" => "handled",
+               "key" => hm_key,
+               "generation" => presented["generation"],
+               "request_id" => "handled-hm-shared"
+             })
+
+    hm_a =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem,
+        profile_id: profile.id,
+        item_key: "hm-a-new"
+      )
+
+    hm_b =
+      Comma.Repo.get_by!(Comma.Data.MemberSourceItem,
+        profile_id: profile.id,
+        item_key: "hm-b-new"
+      )
+
+    assert hm_a.attention["outcome"] == "resolved"
+    assert hm_a.attention["due_at"] == nil
+    assert hm_b.attention["outcome"] == "deferred"
+    assert hm_b.attention["due_at"] == due_future
+
+    hm_threads =
+      Comma.OpenThreads.list(profile.id)
+      |> Enum.filter(&(&1.url == shared_old_url))
+      |> Map.new(&{&1.source_id, &1.status})
+
+    assert hm_threads["ca-out-pool"] == "resolved"
+    assert hm_threads["ca-out-pool-2"] == "open"
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

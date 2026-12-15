@@ -300,7 +300,7 @@ fn card_images(parent : view::View, m : comma_app_state::AppModel, id : String, 
         if st == "uploading" {
           let _ = o.points(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("chat_question_uploading")))))
           let spin = comma_ui::icon_node(o, ic("LoadingCircleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_tertiary })
-          let _ = spin.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * spin.cycle(comma_tokens::ms_task_status_spin) } }))
+          ui::cycle_spin(spin, comma_tokens::ms_task_status_spin)
         } else if st == "failed" {
           let _ = plain_button(o, fn() { msg("chat_question_retry") }, fn() {
             m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryAttachment(key))))
@@ -1208,7 +1208,7 @@ fn ask_status(lead : view::View, words : String) -> Unit {
   let _ = lead.box(fn(st : view::View) -> Unit {
     let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::Status))))
     let icon = comma_ui::icon_node(st, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().fg_tertiary })
-    let _ = icon.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * icon.cycle(1000.0) } }))
+    ui::cycle_spin(icon, 1000.0)
     let _ = words_node(st, fn() { words }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
   })
 }
@@ -1592,6 +1592,7 @@ pub fn card_node(parent : view::View, m : comma_app_state::AppModel, c : comma_a
     comma_app_state::Card::Agent(a) => agent_request_card(parent, m, a)
     comma_app_state::Card::MiniApp(mc) => mini_app_message_card(parent, m, mc)
     comma_app_state::Card::MacAppItem(mi) => mac_app_item_card(parent, m, mi)
+    comma_app_state::Card::UiFailed(_, kind) => ui_failed_card(parent, m, c, kind == "load")
   }
 }
 
@@ -2412,7 +2413,7 @@ fn loading_indicator_node(parent : view::View, label : () -> String) -> Unit {
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=label())) }))
     let ic_v = comma_ui::icon_node(b, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
-    let _ = ic_v.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * ic_v.cycle(1000.0) } }))
+    ui::cycle_spin(ic_v, 1000.0)
   })
 }
 

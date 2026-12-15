@@ -5,7 +5,8 @@
 //   useChatSuggestions.ts, Home's Router chat and the open Task's each their own): a chip chosen sends its prompt
 //   (`ChooseSuggestion`), Tab or Right-Arrow in an empty composer puts the first one there (`AcceptSuggestion`,
 //   Composer.tsx); either hides that thread's turn's suggestions until another turn settles;
-// - the message a reply quotes (`reply_target`): the next send of that thread goes as its reply;
+// - the message a reply quotes (`reply_target`) and the reply thread it opens (`reply_thread`): the next send of that
+//   thread goes as its reply, and, where the conversation shows the thread, those after it answer it while it is open;
 // - Home's Routines (`recommendations`, recommendations.ts): refreshed, a row handled or dismissed (#6497);
 // - Tasks' facets (labels, origin, client platform), its next page, and the open thread's loading (a task switched
 //   to shows loading, never an empty thread, until its history is known: #6541);
@@ -102,6 +103,75 @@ pub struct ReplyTarget {
   thread : String
   from : String
   excerpt : String
+}
+
+///|
+/// The reply thread gathered over a conversation (ReplyThreadOverlay.tsx's `ReplyThreadSelection`): the conversation
+/// it is in and the message it was opened from (`anchor`). Its root is not kept: it is that message's as the
+/// conversation says it now (`AppModel::reply_thread_root`), which a page of history come later may say anew (a root
+/// not held then, itself a reply to one before it). Open from the reply chosen (`SetReplyTarget`) till it is closed (`ClearReplyTarget`): the
+/// first send in it answers the message picked (`reply_target`), which that send takes; where the conversation shows
+/// the thread, it stays open and later sends answer its newest committed message (`AppModel::take_reply_to`).
+#derive(Eq)
+pub struct ReplyThread {
+  thread : String
+  anchor : String
+}
+
+///|
+/// Each message's thread root as the conversation's `senders` and `replies` say it (replyThread.ts `threadRootOf`:
+/// `threadRootMessageId ?? messageId`): the bridge's word of who wrote it first, else its reply link's; a message none
+/// of them names roots its own thread.
+pub fn reply_roots(replies : Array[ReplyLink], senders : Array[ChatSender]) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for l in replies {
+    if l.thread_root != "" {
+      out.set(l.message, l.thread_root)
+    }
+  }
+  for w in senders {
+    if w.root != "" {
+      out.set(w.message, w.root)
+    }
+  }
+  out
+}
+
+///|
+/// The messages of the thread rooted at `root`, in the conversation's order (replyThread.ts `replyThreadMessages` and
+/// `replyThreadDraft`): those whose root (`roots`, `reply_roots`; its own id where none is said) is `root`, and those
+/// that have no root from the owner yet and join through the parent `joins` names (a reply still being sent, the reply
+/// streaming in) where that parent is in the thread.
+pub fn reply_thread_members(messages : Array[Message], roots : Map[String, String], joins : Array[ReplyLink], root : String) -> Array[Message] {
+  let out : Array[Message] = []
+  if root == "" {
+    return out
+  }
+  let parents : Map[String, String] = Map::new()
+  for j in joins {
+    if j.reply_to != "" {
+      parents.set(j.message, j.reply_to)
+    }
+  }
+  let members : Map[String, Bool] = Map::new()
+  for x in messages {
+    if x.id == "" || members.contains(x.id) {
+      continue
+    }
+    let joined = match parents.get(x.id) {
+      Some(p) => members.contains(p)
+      None => false
+    }
+    let rooted = match roots.get(x.id) {
+      Some(r) => r == root
+      None => x.id == root
+    }
+    if joined || rooted {
+      members.set(x.id, true)
+      out.push(x)
+    }
+  }
+  out
 }
 
 ///|
@@ -596,13 +666,33 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
         None => none
       }
     AppAction::SetReplyTarget(t) => {
-      if t.message_id != "" && t.thread != "" {
-        self.reply_target.set(Some(t))
+      // (only a committed message is one to reply to (replyThread.ts `canReplyTo`))
+      if t.thread != "" && self.can_reply_to(t.thread, t.message_id) {
+        // (the thread the message is in opens with it: ConversationView.tsx `resolveReplyTarget`'s
+        // `{ rootId: threadRootOf(message), targetId }`)
+        signals::batch(fn() {
+          self.reply_target.set(Some(t))
+          self.reply_thread.set(Some(ReplyThread::{ thread: t.thread, anchor: t.message_id }))
+        })
       }
       none
     }
     AppAction::ClearReplyTarget => {
-      self.reply_target.set(None)
+      self.reply_closed()
+      none
+    }
+    AppAction::ReplyThreadLayer(thread, up) => {
+      let n = self.reply_layers.get(thread).unwrap_or(0) + (if up { 1 } else { -1 })
+      if n > 0 {
+        self.reply_layers.set(thread, n)
+      } else {
+        self.reply_layers.remove(thread)
+        // (the last place that showed its thread gone: the thread closes with it, and its pick, as a conversation
+        // left lets go of both (ConversationView.tsx's effect on `conversationId`))
+        if self.reply_of_thread(thread) {
+          self.reply_closed()
+        }
+      }
       none
     }
     AppAction::RecommendationsLoaded(f) => {
@@ -823,6 +913,7 @@ fn AppModel::forget_followups(self : AppModel) -> Unit {
   self.suggestions.set([])
   self.suggestions_hidden.clear()
   self.reply_target.set(None)
+  self.reply_thread.set(None)
   self.recommendations.set(routines_none)
   self.upcoming_meetings.set(upcoming_meetings_none)
   self.routines_hidden.clear()
@@ -2553,4 +2644,115 @@ fn AppModel::briefing_credit_notice(self : AppModel, f : RoutinesFeed) -> Unit {
     actions=[(if team { "chat_view_usage" } else { "chat_add_credits" }, AppAction::OpenBilling("out_of_credits"))],
     key="out-of-credits",
   )
+}
+
+///|
+/// The message a send into `thread` replies to, taken as it is sent (ConversationView.tsx's send, replyThread.ts
+/// `replyThreadSendTarget`): the message picked, once; then, where the conversation shows its reply thread
+/// (`AppAction::ReplyThreadLayer`: the thread stays open over it), its newest committed message (its root where it
+/// holds none) while that thread is open; none where no reply thread is open on it. A composer with no such layer (the
+/// compact window's) sends one reply, and plain ones after it.
+pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[String] {
+  match signals::untracked(fn() { self.reply_target.get() }) {
+    Some(t) if t.thread == thread => {
+      signals::batch(fn() {
+        self.reply_target.set(None)
+        // (where no layer shows the thread, nothing would say it is still open, nor close it: the reply is one send's)
+        if self.reply_layers.get(thread).unwrap_or(0) == 0 {
+          self.reply_thread.set(None)
+        }
+      })
+      return Some(t.message_id)
+    }
+    _ => ()
+  }
+  match signals::untracked(fn() { self.reply_thread.get() }) {
+    Some(rt) if rt.thread == thread && self.reply_layers.get(thread).unwrap_or(0) > 0 => {
+      let (messages, replies, senders, joins) = signals::untracked(fn() { (self.thread_messages(thread), self.more.chat_replies.get(), self.more.chat_senders.get(), self.more.chat_reply_joins.get()) })
+      // (the thread's root as the conversation says it now; the message it was opened from, a committed one, where
+      // the thread holds none later)
+      let roots = reply_roots(replies, senders)
+      let root = match roots.get(rt.anchor) { Some(r) => r; None => rt.anchor }
+      let mut to = rt.anchor
+      for x in reply_thread_members(messages, roots, joins, root) {
+        // (only a committed message has an id the owner takes a reply to: `can_reply_to`)
+        if self.can_reply_to(thread, x.id) {
+          to = x.id
+        }
+      }
+      Some(to)
+    }
+    _ => None
+  }
+}
+
+///|
+/// The reply thread open on `thread`: the message it was opened from and its root, which is that message's thread
+/// root as the conversation says it now (`reply_roots`; itself where none is said). None where none is open (read
+/// where it is called: tracked).
+pub fn AppModel::reply_thread_open(self : AppModel, thread : String) -> Option[(String, String)] {
+  match self.reply_thread.get() {
+    Some(rt) if rt.thread == thread => {
+      let roots = reply_roots(self.more.chat_replies.get(), self.more.chat_senders.get())
+      Some((rt.anchor, match roots.get(rt.anchor) { Some(r) => r; None => rt.anchor }))
+    }
+    _ => None
+  }
+}
+
+///|
+/// The root of the reply thread open on `thread`, none where none is (read where it is called: tracked).
+pub fn AppModel::reply_thread_root(self : AppModel, thread : String) -> Option[String] {
+  match self.reply_thread_open(thread) {
+    Some((_, root)) => Some(root)
+    None => None
+  }
+}
+
+// (the reply thread closed, the message picked in it let go)
+fn AppModel::reply_closed(self : AppModel) -> Unit {
+  signals::batch(fn() {
+    if signals::untracked(fn() { self.reply_target.get() }) != None {
+      self.reply_target.set(None)
+    }
+    if signals::untracked(fn() { self.reply_thread.get() }) != None {
+      self.reply_thread.set(None)
+    }
+  })
+}
+
+// (whether the reply thread open, or the message picked, is `thread`'s)
+fn AppModel::reply_of_thread(self : AppModel, thread : String) -> Bool {
+  let (target, open) = signals::untracked(fn() { (self.reply_target.get(), self.reply_thread.get()) })
+  let picked = match target { Some(t) => t.thread == thread; None => false }
+  let up = match open { Some(rt) => rt.thread == thread; None => false }
+  picked || up
+}
+
+///|
+/// Whether message `id` of `thread` is one to reply to (replyThread.ts `canReplyTo`: a committed message, one the owner
+/// has an id for): never the reply streaming in, a send not yet taken (its row under its own `client_request_id`,
+/// or joined to its thread by what it answers alone) nor one that failed. Read where it is called (untracked).
+pub fn AppModel::can_reply_to(self : AppModel, thread : String, id : String) -> Bool {
+  if id == "" || id.starts_with("draft:") {
+    return false
+  }
+  signals::untracked(fn() {
+    for r in self.sent_rows_of(thread) {
+      if r.0 == id && r.1 == id {
+        return false
+      }
+    }
+    for j in self.more.chat_reply_joins.get() {
+      if j.message == id {
+        return false
+      }
+    }
+    for c in self.more.changes.get() {
+      if c.0 == "send:" + id && c.1.starts_with("failed:") {
+        return false
+      }
+    }
+    true
+  })
 }

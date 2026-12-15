@@ -171,7 +171,7 @@ pub fn decode_personal_im_send(p : json::Json) -> Option[PersonalImSend] {
     _ => return None
   }
   let provider = p.get_str("provider")?
-  if provider != "feishu" && provider != "lark" {
+  if provider != "feishu" && provider != "lark" && provider != "slack" {
     return None
   }
   let target_type = p.get_str("target_type")?
@@ -346,7 +346,7 @@ fn decode_trusted_target(r : json::Json, p : String) -> Result[PersonalImTrusted
     None => ""
   }
   Ok(PersonalImTrustedTarget::{
-    provider: req_enum(r, "provider", p, ["feishu", "lark"])?,
+    provider: req_enum(r, "provider", p, ["feishu", "lark", "slack"])?,
     target_type: req_enum(r, "target_type", p, ["chat_id", "open_id"])?,
     target_id: bounded_str(r, "target_id", p, 1, 256)?,
     label,
@@ -415,7 +415,7 @@ pub fn decode_personal_im_audits(v : json::Json) -> Result[Array[PersonalImSendA
     }
     out.push(PersonalImSendAudit::{
       id: bounded_str(r, "id", p, 1, 256)?,
-      provider: req_enum(r, "provider", p, ["feishu", "lark"])?,
+      provider: req_enum(r, "provider", p, ["feishu", "lark", "slack"])?,
       sender_open_id: bounded_nullish(r, "sender_open_id", p, 256)?,
       target_type: req_enum(r, "target_type", p, ["chat_id", "open_id"])?,
       target_id: bounded_str(r, "target_id", p, 1, 256)?,

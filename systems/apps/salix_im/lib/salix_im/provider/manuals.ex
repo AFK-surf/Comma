@@ -149,6 +149,11 @@ defmodule SalixIM.Provider.Manuals do
                   }
                 }
               },
+              "computer_use" => %{
+                "type" => "boolean",
+                "description" =>
+                  "true for multi-step desktop GUI control (env.computer_use). It skips Group and platform routes/jev. A new single-session Salix Task without model, an external runs_on, or sessions runs gpt-6.1-terra at low effort when the organization model_filter allows it and a platform or subscription source serves it; otherwise it keeps the static Group or Worker default. model, an external runs_on, sessions, and a Group explicit policy keep their own rules. It grants no device access."
+              },
               "own_work" => %{
                 "type" => "boolean",
                 "description" =>
@@ -1622,6 +1627,10 @@ defmodule SalixIM.Provider.Manuals do
         "When the caller asks you to remember something or changes a preference, save it with memory.write before you answer; do not only say you will remember.",
         "Work that takes more than 5 to 10 seconds blocks the caller's next request while you run it. Create a Worker Task for it at once, then call voice.say with its task_id and task_title to tell the caller it is running, and end your turn: the request now waits for that Task. When the Task finishes and the call is still live, report its result with voice.say (call_id, the same task_id, no delegation_id); it answers the request the Task was started for. Otherwise continue in the Comma conversation.",
         "For shorter work, send one short voice.note so the voice model can tell the caller you are working, then send the answer with voice.say.",
+        "During an authenticated Comma app call, search metadata first for local files, images, archives, or screenshots. Call device.find_files(device_id=...). Use voice_local_device_id or voice_cua_device_id directly when provided. Omit environment to use the only non-VFS environment. If several exist, specify one. When one clear match is found, including the newest one the caller asked for, call voice.present_file with its device_id and path, then tell the caller with voice.say. It shows the file as a card at the focused window's bottom-right corner, with no upload and no size limit. Do not copy a local file to VFS, post local paths to the Home conversation, or open it locally unless the caller explicitly asks to open or view it. Only when voice.present_file returns presented different_device, or the file is not on a computer (cloud-generated or fetched), copy it with env.copy and send it to the Home Comma conversation as a single-attachment message with internal.send_message. Confirm by voice first only when matches share a name or truncated is true, then call voice.present_file at once.",
+        "For multi-step computer GUI control during an authenticated Comma app call: create a single Salix Worker Task with computer_use true, naming device_id (and environment when known; with only device_id, env.computer_use resolves the device's one computer_use_tool environment) and concrete steps in content. Do not run env.computer_use in the Router. Then immediately call voice.say with task_id and task_title to keep the call unblocked. Post final results or screenshots to the Home Comma conversation and report with voice.say using the same call_id and task_id. For viewing a live screen, call device.screens and send the comma:screen link to the Home Comma conversation.",
+        "When voice_cua_mode is true (visual CUA fast lane) and voice_cua_device_id is provided, use that device directly as the Task device_id or for device.find_files without calling device.list first; the Task's Worker receives it and passes a known environment, or omits environment so the server resolves the device's one computer_use_tool environment (none is unavailable; several need an explicit environment). Keep progress concise as on-screen text via voice.note rather than narrating every step with voice.say, and reserve voice.say for starting or confirming a Task, user confirmation, or a brief final result.",
+        "If any device tool returns voice_device_access_denied, tell the caller by voice that computer access requires an authenticated Comma app voice call and do not retry.",
         "Use voice.hang_up only when the caller asks to end the call or the conversation is complete.",
         "If an operation returns voice_call_ended, or a voice.call_ended source arrives, the caller is gone. Do not use voice operations for that call. Save lasting facts the caller shared to /memory/, and continue promised or unanswered work in the Comma conversation."
       ],
@@ -1655,6 +1664,19 @@ defmodule SalixIM.Provider.Manuals do
               "Optional delegation_id. Defaults to the message_id of the current voice source.",
             "task_id" => "Optional id of the Worker Task doing this work, at most 256 bytes.",
             "task_title" => "Optional title of that Task, at most 256 bytes."
+          }
+        },
+        %{
+          "name" => "voice.present_file",
+          "safety" => "write",
+          "description" =>
+            "Show a file of the caller's computer as a card on the desktop app of that computer, with no upload. Returns presented desktop_card, or presented different_device when the call runs elsewhere (send the file to the Home conversation instead).",
+          "required_params" => ["device_id", "path"],
+          "parameters" => %{
+            "device_id" => "Required device that holds the file, from device.find_files.",
+            "path" => "Required absolute path (/ or ~/), at most 4096 bytes.",
+            "label" => "Optional card label, at most 160 bytes.",
+            "call_id" => "Optional call_id. Defaults to the chat_id of the current voice source."
           }
         },
         %{

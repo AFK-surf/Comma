@@ -241,6 +241,48 @@ async function readyHost(
 }
 
 describe("QuickChatService", () => {
+  it("preempts voice call, sends listenCua, then delivers cuaStatus in order for that listening", async () => {
+    const order: string[] = [];
+    let service: { tellCua(c: unknown): void } | undefined;
+    const cua = {
+      workspace: () => "ws_a",
+      preemptVoiceCall: vi.fn(() => {
+        order.push("preemptVoiceCall");
+      }),
+      // As QuickCua.listen: #changed(true) tells the overlay's run synchronously.
+      listen: vi.fn((epoch: number) => {
+        order.push("listen");
+        service!.tellCua({
+          type: "cuaStatus",
+          steps: [{ text: "Opening Calendar", state: "working" }],
+          running: 1,
+          epoch,
+        });
+      }),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true } as never);
+    service = fixture.service as never;
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await host.nextCommand();
+    expect(fixture.service.listenCua()).toBe(true);
+    // The helper drops a status whose epoch it was not yet told (QuickCuaController.receive guard).
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    expect(await host.nextCommand()).toMatchObject({
+      type: "cuaStatus",
+      epoch: 1,
+      running: 1,
+    });
+    expect(order).toEqual(["preemptVoiceCall", "listen"]);
+  });
+
   // Stopping a helper and restarting one set timers; they run on the test clock.
   beforeEach(() => {
     vi.useFakeTimers();
@@ -1090,6 +1132,296 @@ describe("QuickChatService", () => {
     expect(fixture.transcribe.mock.calls[1]![1]).toBe("quick_chat_send");
     // Clip transcription alone does not send a message.
     expect(fixture.sendMessage).not.toHaveBeenCalled();
+    fixture.service.close();
+  });
+
+  it("hands Quick CUA's requests, stop and close to Quick CUA, and tells the helper what Quick CUA says", async () => {
+    const cua = {
+      listen: vi.fn(),
+      workspace: vi.fn(() => "ws_a"),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true });
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await expect(host.nextCommand()).resolves.toMatchObject({
+      type: "configure",
+      strings: { cua: { label: "Quick Control Computer", stop: "Stop" } },
+    });
+
+    cua.sessionEnded.mockClear();
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    expect(cua.listen).toHaveBeenCalledExactlyOnceWith(1, "ws_a");
+    fixture.service.tellCua({
+      type: "cuaStatus",
+      steps: [{ text: "Opening Calendar", state: "working" }],
+      running: 1,
+      epoch: 1,
+    });
+    expect(await host.nextCommand()).toEqual({
+      type: "cuaStatus",
+      steps: [{ text: "Opening Calendar", state: "working" }],
+      running: 1,
+      epoch: 1,
+    });
+    host.emitEvent({
+      epoch: 1,
+      requestId,
+      text: "  Open Calendar ",
+      type: "cuaSubmit",
+    });
+    // A stop names its listening: one of no listening or an earlier one stops nothing.
+    host.emitEvent({ type: "cuaStop" });
+    host.emitEvent({ epoch: 0, type: "cuaStop" });
+    expect(cua.stop).not.toHaveBeenCalled();
+    host.emitEvent({ epoch: 1, type: "cuaStop" });
+    host.emitEvent({ taskId: "task_1", type: "cuaOpenTask" });
+    host.emitEvent({ epoch: 1, type: "cuaDismiss" });
+    // Arriving after its listening closed, it stops nothing either.
+    host.emitEvent({ epoch: 1, type: "cuaStop" });
+    expect(cua.submit).toHaveBeenCalledWith(requestId, "Open Calendar", "ws_a");
+    expect(cua.stop).toHaveBeenCalledExactlyOnceWith("ws_a");
+    expect(cua.openTask).toHaveBeenCalledWith("task_1");
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    host.emitEvent({ epoch: 1, requestId, text: "   ", type: "cuaSubmit" });
+    expect(await host.nextCommand()).toMatchObject({
+      requestId,
+      ok: false,
+      type: "result",
+    });
+
+    // tellCua({ type: "cuaClose" }) closes the overlay and clears listening epoch so late submits are rejected.
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 2 });
+    fixture.service.tellCua({ type: "cuaClose" });
+    expect(await host.nextCommand()).toEqual({ type: "cuaClose" });
+    cua.submit.mockClear();
+    host.emitEvent({
+      epoch: 2,
+      requestId,
+      text: "Late request",
+      type: "cuaSubmit",
+    });
+    expect(cua.submit).not.toHaveBeenCalled();
+    expect(await host.nextCommand()).toMatchObject({
+      requestId,
+      ok: false,
+      type: "result",
+    });
+
+    // Quick Chat stopping ends what the session had for Quick CUA.
+    fixture.service.close();
+    expect(cua.sessionEnded).toHaveBeenCalledTimes(1);
+
+    // Windows' helper is never asked for it.
+    const windows = createFixture({
+      cua,
+      osRelease: () => "10.0.26100",
+      platform: "win32",
+    });
+    windows.service.sessionChanged(signedIn(1));
+    windows.hosts.at(-1)!.emitEvent({ type: "ready" });
+    await expect(windows.hosts.at(-1)!.nextCommand()).resolves.not.toMatchObject({
+      strings: { cua: expect.anything() },
+    });
+    expect(windows.service.listenCua()).toBe(false);
+    windows.service.close();
+  });
+
+  it("takes no Quick CUA request in a listening without a workspace", async () => {
+    const cua = {
+      listen: vi.fn(),
+      workspace: vi.fn((): string | undefined => undefined),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true });
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ type: "configure" });
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    host.emitEvent({ epoch: 1, requestId, text: "Open Notes", type: "cuaSubmit" });
+    expect(await host.nextCommand()).toMatchObject({
+      requestId,
+      ok: false,
+      type: "result",
+    });
+    expect(cua.submit).not.toHaveBeenCalled();
+    host.emitEvent({ epoch: 1, type: "cuaStop" });
+    expect(cua.stop).not.toHaveBeenCalled();
+    fixture.service.close();
+  });
+
+  it("forwards trimmed activeApp from cuaSubmit to QuickChatCua.submit", async () => {
+    const cua = {
+      listen: vi.fn(),
+      workspace: vi.fn(() => "ws_a"),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true });
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ type: "configure" });
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    host.emitEvent({
+      epoch: 1,
+      requestId,
+      text: "Check inbox",
+      activeApp: "  Mail  ",
+      type: "cuaSubmit",
+    });
+    expect(cua.submit).toHaveBeenCalledWith(requestId, "Check inbox", "ws_a", "Mail");
+    fixture.service.close();
+  });
+
+  it("takes Quick CUA's requests only from its latest listening, and only in the workspace it began in", async () => {
+    let focus = "ws_a";
+    const cua = {
+      listen: vi.fn(),
+      workspace: vi.fn(() => focus),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true });
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ type: "configure" });
+
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    // The shortcut again over the open overlay: a new listening, which the overlay carries on as.
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 2 });
+    expect(cua.listen).toHaveBeenLastCalledWith(2, "ws_a");
+    host.emitEvent({ epoch: 1, requestId, text: "Open Calendar", type: "cuaSubmit" });
+    expect(await host.nextCommand()).toMatchObject({
+      requestId,
+      ok: false,
+      type: "result",
+    });
+
+    // Said in A; the focus moves to B before its words settle: the overlay closes, and A's words go nowhere.
+    focus = "ws_b";
+    fixture.service.workspaceChanged();
+    expect(await host.nextCommand()).toEqual({ type: "cuaClose" });
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    host.emitEvent({ epoch: 2, requestId, text: "Open Calendar", type: "cuaSubmit" });
+    expect(await host.nextCommand()).toMatchObject({
+      requestId,
+      ok: false,
+      type: "result",
+    });
+    expect(cua.submit).not.toHaveBeenCalled();
+
+    // A new listening in B takes B's requests; A's overlay closing late leaves it open.
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 3 });
+    expect(cua.listen).toHaveBeenLastCalledWith(3, "ws_b");
+    host.emitEvent({ epoch: 2, type: "cuaDismiss" });
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    host.emitEvent({ epoch: 3, requestId, text: "Open Mail", type: "cuaSubmit" });
+    expect(cua.submit).toHaveBeenCalledExactlyOnceWith(requestId, "Open Mail", "ws_b");
+    host.emitEvent({ epoch: 3, type: "cuaDismiss" });
+    expect(cua.dismiss).toHaveBeenCalledTimes(2);
+    fixture.service.close();
+  });
+
+  it("ends Quick CUA's listening when Quick Chat opens, so the old overlay's late close leaves the next one alone", async () => {
+    const cua = {
+      listen: vi.fn(),
+      workspace: vi.fn(() => "ws_a"),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true });
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ type: "configure" });
+
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+    expect(fixture.service.listen()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listen" });
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 2 });
+    // The first overlay's close, late.
+    host.emitEvent({ epoch: 1, type: "cuaDismiss" });
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    host.emitEvent({ epoch: 2, requestId, text: "Open Mail", type: "cuaSubmit" });
+    expect(cua.submit).toHaveBeenCalledExactlyOnceWith(requestId, "Open Mail", "ws_a");
+    fixture.service.close();
+  });
+
+  it("keeps Quick Control Computer off until Settings › Debug turns it on, and closes it when turned off", async () => {
+    const cua = {
+      listen: vi.fn(),
+      workspace: vi.fn(() => "ws_a"),
+      submit: vi.fn(),
+      stop: vi.fn(),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua });
+    fixture.service.sessionChanged(signedIn(1));
+    const host = fixture.hosts.at(-1)!;
+    host.emitEvent({ type: "ready" });
+    await expect(host.nextCommand()).resolves.toMatchObject({ type: "configure" });
+
+    // Off by default: no shortcut or menu row starts it, and a request is refused.
+    expect(fixture.service.cuaAvailable).toBe(false);
+    expect(fixture.service.listenCua()).toBe(false);
+    host.emitEvent({ requestId, text: "Open Calendar", type: "cuaSubmit" });
+    expect(await host.nextCommand()).toMatchObject({
+      requestId,
+      ok: false,
+      type: "result",
+    });
+    expect(cua.submit).not.toHaveBeenCalled();
+    expect(cua.listen).not.toHaveBeenCalled();
+
+    fixture.service.setCuaEnabled(true);
+    expect(fixture.service.cuaAvailable).toBe(true);
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 1 });
+
+    // Turned off while it runs: the overlay closes, and Quick CUA ends what it made.
+    fixture.service.setCuaEnabled(false);
+    expect(await host.nextCommand()).toEqual({ type: "cuaClose" });
+    expect(cua.shutDown).toHaveBeenCalledTimes(1);
+    expect(fixture.service.listenCua()).toBe(false);
     fixture.service.close();
   });
 

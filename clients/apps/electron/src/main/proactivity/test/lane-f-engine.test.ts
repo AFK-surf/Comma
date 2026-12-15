@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { ProactivityGovernance, ProactivityTelemetry } from "../arbiter-and-governance";
 import { createSpotlightProbe } from "../file-probes";
 import { fileMatchesTargets, parseFileMention } from "../file-target";
-import { HotFilePool, type HotFileSource } from "../hot-file-pool";
+import { HotFilePool, type HotFileSource, type HotFileStat } from "../hot-file-pool";
 import {
   appCategory,
   contextTokenOverlap,
@@ -34,6 +34,7 @@ function setup({
   mtimes = {},
   workingSet,
   monotonic,
+  statProbe,
 }: {
   answer?: (
     request: FileDecideRequest
@@ -42,6 +43,7 @@ function setup({
   mtimes?: Record<string, number>;
   workingSet?: Pick<WorkingSet, "frontAgoMs">;
   monotonic?: () => number;
+  statProbe?: (path: string) => Promise<HotFileStat | null>;
 } = {}) {
   const clock = testClock();
   const engineClock = monotonic
@@ -65,13 +67,15 @@ function setup({
     telemetry,
     homeDirectory: HOME,
     ...(workingSet ? { workingSet } : {}),
-    statProbe: async (path) =>
-      missing.has(path)
-        ? null
-        : {
-            inodeKey: path,
-            mtimeMs: mtimes[path.split("/").pop()!] ?? clock.now(),
-          },
+    statProbe:
+      statProbe ??
+      (async (path) =>
+        missing.has(path)
+          ? null
+          : {
+              inodeKey: path,
+              mtimeMs: mtimes[path.split("/").pop()!] ?? clock.now(),
+            }),
     spotlight: async () => ({ paths: spotlight, truncated: false }),
     ...(answer
       ? {
@@ -229,8 +233,10 @@ describe("LaneFEngine Step 1: exact-filename 0 ms fast path (T0-A)", () => {
     expect(xml.requests).toHaveLength(0);
     // Web domains (`example.io`, `app.dev`) and `e.g.`/`v1.2` do NOT falsely trigger named_file_not_found.
     expect(
-      await xml.engine.decide(xml.input("Send report for example.io (e.g. v1.2)"))
-    ).toMatchObject({ kind: "show", via: "T1" });
+      await xml.engine.decide(
+        xml.input("Sending the report for example.io (e.g. v1.2)")
+      )
+    ).toMatchObject({ kind: "show", via: "T0-A" });
 
     // 3. Standalone CJK filename without quotes hits T0-A directly.
     const cjk = setup({ answer: () => sure });
@@ -733,7 +739,7 @@ describe("LaneFEngine Step 2: thin candidate collection (up to 8 slots)", () => 
   it("admits on a freshly made trusted file even without send or file cues", async () => {
     const t = setup({ answer: pick("Screenshot 1.png") });
     t.add("Screenshot 1.png", "screenshot", "Desktop");
-    expect(await t.engine.decide(t.input("看看怎么样"))).toMatchObject({
+    expect(await t.engine.decide(t.input("怎么样啊"))).toMatchObject({
       kind: "show",
       via: "T1",
       candidate: { file: { fileName: "Screenshot 1.png" } },
@@ -758,8 +764,9 @@ describe("LaneFEngine Step 2: thin candidate collection (up to 8 slots)", () => 
     // 3. Working set (in front within 10 min)
     t.add("active-front.pdf", "ax_document", "Documents", t.recallPool);
     await t.clock.advanceTo(t.clock.now() + 600_000);
-    // 4. Fresh trusted file
+    // 4. Fresh trusted file (aged past 120s L0 window but within 180s T0A working-set window)
     t.add("fresh-shot.png", "screenshot", "Desktop");
+    await t.clock.advanceTo(t.clock.now() + 130_000);
 
     await t.engine.decide(t.input("把 Q4 预算发你"));
     expect(t.requests).toHaveLength(1);
@@ -805,6 +812,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
     // Below threshold abstains.
     const low = setup({ answer: () => ({ ...sure, need_bp: T_F_NEED_BP - 1 }) });
     low.add("report.pdf");
+    await low.clock.advanceTo(low.clock.now() + 130_000);
     expect(await low.engine.decide(low.input("把报告发你"))).toEqual({
       kind: "abstain",
       reason: "t1_below_threshold",
@@ -816,6 +824,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
     let tightMono = 5_000;
     const tight = setup({ monotonic: () => tightMono, answer: () => sure });
     tight.add("a.pdf");
+    await tight.clock.advanceTo(tight.clock.now() + 130_000);
     expect(
       await tight.engine.decide(
         tight.input("发你", { settledAtMonoMs: tightMono - (T1_BUDGET_MS - 100) })
@@ -830,6 +839,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       const clock = testClock();
       const pool = new HotFilePool({ clock, homeDirectory: HOME });
       pool.admit({ path: `${HOME}/Downloads/a.pdf`, source: "download_complete" });
+      await clock.advanceTo(clock.now() + 140_000);
       const requests: FileDecideRequest[] = [];
       const engine = new LaneFEngine({
         clock: {
@@ -885,6 +895,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       },
     });
     lateArrived.add("a.pdf");
+    await lateArrived.clock.advanceTo(lateArrived.clock.now() + 130_000);
     expect(
       await lateArrived.engine.decide(
         lateArrived.input("发你", { settledAtMonoMs: mono })
@@ -898,6 +909,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       answer: () => new Promise<FileDecideResponse | null>(() => undefined),
     });
     neverAnswered.add("a.pdf");
+    await neverAnswered.clock.advanceTo(neverAnswered.clock.now() + 130_000);
     const pendingTimeout = neverAnswered.engine.decide(neverAnswered.input("发你"));
     await neverAnswered.clock.advanceTo(neverAnswered.clock.now());
     await neverAnswered.clock.advanceTo(neverAnswered.clock.now() + T1_BUDGET_MS);
@@ -962,6 +974,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
   it("respects scope limit, daily limit, bulk paste localOnly, context_moved, and t1_off", async () => {
     const t = setup({ answer: () => sure });
     t.add("a.pdf");
+    await t.clock.advanceTo(t.clock.now() + 130_000);
     expect(await t.engine.decide(t.input("发你", { cloudRankEnabled: false }))).toEqual(
       {
         kind: "abstain",
@@ -1011,6 +1024,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       },
     });
     t.add("a.pdf");
+    await t.clock.advanceTo(t.clock.now() + 130_000);
 
     // 1. Aborted in flight -> policy_changed, refunds scope call without desktop cooldown
     const ac = new AbortController();
@@ -1068,6 +1082,7 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
       },
     });
     t.add("a.pdf");
+    await t.clock.advanceTo(t.clock.now() + 130_000);
 
     expect(await t.engine.decide(t.input("发你"))).toEqual({
       kind: "abstain",
@@ -1235,5 +1250,259 @@ describe("LaneFEngine Step 3: model decision and monotonic 500 ms hard cutoff", 
     await t2.clock.advanceTo(t2.clock.now() + 10 * 60 * 1000);
     await t2.engine.decide(t2.input("check github details"));
     expect(t2.requests[0]!.candidates[0]?.name).toBe("github-runbook.pdf");
+  });
+
+  it("shows a unique fresh T0 offline via L0, and falls back to T1 on ambiguity, empty input, or media conflict", async () => {
+    // 1. Offline L0 direct show (0 network requests, cloudRankEnabled: false).
+    const offline = setup({ answer: () => sure });
+    offline.add("Screenshot 1.png", "screenshot", "Desktop");
+    expect(
+      await offline.engine.decide(
+        offline.input("发你截图", { cloudRankEnabled: false })
+      )
+    ).toMatchObject({
+      kind: "show",
+      via: "T0-A",
+      candidate: { file: { fileName: "Screenshot 1.png" } },
+    });
+    expect(offline.requests).toHaveLength(0);
+
+    // 2. Two fresh T0 files -> ambiguous, never guesses; falls back to T1.
+    const two = setup({ answer: () => sure });
+    two.add("shot-1.png", "screenshot", "Desktop");
+    two.add("shot-2.png", "screenshot", "Desktop");
+    expect(await two.engine.decide(two.input("发你截图"))).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+    expect(two.requests).toHaveLength(1);
+
+    // 3. Empty box on authorized thread never triggers L0.
+    const empty = setup({ answer: () => sure });
+    empty.add("shot-1.png", "screenshot", "Desktop");
+    expect(
+      await empty.engine.decide(
+        empty.input("", { anchor: { type: "github", key: "github:acme/api/issues/1" } })
+      )
+    ).toMatchObject({ kind: "show", via: "T1" });
+    expect(empty.requests).toHaveLength(1);
+
+    // 4. Media conflicts fall back to T1: screenshot cue vs non-image T0, and screenshot T0 vs non-image doc noun.
+    const pdfT0 = setup({ answer: () => sure });
+    pdfT0.add("contract.pdf", "download_complete");
+    expect(await pdfT0.engine.decide(pdfT0.input("发你截图"))).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+    expect(pdfT0.requests).toHaveLength(1);
+
+    const shotT0 = setup({ answer: () => sure });
+    shotT0.add("shot.png", "screenshot", "Desktop");
+    expect(await shotT0.engine.decide(shotT0.input("发你合同"))).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+    expect(shotT0.requests).toHaveLength(1);
+
+    // 5. High-precision L0 send cue: weak/bare nouns and questions never hit L0; explicit send phrases hit L0;
+    //    full media-family conflicts (pdf+照片/视频, clipboard png+合同, multi-.ext ".png or .pdf") fall back to T1.
+    const pdfCue = setup({ answer: () => sure });
+    pdfCue.add("budget.pdf", "download_complete");
+    for (const text of [
+      "开发环境",
+      "发现一个问题",
+      "发你照片",
+      "发你视频",
+      "我刚下班了",
+      "我刚下地铁了",
+      "看看明天天气怎么样",
+      "文件打不开了",
+      "how to attach a file?",
+      "我看看",
+      "看看再说",
+      "文件晚点发",
+      "怎么发给你？",
+      "能不能发个文件",
+      "invoices",
+      "thanks for sharing",
+      "stop sending spam",
+      "kept uploading",
+      "发个呆",
+      "我刚下载了一个游戏",
+      "你发给你爸了吗",
+      "Here is why",
+      "Here is my opinion",
+      "Here is my opinion on the photo",
+      "Here is a question about the screenshot",
+      "Thanks for sharing this",
+      "Thank you for sending a reminder",
+      "Will you share this with me",
+      "stop sending the file",
+      "kept uploading the video",
+      "开发环境给你配好了",
+      "沙发留给你",
+      "沙发你搬走吧",
+      "沙发你那张照片不错",
+      "照片收到了，我转你一百块",
+      "我转你一百块",
+      "发你",
+      "I am sending you a hug",
+      "I love the photo. I am sending you a hug",
+      "I'll send you a calendar invite",
+      "发一张原图",
+      "发个配图",
+      "I read the document. Here's the screenshot.",
+      "Sending a screenshot of the document",
+      "Sending_the_screenshot",
+      "Sending the file as a PNG",
+      "发a-b给你",
+      "发a\u2009b给你",
+    ]) {
+      expect(
+        await pdfCue.engine.decide(pdfCue.input(text, { cloudRankEnabled: false })),
+        text
+      ).toMatchObject({ kind: "abstain" });
+    }
+    const reqBeforeInv = pdfCue.requests.length;
+    for (const text of [
+      "发你文件",
+      "发给你文件",
+      "给你看文件",
+      "附上文件",
+      "发个pdf",
+      "Here is my report",
+      "I'll send the file as a PDF",
+      "Sending the file in PDF format",
+      "Sending a file (PDF)",
+      "sending you the file",
+      "Please see attached",
+      "可以了，发你文件",
+      "I\u02BCll send the file",
+    ]) {
+      expect(
+        await pdfCue.engine.decide(pdfCue.input(text, { cloudRankEnabled: false })),
+        text
+      ).toMatchObject({ kind: "show", via: "T0-A" });
+    }
+    expect(pdfCue.requests).toHaveLength(reqBeforeInv);
+    const shotCue = setup({ answer: () => sure });
+    shotCue.add("shot.png", "screenshot", "Desktop");
+    for (const text of [
+      "发你截图",
+      "发一张原图",
+      "发个配图",
+      "发一张长图",
+      "here's the screenshot",
+      "Here's the screenshot",
+      "Here's: the screenshot",
+      "Attaching this photo",
+      "可以了，发你截图",
+      "那么我现在发你截图",
+      "就这么定了，发你截图",
+      "我发一张截图给你",
+      "发一张截图📷啊给你",
+      "Sending a screenshot now",
+      "Sending a screenshot of the document",
+      "I'll send the screenshot",
+      "I\u02BCll send the screenshot",
+    ]) {
+      expect(
+        await shotCue.engine.decide(shotCue.input(text, { cloudRankEnabled: false })),
+        text
+      ).toMatchObject({ kind: "show", via: "T0-A" });
+    }
+
+    for (const text of [
+      "长图收到了，发你视频",
+      "İ will send the screenshot",
+      "发你视频和截图",
+      "I'll send the file as a PDF",
+      "Sending the file in PDF format",
+      "Sending a file (PDF)",
+    ]) {
+      expect(
+        await shotCue.engine.decide(shotCue.input(text, { cloudRankEnabled: false })),
+        text
+      ).toMatchObject({ kind: "abstain" });
+    }
+    const clipPng = setup({ answer: () => sure });
+    clipPng.add("shot.png", "clipboard_file_url", "Desktop");
+    for (const text of ["发你合同", "发你文档", "send .png or .pdf", "PDFs"]) {
+      expect(await clipPng.engine.decide(clipPng.input(text))).toMatchObject({
+        kind: "show",
+        via: "T1",
+      });
+    }
+    const vidT0 = setup({ answer: () => sure });
+    vidT0.add("demo.mp4", "download_complete");
+    expect(await vidT0.engine.decide(vidT0.input("send PDF"))).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+    expect(await vidT0.engine.decide(vidT0.input("发一张长图"))).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+    for (const [i, text] of ["发你压缩包", "send PNG", "send MP4"].entries()) {
+      expect(
+        await pdfCue.engine.decide(pdfCue.input(text, { scopeKey: `pdf-mc-${i}` }))
+      ).toMatchObject({
+        kind: "show",
+        via: "T1",
+      });
+    }
+    expect(
+      await pdfCue.engine.decide(pdfCue.input("发你合同", { cloudRankEnabled: false }))
+    ).toMatchObject({ kind: "show", via: "T0-A" });
+    const zipT0 = setup({ answer: () => sure });
+    zipT0.add("archive.zip", "download_complete");
+    for (const text of ["发你表格", "send XLSX"]) {
+      expect(await zipT0.engine.decide(zipT0.input(text))).toMatchObject({
+        kind: "show",
+        via: "T1",
+      });
+    }
+    const xlsT0 = setup({ answer: () => sure });
+    xlsT0.add("budget.xlsx", "download_complete");
+    expect(await xlsT0.engine.decide(xlsT0.input("send：.pdf"))).toMatchObject({
+      kind: "show",
+      via: "T1",
+    });
+
+    // 6. Same-path re-admission during stat verify (rev mismatch) does not write back stale stat or hit L0,
+    //    and 119_999ms start + 2ms verify completion (past 120s) falls back to T1.
+    let resolveRevStat!: (v: HotFileStat | null) => void;
+    const revT = setup({
+      answer: () => sure,
+      statProbe: () =>
+        new Promise((r) => {
+          resolveRevStat = r;
+        }),
+    });
+    const revPath = revT.add("a.png", "download_complete");
+    const revDec = revT.engine.decide(
+      revT.input("发你图片", { cloudRankEnabled: false })
+    );
+    revT.pool.admit({ path: revPath, source: "screenshot" });
+    resolveRevStat({ inodeKey: "old-inode", mtimeMs: 1, size: 1 });
+    expect(await revDec).toEqual({ kind: "abstain", reason: "t1_off" });
+    expect(revT.pool.get(revPath)?.stat).toBeNull();
+
+    let resolveLateStat!: (v: HotFileStat | null) => void;
+    const lateT = setup({
+      answer: () => sure,
+      statProbe: () =>
+        new Promise((r) => {
+          resolveLateStat = r;
+        }),
+    });
+    lateT.add("shot.png", "screenshot", "Desktop");
+    await lateT.clock.advanceTo(lateT.clock.now() + 119_999);
+    const lateDec = lateT.engine.decide(
+      lateT.input("发你截图", { cloudRankEnabled: false })
+    );
+    await lateT.clock.advanceTo(lateT.clock.now() + 2);
+    resolveLateStat({ inodeKey: "1:1", mtimeMs: lateT.clock.now(), size: 10 });
+    expect(await lateDec).toEqual({ kind: "abstain", reason: "t1_off" });
   });
 });

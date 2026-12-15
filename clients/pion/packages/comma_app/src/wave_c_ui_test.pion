@@ -1,0 +1,120 @@
+// Wave C-UI: the New task window's refusal as a banner with its own 24 close (NewStationTaskDialog.tsx `error`,
+// #7587), and the narrow Task Feed's column tabs with one pill sliding between them (TaskFeedView.tsx
+// `TaskFeedNarrowTabs`, `SegmentedIndicator`, #7086). Made-up data.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "ui"
+import "view"
+
+fn wc_inside(inner : (Double, Double, Double, Double), outer : (Double, Double, Double, Double)) -> Bool {
+  inner.0 >= outer.0 - 0.5 && inner.1 >= outer.1 - 0.5 && inner.0 + inner.2 <= outer.0 + outer.2 + 0.5 && inner.1 + inner.3 <= outer.1 + outer.3 + 0.5
+}
+
+test "P-102 New task: a refusal shows as a banner with one 24 close; Close takes it away, the words kept; a new refusal shows it again" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::OpenNewTask)
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("Audit release checklist")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(200.0)
+  let key = match m.new_task.get() { Some(d) => d.key; None => "" }
+  m.act(comma_app_state::AppAction::NewTaskFailed(key, "Quota exceeded"))
+  t.run_for(300.0)
+  let alert = t.get(view::Role::Alert, label="Quota exceeded")
+  let close = t.query(view::Role::Button, label=msg("people_close"), within=alert)
+  debug_assert(close is Some(_), "the banner has its own close: \{t.semantics_dump()}")
+  let cr = match close { Some(c) => c.rect; None => (0.0, 0.0, 0.0, 0.0) }
+  debug_assert((cr.2 - 24.0).abs() < 0.01 && (cr.3 - 24.0).abs() < 0.01, "CloseButton md is 24 across: \{cr.2}x\{cr.3}")
+  debug_assert(wc_inside(cr, alert.rect), "the close sits inside the banner")
+  // (`pe-xs`: the close 4 in from the banner's end; `py-xs`: 4 down from its top, on the first line)
+  debug_assert((alert.rect.0 + alert.rect.2 - (cr.0 + cr.2) - 4.0).abs() < 0.5 && (cr.1 - alert.rect.1 - 4.0).abs() < 0.5, "pe-xs / py-xs: \{alert.rect.0},\{alert.rect.1},\{alert.rect.2} \{cr.0},\{cr.1}")
+  let mut ground_ok = false
+  for d in t.drawn() {
+    if (d.x - alert.rect.0).abs() < 0.5 && (d.w - alert.rect.2).abs() < 0.5 && d.ground == comma_ui::colors().utility_error_50 && (d.radius - comma_tokens::radius_lg).abs() < 0.01 {
+      ground_ok = true
+    }
+  }
+  debug_assert(ground_ok, "bg-utility-error-50 rounded-lg ground")
+  t.click(view::Role::Button, label=msg("people_close"), within=alert)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Alert, label="Quota exceeded") is None && !shows(t, "Quota exceeded"), "closed: \{joined(drawn_words(t))}")
+  let (stage_ok, words) = match m.new_task.get() { Some(d) => (d.stage == comma_app_state::NewTaskStage::NewTaskEditing, d.text); None => (false, "") }
+  debug_assert(stage_ok && words == "Audit release checklist", "back to editing, its words kept: \{words}")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_for(200.0)
+  let key2 = match m.new_task.get() { Some(d) => d.key; None => "" }
+  m.act(comma_app_state::AppAction::NewTaskFailed(key2, "Still over quota"))
+  t.run_for(300.0)
+  let again = t.get(view::Role::Alert, label="Still over quota")
+  debug_assert(t.query(view::Role::Button, label=msg("people_close"), within=again) is Some(_), "a new refusal shows the banner again")
+  t.dispose()
+}
+
+fn wc_feed_entry(id : String, state : comma_app_state::TaskState) -> comma_app_state::FeedEntry {
+  comma_app_state::FeedEntry::{
+    id: "e-" + id, conversation: id, group: "g-1", title: "Task " + id, state, origin: "", is_loop: false, loop_kind: "",
+    task_updated_ms: comma_app_state::fixture_now_ms, occurred_ms: comma_app_state::fixture_now_ms, review_version: 0L,
+    trigger_text: "", outcome_text: "Done it", outcome_message_id: "m-" + id, milestones: [], milestone_count: 0,
+    media: [], files: [], pull: None,
+  }
+}
+
+// (the pills drawn in the tab row's band: `bg-todo-kanban-bg-card-primary`, as tall as a tab)
+fn wc_pills(t : ui::Tester, row : (Double, Double, Double, Double), tab_h : Double) -> Array[view::Drawn] {
+  let out : Array[view::Drawn] = []
+  for d in t.drawn() {
+    if d.ground == comma_ui::colors().todo_kanban_bg_card_primary && d.alpha > 0.5 && (d.h - tab_h).abs() < 1.0 && d.y >= row.1 - 1.0 && d.y + d.h <= row.1 + row.3 + 1.0 {
+      out.push(d)
+    }
+  }
+  out
+}
+
+test "P-107 narrow Task Feed: one pill behind the chosen column tab slides to the next chosen, settles on it, and follows the tabs as they reflow" {
+  ui::set_motion_chosen(Some(false))
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Feed, None, None))
+  let t = page(m, w=700.0, h=800.0)
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, entries: [
+    wc_feed_entry("a", comma_app_state::TaskState::NeedsReview),
+    wc_feed_entry("b", comma_app_state::TaskState::InProgress),
+    wc_feed_entry("c", comma_app_state::TaskState::Done),
+  ], loaded: true }))))
+  t.run_for(400.0)
+  let row = t.get(view::Role::TabList, label=msg("task_feed_region")).rect
+  let review = feed_column_label(comma_app_state::TaskState::NeedsReview)
+  let done = feed_column_label(comma_app_state::TaskState::Done)
+  let a = t.get(view::Role::Button, label=review).rect
+  let b = t.get(view::Role::Button, label=done).rect
+  let first = wc_pills(t, row, a.3)
+  debug_assert(first.length() == 1 && (first[0].x - a.0).abs() < 0.5 && (first[0].w - a.2).abs() < 0.5, "one pill on the first column: \{first.length()}")
+  debug_assert(first[0].radius >= first[0].h / 2.0 - 0.5 && first[0].edge.0 > 0.0 && first[0].edge.1 == comma_ui::colors().border_secondary, "rounded-full, border-secondary: radius \{first[0].radius}, edge \{first[0].edge.0} \{first[0].edge.1} vs \{comma_ui::colors().border_secondary}")
+  t.click(view::Role::Button, label=done)
+  t.frame(ms=16.0)
+  t.frame(ms=48.0)
+  let mid = wc_pills(t, row, a.3)
+  debug_assert(mid.length() == 1 && mid[0].x > a.0 + 1.0 && mid[0].x < b.0 - 1.0, "one pill on its way between the tabs: \{mid.length()} \{if mid.length() > 0 { mid[0].x } else { -1.0 }} in (\{a.0}, \{b.0})")
+  t.run_for(400.0)
+  let end = wc_pills(t, row, a.3)
+  debug_assert(end.length() == 1 && (end[0].x - b.0).abs() < 0.5 && (end[0].w - b.2).abs() < 0.5, "settled on Done")
+  // (the tab before it widening as its count grows to 12: the pill moves with Done on the next frame)
+  let more : Array[comma_app_state::FeedEntry] = [wc_feed_entry("b", comma_app_state::TaskState::InProgress), wc_feed_entry("c", comma_app_state::TaskState::Done)]
+  for i in 0..<12 {
+    more.push(wc_feed_entry("r\{i}", comma_app_state::TaskState::NeedsReview))
+  }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskFeed(comma_app_state::TaskFeedData::{ ..comma_app_state::task_feed_none, entries: more, loaded: true }))))
+  // (the frame that lays the wider tab out, then the one the pill asks for: there, and nothing left to move)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let b2 = t.get(view::Role::Button, label=done).rect
+  let moved = wc_pills(t, row, a.3)
+  debug_assert(b2.0 > b.0 + 1.0, "Done moved right as the count grew: \{b.0} -> \{b2.0}")
+  debug_assert(moved.length() == 1 && (moved[0].x - b2.0).abs() < 0.5 && (moved[0].w - b2.2).abs() < 0.5, "the pill follows the tabs: \{moved.length()}")
+  t.dispose()
+  ui::set_motion_chosen(None)
+}

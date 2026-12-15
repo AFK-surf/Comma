@@ -498,7 +498,10 @@ fn station_quoted(e : json::Json) -> String {
 /// the station itself), the one it answers and its thread, and the quotes it shows. A message answers the one it
 /// quotes and joins its thread; an agent's post answers the last message its agent was handed (`answers`, else the
 /// last given here before it); any other starts its own thread. A quote shows its words unless they are the whole
-/// message it quotes (or the card it answers).
+/// message it quotes (or the card it answers). A person's message quoting one the chat does not hold yet, while pages
+/// before the first held are still to read, answers it under a name of its own (`<conv>:ts:<ts>`, never an entry's)
+/// and is in its thread, with what answers it in turn: the thread's root is then not held, which has the pages
+/// before read; once the quoted message is held the thread is its own.
 fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> Array[comma_protocol::SalixMessage] {
   let (viewer, me) = self.station_viewer()
   let list : Array[json::Json] = []
@@ -515,7 +518,7 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       by_ts.set(ts, e)
     }
   }
-  let roots : Map[Int64, Int64] = Map::new()
+  let roots : Map[Int64, String] = Map::new()
   let mut given = -1L
   let out : Array[comma_protocol::SalixMessage] = []
   for e in list {
@@ -535,18 +538,25 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
       _ => false
     }
     let mut answered = -1L
+    let mut unheld = ""
     let shown : Array[String] = []
     match e.get("quotes") {
       Some(json::Json::Array(qs)) => {
         for q in qs {
           let words = station_str(q, "text")
-          let target = match by_ts.get(station_str(q, "ts")) {
+          let quoted = station_str(q, "ts")
+          let target = match by_ts.get(quoted) {
             Some(t) =>
               match t.get("n") {
                 Some(json::Json::Int(tn)) => if tn < n { Some((tn, t)) } else { None }
                 _ => None
               }
-            None => None
+            None => {
+              if quoted != "" && unheld == "" {
+                unheld = quoted
+              }
+              None
+            }
           }
           let whole = match target {
             Some((_, t)) => t.get("card") is Some(_) || words == station_quoted(t)
@@ -573,13 +583,19 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
     } else {
       -1L
     }
-    let root = if reply_to < 0L {
-      n
-    } else {
-      match roots.get(reply_to) {
-        Some(r) => r
-        None => reply_to
-      }
+    // (the message quoted is on a page not read yet: only while there is one, and none held is answered)
+    let waits = if kind == "person" && answered < 0L && unheld != "" && o.first > 1L { Some(conv + ":ts:" + unheld) } else { None }
+    let root = match waits {
+      Some(w) => w
+      None =>
+        if reply_to < 0L {
+          conv + ":" + n.to_string()
+        } else {
+          match roots.get(reply_to) {
+            Some(r) => r
+            None => conv + ":" + reply_to.to_string()
+          }
+        }
     }
     roots.set(n, root)
     if kind == "person" || request {
@@ -610,8 +626,11 @@ fn Core::station_chat_messages(self : Core, conv : String, o : StationOpen) -> A
     let id = conv + ":" + n.to_string()
     out.push(comma_protocol::SalixMessage::{
       message_id: id,
-      reply_to_message_id: if reply_to < 0L { None } else { Some(conv + ":" + reply_to.to_string()) },
-      thread_root_message_id: Some(conv + ":" + root.to_string()),
+      reply_to_message_id: match waits {
+        Some(w) => Some(w)
+        None => if reply_to < 0L { None } else { Some(conv + ":" + reply_to.to_string()) }
+      },
+      thread_root_message_id: Some(root),
       kind: "message",
       actor_type: if kind == "person" { "user" } else if kind == "agent" { "agent" } else { "system" },
       agent_id: if kind == "agent" { Some(author) } else { None },

@@ -1,0 +1,244 @@
+// A workspace's workloads in Settings › Devices: the list shows what needs the person; a row opens its page (read
+// again), Retry and its failure, Rename and Delete in their dialogs with the owner's refusal said, New shell's screen,
+// another workspace or account letting go of what was open, shown and asked under it, and answers taken only by the
+// workload they are for and never over a newer one.
+
+import "comma_i18n"
+import "signals"
+import "view"
+
+fn cww(id : String, phase~ : String = "ready", retry~ : Bool = false, problem~ : String = "", deletion~ : Option[WorkloadDeletion] = None, name~ : String = "") -> Workload {
+  Workload::{ id, environment_id: "env-1", name, kind: "shell", revision: 1L, generation: 2L, desired_state: "ready", observed_state: if phase == "ready" { "ready" } else { "pending" }, phase, deletion, provider: "agent_vmm", device_id: "mac-1", can_rename: true, can_delete: true, can_retry: retry, uses: [], uses_truncated: false, owned: false, problem, has_actions: true, has_uses: true, has_owner: true, has_problem: true }
+}
+
+fn cw_page(rows : Array[Workload], answers~ : Array[(Int, Option[Workload], String, Int)] = []) -> WorkloadsShown {
+  { ..workloads_none(), workspace: "ws_b", read: true, can_manage: true, workspace_name: "Beta", environments: [("env-a1b2c3d4", true, ""), ("env-e5f6a7b8", true, "")], workloads: rows, answers }
+}
+
+fn cw_opened(asks : Array[WorkloadsAsk]) -> (comma_app_state::AppModel, ui::Tester) {
+  set_locale(comma_i18n::Locale::En)
+  set_compute_workloads_ask(Some(fn(a : WorkloadsAsk) { asks.push(a) }))
+  compute_workloads_feed(workloads_none())
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None }], "ws_b")))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  t.run_for(300.0)
+  (m, t)
+}
+
+fn cw_last_ticket(asks : Array[WorkloadsAsk]) -> Int {
+  match asks[asks.length() - 1] {
+    WorkloadsAsk::Create(t, _, _, _, _) | WorkloadsAsk::Detail(t, _, _) | WorkloadsAsk::Retry(t, _, _, _) | WorkloadsAsk::Rename(t, _, _, _) | WorkloadsAsk::Delete(t, _, _, _, _, _) => t
+    _ => -1
+  }
+}
+
+test "workloads: the list shows what needs the person; a row opens its page; Retry and its failure said on it" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  let mut opened_b = false
+  for a in asks { match a { WorkloadsAsk::Open("ws_b", "") => opened_b = true; _ => () } }
+  debug_assert(opened_b, "the page read as it shows")
+  let failed = cww("wl-00failed", phase="action_required", retry=true, problem="capacity_unavailable")
+  compute_workloads_feed(cw_page([cww("wl-ready01", name="Build box"), failed, cww("wl-0000gone", phase="deleting", deletion=Some(WorkloadDeletion::{ request_id: "r1", phase: "cloud_cleanup", generation: 2L, error: "" }))]))
+  t.run_for(300.0)
+  debug_assert(!shows(t, "Build box"), "a Shell that runs stays out")
+  debug_assert(shows(t, "Shell 00failed") && shows(t, "Shell 0000gone"), "the failed and the deleting ones")
+  debug_assert(shows(t, msg("compute_deleting")), "deleting said")
+  debug_assert(shows(t, msg("compute_workload_problem_capacity_unavailable")), "its problem under it")
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 00failed")]))
+  t.run_for(400.0)
+  debug_assert(match asks[asks.length() - 1] { WorkloadsAsk::Detail(_, "ws_b", "wl-00failed") => true; _ => false } && cw_mode() == "workload", "its page, read again")
+  debug_assert(shows(t, msg("compute_retry_workload")) && shows(t, msg("settings_devices")), "the banner's Retry and the way back")
+  t.click(view::Role::Button, label=msg("compute_retry_workload"))
+  t.run_for(200.0)
+  let ticket = cw_last_ticket(asks)
+  debug_assert(match asks[asks.length() - 1] { WorkloadsAsk::Retry(_, "ws_b", "wl-00failed", g) => g == 2L; _ => false }, "retry with its generation")
+  compute_workloads_feed(cw_page([failed], answers=[(ticket, None, "network", 0)]))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("compute_workload_mutation_failed")), "its failure said")
+  // (the page's way back, after the sidebar's Devices)
+  let backs = t.all(view::Role::Button, label=msg("settings_devices"))
+  t.act_on(backs[backs.length() - 1], view::Action::Activate)
+  t.run_for(400.0)
+  debug_assert(cw_mode() == "" && shows(t, msg("compute_workload_mutation_failed")), "back on the list, the failure on its row")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}
+
+test "workloads: Rename and Delete in their dialogs; the owner's refusal said, any other failure closes Delete" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  let w = cww("wl-00failed", phase="action_required")
+  compute_workloads_feed(cw_page([w]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 00failed")]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_rename"))
+  t.run_for(400.0)
+  cw_name.set("  Build box  ")
+  t.click(view::Role::Button, label=msg("compute_save_name"))
+  t.run_for(200.0)
+  debug_assert(match asks[asks.length() - 1] { WorkloadsAsk::Rename(_, "ws_b", "wl-00failed", "Build box") => true; _ => false }, "renamed, trimmed")
+  compute_workloads_feed(cw_page([w], answers=[(cw_last_ticket(asks), Some({ ..w, name: "Build box" }), "", 0)]))
+  t.run_for(400.0)
+  debug_assert(cw_dialog.get() == "" && shows(t, "Build box"), "closed, the new name shown")
+  t.click(view::Role::Button, label=msg("compute_delete_shell"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("compute_delete_shell_confirm")), "its confirmation")
+  t.click(view::Role::Button, label=msg("compute_delete_workload_action"))
+  t.run_for(200.0)
+  debug_assert(match asks[asks.length() - 1] { WorkloadsAsk::Delete(_, "ws_b", "wl-00failed", g, "", true) => g == 2L; _ => false }, "deleted with its generation, a new request")
+  compute_workloads_feed(cw_page([w], answers=[(cw_last_ticket(asks), None, "stale_generation", 409)]))
+  t.run_for(300.0)
+  debug_assert(cw_dialog.get() == "delete" && shows(t, msg("compute_delete_generation_changed")), "the refusal said; still open")
+  t.click(view::Role::Button, label=msg("compute_delete_workload_action"))
+  t.run_for(200.0)
+  compute_workloads_feed(cw_page([w], answers=[(cw_last_ticket(asks), None, "network", 0)]))
+  t.run_for(400.0)
+  debug_assert(cw_dialog.get() == "", "any other failure: closed (its result is checked on the page)")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}
+
+test "workloads: New shell names it, picks its environment and creates it; another workspace lets go of it all" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  compute_workloads_feed(cw_page([]))
+  t.run_for(300.0)
+  comma_ui::cause(fn() { cw_open_create() })
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("compute_new_shell")) && shows(t, msg("compute_host_environment")) && shows(t, "512"), "its screen: name, environment, policy")
+  debug_assert(cw_mode() == "create" && cw_name.text() == msg("compute_ui_new_name") && !cw_pending.get() && cw_scope.v == "ws_b", "ready to create: " + cw_mode() + "|" + cw_name.text() + "|" + cw_scope.v)
+  t.act(view::Role::Button, view::Action::Activate, label=msg("compute_confirm_create"))
+  t.run_for(200.0)
+  debug_assert(match asks[asks.length() - 1] { WorkloadsAsk::Create(_, "ws_b", "env-a1b2c3d4", n, "") => n == msg("compute_ui_new_name"); _ => false }, "created in the first environment that can, its name: " + cw_ask_said(asks[asks.length() - 1]))
+  let ticket = cw_last_ticket(asks)
+  // (another workspace: the screen closes, and the late answer asked under the one before is not taken)
+  compute_workloads_open("ws_c")
+  t.run_for(300.0)
+  compute_workloads_feed(cw_page([], answers=[(ticket, None, "capacity_unavailable", 409)]))
+  t.run_for(300.0)
+  debug_assert(cw_mode() == "" && cw_create_error.get() == "" && !cw_pending.get(), "nothing of ws_b's creation")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}
+
+fn cw_ask_said(a : WorkloadsAsk) -> String {
+  match a {
+    WorkloadsAsk::Create(_, ws, env, n, _) => "create " + ws + " " + env + " " + n
+    WorkloadsAsk::Open(ws, after) => "open " + ws + " " + after
+    WorkloadsAsk::Detail(_, ws, id) => "detail " + ws + " " + id
+    _ => "other"
+  }
+}
+
+test "workloads: late answers go only to their own workload, never over a newer one; a retry outdates detail reads before it" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  let a = cww("wl-0000aaaa", phase="action_required", retry=true)
+  let b = cww("wl-0000bbbb", phase="action_required")
+  compute_workloads_feed(cw_page([a, b]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 0000aaaa")]))
+  t.run_for(400.0)
+  let detail = cw_last_ticket(asks)
+  t.click(view::Role::Button, label=msg("compute_retry_workload"))
+  t.run_for(200.0)
+  let retry = cw_last_ticket(asks)
+  compute_workloads_feed(cw_page([a, b], answers=[(retry, Some({ ..a, phase: "allocating", revision: 3L }), "", 0)]))
+  t.run_for(200.0)
+  // (the detail read asked before the retry answers late: older, not taken)
+  compute_workloads_feed(cw_page([a, b], answers=[(retry, Some({ ..a, phase: "allocating", revision: 3L }), "", 0), (detail, Some({ ..a, revision: 2L }), "", 0)]))
+  t.run_for(200.0)
+  debug_assert(match cw_selected.get() { Some(s) => s.revision == 3L && s.phase == "allocating"; None => false } && !cw_pending.get(), "the retry's answer stands")
+  // (a rename of A answered while B is open: B stays, A's dialog was not B's)
+  t.click(view::Role::Button, label=msg("compute_rename"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_save_name"))
+  t.run_for(200.0)
+  let rename = cw_last_ticket(asks)
+  comma_ui::cause(fn() { cw_selected.set(Some(b)) })
+  compute_workloads_feed(cw_page([a, b], answers=[(rename, Some({ ..a, name: "Late", revision: 4L }), "", 0)]))
+  t.run_for(200.0)
+  debug_assert(match cw_selected.get() { Some(s) => s.id == "wl-0000bbbb"; None => false } && !cw_pending.get(), "B untouched, nothing held")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}
+
+test "workloads: another account in the same workspace keeps nothing of the one before and opens the page again" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  let w = cww("wl-00failed", phase="action_required")
+  compute_workloads_feed(cw_page([w]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 00failed")]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_rename"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("compute_save_name"))
+  t.run_for(200.0)
+  let ticket = cw_last_ticket(asks)
+  let opens = asks.length()
+  // (A signs out, B signs in: the bridge lets go of all of it)
+  compute_workloads_reset("")
+  t.run_for(400.0)
+  debug_assert(cw_shown.get() == workloads_none() && cw_selected.get().is_none() && cw_dialog.get() == "" && !cw_pending.get() && cw_mode() == "", "nothing of A")
+  let mut again = false
+  for i, a in asks { if i >= opens { match a { WorkloadsAsk::Open("ws_b", "") => again = true; _ => () } } }
+  debug_assert(again && cw_scope.v == "ws_b", "the page opened again for B")
+  // (A's page and answer arriving late: A's rows are another workspace's only while B's scope is not set; the answer
+  // finds no one waiting)
+  compute_workloads_feed({ ..cw_page([w], answers=[(ticket, Some({ ..w, name: "A's" }), "", 0)]), workspace: "ws_old" })
+  t.run_for(300.0)
+  debug_assert(cw_shown.get().workloads.length() == 0 && !shows(t, "A's"), "no row of another workspace")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}
+
+test "workloads: the lease closing lets go of all under way, past the answers' bound; a list row keeps what only the detail said" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  let a = cww("wl-0000aaaa", phase="action_required", retry=true)
+  compute_workloads_feed(cw_page([a]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 0000aaaa")]))
+  t.run_for(400.0)
+  // (the detail said its uses; the list's newer row of the same generation says none of them)
+  compute_workloads_feed(cw_page([a], answers=[(cw_last_ticket(asks), Some({ ..a, uses: [("meeting", "m1", "Review")] }), "", 0)]))
+  t.run_for(200.0)
+  compute_workloads_feed(cw_page([{ ..a, revision: 2L, uses: [], has_uses: false, has_owner: false }]))
+  t.run_for(200.0)
+  debug_assert(match cw_open_current(cw_shown.get()) { Some(w) => w.revision == 2L && w.uses.length() == 1; None => false }, "uses kept from the detail")
+  for _ in 0..<9 { cw_send("detail", fn(t : Int) { WorkloadsAsk::Detail(t, "ws_b", a.id) }) }
+  t.click(view::Role::Button, label=msg("compute_retry_workload"))
+  t.run_for(200.0)
+  debug_assert(cw_pending.get(), "retry under way")
+  // (the lease closed: the core's last 8 answers are details; the closing still lets the retry go)
+  let last : Array[(Int, Option[Workload], String, Int)] = []
+  for i in 0..<8 { last.push((cw_tickets.v - 8 + i, None, "cancelled", 0)) }
+  compute_workloads_feed({ ..cw_page([a], answers=last), cancelled: 1 })
+  t.run_for(200.0)
+  debug_assert(!cw_pending.get() && cw_waits.v.length() == 0, "nothing held")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}
+
+test "workloads: a deletion's receipt of the same version adds to the row; the row's withdrawn actions stand" {
+  let asks : Array[WorkloadsAsk] = []
+  let (_m, t) = cw_opened(asks)
+  let a = cww("wl-0000aaaa", phase="action_required", retry=true)
+  compute_workloads_feed(cw_page([a]))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Shell 0000aaaa")]))
+  t.run_for(400.0)
+  let receipt = Some(WorkloadDeletion::{ request_id: "r1", phase: "cloud_cleanup", generation: 2L, error: "" })
+  let row = { ..a, revision: 2L, phase: "deleting", deletion: receipt, can_rename: false, can_delete: false, can_retry: false }
+  let kept = { ..row, has_actions: false, has_uses: false, has_owner: false, has_problem: false, problem: "" }
+  compute_workloads_feed({ ..cw_page([row]), deletion: ("wl-0000aaaa", "r1", 2L, false, false, ""), deletion_workload: Some(kept) })
+  t.run_for(300.0)
+  debug_assert(match cw_open_current(cw_shown.get()) { Some(w) => w.revision == 2L && !w.can_rename && !w.can_delete && !w.can_retry; None => false }, "no Rename, Delete or Retry left")
+  debug_assert(!shows(t, msg("compute_rename")) && !shows(t, msg("compute_retry_workload")), "none shown")
+  t.dispose()
+  set_compute_workloads_ask(None)
+}

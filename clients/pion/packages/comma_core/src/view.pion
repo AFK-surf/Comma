@@ -134,6 +134,9 @@ pub struct ChatView {
   pub rows : Array[ChatRow]
   pub composer : String
   pub has_older : Bool
+  // Where the next page of older messages is read from (`Core::older_cursor`): the same after a read, that read
+  // reached no further back.
+  pub older_cursor : String
   pub loading : Bool
   pub loading_older : Bool
   pub live : Bool
@@ -196,6 +199,7 @@ pub fn Core::chat_view(self : Core, conv : String) -> Option[ChatView] {
         rows,
         composer: c.composer,
         has_older: c.has_older,
+        older_cursor: self.older_cursor(c),
         loading: c.loading,
         loading_older: c.loading_older,
         live: c.stream_id.is_some(),

@@ -7,6 +7,7 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_core"
+import "comma_host"
 import "hostapi"
 import "signals"
 import "ui"
@@ -112,10 +113,30 @@ pub fn tray_popup_frame(
 }
 
 ///|
-/// JSON spec passed to `ui::window_open_here` for the borderless clear non-activating tray panel.
+/// JSON spec passed to `ui::window_open_here` for the borderless clear non-activating tray panel. A click outside it
+/// (another app, the desktop, the menu bar elsewhere) is said as its `window_blur` (`"dismissOnOutsideClick"`), which
+/// hides it (`TrayMenuHost::on_blur`); a click in it or on the tray icon is not outside.
 pub fn tray_menu_spec(x : Double, y : Double, w : Double, h : Double) -> String {
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + TRAY_MENU_WHAT + "\",\"role\":\"tray_menu\",\"title\":\"Comma\",\"panel\":true,\"visible\":false,\"clear\":true,\"noActivate\":true,\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  "{\"what\":\"" + TRAY_MENU_WHAT + "\",\"role\":\"tray_menu\",\"title\":\"Comma\",\"panel\":true,\"visible\":false,\"ignoresMouseEvents\":true,\"clear\":true,\"noActivate\":true,\"dismissOnOutsideClick\":true,\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+
+///|
+/// Whether a window showing `shows` (`ui::window_shows`) is the tray's panel: a window id the system gave back is given
+/// to the next window opened, Quick Chat's clear full-screen one among them.
+pub fn tray_menu_shown_as(shows : Option[String]) -> Bool {
+  match shows {
+    Some(spec) => comma_host::spec_what(spec) == TRAY_MENU_WHAT
+    None => false
+  }
+}
+
+///|
+/// What of the panel `(w, h)` takes the clicks: the card inside the clear shadow margin `pad` round it.
+pub fn tray_menu_hit_rect(w : Double, h : Double, pad~ : Double = comma_app::TRAY_SHADOW_PAD) -> (Double, Double, Double, Double) {
+  let cw = w - pad * 2.0
+  let ch = h - pad * 2.0
+  (pad, pad, if cw > 0.0 { cw } else { 0.0 }, if ch > 0.0 { ch } else { 0.0 })
 }
 
 ///|
@@ -126,7 +147,12 @@ pub struct TrayPanelPorts {
   pub set_visible : (Int, Bool) -> Unit
   pub focus_no_activate : (Int) -> Unit
   pub close : (Int) -> Unit
+  // whether window `wid` is open and is the tray's panel (never another window given its id since)
   pub is_open : (Int) -> Bool
+  // what of the window takes the clicks: the card, never the clear shadow round it
+  pub set_hit_rects : (Int, Array[(Double, Double, Double, Double)]) -> Unit
+  // every click let through (`true`: hidden, never taking a click where it was), or taken again (shown)
+  pub ignores_mouse : (Int, Bool) -> Unit
 }
 
 ///|
@@ -137,8 +163,10 @@ pub fn tray_panel_ports() -> TrayPanelPorts {
     set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
     set_visible: fn(wid : Int, vis : Bool) { hostapi::window_set_visible(wid, vis) },
     focus_no_activate: fn(wid : Int) { ui::window_focus_no_activate(wid) },
-    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
-    is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
+    close: fn(wid : Int) { comma_host::close_aux_window(wid) },
+    is_open: fn(wid : Int) { tray_menu_shown_as(ui::window_shows(wid)) },
+    set_hit_rects: fn(wid : Int, rects : Array[(Double, Double, Double, Double)]) { ui::window_set_hit_rects(wid, rects) },
+    ignores_mouse: fn(wid : Int, on : Bool) { comma_host::aux_window_mouse(wid, on) },
   }
 }
 
@@ -420,12 +448,37 @@ pub fn TrayMenuHost::new(ports~ : TrayPanelPorts = tray_panel_ports()) -> TrayMe
 ///|
 /// Hides the floating panel (keeping the GPU slot warm for instant subsequent opens).
 pub fn TrayMenuHost::hide(self : TrayMenuHost, now_ms : Int64) -> Unit {
+  self.forget_gone()
   if self.open {
     if self.wid > 0 {
+      (self.ports.ignores_mouse)(self.wid, true)
       (self.ports.set_visible)(self.wid, false)
     }
     self.open = false
     self.closed_at_ms = now_ms
+    if signals::untracked(fn() { self.open_sig.get() }) {
+      self.open_sig.set(false)
+    }
+  }
+}
+
+// (its window gone behind its back, its id maybe another window's now: forgotten, never touched again)
+fn TrayMenuHost::forget_gone(self : TrayMenuHost) -> Unit {
+  if self.wid > 0 && !(self.ports.is_open)(self.wid) {
+    self.wid = 0
+  }
+}
+
+///|
+/// The system closed window `wid`: if it is the panel's, it is forgotten at once (closed, and its id free for the
+/// next window opened), opened anew the next time.
+pub fn TrayMenuHost::host_closed(self : TrayMenuHost, wid : Int) -> Unit {
+  if wid <= 0 || wid != self.wid {
+    return
+  }
+  self.wid = 0
+  if self.open {
+    self.open = false
     if signals::untracked(fn() { self.open_sig.get() }) {
       self.open_sig.set(false)
     }
@@ -509,7 +562,10 @@ pub fn TrayMenuHost::on_activate(
   if !just_opened && frame != self.last_frame {
     (self.ports.set_frame)(self.wid, x, y, w, h)
   }
+  // (the card takes the clicks, never the clear shadow round it; set before it shows and takes any)
+  (self.ports.set_hit_rects)(self.wid, [tray_menu_hit_rect(w, h)])
   (self.ports.set_visible)(self.wid, true)
+  (self.ports.ignores_mouse)(self.wid, false)
   (self.ports.focus_no_activate)(self.wid)
   self.open = true
   self.last_anchor = Some(ev)
@@ -557,6 +613,6 @@ pub fn TrayMenuHost::close_panel(self : TrayMenuHost, now_ms : Int64) -> Unit {
   self.hide(now_ms)
   if self.wid > 0 {
     (self.ports.close)(self.wid)
-    self.wid = 0
   }
+  self.wid = 0
 }

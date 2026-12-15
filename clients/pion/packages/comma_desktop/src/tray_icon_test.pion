@@ -1,0 +1,62 @@
+// The Mac's tray icon: Comma's own template picture (the Electron app's CommaTemplate@2x.png, byte for byte), with no
+// title beside it; none of it off the Mac or with the tray icon off.
+
+import "base64"
+import "crypto"
+
+// (the JSON string value of `key` in `json`, from its first `"key":"`; "" where there is none)
+fn tray_icon_field(json : String, key : String) -> String {
+  let head = "\"" + key + "\":\""
+  let at = json.index_of(head)
+  if at < 0 {
+    return ""
+  }
+  let from = at + head.length()
+  let rest = json.slice(from, json.length())
+  let end = rest.index_of("\"")
+  if end < 0 {
+    return ""
+  }
+  rest.slice(0, end)
+}
+
+test "the Mac's tray: CommaTemplate@2x.png as a template icon, no title beside it, the product's title kept as its name" {
+  let json = menus_json(true, true, product="Comma Staging")
+  let b64 = tray_icon_field(json, "icon_png")
+  debug_assert(b64 == TRAY_ICON_PNG_B64, "the icon given: " + b64)
+  let png = base64::decode(b64).unwrap_or(Bytes::new(0))
+  debug_assert(png.length() == 880, "the icon's bytes: " + png.length().to_string())
+  // (clients/apps/electron/build/icons/tray/CommaTemplate@2x.png's sha256)
+  debug_assert(bytes_to_hex(crypto::sha256(png)) == "777a33f6f52df5c6371136bac6f70a0a38ad222980af4b40fd2b1d5b9f7770d3", "the icon is not CommaTemplate@2x.png")
+  // (a PNG, 36×36: 18 points at 2×)
+  debug_assert(png[1].to_int() == 0x50 && png[2].to_int() == 0x4E && png[3].to_int() == 0x47, "a PNG")
+  debug_assert(png[19].to_int() == 36 && png[23].to_int() == 36, "36×36")
+  debug_assert(json.contains("\"template\":true") && json.contains("\"show_title\":false"), "a template, no title: " + json)
+  debug_assert(json.contains("{\"title\":\"Comma Staging\",\"role\":\"tray\""), "the tray's title the product's: " + json)
+}
+
+test "the tray's icon fields only on the Mac with its tray icon on" {
+  for json in [menus_json(true, false), menus_json(false, true), menus_json(false, true, windows=true), menus_json(false, false, windows=true)] {
+    debug_assert(!json.contains("icon_png") && !json.contains("\"template\"") && !json.contains("show_title"), "no Mac icon fields: " + json)
+  }
+  // (Windows and Linux keep their tray's title as it was)
+  debug_assert(menus_json(false, true, windows=true, product="Comma Staging").contains("{\"title\":\"Comma\",\"role\":\"tray\""), "Windows' title")
+}
+
+test "quitting keeps the Mac's tray icon as it was shown, never the title in its place; nothing more elsewhere or with the icon off" {
+  let mac = quitting_menus_json(true, mac=true, product="Comma Staging")
+  debug_assert(tray_icon_field(mac, "icon_png") == TRAY_ICON_PNG_B64, "the icon kept while quitting: " + mac)
+  debug_assert(mac.contains("\"template\":true") && mac.contains("\"show_title\":false") && mac.contains("{\"title\":\"Comma Staging\",\"role\":\"tray\""), "a template, no title: " + mac)
+  debug_assert(mac.contains("\"action\":\"quitting\"") && mac.contains("\"left\":\"event\""), "the one quitting row: " + mac)
+  // (the same head as the tray shown before it)
+  let shown = menus_json(true, true, product="Comma Staging")
+  let icon = "\"macos\":true,\"icon_png\":\"" + TRAY_ICON_PNG_B64 + "\",\"template\":true,\"show_title\":false,\"tooltip\":"
+  for json in [shown, mac] {
+    debug_assert(json.contains("{\"title\":\"Comma Staging\",\"role\":\"tray\",\"left\":\"event\",") && json.contains(icon), "one head for both: " + json)
+  }
+  debug_assert(quitting_menus_json(false, mac=true, product="Comma Staging") == "[]", "the Mac's icon off: none")
+  for json in [quitting_menus_json(true, windows=true, product="Comma Staging"), quitting_menus_json(true, product="Comma Staging")] {
+    debug_assert(!json.contains("icon_png") && !json.contains("\"template\"") && !json.contains("show_title") && json.contains("[{\"title\":\"Comma\",\"role\":\"tray\",\"left\":\"event\",\"macos\":true,\"tooltip\":"), "Windows and Linux as they were: " + json)
+  }
+  debug_assert(quitting_menus_json(false, windows=true) == "[{\"title\":\"Comma\",\"role\":\"tray\",\"visible\":false,\"close_without_tray\":\"quit\"}]", "Windows' hidden policy kept")
+}

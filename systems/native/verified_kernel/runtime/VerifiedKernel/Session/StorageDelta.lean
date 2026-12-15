@@ -12,7 +12,7 @@ def contextFields : List String :=
   ["summary_sequence", "compacted_through", "summary", "provider_compaction", "compaction_failure",
    "system_prompt", "miniskills", "compact_results", "platform", "billing_context", "task_origin",
    "source_agent_id", "source_session_id", "source_schedule_id", "compacted_provider_states", "handover",
-   "handover_cold_cache"]
+   "handover_cold_cache", "clear_floor", "clear_seq"]
 
 def controlFields : List String :=
   ["status", "activity_status", "activity_status_updated_at", "activity_revision", "last_ack_message_id",

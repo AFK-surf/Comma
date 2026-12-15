@@ -366,6 +366,19 @@ function subscribe(listener: () => void) {
   };
 }
 
+/**
+ * Calls `listener` whenever the address may have changed: SPA navigation,
+ * back and forward, and a new fragment (a link to the same page).
+ */
+export function subscribeLocation(listener: () => void) {
+  const unsubscribe = subscribe(listener);
+  window.addEventListener("hashchange", listener);
+  return () => {
+    unsubscribe();
+    window.removeEventListener("hashchange", listener);
+  };
+}
+
 export function usePathname() {
   return useSyncExternalStore(subscribe, () => window.location.pathname);
 }

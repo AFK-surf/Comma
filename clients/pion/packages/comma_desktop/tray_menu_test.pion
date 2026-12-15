@@ -66,6 +66,8 @@ test "TrayMenuHost: open, blur debounce toggle, 60s open-refresh throttle, queue
     focus_no_activate: fn(_wid : Int) { focus_n[0] = focus_n[0] + 1 },
     close: fn(_wid : Int) { () },
     is_open: fn(wid : Int) -> Bool { wid == 7 },
+    set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
   }
   let host = TrayMenuHost::new(ports~)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
@@ -420,6 +422,8 @@ test "tray R7 probe 1 (P1 #1): monotonic clock reopens after blur while core.now
     focus_no_activate: fn(_wid : Int) { () },
     close: fn(_wid : Int) { () },
     is_open: fn(wid : Int) -> Bool { wid == 11 },
+    set_hit_rects: fn(_wid : Int, _rects : Array[(Double, Double, Double, Double)]) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
   }
   let host = TrayMenuHost::new(ports~)
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Linux)

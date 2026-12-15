@@ -14,9 +14,16 @@ public enum HostCommand: Decodable, Equatable, Sendable {
     case dictationTicket(requestId: String, ticket: DictationTicket?)
     /// The menu-bar item or Quick Chat's global shortcut: listen, as a double tap does.
     case listen
+    /// The menu-bar item or global shortcut of Quick CUA: listen for something to do on this Mac. `epoch` names this
+    /// listening: Main takes only requests of its latest one, and only in the workspace it began in.
+    case listenCua(epoch: Int)
+    /// Quick CUA was turned off: its overlay goes.
+    case cuaClose
+    /// What the Router does for this Mac's requests, each time it changes, for the listening `epoch`.
+    case cuaStatus(QuickCuaStatus, epoch: Int)
 
     private enum CodingKeys: String, CodingKey {
-        case type, strings, tap, requestId, ok, message, clipId, text, url, ticket
+        case type, strings, tap, requestId, ok, message, clipId, text, url, ticket, steps, running, taskTitle, epoch
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,6 +43,16 @@ public enum HostCommand: Decodable, Equatable, Sendable {
             )
         case "listen":
             self = .listen
+        case "listenCua":
+            self = .listenCua(epoch: try container.decode(Int.self, forKey: .epoch))
+        case "cuaClose":
+            self = .cuaClose
+        case "cuaStatus":
+            self = .cuaStatus(QuickCuaStatus(
+                steps: try container.decode([QuickCuaStep].self, forKey: .steps),
+                running: try container.decode(Int.self, forKey: .running),
+                taskTitle: try container.decodeIfPresent(String.self, forKey: .taskTitle)
+            ), epoch: try container.decode(Int.self, forKey: .epoch))
         case "transcript":
             self = .transcript(
                 clipId: try container.decode(String.self, forKey: .clipId),
@@ -54,6 +71,55 @@ public enum HostCommand: Decodable, Equatable, Sendable {
             )
         }
     }
+}
+
+/// One step of a Quick CUA run, as its bubble shows it.
+public struct QuickCuaStep: Decodable, Equatable, Sendable {
+    public enum State: String, Decodable, Sendable {
+        /// The Router works on it now.
+        case working
+        /// An earlier step of the run.
+        case past
+        case done
+        case failed
+        case stopped
+    }
+
+    public var text: String
+    public var state: State
+    /// The Task it belongs to, which a click on it opens.
+    public var taskId: String?
+
+    public init(text: String, state: State, taskId: String? = nil) {
+        self.text = text
+        self.state = state
+        self.taskId = taskId
+    }
+
+    /// The run ends on it.
+    public var isLast: Bool { state == .done || state == .failed || state == .stopped }
+}
+
+/// Main's account of a Quick CUA run: its steps, oldest first (the newest
+/// few), how many requests are still being done, and the title of the Task the
+/// newest of them runs as, once the Router named one.
+public struct QuickCuaStatus: Equatable, Sendable {
+    public var steps: [QuickCuaStep]
+    public var running: Int
+    /// One line, or nil: absent, empty or only white space.
+    public var taskTitle: String?
+
+    public init(steps: [QuickCuaStep], running: Int, taskTitle: String? = nil) {
+        self.steps = steps
+        self.running = running
+        let line = taskTitle?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        self.taskTitle = line?.isEmpty == false ? line : nil
+    }
+
+    public static let none = QuickCuaStatus(steps: [], running: 0)
+
+    /// Everything asked is over: the last step shows for a moment, then Quick CUA goes.
+    public var finished: Bool { running == 0 && steps.last?.isLast == true }
 }
 
 /// A modifier whose double tap opens Quick Chat, as Main names it.
@@ -86,10 +152,13 @@ public struct QuickChatStrings: Codable, Equatable, Sendable {
     public var sendFailed: String
     /// Over the words while they are edited: a tap of the modifier (or the shortcut) listens again.
     public var resume: String
+    /// Quick CUA's own words; English until Main sends them.
+    public var cua: QuickCuaStrings?
 
     public init(
         listening: String, close: String, send: String, preparing: String,
-        microphoneDenied: String, speechUnavailable: String, sendFailed: String, resume: String
+        microphoneDenied: String, speechUnavailable: String, sendFailed: String, resume: String,
+        cua: QuickCuaStrings? = nil
     ) {
         self.listening = listening
         self.close = close
@@ -99,6 +168,7 @@ public struct QuickChatStrings: Codable, Equatable, Sendable {
         self.speechUnavailable = speechUnavailable
         self.sendFailed = sendFailed
         self.resume = resume
+        self.cua = cua
     }
 
     /// Until Main's `configure` arrives.
@@ -111,6 +181,35 @@ public struct QuickChatStrings: Codable, Equatable, Sendable {
         speechUnavailable: "Speech recognition is unavailable.",
         sendFailed: "Couldn’t send. Try again from the Notch.",
         resume: "Press ⌘ to continue"
+    )
+}
+
+public struct QuickCuaStrings: Codable, Equatable, Sendable {
+    /// The overlay's name, for VoiceOver: what is said is done on this Mac.
+    public var label: String
+    /// The capsule's label while it listens; the words themselves never show.
+    public var listening: String
+    /// While the Router has said no step yet.
+    public var working: String
+    /// The stop button's label for VoiceOver, and the line once it is pressed.
+    public var stop: String
+    /// The last step of a run that was stopped.
+    public var stopped: String
+
+    public init(label: String, listening: String, working: String, stop: String, stopped: String) {
+        self.label = label
+        self.listening = listening
+        self.working = working
+        self.stop = stop
+        self.stopped = stopped
+    }
+
+    public static let english = QuickCuaStrings(
+        label: "Quick Control Computer",
+        listening: "Listening…",
+        working: "Working…",
+        stop: "Stop",
+        stopped: "Stopped"
     )
 }
 
@@ -130,9 +229,18 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case transcribe(clipId: String, audio: Data, waitForSlot: Bool = false)
     /// A ticket for live dictation, answered by the command of the same name.
     case dictationTicket(requestId: String)
+    /// What was said up to a pause in Quick CUA, for the listening `epoch` it was said in: Main hands the words to
+    /// the Router at once and answers `result`. `activeApp` names the frontmost non-Comma app, when known.
+    case cuaSubmit(requestId: String, text: String, epoch: Int, activeApp: String? = nil)
+    /// Quick CUA's stop button or Esc in listening `epoch`: what the Router is doing for that listening's workspace stops.
+    case cuaStop(epoch: Int)
+    /// A step's bubble was clicked: Main shows its Task.
+    case cuaOpenTask(taskId: String)
+    /// Quick CUA's listening `epoch` closed: Main may hang up the call it made for it.
+    case cuaDismiss(epoch: Int)
 
     private enum CodingKeys: String, CodingKey {
-        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot
+        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -160,6 +268,21 @@ public enum HostEvent: Encodable, Equatable, Sendable {
         case let .dictationTicket(requestId):
             try container.encode("dictationTicket", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
+        case let .cuaSubmit(requestId, text, epoch, activeApp):
+            try container.encode("cuaSubmit", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(text, forKey: .text)
+            try container.encode(epoch, forKey: .epoch)
+            if let activeApp, !activeApp.isEmpty { try container.encode(activeApp, forKey: .activeApp) }
+        case let .cuaStop(epoch):
+            try container.encode("cuaStop", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+        case let .cuaOpenTask(taskId):
+            try container.encode("cuaOpenTask", forKey: .type)
+            try container.encode(taskId, forKey: .taskId)
+        case let .cuaDismiss(epoch):
+            try container.encode("cuaDismiss", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
         }
     }
 }

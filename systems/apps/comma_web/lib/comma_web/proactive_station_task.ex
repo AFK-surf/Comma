@@ -262,7 +262,9 @@ defmodule CommaWeb.ProactiveStationTask do
         schedule_read_retry(ctx.group_id, owner, retry_attempt)
       end
 
-      if more_ordinary? do
+      ordinary_progressed? = Enum.any?(ordinary_results, &match?({:ok, %{}}, &1))
+
+      if more_ordinary? and ordinary_progressed? do
         _ = enqueue_change_check(ctx.group_id, owner)
       end
 
@@ -622,11 +624,9 @@ defmodule CommaWeb.ProactiveStationTask do
 
   defp track_of(_other), do: :unseen
 
-  # Admits urgent interactive system cards individually against the dedicated
-  # `agent_code` pool (40/day), and ordinary stops individually against the
-  # `agent` safety circuit-breaker (`agent_sent_at`, 120/day), capped per pass
-  # with continuation when more remain.
-  defp presents(conversation, owner, concerning, now) do
+  # Admits urgent interactive system cards immediately, and bounds ordinary
+  # stops per reconcile pass with continuation when more remain.
+  defp presents(_conversation, _owner, concerning, _now) do
     pending =
       concerning
       |> Enum.filter(fn {_ref, item} -> item.pending end)
@@ -637,25 +637,9 @@ defmodule CommaWeb.ProactiveStationTask do
     {code_items, ordinary_items} =
       Enum.split_with(pending, fn {_ref, item} -> item.pool == :code end)
 
-    admitted_code =
-      case MailInteraction.agent_code_budget(conversation, owner, :handoff, now) do
-        {:open, remaining} -> Enum.take(code_items, remaining)
-        {:closed, _next_at} -> []
-      end
+    {admitted_ordinary, overflow} = Enum.split(ordinary_items, @max_ordinary_per_reconcile)
 
-    {admitted_ordinary, more_ordinary?} =
-      case MailInteraction.agent_budget(conversation, owner, :handoff, now) do
-        {:open, remaining} when remaining > 0 ->
-          take_n = min(remaining, @max_ordinary_per_reconcile)
-          admitted = Enum.take(ordinary_items, take_n)
-          more? = length(ordinary_items) > take_n and remaining > take_n
-          {admitted, more?}
-
-        _ ->
-          {[], false}
-      end
-
-    {admitted_code, admitted_ordinary, more_ordinary?}
+    {code_items, admitted_ordinary, overflow != []}
   end
 
   defp deliver_stop(ctx, home, owner, ref, item, current, opts) do

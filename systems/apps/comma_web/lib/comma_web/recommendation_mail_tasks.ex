@@ -9,6 +9,9 @@ defmodule CommaWeb.RecommendationMailTasks do
   alias SalixIM.Conversations
   alias SalixStore.ConversationSearch
 
+  @max_mail_threads 40
+  @reserved_reply_threads 5
+
   # A member's consented mail source has at most 40 records. Canonical reads are capped
   # across this generation, not per card or render. No polling is introduced.
   def prepare(collection, workspace) do
@@ -51,8 +54,24 @@ defmodule CommaWeb.RecommendationMailTasks do
         do: original["value"],
         else: original
 
-    messages = Enum.take(data["messages"] || [], 40)
     account = fact["sourceId"]
+
+    reply_urls =
+      fact["items"]
+      |> List.wrap()
+      |> Enum.filter(&(&1["relationship"] == "replied_in_your_thread"))
+      |> MapSet.new(& &1["url"])
+
+    unhandled =
+      (data["messages"] || [])
+      |> Enum.reject(fn message ->
+        value = stopped[SalixIM.MailInteraction.key(account, message["threadId"])]
+
+        is_map(value) and value["state"] == "handled" and
+          value["message_id"] == message["messageId"]
+      end)
+
+    messages = select_mail_window(unhandled, reply_urls)
     threads = messages |> Enum.map(& &1["threadId"]) |> Enum.filter(&is_binary/1) |> Enum.uniq()
     group = workspace["default_group_id"]
 
@@ -140,6 +159,23 @@ defmodule CommaWeb.RecommendationMailTasks do
   end
 
   defp closed?(task), do: task["status"] in ~w(completed cancelled archived ready_for_review)
+
+  defp select_mail_window(messages, _reply_urls) when length(messages) <= @max_mail_threads,
+    do: messages
+
+  defp select_mail_window(messages, reply_urls) do
+    indexed = Enum.with_index(messages)
+
+    {replies, others} =
+      Enum.split_with(indexed, fn {msg, _idx} -> MapSet.member?(reply_urls, msg["webUrl"]) end)
+
+    reserved = Enum.take(replies, @reserved_reply_threads)
+    kept_others = Enum.take(others, @max_mail_threads - length(reserved))
+    remaining = @max_mail_threads - length(reserved) - length(kept_others)
+    extra_replies = replies |> Enum.drop(length(reserved)) |> Enum.take(max(remaining, 0))
+    kept_indices = MapSet.new(reserved ++ kept_others ++ extra_replies, &elem(&1, 1))
+    for {msg, idx} <- indexed, MapSet.member?(kept_indices, idx), do: msg
+  end
 
   def project(snapshot, facts) do
     links =

@@ -426,11 +426,9 @@ pub fn AppModel::quick_chat_workspace(self : AppModel) -> String {
     }
     false
   }
-  // (Windows, whose Quick Chat shows no target, as its native host: the workspace shown as it is sent, as the desktop
-  // app's Main took it at Return (quick-chat.ts); a failed send tried again goes where it went, as the same request.
-  // Elsewhere the target the card shows, the one it opened with while it is still listed)
-  let at_send = self.platform == Platform::Windows &&
-    !(st.kept_draft_is_failed_retry && st.kept_draft_retry_request_id != "")
+  // (Quick Chat shows no target, as the native host: the workspace the app works in as it is sent, as the desktop
+  // app's Main took it at Return (quick-chat.ts); a failed send tried again goes where it went, as the same request)
+  let at_send = !(st.kept_draft_is_failed_retry && st.kept_draft_retry_request_id != "")
   if !at_send && st.workspace_id != "" && listed(st.workspace_id) {
     return st.workspace_id
   }
@@ -795,9 +793,13 @@ fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect
             push_fail_prep(fx, cur.pending_prep)
           }
           let over = quick_chat_text_bytes(next_text) > QUICK_CHAT_TEXT_MAX_BYTES
+          // (what the words as they stood could not be sent for goes as they are changed: too long, a send or its
+          // preparation that failed. A workspace that is gone stays said: no change of words brings it back)
           let err = if over {
             "quick_chat_task_too_long"
-          } else if cur.error_banner == "quick_chat_task_too_long" {
+          } else if cur.error_banner == "quick_chat_task_workspace_lost" {
+            cur.error_banner
+          } else if cur.error_banner == "quick_chat_task_too_long" || next_text != cur.text {
             ""
           } else {
             cur.error_banner

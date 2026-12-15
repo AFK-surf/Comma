@@ -59,6 +59,9 @@ defmodule SalixAgent.EnvDispatch do
   @callback list_envs(agent_id :: String.t()) :: {:ok, [env_entry()]} | {:error, term()}
   @callback get_device(agent_id :: String.t(), device_id :: String.t()) ::
               {:ok, map()} | {:error, term()}
+  @callback device_owner(agent_id :: String.t(), device_id :: String.t()) ::
+              {:ok, String.t() | nil} | {:error, term()}
+  @optional_callbacks device_owner: 2
 
   @callback exec(
               agent_id :: String.t(),
@@ -141,6 +144,17 @@ defmodule SalixAgent.EnvDispatch do
 
   @spec get_device(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
   def get_device(agent_id, device_id), do: impl().get_device(agent_id, device_id)
+
+  @spec device_owner(String.t(), String.t()) ::
+          {:ok, String.t() | nil} | :unsupported | {:error, term()}
+  def device_owner(agent_id, device_id) do
+    module = impl()
+    Code.ensure_loaded(module)
+
+    if function_exported?(module, :device_owner, 2),
+      do: module.device_owner(agent_id, device_id),
+      else: :unsupported
+  end
 
   @spec exec(String.t(), target(), String.t(), map()) :: {:ok, map()} | {:error, term()}
   def exec(agent_id, target, cmd, opts \\ %{}),

@@ -1,0 +1,158 @@
+// Regression tests for Track 5 PR-S2:
+// - QuickCua::summon() in a team workspace never hangs up an active personal voice call.
+// - Cold-start local_device_id refresh updates pending session.start and session.resume frames on macOS.
+// - Non-macOS (Windows / Linux) platforms never report local_device_id on session.start or session.resume.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+test "quick cua: summon in team workspace refuses without hanging up connected personal voice call" {
+  let r = cua_rig(team=true)
+  r.host.cmd(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1")))
+  let _ = r.answer()
+  let voice_gen = r.host.core.voice_call().call_gen
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-t"))
+  r.q.tick()
+  debug_assert(r.phase() == comma_core::VoiceCallPhase::Connected && r.host.core.current_workspace() == Some("ws-t"), "precondition")
+  debug_assert(!r.q.summon(), "team workspace summon must return false")
+  let after = r.host.core.voice_call()
+  debug_assert(after.call_gen == voice_gen && after.phase == comma_core::VoiceCallPhase::Connected && !after.text_only, "personal call stays connected")
+  debug_assert(r.host.voice_closes.length() == 0, "no Close or EndMatching emitted")
+  debug_assert(!r.q.open && !r.q.listening && r.windows.length() == 0, "overlay did not open or grab mic")
+}
+
+test "voice call: cold-start local_device_id resolved after dial is sent on session.start and session.resume on macOS" {
+  let r = cua_rig()
+  r.b.set_local_device_resolving(true)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  r.b.set_local_device_in("ws-1", "dev-1", true)
+  debug_assert(r.b.quick_cua_device("ws-1") == Some("dev-1"), "verified before mint response")
+  let cid = r.answer()
+  r.host.voice_close(cid, 1006, "")
+  r.later(500L)
+  debug_assert(r.host.voice_opens.length() == 2, "start + resume attempted")
+  debug_assert(r.host.voice_opens[0].3.contains("\"local_device_id\":\"dev-1\""), "session.start includes refreshed local_device_id: " + r.host.voice_opens[0].3)
+  debug_assert(r.host.voice_opens[1].3.contains("session.resume") && r.host.voice_opens[1].3.contains("\"local_device_id\":\"dev-1\""), "session.resume includes refreshed local_device_id: " + r.host.voice_opens[1].3)
+}
+
+test "voice call: local_device_id resolved after connect is included on subsequent session.resume on macOS" {
+  let r = cua_rig()
+  r.b.set_local_device_resolving(true)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  let cid = r.answer()
+  debug_assert(!r.host.voice_opens[0].3.contains("local_device_id"), "not yet known at initial session.start")
+  r.b.set_local_device_in("ws-1", "dev-late", true)
+  r.host.voice_close(cid, 1006, "")
+  r.later(500L)
+  debug_assert(r.host.voice_opens.length() == 2, "resume attempted")
+  debug_assert(r.host.voice_opens[1].3.contains("session.resume") && r.host.voice_opens[1].3.contains("\"local_device_id\":\"dev-late\""), "session.resume carries late local_device_id")
+}
+
+test "voice call: Windows and Linux never report local_device_id on session.start or session.resume" {
+  for plat in [comma_app_state::Platform::Windows, comma_app_state::Platform::Linux] {
+    let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+      channel: comma_protocol::CommaChannel::Staging,
+      client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "windows", version: Some("0.1.0-test") },
+      client_kind: comma_protocol::ClientKind::Electron,
+      seed: 23L,
+      google: true,
+      timezone: None,
+    })
+    let sigs = comma_core::CoreSignals::new(host.core)
+    let b = Bridge::new(BridgePorts::{
+      core: host.core,
+      signals: sigs,
+      dispatch: fn(cmd : comma_core::CoreCmd) {
+        host.cmd(cmd)
+        let _ = sigs.apply(host.core)
+      },
+      open_url: fn(_u : String) { () },
+      platform: plat,
+      traffic_lights: false,
+    })
+    host.seed_credential("tok-w", "s-1", "u-1", "lin@example.com")
+    host.start()
+    let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+    let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+    b.set_local_device_in("ws-1", "dev-win", true)
+    debug_assert(b.voice_call_local_device("ws-1") is None, "non-macOS voice_call_local_device is None")
+    b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+    b.set_local_device_in("ws-1", "dev-win-2", true)
+    let _ = host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, "{\"key_id\":\"k1\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}")
+    let cid = host.voice_opens[0].0
+    host.voice_open(cid)
+    host.voice_msg(cid, "{\"type\":\"session.started\",\"call_id\":\"c1\",\"resume_token\":\"rt_1\",\"router_call\":true}")
+    host.voice_close(cid, 1006, "")
+    host.advance(500L)
+    debug_assert(host.voice_opens.length() == 2, "start + resume opened")
+    debug_assert(!host.voice_opens[0].3.contains("local_device_id"), "non-macOS session.start omits local_device_id")
+    debug_assert(host.voice_opens[1].3.contains("session.resume") && !host.voice_opens[1].3.contains("local_device_id"), "non-macOS session.resume omits local_device_id")
+  }
+}
+
+test "quick cua: non-macOS StartCua keeps device_id in call.mode while omitting local_device_id on session.start and session.resume" {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "windows", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 31L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = Bridge::new(BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      let _ = sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Windows,
+    traffic_lights: false,
+  })
+  host.seed_credential("tok-qcc-w", "s-1", "u-1", "lin@example.com")
+  host.start()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+  b.set_local_device_in("ws-1", "dev-win", true)
+  let q = QuickCua::new(b, QuickCuaPorts::{
+    now: fn() { host.core.now },
+    device_of: fn(ws : String) { b.quick_cua_device(ws) },
+    window: fn(_o : Bool, _c : Bool) { true },
+    listen: fn(_n : Int) { () },
+    finish_words: fn() { () },
+    stop_listening: fn() { () },
+    open_task: fn(_ws : String, _task : String) { () },
+    find_app: fn(_id : String, _names : Array[String]) { false },
+    open_app: fn(_id : String, _path : String) { false },
+  })
+  q.set_enabled(true)
+  debug_assert(q.summon(), "summoned QCC on Windows")
+  let _ = host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, "{\"key_id\":\"k-w\",\"name\":\"Desktop\",\"prefix\":\"vk_\",\"key\":\"sk\",\"sessions_url\":\"wss://salix.example/voice\"}")
+  let cid = host.voice_opens[0].0
+  debug_assert(!host.voice_opens[0].3.contains("local_device_id"), "Windows StartCua session.start omits local_device_id")
+  host.voice_open(cid)
+  host.voice_msg(cid, "{\"type\":\"session.started\",\"call_id\":\"c-w\",\"resume_token\":\"rt_w\",\"router_call\":true}")
+  let mut mode_has_dev = false
+  for s in host.voice_sends {
+    if s.0 == cid && s.1.contains("\"type\":\"call.mode\"") && s.1.contains("\"device_id\":\"dev-win\"") {
+      mode_has_dev = true
+    }
+  }
+  debug_assert(mode_has_dev, "Windows QCC call.mode still carries device_id")
+  host.voice_close(cid, 1006, "")
+  host.advance(500L)
+  debug_assert(host.voice_opens.length() == 2 && host.voice_opens[1].3.contains("session.resume") && !host.voice_opens[1].3.contains("local_device_id"), "Windows QCC session.resume omits local_device_id")
+}
+
+test "voice call: late SetLocalDevice after SignOut is ignored" {
+  let r = cua_rig()
+  r.b.set_local_device_resolving(true)
+  r.b.voice_call_cmd(comma_app_state::DesktopCallCmd::StartCall("ws-1"))
+  r.host.cmd(comma_core::CoreCmd::SignOut)
+  debug_assert(r.idle(), "call ended on SignOut")
+  r.b.sync_voice_call_local_device("ws-1", Some("dev-stale"))
+  debug_assert(r.host.core.voice_call_local_device() is None, "late SetLocalDevice after SignOut ignored")
+}

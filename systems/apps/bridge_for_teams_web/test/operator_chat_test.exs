@@ -106,6 +106,37 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
       assert (schedule(project, "day1") || %{})["run_at"] in [nil, day1_at]
     end
 
+    test "a still.fail workspace first claimed for its Group queues one self-onboarding catch-up",
+         %{org: org, project: project} do
+      onboard_rows = fn ->
+        from(r in ReconcileOutbox,
+          where:
+            r.aggregate_id == ^project.id and r.status == "pending" and
+              fragment("?->>'mode' = 'sync' AND ?->>'onboard' = 'true'", r.payload, r.payload)
+        )
+        |> Repo.all()
+      end
+
+      # Another tenant's Group of the same id names nobody here.
+      assert :ok =
+               Salix.Bindings.Operators.mentor_workspace_ready(
+                 "ten_other",
+                 project.salix_group_id
+               )
+
+      assert onboard_rows.() == []
+
+      for _twice <- 1..2 do
+        assert :ok =
+                 Salix.Bindings.Operators.mentor_workspace_ready(
+                   org.salix_tenant_id,
+                   project.salix_group_id
+                 )
+      end
+
+      assert [%{payload: %{"gen" => 2}}] = onboard_rows.()
+    end
+
     test "the role reaches the Group description group triage reads", %{project: project} do
       {:ok, group} = Salix.Control.Groups.get(project.salix_group_id)
       assert group["description"] =~ "Customer support and feedback"

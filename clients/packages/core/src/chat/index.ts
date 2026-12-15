@@ -51,7 +51,11 @@ import { Duration, Effect, Fiber } from "effect";
 const MAX_PROVISIONING_WAIT_SECONDS = 10;
 import { z } from "zod";
 import type { Account } from "../account.ts";
-import type { ChatSessionIdentity, TaskSummary } from "../contract.ts";
+import type {
+  CallFileDelivery,
+  ChatSessionIdentity,
+  TaskSummary,
+} from "../contract.ts";
 import type { Workspaces } from "../workspaces.ts";
 import { readFile } from "../files.ts";
 import type { Ctx } from "../ctx.ts";
@@ -112,6 +116,7 @@ export type ChatAppended = {
   seq: number;
   target: ChatTarget;
   notices: ChatNotice[];
+  callFileDeliveries?: CallFileDelivery[];
 };
 
 /**
@@ -152,6 +157,38 @@ function noticesFor(
         ]
       : []
   );
+}
+
+function callFileDeliveriesFor(
+  conv: Pick<CommaConversation, "kind">,
+  t: Pick<ChatTarget, "groupId" | "conversationId">,
+  messages: readonly ChatMessage[],
+  callId: string | null | undefined
+): CallFileDelivery[] {
+  const kind: string = conv.kind;
+  if (!callId || (kind !== "user_chat" && kind !== "")) return [];
+  const out: CallFileDelivery[] = [];
+  for (const m of messages) {
+    const a = m.attachments[0];
+    if (
+      m.actorType === "agent" &&
+      !m.platformSource &&
+      m.voiceCallId === callId &&
+      m.attachments.length === 1 &&
+      a?.attachmentIndex !== undefined
+    )
+      out.push({
+        groupId: t.groupId,
+        conversationId: t.conversationId,
+        messageId: m.messageId,
+        voiceCallId: callId,
+        attachmentIndex: a.attachmentIndex,
+        fileName: a.fileName ?? a.title ?? "file",
+        mimeType: a.mimeType ?? "",
+        sizeBytes: typeof a.size === "number" && a.size >= 0 ? a.size : 0,
+      });
+  }
+  return out;
 }
 
 /** An intake's room: what its draft takes more (`pickQuota`), none once it is full. */
@@ -238,6 +275,8 @@ export class Chat {
   onConversationStateChanged: ((snapshot: ChatRuntimeSnapshot) => void) | undefined;
   /** This device's position for the next message sent to `groupId`, while the workspace shares it (`locationSharing`). */
   clientLocation: ((groupId: string) => ClientLocation | undefined) | undefined;
+  /** Active voice call id for O(1) Home file-delivery projection (`null` when no call is active). */
+  activeVoiceCallId: (() => string | null) | undefined;
 
   /**
    * What the coordinator answers a call with, as the call's effect: its error as the core's. Work it starts runs in
@@ -265,6 +304,9 @@ export class Chat {
   #locale: CommaLocale = baseLocale;
   readonly #localeListeners = new Set<() => void>();
   readonly #deviceIds = new Map<string, string>();
+  clientDeviceId(workspaceId: string): string | undefined {
+    return this.#deviceIds.get(workspaceId);
+  }
   /** Each client's retained subscribers (by subscriber id), let go when it disconnects. */
   readonly #leases = new Map<
     ClientId,
@@ -742,6 +784,19 @@ export class Chat {
   #create(): ChatCoordinator {
     const ctx = this.#ctx;
     const env = this.#env;
+    const pushAppended = (
+      { workspaceId, groupId, conversationId }: ChatTarget,
+      notices: ChatNotice[],
+      callFileDeliveries: CallFileDelivery[]
+    ) => {
+      const target = { workspaceId, groupId, conversationId };
+      const extra = callFileDeliveries.length > 0 ? { callFileDeliveries } : {};
+      this.#appended = [
+        ...this.#appended,
+        { seq: ++this.#seq, target, notices, ...extra },
+      ].slice(-RING);
+      ctx.kernel.store.invalidate({ topic: "chatAppended" });
+    };
     const options = {
       env,
       store: this.#store,
@@ -769,17 +824,24 @@ export class Chat {
           this.#locale,
           ctx.host.desktop?.app.productName ?? "Comma"
         );
-        if (notices.length === 0) return;
-        const { workspaceId, groupId, conversationId } = target;
-        this.#appended = [
-          ...this.#appended,
-          {
-            seq: ++this.#seq,
-            target: { workspaceId, groupId, conversationId },
-            notices,
-          },
-        ].slice(-RING);
-        ctx.kernel.store.invalidate({ topic: "chatAppended" });
+        const callId = this.activeVoiceCallId?.();
+        const deliveries =
+          callId && this.#workspaceChats.isHome(target)
+            ? callFileDeliveriesFor(conversation, target, messages, callId)
+            : [];
+        if (notices.length > 0 || deliveries.length > 0)
+          pushAppended(target, notices, deliveries);
+      },
+      onInitialCanonicalSnapshot: ({ conversation, messages, target }) => {
+        const callId = this.activeVoiceCallId?.();
+        if (!callId || !this.#workspaceChats.isHome(target)) return;
+        const deliveries = callFileDeliveriesFor(
+          conversation,
+          target,
+          messages,
+          callId
+        );
+        if (deliveries.length > 0) pushAppended(target, [], deliveries);
       },
       onLocalFilesCommitted: (files, committedAtMs) => {
         this.#committed = [

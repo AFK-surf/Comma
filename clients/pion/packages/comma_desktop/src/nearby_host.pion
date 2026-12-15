@@ -161,6 +161,8 @@ pub struct NearbyHost {
   mut rx_error : String
   mut rx_startup : () -> Unit
   mut prompting : Bool
+  mut airdrop_explicit : Bool
+  mut on_prompting : Option[(Bool) -> Unit]
   offers : Map[String, PendingOffer]
   // (what the desk hears as the receiver starts or fails: desk.pion's `AirDropResult`)
   mut on_receiver : (String, Bool) -> Unit
@@ -223,6 +225,8 @@ pub fn NearbyHost::new(model : comma_app_state::AppModel, ports : NearbyPorts, d
     rx_error: "",
     rx_startup: fn() { () },
     prompting: false,
+    airdrop_explicit: false,
+    on_prompting: None,
     offers: Map::new(),
     on_receiver: fn(_k : String, _ok : Bool) { () },
     next_tag: 1,
@@ -372,9 +376,9 @@ fn NearbyHost::reception(self : NearbyHost, id : String) -> Option[Reception] {
 fn NearbyHost::airdrop_changed(self : NearbyHost) -> Unit {
   self.airdrop_rev += 1
   let xs : Array[comma_app_state::AirDropTransfer] = []
-  for e in self.receptions {
-    xs.push(e.transfer)
-  }
+  let mut active = false
+  for e in self.receptions { xs.push(e.transfer); if !e.settled && (e.transfer.phase == "offer" || e.transfer.phase == "receiving") { active = true } }
+  if active != self.airdrop_explicit { self.airdrop_explicit = active; if self.on_prompting is Some(cb) { cb(active) } }
   self.model.act(comma_app_state::AppAction::Nearby(comma_app_state::NearbyAct::AirDropSaid(comma_app_state::AirDropSnapshot::{ revision: self.airdrop_rev, transfers: xs })))
 }
 
@@ -803,6 +807,9 @@ fn NearbyHost::cancel_offer(self : NearbyHost, id : String, reason : String) -> 
     None => ()
   }
 }
+
+///|
+pub fn NearbyHost::set_on_prompting(self : NearbyHost, cb : (Bool) -> Unit) -> Unit { self.on_prompting = Some(cb) }
 
 fn NearbyHost::cancel_all(self : NearbyHost, reason : String) -> Unit {
   for id in self.offers.keys() {

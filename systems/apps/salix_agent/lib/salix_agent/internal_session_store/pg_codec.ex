@@ -117,7 +117,7 @@ defmodule SalixAgent.InternalSessionStore.PGCodec do
 
     with {:ok, control} <- hydrate_calls(decode(row["control_payload"]), records ++ cold_records) do
       state =
-        %State{}
+        %State{clear_floor: nil, clear_seq: nil}
         |> Map.merge(atom_fields(decode(context)))
         |> Map.merge(control_fields(control))
         |> Map.merge(atom_fields(Map.take(row, @column_fields)))

@@ -217,7 +217,7 @@ const personalImSendSchema = lazySchema(() =>
     created_at: z.number().int().nullish(),
     source_message_id: z.string().max(512).nullish(),
     personal_im_send: z.object({
-      provider: z.enum(["feishu", "lark"]),
+      provider: z.enum(["feishu", "lark", "slack"]),
       sender_open_id: text.nullish(),
       sender_name: text.nullish(),
       target_type: z.enum(["chat_id", "open_id"]),

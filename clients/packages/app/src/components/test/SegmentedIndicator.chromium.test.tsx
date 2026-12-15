@@ -231,26 +231,23 @@ describe("SegmentedIndicator browser behavior", () => {
     expectRectAligned(indicator, buttons[1]!);
   });
 
-  it("keeps indicator aligned to resting button geometry when clicked under active press scale", async () => {
+  it("keeps indicator aligned to resting button geometry when clicked under scale", async () => {
     const { container } = render(<SegmentedButtonGroupFixture />);
     const indicator = getIndicator(container);
     const buttons = container.querySelectorAll("button");
     const collabButton = buttons[1]!;
 
-    // Trigger the real global press-scale CSS rule (`scale: var(--button-press-scale)`).
-    collabButton.setAttribute("data-pressed", "true");
-    finishAnimations(collabButton);
+    collabButton.style.scale = "0.96";
     const activeScale = Number.parseFloat(getComputedStyle(collabButton).scale);
     expect(activeScale).toBeGreaterThan(0);
     expect(activeScale).toBeLessThan(1);
 
-    // Click while still press-scaled, then release press and settle both animations.
+    // Click while scaled, then clear scale and settle indicator animation.
     act(() => {
       collabButton.click();
     });
     expect(collabButton.getAttribute("aria-pressed")).toBe("true");
-    collabButton.removeAttribute("data-pressed");
-    finishAnimations(collabButton);
+    collabButton.style.scale = "";
     finishAnimations(indicator);
 
     expectRectAligned(indicator, collabButton);

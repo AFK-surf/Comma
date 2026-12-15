@@ -49,7 +49,11 @@
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
+#include <CoreServices/CoreServices.h>
 #include <ImageIO/ImageIO.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #endif
 
 typedef struct sqlite3 sqlite3;
@@ -494,6 +498,26 @@ int32_t comma_browser_create_exclusive_file(const char *path) {
   return 0;
 #endif
 }
+
+#ifdef _WIN32
+int32_t comma_call_delivery_open_exclusive(const char *p) { (void)p; return -1; }
+int32_t comma_call_delivery_write_all(int32_t fd, const uint8_t *d, int64_t n) { (void)fd; (void)d; (void)n; return -1; }
+void comma_call_delivery_close(int32_t fd) { (void)fd; }
+#else
+int32_t comma_call_delivery_open_exclusive(const char *p) {
+  return (!p || !*p) ? -1 : (int32_t)open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+}
+int32_t comma_call_delivery_write_all(int32_t fd, const uint8_t *d, int64_t n) {
+  if (fd < 0 || n < 0 || (n > 0 && !d)) return -1;
+  for (int64_t off = 0; off < n; ) {
+    ssize_t w = write(fd, d + off, (size_t)(n - off));
+    if (w < 0) { if (errno == EINTR) continue; return -1; }
+    off += (int64_t)w;
+  }
+  return 0;
+}
+void comma_call_delivery_close(int32_t fd) { if (fd >= 0) close(fd); }
+#endif
 
 /* Single-handle atomic exclusive create + write (`O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW` on POSIX;
  * `CREATE_NEW|FILE_FLAG_OPEN_REPARSE_POINT` on Windows).
@@ -2305,6 +2329,34 @@ void comma_fs_unlock(int64_t h) {
 #endif
 }
 
+// A SQLite write lock on the database at `path` (opened or made: read-write, create), as Electron's Host maintenance
+// takes it (`BEGIN IMMEDIATE` with no busy wait), so Comma's processes and Electron's exclude each other: the
+// connection while held (a handle > 0), 0 while another connection holds it (SQLITE_BUSY or SQLITE_LOCKED), -1 when
+// the database does not open or the transaction fails otherwise (not a database, no permission): never a wait.
+int64_t comma_sqlite_try_lock(const char *path) {
+  sqlite3 *db = NULL;
+  if (!path || !*path) return -1;
+  if (sqlite3_open_v2(path, &db, BI_SQLITE_OPEN_READWRITE | BI_SQLITE_OPEN_CREATE, NULL) != BI_SQLITE_OK) {
+    if (db) sqlite3_close_v2(db);
+    return -1;
+  }
+  sqlite3_busy_timeout(db, 0);
+  int rc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+  if (rc != BI_SQLITE_OK) {
+    sqlite3_close_v2(db);
+    return (rc & 0xff) == BI_SQLITE_BUSY || (rc & 0xff) == BI_SQLITE_LOCKED ? 0 : -1;
+  }
+  return (int64_t)(intptr_t)db;
+}
+
+// Lets the lock go: the transaction rolled back (nothing was written) and the connection closed.
+void comma_sqlite_unlock(int64_t h) {
+  if (h <= 0) return;
+  sqlite3 *db = (sqlite3 *)(intptr_t)h;
+  sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+  sqlite3_close_v2(db);
+}
+
 // Gives the file at `to` the modification time of the one at `from` (tests: a replacement that keeps its size and time).
 int comma_fs_copy_mtime(const char *from, const char *to) {
   if (!from || !to) return -1;
@@ -2932,3 +2984,247 @@ int32_t comma_fs_fd_close(int64_t fd) {
   return close((int)fd) == 0 ? 0 : comma_fs_fd_err();
 #endif
 }
+
+int32_t comma_proactivity_stat(const char *path, int64_t *out_dev, int64_t *out_ino, int64_t *out_mtime_ms, int64_t *out_size) {
+  if (!path || !path[0] || !out_dev || !out_ino || !out_mtime_ms || !out_size) return 0;
+#ifdef _WIN32
+  int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+  if (wlen <= 0 || wlen > 32768) return 0;
+  WCHAR *wp = (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR));
+  if (!wp) return 0;
+  if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wlen) <= 0) { free(wp); return 0; }
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExW(wp, GetFileExInfoStandard, &fad) || (fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) { free(wp); return 0; }
+  HANDLE h = CreateFileW(wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  free(wp);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  BY_HANDLE_FILE_INFORMATION fi;
+  BOOL ok = GetFileInformationByHandle(h, &fi);
+  CloseHandle(h);
+  if (!ok || (fi.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return 0;
+  *out_dev = (int64_t)fi.dwVolumeSerialNumber;
+  *out_ino = (((int64_t)fi.nFileIndexHigh) << 32) | (int64_t)fi.nFileIndexLow;
+  uint64_t ft = (((uint64_t)fi.ftLastWriteTime.dwHighDateTime) << 32) | (uint64_t)fi.ftLastWriteTime.dwLowDateTime;
+  *out_mtime_ms = ft >= 116444736000000000ULL ? (int64_t)((ft - 116444736000000000ULL) / 10000ULL) : 0;
+  *out_size = (((int64_t)fi.nFileSizeHigh) << 32) | (int64_t)fi.nFileSizeLow;
+  return 1;
+#else
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || access(path, R_OK) != 0) return 0;
+  *out_dev = (int64_t)st.st_dev; *out_ino = (int64_t)st.st_ino; *out_size = (int64_t)st.st_size;
+#ifdef __APPLE__
+  *out_mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000LL + (int64_t)(st.st_mtimespec.tv_nsec / 1000000L);
+#else
+  *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
+#endif
+  return 1;
+#endif
+}
+
+/* Lane R's companion documents (companion-context.ts `collectAuthorizedLocalDocs`): a path's own lstat, its realpath,
+ * and its bytes read through a descriptor that never follows a link. A stat is 8 int64s: kind (1 file, 2 folder,
+ * 3 other), nlink, blocks, size, mtime ms, dev, ino, ctime ns. None of it on Windows (no folder is ever allowed there). */
+#ifndef _WIN32
+static void pd_fill(const struct stat *st, int64_t *o) {
+  o[0] = S_ISREG(st->st_mode) ? 1 : S_ISDIR(st->st_mode) ? 2 : 3;
+  o[1] = (int64_t)st->st_nlink; o[2] = (int64_t)st->st_blocks; o[3] = (int64_t)st->st_size;
+#ifdef __APPLE__
+  o[4] = (int64_t)st->st_mtimespec.tv_sec * 1000LL + (int64_t)(st->st_mtimespec.tv_nsec / 1000000L);
+  o[7] = (int64_t)st->st_ctimespec.tv_sec * 1000000000LL + (int64_t)st->st_ctimespec.tv_nsec;
+#else
+  o[4] = (int64_t)st->st_mtim.tv_sec * 1000LL + (int64_t)(st->st_mtim.tv_nsec / 1000000L);
+  o[7] = (int64_t)st->st_ctim.tv_sec * 1000000000LL + (int64_t)st->st_ctim.tv_nsec;
+#endif
+  o[5] = (int64_t)st->st_dev; o[6] = (int64_t)st->st_ino;
+}
+
+/* Strict UTF-8 (`new TextDecoder("utf-8", { fatal: true })`): no overlong form, surrogate or code point past U+10FFFF. */
+static int pd_utf8_ok(const uint8_t *s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    uint8_t c = s[i];
+    if (c < 0x80) { i++; continue; }
+    size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+    if (!len || i + len > n) return 0;
+    uint32_t cp = c & (len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07);
+    for (size_t k = 1; k < len; k++) {
+      if ((s[i + k] & 0xC0) != 0x80) return 0;
+      cp = (cp << 6) | (s[i + k] & 0x3F);
+    }
+    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) || (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+        (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    i += len;
+  }
+  return 1;
+}
+#endif
+
+int32_t comma_proactivity_doc_lstat(const char *path, int64_t *out) {
+#ifdef _WIN32
+  (void)path; (void)out; return 0;
+#else
+  struct stat st;
+  if (!path || !path[0] || !out || lstat(path, &st) != 0) return 0;
+  pd_fill(&st, out);
+  return 1;
+#endif
+}
+
+char *comma_proactivity_realpath(const char *path, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+#ifdef _WIN32
+  (void)path; return NULL;
+#else
+  if (!path || !path[0]) return NULL;
+  char *r = realpath(path, NULL);
+  if (r && out_len) *out_len = (int64_t)strlen(r);
+  return r;
+#endif
+}
+
+/* The file's `size` bytes as strict UTF-8 (O_RDONLY | O_NONBLOCK | O_NOFOLLOW; `out` the open file's stat), NULL when
+ * it is no regular file, holds any other count of bytes or is not UTF-8. */
+uint8_t *comma_proactivity_doc_read(const char *path, int64_t size, int64_t *out, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+#ifdef _WIN32
+  (void)path; (void)size; (void)out; return NULL;
+#else
+  if (!path || !path[0] || !out || size <= 0 || size > 1024 * 1024) return NULL;
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return NULL;
+  struct stat st;
+  uint8_t *buf = NULL;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (buf = (uint8_t *)malloc((size_t)size + 1))) {
+    pd_fill(&st, out);
+    size_t got = 0;
+    while (got < (size_t)size + 1) {
+      ssize_t n = read(fd, buf + got, (size_t)size + 1 - got);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      got += (size_t)n;
+    }
+    if (got != (size_t)size || !pd_utf8_ok(buf, got)) { free(buf); buf = NULL; }
+  }
+  close(fd);
+  if (buf && out_len) *out_len = size;
+  return buf;
+#endif
+}
+
+#ifdef __APPLE__
+#define PW_RING_CAP 256
+typedef struct { char kind; char name[NAME_MAX + 1]; } pw_entry_t;
+static pthread_mutex_t g_pw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_pw_ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pw_cv = PTHREAD_COND_INITIALIZER;
+static dispatch_queue_t g_pw_q = NULL;
+static FSEventStreamRef g_pw_stream = NULL;
+static char g_pw_dl[PATH_MAX], g_pw_ss[PATH_MAX];
+static pw_entry_t g_pw_ring[PW_RING_CAP];
+static int g_pw_head = 0, g_pw_count = 0, g_pw_wake = 0, g_pw_shutdown = 0;
+static _Atomic int g_pw_has_events = 0;
+
+static void pw_norm_dir(const char *src, char out[PATH_MAX]) {
+  out[0] = '\0';
+  if (!src || !src[0]) return;
+  char resolved[PATH_MAX]; const char *p = realpath(src, resolved) ? resolved : src;
+  size_t n = strlen(p); while (n > 1 && p[n - 1] == '/') n--;
+  if (n < PATH_MAX) { memcpy(out, p, n); out[n] = '\0'; }
+}
+static void pw_match_locked(const char *prefix, const char *ev_path, char kind) {
+  if (!prefix[0]) return;
+  size_t plen = strlen(prefix);
+  if (strncmp(ev_path, prefix, plen) != 0 || ev_path[plen] != '/') return;
+  const char *name = ev_path + plen + 1;
+  if (!name[0] || name[0] == '.' || strlen(name) > NAME_MAX) return;
+  for (const char *c = name; *c; c++) { if (*c == '/' || *c == '\n' || *c == '\t') return; }
+  for (int i = 0; i < g_pw_count; i++) { pw_entry_t *e = &g_pw_ring[(g_pw_head + i) % PW_RING_CAP]; if (e->kind == kind && strcmp(e->name, name) == 0) return; }
+  if (g_pw_count == PW_RING_CAP) { g_pw_head = (g_pw_head + 1) % PW_RING_CAP; g_pw_count--; }
+  pw_entry_t *dst = &g_pw_ring[(g_pw_head + g_pw_count++) % PW_RING_CAP];
+  dst->kind = kind; strncpy(dst->name, name, NAME_MAX); dst->name[NAME_MAX] = '\0';
+  atomic_store_explicit(&g_pw_has_events, 1, memory_order_release);
+  g_pw_wake = 1; pthread_cond_signal(&g_pw_cv);
+}
+static void pw_cb(ConstFSEventStreamRef s, void *i, size_t n, void *p, const FSEventStreamEventFlags fl[], const FSEventStreamEventId ids[]) {
+  (void)s; (void)i; (void)ids; const char **paths = (const char **)p;
+  const FSEventStreamEventFlags want = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed;
+  pthread_mutex_lock(&g_pw_mu);
+  for (size_t k = 0; k < n; k++) { if (!(fl[k] & kFSEventStreamEventFlagItemIsDir) && (fl[k] & want) && paths[k]) { pw_match_locked(g_pw_dl, paths[k], 'D'); pw_match_locked(g_pw_ss, paths[k], 'S'); } }
+  pthread_mutex_unlock(&g_pw_mu);
+}
+static void pw_stop_ctrl_locked(void) {
+  FSEventStreamRef s = g_pw_stream; g_pw_stream = NULL;
+  if (s) { FSEventStreamStop(s); FSEventStreamInvalidate(s); FSEventStreamRelease(s); if (g_pw_q) dispatch_sync(g_pw_q, ^{}); }
+  pthread_mutex_lock(&g_pw_mu);
+  g_pw_dl[0] = '\0'; g_pw_ss[0] = '\0'; g_pw_head = 0; g_pw_count = 0;
+  atomic_store_explicit(&g_pw_has_events, 0, memory_order_release);
+  pthread_mutex_unlock(&g_pw_mu);
+}
+void comma_proactivity_watch_stop(void) { pthread_mutex_lock(&g_pw_ctrl_mu); pw_stop_ctrl_locked(); pthread_mutex_unlock(&g_pw_ctrl_mu); }
+int32_t comma_proactivity_watch_start(const char *dl_dir, const char *ss_dir) {
+  pthread_mutex_lock(&g_pw_ctrl_mu);
+  pw_stop_ctrl_locked();
+  char dl[PATH_MAX], ss[PATH_MAX]; pw_norm_dir(dl_dir, dl); pw_norm_dir(ss_dir, ss);
+  if ((!dl[0] && !ss[0]) || (!g_pw_q && !(g_pw_q = dispatch_queue_create("surf.comma.proactivity.fs", DISPATCH_QUEUE_SERIAL)))) { pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
+  pthread_mutex_lock(&g_pw_mu);
+  if (g_pw_shutdown) { pthread_mutex_unlock(&g_pw_mu); pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
+  memcpy(g_pw_dl, dl, PATH_MAX); memcpy(g_pw_ss, ss, PATH_MAX);
+  pthread_mutex_unlock(&g_pw_mu);
+  CFMutableArrayRef arr = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
+  if (!arr) { pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
+  if (dl[0]) { CFStringRef cs = CFStringCreateWithCString(NULL, dl, kCFStringEncodingUTF8); if (cs) { CFArrayAppendValue(arr, cs); CFRelease(cs); } }
+  if (ss[0] && strcmp(ss, dl) != 0) { CFStringRef cs = CFStringCreateWithCString(NULL, ss, kCFStringEncodingUTF8); if (cs) { CFArrayAppendValue(arr, cs); CFRelease(cs); } }
+  if (CFArrayGetCount(arr) == 0) { CFRelease(arr); pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
+  FSEventStreamRef s = FSEventStreamCreate(NULL, pw_cb, NULL, arr, kFSEventStreamEventIdSinceNow, 0.05, kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+  CFRelease(arr);
+  if (!s) { pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
+  FSEventStreamSetDispatchQueue(s, g_pw_q);
+  if (!FSEventStreamStart(s)) { FSEventStreamInvalidate(s); FSEventStreamRelease(s); pthread_mutex_unlock(&g_pw_ctrl_mu); return 0; }
+  g_pw_stream = s; pthread_mutex_unlock(&g_pw_ctrl_mu); return 1;
+}
+int32_t comma_proactivity_watch_has_events(void) { return atomic_load_explicit(&g_pw_has_events, memory_order_acquire); }
+char *comma_proactivity_watch_drain(int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  pthread_mutex_lock(&g_pw_mu);
+  if (g_pw_count == 0) { atomic_store_explicit(&g_pw_has_events, 0, memory_order_release); pthread_mutex_unlock(&g_pw_mu); return NULL; }
+  size_t total = 0, off = 0;
+  for (int i = 0; i < g_pw_count; i++) total += 3 + strlen(g_pw_ring[(g_pw_head + i) % PW_RING_CAP].name);
+  char *buf = (char *)malloc(total + 1); if (!buf) { pthread_mutex_unlock(&g_pw_mu); return NULL; }
+  for (int i = 0; i < g_pw_count; i++) { pw_entry_t *e = &g_pw_ring[(g_pw_head + i) % PW_RING_CAP]; size_t nl = strlen(e->name); buf[off++] = e->kind; buf[off++] = '\t'; memcpy(buf + off, e->name, nl); off += nl; buf[off++] = '\n'; }
+  buf[off] = '\0'; g_pw_head = 0; g_pw_count = 0; atomic_store_explicit(&g_pw_has_events, 0, memory_order_release);
+  pthread_mutex_unlock(&g_pw_mu); if (out_len) *out_len = (int64_t)off; return buf;
+}
+int32_t comma_proactivity_watch_wait(void) {
+  pthread_mutex_lock(&g_pw_mu); while (!g_pw_wake && !g_pw_shutdown) pthread_cond_wait(&g_pw_cv, &g_pw_mu);
+  int ok = !g_pw_shutdown; g_pw_wake = 0; pthread_mutex_unlock(&g_pw_mu); return ok;
+}
+void comma_proactivity_watch_shutdown(void) { pthread_mutex_lock(&g_pw_ctrl_mu); pw_stop_ctrl_locked(); pthread_mutex_lock(&g_pw_mu); g_pw_shutdown = 1; pthread_cond_broadcast(&g_pw_cv); pthread_mutex_unlock(&g_pw_mu); pthread_mutex_unlock(&g_pw_ctrl_mu); }
+uint8_t *comma_proactivity_thumbnail_png(const char *path, int32_t max_px, int64_t *out_len) {
+  if (out_len) *out_len = 0;
+  struct stat st;
+  if (!path || !path[0] || max_px <= 0 || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 20 * 1024 * 1024 || st.st_blocks == 0) return NULL;
+  CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+  CGImageSourceRef src = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+  if (url) CFRelease(url);
+  if (!src) return NULL;
+  CFNumberRef mn = CFNumberCreate(NULL, kCFNumberSInt32Type, &max_px);
+  const void *k[3] = { kCGImageSourceThumbnailMaxPixelSize, kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform }, *v[3] = { mn, kCFBooleanTrue, kCFBooleanTrue };
+  CFDictionaryRef o = mn ? CFDictionaryCreate(NULL, k, v, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+  CGImageRef t = o ? CGImageSourceCreateThumbnailAtIndex(src, 0, o) : NULL;
+  if (o) CFRelease(o); if (mn) CFRelease(mn); CFRelease(src);
+  if (!t) return NULL;
+  CFMutableDataRef png = CFDataCreateMutable(NULL, 0);
+  CGImageDestinationRef d = png ? CGImageDestinationCreateWithData(png, CFSTR("public.png"), 1, NULL) : NULL;
+  uint8_t *buf = NULL;
+  if (d) { CGImageDestinationAddImage(d, t, NULL); CFIndex n = CGImageDestinationFinalize(d) ? CFDataGetLength(png) : 0; if (n > 0 && (buf = (uint8_t *)malloc((size_t)n))) { memcpy(buf, CFDataGetBytePtr(png), (size_t)n); if (out_len) *out_len = (int64_t)n; } CFRelease(d); }
+  if (png) CFRelease(png); CGImageRelease(t); return buf;
+}
+#else
+int32_t comma_proactivity_watch_start(const char *d, const char *s) { (void)d; (void)s; return 0; }
+void comma_proactivity_watch_stop(void) {}
+int32_t comma_proactivity_watch_has_events(void) { return 0; }
+char *comma_proactivity_watch_drain(int64_t *l) { if (l) *l = 0; return NULL; }
+int32_t comma_proactivity_watch_wait(void) { return 0; }
+void comma_proactivity_watch_shutdown(void) {}
+uint8_t *comma_proactivity_thumbnail_png(const char *p, int32_t m, int64_t *l) { (void)p; (void)m; if (l) *l = 0; return NULL; }
+#endif

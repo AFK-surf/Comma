@@ -1,10 +1,10 @@
 // What a computer's screen in the Chat Sidebar does beside its picture (ScreenStreamPanel.tsx's toolbar tools): Ask
-// Comma, its frame as a PNG put into the composer of the chat beside it (`screenToChat.ts`), and the bars that open the
-// view's figures (ScreenStatsPanel.tsx, `screenStreamStats.ts`), read each second while they are open. A copy made on
-// the screen while it is driven, put on this device's clipboard by the host, is said (`remote_screen_copied`).
+// Comma, its frame held to ask about (screen_mark.pion) and sent into the chat beside it (`screenToChat.ts`), and the
+// bars that open the view's figures (ScreenStatsPanel.tsx, `screenStreamStats.ts`), read each second while they are
+// open. A copy made on the screen while it is driven, put on this device's clipboard by the host, is said
+// (`remote_screen_copied`).
 //
-// Deviations: Ask Comma puts the whole frame into the composer at once, with no area marked first and no words of the
-// person's (ScreenFrameMark.tsx is not ported); the figures leave out the route (the host says none).
+// Deviations: the figures leave out the route (the host says none).
 
 import "comma_app_state"
 import "comma_i18n"
@@ -162,13 +162,7 @@ pub fn screen_stat_rows(s : ScreenStats) -> Array[Array[(String, String, Int)]] 
 /// The chat a screen beside sidebar host `host` asks (`screenToChat.ts`): the conversation it shows beside, else the
 /// workspace's (Home's) chat, which is then opened (the second, true).
 pub fn screen_chat_thread(host : String) -> (String, Bool) {
-  if host == "" || host == "home" {
-    ("home", false)
-  } else if host.starts_with("place:") {
-    ("home", true)
-  } else {
-    (host, false)
-  }
+  comma_app_state::screen_chat_thread(host)
 }
 
 ///|
@@ -186,8 +180,9 @@ pub fn screen_fitted(w : Double, h : Double, pw : Int, ph : Int) -> (Double, Dou
 
 ///|
 /// The rectangle `x`, `y`, `cw` × `ch` of premultiplied RGBA pixels `px` (`w` × `h`, rows from the top), held to them,
-/// as straight RGBA (`FrameSnapshot::encode_png`'s); None where nothing of it is in them.
-pub fn screen_crop(w : Int, h : Int, px : FixedArray[Byte], x : Int, y : Int, cw : Int, ch : Int) -> Option[(Int, Int, FixedArray[Byte])] {
+/// as straight RGBA (`FrameSnapshot::encode_png`'s); None where nothing of it is in them. `straight`: `px` is straight
+/// already (a PNG's, decoded), and stays so.
+pub fn screen_crop(w : Int, h : Int, px : FixedArray[Byte], x : Int, y : Int, cw : Int, ch : Int, straight~ : Bool = false) -> Option[(Int, Int, FixedArray[Byte])] {
   let x0 = if x < 0 { 0 } else { x }
   let y0 = if y < 0 { 0 } else { y }
   let x1 = if x + cw > w { w } else { x + cw }
@@ -204,7 +199,7 @@ pub fn screen_crop(w : Int, h : Int, px : FixedArray[Byte], x : Int, y : Int, cw
       let o = (row * ow + col) * 4
       let a = px[i + 3].to_int()
       for k in 0..<3 {
-        let v = if a == 0 { 0 } else if a == 255 { px[i + k].to_int() } else { (px[i + k].to_int() * 255 + a / 2) / a }
+        let v = if straight { px[i + k].to_int() } else if a == 0 { 0 } else if a == 255 { px[i + k].to_int() } else { (px[i + k].to_int() * 255 + a / 2) / a }
         out[o + k] = (if v > 255 { 255 } else { v }).to_byte()
       }
       out[o + 3] = a.to_byte()
@@ -217,67 +212,23 @@ pub fn screen_crop(w : Int, h : Int, px : FixedArray[Byte], x : Int, y : Int, cw
 let screen_shot_most_scale : Double = 4.0
 
 ///|
-/// The picture `pw` × `ph` drawn in `node` now, at its own size where it can be (at most 4 times as it shows), as a PNG:
-/// drawn again off the screen (`ui::capture_node_snapshot`) and cut to where it is fitted; None where the host draws
-/// nothing off the screen or there is no picture.
-pub fn screen_picture_png(node : view::View, pw : Int, ph : Int) -> Option[Bytes] {
-  let (w, h) = node.laid_size()
-  let (fx, fy, fw, fh) = screen_fitted(w, h, pw, ph)
-  if fw <= 0.0 || fh <= 0.0 {
-    return None
+/// Ask Comma (`askComma`): the frame the screen shows now held to ask about (screen_mark.pion), or, held already, put
+/// away. A frame that cannot be had is said (`remote_screen_ask_comma_no_picture`).
+pub fn screen_ask_comma(m : comma_app_state::AppModel, picture : Option[(view::View, Int, Int)], held : ScreenHolding) -> Unit {
+  if signals::untracked(fn() { held.get() }) is Some(_) {
+    held.put(None)
+    return
   }
-  let k0 = pw.to_double() / fw
-  let k = if k0 > screen_shot_most_scale { screen_shot_most_scale } else if k0 < 1.0 { 1.0 } else { k0 }
-  let snap = match ui::capture_node_snapshot(node, scale=k) {
-    Some(s) => s
-    None => return None
-  }
-  let read = snap.read_rgba()
-  snap.release()
-  match read {
-    Some((sw, sh, px)) => {
-      // (the snapshot's own scale: its pixels for the node's size)
-      let sx = sw.to_double() / w
-      let sy = sh.to_double() / h
-      match screen_crop(sw, sh, px, (fx * sx).round().to_int(), (fy * sy).round().to_int(), (fw * sx).round().to_int(), (fh * sy).round().to_int()) {
-        Some((cw, ch, out)) => Some(pixels::png(cw, ch, out))
-        None => None
-      }
-    }
-    None => None
-  }
-}
-
-///|
-/// Ask Comma (`askComma`, `useScreenToChat`): the frame the screen shows now as `screen.png` in the composer of the chat
-/// beside it, waiting there until the person sends it; where it shows beside none, Home's chat, which is then opened.
-/// A frame that cannot be had is said (`remote_screen_ask_comma_no_picture`). Whether it went.
-pub fn screen_ask_comma(m : comma_app_state::AppModel, picture : Option[(view::View, Int, Int)]) -> Bool {
-  // (where it goes is fixed as it is asked)
-  let (thread, opens) = screen_chat_thread(signals::untracked(fn() { m.sidebar.host.get() }))
-  let png = match picture {
-    Some((node, pw, ph)) => screen_picture_png(node, pw, ph)
-    None => None
-  }
-  match png {
-    Some(b) => {
-      attach_files(m, [("screen.png", b)], true, thread~)
-      if opens {
-        m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
-      }
-      true
-    }
-    None => {
-      m.say("", said="remote_screen_ask_comma_no_picture", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-remote-screen-ask-comma-no-picture")
-      false
-    }
+  match (match picture { Some((node, pw, ph)) => screen_hold_live(node, pw, ph); None => None }) {
+    Some(h) => held.put(Some(h))
+    None => m.say("", said="remote_screen_ask_comma_no_picture", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-remote-screen-ask-comma-no-picture")
   }
 }
 
 // (`.comma-remote-screen-action` in the panel: the bar's height square, `rounded-sm`, no ground of its own but
 // sidebar-bg-item under the pointer or while `pressed`; its icon sidebar-icon-primary (text-primary while pressed,
-// fg-disabled while disabled), or `ink`; its name a tooltip under it)
-fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pressed~ : () -> Bool = fn() { false }, ink? : () -> Option[Int64]) -> view::View {
+// fg-disabled while disabled), or `ink`; its name a tooltip under it, or on `side`)
+fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, label : () -> String, press : () -> Unit, disabled~ : () -> Bool = fn() { false }, pressed~ : () -> Bool = fn() { false }, ink? : () -> Option[Int64], side~ : view::Side = view::Side::Bottom) -> view::View {
   let b = plain_button(parent, label, press, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { pressed() || comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
     let _ = b.width(view::Live::Is(Some(screen_bar_button))).height(view::Live::Is(Some(screen_bar_button))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_sm)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
@@ -291,19 +242,17 @@ fn screen_action(parent : view::View, layer : comma_ui::Layer, icon : String, la
       }
     })
   }, disabled~, hover_ground=false)
-  comma_ui::tooltip_node(layer, b, label, side=view::Side::Bottom)
+  comma_ui::tooltip_node(layer, b, label, side~)
   b
 }
 
 ///|
 /// The toolbar's tools of a screen in `s`'s panel (`.comma-remote-screen-action-group`, `gap-xs`): Ask Comma while it
 /// shows, and the bars that open its figures (ScreenStatsPanel.tsx), coloured by how its link fares.
-pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, live : () -> Bool) -> Unit {
+pub fn screen_tools(h : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, live : () -> Bool, held : ScreenHolding) -> Unit {
   let _ = h.box(fn(g : view::View) -> Unit {
     let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-    let _ = screen_action(g, f.layer, "SquareCursorIcon", fn() { msg("remote_screen_ask_comma") }, fn() {
-      let _ = screen_ask_comma(f.model, (port.picture)(s.device))
-    }, disabled=fn() { !live() })
+    let _ = screen_action(g, f.layer, "SquareCursorIcon", fn() { msg("remote_screen_ask_comma") }, fn() { screen_ask_comma(f.model, (port.picture)(s.device), held) }, disabled=fn() { !live() }, pressed=fn() { held.get() is Some(_) })
     let open = signals::signal(false)
     let stats = fn() { (port.stats)(s.device) }
     let bars = screen_action(g, f.layer, "SignalBarsIcon", fn() { msg("remote_screen_stats") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, disabled=fn() { stats() is None }, pressed=fn() { open.get() }, ink=fn() {

@@ -514,6 +514,9 @@ pub struct SurfaceState {
   draft : signals::Signal[(Int, String)]
   // The draft's serial whose arrival the composer marks (New app's request): its wave played once, the caret at its end.
   glint : signals::Signal[Int]
+  // A screenshot asked about from its notice (one more serial each time, the screen panel it was taken in, the PNG):
+  // that panel holds it to mark (ScreenStreamPanel.tsx `holdPicture`) and lets its bytes go; nothing else takes it.
+  screen_asked : signals::Signal[(Int, Int, Bytes)]
   // An App's address opened (its Workspace, the app): it runs once that Workspace is the current one.
   app_run_link : signals::Signal[Option[(String, String)]]
   outline : signals::Signal[Bool]
@@ -581,6 +584,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     request_seen: 0,
     draft: signals::signal((0, "")),
     glint: signals::signal(0),
+    screen_asked: signals::signal((0, 0, Bytes::new(0))),
     app_run_link: signals::signal(None),
     outline: signals::signal(false),
     plugins_manage: signals::signal(false),

@@ -57,7 +57,9 @@ theorem cache_system_breakpoint (system tools enabled marker trailing : Term) (m
     (on : (enabled == a "false") = false) (present : nonempty system = true) :
     ∃ out, Request.cache system tools (list msgs) enabled trailing marker =
       .tuple [list [Request.mark marker (obj [("type", b "text"), ("text", system)])], tools, list out] := by
-  simp only [Request.cache, on, present, Bool.false_eq_true, ↓reduceIte, items_list]
+  have hp : Request.systemBlocks system = [] := by
+    cases system <;> simp [nonempty, Term.isBinary, Request.systemBlocks] at present ⊢
+  simp only [Request.cache, on, hp, present, Bool.false_eq_true, ↓reduceIte, items_list]
   exact ⟨_, rfl⟩
 
 /-- **Message breakpoints are durable.** A message that `cache` changes lies below the durable

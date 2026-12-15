@@ -888,7 +888,7 @@ export default defineConfig({
             nodeUnitPlatform === "linux"
               ? [...testExclude, ...macOSNodeFiles]
               : testExclude,
-          globalSetup: ["./packages/test-utils/src/install-electron.ts"],
+          globalSetup: ["./scripts/install-electron.ts"],
           setupFiles: [
             "./packages/test-utils/src/setup-network.ts",
             "./packages/test-utils/src/setup-node.ts",

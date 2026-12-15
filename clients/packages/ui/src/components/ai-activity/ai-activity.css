@@ -484,11 +484,6 @@
   color: var(--color-text-secondary);
 }
 
-.comma-ai-worker-activity-trigger[data-interactive="true"]:active {
-  transform: scale(var(--motion-scale-pressed));
-  transition-duration: var(--motion-duration-feedback-in);
-}
-
 .comma-ai-worker-activity-trigger[data-interactive="true"]:focus-visible {
   box-shadow: var(--shadow-focus-gray);
   outline: none;

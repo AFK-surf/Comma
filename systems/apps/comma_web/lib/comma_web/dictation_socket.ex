@@ -36,7 +36,8 @@ defmodule CommaWeb.DictationSocket do
   provider recognized to its end without a word has no words: its final is
   empty, and a transcription not yet started is not asked. When the provider
   failed before it heard a word, there is no second hearing, and the
-  transcription's words stand.
+  transcription's words stand. A socket opened with `fast=1` (Quick Control
+  Computer) skips that second hearing: the provider's words are final at once.
 
   Bounds: two sockets per member on a node, frames up to 16 KiB, three minutes
   of audio, five minutes of socket, two segments transcribed at once. Close
@@ -90,12 +91,23 @@ defmodule CommaWeb.DictationSocket do
     end
   end
 
+  @doc """
+  What transcribes a sealed segment again: the one `opts` gives, none for a fast socket (`fast=1`, Quick Control
+  Computer), whose provider's words are final at once, else the platform's dictation model.
+  """
+  def transcriber(query_params, opts) do
+    cond do
+      Keyword.has_key?(opts, :transcribe) -> Keyword.fetch!(opts, :transcribe)
+      query_params["fast"] == "1" -> nil
+      true -> &Salix.Bindings.AgentAudioTranscriber.transcribe_dictation/1
+    end
+  end
+
   def upgrade(conn, opts \\ []) do
     conn = fetch_query_params(conn)
     provider = Keyword.get_lazy(opts, :provider, &ASR.provider/0)
 
-    transcribe =
-      Keyword.get(opts, :transcribe, &Salix.Bindings.AgentAudioTranscriber.transcribe_dictation/1)
+    transcribe = transcriber(conn.query_params, opts)
 
     result =
       cond do

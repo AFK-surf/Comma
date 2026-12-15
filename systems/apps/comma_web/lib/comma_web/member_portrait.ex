@@ -183,11 +183,13 @@ defmodule CommaWeb.MemberPortrait do
              tail: @home_history_limit,
              limit: @home_history_limit
            ),
+         history_with_questions =
+           preload_missing_questions(ctx.group_id, home, history) ++ history,
          pool_items =
            profile.id
            |> Comma.MemberSourceItems.current()
            |> Enum.flat_map(&(&1.items || [])),
-         mail_interactions = home_mail_interactions(ctx.group_id, home),
+         mail_interactions = home_mail_interactions(ctx.group_id, home, profile.user_id),
          extra = %{
            "memory" => memory_notes(agent),
            "tasks" => recent_tasks(ctx.group_id, profile.user_id, workspace),
@@ -199,7 +201,7 @@ defmodule CommaWeb.MemberPortrait do
                profile,
                pool_items,
                mail_interactions,
-               history,
+               history_with_questions,
                SystemsClock.system_time(:millisecond)
              )
              |> filter_feedback_signals_with_jev(ctx)
@@ -207,7 +209,7 @@ defmodule CommaWeb.MemberPortrait do
          input =
            input(
              own,
-             history,
+             history_with_questions,
              statements(note),
              handle,
              own_work_from_items(pool_items),
@@ -299,10 +301,68 @@ defmodule CommaWeb.MemberPortrait do
 
   defp read_note(_agent), do: {:error, :router_unavailable}
 
-  defp home_mail_interactions(group_id, home) do
+  @missing_question_limit 8
+
+  @doc false
+  def preload_missing_questions(group_id, home, history) when is_list(history) do
+    present_ids =
+      for %{"actor_type" => "agent"} = msg <- history,
+          id = msg["message_id"] || msg["id"],
+          is_binary(id) and id != "",
+          into: MapSet.new(),
+          do: id
+
+    history
+    |> Enum.reverse()
+    |> Enum.flat_map(fn msg ->
+      if substantive_member_home_message?(msg) do
+        case SalixIM.ConversationQuestion.answer_block(msg["content"]) do
+          %{} = ab ->
+            qid =
+              ab["question_message_id"] ||
+                msg["reply_to_message_id"] ||
+                get_in(msg, ["metadata", "reply_to_message_id"])
+
+            if is_binary(qid) and qid != "" and not MapSet.member?(present_ids, qid),
+              do: [qid],
+              else: []
+
+          _ ->
+            []
+        end
+      else
+        []
+      end
+    end)
+    |> Enum.uniq()
+    |> Enum.take(@missing_question_limit)
+    |> Enum.flat_map(fn qid ->
+      case Conversations.get_group_conversation_message(group_id, home, qid) do
+        {:ok, %{"actor_type" => "agent"} = qmsg} ->
+          if is_map(SalixIM.ConversationQuestion.question_block(qmsg["content"])),
+            do: [qmsg],
+            else: []
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  def preload_missing_questions(_group_id, _home, _history), do: []
+
+  defp home_mail_interactions(group_id, home, owner_id) do
     case Conversations.get_group_conversation_record(group_id, home) do
-      {:ok, conversation} -> MailInteraction.entries(conversation)
-      _ -> %{}
+      {:ok, conversation} when is_binary(owner_id) and owner_id != "" ->
+        conversation
+        |> MailInteraction.entries()
+        |> Map.filter(fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
+
+      {:ok, _conversation} ->
+        %{}
+
+      _ ->
+        %{}
     end
   end
 
@@ -472,6 +532,7 @@ defmodule CommaWeb.MemberPortrait do
     code_marked? = get_in(item.attention || %{}, ["assessment", "code"]) == true
 
     item.toolkit in ~w(gmail outlook) and
+      item.relationship != "in_your_mail_folder" and
       not CommaWeb.ProactiveTrust.untrusted?(item) and
       not calendar_event?(item) and
       not code_marked?
@@ -1009,9 +1070,22 @@ defmodule CommaWeb.MemberPortrait do
   def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms)
       when is_list(pool_items) and is_map(mail_interactions) and is_list(home_messages) and
              is_integer(now_ms) do
+    owner_id =
+      case profile do
+        %RecommendationProfile{user_id: uid} when is_binary(uid) and uid != "" -> uid
+        _ -> nil
+      end
+
+    scoped_interactions =
+      if is_binary(owner_id) do
+        Map.filter(mail_interactions, fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
+      else
+        mail_interactions
+      end
+
     dismissed = dismissed_pool_signals(profile, pool_items)
-    dismissed_cards = dismissed_card_signals(mail_interactions, home_messages)
-    recurring = recurring_interaction_signals(mail_interactions, pool_items, now_ms)
+    dismissed_cards = dismissed_card_signals(owner_id, scoped_interactions, home_messages)
+    recurring = recurring_interaction_signals(scoped_interactions, pool_items, now_ms)
 
     (dismissed ++ dismissed_cards ++ recurring)
     |> Enum.uniq()
@@ -1117,53 +1191,83 @@ defmodule CommaWeb.MemberPortrait do
 
   defp dismissed_pool_signals(_profile, _pool_items), do: []
 
-  defp dismissed_card_signals(mail_interactions, home_messages) do
+  defp dismissed_card_signals(nil, _mail_interactions, _home_messages), do: []
+
+  defp dismissed_card_signals(owner_id, mail_interactions, home_messages)
+       when is_binary(owner_id) and owner_id != "" do
+    persisted =
+      mail_interactions
+      |> Map.values()
+      |> Enum.filter(fn entry ->
+        entry["owner_id"] == owner_id and
+          feedback_eligible_interaction?(entry) and
+          entry["state"] == "handled" and
+          MailInteraction.dismissed_resolution?(entry["resolution"])
+      end)
+      |> Enum.sort_by(&(&1["changed_at"] || 0), :desc)
+      |> Enum.flat_map(&dismissed_card_signal_entry/1)
+
     by_home_id =
       for entry <- Map.values(mail_interactions),
+          entry["owner_id"] == owner_id,
           feedback_eligible_interaction?(entry),
           is_binary(entry["home_message_id"]) and entry["home_message_id"] != "",
           into: %{},
           do: {entry["home_message_id"], entry}
 
-    if map_size(by_home_id) == 0 do
-      []
-    else
-      [nil | home_messages]
-      |> Enum.zip(home_messages)
-      |> Enum.flat_map(fn {prev, msg} ->
-        if substantive_member_home_message?(msg) and dismissed_card_reply?(msg) do
-          target_id =
-            msg["reply_to_message_id"] ||
-              get_in(msg, ["metadata", "reply_to_message_id"]) ||
-              if(is_map(prev) and prev["actor_type"] == "agent", do: prev["id"])
+    from_transcript =
+      if map_size(by_home_id) == 0 do
+        []
+      else
+        question_meta = question_meta_by_msg_id(home_messages)
 
-          case by_home_id[target_id] do
-            %{} = entry ->
-              subject = clean_text(entry["subject"], 120)
+        Enum.flat_map(home_messages, fn msg ->
+          if trusted_owner_home_answer?(msg, owner_id) and
+               dismissed_card_reply?(msg, question_meta) do
+            answer = SalixIM.ConversationQuestion.answer_block(msg["content"])
 
-              if subject != "" and not Regex.match?(@personal_signal_noise_re, subject) do
-                [
-                  %{
-                    "signal" => "dismissed_card",
-                    "subject" => subject,
-                    "channel" => format_feedback_channel(entry["channel"]),
-                    "url" => entry["source_url"]
-                  }
-                  |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
-                ]
-              else
-                []
-              end
+            target_id =
+              (is_map(answer) and answer["question_message_id"]) ||
+                msg["reply_to_message_id"] ||
+                get_in(msg, ["metadata", "reply_to_message_id"])
 
-            _ ->
-              []
+            case by_home_id[target_id] do
+              %{} = entry -> dismissed_card_signal_entry(entry)
+              _ -> []
+            end
+          else
+            []
           end
-        else
-          []
-        end
-      end)
-      |> Enum.uniq_by(&{&1["url"], &1["subject"]})
-      |> Enum.take(4)
+        end)
+      end
+
+    (persisted ++ from_transcript)
+    |> Enum.uniq_by(&{&1["url"], &1["subject"]})
+    |> Enum.take(4)
+  end
+
+  defp trusted_owner_home_answer?(msg, owner_id) do
+    substantive_member_home_message?(msg) and
+      msg["owner_comma_interaction_v1"] == true and
+      is_binary(msg["user_id"]) and msg["user_id"] == owner_id and
+      get_in(msg, ["metadata", "restricted_session"]) != true
+  end
+
+  defp dismissed_card_signal_entry(entry) do
+    subject = clean_text(entry["subject"], 120)
+
+    if subject != "" and not Regex.match?(@personal_signal_noise_re, subject) do
+      [
+        %{
+          "signal" => "dismissed_card",
+          "subject" => subject,
+          "channel" => format_feedback_channel(entry["channel"]),
+          "url" => entry["source_url"]
+        }
+        |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+      ]
+    else
+      []
     end
   end
 
@@ -1338,15 +1442,18 @@ defmodule CommaWeb.MemberPortrait do
   # excluded so a false-positive reminder cannot echo into `/memory/semantic/user.md`
   # and reinforce itself on future checks.
   defp member_home_conversation(messages) when is_list(messages) do
+    question_meta = question_meta_by_msg_id(messages)
+
     messages
     |> Enum.filter(&substantive_member_home_message?/1)
     |> Enum.reverse()
     |> Enum.reduce({[], @home_history_bytes}, fn message, {rows, budget} ->
       text = home_message_text(message)
 
-      if text == "" or dismissed_card_reply?(message) or byte_size(text) > budget,
-        do: {rows, budget},
-        else: {[%{"from" => "member", "text" => text} | rows], budget - byte_size(text)}
+      if text == "" or non_substantive_card_reply?(message, question_meta) or
+           byte_size(text) > budget,
+         do: {rows, budget},
+         else: {[%{"from" => "member", "text" => text} | rows], budget - byte_size(text)}
     end)
     |> elem(0)
   end
@@ -1369,17 +1476,78 @@ defmodule CommaWeb.MemberPortrait do
 
   defp home_message_text(_message), do: ""
 
-  defp dismissed_card_reply?(%{"content" => content}) do
+  defp question_meta_by_msg_id(messages) when is_list(messages) do
+    for %{"actor_type" => "agent"} = msg <- messages,
+        msg_id = msg["message_id"] || msg["id"],
+        is_binary(msg_id) and msg_id != "",
+        %{"type" => "question"} = question <-
+          [SalixIM.ConversationQuestion.question_block(msg["content"])],
+        into: %{} do
+      close_ids =
+        for %{"id" => id, "action" => "close"} <- List.wrap(question["choices"]),
+            is_binary(id) and id != "",
+            into: MapSet.new(),
+            do: id
+
+      {msg_id, %{close_ids: close_ids, skip_behavior: question["skip_behavior"] || "decide"}}
+    end
+  end
+
+  defp question_meta_by_msg_id(_messages), do: %{}
+
+  defp non_substantive_card_reply?(%{"content" => content} = message, question_meta) do
+    dismissed_card_reply?(message, question_meta) or
+      content
+      |> List.wrap()
+      |> Enum.any?(fn
+        %{"type" => "question_answer", "skipped" => true} = ab ->
+          blank_optional_text?(ab["other"])
+
+        _ ->
+          false
+      end)
+  end
+
+  defp non_substantive_card_reply?(_message, _question_meta), do: false
+
+  defp blank_optional_text?(nil), do: true
+  defp blank_optional_text?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank_optional_text?(_value), do: false
+
+  defp dismissed_card_reply?(%{"content" => content} = message, question_meta) do
     content
     |> List.wrap()
     |> Enum.any?(fn
-      %{"type" => "question_answer", "skipped" => true} -> true
-      %{"type" => "question_answer", "action" => "close"} -> true
-      _ -> false
+      %{"type" => "question_answer"} = ab ->
+        other_blank? = blank_optional_text?(ab["other"])
+
+        qid =
+          ab["question_message_id"] ||
+            message["reply_to_message_id"] ||
+            get_in(message, ["metadata", "reply_to_message_id"])
+
+        meta = if is_binary(qid), do: Map.get(question_meta, qid)
+
+        cond do
+          not other_blank? ->
+            false
+
+          ab["skipped"] == true ->
+            is_map(meta) and meta.skip_behavior == "dismiss"
+
+          is_list(ab["choice_ids"]) and ab["choice_ids"] != [] and is_map(meta) ->
+            Enum.all?(ab["choice_ids"], &MapSet.member?(meta.close_ids, &1))
+
+          true ->
+            false
+        end
+
+      _ ->
+        false
     end)
   end
 
-  defp dismissed_card_reply?(_message), do: false
+  defp dismissed_card_reply?(_message, _question_meta), do: false
 
   @doc """
   The entries of a model answer that have a known kind and at least one

@@ -16,10 +16,13 @@ fn np_count(r : Run, method : String, prefix : String) -> Int {
 
 test "New task places: the machines are read once per opening; with nothing kept the first station reached is chosen once they are known; one chosen asks its station over the mesh and, unreachable, holds Create back" {
   let hold = NtHold::{ on: false }
-  let r = nt_run(hold, [])
+  // (signed in on a host that reaches no station, then the mesh up with the test answering: the warming's reads, made
+  // before the window opens, are the window's)
+  let r = nt_run(hold, [], mesh=false)
   let m = r.b.model
-  let (t, _) = nt_window(r)
   hold.on = true
+  r.app.host.core.set_station_mesh(true)
+  let (t, _) = nt_window(r)
   r.b.act(comma_app_state::AppAction::OpenNewTask)
   t.run_shown(300.0)
   debug_assert(np_count(r, "GET", ws_demo_path + "/stations") == 1 && np_count(r, "GET", ws_demo_path + "/devices?limit=50") == 1, "the roster and the Devices list asked as it opens")

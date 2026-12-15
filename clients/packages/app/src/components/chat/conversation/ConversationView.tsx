@@ -2643,6 +2643,7 @@ export const ConversationView = memo(function ConversationView({
           workerVendor={workerVendor}
           onSwitchRun={openRunSwitch}
           workerStarting={taskStarting}
+          liveMilestone={isTask ? state.taskActivity?.liveMilestone : undefined}
         />
         {threadGroupId && state.participantStatus?.state === "active" ? (
           <FocusComputerUseScreen
@@ -2664,6 +2665,8 @@ export const ConversationView = memo(function ConversationView({
       workerVendor,
       taskStarting,
       openRunSwitch,
+      isTask,
+      state.taskActivity?.liveMilestone,
     ]
   );
   // The newest reply's identity: a Router reply may have filed label

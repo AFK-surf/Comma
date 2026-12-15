@@ -52,7 +52,10 @@ defmodule SalixAgent.LlmResolver do
     result =
       case session_model(session) do
         nil ->
-          resolve_runtime(agent_id)
+          case resolve_runtime(agent_id) do
+            {:ok, llm} -> {:ok, apply_voice_cua_model(llm, agent_id, session)}
+            other -> other
+          end
 
         model ->
           with {:ok, record} <- SalixAgent.Control.get_record(agent_id),
@@ -66,6 +69,109 @@ defmodule SalixAgent.LlmResolver do
       other -> other
     end
   end
+
+  @doc "Applies a single-turn `gpt-6.1-terra` (`low`) override for Router `voice_cua_mode` turns."
+  @spec apply_voice_cua_model(term(), map() | String.t(), term()) :: term()
+  def apply_voice_cua_model(llm_opts, agent_or_id, session_or_context) when is_map(llm_opts) do
+    with true <-
+           voice_cua_turn?(session_or_context) and
+             not explicit_session_model?(session_or_context),
+         {:ok, %{"role" => "router"} = record} <- resolve_router_record(agent_or_id) do
+      cond do
+        not SalixAgent.AccountPool.platform_route?(llm_opts) ->
+          voice_cua_router_llm(llm_opts, record)
+
+        # Already the QCC model on the platform route: only its effort goes down, keeping the route's settlement.
+        platform_voice_cua_model?(llm_opts) ->
+          put_reasoning_effort(llm_opts, SalixAgent.VoiceCuaModel.reasoning_effort())
+
+        # Another model on the platform route: the same route serves the QCC model, settled as the Tenant's
+        # platform Router record says (`platform_override_from`); otherwise the route stays as it is.
+        SalixAgent.VoiceCuaModel.platform_router_override_allowed?(record) ->
+          platform_voice_cua_override(llm_opts, record)
+
+        true ->
+          llm_opts
+      end
+    else
+      _ -> llm_opts
+    end
+  end
+
+  def apply_voice_cua_model(llm_opts, _agent_or_id, _session_or_context), do: llm_opts
+
+  defp platform_voice_cua_model?(llm_opts),
+    do: model_of(llm_opts) == SalixAgent.VoiceCuaModel.model_id()
+
+  defp model_of(llm_opts),
+    do:
+      llm_opts["catalog_model"] || llm_opts[:catalog_model] || llm_opts["model"] ||
+        llm_opts[:model]
+
+  # The QCC model's own record gives its limits and image input; the route's funding fields stay.
+  defp platform_voice_cua_override(llm_opts, record) do
+    opts = Map.new(llm_opts, fn {key, value} -> {to_string(key), value} end)
+
+    choice = %{
+      "kind" => "catalog",
+      "model" => SalixAgent.VoiceCuaModel.model_id(),
+      "reasoning_effort" => SalixAgent.VoiceCuaModel.reasoning_effort(),
+      "platform" => true
+    }
+
+    case SalixAgent.ModelChoice.resolve_llm(choice, record["tenant_id"]) do
+      {:ok, llm} when is_map(llm) ->
+        llm
+        |> Map.merge(Map.take(opts, ~w(allow_paid platform_admit handover)))
+        |> Map.put("platform_override_from", model_of(opts))
+
+      _ ->
+        llm_opts
+    end
+  end
+
+  # Any other model off the platform route gives way to the QCC model where policy allows it.
+  defp voice_cua_router_llm(llm_opts, record) do
+    case SalixAgent.VoiceCuaModel.resolve_router_llm(record) do
+      {:ok, override} ->
+        if Map.has_key?(override, "handover") or not Map.has_key?(llm_opts, "handover"),
+          do: override,
+          else: Map.put(override, "handover", llm_opts["handover"])
+
+      :fallback ->
+        llm_opts
+    end
+  end
+
+  defp explicit_session_model?(session) when SalixAgent.InternalSession.is_session(session),
+    do: session_model(session) != nil
+
+  defp explicit_session_model?(%{model: model}) when is_map(model) and map_size(model) > 0,
+    do: true
+
+  defp explicit_session_model?(%{"model" => model}) when is_map(model) and map_size(model) > 0,
+    do: true
+
+  defp explicit_session_model?(_), do: false
+
+  defp resolve_router_record(%{"role" => "router"} = record), do: {:ok, record}
+  defp resolve_router_record(id) when is_binary(id), do: SalixAgent.Control.get_record(id)
+  defp resolve_router_record(_), do: :error
+
+  defp voice_cua_turn?(session) when SalixAgent.InternalSession.is_session(session) do
+    origins =
+      SalixAgent.InternalSession.current_turn_trusted_origins(
+        session,
+        SalixAgent.InternalSession.current_source_ids(session)
+      )
+
+    SalixStore.VoiceDevicePolicy.voice_cua_mode?(%{trusted_origins: origins})
+  end
+
+  defp voice_cua_turn?(ctx) when is_map(ctx),
+    do: SalixStore.VoiceDevicePolicy.voice_cua_mode?(ctx)
+
+  defp voice_cua_turn?(_other), do: false
 
   @doc """
   Raises `reasoning_effort` to the triage investigation floor when the session

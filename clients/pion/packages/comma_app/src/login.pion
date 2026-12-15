@@ -488,7 +488,10 @@ fn web_sign_in_stage(shell : view::View, m : comma_app_state::AppModel) -> Unit 
             let label = fn() { if has_gis() { msg("auth_sign_in_google") } else { msg("auth_google_retry") } }
             let _ = plain_button(slot, label, fn() { if !signals::untracked(pending) { m.act(comma_app_state::AppAction::ContinueWithGoogle) } }, fn(b : view::View) {
               let _ = b.fill().row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(fn() { if pending() { 0.65 } else { 1.0 } }))
-              comma_ui::face(b, fn() { 4.0 }, fn() { 0L }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+              // (a secondary-gray Button's hand: `hover:bg-secondary`, held sunk with no drop shadow (`.comma-btn-surface-secondary`
+              // pressed); a mouse's press is never a scale)
+              let hand = comma_ui::hand(b, on=fn() { !pending() })
+              comma_ui::face(b, fn() { 4.0 }, fn() { hand.neutral(0L) }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().button_secondary_border) }, shadow=fn() { if hand.held_share() < 0.5 { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } }, insets=fn() { hand.sink() })
               comma_ui::press_scale(b, comma_tokens::css_button_press_scale)
               b.show(fn() { has_gis() && !pending() }, fn(x : view::View) -> Unit { let _ = google_mark_node(x, comma_tokens::space_2xl) })
               b.show(fn() { has_gis() && pending() }, fn(x : view::View) -> Unit { let _ = comma_ui::icon_node(x, ic("LoaderIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().button_secondary_fg }) })
@@ -620,7 +623,8 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
 }
 
 // (P1-178: Electron mainWindowBoot.ts / CommaLogoAnimation.tsx cold-start brand loader: 36x36 Comma mark in
-// text-disabled centred on bg-primary with a 3.4s gentle pulse cycle, static under reduced motion, no login copy)
+// text-disabled centred on bg-primary with a 3.4s gentle pulse cycle on the window's 60 Hz steps (the logo's loop moves
+// as often; the resident clock's ten steps a second showed each one), static under reduced motion, no login copy)
 fn brand_boot_stage(shell : view::View) -> Unit {
   let _ = shell.box(fn(box : view::View) -> Unit {
     let _ = box
@@ -628,6 +632,7 @@ fn brand_boot_stage(shell : view::View) -> Unit {
     .lies_along(view::Live::Is(view::Lies::Middle))
     .says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("auth_checking_session")))))
     let _ = box.box(fn(mark : view::View) -> Unit {
+      let pulse = mark.cycle_step(3400.0)
       let _ = mark
       .width(view::Live::Is(Some(36.0)))
       .height(view::Live::Is(Some(36.0)))
@@ -637,7 +642,7 @@ fn brand_boot_stage(shell : view::View) -> Unit {
         if ui::reduced_motion() {
           1.0
         } else {
-          let phase = mark.cycle_resident(3400.0)
+          let phase = pulse.phase()
           let wave = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 }
           0.92 + 0.08 * wave
         }
@@ -646,7 +651,7 @@ fn brand_boot_stage(shell : view::View) -> Unit {
         if ui::reduced_motion() {
           1.0
         } else {
-          let phase = mark.cycle_resident(3400.0)
+          let phase = pulse.phase()
           let wave = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 }
           0.55 + 0.45 * wave
         }

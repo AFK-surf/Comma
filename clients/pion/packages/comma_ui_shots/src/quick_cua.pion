@@ -1,0 +1,64 @@
+// Quick Control Computer's capsule (comma_app quick_cua_node, QuickCuaViews.swift #7772/#7785) in its window's own size,
+// light and dark at 2x: listening, a short Task title, a long one scrolling (pictured 2.4 s on), and three steps.
+//
+//   quick-cua-<listening|title|title-long|steps>-<mode>.png
+
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "signals"
+import "view"
+import "ui"
+
+fn quick_cua_shot(o : comma_app_state::QuickCuaOverlay) -> (view::View) -> Unit {
+  fn(root : view::View) {
+    let s = signals::signal(o)
+    let _ = root.over(view::Live::Is(true))
+    comma_app::quick_cua_node(root, fn() { s.get() }, comma_app_state::QuickCuaUi::{ stop: fn() { () }, escape: fn() { () }, open_task: fn(_t, _w) { () } })
+  }
+}
+
+fn quick_cua_shots(dir : String, wanted : (String) -> Bool) -> Int {
+  let step = fn(text : String, state : comma_app_state::QuickCuaStepState) {
+    comma_app_state::QuickCuaStep::{ text, said: "", state, task_id: "t-1", workspace_id: "ws-1" }
+  }
+  let open = comma_app_state::QuickCuaOverlay::{ ..comma_app_state::quick_cua_closed, phase: comma_app_state::QuickCuaPhase::CuaComposing }
+  let run = comma_app_state::QuickCuaOverlay::{ ..open, phase: comma_app_state::QuickCuaPhase::CuaRunning }
+  let title = comma_app_state::QuickCuaOverlay::{ ..run, title: "Dinner reservation", steps: [step("Opening the booking site", comma_app_state::QuickCuaStepState::CuaWorking)] }
+  let cases = [
+    ("listening", open, 1200.0),
+    ("title", title, 1200.0),
+    ("title-early", title, 1800.0),
+    ("title-late", title, 2200.0),
+    ("still-early", title, 1800.0),
+    ("still-late", title, 2200.0),
+    ("title-long", comma_app_state::QuickCuaOverlay::{ ..run, title: "Compare flights to Tokyo for the team offsite in March", steps: [step("Searching three airlines", comma_app_state::QuickCuaStepState::CuaWorking)] }, 2400.0),
+    ("steps", comma_app_state::QuickCuaOverlay::{ ..run, title: "Inbox tidy", level: 0.4, steps: [
+      step("Opening Mail", comma_app_state::QuickCuaStepState::CuaPast),
+      step("Archiving 12 newsletters", comma_app_state::QuickCuaStepState::CuaPast),
+      step("Done: inbox has 3 unread mails", comma_app_state::QuickCuaStepState::CuaDone),
+    ] }, 1200.0),
+  ]
+  let (w, h) = comma_app::quick_cua_size()
+  let mut failed = 0
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    for c in cases {
+      let name = "quick-cua-\{c.0}-\{mode}"
+      if !wanted(name) {
+        continue
+      }
+      let path = "\{dir}/\{name}.png"
+      ui::set_reduced_motion(Some(c.0.starts_with("still-")))
+      let ok = film::picture(quick_cua_shot(c.1), path=path, w=w, h=h, scale=2.0, dark=dark, at=c.2, theme=comma_ui::ui_theme)
+      ui::set_reduced_motion(None)
+      film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
+      if !ok {
+        failed += 1
+      }
+    }
+  }
+  failed
+}

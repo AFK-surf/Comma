@@ -1109,6 +1109,7 @@ struct Request {
   uint64_t generation;
   napi_deferred deferred;
   double v[8] = {};
+  uint32_t expectedWindowId = 0;
   bool snapshot = false, region = false, windowOnly = false, fillBack = false;
   Hit result;
   FillResult fillResult;
@@ -1135,6 +1136,7 @@ struct Request {
       int idx = screen_pointer::PickTopWindow(picker.layers.data(), picker.layers.size(), {CGRectGetMidX(drag), CGRectGetMidY(drag)});
       if (idx < 0 || !picker.windows[idx].found) { r.abortReason = "no_window"; return; }
       Hit win = picker.windows[idx];
+      if (expectedWindowId != 0 && win.wid != expectedWindowId) { r.abortReason = "target_changed"; return; }
       if (screen_pointer::IsPasswordManagerBundle(win.bid)) { r.prot = true; r.abortReason = "password_manager"; return; }
       if (!screen_pointer::ClipRegionBounds(drag, win.b, &clipped)) { r.abortReason = "bounds_invalid"; return; }
       if (int occ = screen_pointer::RegionOccludedBy(picker.layers.data(), picker.layers.size(), (size_t)idx, clipped); occ >= 0) {
@@ -1217,6 +1219,7 @@ struct Request {
     }
     SBool(env, o, "editable", r.editable && !region);
     SBool(env, o, "hasSelection", r.hasSelection && !region);
+    if (r.wid != 0) SNum(env, o, "windowId", r.wid);
     napi_value app, win, tgt, sibs, ctx; napi_create_object(env, &app); SStr(env, app, "bundle_id", r.bid); SStr(env, app, "name", r.app); napi_create_object(env, &win); SStr(env, win, "title", r.winT);
     napi_create_object(env, &tgt); SStr(env, tgt, "role", r.role); SStr(env, tgt, "title", r.title); SStr(env, tgt, "value", r.val); SStr(env, tgt, "selected_text", r.sel); napi_set_named_property(env, tgt, "bounds", BObj(env, r.b));
     napi_create_array_with_length(env, r.sibs.size(), &sibs); for (size_t i = 0; i < r.sibs.size(); ++i) { napi_value s; napi_create_string_utf8(env, r.sibs[i].c_str(), r.sibs[i].size(), &s); napi_set_element(env, sibs, (uint32_t)i, s); }
@@ -1293,10 +1296,24 @@ template<Operation op> napi_value Submit(napi_env env, napi_callback_info info) 
     req->fillBack = op == FillBack;
     constexpr size_t want = op == Capture ? 9 : (op == FillBack ? 7 : (op == Region ? 4 : 3));
     constexpr size_t nums = op == Capture ? 8 : (op == FillBack ? 6 : (op == Region ? 4 : 2));
-    if (c != want) return nullptr;
+    if constexpr (op == Region) {
+      if (c != 4 && c != 5) return nullptr;
+    } else {
+      if (c != want) return nullptr;
+    }
     for (size_t i = 0; i < nums; ++i)
       if (napi_get_value_double(env,a[i],req->v+i) != napi_ok) return nullptr;
-    if constexpr (op == Capture) napi_get_value_bool(env,a[8],&req->windowOnly);
+    if constexpr (op == Region) {
+      if (c == 5) {
+        napi_valuetype t = napi_undefined;
+        if (napi_typeof(env, a[4], &t) == napi_ok && t == napi_number) {
+          double wid = 0;
+          if (napi_get_value_double(env, a[4], &wid) == napi_ok && wid > 0) {
+            req->expectedWindowId = (uint32_t)wid;
+          }
+        }
+      }
+    } else if constexpr (op == Capture) napi_get_value_bool(env,a[8],&req->windowOnly);
     else if constexpr (op == Hover) { char key[129] = {}; napi_get_value_string_utf8(env,a[2],key,sizeof key,nullptr); req->icon = key; }
     else if constexpr (op == FillBack) {
       size_t len = 0;

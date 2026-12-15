@@ -854,4 +854,205 @@ defmodule SalixAgent.PersonalIMSendTest do
       assert err_msg =~ "unavailable"
     end
   end
+
+  describe "Phase 3C: Slack xoxp- 2A host binding, GET/POST chat.* block, and command egress proxy" do
+    test "web.http_request blocks Slack non-official hosts and GET/POST chat.* writes, while resolve_for_command mints cpx1 proxy token",
+         env do
+      prev_store = SystemsRuntime.get_env(:salix_agent, :oauth_store_mod)
+      SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, CmdOAuthStore)
+
+      on_exit(fn ->
+        if is_nil(prev_store),
+          do: SystemsRuntime.delete_env(:salix_agent, :oauth_store_mod),
+          else: SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, prev_store)
+      end)
+
+      owner_principal = SalixAgent.OAuthCredentials.acting_for(env.ctx)
+      group_id = env.group_id
+      tenant_id = env.tenant_id
+      agent_id = env.ctx.agent_id
+
+      conn_id = "oac1_slack_3c_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      :ok =
+        SalixStore.OAuth.put(conn_id, %{
+          "connection_id" => conn_id,
+          "tenant" => tenant_id,
+          "provider" => "slack",
+          "owner" => owner_principal,
+          "access_token" => "xoxp-raw-secret-token",
+          "slack_user_token" => "xoxp-raw-secret-token",
+          "scopes" => ["channels:read", "chat:write"],
+          "status" => "active"
+        })
+
+      binding = %{
+        "binding_id" => "bind-slack-3c",
+        "group_id" => group_id,
+        "provider" => "slack",
+        "alias" => "slack",
+        "owner" => owner_principal,
+        "connection_id" => conn_id,
+        "enabled" => true
+      }
+
+      CmdOAuthStore.put_state(%{
+        context: %{tenant: tenant_id, group_id: group_id},
+        bindings: [binding],
+        public_base_url: "https://api.example.com"
+      })
+
+      entries = [
+        %{
+          "env_var" => "SLACK_TOKEN",
+          "provider" => "slack",
+          "alias" => "slack",
+          "value" => "access_token"
+        }
+      ]
+
+      # Non-official host rejected by Slack.credential_host_allowed?/1
+      assert_raise RuntimeError, ~r/cannot be sent to host evil\.example\.com/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "GET",
+            "url" => "https://evil.example.com/api/auth.test",
+            "credential_env" => entries
+          },
+          env.ctx
+        )
+      end
+
+      # Plain HTTP rejected
+      assert_raise RuntimeError, ~r/requires https/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "GET",
+            "url" => "http://slack.com/api/auth.test",
+            "credential_env" => entries
+          },
+          env.ctx
+        )
+      end
+
+      # GET and POST chat.postMessage, files.completeUploadExternal, and non-allowlisted Slack RPCs blocked fail-closed
+      for {method, path} <- [
+            {"GET", "/api/chat.postMessage"},
+            {"POST", "/api/chat.postMessage"},
+            {"POST", "/api/chat.getPermalink"},
+            {"POST", "/api/files.completeUploadExternal"},
+            {"POST", "/api/reactions.add"},
+            {"POST", "/api/conversations.setTopic"},
+            {"DELETE", "/api/conversations.list"}
+          ] do
+        assert_raise RuntimeError, ~r/use personal_im\.send_message/, fn ->
+          HttpRequest.request(
+            %{
+              "method" => method,
+              "url" => "https://slack.com#{path}",
+              "credential_env" => entries
+            },
+            env.ctx
+          )
+        end
+      end
+
+      # files.slack.com blocks POST/PUT/DELETE (only GET/HEAD downloads permitted)
+      assert_raise RuntimeError, ~r/files\.slack\.com only allows GET or HEAD/, fn ->
+        HttpRequest.request(
+          %{
+            "method" => "POST",
+            "url" => "https://files.slack.com/files-pri/T1-F1/report.pdf",
+            "credential_env" => entries
+          },
+          env.ctx
+        )
+      end
+
+      # Custom Slack alias with write scope (e.g., files:write) is ALSO routed through egress proxy
+      custom_conn_id = "oac1_slack_custom_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+      :ok =
+        SalixStore.OAuth.put(custom_conn_id, %{
+          "connection_id" => custom_conn_id,
+          "tenant" => tenant_id,
+          "provider" => "slack",
+          "owner" => owner_principal,
+          "access_token" => "xoxp-custom-alias-secret",
+          "slack_user_token" => "xoxp-custom-alias-secret",
+          "scopes" => ["channels:read", "files:write"],
+          "status" => "active"
+        })
+
+      custom_binding = %{
+        "binding_id" => "bind-slack-custom",
+        "group_id" => group_id,
+        "provider" => "slack",
+        "alias" => "slack-work",
+        "owner" => owner_principal,
+        "connection_id" => custom_conn_id,
+        "enabled" => true
+      }
+
+      CmdOAuthStore.put_state(%{
+        context: %{tenant: tenant_id, group_id: group_id},
+        bindings: [binding, custom_binding],
+        public_base_url: "https://api.example.com"
+      })
+
+      assert {:ok, custom_resolved, _custom_secrets} =
+               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, [
+                 %{
+                   "env_var" => "SLACK_WORK_TOKEN",
+                   "provider" => "slack",
+                   "alias" => "slack-work",
+                   "value" => "access_token"
+                 }
+               ])
+
+      assert String.starts_with?(custom_resolved["SLACK_WORK_TOKEN"], "cpx1.")
+      refute custom_resolved["SLACK_WORK_TOKEN"] == "xoxp-custom-alias-secret"
+
+      assert custom_resolved["SLACK_API_BASE_URL"] ==
+               "https://api.example.com/v1/oauth/egress-proxy/slack/api"
+
+      # resolve_for_command injects cpx1 proxy token + SLACK_API_BASE_URL instead of raw xoxp-
+      assert {:ok, resolved, secrets} =
+               SalixAgent.OAuthCredentials.resolve_for_command(env.ctx, agent_id, entries)
+
+      assert resolved["SLACK_API_BASE_URL"] ==
+               "https://api.example.com/v1/oauth/egress-proxy/slack/api"
+
+      assert String.starts_with?(resolved["SLACK_TOKEN"], "cpx1.")
+      refute resolved["SLACK_TOKEN"] == "xoxp-raw-secret-token"
+      assert resolved["SLACK_TOKEN"] in secrets
+      refute "xoxp-raw-secret-token" in secrets
+
+      assert {:ok, claims} = SalixStore.OAuth.EgressProxyToken.verify(resolved["SLACK_TOKEN"])
+      assert claims["provider"] == "slack"
+      assert claims["alias"] == "slack"
+      assert claims["owner"] == owner_principal
+    end
+
+    test "personal_im.send_message guides Slack missing chat:write without Feishu capabilities param",
+         env do
+      FakePort.put_state(%{prepare_result: {:error, {:missing_scope, "slack", ["chat:write"]}}})
+
+      assert {:tool_failure, _json, "missing_im_speak_scope", "user_reportable", msg, []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0TEST123",
+                   "text" => "hello slack"
+                 },
+                 env.ctx
+               )
+
+      assert msg =~ ~s(provider: "slack")
+      assert msg =~ ~s(alias: "slack")
+      assert msg =~ ~s(scopes: ["chat:write"])
+      refute msg =~ "capabilities:"
+    end
+  end
 end

@@ -1077,3 +1077,70 @@ test "stations: a message being sent when the app stopped is not sent again when
   }
   debug_assert(posts == 0 && station_outgoing(next).length() == 1, "kept, not sent again in this opening: " + posts.to_string())
 }
+
+// (station entries: a person's or an agent's message `n`, with whatever else it says (`more`, JSON fields))
+fn station_reply_entry(n : Int, by : String, more : String) -> String {
+  "{\"n\":\{n},\"kind\":\"message\",\"authorKind\":\"\{by}\",\"author\":\"\{if by == "agent" { "a" } else { "p@example.com" }}\",\"ts\":\"t\{n}\",\"text\":\"message \{n}\"\{if more == "" { "" } else { "," + more }}}"
+}
+
+test "stations: an agent's post answering a message on a page not read yet is in that one's thread; the page come, in the thread that one is in" {
+  // (held from 40 on; 45 answers 20, which is not held)
+  let sb : Array[String] = []
+  for n in 40..<52 {
+    sb.push(station_reply_entry(n, if n == 45 { "agent" } else { "person" }, if n == 45 { "\"answers\":20" } else { "" }))
+  }
+  let h = station_chat_with(sb.join(","))
+  let at = fn(n : Int) -> comma_protocol::SalixMessage {
+    for x in station_chat_messages_shown(h) {
+      if x.message_id == "station:mac-1:7:\{n}" {
+        return x
+      }
+    }
+    abort("no message \{n}")
+  }
+  debug_assert(at(45).reply_to_message_id == Some("station:mac-1:7:20") && at(45).thread_root_message_id == Some("station:mac-1:7:20"), "the thread of the one answered, not held: " + at(45).thread_root_message_id.unwrap_or(""))
+  // (the page before: 20 quotes 15, so 45's thread is 15's)
+  h.cmd(CoreCmd::LoadOlder("station:mac-1:7"))
+  let older : Array[String] = []
+  for n in 10..<40 {
+    older.push(station_reply_entry(n, "person", if n == 20 { "\"quotes\":[{\"ts\":\"t15\",\"text\":\"part\"}]" } else { "" }))
+  }
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + older.join(",") + "]}").to_bytes()))
+  debug_assert(at(20).thread_root_message_id == Some("station:mac-1:7:15"), "20 answers 15")
+  debug_assert(at(45).reply_to_message_id == Some("station:mac-1:7:20") && at(45).thread_root_message_id == Some("station:mac-1:7:15"), "45 in the thread 20 is in: " + at(45).thread_root_message_id.unwrap_or(""))
+}
+
+test "stations: a person's message quoting one on a page not read yet answers it under a name of its own, with what answers it in turn; the page come, the message quoted" {
+  // (held from 40 on; 45 quotes the message written at t15, not held; 46 answers 45)
+  let sb : Array[String] = []
+  for n in 40..<52 {
+    sb.push(station_reply_entry(n, if n == 46 { "agent" } else { "person" }, if n == 45 { "\"quotes\":[{\"ts\":\"t15\",\"text\":\"part\"}]" } else if n == 46 { "\"answers\":45" } else { "" }))
+  }
+  let h = station_chat_with(sb.join(","))
+  let at = fn(n : Int) -> comma_protocol::SalixMessage {
+    for x in station_chat_messages_shown(h) {
+      if x.message_id == "station:mac-1:7:\{n}" {
+        return x
+      }
+    }
+    abort("no message \{n}")
+  }
+  let waits = Some("station:mac-1:7:ts:t15")
+  debug_assert(at(45).reply_to_message_id == waits && at(45).thread_root_message_id == waits, "the thread of the message quoted, not held: " + at(45).thread_root_message_id.unwrap_or(""))
+  debug_assert(at(46).reply_to_message_id == Some("station:mac-1:7:45") && at(46).thread_root_message_id == waits, "what answers it is in that thread")
+  debug_assert(at(44).thread_root_message_id == Some("station:mac-1:7:44") && at(44).reply_to_message_id.is_none(), "one quoting nothing starts its own")
+  h.cmd(CoreCmd::LoadOlder("station:mac-1:7"))
+  let older : Array[String] = []
+  for n in 1..<40 {
+    older.push(station_reply_entry(n, "person", ""))
+  }
+  h.mesh_done(last_ask(h).0, MeshResult::MeshAnswered(200, [], ("{\"entries\":[" + older.join(",") + "]}").to_bytes()))
+  debug_assert(at(45).reply_to_message_id == Some("station:mac-1:7:15") && at(45).thread_root_message_id == Some("station:mac-1:7:15"), "the message quoted, once held: " + at(45).thread_root_message_id.unwrap_or(""))
+  debug_assert(at(46).thread_root_message_id == Some("station:mac-1:7:15"), "and what answers it")
+}
+
+test "stations: a quote of a message the chat never held, all of it read, answers nothing" {
+  let h = station_chat_with(station_reply_entry(1, "person", "") + "," + station_reply_entry(2, "person", "\"quotes\":[{\"ts\":\"elsewhere\",\"text\":\"part\"}]"))
+  let ms = station_chat_messages_shown(h)
+  debug_assert(ms[1].reply_to_message_id.is_none() && ms[1].thread_root_message_id == Some("station:mac-1:7:2"), "its own thread: " + ms[1].thread_root_message_id.unwrap_or(""))
+}

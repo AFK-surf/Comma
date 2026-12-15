@@ -1,0 +1,471 @@
+// Wave B1: the local run bound in the host (#7611): the station's calls on their own worker, the scope as the account,
+// workspace and this computer give it, what Settings and the preview's window are told, the launch through the Apply's
+// station target; the live diagnostics on Settings' state (#7536); the card host's `[windowCorner]` lines (#7781).
+// Every station and server answer here is made up.
+
+import "comma_app"
+import "comma_app_state"
+import "ui"
+
+fn lr_cfg(session~ : String = "sess-1") -> ProactivityConfig {
+  ProactivityConfig::{
+    ..default_proactivity_config(),
+    proactivity_enabled: true,
+    sensor_enabled: true,
+    workspace_id: "ws-1",
+    session_id: session,
+    device_id: "dev-1",
+    sole_member_personal: true,
+    automatic_messages: true,
+  }
+}
+
+let lr_state : String = "{\"state\":{\"preferences\":[{\"runtime\":\"codex\",\"enabled\":true,\"updated_at_ms\":5},{\"runtime\":\"claude\",\"enabled\":true,\"available\":false,\"updated_at_ms\":5}],\"choice\":{\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\"},\"revision\":3}}"
+
+// (a host signed in as Lin with its station calls and API calls held, as the workers would take them)
+fn lr_host(
+  cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)],
+  api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)],
+  live~ : Mutex[ProactivityLiveGate] = proactivity_live_gate(),
+  ports~ : PreviewWindowPorts = preview_window_ports(),
+) -> ProactivityHost {
+  let cw : ui::Worker[LocalCliCmd, LocalCliEv] = ui::Worker::inline(fn(cmd, emit) { cli.push((cmd, emit)) })
+  let aw : ui::Worker[ProactivityApiCmd, ProactivityApiEv] = ui::Worker::inline(fn(cmd, emit) { api.push((cmd, emit)) })
+  let h = ProactivityHost::new(None, None, supported=true, api_worker=Some(aw), local_cli_worker=Some(cw), now_ms=fn() { 1797300000000L }, home_directory="/Users/lin", live~, preview_ports=ports)
+  h.apply_service_effects(h.service.sync_config(lr_cfg()))
+  h.set_run_identity("u-lin", "Lin", "Smoke Workspace")
+  h
+}
+
+// (a draft shown in the preview, as the API answers it: d-1 rev 2 under mk-1 unless said)
+fn lr_show_preview(h : ProactivityHost, api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)], draft_id~ : String = "d-1", draft_rev~ : Int = 2, mail_key~ : String = "mk-1") -> Unit {
+  h.open_draft_preview(draft_id, Some(draft_rev))
+  let now = 1797300000000L
+  let mut at = api.length() - 1
+  while at > 0 && !(api[at].0 is ProactivityApiCmd::PreviewDraft(_, _, _, _)) { at -= 1 }
+  let x = api[at]
+  if x.0 is ProactivityApiCmd::PreviewDraft(pid, _, _, _) {
+    {
+      (x.1)(ProactivityApiEv::PreviewDone(pid, Ok(ProactiveDraftPreview::{
+        draft_id, draft_rev, row_generation: 7, mail_key, intent_epoch: "ie-1", evidence_rev: "ev-1",
+        title: "Q4 Rollout", body_markdown: "# Plan", artifact_kind: PreviewArtifactKind::Prd, artifact_mime: "text/markdown",
+        image_base64: "", demo_html: "", snapshot_at_ms: now - 1000L, valid_until_ms: now + 12000L, expires_at_ms: now + 60000L,
+        stale_unverified: false, discussion_updated: false, contributing_sources: [].to_imm(),
+      })))
+    }
+  }
+  h.drain()
+}
+
+fn lr_what(c : LocalCliCmd) -> String {
+  let (_, _, w) = lr_ask(c)
+  w
+}
+
+fn lr_loaded(h : ProactivityHost) -> String {
+  match h.settings_runtime().local_cli {
+    Some(v) => if v.loaded { "loaded" } else if v.failed { "failed" } else { "reading" }
+    None => "none"
+  }
+}
+
+fn lr_ask(c : LocalCliCmd) -> (Int, Int, String) {
+  match c { LocalCliCmd::Ask(id, gen, _, m, p, _, _) => (id, gen, m + " " + p) }
+}
+
+test "local run (#7611): the scope's tools are read on the station worker and reach Settings and the preview's window" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  debug_assert(cli.length() == 1, "one read asked of the worker")
+  let (id, _, what) = lr_ask(cli[0].0)
+  debug_assert(what == "GET /local/proactive-cli/preferences?user_id=u-lin&workspace_id=ws-1&device_id=dev-1", what)
+  debug_assert(lr_loaded(h) == "reading", "reading")
+  (cli[0].1)(LocalCliEv::Named("lin-mac"))
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, lr_state))))
+  h.drain()
+  match h.settings_runtime().local_cli {
+    Some(v) => debug_assert(v.loaded && v.tools.length() == 2 && v.choice == Some(("codex", "/Users/lin/code")), "Settings shows the tools and the choice")
+    None => debug_assert(false, "a scope")
+  }
+  let lr = h.preview_window_model.local_run.untracked()
+  debug_assert(lr.user_display == "Lin" && lr.workspace_name == "Smoke Workspace" && lr.device_name == "lin-mac", "the scope's names")
+  debug_assert(lr.runtimes.length() == 1 && lr.runtimes[0].runtime == "codex" && lr.remembered_runtime == Some("codex") && lr.remembered_dir == "/Users/lin/code", "only a tool on and available is offered")
+  debug_assert(cli.length() == 1, "this computer's name changes no scope")
+  h.dispose()
+}
+
+test "local run (#7611): a call from the account before is let go: the worker never sends it, its late answer shows nowhere" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let live = proactivity_live_gate()
+  let h = lr_host(cli, api, live~)
+  let (id1, _, _) = lr_ask(cli[0].0)
+  h.apply_service_effects(h.service.sync_config(lr_cfg(session="sess-2")))
+  h.set_run_identity("u-kai", "Kai", "Smoke Workspace")
+  debug_assert(cli.length() == 2, "the new account's read asked")
+  let (_, _, what2) = lr_ask(cli[1].0)
+  debug_assert(what2.contains("user_id=u-kai"), what2)
+  // (the worker, at the old call: its generation is gone, so it is not sent)
+  let tmp = "/tmp/comma-lrh-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(tmp + "/run")
+  let _ = fs_write_atomic(tmp + "/local-admin.token", "tok\n", mode_0600=true)
+  let _ = fs_write_atomic(tmp + "/run/local-admin.address", tmp + "/none.sock\n", mode_0600=true)
+  let said : Array[String] = []
+  local_cli_step(LocalStationAdmin::new(tmp), live, cli[0].0, fn(ev : LocalCliEv) { if ev is LocalCliEv::Answered(_, Err(code)) { said.push(code) } })
+  debug_assert(said == ["aborted"], "not sent")
+  (cli[0].1)(LocalCliEv::Answered(id1, Ok((200, lr_state))))
+  h.drain()
+  debug_assert(lr_loaded(h) == "reading", "Lin's answer shows nothing to Kai")
+  // (a call whose canSend falls before the worker takes it is not sent either)
+  let wanted = [true]
+  let told : Array[String] = []
+  h.cli_ask(local_cli_state_call(LocalCliWho::{ user_id: "u-kai", workspace_id: "ws-1", device_id: "dev-1" }), fn() { wanted[0] }, fn(r) {
+    told.push(match r { Ok(_) => "ok"; Err(e) => e.code })
+  })
+  wanted[0] = false
+  h.drain()
+  said.clear()
+  local_cli_step(LocalStationAdmin::new(tmp), live, cli[2].0, fn(ev : LocalCliEv) { if ev is LocalCliEv::Answered(_, Err(code)) { said.push(code) } })
+  debug_assert(said == ["aborted"], "canSend asked again before it goes")
+  // (the host ending lets every call go)
+  h.dispose()
+  debug_assert(told == ["aborted"], "told once, when the host ends")
+}
+
+fn lr_req(c : ProactivityApiCmd) -> Int {
+  match c { ProactivityApiCmd::ApplyTask(_, _, _, _, _, _, _, _, call) => call.req_id; _ => -1 }
+}
+
+test "local run (#7611): a Task run here goes as the Apply's station target; its answer is its own by request id; only the server's own refusal says its code" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let draft = LocalRunDraft::{ workspace_id: "ws-1", draft_id: "d-1", draft_rev: 2, mail_key: "mk-1", intent_epoch: "ie-1" }
+  let launch = LocalRunLaunch::{ draft, device_id: "dev-1", runtime: "codex", target_dir: "/Users/lin/code", action_generation: "lcg_1" }
+  let answers : Array[String] = []
+  let k = fn(a : LocalRunAnswer) { answers.push(if a.ok { "ok" } else { a.error_code.unwrap_or("") }) }
+  h.launch_here(launch, k)
+  debug_assert(api.length() == 1, "one Apply")
+  let (_, path, body) = encode_proactivity_api_request(api[0].0)
+  debug_assert(path == "/v1/comma/proactive/proposals/mk-1/apply" && body.contains("\"lane\":\"R\",\"draft_id\":\"d-1\",\"draft_rev\":2,\"intent_epoch\":\"ie-1\",\"mode\":\"task\",\"target\":{\"kind\":\"station\",\"device_id\":\"dev-1\",\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\",\"action_generation\":\"lcg_1\"}"), body)
+  // (one Apply of the draft at a time, whichever way: the row's own check reads the same flight)
+  h.launch_here(launch, k)
+  h.launch_here(LocalRunLaunch::{ ..launch, device_id: "dev-2" }, k)
+  debug_assert(h.send_preview_apply(draft, None) == Err("in_flight") && h.service.in_flight_applies.contains("mk-1#2"), "the preview's sandbox Apply and the row wait too")
+  debug_assert(answers == ["in_flight", "device_mismatch"] && api.length() == 1, "one at a time, on this device only")
+  let epoch = h.service.governance.auth_epoch
+  let r1 = lr_req(api[0].0)
+  // (another Apply's answer for the same draft settles nothing here, and does nothing at all)
+  let opened : Array[String] = []
+  h.set_on_open_task(fn(t : MadeTask) { opened.push(t.conversation_id) })
+  (api[0].1)(ProactivityApiEv::ApplyTaskDone("mk-1", Some(2), epoch, false, ApplyTaskResult::Created("t-9", "c-9", None, false), r1 + 100))
+  (api[0].1)(ProactivityApiEv::ApplyTaskDone("mk-1", Some(2), epoch, true, ApplyTaskResult::Created("t-9", "c-9", None, false), r1))
+  h.drain()
+  debug_assert(answers.length() == 2, "a foreign request id is not this launch's answer")
+  debug_assert(opened.length() == 0 && h.send_preview_apply(draft, None) == Err("in_flight"), "no Task opened, the draft's Apply still out")
+  (api[0].1)(ProactivityApiEv::ApplyTaskDone("mk-1", Some(2), epoch, false, parse_apply_task_result_json(409, "{\"error\":\"local_cli_preference_disabled\",\"retryable\":true}"), r1))
+  h.drain()
+  let answer = fn(status : Int, body : String) {
+    h.launch_here(launch, k)
+    let c = api[api.length() - 1]
+    (c.1)(ProactivityApiEv::ApplyTaskDone("mk-1", Some(2), epoch, false, parse_apply_task_result_json(status, body), lr_req(c.0)))
+    h.drain()
+  }
+  answer(503, "{\"error\":\"busy\",\"retryable\":false}")
+  answer(200, "{\"ok\":true}")
+  answer(429, "{\"error\":\"rate_limited\",\"retryable\":true}")
+  answer(0, "")
+  answer(403, "{\"error\":\"forbidden\",\"retryable\":\"no\"}")
+  let lb = StringBuilder::new()
+  for _ in 0..<65 { lb.write_string("e") }
+  answer(400, "{\"error\":\"" + lb.to_string() + "\"}")
+  debug_assert(answers == ["in_flight", "device_mismatch", "local_cli_preference_disabled", "outcome_unknown", "outcome_unknown", "rate_limited", "outcome_unknown", "outcome_unknown", "outcome_unknown"], "only a 4xx with the server's own well-formed error is a refusal")
+  // (an account switch while it is out: it may already be starting)
+  h.launch_here(launch, k)
+  h.apply_service_effects(h.service.sync_config(lr_cfg(session="sess-2")))
+  debug_assert(answers.length() == 10 && answers[9] == "outcome_unknown", "outcome_unknown across the switch")
+  h.dispose()
+}
+
+test "local run (#7611): the preview's tool, folder and target follow the tools read, a revoke and an account switch" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let m = h.preview_window_model
+  let (id, _, _) = lr_ask(cli[0].0)
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, lr_state))))
+  h.drain()
+  debug_assert(m.selected_target.untracked() == comma_app::ProactiveTaskTarget::Station("codex") && m.picked_runtime.untracked() == "codex" && m.picked_dir.untracked() == "/Users/lin/code", "the first tools read: the remembered tool and folder")
+  // (the remembered tool turned off: back to the cloud sandbox, no folder)
+  let origin = match h.local_origin() { Some(o) => o; None => { debug_assert(false, "a scope"); return } }
+  h.local_run.refresh_local_run(origin)
+  let (id2, _, _) = lr_ask(cli[1].0)
+  (cli[1].1)(LocalCliEv::Answered(id2, Ok((200, "{\"state\":{\"preferences\":[{\"runtime\":\"codex\",\"enabled\":false,\"updated_at_ms\":6},{\"runtime\":\"cursor\",\"enabled\":true,\"updated_at_ms\":6}],\"choice\":null,\"revision\":4}}"))))
+  h.drain()
+  debug_assert(m.selected_target.untracked() == comma_app::ProactiveTaskTarget::Sandbox && m.picked_dir.untracked() == "" && m.picked_runtime.untracked() == "cursor", "revoked: the sandbox")
+  // (another account: nothing of Lin's stays picked)
+  m.picked_dir.set("/Users/lin/secret")
+  m.local_panel_open.set(true)
+  h.apply_service_effects(h.service.sync_config(lr_cfg(session="sess-2")))
+  h.set_run_identity("u-kai", "Kai", "Smoke Workspace")
+  debug_assert(m.picked_dir.untracked() == "" && !m.local_panel_open.untracked() && m.selected_target.untracked() == comma_app::ProactiveTaskTarget::Sandbox, "cleared on the switch")
+  h.dispose()
+}
+
+test "local run (#7611): a revoke still reaches the station for its own scope after a switch; its answer shows nowhere" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let live = proactivity_live_gate()
+  let h = lr_host(cli, api, live~)
+  let (id, _, _) = lr_ask(cli[0].0)
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, lr_state))))
+  h.drain()
+  let origin = match h.local_origin() { Some(o) => o; None => { debug_assert(false, "a scope"); return } }
+  h.local_run.set_local_cli_preference(origin, "codex", false)
+  h.local_run.set_local_cli_preference(origin, "codex", true, revision=Some(3))
+  let revoke = cli[1].0
+  let grant = cli[2].0
+  let must = fn(c : LocalCliCmd) -> String { match c { LocalCliCmd::Ask(_, _, _, m, _, b, must) => m + (if must { " must " } else { " " }) + b.unwrap_or("") } }
+  debug_assert(must(revoke) == "PUT must {\"user_id\":\"u-lin\",\"workspace_id\":\"ws-1\",\"device_id\":\"dev-1\",\"runtime\":\"codex\",\"enabled\":false}" && must(grant).starts_with("PUT {"), "only the revoke must go, as Lin's")
+  h.apply_service_effects(h.service.sync_config(lr_cfg(session="sess-2")))
+  h.set_run_identity("u-kai", "Kai", "Smoke Workspace")
+  // (the worker, after the switch: the grant is let go; the revoke goes, as Lin's)
+  let tmp = "/tmp/comma-lrr-" + comma_net::os_random_i64().abs().to_string()
+  let _ = fs_mkdir_private(tmp)
+  let _ = fs_mkdir_private(tmp + "/run")
+  let _ = fs_write_atomic(tmp + "/local-admin.token", "tok\n", mode_0600=true)
+  let addr = test_ipc_addr(tmp, "admin")
+  let _ = fs_write_atomic(tmp + "/run/local-admin.address", addr + "\n", mode_0600=true)
+  let listener = match comma_tls::local_ipc_listen(addr) { Ok(l) => l; Err(e) => { debug_assert(false, "listen: " + e); return } }
+  let said : Array[String] = []
+  let step = fn(c : LocalCliCmd) { local_cli_step(LocalStationAdmin::new(tmp), live, c, fn(ev : LocalCliEv) { if ev is LocalCliEv::Answered(_, r) { said.push(match r { Ok((st, _)) => st.to_string(); Err(code) => code }) } }) }
+  step(grant)
+  let cap = serve_and_capture(listener, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+  step(revoke)
+  let sent = read_and_free_capture(cap)
+  listener.close()
+  debug_assert(said == ["aborted", "200"], "the grant not sent; the revoke sent")
+  debug_assert(sent.contains("PUT /local/proactive-cli/preferences HTTP/1.1") && sent.contains("\"user_id\":\"u-lin\"") && sent.contains("\"enabled\":false"), "as Lin's: " + sent)
+  let (rid, _, _) = lr_ask(revoke)
+  (cli[1].1)(LocalCliEv::Answered(rid, Ok((200, lr_state))))
+  h.drain()
+  debug_assert(lr_loaded(h) == "reading", "Lin's answer shows nothing to Kai")
+  h.dispose()
+}
+
+test "local run (#7611): closing the preview lets a call waiting on its draft go at once" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let live = proactivity_live_gate()
+  let h = lr_host(cli, api, live~)
+  let shown = [true]
+  h.cli_ask(local_cli_state_call(LocalCliWho::{ user_id: "u-lin", workspace_id: "ws-1", device_id: "dev-1" }), fn() { shown[0] }, fn(_r) { () })
+  let (id, _, _) = lr_ask(cli[cli.length() - 1].0)
+  shown[0] = false
+  h.sync_preview_state_to_window(ProactiveDraftPreviewState::None)
+  debug_assert(live.with_lock(fn(g : ProactivityLiveGate) -> Bool { g.cli_vetoed.contains(id) }), "vetoed before the next frame")
+  h.dispose()
+}
+
+test "local run (#7611): each draft the preview opens reads the tools again; the remembered tool and folder run as remembered, any other only once confirmed" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let (id, _, _) = lr_ask(cli[0].0)
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, lr_state))))
+  h.drain()
+  lr_show_preview(h, api)
+  debug_assert(h.preview_manager.shown() is Some(_), "the draft shown")
+  debug_assert(cli.length() == 2 && lr_what(cli[1].0).starts_with("GET /local/proactive-cli/preferences?"), "its tools read again")
+  let (id2, _, _) = lr_ask(cli[1].0)
+  (cli[1].1)(LocalCliEv::Answered(id2, Ok((200, lr_state))))
+  h.drain()
+  h.convert_preview_to_task(comma_app::ProactiveTaskTarget::Station("codex"), "/Users/lin/code")
+  debug_assert(cli.length() == 3, "one call")
+  match cli[2].0 {
+    LocalCliCmd::Ask(_, _, _, m, p, b, _) =>
+      debug_assert(m == "POST" && p == "/local/proactive-cli/confirmations" && b.unwrap_or("").contains("\"remembered\":true"), "the remembered run is confirmed as remembered")
+  }
+  let (id3, _, _) = lr_ask(cli[2].0)
+  (cli[2].1)(LocalCliEv::Answered(id3, Ok((409, "{\"error\":\"no\"}"))))
+  h.drain()
+  h.preview_window_model.busy_action.set("")
+  h.convert_preview_to_task(comma_app::ProactiveTaskTarget::Station("codex"), "/Users/lin/other")
+  debug_assert(cli.length() == 3 && h.preview_window_model.local_panel_open.untracked(), "another folder, unconfirmed: the panel opens, nothing is asked")
+  h.convert_preview_to_task(comma_app::ProactiveTaskTarget::Station("codex"), "/Users/lin/other", confirmed=true)
+  match cli[3].0 {
+    LocalCliCmd::Ask(_, _, _, m, p, b, _) =>
+      debug_assert(m == "PUT" && p == "/local/proactive-cli/choice" && b.unwrap_or("").contains("\"target_dir\":\"/Users/lin/other\",\"revision\":3"), "another folder: the choice set with the revision first")
+  }
+  h.dispose()
+}
+
+test "diagnostics (#7536): Settings' state carries the live trigger diagnostics, status only" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  debug_assert(h.settings_runtime().diagnostics == comma_app_state::proactivity_diagnostics_none, "nothing yet")
+  let _ = h.hot_pool.admit(HotFileAdmission::new("/Users/lin/Downloads/a.md", HotFileSource::DownloadComplete))
+  let d = h.settings_runtime().diagnostics
+  debug_assert(d == h.diagnostics() && d.pool_t0_count == 1 && d.pool_total_count >= 1, "the pool's sizes said")
+  h.dispose()
+}
+
+test "file card host (#7781): only whole `[windowCorner]` lines of its stderr are kept, and what is held is bounded" {
+  let (h1, l1) = file_card_stderr_lines("", "[windowCorner] placed corner=tr\nsome path /Users/lin/secret.md\n\n  [windowCorner] again  \n[windowCor")
+  debug_assert(l1 == ["[windowCorner] placed corner=tr", "[windowCorner] again"] && h1 == "[windowCor", "kept")
+  let (h2, l2) = file_card_stderr_lines(h1, "ner] split\n")
+  debug_assert(l2 == ["[windowCorner] split"] && h2 == "", "a line across reads")
+  let big = StringBuilder::new()
+  for _ in 0..<5000 { big.write_string("x") }
+  let (h3, l3) = file_card_stderr_lines("", big.to_string())
+  debug_assert(h3 == "" && l3.length() == 0, "an unfinished line past 4096 is dropped")
+}
+
+test "local run (#7611): two drafts' Applies out at once are each settled by their own request id" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let a = LocalRunDraft::{ workspace_id: "ws-1", draft_id: "d-1", draft_rev: 2, mail_key: "mk-1", intent_epoch: "ie-1" }
+  let b = LocalRunDraft::{ workspace_id: "ws-1", draft_id: "d-2", draft_rev: 1, mail_key: "mk-2", intent_epoch: "ie-2" }
+  let answers : Array[String] = []
+  h.launch_here(LocalRunLaunch::{ draft: a, device_id: "dev-1", runtime: "codex", target_dir: "/Users/lin/code", action_generation: "lcg_1" }, fn(x) { answers.push(x.error_code.unwrap_or("ok")) })
+  debug_assert(h.send_preview_apply(b, None) is Ok(_) && api.length() == 2, "B goes while A is out")
+  let epoch = h.service.governance.auth_epoch
+  (api[1].1)(ProactivityApiEv::ApplyTaskDone("mk-2", Some(1), epoch, false, ApplyTaskResult::Created("t-2", "c-2", None, false), lr_req(api[1].0)))
+  h.drain()
+  debug_assert(answers.length() == 0, "B's answer is not A's")
+  (api[0].1)(ProactivityApiEv::ApplyTaskDone("mk-1", Some(2), epoch, false, parse_apply_task_result_json(409, "{\"error\":\"target_dir_missing\"}"), lr_req(api[0].0)))
+  h.drain()
+  debug_assert(answers == ["target_dir_missing"], "A answered by its own")
+  h.dispose()
+}
+
+test "local run (#7611): a folder picked late is not told to the choice after an account switch" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let picked : Array[Option[Option[String]]] = [None]
+  let ports = PreviewWindowPorts::{ ..preview_window_ports(), pick_folder: fn() { Some(fn() { picked[0] }) } }
+  let h = lr_host(cli, api, ports~)
+  let m = h.preview_window_model
+  let cb = h.preview_callbacks()
+  // (Lin's panel asks for a folder; the system answers after the switch to Kai)
+  m.local_panel_open.set(true)
+  let _ = (cb.on_pick_directory)()
+  h.apply_service_effects(h.service.sync_config(lr_cfg(session="sess-2")))
+  h.set_run_identity("u-kai", "Kai", "Smoke Workspace")
+  m.local_panel_open.set(true)
+  picked[0] = Some(Some("/Users/lin/private"))
+  h.drain()
+  debug_assert(m.picked_dir.untracked() == "", "Lin's folder never reaches Kai's choice")
+  // (the same choice still open: told)
+  picked[0] = None
+  let _ = (cb.on_pick_directory)()
+  picked[0] = Some(Some("/Users/kai/code"))
+  h.drain()
+  debug_assert(m.picked_dir.untracked() == "/Users/kai/code", "told while the same choice is open")
+  h.dispose()
+}
+
+test "local run (#7611): the panel's tool follows the tools offered, and a tool not offered never runs" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let m = h.preview_window_model
+  let (id, _, _) = lr_ask(cli[0].0)
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, "{\"state\":{\"preferences\":[{\"runtime\":\"codex\",\"enabled\":true,\"updated_at_ms\":5},{\"runtime\":\"claude\",\"enabled\":true,\"updated_at_ms\":5}],\"choice\":{\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\"},\"revision\":3}}"))))
+  h.drain()
+  m.picked_runtime.set("claude")
+  let origin = match h.local_origin() { Some(o) => o; None => { debug_assert(false, "a scope"); return } }
+  h.local_run.refresh_local_run(origin)
+  let (id2, _, _) = lr_ask(cli[1].0)
+  (cli[1].1)(LocalCliEv::Answered(id2, Ok((200, "{\"state\":{\"preferences\":[{\"runtime\":\"codex\",\"enabled\":true,\"updated_at_ms\":6},{\"runtime\":\"cursor\",\"enabled\":true,\"updated_at_ms\":6}],\"choice\":{\"runtime\":\"codex\",\"target_dir\":\"/Users/lin/code\"},\"revision\":4}}"))))
+  h.drain()
+  debug_assert(m.picked_runtime.untracked() == "codex", "claude replaced by cursor: the panel's tool is one offered")
+  // (claude, no longer offered, asked to run on the draft shown: nothing is asked of the station)
+  lr_show_preview(h, api)
+  let n = cli.length()
+  m.local_panel_open.set(false)
+  h.convert_preview_to_task(comma_app::ProactiveTaskTarget::Station("claude"), "/Users/lin/code", confirmed=true)
+  debug_assert(cli.length() == n && m.local_panel_open.untracked(), "not run; the panel opens")
+  h.dispose()
+}
+
+test "apply answers (#5): the 200 and 409 shapes as applyTaskSchema and existingTaskIdSchema say" {
+  let long = StringBuilder::new()
+  for _ in 0..<129 { long.write_string("a") }
+  let id = long.to_string()
+  let created = fn(body : String) { parse_apply_task_result_json(200, body) is ApplyTaskResult::Created(_, _, _, _) }
+  let recovered = fn(t : String) { parse_apply_task_result_json(409, "{\"error\":\"already_accepted\",\"task_id\":\"" + t + "\",\"group_id\":\"g:1\",\"conversation_id\":\"c-1.x_2\"}") is ApplyTaskResult::AlreadyAccepted409(_, _, _) }
+  debug_assert(recovered(id) && !recovered("t?1") && !recovered("t/1") && !recovered(".."), "409: only [A-Za-z0-9._:-], 1 to 256")
+  debug_assert(created("{\"ok\":true,\"task_id\":\"" + id + "\",\"conversation_id\":\"c-1\"}"), "200: a 129-character id")
+  debug_assert(!created("{\"ok\":true,\"task_id\":\"t-1\",\"conversation_id\":\"c-1\",\"group_id\":123}"), "group_id of another kind")
+  debug_assert(!created("{\"ok\":true,\"task_id\":\"t-1\",\"conversation_id\":\"c-1\",\"group_id\":\"\"}"), "an empty group_id")
+  debug_assert(!created("{\"ok\":true,\"task_id\":\"t-1\",\"conversation_id\":\"c-1\",\"recovered\":\"yes\"}"), "recovered of another kind")
+  debug_assert(created("{\"ok\":true,\"task_id\":\"t-1\",\"conversation_id\":\"c-1\",\"group_id\":\"g-1\",\"recovered\":true}"), "well formed")
+}
+
+test "preview actions (#4): a draft's convert answers only its own draft; another draft shown is never busy or failed by it" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h = lr_host(cli, api)
+  let m = h.preview_window_model
+  let (id, _, _) = lr_ask(cli[0].0)
+  (cli[0].1)(LocalCliEv::Answered(id, Ok((200, lr_state))))
+  h.drain()
+  let epoch = h.service.governance.auth_epoch
+  // (1: A's sandbox convert out, B shown: B at once not busy; A's failure says nothing on B; B converts)
+  lr_show_preview(h, api)
+  h.convert_preview_to_task(comma_app::ProactiveTaskTarget::Sandbox, "")
+  let a_apply = api[api.length() - 1]
+  debug_assert(m.busy_action.untracked() == "convert", "A busy")
+  lr_show_preview(h, api, draft_id="d-2", draft_rev=1, mail_key="mk-2")
+  debug_assert(m.busy_action.untracked() == "" && m.action_error.untracked() == "", "B not busy")
+  (a_apply.1)(ProactivityApiEv::ApplyTaskDone("mk-1", Some(2), epoch, false, ApplyTaskResult::Failed("draft_stale", false, true), lr_req(a_apply.0)))
+  h.drain()
+  debug_assert(m.action_error.untracked() == "", "A's failure not on B")
+  let n = api.length()
+  h.convert_preview_to_task(comma_app::ProactiveTaskTarget::Sandbox, "")
+  debug_assert(api.length() == n + 1 && m.busy_action.untracked() == "convert", "B converts")
+  h.dispose()
+  // (2: A runs here, B shown converts to the sandbox, A's run fails: B still busy, no error)
+  let cli2 : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api2 : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let h2 = lr_host(cli2, api2)
+  let m2 = h2.preview_window_model
+  let (id2, _, _) = lr_ask(cli2[0].0)
+  (cli2[0].1)(LocalCliEv::Answered(id2, Ok((200, lr_state))))
+  h2.drain()
+  lr_show_preview(h2, api2)
+  h2.convert_preview_to_task(comma_app::ProactiveTaskTarget::Station("codex"), "/Users/lin/code")
+  let conf = cli2[cli2.length() - 1]
+  debug_assert(m2.busy_action.untracked() == "convert", "A runs here")
+  lr_show_preview(h2, api2, draft_id="d-2", draft_rev=1, mail_key="mk-2")
+  h2.convert_preview_to_task(comma_app::ProactiveTaskTarget::Sandbox, "")
+  debug_assert(m2.busy_action.untracked() == "convert", "B converts")
+  let (cid, _, _) = lr_ask(conf.0)
+  (conf.1)(LocalCliEv::Answered(cid, Ok((409, "{\"error\":\"target_dir_missing\"}"))))
+  h2.drain()
+  debug_assert(m2.busy_action.untracked() == "convert" && m2.action_error.untracked() == "", "A's failure leaves B as it is")
+  h2.dispose()
+}
+
+test "local run (#7611): a folder asked in a panel closed and opened again is not told to the new panel" {
+  let cli : Array[(LocalCliCmd, (LocalCliEv) -> Unit)] = []
+  let api : Array[(ProactivityApiCmd, (ProactivityApiEv) -> Unit)] = []
+  let picked : Array[Option[Option[String]]] = [None]
+  let ports = PreviewWindowPorts::{ ..preview_window_ports(), pick_folder: fn() { Some(fn() { picked[0] }) } }
+  let h = lr_host(cli, api, ports~)
+  let m = h.preview_window_model
+  let cb = h.preview_callbacks()
+  m.set_local_panel_open(true)
+  let _ = (cb.on_pick_directory)()
+  m.set_local_panel_open(false)
+  m.set_local_panel_open(true)
+  picked[0] = Some(Some("/Users/lin/first"))
+  h.drain()
+  debug_assert(m.picked_dir.untracked() != "/Users/lin/first", "the first panel's folder not told to the second")
+  h.dispose()
+}

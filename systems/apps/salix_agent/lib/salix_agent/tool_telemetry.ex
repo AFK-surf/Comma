@@ -153,7 +153,6 @@ defmodule SalixAgent.ToolTelemetry do
       "timeout" -> "timeout"
       "crashed" -> "crashed"
       "exception" -> "exception"
-      "capped" -> "capped"
       "tool_error" -> "tool_error"
       "vm_" <> _ -> "vm_error"
       nil -> "tool_error"

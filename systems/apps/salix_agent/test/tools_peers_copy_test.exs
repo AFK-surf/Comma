@@ -274,6 +274,54 @@ defmodule SalixAgent.ToolsPeersCopyTest do
     assert {:ok, "- boss"} = AgentWorkspace.read(peer["agent_id"], "/memory/semantic/people.md")
   end
 
+  # A peer copy commits outside the call's events: a turn group triage started
+  # for a batch with an app's message reaches neither memory nor the plan.
+  test "a group triage turn copies nothing into a peer's memory or plan", %{
+    tenant: tenant,
+    group: group,
+    caller: caller,
+    peer: peer,
+    ctx: ctx
+  } do
+    seed_file!(caller["agent_id"], "/out/note.md", "injected")
+    seed_file!(peer["agent_id"], "/memory/semantic/people.md", "- boss")
+    seed_file!(peer["agent_id"], "/PLAN.md", "- plan")
+    triage_id = "im_provider:slack:imc_1:triage:bat_1"
+
+    ctx =
+      Map.merge(ctx, %{
+        tenant_id: tenant,
+        group_id: group,
+        source_message_ids: [triage_id],
+        trusted_origins: [
+          %{
+            "provider" => "slack",
+            "source_actor_type" => "provider_user",
+            "source_message_id" => triage_id,
+            "provider_context" => %{"event_id" => "triage:bat_1", "triage_contains_app" => true}
+          }
+        ]
+      })
+
+    for path <- ["/memory/semantic/people.md", "/PLAN.md"] do
+      assert_raise RuntimeError, ~r/group triage started/, fn ->
+        Peers.copy(
+          %{
+            "src_environment" => "vfs",
+            "src_path" => "/out/note.md",
+            "dst_environment" => "vfs",
+            "dst_path" => path,
+            "dst_agent_id" => peer["agent_id"]
+          },
+          ctx
+        )
+      end
+    end
+
+    assert {:ok, "- boss"} = AgentWorkspace.read(peer["agent_id"], "/memory/semantic/people.md")
+    assert {:ok, "- plan"} = AgentWorkspace.read(peer["agent_id"], "/PLAN.md")
+  end
+
   # ---- Validation / error surface ----
 
   test "an agent_id from a different group is out of scope", %{ctx: ctx} do

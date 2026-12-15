@@ -72,6 +72,7 @@ test "screen frames: what the client writes: ack, keyframe, control, input, the 
   let i = screen_input(json::Json::obj([("type", json::Json::Str("keydown")), ("code", json::Json::Str("KeyA"))]))
   debug_assert(i[0].to_int() == SCREEN_INPUT && i.slice(5, i.length()).to_string() == "{\"type\":\"keydown\",\"code\":\"KeyA\"}", "input")
   debug_assert(screen_ask(["h265", "h264"], false) == "{\"codecs\":[\"h265\",\"h264\"],\"control\":false}", "ask")
+  debug_assert(screen_ask(["h264"], false, apps=["Safari"]) == "{\"codecs\":[\"h264\"],\"control\":false,\"apps\":[\"Safari\"]}", "an app view's apps")
   debug_assert(screen_view_path("display") == "/screens/display/view", "display")
   debug_assert(screen_view_path("simulator:A1 B") == "/screens/simulator%3AA1%20B/view", "a device's id encoded")
 }

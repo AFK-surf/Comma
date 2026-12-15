@@ -68,8 +68,8 @@ test "Home calendar: Don't see your mailbox? writes to support from the mail app
   }
   debug_assert(opened.length() == 1, "one link opened: " + opened.join(" "))
   let url = opened[0]
-  debug_assert(url.starts_with("mailto:support@cue.surf?subject=" + uri_component("Please support my mailbox in Comma") + "&body="), "to support, the subject: " + url)
-  debug_assert(url.contains(uri_component("Mailbox or calendar I use")), "the body's template: " + url)
+  debug_assert(url.starts_with("mailto:support@cue.surf?subject=" + comma_app_state::uri_component("Please support my mailbox in Comma") + "&body="), "to support, the subject: " + url)
+  debug_assert(url.contains(comma_app_state::uri_component("Mailbox or calendar I use")), "the body's template: " + url)
   t.dispose()
 }
 

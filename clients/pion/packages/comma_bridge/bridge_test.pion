@@ -608,7 +608,7 @@ test "thread_of omits internal Thinking/ToolUse blocks like React and skips Tool
     title: "Config check",
     rows: [comma_core::ChatRow::Message(m1), comma_core::ChatRow::Message(m2)],
     composer: "",
-    has_older: false,
+    has_older: false, older_cursor: "",
     loading: false,
     loading_older: false,
     live: true,

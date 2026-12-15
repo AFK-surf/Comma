@@ -30,42 +30,44 @@ let built: string;
 test.beforeAll(async () => {
   built = await sharedBuildDir("mini-app-runtime", async (output) => {
     // The shipped runtime, the window security and the preload.
-    await build({
-      entryPoints: [resolve("packages/chat-contract/src/mini-app/runtime.ts")],
-      outfile: join(output, "runtime.cjs"),
-      bundle: true,
-      minify: true,
-      platform: "node",
-      format: "cjs",
-    });
-    await build({
-      entryPoints: [resolve("apps/electron/src/main/security.ts")],
-      outfile: join(output, "security.cjs"),
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      external: ["electron"],
-    });
-    await build({
-      entryPoints: [resolve("apps/electron/src/preload/index.ts")],
-      outfile: join(output, "preload.cjs"),
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      external: ["electron"],
-    });
-    await build({
-      entryPoints: {
-        "device-choosers": resolve("apps/electron/src/main/mini-app-devices.ts"),
-        clock: resolve("apps/electron/src/main/clock.ts"),
-      },
-      outdir: output,
-      outExtension: { ".js": ".cjs" },
-      bundle: true,
-      platform: "node",
-      format: "cjs",
-      external: ["electron"],
-    });
+    await Promise.all([
+      build({
+        entryPoints: [resolve("packages/chat-contract/src/mini-app/runtime.ts")],
+        outfile: join(output, "runtime.cjs"),
+        bundle: true,
+        minify: true,
+        platform: "node",
+        format: "cjs",
+      }),
+      build({
+        entryPoints: [resolve("apps/electron/src/main/security.ts")],
+        outfile: join(output, "security.cjs"),
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        external: ["electron"],
+      }),
+      build({
+        entryPoints: [resolve("apps/electron/src/preload/index.ts")],
+        outfile: join(output, "preload.cjs"),
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        external: ["electron"],
+      }),
+      build({
+        entryPoints: {
+          "device-choosers": resolve("apps/electron/src/main/mini-app-devices.ts"),
+          clock: resolve("apps/electron/src/main/clock.ts"),
+        },
+        outdir: output,
+        outExtension: { ".js": ".cjs" },
+        bundle: true,
+        platform: "node",
+        format: "cjs",
+        external: ["electron"],
+      }),
+    ]);
     // The scheme and handler as Main registers them (src/main/protocol.ts).
     await writeFile(
       join(output, "main.cjs"),

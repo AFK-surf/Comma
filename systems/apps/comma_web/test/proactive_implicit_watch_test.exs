@@ -308,14 +308,15 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
     end
   end
 
-  describe "implicit watch delivery, budgets, kill-switch, and Benchmark A lifecycle" do
-    test "hands off with automatic: true and proactive_handoff: true, spends ordinary budget, and respects kill-switch",
+  describe "implicit watch delivery, kill-switch, and Benchmark A lifecycle" do
+    test "hands off with automatic: true and proactive_handoff: true and respects kill-switch",
          f do
       implicit_row = insert_watch!(f, "hz-housing-watch", implicit: true)
       explicit_row = insert_watch!(f, "explicit-watch", implicit: false, source_ref: "explicit-1")
 
       {:ok, status_before} = HomeMail.status(f.user, %{}, f.ctx.group_id)
-      handoff_before = status_before["automatic_budget"]["remaining"]
+      assert status_before["automatic_enabled"] == true
+      refute Map.has_key?(status_before, "automatic_budget")
 
       monitor = Enum.find(status_before["monitors"], &(&1["key"] == "hz-housing-watch"))
       assert monitor["implicit"] == true
@@ -340,7 +341,6 @@ defmodule CommaWeb.ProactiveImplicitWatchTest do
       assert input[:trusted_origin]["proactive_handoff"] == true
 
       {:ok, status_after} = HomeMail.status(f.user, %{}, f.ctx.group_id)
-      assert status_after["automatic_budget"]["remaining"] == handoff_before - 1
 
       key = MailInteraction.key("web", "hz-housing:hz-housing-watch")
       entry = Enum.find(status_after["sources"], &(&1["key"] == key))

@@ -71,8 +71,8 @@ struct SpeechTextTests {
 
 struct SpeechPauseTests {
     /// Plays 20 ms buffers: (decibels, seconds) runs, and returns the times pauses completed.
-    private func pauses(_ runs: [(Double, Double)]) -> [Double] {
-        var pause = SpeechPause()
+    private func pauses(_ runs: [(Double, Double)], length: Double = SpeechPause.length) -> [Double] {
+        var pause = SpeechPause(length: length)
         var time = 0.0
         var found: [Double] = []
         for (decibels, seconds) in runs {
@@ -89,6 +89,12 @@ struct SpeechPauseTests {
         #expect(pauses([
             (-60, 1), (-30, 0.5), (-58, 0.3), (-30, 1), (-60, 0.8), (-30, 0.5), (-60, 2),
         ]) == [3.4, 4.7])
+    }
+
+    @Test func aShorterPauseCompletesSooner() {
+        // Quick CUA's 0.3 s: the same words pause 0.3 s after they end, not 0.6 s.
+        #expect(pauses([(-60, 1), (-30, 0.5), (-60, 1)], length: 0.3) == [1.8])
+        #expect(pauses([(-60, 1), (-30, 0.5), (-60, 1)]) == [2.1])
     }
 
     @Test func steadyNoiseIsNotSpeech() {

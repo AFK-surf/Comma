@@ -41,6 +41,7 @@ defmodule SalixEnv.Protocol do
     "delete" => 30_000,
     "stat" => 30_000,
     "list" => 30_000,
+    "find_files" => 15_000,
     "glob" => 60_000,
     "grep" => 60_000,
     "exec" => 120_000,

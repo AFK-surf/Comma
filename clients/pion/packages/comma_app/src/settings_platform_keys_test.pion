@@ -96,3 +96,20 @@ test "Composer (P-42): the dictation button's keys are ⌃ D on the Mac and Ctrl
     t.dispose()
   }
 }
+
+test "Settings (P-84): Debug › Quick Control Computer is the Mac's, off by default, and kept when turned on" {
+  set_locale(comma_i18n::Locale::En)
+  for platform in [comma_app_state::Platform::MacOS, comma_app_state::Platform::Windows] {
+    let mac = platform == comma_app_state::Platform::MacOS
+    let (m, t) = pk_settings(platform, comma_app_state::SettingsTab::Debug)
+    let name = msg("settings_debug_quick_control_computer")
+    debug_assert(pk_words(t).contains(msg("settings_debug_quick_control_computer_title")) == mac, "mac=\{mac}: its section on the Mac only")
+    if mac {
+      debug_assert(!m.pref_on(comma_app_state::quick_cua_pref, false), "off by default")
+      t.click(view::Role::Switch, label=name)
+      t.run_for(300.0)
+      debug_assert(m.pref_on(comma_app_state::quick_cua_pref, false), "turned on and kept")
+    }
+    t.dispose()
+  }
+}

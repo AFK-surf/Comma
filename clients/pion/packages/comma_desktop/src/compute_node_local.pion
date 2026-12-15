@@ -1,0 +1,330 @@
+// This Mac's own environments, as Electron's local-operator.ts (`LocalComputeOperator`) reads them: one page of the
+// Host's `local-environments` and its fixed-size `local-disk` summary, never one call per environment. Each row gets
+// a key this launch keeps while the row is the same environment (same boot, id, registration, allocation and
+// revision), and the workload target the cloud maps it by. Local disposals (`local-compute-disposals`) are only read
+// here: the last one's outcome, and the request a Host data reset captures and marks superseded once it completed. A
+// record that cannot be read or written is said, never taken for none.
+
+import "json"
+
+///|
+/// The cloud's handle of an environment's workload (install-authorization.ts `LocalWorkloadTarget`).
+#derive(Eq)
+pub struct LocalWorkloadTarget {
+  pub registration_id : String
+  pub allocation_id : String
+  pub generation : String
+}
+
+// (what a key stands for: the disposal target's kind and id, the row's identity, and its workload target)
+struct LocalTarget {
+  kind : String
+  id : String
+  identity : String
+  workload : Option[LocalWorkloadTarget]
+}
+
+///|
+/// One environment as the page lists it (LocalComputeOverview.environments): its key, label, origin ("local" |
+/// "remote"), state, private disk and when it was sampled ("" none), whether it can be disposed of here, the
+/// Registration scope it shares a disposal with (key and label, "" none), and the cloud's permissions (false until the
+/// account maps it).
+pub struct LocalEnvironment {
+  pub key : String
+  pub label : String
+  pub origin : String
+  pub state : String
+  pub private_disk_bytes : String
+  pub sampled_at : String
+  pub can_dispose_local : Bool
+  pub scope_key : String
+  pub scope_label : String
+  pub can_read_workloads : Bool
+  pub can_operate : Bool
+}
+
+///|
+/// The last local disposal (LocalComputeOverview.disposal): its request, its Host operation ("" none), its outcome
+/// ("completed" | "pending" | "unknown" | "superseded") and, superseded, the data reset that did it.
+#derive(Eq)
+pub struct LocalDisposal {
+  pub request_id : String
+  pub operation_id : String
+  pub outcome : String
+  pub reset_request_id : String
+}
+
+///|
+/// This Mac's environments (LocalComputeOverview): "available", "unavailable" or "capability_missing"; when and on
+/// which boot it was read; the disk when both reads name that boot (`disk_unreadable`: its summary could not be read
+/// as the page reads one, so the disk shown before stays, no longer fresh); the rows, the last disposal and the next
+/// page.
+pub struct LocalOverview {
+  pub availability : String
+  pub collected_at : String
+  pub boot_id : String
+  pub disk : Option[comma_app::ComputeDisk]
+  pub disk_unreadable : Bool
+  pub environments : Array[LocalEnvironment]
+  pub disposal : Option[LocalDisposal]
+  pub next_cursor : String
+}
+
+///|
+/// The local operator over the installed `helper`, its disposal records in `dir`.
+pub struct LocalOperator {
+  ports : ComputeHostPorts
+  helper : String
+  dir : String
+  mut targets : Array[(String, LocalTarget)]
+  // (the disposals a completed Host data reset superseded, as read or written: request, reset)
+  supersessions : Map[String, String]
+}
+
+///|
+/// The local operator (electron-main.module.ts: the session's folder's `local-compute-disposals`).
+pub fn LocalOperator::new(ports : ComputeHostPorts, helper : String, dir : String) -> LocalOperator {
+  LocalOperator::{ ports, helper, dir, targets: [], supersessions: Map::new() }
+}
+
+// (one helper command with a JSON body, its answer parsed)
+fn LocalOperator::command(self : LocalOperator, cmd : String, body : json::Json) -> Result[json::Json, ComputeCommandError] {
+  let ask = match json::stringify(body) { Ok(t) => t; Err(_) => return Err(compute_failure("The local request cannot be written.")) }
+  match json::parse((self.ports.run)(self.helper, [cmd, "--service-type", "agent"], ask, 20000)?) {
+    Ok(v) => Ok(v)
+    Err(_) => Err(compute_failure("The local answer is unreadable."))
+  }
+}
+
+// (a record of at most 16 KiB (intent-file.ts `readIntentFile`): None absent, Err unreadable)
+fn LocalOperator::record(self : LocalOperator, path : String) -> Result[Option[json::Json], String] {
+  match (self.ports.read)(path) {
+    Err(true) => Ok(None)
+    Err(false) => Err("The local deletion record is unreadable.")
+    Ok(t) =>
+      if t.length() > compute_record_limit { Err("Saved compute record exceeds its metadata limit.") } else {
+        match json::parse(t) { Ok(v) => Ok(Some(v)); Err(_) => Err("The local deletion record is unreadable.") }
+      }
+  }
+}
+
+// (a canonical unsigned 64-bit decimal)
+fn local_decimal(s : String) -> Bool { comma_app::format_compute_bytes(s) != "—" }
+
+///|
+/// One page of environments from `cursor` ("" first) and the disk (local-operator.ts `overview`): any answer of another
+/// shape is "unavailable" ("capability_missing" where the Host does not have the command), its keys let go.
+pub fn LocalOperator::overview(self : LocalOperator, cursor : String) -> LocalOverview {
+  let disposal = self.latest_disposal()
+  match self.read_page(cursor) {
+    Ok(o) => { ..o, disposal }
+    Err(missing) => {
+      self.targets = []
+      LocalOverview::{
+        availability: if missing { "capability_missing" } else { "unavailable" }, collected_at: "", boot_id: "", disk: None,
+        disk_unreadable: true, environments: [], disposal, next_cursor: "",
+      }
+    }
+  }
+}
+
+fn LocalOperator::read_page(self : LocalOperator, cursor : String) -> Result[LocalOverview, Bool] {
+  let ask = fn(cmd : String, body : json::Json) -> Result[json::Json, Bool] {
+    match self.command(cmd, body) { Ok(v) => Ok(v); Err(e) => Err(e.code == "Unimplemented") }
+  }
+  let page = ask("local-environments", obj(if cursor == "" { [] } else { [("afterId", json::Json::Str(cursor))] }))?
+  let summary = ask("local-disk", obj([]))?
+  // (an optional text field: absent ("") or text; any other type is a wrong answer)
+  let mut bad = false
+  let text = fn(v : json::Json, k : String) -> String {
+    match v.get(k) { None => ""; Some(json::Json::Str(s)) => s; _ => { bad = true; "" } }
+  }
+  let boot = text(page, "bootId")
+  let next = text(page, "nextCursor")
+  let disk_boot = text(summary, "bootId")
+  let disk_at = text(summary, "collectedAt")
+  let rows = match page.get("environments") { None => []; Some(json::Json::Array(r)) if r.length() <= 32 => r; _ => return Err(false) }
+  let dated = match (page.get("collectedAt"), summary.get("collectedAt")) { (Some(json::Json::Str(_)), Some(json::Json::Str(_))) => true; _ => false }
+  // (the disk summary's counts canonical decimals (`diskSummary`); shown only on the page's boot)
+  let disk = match summary.get("guestStateFs") {
+    None => Ok(None)
+    Some(g) => {
+      for k in ["usedBytes", "capacityBytes", "importReservationBytes"] {
+        if !local_decimal(g.get_str(k).unwrap_or("")) { return Err(false) }
+      }
+      compute_disk_json(page, summary)
+    }
+  }
+  if !dated {
+    return Err(false)
+  }
+  let next_targets : Array[(String, LocalTarget)] = []
+  let scopes : Array[(String, String, String)] = []
+  let out : Array[LocalEnvironment] = []
+  for row in rows {
+    let id = row.get_str("id").unwrap_or("")
+    let origin = row.get_str("origin").unwrap_or("")
+    let state = row.get_str("state").unwrap_or("")
+    let reg = text(row, "registrationId")
+    let alloc = text(row, "allocationId")
+    let gen = text(row, "allocationGeneration")
+    let revision = row.get_str("revision").unwrap_or("")
+    let disk_bytes = text(row, "privateDiskBytes")
+    let sampled = text(row, "sampledAt")
+    if bad || id.length() < 1 || id.length() > 200 || !["local", "remote"].contains(origin) || !["unknown", "observed_active", "retired", "vm_stopped"].contains(state) ||
+      !local_decimal(revision) || (gen != "" && !local_decimal(gen)) || (disk_bytes != "" && !local_decimal(disk_bytes)) {
+      return Err(false)
+    }
+    let remote = origin == "remote"
+    let identity = match json::stringify(json::Json::Array([json::Json::Str(boot), json::Json::Str(id), json::Json::Str(reg), json::Json::Str(alloc), json::Json::Str(gen), json::Json::Str(revision)])) { Ok(t) => t; Err(_) => return Err(false) }
+    let target = LocalTarget::{
+      kind: if remote { "LOCAL_DISPOSAL_TARGET_KIND_REGISTRATION" } else { "LOCAL_DISPOSAL_TARGET_KIND_ENVIRONMENT" },
+      id: if remote { reg } else { id }, identity,
+      workload: if reg != "" && alloc != "" && gen != "" && gen != "0" { Some(LocalWorkloadTarget::{ registration_id: reg, allocation_id: alloc, generation: gen }) } else { None },
+    }
+    // (the same environment keeps its key and its target)
+    let mut key = ""
+    let mut kept = target
+    for t in self.targets {
+      if key == "" && t.1.id == target.id && t.1.identity == identity { key = t.0; kept = t.1 }
+    }
+    if key == "" { key = (self.ports.new_id)() }
+    next_targets.push((key, kept))
+    // (a Registration's rows share one disposal: only the first of them offers it)
+    let mut scope_key = ""
+    let mut scope_label = ""
+    if remote && target.id != "" {
+      for s in scopes { if s.0 == target.id { scope_key = s.1; scope_label = s.2 } }
+      if scope_key == "" {
+        scope_key = key
+        scope_label = local_tail(target.id)
+        scopes.push((target.id, scope_key, scope_label))
+      }
+    }
+    let sized = disk_bytes != "" && sampled != ""
+    out.push(LocalEnvironment::{
+      key, label: local_tail(id), origin, state, private_disk_bytes: if sized { disk_bytes } else { "" }, sampled_at: if sized { sampled } else { "" },
+      can_dispose_local: target.id != "" && (scope_key == "" || scope_key == key), scope_key, scope_label, can_read_workloads: false, can_operate: false,
+    })
+  }
+  if bad {
+    return Err(false)
+  }
+  self.targets = next_targets
+  Ok(LocalOverview::{
+    availability: "available", collected_at: disk_at, boot_id: disk_boot, disk: match disk { Ok(d) if boot == disk_boot => d; _ => None },
+    disk_unreadable: disk is Err(_), environments: out, disposal: None, next_cursor: next,
+  })
+}
+
+fn local_tail(s : String) -> String { s.slice(if s.length() > 8 { s.length() - 8 } else { 0 }, s.length()).to_string() }
+
+///|
+/// The workload target of the row `key` named on the last page read (`workloadTarget`); None where it has none.
+pub fn LocalOperator::workload_target(self : LocalOperator, key : String) -> Option[LocalWorkloadTarget] {
+  for t in self.targets {
+    if t.0 == key { return t.1.workload }
+  }
+  None
+}
+
+// (`current.json`'s request: "" none)
+fn LocalOperator::pointer(self : LocalOperator) -> Result[String, String] {
+  match self.record(self.dir + "/current.json")? {
+    None => Ok("")
+    Some(v) => match v.get_str("requestId") { Some(id) if uuid_ok(id) => Ok(id); _ => Err("The local deletion record is unreadable.") }
+  }
+}
+
+///|
+/// The local disposal a Host data reset captures as it is asked (`currentDisposalRequest`): "" none; a pointer that
+/// cannot be read is said, and the reset is not asked.
+pub fn LocalOperator::current_disposal_request(self : LocalOperator) -> Result[String, String] {
+  self.pointer()
+}
+
+// (the reset a completed Host data reset superseded `id` with: "" none; a marker of another request is said)
+fn LocalOperator::superseded(self : LocalOperator, id : String) -> Result[String, String] {
+  match self.supersessions.get(id) { Some(r) => return Ok(r); None => () }
+  match self.record(self.dir + "/superseded/" + id + ".json")? {
+    None => Ok("")
+    Some(v) => {
+      let reset = v.get_str("resetRequestId").unwrap_or("")
+      let strict = match v { json::Json::Object(o) => o.keys().length() == 3; _ => false }
+      if !strict || v.get_i64("version") != Some(1L) || v.get_str("requestId") != Some(id) || !uuid_ok(reset) {
+        return Err("Local reset marker identity changed.")
+      }
+      self.supersessions.set(id, reset)
+      Ok(reset)
+    }
+  }
+}
+
+///|
+/// Marks `disposal` superseded by the completed data reset `reset` (`supersedeAfterHostReset`): this process admits
+/// no late resume of it at once, a marker another wrote is kept, and a marker that cannot be written is said.
+pub fn LocalOperator::supersede_after_host_reset(self : LocalOperator, disposal : String, reset : String) -> Result[Unit, String] {
+  if !uuid_ok(disposal) || !uuid_ok(reset) { return Err("Invalid local reset marker.") }
+  let file = self.dir + "/superseded/" + disposal + ".json"
+  match self.record(file)? {
+    Some(_) => {
+      // (read past the one this process holds: the marker on disk is the one that stands)
+      self.supersessions.remove(disposal)
+      let _ = self.superseded(disposal)?
+      return Ok(())
+    }
+    None => ()
+  }
+  let marker = match json::stringify(obj([("version", json::Json::Int(1L)), ("requestId", json::Json::Str(disposal)), ("resetRequestId", json::Json::Str(reset))])) {
+    Ok(t) => t
+    Err(_) => return Err("The local reset marker cannot be written.")
+  }
+  if !(self.ports.write)(file, marker) { return Err("The local reset marker cannot be written.") }
+  // (read back: what stands on disk is held, never what this process meant to write)
+  self.supersessions.remove(disposal)
+  if self.superseded(disposal)? == "" { return Err("The local reset marker cannot be read back.") }
+  Ok(())
+}
+
+///|
+/// The last disposal as the page shows it (`latestDisposal`): superseded once a data reset marked it, else its Host
+/// operation's word ("unknown" while it cannot be read); None without one, or where its record cannot be read.
+pub fn LocalOperator::latest_disposal(self : LocalOperator) -> Option[LocalDisposal] {
+  let id = match self.pointer() { Ok(x) if x != "" => x; _ => return None }
+  let marked = fn() -> Option[LocalDisposal] {
+    match self.superseded(id) { Ok(r) if r != "" => Some(LocalDisposal::{ request_id: id, operation_id: "", outcome: "superseded", reset_request_id: r }); _ => None }
+  }
+  match marked() { Some(d) => return Some(d); None => () }
+  let saved = match self.record(self.dir + "/" + id + ".json") { Ok(Some(v)) => v; _ => return None }
+  // (the saved request as `savedSchema` takes it: anything less is no disposal shown)
+  let req = match saved.get("request") { Some(r) => r; None => return None }
+  let plan = match req.get("plan") { Some(p) => p; None => return None }
+  let target = plan.get_str("targetId").unwrap_or("")
+  if req.get_str("requestId") != Some(id) || req.get_bool("irreversibleConfirmation") != Some(true) || target.length() < 1 || target.length() > 200 ||
+    !["LOCAL_DISPOSAL_TARGET_KIND_ENVIRONMENT", "LOCAL_DISPOSAL_TARGET_KIND_REGISTRATION"].contains(plan.get_str("targetKind").unwrap_or("")) ||
+    !local_decimal(plan.get_str("revision").unwrap_or("")) {
+    return None
+  }
+  let op = saved.get_str("operationId").unwrap_or("")
+  let unknown = LocalDisposal::{ request_id: id, operation_id: "", outcome: "unknown", reset_request_id: "" }
+  if op == "" { return match marked() { Some(d) => Some(d); None => Some(unknown) } }
+  let mut outcome = "unknown"
+  match self.command("local-operation", obj([("operationId", json::Json::Str(op))])) {
+    Ok(v) =>
+      match v.get("operation") {
+        Some(o) => {
+          let (kind, env) = match o.get("resource") { Some(r) => (r.get_str("kind").unwrap_or(""), r.get_str("environmentId").unwrap_or("")); None => ("", "") }
+          if o.get_str("kind") == Some("local-disposal") && kind == "environment" && env == target && o.get_str("id").unwrap_or("") != "" && o.get_str("requestId").unwrap_or("") != "" {
+            if o.get_str("id") != Some(op) || o.get_str("requestId") != Some(saved.get_str("operationRequestId").unwrap_or(id)) {
+              return match marked() { Some(d) => Some(d); None => Some(unknown) }
+            }
+            outcome = if o.get_str("state") == Some("OPERATION_STATE_SUCCEEDED") { "completed" } else { "pending" }
+          }
+        }
+        None => ()
+      }
+    // (the original receipt stays readable once its Host is back)
+    Err(_) => ()
+  }
+  match marked() { Some(d) => Some(d); None => Some(LocalDisposal::{ request_id: id, operation_id: op, outcome, reset_request_id: "" }) }
+}

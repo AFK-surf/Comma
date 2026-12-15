@@ -45,6 +45,8 @@ type SlotPresentation = {
   actorRole?: "router" | "worker" | undefined;
   state: ChatParticipantStatus["state"] | "waiting";
   workingProvider?: ChatParticipantStatus["workingProvider"];
+  executionSummary?: string | undefined;
+  executionStartedAt?: number | undefined;
 };
 
 export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
@@ -61,6 +63,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   workerVendor,
   onSwitchRun,
   workerStarting = false,
+  liveMilestone,
 }: {
   activity?: ChatActivity | undefined;
   participantStatus: ChatParticipantStatus | undefined;
@@ -85,6 +88,8 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   onSwitchRun?: (() => void) | undefined;
   /** In a Task: it reads as working without ParticipantStatus (before first report, or an active sandbox turn; `workerStarting`). */
   workerStarting?: boolean | undefined;
+  /** In a Task: latest unsettled milestone title for the current round. */
+  liveMilestone?: string | undefined;
 }) {
   const messages = useCommaMessages();
   const locale = useCommaLocale();
@@ -93,6 +98,23 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   const participant = participantPresentation(participantStatus, messages, locale);
   const taskPresentations = participantStatuses?.flatMap((taskParticipant) => {
     const presentation = participantPresentation(taskParticipant, messages, locale);
+    const executionSummary =
+      taskParticipant.state === "active"
+        ? taskParticipant.toolGoal?.trim() ||
+          toolActivityLabel(
+            messages,
+            taskParticipant.toolName,
+            "running",
+            taskParticipant.toolTarget
+          ) ||
+          toolActivityLabel(messages, taskParticipant.waitTool, "running")
+        : undefined;
+    const executionStartedAt =
+      taskParticipant.state === "active" &&
+      taskParticipant.waitTool &&
+      taskParticipant.waitStartedAt !== undefined
+        ? taskParticipant.waitStartedAt
+        : undefined;
     return presentation
       ? [
           {
@@ -105,6 +127,8 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
                 : routerDisplayName(taskParticipant.name, "Agent"),
             actorId: taskParticipant.actorId,
             actorRole: taskParticipant.actorRole,
+            ...(executionSummary ? { executionSummary } : {}),
+            ...(executionStartedAt !== undefined ? { executionStartedAt } : {}),
           },
         ]
       : [];
@@ -260,6 +284,22 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   const errors = presentations.filter((item) => item.state === "error");
   const named = active.filter((item) => item.name);
   const router = named.find((item) => item.actorRole === "router");
+  const taskLiveExecution =
+    taskSlot && errors.length === 0 && active.length > 0
+      ? (active.find(
+          (item) => item.actorRole !== "router" && item.executionSummary !== undefined
+        ) ?? active.find((item) => item.executionSummary !== undefined))
+      : undefined;
+  const taskWaitedSeconds = useWaitedSeconds(taskLiveExecution?.executionStartedAt);
+  const trimmedMilestone = liveMilestone?.trim();
+  const taskLiveMilestone =
+    taskSlot &&
+    errors.length === 0 &&
+    active.length > 0 &&
+    trimmedMilestone &&
+    active.some((item) => item.actorRole !== "router")
+      ? trimmedMilestone
+      : undefined;
   const workingProvider =
     !taskSlot && errors.length === 0 ? active[0]?.workingProvider : undefined;
   // A lone stop the member fixes themselves (a funding stop, a model nothing
@@ -324,30 +364,48 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
         ? errors
             .map((item) => (item.name ? `${item.name} · ${item.label}` : item.label))
             .join("; ")
-        : named.length > 0
-          ? // Agent names are formatted into the copy; a CJK name sits flush.
-            withRouterNameSpacing(
-              named.length === 1
-                ? messages.chat_active_single({ name: named[0]!.name! })
-                : named.length === 2
-                  ? messages.chat_active_pair({
-                      first: named[0]!.name!,
-                      second: named[1]!.name!,
-                    })
-                  : router
-                    ? messages.chat_active_router_workers({
-                        router: routerName,
-                        count: named.length - 1,
+        : (taskLiveExecution?.executionSummary ??
+          taskLiveMilestone ??
+          (named.length > 0
+            ? // Agent names are formatted into the copy; a CJK name sits flush.
+              withRouterNameSpacing(
+                named.length === 1
+                  ? messages.chat_active_single({ name: named[0]!.name! })
+                  : named.length === 2
+                    ? messages.chat_active_pair({
+                        first: named[0]!.name!,
+                        second: named[1]!.name!,
                       })
-                    : messages.chat_active_workers({ count: named.length })
-            )
-          : (active[0]?.label ?? "")
+                    : router
+                      ? messages.chat_active_router_workers({
+                          router: routerName,
+                          count: named.length - 1,
+                        })
+                      : messages.chat_active_workers({ count: named.length })
+              )
+            : (active[0]?.label ?? "")))
       : (presentations[0]?.label ?? "");
   const summary = notice
     ? taskSlot && errors[0]!.name
       ? `${errors[0]!.name} · ${notice.title}`
       : notice.title
     : statusSummary;
+  const displayedSummary =
+    routerFocusLabel !== undefined && summary === routerFocusLabel
+      ? withWaited(
+          messages,
+          summary,
+          routerWaiting && routerFocus?.mode !== "following" ? waitedSeconds : undefined
+        )
+      : liveExecutionSummary !== undefined &&
+          summary === liveExecutionSummary &&
+          participantStatus?.waitTool
+        ? withElapsed(messages, summary, waitedSeconds)
+        : taskLiveExecution !== undefined &&
+            summary === taskLiveExecution.executionSummary &&
+            taskLiveExecution.executionStartedAt !== undefined
+          ? withElapsed(messages, summary, taskWaitedSeconds)
+          : summary;
   const visible = presentations.length > 0;
   const thinkingBubble = errors.length === 0;
   // Avatars and the detail card belong to the Task work that the line names,
@@ -375,9 +433,11 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
   const screenTasks = focus?.tasks.filter((task) => task.worker) ?? [];
   const detail = cardFocus
     ? ""
-    : presentations
-        .map((item) => (item.name ? `${item.name} · ${item.label}` : item.label))
-        .join("\n");
+    : taskSlot && errors.length === 0 && (taskLiveExecution || taskLiveMilestone)
+      ? displayedSummary
+      : presentations
+          .map((item) => (item.name ? `${item.name} · ${item.label}` : item.label))
+          .join("\n");
 
   return (
     <div
@@ -510,21 +570,7 @@ export const ParticipantStatusSlot = memo(function ParticipantStatusSlot({
             notice={notice ? <StopNoticeContent notice={notice} /> : undefined}
             shimmer={active.length > 0 && errors.length === 0}
             status={errors.length ? "failed" : active.length ? "running" : "complete"}
-            summary={
-              routerFocusLabel !== undefined && summary === routerFocusLabel
-                ? withWaited(
-                    messages,
-                    summary,
-                    routerWaiting && routerFocus?.mode !== "following"
-                      ? waitedSeconds
-                      : undefined
-                  )
-                : liveExecutionSummary !== undefined &&
-                    summary === liveExecutionSummary &&
-                    participantStatus?.waitTool
-                  ? withElapsed(messages, summary, waitedSeconds)
-                  : summary
-            }
+            summary={displayedSummary}
           />
         </ActivityBubble>
       </div>

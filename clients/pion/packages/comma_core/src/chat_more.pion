@@ -72,6 +72,9 @@ pub enum ChatMoreCmd {
   RedeemImClaim(String, Option[String], Bool)
   // Worker session history (group, conversation, participant, optional before cursor); clear.
   LoadSessionHistory(String, String, String, Option[String])
+  // The computer-use card's history (its group, conversation, participant), read and followed apart from the panel's.
+  LoadComputerUseHistory(String, String, String)
+  ClearComputerUseHistory
   ClearSessionHistory
   // Credential-free Public Task / Document Share: load summary (+ first messages page), load next messages page.
   LoadPublicShare(String)
@@ -122,7 +125,7 @@ enum ChatXReq {
   // (token, fallback_provider, workspace_id, replace_existing, attempt)
   ImClaimRedeem(String, String, Option[String], Bool, Int)
   // (history_gen, group, conversation, participant, before)
-  SessionHistory(Int, String, String, String, Option[String])
+  SessionHistory(Int, String, String, String, Option[String], Bool)
 }
 
 // Transient 409 retry schedule matching `clients/packages/core/src/im-guest.ts` `RETRY_DELAYS_MS` (60s total).
@@ -335,16 +338,9 @@ struct ChatXState {
   mut im_claim_asked : Int
   mut im_claim_ended : (Int, String, String)
   mut im_claim_retry : Option[(String, String, Option[String], Bool)]
-  mut history_gen : Int
-  mut history_stream_gen : Int
-  mut history : Option[SessionHistoryCoreView]
-  mut history_stream_id : Option[Int]
-  mut history_reader : comma_protocol::SseReader
-  mut history_retry : Int
-  mut history_checkpoint : Option[String]
-  mut history_ledger_head : Option[String]
-  mut history_pending_recent : Array[comma_protocol::HistoryRecord]
-  mut history_timer : Option[Int]
+  // The Session history the History panel reads, and the one the computer-use card reads (session_history.pion).
+  history : HistorySlot
+  cu_history : HistorySlot
   mut public_share_gen : Int
   mut public_share_token : String
   mut public_share : Option[PublicShareCoreState]
@@ -411,16 +407,8 @@ fn new_chatx_state() -> ChatXState {
     im_claim_asked: 0,
     im_claim_ended: (0, "", ""),
     im_claim_retry: None,
-    history_gen: 0,
-    history_stream_gen: 0,
-    history: None,
-    history_stream_id: None,
-    history_reader: comma_protocol::SseReader::new(),
-    history_retry: 0,
-    history_checkpoint: None,
-    history_ledger_head: None,
-    history_pending_recent: [],
-    history_timer: None,
+    history: history_slot_new(false),
+    cu_history: history_slot_new(true),
     public_share_gen: 0,
     public_share_token: "",
     public_share: None,
@@ -467,7 +455,7 @@ fn Core::im_claim_end(self : Core, outcome : String, provider : String) -> Unit 
 }
 
 pub fn Core::session_history(self : Core) -> Option[SessionHistoryCoreView] {
-  self.chatx.history
+  self.chatx.history.view
 }
 
 pub fn Core::public_share(self : Core) -> Option[(String, PublicShareCoreState)] {
@@ -538,7 +526,8 @@ fn Core::forget_chat_more(self : Core) -> Unit {
   let ps_gen = self.chatx.public_share_gen
   let ps_tok = self.chatx.public_share_token
   let ps = self.chatx.public_share
-  self.close_history_stream()
+  self.close_history_stream(self.chatx.history)
+  self.close_history_stream(self.chatx.cu_history)
   self.chatx = new_chatx_state()
   self.chatx.epoch = e + 1
   self.chatx.ver = v + 1
@@ -1900,83 +1889,11 @@ fn Core::on_chatx_cmd(self : Core, cmd : ChatMoreCmd) -> Unit {
       }
       self.bump_public()
     }
-    ChatMoreCmd::LoadSessionHistory(group, conv, participant, before) => {
-      x.history_gen = x.history_gen + 1
-      let g = x.history_gen
-      let same_target = match x.history {
-        Some(h) if h.group == group && h.conversation == conv && h.participant == participant => true
-        _ => false
-      }
-      if !same_target {
-        x.history_stream_gen = x.history_stream_gen + 1
-        self.close_history_stream()
-        x.history_retry = 0
-        x.history_checkpoint = None
-        x.history_ledger_head = None
-        x.history_pending_recent = []
-      }
-      let cur_records = match (before, x.history) {
-        (Some(_), Some(h)) if same_target => h.records.copy()
-        (None, Some(h)) if same_target => h.records.copy()
-        _ => []
-      }
-      let cur_live = match x.history {
-        Some(h) if same_target => h.live_records.copy()
-        _ => []
-      }
-      let cur_offset = match x.history {
-        Some(h) if same_target => h.clock_offset_ms
-        _ => 0L
-      }
-      let cur_stream = match x.history {
-        Some(h) if same_target => h.stream_status
-        _ => "closed"
-      }
-      let cur_more = match (before, x.history) {
-        (Some(_), Some(h)) if same_target => h.has_more
-        _ => false
-      }
-      let cur_next = match (before, x.history) {
-        (Some(_), Some(h)) if same_target => h.next_before
-        _ => None
-      }
-      let path = comma_protocol::session_history_path(group, conv, participant, before, 50)
-      if self.chatx_json("GET", path, None, ChatXReq::SessionHistory(g, group, conv, participant, before)) {
-        x.history = Some(SessionHistoryCoreView::{
-          group,
-          conversation: conv,
-          participant,
-          records: cur_records,
-          live_records: cur_live,
-          clock_offset_ms: cur_offset,
-          stream_status: cur_stream,
-          loading: true,
-          has_more: cur_more,
-          next_before: cur_next,
-          error: "",
-        })
-        if x.history_stream_id.is_none() && x.history_timer.is_none() {
-          self.open_history_stream()
-        }
-      } else {
-        x.history = Some(SessionHistoryCoreView::{
-          group,
-          conversation: conv,
-          participant,
-          records: cur_records,
-          live_records: cur_live,
-          clock_offset_ms: cur_offset,
-          stream_status: cur_stream,
-          loading: false,
-          has_more: cur_more,
-          next_before: cur_next,
-          error: "unavailable",
-        })
-      }
-      self.bump_chatx()
-    }
+    ChatMoreCmd::LoadSessionHistory(group, conv, participant, before) => self.load_history(x.history, group, conv, participant, before)
+    ChatMoreCmd::LoadComputerUseHistory(group, conv, participant) => self.load_history(x.cu_history, group, conv, participant, None)
+    ChatMoreCmd::ClearComputerUseHistory => self.clear_session_history(x.cu_history)
     ChatMoreCmd::ClearSessionHistory => {
-      self.clear_session_history()
+      self.clear_session_history(x.history)
     }
     ChatMoreCmd::LoadPublicShare(token) => {
       let t = token.trim(" ").to_string()
@@ -2428,11 +2345,12 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
       }
       self.bump_public()
     }
-    ChatXReq::SessionHistory(hgen, group, conv, participant, before) => {
-      if hgen != x.history_gen {
+    ChatXReq::SessionHistory(hgen, group, conv, participant, before, cu) => {
+      let s = if cu { x.cu_history } else { x.history }
+      if hgen != s.gen {
         return
       }
-      let (existing, cur_live, cur_offset, cur_stream, cur_more, cur_next) = match x.history {
+      let (existing, cur_live, cur_offset, cur_stream, cur_more, cur_next) = match s.view {
         Some(h) if h.group == group && h.conversation == conv && h.participant == participant =>
           (h.records, h.live_records, h.clock_offset_ms, h.stream_status, h.has_more, h.next_before)
         _ => return
@@ -2445,29 +2363,29 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
               if page.conversation_id != conv || page.participant_id != participant || cursor_stuck {
                 let keep_more = if before.is_some() { cur_more } else { false }
                 let keep_next = if before.is_some() { cur_next } else { None }
-                x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: "unavailable" })
+                s.view = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: "unavailable" })
               } else {
                 let mut merged = merge_history_records(existing, page.records)
                 if before.is_none() {
                   let head = if page.records.length() > 0 { page.records[page.records.length() - 1].id } else { "0" }
-                  if x.history_ledger_head.is_none() {
-                    x.history_ledger_head = Some(head)
+                  if s.ledger_head.is_none() {
+                    s.ledger_head = Some(head)
                   }
-                  if x.history_pending_recent.length() > 0 {
+                  if s.pending_recent.length() > 0 {
                     let newer : Array[comma_protocol::HistoryRecord] = []
-                    let cmp_head = x.history_ledger_head.unwrap_or(head)
-                    for rec in x.history_pending_recent {
+                    let cmp_head = s.ledger_head.unwrap_or(head)
+                    for rec in s.pending_recent {
                       if compare_history_ids(rec.id, cmp_head) > 0 {
                         newer.push(rec)
                       }
                     }
-                    x.history_pending_recent = []
+                    s.pending_recent = []
                     if newer.length() > 0 {
                       merged = merge_history_records(merged, newer)
                     }
                   }
                 }
-                x.history = Some(SessionHistoryCoreView::{
+                s.view = Some(SessionHistoryCoreView::{
                   group,
                   conversation: conv,
                   participant,
@@ -2485,14 +2403,14 @@ fn Core::on_chatx_answer(self : Core, req : ChatXReq, r : Result[json::Json, (St
             Err(_) => {
               let keep_more = if before.is_some() { cur_more } else { false }
               let keep_next = if before.is_some() { cur_next } else { None }
-              x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: "unavailable" })
+              s.view = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: "unavailable" })
             }
           }
         Err((_, status)) => {
           let err = if status == 403 { "forbidden" } else { "unavailable" }
           let keep_more = if before.is_some() { cur_more } else { false }
           let keep_next = if before.is_some() { cur_next } else { None }
-          x.history = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: err })
+          s.view = Some(SessionHistoryCoreView::{ group, conversation: conv, participant, records: existing, live_records: cur_live, clock_offset_ms: cur_offset, stream_status: cur_stream, loading: false, has_more: keep_more, next_before: keep_next, error: err })
         }
       }
     }
@@ -2693,4 +2611,88 @@ fn Core::on_public_http(self : Core, gen : Int, req : PublicReq, r : HttpResult,
       }
     }
   }
+}
+
+// (a page of `s`'s history read, after `before` (None: the latest); another conversation or participant than it reads
+// lets go of what it read, its stream with it)
+fn Core::load_history(self : Core, s : HistorySlot, group : String, conv : String, participant : String, before : Option[String]) -> Unit {
+  s.gen = s.gen + 1
+  let g = s.gen
+  let same_target = match s.view {
+    Some(h) if h.group == group && h.conversation == conv && h.participant == participant => true
+    _ => false
+  }
+  if !same_target {
+    s.stream_gen = s.stream_gen + 1
+    self.close_history_stream(s)
+    s.retry = 0
+    s.checkpoint = None
+    s.ledger_head = None
+    s.pending_recent = []
+  }
+  let cur_records = match (before, s.view) {
+    (Some(_), Some(h)) if same_target => h.records.copy()
+    (None, Some(h)) if same_target => h.records.copy()
+    _ => []
+  }
+  let cur_live = match s.view {
+    Some(h) if same_target => h.live_records.copy()
+    _ => []
+  }
+  let cur_offset = match s.view {
+    Some(h) if same_target => h.clock_offset_ms
+    _ => 0L
+  }
+  let cur_stream = match s.view {
+    Some(h) if same_target => h.stream_status
+    _ => "closed"
+  }
+  let cur_more = match (before, s.view) {
+    (Some(_), Some(h)) if same_target => h.has_more
+    _ => false
+  }
+  let cur_next = match (before, s.view) {
+    (Some(_), Some(h)) if same_target => h.next_before
+    _ => None
+  }
+  let path = comma_protocol::session_history_path(group, conv, participant, before, 50)
+  if self.chatx_json("GET", path, None, ChatXReq::SessionHistory(g, group, conv, participant, before, s.cu)) {
+    s.view = Some(SessionHistoryCoreView::{
+      group,
+      conversation: conv,
+      participant,
+      records: cur_records,
+      live_records: cur_live,
+      clock_offset_ms: cur_offset,
+      stream_status: cur_stream,
+      loading: true,
+      has_more: cur_more,
+      next_before: cur_next,
+      error: "",
+    })
+    if s.stream_id.is_none() && s.timer.is_none() {
+      self.open_history_stream(s)
+    }
+  } else {
+    s.view = Some(SessionHistoryCoreView::{
+      group,
+      conversation: conv,
+      participant,
+      records: cur_records,
+      live_records: cur_live,
+      clock_offset_ms: cur_offset,
+      stream_status: cur_stream,
+      loading: false,
+      has_more: cur_more,
+      next_before: cur_next,
+      error: "unavailable",
+    })
+  }
+  self.bump_chatx()
+}
+
+///|
+/// The computer-use card's Session history (`ChatMoreCmd::LoadComputerUseHistory`), as `session_history` the panel's.
+pub fn Core::computer_use_history(self : Core) -> Option[SessionHistoryCoreView] {
+  self.chatx.cu_history.view
 }

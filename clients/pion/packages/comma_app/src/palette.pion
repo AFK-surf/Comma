@@ -867,10 +867,10 @@ pub fn preview_shows(st : Option[comma_app_state::TaskPreviewState], read : Opti
 fn preview_thread_node(parent : view::View, m : comma_app_state::AppModel, id : String, messages : () -> Array[comma_app_state::Message], reveal : String) -> Unit {
   let ts = thread_scroll()
   let sc = ts.scroll
-  let _ = live_thread_node(parent, messages, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, scroll=sc, place=ts.place, follows=true, thread=id, reveal~)
+  let _ = live_thread_node(parent, messages, signals::untracked(fn() { m.tasks.get() }), sender=true, tails=false, model=m, scroll=sc, place=ts.place, follows=true, thread=id, reveal~, gathered=ts.gathered)
   let _ = parent.box(fn(b : view::View) -> Unit {
     let _ = b.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(comma_tokens::space_xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
-    b.show(fn() { !chat_in_motion.get(b) && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
+    b.show(fn() { !chat_in_motion.get(b) && !ts.gathered.get() && sc.reach() - sc.drawn(b.tree) > comma_tokens::space_3xl }, fn(p : view::View) -> Unit {
       let _ = p.points(view::Live::Is(true))
       let _ = back_to_bottom(p, fn() { follow_foot(ts) })
     }, at_once=true)

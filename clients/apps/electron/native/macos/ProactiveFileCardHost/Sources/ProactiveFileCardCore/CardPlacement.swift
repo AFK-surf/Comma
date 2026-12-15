@@ -114,6 +114,65 @@ public enum CardPlacementSolver {
         return .failure(.noRoom)
     }
 
+    /// Margin from the focused window's (or screen's) bottom-right corner.
+    public static let cornerInset: CGFloat = 16
+
+    /// Minimum visible window size that can hold a corner-anchored card with `cornerInset` on every edge.
+    public static func minimumWindowSize(for cardSize: CGSize) -> CGSize {
+        CGSize(width: cardSize.width + cornerInset * 2, height: cardSize.height + cornerInset * 2)
+    }
+
+    /// Bottom-right corner of the focused normal window (inset `cornerInset`), or of the screen holding
+    /// `pointerLocation` when there is no focused normal window. Always clamped inside `screen.visibleFrame`
+    /// inset by `cornerInset` so the Dock, menu bar, and display edges never clip the card.
+    public static func placeWindowCorner(
+        cardSize: CGSize,
+        windowFrame: CGRect?,
+        pointerLocation: CGPoint,
+        screens: [(frame: CGRect, visibleFrame: CGRect)]
+    ) -> Result<CardPlacement, CardSkipReason> {
+        guard let pointerScreen = screen(for: CGRect(origin: pointerLocation, size: .zero), among: screens) else {
+            return .failure(.noScreen)
+        }
+        let screen: (frame: CGRect, visibleFrame: CGRect)
+        let anchorArea: CGRect
+        if let window = windowFrame,
+           window.width > 0, window.height > 0,
+           window.origin.x.isFinite, window.origin.y.isFinite,
+           window.width.isFinite, window.height.isFinite
+        {
+            let overlapsAny = screens.contains { !$0.frame.intersection(window).isNull }
+            screen = overlapsAny ? (Self.screen(for: window, among: screens) ?? pointerScreen) : pointerScreen
+            let visibleWindow = window.intersection(screen.visibleFrame)
+            let minSize = minimumWindowSize(for: cardSize)
+            anchorArea = (!visibleWindow.isNull && visibleWindow.width >= minSize.width && visibleWindow.height >= minSize.height)
+                ? visibleWindow
+                : screen.visibleFrame
+        } else {
+            screen = pointerScreen
+            anchorArea = screen.visibleFrame
+        }
+
+        let rawX = anchorArea.maxX - cornerInset - cardSize.width
+        let rawY = anchorArea.minY + cornerInset
+        let safe = screen.visibleFrame.insetBy(dx: cornerInset, dy: cornerInset)
+        let x: CGFloat = if safe.width >= cardSize.width {
+            min(max(rawX, safe.minX), safe.maxX - cardSize.width)
+        } else {
+            max(screen.visibleFrame.minX, screen.visibleFrame.maxX - cardSize.width)
+        }
+        let y: CGFloat = if safe.height >= cardSize.height {
+            min(max(rawY, safe.minY), safe.maxY - cardSize.height)
+        } else {
+            screen.visibleFrame.minY
+        }
+        return .success(CardPlacement(
+            cardFrame: CGRect(x: x, y: y, width: cardSize.width, height: cardSize.height),
+            opensUpward: false,
+            anchorUnitX: 1
+        ))
+    }
+
     /// The display holding most of the box; the nearest one when the box is on none.
     static func screen(
         for anchor: CGRect,

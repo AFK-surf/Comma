@@ -3,7 +3,9 @@
 // `no_proxy`/`NO_PROXY`; the lower-case name wins), else the system's settings (macOS `scutil --proxy`, Windows'
 // Internet Options, GNOME's gsettings or KDE's kioslaverc). A loopback host never goes through one. Only an HTTP
 // proxy is spoken (an HTTPS request tunnels through it with CONNECT, transport.pion); a SOCKS or HTTPS proxy, or an
-// automatic configuration script (PAC), leaves the request direct.
+// automatic configuration script (PAC), leaves the request direct. The environment's HTTPS proxy (`https://`, TLS to
+// the proxy itself) is kept apart (`ProxySettings::secure`) for what tunnels through it with TLS inside TLS (a phone
+// passkey's caBLE tunnel, comma_desktop's passkey_host.pion).
 
 import "base64"
 import "comma_protocol"
@@ -19,15 +21,27 @@ pub struct ProxyServer {
   pub authorization : Option[String]
 }
 
-// The proxies for HTTPS and HTTP requests, and the hosts that go direct (NO_PROXY's entries).
+// The proxies for HTTPS and HTTP requests, the HTTPS proxy for HTTPS requests that the environment names in place of
+// `https` (never `for_origin`'s), and the hosts that go direct (NO_PROXY's entries).
 pub struct ProxySettings {
   pub https : Option[ProxyServer]
   pub http : Option[ProxyServer]
+  pub secure : Option[ProxyServer]
   pub bypass : Array[String]
 }
 
 pub fn ProxySettings::direct() -> ProxySettings {
-  ProxySettings::{ https: None, http: None, bypass: [] }
+  ProxySettings::{ https: None, http: None, secure: None, bypass: [] }
+}
+
+// The proxy a tunnel to `o` goes through, as Chromium resolves it for Electron: (true, p) an HTTPS proxy (TLS to it,
+// CONNECT inside), (false, p) an HTTP one; None: direct.
+pub fn ProxySettings::tunnel_for(self : ProxySettings, o : Origin) -> Option[(Bool, ProxyServer)] {
+  match (self.for_origin(o), self.secure) {
+    (Some(p), _) => Some((false, p))
+    (None, Some(s)) if o.scheme == "https" && !bypasses(self.bypass, o.host, o.port) => Some((true, s))
+    _ => None
+  }
 }
 
 // The proxy a request to `o` goes through; None: direct.
@@ -62,18 +76,29 @@ fn strip_brackets(h : String) -> String {
 // A proxy's URL as the environment and the system settings write it: `http://user:pass@host:port`, or `host:port`
 // (HTTP); the port 80 when none is named. None for any other scheme (socks5://, https://) or what does not parse.
 pub fn parse_proxy_url(text : String) -> Option[ProxyServer] {
+  proxy_url_as(text, "http")
+}
+
+// An HTTPS proxy's URL (`https://host:port`, the port 443 when none is named); None for any other.
+pub fn parse_secure_proxy_url(text : String) -> Option[ProxyServer] {
+  proxy_url_as(text, "https")
+}
+
+fn proxy_url_as(text : String, scheme : String) -> Option[ProxyServer] {
   let t = trimmed(text)
   if t == "" {
     return None
   }
   let lower = comma_protocol::ascii_lower(t)
   let full = if lower.contains("://") {
-    if !lower.starts_with("http://") {
+    if !lower.starts_with(scheme + "://") {
       return None
     }
     t
-  } else {
+  } else if scheme == "http" {
     "http://" + t
+  } else {
+    return None
   }
   match url::Url::parse(full) {
     Err(_) => None
@@ -82,7 +107,7 @@ pub fn parse_proxy_url(text : String) -> Option[ProxyServer] {
       if host == "" {
         return None
       }
-      let port = u.port().unwrap_or(80)
+      let port = u.port().unwrap_or(if scheme == "https" { 443 } else { 80 })
       let user = url::percent_decode_str(u.username())
       let authorization = if user == "" {
         None
@@ -138,6 +163,7 @@ pub fn proxy_settings_from_env(get : (String) -> String) -> Option[ProxySettings
   Some(ProxySettings::{
     https: parse_proxy_url(if https_v != "" { https_v } else { all_v }),
     http: parse_proxy_url(if http_v != "" { http_v } else { all_v }),
+    secure: parse_secure_proxy_url(if https_v != "" { https_v } else { all_v }),
     bypass: split_hosts(first(["no_proxy", "NO_PROXY"])),
   })
 }
@@ -437,7 +463,7 @@ pub fn parse_scutil_proxy(text : String) -> ProxySettings {
     let h = if host.contains(":") && !host.starts_with("[") { "[" + host + "]" } else { host }
     parse_proxy_url(h + ":" + port.to_string())
   }
-  ProxySettings::{ https: pick("HTTPS"), http: pick("HTTP"), bypass }
+  ProxySettings::{ https: pick("HTTPS"), http: pick("HTTP"), secure: None, bypass }
 }
 
 // Windows' Internet Options proxy (`host:port` for every scheme, or `http=a:1;https=b:2`) and its bypass list
@@ -464,7 +490,7 @@ pub fn parse_windows_proxy(server : String, override : String) -> ProxySettings 
     https = parse_proxy_url(s)
     http = parse_proxy_url(s)
   }
-  ProxySettings::{ https, http, bypass: split_hosts(override) }
+  ProxySettings::{ https, http, secure: None, bypass: split_hosts(override) }
 }
 
 fn gsettings_value(v : String) -> String {
@@ -532,7 +558,7 @@ pub fn parse_gsettings_proxy(text : String) -> ProxySettings {
     }
     None => None
   }
-  ProxySettings::{ https, http, bypass }
+  ProxySettings::{ https, http, secure: None, bypass }
 }
 
 // KDE's `kioslaverc`: its proxies when its type is manual (`ProxyType=1`). A proxy is written `http://host:port` or
@@ -562,7 +588,7 @@ pub fn parse_kioslaverc(text : String) -> ProxySettings {
     let sp = v.index_of(" ")
     parse_proxy_url(if sp > 0 { v.slice(0, sp) + ":" + trimmed(v.slice(sp + 1, v.length())) } else { v })
   }
-  ProxySettings::{ https: pick("httpsProxy"), http: pick("httpProxy"), bypass: split_hosts(vals.get("NoProxyFor").unwrap_or("")) }
+  ProxySettings::{ https: pick("httpsProxy"), http: pick("httpProxy"), secure: None, bypass: split_hosts(vals.get("NoProxyFor").unwrap_or("")) }
 }
 
 fn os_proxy_settings(w : World) -> ProxySettings {

@@ -83,15 +83,6 @@
       scale var(--motion-duration-state-change) var(--motion-easing-smooth-out);
   }
 
-  .chat-panel-media-control[data-pointer-pressed="true"] {
-    scale: var(--motion-scale-pressed);
-    transition:
-      color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
-      background-color var(--motion-duration-state-change)
-        var(--motion-easing-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
-  }
-
   .chat-panel-media-control:is(:disabled, [aria-disabled="true"]),
   .chat-panel-image-action:is(:disabled, [aria-disabled="true"]),
   .chat-panel-media-preview-action:is(:disabled, [aria-disabled="true"]) {
@@ -949,15 +940,6 @@
     }
   }
 
-  .chat-panel-image-action[data-pointer-pressed="true"] {
-    scale: var(--motion-scale-pressed);
-    transition:
-      color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
-      background-color var(--motion-duration-state-change)
-        var(--motion-easing-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
-  }
-
   .chat-panel-image-action:focus-visible {
     box-shadow: var(--shadow-focus-gray-shadow-xs);
   }
@@ -1342,16 +1324,6 @@
       inset 0 0 0 var(--border-width-0-5) var(--color-alpha-black-10),
       var(--shadow-sm);
     color: var(--color-base-black);
-  }
-
-  .chat-panel-media-preview-close[data-pointer-pressed="true"],
-  .chat-panel-media-preview-action[data-pointer-pressed="true"] {
-    scale: var(--motion-scale-pressed);
-    transition:
-      color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
-      background-color var(--motion-duration-state-change)
-        var(--motion-easing-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
   }
 
   .chat-panel-media-preview-close:focus-visible,

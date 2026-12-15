@@ -81,6 +81,9 @@ defmodule SalixMCP.Builtins do
         %{"id" => id, "name" => name, "category" => category}
       end)
 
+  @doc "The official hosted Slack MCP id (`mcp1_0000000000000000008`)."
+  def slack_mcp_id, do: @slack_mcp_id
+
   @doc "The Mac apps MCP served by the Comma desktop app (see SalixMCP.Connection client_mcp)."
   def mac_apps_mcp_id, do: @mac_apps_mcp_id
 

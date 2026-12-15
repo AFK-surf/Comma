@@ -5,7 +5,6 @@ defmodule Salix.Bindings.MeetingActivationTest do
     scope: ["Elixir.SalixWeb", "Elixir.SalixEnv", "Elixir.SalixMeet"]
 
   alias Salix.Bindings.MeetingActivation
-  alias Salix.Bindings.MeetingActivationCapability
   alias Salix.Bindings.FeishuMeetingOwnerResolver
   alias Salix.Bindings.LarkMeetingOwnerResolver
   alias Salix.Control
@@ -83,18 +82,12 @@ defmodule Salix.Bindings.MeetingActivationTest do
     def get_session_messages(_agent_id, _session_id), do: {:error, :not_found}
   end
 
-  defmodule FakeMeetingActivationCapability do
-    def issue(_state, _owners), do: {:ok, "test-meeting-activation-ref"}
-  end
-
   setup do
     previous = %{
       s3_backend: SystemsRuntime.get_env(:salix_store, :s3_backend),
       agent_delivery: SystemsRuntime.get_env(:salix_im, :agent_delivery_mod),
       enabled: SystemsRuntime.get_env(:salix_meet, :meeting_activation_enabled),
       feishu_enabled: SystemsRuntime.get_env(:salix_meet, :meeting_feishu_activation_enabled),
-      activation_capability:
-        SystemsRuntime.get_env(:salix_web, :meeting_activation_capability_mod),
       test_pid: SystemsRuntime.get_env(:salix_web, :meeting_activation_test_pid),
       test_result: SystemsRuntime.get_env(:salix_web, :meeting_activation_test_result),
       lose_first_ack: SystemsRuntime.get_env(:salix_web, :meeting_activation_lose_first_ack)
@@ -104,12 +97,6 @@ defmodule Salix.Bindings.MeetingActivationTest do
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, RecordingAgentDelivery)
     SystemsRuntime.put_env(:salix_meet, :meeting_activation_enabled, true)
     SystemsRuntime.put_env(:salix_meet, :meeting_feishu_activation_enabled, true)
-
-    SystemsRuntime.put_env(
-      :salix_web,
-      :meeting_activation_capability_mod,
-      FakeMeetingActivationCapability
-    )
 
     SystemsRuntime.put_env(:salix_web, :meeting_activation_test_pid, SystemsRuntime.Proc.self())
     SystemsRuntime.put_env(:salix_web, :meeting_activation_test_result, {:ok, :created})
@@ -149,12 +136,6 @@ defmodule Salix.Bindings.MeetingActivationTest do
         :salix_meet,
         :meeting_feishu_activation_enabled,
         previous.feishu_enabled
-      )
-
-      restore_env(
-        :salix_web,
-        :meeting_activation_capability_mod,
-        previous.activation_capability
       )
 
       restore_env(:salix_web, :meeting_activation_test_pid, previous.test_pid)
@@ -223,16 +204,6 @@ defmodule Salix.Bindings.MeetingActivationTest do
     assert payload[:content] =~ "meeting.submit_summary"
     assert payload[:content] =~ "Read all pages"
     params = %{"meeting_id" => state["meeting_id"], "request_id" => request["request_id"]}
-
-    assert :ok =
-             Salix.Bindings.RouterMeetingSummary.authorize(state["group_id"], params, %{
-               acting: {:person, origin, nil}
-             })
-
-    assert {:error, :meeting_summary_request_required} =
-             Salix.Bindings.RouterMeetingSummary.authorize("another-group", params, %{
-               acting: {:person, origin, nil}
-             })
 
     assert {:error, :router_current_human_request_required} =
              Salix.Bindings.AgentMeeting.submit_summary(state["group_id"], params, %{
@@ -571,13 +542,6 @@ defmodule Salix.Bindings.MeetingActivationTest do
     assert get_in(origin, ["provider_context", "chat_id"]) == "oc_lark_meeting"
     assert get_in(origin, ["provider_context", "message_id"]) == "om_lark_root"
     assert get_in(origin, ["provider_context", "summary_request_id"]) == "lark-request"
-
-    params = %{"meeting_id" => state["meeting_id"], "request_id" => "lark-request"}
-
-    assert :ok =
-             Salix.Bindings.RouterMeetingSummary.authorize(state["group_id"], params, %{
-               acting: {:person, origin, nil}
-             })
   end
 
   test "an ambiguous consumer ACK and repeated handoff create one durable Router input",

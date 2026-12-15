@@ -5,6 +5,7 @@ import { messages } from "./messages";
 import { MentorSelect } from "./MentorSelect";
 import {
   applyTemplate,
+  draftedHireForm,
   hireFormError,
   hireRequest,
   initialHireForm,
@@ -12,6 +13,7 @@ import {
   personLabel,
   pluginGroups,
   personMatches,
+  type HireDraft,
   type HireForm,
   type HireFormError,
   type HireOptions,
@@ -40,6 +42,7 @@ export function HireOperatorDialog({
   org,
   viewerId,
   template,
+  draft,
   onClose,
 }: {
   org: string;
@@ -47,6 +50,8 @@ export function HireOperatorDialog({
   viewerId: string;
   /** The role picked before the dialog opened (the empty Swarms page). */
   template?: OperatorTemplate;
+  /** An agent's draft from a `#hire=` link: role, name and charter only. */
+  draft?: HireDraft;
   onClose: () => void;
 }) {
   const api = useApi();
@@ -56,6 +61,7 @@ export function HireOperatorDialog({
 
   return options.state === "ready" ? (
     <HireForm
+      draft={draft}
       onClose={onClose}
       options={options.data}
       org={org}
@@ -92,23 +98,25 @@ function HireForm({
   options,
   viewerId,
   template,
+  draft,
   onClose,
 }: {
   org: string;
   options: HireOptions;
   viewerId: string;
   template: OperatorTemplate | undefined;
+  draft: HireDraft | undefined;
   onClose: () => void;
 }) {
   const api = useApi();
   const write = useWrite();
   const ids = { template: useId(), plugins: useId() };
-  const [form, setForm] = useState<HireForm>(() =>
-    initialHireForm(
-      options.members.some((member) => member.id === viewerId) ? viewerId : "",
-      template
-    )
-  );
+  const [form, setForm] = useState<HireForm>(() => {
+    const lead = options.members.some((member) => member.id === viewerId)
+      ? viewerId
+      : "";
+    return draft ? draftedHireForm(lead, draft) : initialHireForm(lead, template);
+  });
   const [error, setError] = useState<HireFormError | null>(null);
   const set = (change: Partial<HireForm>) =>
     setForm((current) => ({ ...current, ...change }));
@@ -140,6 +148,11 @@ function HireForm({
       wide
       write={write}
     >
+      {form.drafted ? (
+        <p className="bft-notice" data-kind="info">
+          {t.draftNotice}
+        </p>
+      ) : null}
       {options.can_create ? null : (
         <p className="bft-quiet bft-quiet-inline" role="alert">
           {t.cannotHire}
@@ -160,7 +173,7 @@ function HireForm({
           options={operatorTemplates.map((option) => ({
             id: option,
             label: t.templates[option].title,
-            description: `${t.templates[option].description} · ${t.templates[option].persona}`,
+            description: t.templates[option].description,
           }))}
           value={[form.template]}
         />
@@ -177,7 +190,7 @@ function HireForm({
         hint={t.charterHint}
         label={t.charterLabel}
         onChange={(charter) => set({ charter })}
-        rows={4}
+        rows={form.drafted ? 6 : 4}
         value={form.charter}
       />
       <FieldError message={fieldError("charter", write.fields.charter)} />

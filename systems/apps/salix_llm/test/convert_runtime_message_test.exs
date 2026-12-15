@@ -259,8 +259,12 @@ defmodule SalixLlm.ConvertRuntimeMessageTest do
   end
 
   test "project knowledge keeps its evidence body even when it has a summary" do
-    anthropic_system = anthropic_context(@project_knowledge_messages)
-    assert anthropic_system =~ "ORBITAL-TEAL-47"
+    # `project_knowledge` is untrusted external evidence: Anthropic keeps it out
+    # of top-level `system` and sends it as a `"user"` turn instead.
+    assert {nil, [%{"role" => "user", "content" => anthropic_content}]} =
+             Convert.to_anthropic(@project_knowledge_messages)
+
+    assert anthropic_content =~ "ORBITAL-TEAL-47"
 
     assert [%{"role" => "system", "content" => chat_context}, @placeholder] =
              ConvertOpenAI.to_chat(@project_knowledge_messages)

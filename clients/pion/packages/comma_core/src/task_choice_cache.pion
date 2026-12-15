@@ -1,0 +1,61 @@
+// Only the fields used by the chooser. Never store a raw /overview or /devices response.
+// The account store deletes these documents with the rest of the account on sign-out.
+import "comma_protocol"
+import "json"
+
+fn choice_strings(xs : Array[String]) -> json::Json {
+  let items : Array[json::Json] = []
+  for x in xs {
+    items.push(json::Json::Str(x))
+  }
+  json::Json::Array(items)
+}
+
+fn Core::keep_station_profiles(self : Core, k : String, profiles : Array[comma_protocol::StationProfile]) -> Unit {
+  let rows : Array[json::Json] = []
+  for p in profiles {
+    rows.push(json::Json::obj([
+      ("id", json::Json::Str(p.id)), ("name", json::Json::Str(p.name)),
+      ("runtimes", choice_strings(p.runtimes)), ("models", choice_strings(p.models)),
+      ("model", match p.model { Some(m) => json::Json::Str(m); None => json::Json::Null }),
+    ]))
+  }
+  self.put_kept("task_profiles:" + k, json::Json::obj([("profiles", json::Json::Array(rows))]))
+}
+
+fn Core::keep_computers(self : Core, ws : String, computers : Array[comma_protocol::WorkspaceComputer]) -> Unit {
+  let rows : Array[json::Json] = []
+  for c in computers {
+    rows.push(json::Json::obj([
+      ("device_id", json::Json::Str(c.device_id)), ("station_id", json::Json::Str(c.station_id)),
+      ("name", json::Json::Str(c.name)), ("alias", json::Json::Str(c.alias)),
+      ("status", json::Json::Str(c.status)), ("device_kind", json::Json::Str(c.device_kind)),
+      ("tasks_readiness", json::Json::Str(c.tasks_readiness)), ("access", json::Json::Str(c.access)),
+    ]))
+  }
+  self.put_kept("task_computers:" + ws, json::Json::obj([("devices", json::Json::Array(rows))]))
+}
+
+fn Core::restore_task_choices(self : Core, ws : String) -> Unit {
+  let d = self.devices
+  d.machines_ws = ws
+  d.machines_out = 0
+  d.stations_live = false
+  d.computers_live = false
+  d.computers = None
+  match self.kept_json("task_computers:" + ws) {
+    Some(v) =>
+      match comma_protocol::decode_workspace_computers(v, "$") {
+        Ok(cs) => d.computers = Some(cs)
+        Err(_) => ()
+      }
+    None => ()
+  }
+  d.models_ws = ws
+  d.models_out = 0
+  d.models_done = false
+  d.models = self.kept_task_models(ws)
+  d.sandbox_known = false
+  d.sandbox_runs = comma_protocol::sandbox_task_runs(None, [], None)
+  d.ver = d.ver + 1
+}

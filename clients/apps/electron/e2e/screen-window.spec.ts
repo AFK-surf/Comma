@@ -1,19 +1,13 @@
 import { watch } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { ElectronApplication, Page } from "@playwright/test";
-import { findElectronWindowByNativeRole } from "../src/test-support/electron-native-window";
-import { closeElectronTestApp } from "./close-electron-test-app";
 import {
   closeElectronWindow,
   minimizeElectronWindow,
   setElectronWindowBounds,
 } from "./electron-operations";
-import { electron, expect, test } from "./electron-test";
-
-const electronAppDir = resolve(process.cwd(), "apps/electron");
-const electronMain = resolve(electronAppDir, ".vite/build/main.js");
+import { expect, test } from "./electron-test";
 
 /** Opens a screen window from the main window's page: the page keeps it as `screenWindow`. */
 async function openScreenWindow(
@@ -133,90 +127,81 @@ test(
 // @mac: it needs a desktop with a Dock, where a window minimizes and comes back, and fills the screen.
 test(
   "a minimized screen window comes back by its name, and fills the screen",
-  { tag: "@mac" },
-  async () => {
-    const userDataDir = await mkdtemp(join(tmpdir(), "comma-screen-window-e2e-"));
-    const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...env } = process.env;
-    const app = await electron.launch({
-      args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: { ...env, NODE_ENV: "test" },
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron: { app, mainWindow } }) => {
+    const name = "comma-screen:e2e-window:k1";
+    const child = await openScreenWindow(app, mainWindow, name);
+    await minimizeElectronWindow(app, child);
+    expect(await screenWindowState(app)).toEqual({ minimized: true, visible: false });
+    await app.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows().find(
+        (each) => each.webContents.getURL() === "about:blank"
+      )!;
+      (globalThis as { restored?: Promise<void> }).restored = new Promise<void>(
+        (done) => window.once("restore", () => done())
+      );
     });
-    try {
-      const mainWindow = await findElectronWindowByNativeRole(app, "main-window");
-      await mainWindow.waitForLoadState("domcontentloaded");
-      const name = "comma-screen:e2e-window:k1";
-      const child = await openScreenWindow(app, mainWindow, name);
-      await minimizeElectronWindow(app, child);
-      expect(await screenWindowState(app)).toEqual({ minimized: true, visible: false });
-      await app.evaluate(({ BrowserWindow }) => {
+    expect(
+      await mainWindow.evaluate(
+        (frame) =>
+          (
+            window as unknown as {
+              commaNative: {
+                windows: {
+                  focusScreen(input: { name: string }): Promise<{ focused: boolean }>;
+                };
+              };
+            }
+          ).commaNative.windows.focusScreen({ name: frame }),
+        name
+      )
+    ).toEqual({ focused: true });
+    await app.evaluate(async () => {
+      const main = globalThis as { restored?: Promise<void> };
+      await main.restored;
+      delete main.restored;
+    });
+    expect(await screenWindowState(app)).toEqual({ minimized: false, visible: true });
+
+    // It fills the screen, and leaves it: each once Main has seen the change.
+    const expectFullScreen = (entering: boolean) =>
+      app.evaluate(({ BrowserWindow }, enter) => {
         const window = BrowserWindow.getAllWindows().find(
           (each) => each.webContents.getURL() === "about:blank"
         )!;
-        (globalThis as { restored?: Promise<void> }).restored = new Promise<void>(
-          (done) => window.once("restore", () => done())
+        (globalThis as { changed?: Promise<void> }).changed = new Promise<void>(
+          (done) => {
+            if (enter) window.once("enter-html-full-screen", () => done());
+            else window.once("leave-html-full-screen", () => done());
+          }
         );
+      }, entering);
+    const changed = () =>
+      app.evaluate(async () => {
+        const main = globalThis as { changed?: Promise<void> };
+        await main.changed;
+        delete main.changed;
       });
-      expect(
-        await mainWindow.evaluate(
-          (frame) =>
-            (
-              window as unknown as {
-                commaNative: {
-                  windows: {
-                    focusScreen(input: { name: string }): Promise<{ focused: boolean }>;
-                  };
-                };
-              }
-            ).commaNative.windows.focusScreen({ name: frame }),
-          name
-        )
-      ).toEqual({ focused: true });
-      await app.evaluate(() => (globalThis as { restored?: Promise<void> }).restored);
-      expect(await screenWindowState(app)).toEqual({ minimized: false, visible: true });
-
-      // It fills the screen, and leaves it: each once Main has seen the change.
-      const expectFullScreen = (entering: boolean) =>
-        app.evaluate(({ BrowserWindow }, enter) => {
-          const window = BrowserWindow.getAllWindows().find(
-            (each) => each.webContents.getURL() === "about:blank"
-          )!;
-          (globalThis as { changed?: Promise<void> }).changed = new Promise<void>(
-            (done) => {
-              if (enter) window.once("enter-html-full-screen", () => done());
-              else window.once("leave-html-full-screen", () => done());
-            }
-          );
-        }, entering);
-      const changed = () =>
-        app.evaluate(async () => {
-          const main = globalThis as { changed?: Promise<void> };
-          await main.changed;
-          delete main.changed;
-        });
-      await expectFullScreen(true);
-      await child.evaluate(() => document.body.requestFullscreen());
-      await changed();
-      expect(
-        await child.evaluate(() => document.fullscreenElement === document.body)
-      ).toBe(true);
-      // Left at once, while the window is still on its way into the native full screen (where macOS gives it one): the
-      // page is out once the window is (full-screen-in-step.ts keepFullScreenInStep; without it this never settles).
-      await expectFullScreen(false);
-      await child.evaluate(() => document.exitFullscreen());
-      await changed();
-      expect(await child.evaluate(() => document.fullscreenElement)).toBeNull();
-      expect(
-        await app.evaluate(({ BrowserWindow }) =>
-          BrowserWindow.getAllWindows()
-            .find((each) => each.webContents.getURL() === "about:blank")!
-            .isFullScreen()
-        )
-      ).toBe(false);
-    } finally {
-      await closeElectronTestApp(app);
-      await rm(userDataDir, { recursive: true, force: true });
-    }
+    await expectFullScreen(true);
+    await child.evaluate(() => document.body.requestFullscreen());
+    await changed();
+    expect(
+      await child.evaluate(() => document.fullscreenElement === document.body)
+    ).toBe(true);
+    // Left at once, while the window is still on its way into the native full screen (where macOS gives it one): the
+    // page is out once the window is (full-screen-in-step.ts keepFullScreenInStep; without it this never settles).
+    await expectFullScreen(false);
+    await child.evaluate(() => document.exitFullscreen());
+    await changed();
+    expect(await child.evaluate(() => document.fullscreenElement)).toBeNull();
+    expect(
+      await app.evaluate(({ BrowserWindow }) =>
+        BrowserWindow.getAllWindows()
+          .find((each) => each.webContents.getURL() === "about:blank")!
+          .isFullScreen()
+      )
+    ).toBe(false);
+    expect(await closeElectronWindow(app, child)).toBe("closed");
   }
 );
 
@@ -226,46 +211,32 @@ test(
 // `exitFullscreen()` never settles and `document.fullscreenElement` stays set.
 test(
   "the main window's page leaves full screen during the window's way in, and fills it again",
-  { tag: "@mac" },
-  async () => {
-    const userDataDir = await mkdtemp(join(tmpdir(), "comma-main-full-screen-e2e-"));
-    const { ELECTRON_RUN_AS_NODE: _electronRunAsNode, ...env } = process.env;
-    const app = await electron.launch({
-      args: [electronMain, "--lang=en-US", `--user-data-dir=${userDataDir}`],
-      cwd: electronAppDir,
-      env: { ...env, NODE_ENV: "test" },
+  { tag: ["@mac", "@shared-app"] },
+  async ({ sharedElectron: { app, mainWindow } }) => {
+    const state = async () => ({
+      page: await mainWindow.evaluate(() => document.fullscreenElement !== null),
+      window: await app.evaluate(({ BrowserWindow }) =>
+        BrowserWindow.getAllWindows()
+          .find(
+            (each) =>
+              each.isVisible() && each.webContents.getURL().startsWith("assets:")
+          )!
+          .isFullScreen()
+      ),
     });
-    try {
-      const mainWindow = await findElectronWindowByNativeRole(app, "main-window");
-      await mainWindow.waitForLoadState("domcontentloaded");
-      const state = async () => ({
-        page: await mainWindow.evaluate(() => document.fullscreenElement !== null),
-        window: await app.evaluate(({ BrowserWindow }) =>
-          BrowserWindow.getAllWindows()
-            .find(
-              (each) =>
-                each.isVisible() && each.webContents.getURL().startsWith("assets:")
-            )!
-            .isFullScreen()
-        ),
-      });
-      // In, out at once (Main has seen the page in, the window's transition has just begun), and windowed again once
-      // the page's `exitFullscreen()` settles.
-      const inAndOut = async () => {
-        await mainWindow.evaluate(() => document.documentElement.requestFullscreen());
-        expect(
-          await mainWindow.evaluate(
-            () => document.fullscreenElement === document.documentElement
-          )
-        ).toBe(true);
-        await mainWindow.evaluate(() => document.exitFullscreen());
-        expect(await state()).toEqual({ page: false, window: false });
-      };
-      await inAndOut();
-      await inAndOut();
-    } finally {
-      await closeElectronTestApp(app);
-      await rm(userDataDir, { recursive: true, force: true });
-    }
+    // In, out at once (Main has seen the page in, the window's transition has just begun), and windowed again once
+    // the page's `exitFullscreen()` settles.
+    const inAndOut = async () => {
+      await mainWindow.evaluate(() => document.documentElement.requestFullscreen());
+      expect(
+        await mainWindow.evaluate(
+          () => document.fullscreenElement === document.documentElement
+        )
+      ).toBe(true);
+      await mainWindow.evaluate(() => document.exitFullscreen());
+      expect(await state()).toEqual({ page: false, window: false });
+    };
+    await inAndOut();
+    await inAndOut();
   }
 );

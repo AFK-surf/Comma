@@ -1,0 +1,322 @@
+// What debugs an app on a device beside its picture (screen_debug.pion, ScreenDebugBar.tsx) over a port scripted here:
+// the bar only in Control with what the station lists, how the device stands asked once it is live, one action of each
+// kind at a time and none before a live picture, a file too large refused unread, a screenshot written and said, a
+// recording started and saved, light or dark, and what comes back after the bar went dropped; Watch and Control on the
+// stage beside a device of the computer's.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+// What the scripted debugging was asked, its ends kept to answer through.
+struct ScriptedDebug {
+  caps : signals::Signal[Option[ScreenDebugCaps]]
+  asks : Array[(String, Array[(String, String)])]
+  ends : Array[(Result[ScreenDebugAnswer, String]) -> Unit]
+  saved : Array[(String, Int)]
+  mut drops : Int
+  mut sends : Int
+  mut file : Int64
+  mut file_name : String
+  mut picks : Int
+  // (the picker's answer held back until it is given)
+  mut hold_pick : Bool
+  mut given_up : Int
+}
+
+fn scripted_debug(sc : ScriptedScreen) -> ScriptedDebug {
+  let d = ScriptedDebug::{ caps: signals::signal(Some(ScreenDebugCaps::{ actions: screen_debug_order.copy(), install: [".app"], name: "iPhone 17", poses: false })), asks: [], ends: [], saved: [], drops: 0, sends: 0, file: 3L, file_name: "Notes.APP", picks: 0, hold_pick: false, given_up: 0 }
+  sc.debug = Some(ScreenDebugPort::{
+    caps: fn(_d : String) { d.caps.get() },
+    act: fn(_d : String, action : String, query : Array[(String, String)], told : (Result[ScreenDebugAnswer, String]) -> Unit) {
+      d.asks.push((action, query))
+      d.ends.push(told)
+      fn() { d.given_up += 1 }
+    },
+    pick: fn(_d : String, _ends : Array[String], chosen : (Option[ScreenAppFile]) -> Unit) {
+      d.picks += 1
+      if d.hold_pick {
+        return
+      }
+      chosen(Some(ScreenAppFile::{ name: d.file_name, size: d.file, send: fn(told) { d.sends += 1; d.asks.push(("install", [])); d.ends.push(told); fn() { d.given_up += 1 } }, drop: fn() { d.drops += 1 } }))
+    },
+    save: fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) {
+      d.saved.push((name, b.length()))
+      told(Ok(name))
+    },
+  })
+  d
+}
+
+fn sd_answer(recording~ : Option[Bool] = None, appearance~ : String = "", name~ : String = "", app~ : String = "", body~ : Bytes = Bytes::new(0), saved~ : String = "") -> Result[ScreenDebugAnswer, String] {
+  Ok(ScreenDebugAnswer::{ recording, appearance, app, name, body, saved })
+}
+
+fn sd_actions(d : ScriptedDebug) -> Array[String] {
+  let out : Array[String] = []
+  for a in d.asks {
+    out.push(a.0)
+  }
+  out
+}
+
+fn sd_said(m : comma_app_state::AppModel) -> String {
+  let q = m.ui.notice_queue.get()
+  if q.length() == 0 { "" } else { q[q.length() - 1].said }
+}
+
+fn sd_button(t : ui::Tester, label : String) -> Bool {
+  t.query(view::Role::Button, label~) is Some(_)
+}
+
+test "screen debug: names, panels and devices as ScreenDebugBar.tsx has them" {
+  debug_assert(screen_stamp(1762688589000L) == "2025-11-09 11-43-09", "UTC, for a file's name: \{screen_stamp(1762688589000L)}")
+  debug_assert(screen_record_panel(false, 1080, 2340) == "" && screen_record_panel(true, 0, 0) == "", "no fold, or no picture yet")
+  debug_assert(screen_record_panel(true, 1080, 2340) == "cover" && screen_record_panel(true, 1800, 2100) == "inner", "the cover's narrow shape, the inner panel's")
+  debug_assert(screen_simulated("simulator:A1", false) && screen_simulated("android:emu-5554", false) && !screen_simulated("display", false) && !screen_simulated("app", false), "a simulator or an emulator")
+  debug_assert(!screen_simulated("android:R5CT", true) && screen_simulated("simulator:A1", true), "a person's phone is no emulator")
+  debug_assert(screen_app_installs("Notes.APP", [".app", ".ipa"]) && !screen_app_installs("notes.zip", [".app"]) && !screen_app_installs("x.app", []), "its end, in any case")
+  debug_assert(screen_file_name("/Users/lin/Downloads/a b.png") == "a b.png" && screen_file_name("C:\\Users\\a.png") == "a.png" && screen_file_name("a.png") == "a.png", "a path's last part")
+}
+
+test "screen debug: Watch and Control on the stage beside a device, not in its toolbar; the bar only in Control, with what is listed" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  let t = screen_rig(sc, "", screen="simulator:A1")
+  debug_assert(t.find(msg("remote_screen_watch")).is_none(), "connecting: no choice yet")
+  sc.now.set(ScreenNow::ScreenLive)
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_watch")).is_some() && t.find(msg("remote_screen_control")).is_some(), "once live: on the stage")
+  let watch = t.get(view::Role::Button, label=msg("remote_screen_watch")).rect
+  debug_assert(watch.1 > 200.0, "under the picture, not in the toolbar: \{watch.1}")
+  debug_assert(!sd_button(t, msg("remote_screen_debug_restart")) && d.asks.length() == 0, "Watch: no bar, nothing asked")
+  t.tap_text(msg("remote_screen_control"))
+  t.run_for(400.0)
+  debug_assert(sc.chosen == [true], "Control said to the host")
+  for label in ["remote_screen_debug_restart", "remote_screen_debug_screenshot", "remote_screen_debug_record_start", "remote_screen_debug_dark"] {
+    debug_assert(sd_button(t, msg(label)), label)
+  }
+  debug_assert(sd_button(t, msg("remote_screen_debug_install", args=[("types", ".app")])), "install, with its ends")
+  debug_assert(sd_actions(d) == ["state"], "how the device stands, asked once live")
+  (d.ends[0])(sd_answer(recording=Some(true), appearance="dark"))
+  t.run_for(100.0)
+  debug_assert(sd_button(t, msg("remote_screen_debug_record_stop")) && sd_button(t, msg("remote_screen_debug_light")), "a recording started earlier, and dark")
+  // Only what the station lists.
+  d.caps.set(Some(ScreenDebugCaps::{ actions: ["restart"], install: [], name: "", poses: false }))
+  t.run_for(100.0)
+  debug_assert(sd_button(t, msg("remote_screen_debug_restart")) && !sd_button(t, msg("remote_screen_debug_screenshot")), "restart alone")
+  d.caps.set(Some(ScreenDebugCaps::{ actions: [], install: [], name: "", poses: false }))
+  t.run_for(100.0)
+  debug_assert(!sd_button(t, msg("remote_screen_debug_restart")), "nothing listed: no bar")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen debug: one of each kind at a time, none before a live picture; a failure says the station's words" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", screen="android:emu-5554", m~)
+  t.run_for(100.0)
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  debug_assert(sd_actions(d) == ["state", "restart"], "pressed twice, asked once: \{sd_actions(d).join(",")}")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_debug_restart"), disabled=true) is Some(_), "busy: disabled")
+  (d.ends[1])(sd_answer(name="Notes"))
+  t.run_for(100.0)
+  debug_assert(sd_said(m) == "remote_screen_debug_restarted" && m.ui.notice_queue.get()[0].said_args == [("name", "Notes")], "restarted, by its name")
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  (d.ends[2])(Err("The app is not running."))
+  t.run_for(100.0)
+  let q = m.ui.notice_queue.get()
+  debug_assert(q[q.length() - 1].said == "remote_screen_debug_failed" && q[q.length() - 1].detail == "The app is not running.", "the station's words")
+  // Not live: nothing goes.
+  sc.now.set(ScreenNow::ScreenConnecting)
+  t.run_for(100.0)
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  debug_assert(d.asks.length() == 3, "no live picture: nothing asked")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen debug: a file over 1 GiB refused unread; one in bounds sent and said installed" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", screen="simulator:A1", m~)
+  t.run_for(100.0)
+  d.file = screen_app_most_bytes + 1L
+  t.tap_by_name(msg("remote_screen_debug_install", args=[("types", ".app")]))
+  let q = m.ui.notice_queue.get()
+  debug_assert(d.sends == 0 && d.drops == 1, "too large: let go unread")
+  debug_assert(q[q.length() - 1].said == "remote_screen_debug_failed" && q[q.length() - 1].detail == msg("remote_screen_debug_install_too_large"), "said too large")
+  d.file = 4L
+  d.file_name = "notes.zip"
+  t.tap_by_name(msg("remote_screen_debug_install", args=[("types", ".app")]))
+  let q1 = m.ui.notice_queue.get()
+  debug_assert(d.sends == 0 && d.drops == 2 && q1[q1.length() - 1].detail == "an app to install is a file of .app", "another kind: refused unread, not said too large")
+  d.file_name = "Notes.APP"
+  d.file = screen_app_most_bytes
+  t.tap_by_name(msg("remote_screen_debug_install", args=[("types", ".app")]))
+  debug_assert(d.sends == 1, "1 GiB, its end in another case: sent")
+  (d.ends[d.ends.length() - 1])(sd_answer(app="com.example.notes"))
+  let q2 = m.ui.notice_queue.get()
+  debug_assert(q2[q2.length() - 1].said == "remote_screen_debug_installed" && q2[q2.length() - 1].detail == msg("remote_screen_debug_installed_app", args=[("app", "com.example.notes")]), "installed, and what runs")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen debug: a screenshot written into Downloads and said with Ask Comma; a recording started, then saved; light or dark" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", screen="simulator:A1", m~)
+  t.run_for(100.0)
+  (d.ends[0])(sd_answer())
+  t.tap_by_name(msg("remote_screen_debug_screenshot"))
+  (d.ends[1])(sd_answer(body=Bytes::new(8)))
+  let stamp = screen_stamp(m.clock.untracked())
+  debug_assert(d.saved.length() == 1 && d.saved[0] == ("iPhone 17 " + stamp + ".png", 8), "written under the device's name and the time")
+  let n = m.ui.notice_queue.get()
+  let shot = n[n.length() - 1]
+  debug_assert(shot.said == "remote_screen_debug_screenshot_saved" && shot.detail == "iPhone 17 " + stamp + ".png" && shot.actions.length() == 1 && shot.actions[0].0 == msg("remote_screen_ask_comma"), "said by its file's name, with Ask Comma")
+  // (Ask Comma on a body that is no picture: nothing held, nothing staged)
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  m.act(shot.actions[0].1)
+  t.draw()
+  debug_assert(sp_attached(fx).length() == 0 && t.find(msg("remote_screen_inspect_hint")).is_none(), "no picture: nothing held, nothing staged")
+  // A recording: started, then stopped and saved.
+  t.tap_by_name(msg("remote_screen_debug_record_start"))
+  debug_assert(d.asks[2].0 == "record" && d.asks[2].1.length() == 0, "started (no fold: no panel)")
+  (d.ends[2])(sd_answer())
+  t.run_for(100.0)
+  t.tap_by_name(msg("remote_screen_debug_record_stop"))
+  debug_assert(d.asks[3] == ("record-stop", [("name", "iPhone 17 " + stamp + ".mp4")]), "stopped, its file named for the host")
+  (d.ends[3])(sd_answer(saved="/home/lin/Downloads/iPhone 17 (2).mp4"))
+  let done = m.ui.notice_queue.get()
+  debug_assert(d.saved.length() == 1 && sd_said(m) == "file_download_complete_title" && done[done.length() - 1].detail == msg("file_download_complete_description", args=[("fileName", "iPhone 17 (2).mp4")]), "written by the host as it came; said by the name it has")
+  t.run_for(100.0)
+  debug_assert(sd_button(t, msg("remote_screen_debug_record_start")), "not recording")
+  // Light or dark: dark first while unsaid, then what the device says.
+  t.tap_by_name(msg("remote_screen_debug_dark"))
+  debug_assert(d.asks[4] == ("appearance", [("value", "dark")]), "dark asked")
+  (d.ends[4])(sd_answer(appearance="dark"))
+  t.run_for(100.0)
+  debug_assert(sd_button(t, msg("remote_screen_debug_light")), "then light offered")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen debug: back to Watch, what comes back late is dropped" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", screen="simulator:A1", m~)
+  t.run_for(100.0)
+  t.tap_by_name(msg("remote_screen_debug_restart"))
+  sc.control.set(false)
+  t.run_for(400.0)
+  debug_assert(!sd_button(t, msg("remote_screen_debug_restart")), "the bar went")
+  debug_assert(d.given_up == 2, "what was under way given up: \{d.given_up}")
+  (d.ends[0])(sd_answer(recording=Some(true)))
+  (d.ends[1])(sd_answer(name="Notes"))
+  debug_assert(m.ui.notice_queue.get().length() == 0, "nothing said for it")
+  sc.control.set(true)
+  t.run_for(400.0)
+  debug_assert(sd_button(t, msg("remote_screen_debug_record_start")) && sd_actions(d) == ["state", "restart", "state"], "a new bar: asked anew, not recording")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen debug: one picker at a time; a file chosen while the bar is busy installing is let go" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let t = screen_rig(sc, "", screen="simulator:A1")
+  t.run_for(100.0)
+  d.hold_pick = true
+  let label = msg("remote_screen_debug_install", args=[("types", ".app")])
+  t.tap_by_name(label)
+  t.tap_by_name(label)
+  debug_assert(d.picks == 1, "the picker open: not opened again")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen debug: a recording stopped, then Watch: its file given up, nothing said" {
+  let sc = scripted_screen()
+  let d = scripted_debug(sc)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.control.set(true)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = screen_rig(sc, "", screen="simulator:A1", m~)
+  t.run_for(100.0)
+  (d.ends[0])(sd_answer(recording=Some(true)))
+  t.run_for(100.0)
+  t.tap_by_name(msg("remote_screen_debug_record_stop"))
+  sc.control.set(false)
+  t.run_for(400.0)
+  debug_assert(d.given_up >= 1, "the stop's stream given up")
+  (d.ends[1])(sd_answer(saved="/tmp/x.mp4"))
+  debug_assert(m.ui.notice_queue.get().length() == 0, "nothing said for it")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent: a station from before keeps both on the stage once live; a lease puts a simulator on Watch, its end on Control" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen="simulator:A1")
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_control")).is_some(), "None: on the stage once live")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(false) })
+  t.run_for(400.0)
+  debug_assert(sc.chosen == [true] && sc.control.get(), "no lease: the person's, Control")
+  debug_assert(t.find(msg("remote_screen_watch")).is_none(), "driven with no lease: nothing to choose")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(true) })
+  t.run_for(400.0)
+  debug_assert(sc.chosen == [true, false] && t.find(msg("remote_screen_control")).is_some(), "a lease: Watch, Control there to take it back")
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(false) })
+  t.run_for(400.0)
+  debug_assert(sc.chosen == [true, false, true], "its end: Control again")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent: a person's Android phone keeps Watch and Control in the toolbar; Control not allowed is disabled" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.facts.set(ScreenFacts::{ agent: Some(false), phone: true, can_control: false })
+  let t = screen_rig(sc, "", screen="android:R5CT")
+  t.run_for(400.0)
+  let control = t.get(view::Role::Button, label=msg("remote_screen_control"))
+  debug_assert(control.rect.1 < 48.0, "in the toolbar: \{control.rect.1}")
+  debug_assert(sc.chosen.length() == 0, "a phone is not taken by a lease's end")
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_control"), disabled=true) is Some(_), "Control disabled where it may not drive")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen agent: a lease's end does not take a simulator that may not be driven" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen="simulator:A1")
+  t.run_for(100.0)
+  sc.facts.set(ScreenFacts::{ agent: Some(false), phone: false, can_control: false })
+  t.run_for(400.0)
+  debug_assert(sc.chosen.length() == 0 && !sc.control.get(), "no instance to drive: left on Watch")
+  t.dispose()
+  set_screen_view(None)
+}

@@ -85,6 +85,130 @@ defmodule SalixIM.ConversationParticipantActivityTest do
     assert result["activity"]["issue"] == "rate_limited"
   end
 
+  test "status_result computes active_sources_match_participant and projects scoped execution_activity without relaxing presentation_activity" do
+    task_id = SalixStore.Ids.new_conversation_id()
+    home_id = SalixStore.Ids.new_conversation_id()
+    worker_ptp = SalixStore.Ids.new_participant_id()
+    other_ptp = SalixStore.Ids.new_participant_id()
+    msg_id = SalixStore.Ids.new_message_id()
+
+    {:ok, task_source} =
+      SalixIM.ConversationSourceIdentity.encode(task_id, msg_id, worker_ptp)
+
+    {:ok, home_source} =
+      SalixIM.ConversationSourceIdentity.encode(home_id, msg_id, worker_ptp)
+
+    {:ok, other_ptp_source} =
+      SalixIM.ConversationSourceIdentity.encode(task_id, msg_id, other_ptp)
+
+    unscoped_exec = %{
+      "phase" => "execution",
+      "status" => "running",
+      "summary_class" => "public",
+      "tool_name" => "web.search",
+      "goal" => "Searching release notes",
+      "target" => "elixir otp 29",
+      "updated_at" => 123
+    }
+
+    # Unscoped agent_task execution event is projected to execution_activity when active sources match,
+    # while presentation_activity stays nil (exact_scope? untouched).
+    matched =
+      ConversationParticipantActivity.status_result(
+        "grp_1",
+        task_id,
+        worker_ptp,
+        ConversationParticipantActivity.session_snapshot(
+          %{
+            "state" => "active",
+            "status" => "is executing a tool...",
+            "updated_at" => 123,
+            "_active_source_message_ids" => [task_source]
+          },
+          unscoped_exec,
+          nil
+        )
+      )
+
+    assert matched["active_sources_match_participant"] == true
+    assert matched["presentation_activity"] == nil
+    assert matched["execution_activity"]["tool_name"] == "web.search"
+    assert matched["execution_activity"]["goal"] == "Searching release notes"
+    assert matched["execution_activity"]["target"] == "elixir otp 29"
+
+    # Explicit scope mismatch is rejected even when active_sources_match_participant is true.
+    mismatched_scope =
+      ConversationParticipantActivity.status_result(
+        "grp_1",
+        task_id,
+        worker_ptp,
+        ConversationParticipantActivity.session_snapshot(
+          %{
+            "state" => "active",
+            "status" => "is executing a tool...",
+            "updated_at" => 123,
+            "_active_source_message_ids" => [task_source]
+          },
+          Map.put(unscoped_exec, "conversation_id", home_id),
+          nil
+        )
+      )
+
+    assert mismatched_scope["active_sources_match_participant"] == true
+    refute Map.has_key?(mismatched_scope, "execution_activity")
+
+    # Foreign, Telegram, other-participant, mixed, or empty sources never match and never expose execution_activity.
+    for bad_sources <- [
+          [],
+          [home_source],
+          [other_ptp_source],
+          ["im_provider:telegram:conn_1:ev_1"],
+          [task_source, home_source],
+          [task_source, "im_provider:telegram:conn_1:ev_1"]
+        ] do
+      rejected =
+        ConversationParticipantActivity.status_result(
+          "grp_1",
+          task_id,
+          worker_ptp,
+          ConversationParticipantActivity.session_snapshot(
+            %{
+              "state" => "active",
+              "status" => "is executing a tool...",
+              "updated_at" => 123,
+              "_active_source_message_ids" => bad_sources
+            },
+            unscoped_exec,
+            nil
+          )
+        )
+
+      assert rejected["active_sources_match_participant"] == false
+      refute Map.has_key?(rejected, "execution_activity")
+    end
+
+    truncated =
+      ConversationParticipantActivity.status_result(
+        "grp_1",
+        task_id,
+        worker_ptp,
+        ConversationParticipantActivity.session_snapshot(
+          %{
+            "state" => "active",
+            "status" => "is executing a tool...",
+            "updated_at" => 123,
+            "_active_source_message_ids" => [task_source],
+            "_active_sources_truncated" => true
+          },
+          unscoped_exec,
+          nil
+        )
+      )
+
+    assert truncated["active_sources_match_participant"] == false
+    refute Map.has_key?(truncated, "execution_activity")
+  end
+
   defp project(snapshot, conversation_id \\ "conversation") do
     ConversationParticipantActivity.status_result(
       "group",

@@ -5,6 +5,7 @@
 // at its end at once.
 
 import "comma_tokens"
+import "headless"
 import "motion"
 import "paint"
 import "signals"
@@ -180,13 +181,7 @@ fn panel_divider(wrap : view::View, width : () -> Double, on_resize : (Double) -
       .width(view::Live::Is(Some(1.0)))
       .points(view::Live::Is(false))
       .alpha(view::Live::By(fn() { seen.shown(h) }))
-      let part = fn(share : Double, ink : () -> Option[paint::LinearGradient]) {
-        let _ = line.box(fn(p : view::View) -> Unit { let _ = p.grow(view::Live::Is(share)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(ink)) })
-      }
-      part(0.1, fn() { None })
-      part(0.4, fn() { let c = colors().fg_quinary_hover; Some(paint::linear_gradient(from=alpha(c, 0.0), to=c)) })
-      part(0.4, fn() { let c = colors().fg_quinary_hover; Some(paint::linear_gradient(from=c, to=alpha(c, 0.0))) })
-      part(0.1, fn() { None })
+      edge_hairline(line)
     })
     match tip {
       Some((layer, w)) => pointer_tip_node(layer, h, w)
@@ -210,6 +205,58 @@ pub let split_panel_gap : Double = comma_tokens::space_md
 let divider_key_step : Double = 16.0
 
 // (CSS's `ease`)
+// (an edge's hairline down `line` (`.comma-chat-sidebar-resize-handle::after`, sidebar.css
+// `.comma-sidebar-edge-toggle::after`: `linear-gradient(to bottom, transparent 10%, fg-quinary-hover 50%, transparent
+// 90%)`): clear over its first and last tenth, fg-quinary-hover at its middle)
+fn edge_hairline(line : view::View) -> Unit {
+  let part = fn(share : Double, ink : () -> Option[paint::LinearGradient]) {
+    let _ = line.box(fn(p : view::View) -> Unit { let _ = p.grow(view::Live::Is(share)).basis(view::Live::Is(Some(0.0))).gradient(view::Live::By(ink)) })
+  }
+  part(0.1, fn() { None })
+  part(0.4, fn() { let c = colors().fg_quinary_hover; Some(paint::linear_gradient(from=alpha(c, 0.0), to=c)) })
+  part(0.4, fn() { let c = colors().fg_quinary_hover; Some(paint::linear_gradient(from=c, to=alpha(c, 0.0))) })
+  part(0.1, fn() { None })
+}
+
+///|
+/// The left rail's edge, its own collapse control (SidebarPanel.tsx SidebarEdgeToggle, sidebar.css
+/// `.comma-sidebar-edge-toggle`): a `w-2` strip down the trailing edge of the rail's `slot` (`absolute inset-y-0
+/// right-0`), no wider than the slot is as `room` says it (`max-w-full`: folded to the window's gutter, the strip
+/// fills the gutter and no more, none of it past the window's edge), a press on it `press`
+/// (the rail folded or unfolded). It keeps the sidebar-edge cursor (`cursor-col-resize`) whatever Pointer cursors says
+/// of ordinary buttons (`data-comma-functional-cursor`). Its 1px hairline is centred on the slot's edge
+/// (`right: 0; translateX(50%)`), short of the content panel's corners by `--comma-window-inner-corner-radius` at
+/// each end, shown while the pointer or the keys' focus is on the strip (`opacity` over 140ms ease), and drawn in
+/// `above` (what is laid out after the slot, the panel beside it: the strip is over the panel, `z-[3]`, so the half of
+/// the line on the panel's side shows); with the keys on it a 2px border-brand outline, 2 in. `tip`: its hint by the
+/// pointer in a layer (`pointer_tip_node`: 300ms, 14 right of the pointer, gone at a press), the keys that fold the
+/// rail after its words. Read out a button named `label`. The strip's node.
+pub fn rail_edge_toggle_node(slot : view::View, above : view::View, room : () -> Double, label : () -> String, press : () -> Unit, tip? : (Layer, () -> Array[String])) -> view::View {
+  let strip = headless::button(slot, label, fn(_v : view::View) { press() }, fn(h : view::View, _b : headless::Button) -> Unit {
+    let _ = h
+    .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+    // (`w-2 max-w-full`: never wider than its slot is now, `room`)
+    .width(view::Live::By(fn() { let w = room(); Some(if w < tw(2.0) { if w > 0.0 { w } else { 0.0 } } else { tw(2.0) }) }))
+    .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+    // (`:focus-visible`: `outline: 2px solid border-brand; outline-offset: -2px`)
+    .edge(view::Live::By(fn() { if h.focus_shown() { (2.0, colors().border_brand) } else { (0.0, 0L) } }))
+  })
+  let seen = eased_by(strip, fn() { lit(strip, fn() { true }) || strip.focus_shown() }, 140.0, css_ease)
+  let _ = above.box(fn(line : view::View) -> Unit {
+    let _ = line
+    .over(view::Live::Is(true), edges=(Some(-0.5), Some(comma_tokens::radius_xl), None, Some(comma_tokens::radius_xl)))
+    .width(view::Live::Is(Some(1.0)))
+    .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() { seen.shown(strip) }))
+    edge_hairline(line)
+  })
+  match tip {
+    Some((layer, keys)) => pointer_tip_node(layer, strip, label, side=view::Side::Right, shortcut_by=keys, press_hides=true)
+    None => ()
+  }
+  strip
+}
+
 let css_ease : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 }
 
 ///|

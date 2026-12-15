@@ -330,4 +330,84 @@ describe("PersonalImSettingsSection", () => {
     );
     expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
   });
+
+  it("filters trusted targets and send audits for Slack provider and removes Slack trusted target", async () => {
+    const user = userEvent.setup();
+    const slackSettings: PersonalImSettings = {
+      attributionSuffixEnabled: true,
+      orgAttributionSuffixForced: false,
+      orgPolicyUnavailable: false,
+      effectiveAttributionSuffix: true,
+      attributionLocale: "zh_Hans",
+      trustedTargets: [
+        {
+          provider: "slack",
+          targetType: "chat_id",
+          targetId: "C0TEST123",
+          label: "#engineering",
+          addedAt: "2026-12-14T10:00:00Z",
+        },
+        {
+          provider: "feishu",
+          targetType: "chat_id",
+          targetId: "oc_team_1",
+          label: "Core Team",
+          addedAt: "2026-12-14T09:00:00Z",
+        },
+      ],
+    };
+    const slackAudits: PersonalImSendAudit[] = [
+      {
+        id: "audit-slack-1",
+        provider: "slack",
+        senderOpenId: "U0TEST123",
+        targetType: "chat_id",
+        targetId: "C0TEST123",
+        replyToMessageId: null,
+        contentSha256: "aaa",
+        attributionApplied: true,
+        approvalMode: "card",
+        requestId: "req-slack-1",
+        status: "sent",
+        providerMessageId: "1734160000.000100",
+        errorCode: null,
+        insertedAt: "2026-12-14T10:05:00Z",
+      },
+    ];
+    const core = createScriptedCore({
+      calls: (name) => {
+        if (name === "personalIm.getSettings") return slackSettings;
+        if (name === "personalIm.listAudits") return slackAudits;
+        if (name === "personalIm.removeTrustedTarget") {
+          return {
+            ...slackSettings,
+            trustedTargets: [slackSettings.trustedTargets[1]!],
+          };
+        }
+        return null;
+      },
+    });
+
+    render(<PersonalImSettingsSection groupId="grp-1" provider="slack" />, {
+      wrapper: ({ children }) => core.wrap(children),
+    });
+
+    expect(await screen.findByTestId("personal-im-settings-section")).toBeVisible();
+    expect(screen.getByText("#engineering")).toHaveAttribute(
+      "title",
+      "Group chat (C0TEST123)"
+    );
+    expect(screen.queryByText("Core Team")).toBeNull();
+    expect(screen.getByText("C0TEST123")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    expect(core.sentTo("personalIm.removeTrustedTarget")).toEqual([
+      {
+        group: "grp-1",
+        provider: "slack",
+        targetType: "chat_id",
+        targetId: "C0TEST123",
+      },
+    ]);
+  });
 });

@@ -235,14 +235,6 @@
     color: var(--color-text-primary);
   }
 
-  .comma-chat-sidebar-toolbar-button:active {
-    transform: scale(0.97);
-  }
-
-  .comma-right-sidebar-add-tab:active {
-    transform: scale(0.96);
-  }
-
   .comma-right-sidebar-tab-item:hover .comma-right-sidebar-tab-close {
     background: var(--color-bg-quaternary);
     pointer-events: auto;
@@ -282,11 +274,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .comma-chat-sidebar-toolbar-button:active,
-  .comma-right-sidebar-add-tab:active {
-    transform: none;
-  }
-
   .comma-right-sidebar-tab-item {
     transition: none;
   }

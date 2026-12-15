@@ -760,10 +760,6 @@
       [aria-disabled="true"]
     ):not([role="slider"]):not([data-no-press-feedback])
 ) {
-  --button-press-current-duration: var(--button-press-out-duration);
-  --button-press-current-easing: var(--button-press-easing);
-
-  scale: 1;
   transition:
     color var(--button-state-duration) var(--button-state-easing),
     background-color var(--button-state-duration) var(--button-state-easing),
@@ -771,22 +767,7 @@
     box-shadow var(--button-state-duration) var(--button-state-easing),
     text-decoration-color var(--button-state-duration) var(--button-state-easing),
     fill var(--button-state-duration) var(--button-state-easing),
-    stroke var(--button-state-duration) var(--button-state-easing),
-    scale var(--button-press-current-duration) var(--button-press-current-easing);
-}
-
-:where(
-  :is(button, [data-slot="settings-sidebar-item"]):not(:disabled):not(
-      [aria-disabled="true"]
-    ):not([aria-expanded="true"]):not([role="slider"]):not([data-no-press-feedback]):is(
-      :active,
-      [data-pressed="true"]
-    )
-) {
-  --button-press-current-duration: var(--button-press-in-duration);
-  --button-press-current-easing: var(--button-press-in-easing);
-
-  scale: var(--button-press-scale);
+    stroke var(--button-state-duration) var(--button-state-easing);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -795,9 +776,6 @@
         [aria-disabled="true"]
       ):not([role="slider"])
   ) {
-    --button-press-scale: 1;
-
-    scale: none !important;
     transition: none !important;
   }
 }

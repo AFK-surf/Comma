@@ -9,7 +9,12 @@ import type {
   ProactivityGovernance,
   ProactivityTelemetry,
 } from "./arbiter-and-governance";
-import { withDeadline, type SpotlightProbe, type StatProbe } from "./file-probes";
+import {
+  isThumbnailCandidate,
+  withDeadline,
+  type SpotlightProbe,
+  type StatProbe,
+} from "./file-probes";
 import {
   clipBytes,
   HOT_POOL_MAX_CONTEXT_BYTES,
@@ -38,6 +43,7 @@ import type { WorkingSet } from "./working-set";
 export const MAX_CANDIDATES = 8;
 export const WORKING_SET_ACTIVE_MS = 10 * 60 * 1000;
 export const T0A_WINDOW_MS = 180_000;
+export const L0_FRESH_T0_WINDOW_MS = 120_000;
 export const MAX_T1_CALLS_PER_SCOPE = 6;
 export const MAX_T1_ATTEMPTS_PER_SCOPE = 12;
 export const DESKTOP_T1_MIN_GAP_MS = 1_500;
@@ -120,6 +126,7 @@ export interface FileDecideRequest {
 }
 
 export interface FileDecideResponse {
+  ok?: true;
   need_bp: number;
   pick: string;
   top1_bp: number;
@@ -129,7 +136,16 @@ export interface FileDecideResponse {
 export type FileDecidePort = (
   request: FileDecideRequest,
   signal: AbortSignal
-) => Promise<FileDecideResponse | null>;
+) => Promise<FileDecideResponse | { ok: false; skipped_reason: string } | null>;
+
+const ALLOWED_SKIPPED_REASONS = new Set([
+  "budget_exhausted",
+  "yielded",
+  "rate_limited",
+  "timeout",
+  "no_thread_context",
+  "no_peer_turn",
+]);
 
 export type AppCategory = "chat" | "mail" | "issue" | "doc" | "browser" | "other";
 const intents = {
@@ -266,7 +282,7 @@ export interface Candidate {
 }
 
 export type LaneFDecision =
-  | { kind: "show"; via: "T0-A" | "T0-B" | "T1"; candidate: Candidate }
+  | { kind: "show"; via: "T0-A" | "T1"; candidate: Candidate }
   | {
       kind: "abstain";
       reason: string;
@@ -356,10 +372,23 @@ export class LaneFEngine {
   async decide(input: LaneFInput): Promise<LaneFDecision> {
     const startedMonoMs = input.settledAtMonoMs ?? this.#monotonicNow();
     const elapsedMs = () => Math.max(0, this.#monotonicNow() - startedMonoMs);
-    this.#telemetry.funnel("decided");
-    const decision = await this.#decide(input, elapsedMs);
-    this.#telemetry.funnel(funnelStageOf(decision));
-    return decision;
+    let settled = false;
+    const settle = (stage: Parameters<ProactivityTelemetry["funnel"]>[0]) => {
+      if (settled) return;
+      settled = true;
+      this.#telemetry.funnel("decided");
+      this.#telemetry.funnel(stage);
+    };
+    const onAbort = () => settle("abstained_other");
+    if (input.signal?.aborted) onAbort();
+    else input.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const decision = await this.#decide(input, elapsedMs);
+      settle(funnelStageOf(decision));
+      return decision;
+    } finally {
+      input.signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   async #decide(input: LaneFInput, elapsedMs: () => number): Promise<LaneFDecision> {
@@ -407,8 +436,10 @@ export class LaneFEngine {
       targets.length <= 1 &&
       only &&
       (only.file.tier === "T0" || only.viaSpotlight)
-    )
+    ) {
+      this.#telemetry.funnel("t0_exact_selected");
       return { kind: "show", via: "T0-A", candidate: only };
+    }
 
     if (input.cloudRankEnabled) {
       const seen = new Set(candidates.map((entry) => entry.file.path));
@@ -435,10 +466,35 @@ export class LaneFEngine {
     input: LaneFInput,
     elapsedMs: () => number
   ): Promise<LaneFDecision> {
+    const now = this.#clock.now();
+    const find = (at: number) =>
+      findUniqueFreshT0(this.#pool.entries(), at, input.isDismissed);
+    const freshT0 =
+      input.localMatchEnabled &&
+      input.text.trim().length > 0 &&
+      hasStrongL0SendCue(input.text)
+        ? find(now)
+        : null;
+    if (freshT0 && matchesL0ForFile(input.text, freshT0)) {
+      const hotRev = this.#pool.rev;
+      const verifiedL0 = await this.#verify([freshT0], false, hotRev);
+      if (!input.isGuardCurrent(input.guard))
+        return { kind: "abstain", reason: "context_moved" };
+      const postFresh = find(this.#clock.now());
+      if (
+        verifiedL0.length === 1 &&
+        this.#pool.rev === hotRev &&
+        postFresh &&
+        postFresh.path === verifiedL0[0]!.file.path &&
+        matchesL0ForFile(input.text, postFresh)
+      ) {
+        this.#telemetry.funnel("t0_l0_selected");
+        return { kind: "show", via: "T0-A", candidate: verifiedL0[0]! };
+      }
+    }
     if (!input.cloudRankEnabled) return { kind: "abstain", reason: "t1_off" };
     if (input.localOnly) return { kind: "abstain", reason: "bulk_paste_local_only" };
 
-    const now = this.#clock.now();
     const byPath = new Map<string, HotFile>();
     for (const file of [
       ...this.#pool.entries(),
@@ -619,6 +675,13 @@ export class LaneFEngine {
         ? { kind: "abstain", reason: "t1_timeout", timedOut: true }
         : { kind: "abstain", reason: "t1_no_answer" };
     }
+    if (response.ok === false) {
+      if (!browser) refundScopeCall(true);
+      const code = ALLOWED_SKIPPED_REASONS.has(response.skipped_reason)
+        ? response.skipped_reason
+        : "unknown";
+      return { kind: "abstain", reason: `t1_skipped:${code}` };
+    }
     if (!input.isGuardCurrent(input.guard)) {
       refundScopeCall(false);
       return { kind: "abstain", reason: "context_moved" };
@@ -637,14 +700,22 @@ export class LaneFEngine {
     return { kind: "abstain", reason: "t1_below_threshold" };
   }
 
-  async #verify(files: HotFile[], viaSpotlight: boolean): Promise<Candidate[]> {
+  async #verify(
+    files: HotFile[],
+    viaSpotlight: boolean,
+    expectedHotRev?: number
+  ): Promise<Candidate[]> {
     const probed = await Promise.all(
       files.map(async (file) => ({ file, stat: await this.#statProbe(file.path) }))
     );
     const out: Candidate[] = [];
     for (const entry of probed) {
       if (!entry.stat) continue;
-      if (!viaSpotlight) this.#pool.setStat(entry.file.path, entry.stat);
+      if (
+        !viaSpotlight &&
+        (expectedHotRev === undefined || this.#pool.rev === expectedHotRev)
+      )
+        this.#pool.setStat(entry.file.path, entry.stat);
       out.push({ file: entry.file, stat: entry.stat, viaSpotlight });
     }
     return out;
@@ -695,6 +766,127 @@ export class LaneFEngine {
   }
 }
 
+export function isL0FreshT0(file: HotFile, atMs: number): boolean {
+  return (
+    file.tier === "T0" &&
+    file.t0SeenMs !== null &&
+    atMs - file.t0SeenMs <= L0_FRESH_T0_WINDOW_MS &&
+    file.t0SeenMs <= atMs + 5_000
+  );
+}
+
+function findUniqueFreshT0(
+  entries: readonly HotFile[],
+  now: number,
+  isDismissed: (p: string) => boolean
+) {
+  let found: HotFile | null = null;
+  for (const f of entries) {
+    if (!isL0FreshT0(f, now) || isDismissed(f.path)) continue;
+    if (found) return null;
+    found = f;
+  }
+  return found;
+}
+
+const L0_QUESTION_BLOCK =
+  /[?？]|(?:怎么|如何|咋|能不能|能否|要不|吗|可以(?:发|传|给|帮))|\b(?:how to|can i|can you|could you|should i|would you|will you|do you|did you|have you|are you|thanks for|thank you for)\b/i;
+const L0_CN_NON_SEND = /沙发|开发|头发|出发|爆发|启发|研发|批发/g;
+const L0_CN_ACTION =
+  /发(?:你|给你|一下|过去|过来|出来|张|一张|份|个)|传(?:你|给你|一下|过去)|附(?:上|个|一下)|贴(?:一下|给你)|甩你|转(?:你|给你)|给你看|同步给你/;
+const L0_EN_IDIOM = /\b(?:please (?:see|find) attached|attached (?:is|are|here))\b/i;
+const L0_EN_BIND =
+  /(?:^(?:sending|attaching|attach|sharing|uploading)|(?:^| )(?:here's|here (?:is|are)|(?:i'll|i will) (?:send|attach|share)|(?:i'm|i am) (?:sending|attaching|sharing|uploading))) (?:(?:you|over) )?(?:(?:the|my|our|this|that|an?) )?([a-z0-9]+)(?=$| )/g;
+
+const L0_EXT_FAMILIES: readonly [string, RegExp][] = [
+  ["video", /^(?:mp4|mov|m4v|avi|mkv|webm)$/],
+  ["audio", /^(?:m4a|mp3|wav)$/],
+  ["archive", /^(?:zip|tar|gz|tgz|7z|rar)$/],
+  ["sheet", /^(?:xls|xlsx|csv|tsv|numbers|ods)$/],
+  ["slide", /^(?:ppt|pptx|key|odp)$/],
+  ["doc", /^(?:doc|docx|pages|rtf|txt|md|markdown|odt|epub)$/],
+];
+const L0_OBJECTS: readonly [string, RegExp | null, string][] = [
+  [
+    "image",
+    /截图|截屏|图片|照片|原图|配图|大图|长图|发张图|发一张图|发个图|附个图/,
+    " screenshot image photo picture png jpg jpeg webp heic gif ",
+  ],
+  ["video", /视频|录屏/, " video recording mp4 mov m4v avi mkv webm "],
+  ["audio", /录音|音频/, " audio mp3 m4a wav "],
+  ["archive", /压缩包/, " archive zip tar gz tgz 7z rar "],
+  ["pdf", null, " pdf "],
+  ["sheet", /表格/, " spreadsheet sheet xls xlsx csv "],
+  ["slide", /幻灯片/, " slide deck ppt pptx "],
+  [
+    "doc",
+    /文档|合同|报价|发票|简历|账单|报告|方案/,
+    " doc document docx contract invoice resume report ",
+  ],
+  ["any", /文件|附件/, " file attachment "],
+];
+const L0_DOTTED_EXT =
+  /(?:^|[\s，。！？；：、（）,;:!?()[\]])\.([a-z][a-z0-9]{1,8})(?![a-z0-9_])/giu;
+const l0Compat = (fam: string, req: string) =>
+  req === "any" || req === fam || (fam === "pdf" && req === "doc");
+const asciiTokens = (s: string) =>
+  (s.match(/[A-Za-z0-9]+(?:'[A-Za-z0-9]+)*/g) ?? []).map((w) => w.toLowerCase());
+const l0EnFam = (w: string) =>
+  L0_OBJECTS.find(
+    ([, , en]) =>
+      en.includes(` ${w} `) ||
+      (w !== "audios" && w.endsWith("s") && en.includes(` ${w.slice(0, -1)} `))
+  )?.[0];
+const hasDottedExtConflict = (text: string, ext: string) =>
+  [...text.matchAll(L0_DOTTED_EXT)].some((m) => m[1]!.toLowerCase() !== ext);
+
+function evalL0Text(text: string, fam: string | null): boolean {
+  const norm = text.replace(/[\u2018\u2019\u201B\u02BC\uFF07]/g, "'");
+  if (L0_QUESTION_BLOCK.test(norm)) return false;
+  const bad = (r: string) => !!fam && !l0Compat(fam, r);
+  let hit = false;
+  for (const c of norm.split(/[，。！？；,;\r\n!]|\.(?=[ \t\r\n]|$)/)) {
+    const toks = asciiTokens(c);
+    const fams = L0_OBJECTS.filter(
+      ([f, re]) => re?.test(c) || toks.some((w) => l0EnFam(w) === f)
+    ).map(([f]) => f);
+    if (
+      (L0_CN_ACTION.test(c.replace(L0_CN_NON_SEND, " ")) && fams.length > 0) ||
+      L0_EN_IDIOM.test(c)
+    ) {
+      hit = true;
+      if (fams.some(bad)) return false;
+    }
+    for (const m of toks.join(" ").matchAll(L0_EN_BIND)) {
+      const req = l0EnFam(m[1]!);
+      if (req && ((hit = true), req === "any" ? fams.some(bad) : bad(req)))
+        return false;
+    }
+  }
+  return hit;
+}
+export const hasStrongL0SendCue = (text: string) => evalL0Text(text, null);
+export const matchesL0ForFile = (text: string, file: HotFile) =>
+  !hasDottedExtConflict(text, file.ext) && evalL0Text(text, fileFamilyOf(file));
+
+function fileFamilyOf(file: HotFile): string {
+  if (isThumbnailCandidate(file.ext) || file.sources.includes("screenshot"))
+    return "image";
+  if (file.ext === "pdf") return "pdf";
+  for (const [fam, re] of L0_EXT_FAMILIES) if (re.test(file.ext)) return fam;
+  return "other";
+}
+
+export function hasL0MediaConflict(text: string, file: HotFile): boolean {
+  if (hasDottedExtConflict(text, file.ext)) return true;
+  const fam = fileFamilyOf(file);
+  const toks = asciiTokens(text);
+  const reqs = L0_OBJECTS.flatMap(([f, re]) =>
+    f !== "any" && (re?.test(text) || toks.some((w) => l0EnFam(w) === f)) ? [f] : []
+  );
+  return reqs.length > 0 && !reqs.some((r) => l0Compat(fam, r));
+}
+
 function frontAgoField(ms: number | null) {
   return ms === null ? {} : { front_ago_sec: Math.max(0, Math.floor(ms / 1000)) };
 }
@@ -711,7 +903,9 @@ function candidateContextField(context?: string) {
 }
 
 function funnelStageOf(decision: LaneFDecision): FunnelStage {
-  if (decision.kind === "show") return decision.via === "T1" ? "t1_shown" : "t0_direct";
+  if (decision.kind === "show")
+    return decision.via === "T1" ? "t1_selected" : "t0_selected";
+  if (decision.reason.startsWith("t1_skipped:")) return "t1_skipped";
   switch (decision.reason) {
     case "hard_refusal":
       return "hard_refusal";

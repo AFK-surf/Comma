@@ -183,7 +183,7 @@ defmodule SalixAgent.TeamWorkspaceToolsAndMeteringTest do
   # computer or its network; the sandbox's `env.*` tools stay.
   test "a Team Workspace's agents get local-computer tools while unknown kinds fail closed" do
     local =
-      ~w(device.list device.get device.screens
+      ~w(device.list device.get device.screens device.find_files
          device.create_station_install_command device.ask_local_account device.use_local_account
          device.lan_discover device.lan_request device.lan_script device.lan_tcp_send
          device.secret_save device.secret_list device.secret_delete)

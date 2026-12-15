@@ -36,8 +36,6 @@ export interface ProactivityRuntimeSnapshot {
   filesAndFoldersScope: "electron_main";
   /** Suggestions never ask for Screen Recording. */
   screenRecordingRequested: false;
-  /** Apps muted after three dismissals in a row, until `mutedUntilMs`. */
-  mutedApps: Array<{ bundleId: string; appName: string; mutedUntilMs: number }>;
   /** Apps where Attach adds the file to the unsent message; `verified` once checked. */
   allowlistedPasteApps: Array<{ bundleId: string; appName: string; verified: boolean }>;
   todayStats: {

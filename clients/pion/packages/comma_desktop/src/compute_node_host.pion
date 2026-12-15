@@ -21,8 +21,14 @@
 //   the same (named) boot at a time that reads, its counts canonical decimals; a failed or odd read keeps the last one,
 //   no longer fresh.
 // - Eligibility (index.ts): Apple silicon macOS only (`hw.optional.arm64`); elsewhere the page shows no sandbox.
-// - Host maintenance is read (`HostMaintenanceRecords::state`); starting one needs the Host's preparation (staging a
-//   signed release), which this build does not have: such an action says the local components cannot be managed.
+// - Host maintenance (compute_node_maint.pion) runs here as the page asks, at its retry's due time, and at start for a
+//   request the last launch left; a success tells the service (a rebind after a reset, a reinstalled or removed Host),
+//   after the service call it ran under. Before a first claim the service has the Host prepared (`ensure`), and an
+//   uninstalled one reinstalled keeping its data. An installed Host behind the release this Comma pins is updated by
+//   itself (account-service.ts `maybeAutoUpdate`) while the node is enabled and idle, once per release pair.
+// - The local operator (compute_node_local.pion) reads this Mac's environments and the disk.
+// - Recovery while unbound (account-service.ts `recoveryCandidates`/`recover`): the local registrations the cloud lets
+//   this account take back, each under a key valid only for this epoch and the session it was offered under.
 // - The page: comma_app's `ComputePort`, installed at start on macOS (`compute_node_host`), its state as signals set
 //   from the thread's events; what it asks goes to the thread as `ComputeCmd`s and shows as under way at once.
 
@@ -44,10 +50,14 @@ import "url"
 /// What the page asks of the compute node's thread.
 pub enum ComputeCmd {
   // (the page's generation and the thread's epoch of the state it showed as it was asked, the action's id, the workspace it acts on, the binding it was shown: workspace (""
-  // none), registration, revision, confirmation; the maintenance request shown)
-  Act(Int, Int, String, String, String, String, Int, String, String)
+  // none), registration, revision, confirmation; the maintenance request shown; the maintenance action's number)
+  Act(Int, Int, String, String, String, String, Int, String, String, Int)
   // (read everything again: this Mac's page opened, or the window came back)
   Refresh
+  // (the page's generation and epoch shown, recovery's ticket; candidates for a workspace from a cursor ("" first))
+  Discover(Int, Int, Int, String, String)
+  // (the page's generation and epoch shown, recovery's ticket; the candidate's key and the confirmation it came with)
+  Recover(Int, Int, Int, String, String)
   // (the app's account or session changed (the page's new generation): the thread follows the vault at once)
   Session(Int)
   Quit
@@ -59,10 +69,17 @@ pub enum ComputeCmd {
 /// action's failure ("" none: `action_failed`, `local_failed`), kept until the next action; `Done` as an action the
 /// page sent is through (true: a maintenance one), so only its own kind stops showing as under way.
 pub enum ComputeEv {
-  // (the page's generation, epoch, phase: "loading" | "unavailable" | "ready", node, maintenance, disk, failure)
-  State(Int, Int, String, Option[comma_app::ComputeNodeState], Option[comma_app::HostMaintenanceState], Option[comma_app::ComputeDisk], String)
+  // (the page's generation, epoch, phase: "loading" | "unavailable" | "ready", node, maintenance, disk, failure, and the
+  // maintenance run going as this very state shows it (0: none): a confirmed take-over names the run the page shows,
+  // never one it was not shown)
+  State(Int, Int, String, Option[comma_app::ComputeNodeState], Option[comma_app::HostMaintenanceState], Option[comma_app::ComputeDisk], String, Int)
   // (the page's generation, whether it was a maintenance action)
   Done(Int, Bool)
+  // (the page's generation and the maintenance action's number that is through: only that one stops showing under way)
+  MaintDone(Int, Int)
+  // (the page's generation, epoch, recovery's ticket, its page (None: none now) and failure; `true`: a recovery went
+  // through)
+  Recovery(Int, Int, Int, Option[comma_app::ComputeRecoveryPage], String, Bool)
 }
 
 // --- The helper -----------------------------------------------------------------------------------------------------
@@ -81,13 +98,15 @@ fn compute_mono_ms() -> Int64 {
 /// The helper's run (command.ts `runCommand`): `file` with `args` in a process group of its own (`child_spawn`),
 /// `stdin` (at most `compute_stdin_limit`) written whole then closed, stdout (at most 1 MiB) and stderr read to their
 /// ends, then its exit waited for in steps of at most 200 ms, all within one `timeout_ms` deadline on the monotonic
-/// clock. Asked once `cancel` (Quit) is set, nothing starts. Past the deadline, on Quit, on a read or write that fails
+/// clock. Asked once `cancel` (Quit) is set, or `preempt` (the maintenance run going now, the one a confirmed request
+/// takes over) names one run, nothing starts.
+/// Past the deadline, on either, on a read or write that fails
 /// or on too much output, it is stopped as `child_terminate` stops a child (its group sent `SIGTERM`, 2 s, then
 /// `SIGKILL` to the whole group before it is reaped) and the outcome is unknown. A file that is not there is "missing";
 /// a non-zero exit is "command_failed" with the helper's structured error read off its stdout.
-pub fn compute_run(w : World, file : String, args : Array[String], stdin : String, timeout_ms : Int, cancel? : AtomicInt) -> Result[String, ComputeCommandError] {
+pub fn compute_run(w : World, file : String, args : Array[String], stdin : String, timeout_ms : Int, cancel? : AtomicInt, preempt? : (AtomicInt, AtomicInt)) -> Result[String, ComputeCommandError] {
   let unknown = fn(why : String) -> ComputeCommandError { compute_failure(why, reason="outcome_unknown") }
-  let cancelled = fn() { match cancel { Some(c) => c.load() != 0; None => false } }
+  let cancelled = fn() { (match cancel { Some(c) => c.load() != 0; None => false }) || (match preempt { Some(p) => compute_taken_over(p.0, p.1); None => false }) }
   if cancelled() {
     return Err(unknown("The lifecycle helper was not started: the app is quitting."))
   }
@@ -186,6 +205,33 @@ pub fn compute_run(w : World, file : String, args : Array[String], stdin : Strin
   }
   let (c, native, req) = native_command_error(text)
   Err(ComputeCommandError::{ reason: "command_failed", message: "The lifecycle helper failed (" + code.to_string() + ").", code: c, native_reason: native, request_id: req })
+}
+
+///|
+/// Whether the maintenance run going now (`active`, 0 none) is the one a confirmed request takes over (`wanted`):
+/// only that run's programs end, never one after it, nor the reads once it ended.
+pub fn compute_taken_over(active : AtomicInt, wanted : AtomicInt) -> Bool {
+  let a = active.load()
+  a != 0 && wanted.load() == a
+}
+
+extern "C" fn comma_sqlite_try_lock(path : Ptr) -> Int64
+extern "C" fn comma_sqlite_unlock(h : Int64) -> Unit
+
+///|
+/// The SQLite write lock Electron's Host maintenance and preparation take on `path` (`BEGIN IMMEDIATE`, no wait):
+/// Some(handle) held, None while another process (Comma's or Electron's) holds it, Err where it does not open or is
+/// no database: a lock that can never be taken is said at once, never waited on.
+pub fn compute_sqlite_lock(path : String) -> Result[Option[Int64], String] {
+  let h = comma_sqlite_try_lock(path.as_cstr())
+  let _ = path.length()
+  if h > 0L { Ok(Some(h)) } else if h == 0L { Ok(None) } else { Err("The lock " + path + " cannot be taken.") }
+}
+
+///|
+/// Lets a `compute_sqlite_lock` go.
+pub fn compute_sqlite_unlock(h : Int64) -> Unit {
+  comma_sqlite_unlock(h)
 }
 
 ///|
@@ -479,6 +525,14 @@ fn compute_session(place : comma_host::Place, api_base : String) -> Option[Compu
   }
 }
 
+// (the active session's email, as recovery's facts show its account; "" unknown)
+fn compute_email(place : comma_host::Place) -> String {
+  match comma_host::open_secret_store(place).get(comma_net::VAULT_KEY) {
+    Ok(Some(text)) => match comma_core::VaultBook::from_document(text) { Some(b) => match b.active { Some(c) => c.email; None => "" }; None => "" }
+    _ => ""
+  }
+}
+
 ///|
 /// Where an account keeps its intent (account-service.ts): beside the unscoped file, named by the SHA-256 of its key
 /// (its audience and user, as JSON), so no account reads or writes another's.
@@ -547,8 +601,15 @@ fn compute_http(w : World, cancel : AtomicInt, origin : comma_net::Origin, beare
 /// either cannot be read, names no boot, has no time that reads, or a count (used, capacity, import reservation) that
 /// is not a canonical decimal.
 pub fn compute_disk_of(page : String, disk : String) -> Result[Option[comma_app::ComputeDisk], String] {
-  let p = match json::parse(page) { Ok(v) => v; Err(_) => return Err("unreadable") }
-  let d = match json::parse(disk) { Ok(v) => v; Err(_) => return Err("unreadable") }
+  match (json::parse(page), json::parse(disk)) {
+    (Ok(p), Ok(d)) => compute_disk_json(p, d)
+    _ => Err("unreadable")
+  }
+}
+
+///|
+/// `compute_disk_of` on the answers as read.
+pub fn compute_disk_json(p : json::Json, d : json::Json) -> Result[Option[comma_app::ComputeDisk], String] {
   let collected = match d.get_str("collectedAt") { Some(t) => comma_protocol::parse_iso_timestamp_ms(t).unwrap_or(0L); None => 0L }
   let boot = d.get_str("bootId").unwrap_or("")
   let page_boot = p.get_str("bootId").unwrap_or("")
@@ -569,16 +630,13 @@ pub fn compute_disk_of(page : String, disk : String) -> Result[Option[comma_app:
   }
 }
 
-fn compute_disk_read(ports : ComputeHostPorts, helper : String, last : Option[comma_app::ComputeDisk]) -> Option[comma_app::ComputeDisk] {
-  let read = fn(cmd : String) { (ports.run)(helper, [cmd, "--service-type", "agent"], "{}", 20000) }
-  let got = match read("local-environments") {
-    Ok(p) => match read("local-disk") { Ok(d) => compute_disk_of(p, d); Err(_) => Err("unreadable") }
-    Err(_) => Err("unreadable")
-  }
-  match got {
-    Ok(d) => d
-    // (a failed read keeps the last one, no longer fresh)
-    Err(_) => match last { Some(x) => Some({ ..x, fresh: false }); None => None }
+// (the disk off the local operator's first page; a failed or odd read keeps the last one, no longer fresh)
+fn compute_disk_read(local : LocalOperator, last : Option[comma_app::ComputeDisk]) -> Option[comma_app::ComputeDisk] {
+  let o = local.overview("")
+  if o.availability == "available" && !o.disk_unreadable {
+    o.disk
+  } else {
+    match last { Some(x) => Some({ ..x, fresh: false }); None => None }
   }
 }
 
@@ -591,10 +649,26 @@ pub struct ComputeNodeThread {
   ch : Channel[ComputeCmd]
   ctx : ui::WorkerCtx[ComputeCmd, ComputeEv]
   quit : AtomicInt
+  // (the maintenance run going now (0: none), and the one a confirmed request takes over)
+  active : AtomicInt
+  preempt : AtomicInt
 }
 
 // (the maintenance actions: each starts a Host maintenance request, which needs the Host's preparation)
 let compute_maintenance_ids : Array[String] = ["update_host", "resume_maintenance", "reinstall_reset", "uninstall_reset", "force_recovery", "repair"]
+
+// (the request id of a maintenance request as the page showed it: "id\noutcome")
+fn maint_request(shown : String) -> String {
+  let parts = shown.split("\n")
+  if parts.length() > 0 { parts[0] } else { "" }
+}
+
+///|
+/// Whether a maintenance action, once confirmed, takes over one this computer runs (host-maintenance.ts
+/// `beginConfirmed`'s destructive request): a reset, an uninstall that deletes data, Force recovery.
+pub fn compute_preempts(id : String) -> Bool {
+  id == "reinstall_reset" || id == "uninstall_reset" || id == "force_recovery"
+}
 
 ///|
 /// Whether an action is the Host maintenance's (its own under-way state, its own request).
@@ -687,15 +761,72 @@ pub struct ComputeRun {
   // (the page's generation last heard, and whether this epoch's state was said: its actions wait for it)
   mut ui_gen : Int
   mut ready : Bool
+  // (the Host's maintenance (None in a test), what was last said, the success last told, a reset's rebind (epoch, workspace))
+  maint : Option[HostMaint]
+  mut shown : Option[(comma_app::ComputeNodeState, comma_app::HostMaintenanceState)]
+  mut settled_maint : String
+  mut rebind : Option[(Int, String)]
+  // (recovery's candidates offered under this epoch: key, workspace, epoch, binding; and the account's email)
+  mut targets : Array[(String, String, Int, ComputeRecoveredBinding)]
+  email : () -> String
+  // (the services this launch opened for the other accounts (account-service.ts `services`): a Host data reset marks
+  // their bindings too)
+  others : Array[(String, ComputeNodeService)]
+  // (the maintenance run going now (0: none), as said with the state)
+  mut active_gen : Int
+  // (the automatic update's last release pair and whether it runs; a success told while a service call runs, kept for
+  // after it, and whether one runs)
+  mut auto_key : String
+  mut auto_running : Bool
+  mut deferred : Option[(Int, comma_app::HostMaintenanceState)]
+  mut in_call : Bool
 }
 
 ///|
 /// A run over `d`: the session now chosen and "loading" said at once, with no node (what `open` read is said only
 /// through `publish`, once it is known still to be the session's).
 pub fn ComputeRun::new(d : ComputeRunDeps) -> ComputeRun {
-  let r = ComputeRun::{ d, epoch: 0, identity: "", svc: None, op: "", disk: None, err: "", ui_gen: 0, ready: false }
+  ComputeRun::make(d, None, fn() { "" })
+}
+
+///|
+/// A run as `new` makes it, with this computer's Host maintenance and the account's email.
+pub fn ComputeRun::make(d : ComputeRunDeps, maint : Option[HostMaint], email : () -> String) -> ComputeRun {
+  let r = ComputeRun::{
+    d, epoch: 0, identity: "", svc: None, op: "", disk: None, err: "", ui_gen: 0, ready: false, maint, shown: None,
+    settled_maint: "", rebind: None, targets: [], email, others: [], active_gen: 0, auto_key: "", auto_running: false,
+    deferred: None, in_call: false,
+  }
+  match maint {
+    Some(m) => {
+      // (a Host data reset (account-service.ts `onHostReset`): the service of the operation's session is reset and read
+      // again, every other loaded one marked for a rebind; a failure is said, never dropped)
+      m.on_reset = fn() {
+        let mut out : Result[Unit, String] = Ok(())
+        let note = fn(x : Result[Unit, String]) { match x { Err(e) => out = Err(e); Ok(_) => () } }
+        match r.svc {
+          // (the session changed under it: its service is only marked, as any other loaded one)
+          Some(s) if r.op != "" => note(match s.host_data_reset() { Ok(_) => Ok(()); Err(_) => s.mark_host_data_reset() })
+          Some(s) => note(s.mark_host_data_reset())
+          None => ()
+        }
+        for o in r.others { note(o.1.mark_host_data_reset()) }
+        out
+      }
+      m.on_settled = fn(st) { r.after_maintenance(st) }
+      // (while a request prepares, its phase is said on the state last shown; a run starting or ending is said too, after
+      // whatever the host keeps of it)
+      m.prep.on_phase = fn(ph) { r.say_progress(ph) }
+      let kept = m.busy
+      m.busy = fn(g) {
+        kept(g)
+        r.say_running(g)
+      }
+    }
+    None => ()
+  }
   match r.select(force=true) {
-    Some(snap) => (r.d.emit)(ComputeEv::State(r.ui_gen, snap.epoch, phase_name(ComputePhase::Loading), None, None, None, ""))
+    Some(snap) => (r.d.emit)(ComputeEv::State(r.ui_gen, snap.epoch, phase_name(ComputePhase::Loading), None, None, None, "", 0))
     None => r.say_unavailable()
   }
   r
@@ -724,9 +855,28 @@ fn ComputeRun::open(self : ComputeRun, s : ComputeSession) -> ComputeNodeService
     }
   })
   let mine = s.identity()
+  // (a maintenance hook the service calls: a success it settles is told the service once this call is through)
+  let hook = fn(f : () -> Result[Option[comma_app::HostMaintenanceState], String]) -> Result[Option[comma_app::HostMaintenanceState], ComputeCommandError] {
+    let outer = self.in_call
+    self.in_call = true
+    let r = f()
+    self.in_call = outer
+    match r { Ok(x) => Ok(x); Err(e) => Err(compute_failure(e)) }
+  }
   ComputeNodeService::open(ComputeNodeOptions::{
     path: compute_intent_path(self.d.intent_dir, s.audience, s.user), helper: self.d.helper, ports: self.d.ports, authority,
-    eligible: self.d.eligible, preparation: None, update_host: None, reinstall_host: None, host_installation: None,
+    eligible: self.d.eligible,
+    preparation: match self.maint {
+      Some(m) => Some(ComputePreparation::{
+        ensure: fn(deadline) { m.prep.ensure(deadline) },
+        rebuild: fn() { Err(compute_failure("Rebuild requires COMMA_VMM_SOURCE_PATH.")) },
+        phase: fn() { m.prep.phase() },
+      })
+      None => None
+    },
+    reinstall_host: match self.maint { Some(m) => Some(fn(explicit) { hook(fn() { m.prepare_for_setup(explicit, fn() { self.session_for_op() is Ok(_) }) }) }); None => None },
+    update_host: match self.maint { Some(m) => Some(fn() { match hook(fn() { match m.automatic_update() { Ok(x) => Ok(Some(x)); Err(e) => Err(e) } }) { Ok(_) => Ok(()); Err(e) => Err(e) } }); None => None },
+    host_installation: match self.maint { Some(m) => Some(fn() { m.state(housekeeping=false).installation }); None => None },
     // (the generation: this very session's id while it is the session now and the one the operation runs under)
     generation: Some(fn() {
       match (self.d.session)() {
@@ -747,12 +897,28 @@ pub fn ComputeRun::select(self : ComputeRun, force~ : Bool = false) -> Option[Co
   let s = (self.d.session)()
   let id = session_identity(s)
   if force || id != self.identity || (self.svc.is_none() && s.is_some() && self.d.eligible) {
+    // (the service of the account before is kept for a Host reset's mark, one per account and never the account now:
+    // an older copy of it would write its old intent over the one just opened)
+    let was = account_of(self.identity)
+    let now = account_of(id)
+    let kept : Array[(String, ComputeNodeService)] = []
+    for o in self.others {
+      if o.0 != was && o.0 != now { kept.push(o) }
+    }
+    self.others.clear()
+    for o in kept { self.others.push(o) }
+    match self.svc { Some(old) if was != "" && was != now => self.others.push((was, old)); _ => () }
     self.identity = id
     self.epoch = self.epoch + 1
     self.err = ""
     self.disk = None
     self.svc = None
     self.ready = false
+    self.shown = None
+    self.rebind = None
+    self.targets = []
+    self.auto_key = ""
+    self.deferred = None
     match s {
       Some(x) if self.d.eligible => {
         // (the service opens on its intent under this very session)
@@ -769,8 +935,14 @@ pub fn ComputeRun::select(self : ComputeRun, force~ : Bool = false) -> Option[Co
   }
 }
 
+// (a session identity's account: its audience and user)
+fn account_of(identity : String) -> String {
+  let parts = identity.split("\n")
+  if parts.length() >= 2 { parts[0] + "\n" + parts[1] } else { "" }
+}
+
 fn ComputeRun::say_unavailable(self : ComputeRun) -> Unit {
-  (self.d.emit)(ComputeEv::State(self.ui_gen, self.epoch, phase_name(ComputePhase::Unavailable), None, None, None, self.err))
+  (self.d.emit)(ComputeEv::State(self.ui_gen, self.epoch, phase_name(ComputePhase::Unavailable), None, None, None, self.err, 0))
 }
 
 // (an operation on its snapshot: `f` runs under that session alone; true when the session is still the snapshot's once
@@ -778,8 +950,18 @@ fn ComputeRun::say_unavailable(self : ComputeRun) -> Unit {
 fn ComputeRun::on_snap(self : ComputeRun, snap : ComputeSnap, f : () -> Unit) -> Bool {
   self.op = snap.session.identity()
   f()
+  let kept = session_identity((self.d.session)()) == snap.session.identity() && snap.epoch == self.epoch
+  // (a success settled inside a service call reaches the service once that call is through, while the session it was
+  // settled under is still this one's)
+  match self.deferred {
+    Some((e, st)) if kept && e == snap.epoch => {
+      self.deferred = None
+      self.after_maintenance(st)
+    }
+    _ => ()
+  }
   self.op = ""
-  session_identity((self.d.session)()) == snap.session.identity() && snap.epoch == self.epoch
+  kept
 }
 
 // (what one snapshot read, said under its epoch, only while its session is still the session now)
@@ -789,8 +971,9 @@ fn ComputeRun::publish(self : ComputeRun, snap : ComputeSnap) -> Bool {
   if session_identity((self.d.session)()) != snap.session.identity() || snap.epoch != self.epoch {
     return false
   }
-  (self.d.emit)(ComputeEv::State(self.ui_gen, snap.epoch, phase_name(ComputePhase::Ready), Some(node), Some(maintenance), self.disk, self.err))
+  (self.d.emit)(ComputeEv::State(self.ui_gen, snap.epoch, phase_name(ComputePhase::Ready), Some(node), Some(maintenance), self.disk, self.err, self.active_gen))
   self.ready = true
+  self.shown = Some((node, maintenance))
   true
 }
 
@@ -808,7 +991,7 @@ pub fn ComputeRun::refresh(self : ComputeRun, force~ : Bool = false) -> Unit {
           self.disk = (self.d.disk)(self.disk)
         })
         if kept && self.publish(snap) {
-          return
+          return self.auto_update(snap)
         }
       }
     }
@@ -832,11 +1015,17 @@ pub fn ComputeRun::session_changed(self : ComputeRun, g : Int) -> Unit {
 ///|
 /// Wakes the service at its due time, on the session now.
 pub fn ComputeRun::wake(self : ComputeRun) -> Unit {
+  // (a failed maintenance request due again is tried under the session now, if any: its success tells that service)
+  match self.maint {
+    Some(m) if m.due_at() > 0L && (self.d.ports.now)() >= m.due_at() =>
+      match self.select() { Some(snap) => { let _ = self.on_snap(snap, fn() { m.wake() }) }; None => m.wake() }
+    _ => ()
+  }
   match self.select() {
     None => self.say_unavailable()
     Some(snap) =>
       if self.on_snap(snap, fn() { let _ = snap.svc.wake() }) && self.publish(snap) {
-        ()
+        self.auto_update(snap)
       } else {
         self.refresh()
       }
@@ -846,7 +1035,152 @@ pub fn ComputeRun::wake(self : ComputeRun) -> Unit {
 ///|
 /// When the service wants to be woken (0: not at all).
 pub fn ComputeRun::due_at(self : ComputeRun) -> Int64 {
-  match self.svc { Some(x) => x.due_at(); None => 0L }
+  let a = match self.svc { Some(x) => x.due_at(); None => 0L }
+  let b = match self.maint { Some(m) => m.due_at(); None => 0L }
+  if a == 0L || (b > 0L && b < a) { b } else { a }
+}
+
+///|
+/// The commands sent before the thread ran: the page's generations taken (the last one counts), the rest kept in order
+/// in `queued`; false on Quit.
+pub fn ComputeRun::take_start(self : ComputeRun, queued : Array[ComputeCmd]) -> Bool {
+  let rest : Array[ComputeCmd] = []
+  for c in queued {
+    match c {
+      ComputeCmd::Quit => return false
+      ComputeCmd::Session(g) => self.ui_gen = g
+      _ => rest.push(c)
+    }
+  }
+  queued.clear()
+  for c in rest { queued.push(c) }
+  true
+}
+
+///|
+/// Continues a maintenance request the last launch left (signed in or not), then reads everything again if one ran.
+pub fn ComputeRun::maint_start(self : ComputeRun) -> Unit {
+  let m = match self.maint { Some(m) => m; None => return }
+  let mut ran = false
+  match self.select() {
+    Some(snap) => { let _ = self.on_snap(snap, fn() { ran = m.continue_pending() }) }
+    None => ran = m.continue_pending()
+  }
+  if ran { self.refresh() }
+}
+
+// (`afterMaintenance`, once per success: a reset reinstall rebinds this epoch's workspace, another reinstall or update
+// is a reinstalled Host, an uninstall an uninstalled one)
+fn ComputeRun::after_maintenance(self : ComputeRun, st : comma_app::HostMaintenanceState) -> Unit {
+  let o = match st.operation { Some(o) if o.outcome == "succeeded" && o.request_id != self.settled_maint => o; _ => return }
+  // (inside the service's own call (its setup's reinstall, its repair's update): told once that call is through)
+  if self.in_call {
+    self.deferred = Some((self.epoch, st))
+    return
+  }
+  // (only a service that can follow it takes the success: signed out, it stays to be told)
+  let svc = match self.svc { Some(s) if self.op != "" => s; _ => return }
+  let rebind = self.rebind
+  self.rebind = None
+  let told = if o.action == "reinstall" && o.data_policy == "reset" {
+    match rebind { Some((e, ws)) if e == self.epoch => svc.rebind_after_host_reset(ws); _ => svc.host_reinstalled() }
+  } else if o.action == "reinstall" || o.action == "update" {
+    svc.host_reinstalled()
+  } else {
+    svc.host_uninstalled(o.data_policy == "reset")
+  }
+  // (taken once the service took it; a service its session left refused it: not taken, its rebind kept, and the
+  // success is told no more (a new session reads the node afresh))
+  match told {
+    Err(e) if e == halt_words(Halt::Session) => self.rebind = rebind
+    _ => self.settled_maint = o.request_id
+  }
+}
+
+///|
+/// The automatic update (account-service.ts `maybeAutoUpdate`), on the state just said: only while signed in, the node
+/// enabled and running no work, the Host installed and behind the pinned release, the owner idle, nothing running and
+/// no request left unfinished or failed; once per (installed, selected) release pair this epoch, one at a time. A
+/// failure stays on the maintenance state, where it can be retried; a success it settles is told the service.
+pub fn ComputeRun::auto_update(self : ComputeRun, snap : ComputeSnap) -> Unit {
+  let (m, h) = match (self.maint, self.shown) { (Some(m), Some((_, h))) => (m, h); _ => return }
+  let idle = !compute_work_active(snap.svc.state()) && snap.svc.saved_intent().desired_enabled
+  if self.auto_running || !idle || h.installation != "installed" || !h.update_available || !m.can_auto_update() {
+    return
+  }
+  match h.operation { Some(o) if o.outcome != "succeeded" => return; _ => () }
+  let pair = h.installed_release_id + "->" + h.selected_release_id
+  if self.auto_key == pair {
+    return
+  }
+  self.auto_key = pair
+  self.auto_running = true
+  let kept = self.on_snap(snap, fn() { let _ = m.automatic_update() })
+  self.auto_running = false
+  if kept {
+    let _ = self.publish(snap)
+  }
+}
+
+///|
+/// Whether the cloud says the node runs work now (`workActive`: its facets' work activity).
+pub fn compute_work_active(node : comma_app::ComputeNodeState) -> Bool {
+  node.facets.ends_with("work: active")
+}
+
+// (a maintenance action (useHostMaintenanceCategory `submit`/`resume`); "maintenance_failed" when it could not be asked)
+fn ComputeRun::maintain(self : ComputeRun, snap : ComputeSnap, m : HostMaint, id : String, shown : String) -> String {
+  let installed = match self.shown { Some((_, h)) => h.installation != "not_installed"; None => true }
+  // (a reset reinstall rebinds the workspace this Mac is enabled for, as it was when the request was taken)
+  let keep = fn() {
+    let i = snap.svc.saved_intent()
+    self.rebind = if i.desired_enabled && i.workspace_id != "" { Some((snap.epoch, i.workspace_id)) } else { None }
+  }
+  let drop = fn() { self.rebind = None }
+  // (the request the person confirmed on, as the page showed it: rechecked under the maintenance lock)
+  let expect = shown
+  let r = match id {
+    "update_host" => m.maintain(if installed { "update" } else { "reinstall" }, "preserve", expect~)
+    "repair" => m.maintain("reinstall", "preserve", expect~)
+    "reinstall_reset" => m.maintain("reinstall", "reset", accepted=keep, expect~)
+    "force_recovery" => m.maintain("reinstall", "reset", force=true, accepted=keep, expect~)
+    "uninstall_reset" => m.maintain("uninstall", "reset", accepted=drop, expect~)
+    "resume_maintenance" => m.resume(maint_request(shown))
+    _ => Err("unknown action")
+  }
+  match r {
+    Ok(st) => {
+      match st.operation {
+        Some(o) if o.outcome == "failed" && o.can_resume => self.rebind = None
+        _ => ()
+      }
+      // (only a success this very call settled reaches the service, through `on_settled` (`finish`): a state that shows
+      // another request's success, an obsolete one's, never does)
+      ""
+    }
+    Err(_) => {
+      self.rebind = None
+      "maintenance_failed"
+    }
+  }
+}
+
+// (a maintenance run starts (`g`) or its long part ends (0): said in one state with what it is, so the page only ever
+// takes over a run it shows)
+fn ComputeRun::say_running(self : ComputeRun, g : Int) -> Unit {
+  self.active_gen = g
+  self.say_progress("")
+}
+
+// (while a request this thread runs prepares: its phase said on the state last shown, while the operation's session is
+// still the session now)
+fn ComputeRun::say_progress(self : ComputeRun, _phase : String) -> Unit {
+  match (self.maint, self.shown) {
+    (Some(m), Some((node, h))) if self.ready && self.op != "" && session_identity((self.d.session)()) == self.op =>
+      // (the request this process runs stays shown as it goes, its end (0) included, until the state is read again)
+      (self.d.emit)(ComputeEv::State(self.ui_gen, self.epoch, phase_name(ComputePhase::Ready), Some(node), Some(match m.progress(h) { Some(x) => x; None => h }), self.disk, "", self.active_gen))
+    _ => ()
+  }
 }
 
 ///|
@@ -855,8 +1189,16 @@ pub fn ComputeRun::due_at(self : ComputeRun) -> Int64 {
 /// a maintenance action whose request is no longer the one shown is dropped; else it runs on that snapshot alone, and
 /// what it read is said only if the session is still that one (else dropped, the session now read cleanly). `Done`
 /// follows either way.
-pub fn ComputeRun::act(self : ComputeRun, asked : Int, asked_epoch : Int, id : String, ws : String, expected : Option[comma_app::ComputeExpectedBinding], maint : String) -> Unit {
+pub fn ComputeRun::act(self : ComputeRun, asked : Int, asked_epoch : Int, id : String, ws : String, expected : Option[comma_app::ComputeExpectedBinding], maint : String, seq~ : Int = 0) -> Unit {
   let local = compute_is_maintenance(id)
+  // (a confirmed take-over was shown the request it ended: it goes on that one alone, never on one that since succeeded
+  // or another process saved; the ended one is named once)
+  let ended = match self.maint { Some(m) => m.aborted; None => "" }
+  let took_over = local && compute_preempts(id) && ended != "" && maint_request(maint) == ended
+  // (a disconnect lets a reset's rebind go: account-service.ts `remove`)
+  if id == "remove" {
+    self.rebind = None
+  }
   match self.select() {
     None => self.say_unavailable()
     Some(snap) =>
@@ -866,24 +1208,155 @@ pub fn ComputeRun::act(self : ComputeRun, asked : Int, asked_epoch : Int, id : S
         self.refresh()
       } else {
         let shown = if local { match (self.d.maintenance)().operation { Some(o) => o.request_id + "\n" + o.outcome; None => "" } } else { "" }
-        if local && maint != shown {
+        if local && maint != shown && !(took_over && maint_request(shown) == ended && !shown.ends_with("\nsucceeded")) {
           if !self.publish(snap) {
             self.refresh()
           }
         } else {
           let kept = self.on_snap(snap, fn() {
-            self.err = compute_act(snap.svc, id, ws, expected)
+            self.err = match self.maint {
+              Some(m) if compute_maintenance_ids.contains(id) => {
+                let said = self.maintain(snap, m, id, maint)
+                // (the ended run is named for one take-over at most)
+                if m.aborted == ended { m.aborted = "" }
+                said
+              }
+              _ => compute_act(snap.svc, id, ws, expected)
+            }
             if id == "check_status" {
               self.disk = (self.d.disk)(self.disk)
             }
           })
-          if !(kept && self.publish(snap)) {
+          if kept && self.publish(snap) {
+            self.auto_update(snap)
+          } else {
             self.refresh()
           }
         }
       }
   }
-  (self.d.emit)(ComputeEv::Done(asked, local))
+  (self.d.emit)(if local { ComputeEv::MaintDone(asked, seq) } else { ComputeEv::Done(asked, false) })
+}
+
+// --- Recovery while unbound -----------------------------------------------------------------------------------------
+
+let recovery_statuses : Array[String] = ["processing", "ready", "stopped", "action_required"]
+
+///|
+/// A page of local registrations (`registrationPage`): at most 32 ids of 1 to 200, and the next cursor ("" none).
+pub fn compute_registration_page(text : String) -> Result[(Array[String], String), String] {
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return Err("unreadable") }
+  let ids : Array[String] = []
+  match v.get("registrations") {
+    None => ()
+    Some(json::Json::Array(rows)) if rows.length() <= 32 => {
+      for row in rows {
+        match row.get("id") { Some(json::Json::Str(id)) if id.length() >= 1 && id.length() <= 200 => ids.push(id); _ => return Err("unreadable") }
+      }
+    }
+    _ => return Err("unreadable")
+  }
+  match v.get("nextCursor") { None => Ok((ids, "")); Some(json::Json::Str(c)) => Ok((ids, c)); _ => Err("unreadable") }
+}
+
+///|
+/// The cloud's recovery candidates (`computeRecoveredBindingSchema`, at most 32); any other shape is no answer.
+pub fn compute_recovery_candidates(text : String) -> Result[Array[ComputeRecoveredBinding], String] {
+  let v = match json::parse(text) { Ok(v) => v; Err(_) => return Err("unreadable") }
+  let rows = match v.get("candidates") { Some(json::Json::Array(r)) if r.length() <= 32 => r; _ => return Err("unreadable") }
+  let out : Array[ComputeRecoveredBinding] = []
+  let text_ok = fn(o : json::Json, k : String) -> Bool { match o.get(k) { Some(json::Json::Str(x)) => x.length() >= 1 && x.length() <= 160; _ => false } }
+  for r in rows {
+    let status = r.get_str("status").unwrap_or("")
+    if !text_ok(r, "id") || !text_ok(r, "owner_id") || !text_ok(r, "environment_id") || !recovery_statuses.contains(status) {
+      return Err("unreadable")
+    }
+    out.push(ComputeRecoveredBinding::{ id: r.get_str("id").unwrap_or(""), owner_id: r.get_str("owner_id").unwrap_or(""), status })
+  }
+  Ok(out)
+}
+
+// (one page of candidates for `ws` under the operation's session: the local page, then the cloud's word on it)
+fn ComputeRun::candidates(self : ComputeRun, snap : ComputeSnap, ws : String, cursor : String) -> Result[comma_app::ComputeRecoveryPage, String] {
+  if !cloud_id_ok(ws) || cursor.length() > 200 { return Err("action_failed") }
+  let ask = match json::stringify(obj(if cursor == "" { [] } else { [("afterId", json::Json::Str(cursor))] })) { Ok(t) => t; Err(_) => return Err("action_failed") }
+  let (ids, next) = match (self.d.ports.run)(self.d.helper, ["local-registrations", "--service-type", "agent"], ask, 20000) {
+    Ok(t) => match compute_registration_page(t) { Ok(p) => p; Err(_) => return Err("action_failed") }
+    Err(_) => return Err("action_failed")
+  }
+  let arr : Array[json::Json] = []
+  for x in ids { arr.push(json::Json::Str(x)) }
+  let body = match json::stringify(obj([("registration_ids", json::Json::Array(arr))])) { Ok(t) => t; Err(_) => return Err("action_failed") }
+  let s = match self.session_for_op() { Ok(s) => s; Err(_) => return Err("action_failed") }
+  let (status, text) = (self.d.send)(s, "POST", "/v1/comma/workspaces/" + ws + "/compute-nodes/agent-vmm/recovery/candidates", body, [])
+  if status < 200 || status >= 300 {
+    return Err(if compute_cloud_error(status, text, "recovery").code == "cloud_unavailable" { "cloud_unavailable" } else { "action_failed" })
+  }
+  let found = match compute_recovery_candidates(text) { Ok(c) => c; Err(_) => return Err("cloud_unavailable") }
+  self.targets = []
+  let rows : Array[comma_app::ComputeRecoveryCandidate] = []
+  for b in found {
+    let key = compute_uuid()
+    if ids.contains(b.id) && key != "" {
+      self.targets.push((key, ws, snap.epoch, b))
+      rows.push(comma_app::ComputeRecoveryCandidate::{ key, label: b.id.slice(if b.id.length() > 8 { b.id.length() - 8 } else { 0 }, b.id.length()).to_string(), workspace_id: ws })
+    }
+  }
+  Ok(comma_app::ComputeRecoveryPage::{ workspace_id: ws, confirmation_id: snap.session.id, account: (self.email)(), candidates: rows.to_imm(), next_cursor: next, first: cursor == "" })
+}
+
+///|
+/// Recovery's candidates for `ws` from `cursor` (`recoveryCandidates`) on the snapshot the page asked on, said only
+/// while it is still the session now; the keys of a page before are let go.
+pub fn ComputeRun::discover(self : ComputeRun, asked : Int, asked_epoch : Int, ticket : Int, ws : String, cursor : String) -> Unit {
+  match self.select() {
+    Some(snap) if asked == self.ui_gen && asked_epoch == snap.epoch && self.ready => {
+      let mut out : Result[comma_app::ComputeRecoveryPage, String] = Err("action_failed")
+      if self.on_snap(snap, fn() { out = self.candidates(snap, ws, cursor) }) {
+        match out {
+          Ok(p) => (self.d.emit)(ComputeEv::Recovery(asked, snap.epoch, ticket, Some(p), "", false))
+          Err(e) => (self.d.emit)(ComputeEv::Recovery(asked, snap.epoch, ticket, None, e, false))
+        }
+        return
+      }
+      self.targets = []
+    }
+    _ => ()
+  }
+  self.recovery_refused(asked, asked_epoch, ticket)
+}
+
+// (a recovery ask that could not go: the session now is read cleanly (a new epoch is said, and puts recovery away),
+// and the ask is answered under the epoch it was asked on, so nothing waits on it)
+fn ComputeRun::recovery_refused(self : ComputeRun, asked : Int, asked_epoch : Int, ticket : Int) -> Unit {
+  self.refresh()
+  (self.d.emit)(ComputeEv::Recovery(asked, asked_epoch, ticket, None, "action_failed", false))
+}
+
+///|
+/// Recovers the candidate the page chose (`recover`): only one offered under this epoch and confirmation (session);
+/// once it went through, the page leaves recovery (`onRecovered`).
+pub fn ComputeRun::recover(self : ComputeRun, asked : Int, asked_epoch : Int, ticket : Int, key : String, confirmation : String) -> Unit {
+  match self.select() {
+    Some(snap) if asked == self.ui_gen && asked_epoch == snap.epoch && self.ready && confirmation == snap.session.id => {
+      let mut target : Option[ComputeRecoveredBinding] = None
+      for t in self.targets {
+        if t.0 == key && t.2 == snap.epoch { target = Some(t.3) }
+      }
+      match target {
+        Some(b) => {
+          let mut ok = false
+          if self.on_snap(snap, fn() { ok = snap.svc.recover_binding(b) is Ok(_) }) && self.publish(snap) {
+            (self.d.emit)(ComputeEv::Recovery(asked, snap.epoch, ticket, None, if ok { "" } else { "action_failed" }, ok))
+            return self.auto_update(snap)
+          }
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  self.recovery_refused(asked, asked_epoch, ticket)
 }
 
 ///|
@@ -911,25 +1384,54 @@ pub fn compute_node_worker_run(w : World, t : ComputeNodeThread, place : comma_h
     now: fn() { clock_now_ms(w) },
     new_id: fn() { compute_uuid() },
   }
-  let records = HostMaintenanceRecords::new(ports, home + "/Library/Application Support/Agent VMM Maintenance", helper, "", "")
+  // (maintenance's programs also end as a confirmed request takes over the run they belong to)
+  let mports = { ..ports, run: fn(f, a, i, ms) { compute_run(w, f, a, i, ms, cancel=t.quit, preempt=(t.active, t.preempt)) } }
+  // (the Host's preparation fetches from this build's public release base; its waits end on Quit or a take-over; its
+  // lock and maintenance's are Electron's SQLite ones)
+  let fs = HostFs::{
+    exists: fn(p) { ls_fs_exists(p) },
+    list: fn(p) { ls_fs_list_dir_whole(p) },
+    rename: fn(a, b) { ls_fs_rename(a, b) || ls_fs_rename_dir(a, b) == 0 },
+    size: fn(p) { ls_fs_size(p) },
+    lock: fn(p) { compute_sqlite_lock(p) },
+    unlock: fn(h) { compute_sqlite_unlock(h) },
+    mono: fn() { compute_mono_ms() },
+    pause: fn(ms) { ls_sleep_ms(if ms > 250 { 250 } else { ms }) },
+    cancelled: fn() { t.quit.load() != 0 || compute_taken_over(t.active, t.preempt) },
+  }
+  let prep = HostPrep::new(mports, fs, home, build_info(w).feed_base)
+  let maint = HostMaint::new(mports, prep, home + "/Library/Application Support/Agent VMM Maintenance")
+  // (this Mac's environments and the disposals a data reset supersedes, beside the session's records)
+  let local = LocalOperator::new(ports, helper, place.dir + "/local-compute-disposals")
+  maint.local = Some(local)
+  // (the long part of each run is kept where the runner reads it, so a confirmed take-over ends exactly it)
+  maint.busy = fn(g) { t.active.store(g) }
+  maint.taken_over = fn(g) { t.preempt.load() == g }
   if t.quit.load() != 0 {
     return
   }
-  let run = ComputeRun::new(ComputeRunDeps::{
+  let run = ComputeRun::make(ComputeRunDeps::{
     session: fn() { compute_session(place, api_base) },
     ports,
     send: fn(s, m, p, b, h) { match origin { Ok(o) => compute_http(w, t.quit, o, s.bearer, m, p, b, h); Err(_) => (0, "") } },
     descriptor: fn(s, ws, reg) { compute_recovery_descriptor(api_base, s.bearer, ws, reg) },
-    maintenance: fn() { records.state() },
-    disk: fn(last) { compute_disk_read(ports, helper, last) },
+    maintenance: fn() { maint.state() },
+    disk: fn(last) { compute_disk_read(local, last) },
     intent_dir: place.dir, helper, eligible,
     emit: fn(ev) { t.ctx.emit(ev) },
-  })
-  if t.quit.load() == 0 {
-    run.refresh()
-  }
+  }, Some(maint), fn() { compute_email(place) })
   // (what was taken off the channel and not yet carried out, oldest first)
   let queued : Array[ComputeCmd] = []
+  // (the page's generation the app said before this thread ran is taken first, so what the start says (a request the
+  // last launch left, continued) is said to the page that shows it)
+  let _ = t.ch.try_drain(queued, 64)
+  if !run.take_start(queued) {
+    return
+  }
+  if t.quit.load() == 0 {
+    run.refresh()
+    run.maint_start()
+  }
   while t.quit.load() == 0 {
     let cmd = if queued.length() > 0 {
       Ok(Some(queued.remove(0)))
@@ -950,9 +1452,11 @@ pub fn compute_node_worker_run(w : World, t : ComputeNodeThread, place : comma_h
         }
         run.refresh()
       }
-      Ok(Some(ComputeCmd::Act(asked, asked_epoch, id, ws, bws, breg, brev, bconf, maint))) => {
+      Ok(Some(ComputeCmd::Discover(asked, asked_epoch, ticket, ws, cursor))) => run.discover(asked, asked_epoch, ticket, ws, cursor)
+      Ok(Some(ComputeCmd::Recover(asked, asked_epoch, ticket, key, conf))) => run.recover(asked, asked_epoch, ticket, key, conf)
+      Ok(Some(ComputeCmd::Act(asked, asked_epoch, id, ws, bws, breg, brev, bconf, maint, seq))) => {
         let expected = if bws == "" { None } else { Some(comma_app::ComputeExpectedBinding::{ workspace_id: bws, registration_id: breg, binding_revision: brev, confirmation_id: bconf }) }
-        run.act(asked, asked_epoch, id, ws, expected, maint)
+        run.act(asked, asked_epoch, id, ws, expected, maint, seq~)
       }
     }
   }
@@ -999,6 +1503,8 @@ pub fn compute_node_host(on : Bool, account~ : () -> String = fn() { "" }) -> Op
   // (unbounded: a send from the render thread never waits on the thread)
   let ch : Channel[ComputeCmd] = Channel::new(0)
   let quit = AtomicInt::new(0)
+  let active = AtomicInt::new(0)
+  let preempt = AtomicInt::new(0)
   let node : signals::Signal[Option[comma_app::ComputeNodeState]] = signals::signal(None)
   let maintenance : signals::Signal[Option[comma_app::HostMaintenanceState]] = signals::signal(None)
   let disk : signals::Signal[Option[comma_app::ComputeDisk]] = signals::signal(None)
@@ -1011,9 +1517,28 @@ pub fn compute_node_host(on : Bool, account~ : () -> String = fn() { "" }) -> Op
   // only the thread's words for this very generation are taken. And the thread's epoch last shown)
   let ui_gen = ComputeUiGen::new()
   let epoch = signals::ref_new(0)
+  // (recovery's page, its choice, whether a discovery or recovery is under way, and its failure: put away with the epoch)
+  let rec_page : signals::Signal[Option[comma_app::ComputeRecoveryPage]] = signals::signal(None)
+  let rec_pick = signals::signal("")
+  let rec_pending = signals::signal(false)
+  let rec_error = signals::signal("")
+  // (recovery's ticket: one more as it is put away (another session, account or workspace), so a late answer to an ask
+  // before it is never taken; and the maintenance action's number, so only the last one's end stops it under way)
+  let rec_ticket = signals::ref_new(0)
+  let maint_seq = signals::ref_new(0)
+  // (the maintenance run the page was last told of (0: none))
+  let shown_active = signals::ref_new(0)
+  let rec_reset = fn() {
+    rec_ticket.v = rec_ticket.v + 1
+    rec_page.set(None)
+    rec_pick.set("")
+    rec_pending.set(false)
+    rec_error.set("")
+    comma_app::compute_recovery_closed(false)
+  }
   worker.bind(fn(ev : ComputeEv) {
     match ev {
-      ComputeEv::State(g, e, phase, n, h, d, x) => {
+      ComputeEv::State(g, e, phase, n, h, d, x, running) => {
         if !ui_gen.takes(g) {
           return
         }
@@ -1021,21 +1546,43 @@ pub fn compute_node_host(on : Bool, account~ : () -> String = fn() { "" }) -> Op
         if e != epoch.v {
           epoch.v = e
           comma_app::compute_dismissed()
+          rec_reset()
         }
+        // (the run this very state shows, the only one a take-over may name)
+        shown_active.v = if phase == "ready" { running } else { 0 }
         hidden.set(phase == "unavailable")
         loading.set(phase == "loading")
         node.set(n)
         maintenance.set(h)
         disk.set(d)
-        error.set(match x { "local_failed" => comma_app::msg("compute_local_failed"); "" => ""; _ => comma_app::msg("compute_action_failed") })
+        error.set(match x { "local_failed" => comma_app::msg("compute_local_failed"); "maintenance_failed" => comma_app::msg("compute_maintenance_submit_failed"); "" => ""; _ => comma_app::msg("compute_action_failed") })
       }
-      // (only the kind of the action that is through stops showing as under way)
+      // (only the kind of the action that is through stops showing as under way; for maintenance, only the last one asked)
       ComputeEv::Done(g, local) => if ui_gen.takes(g) { if local { maintenance_pending.set(false) } else { node_pending.set(false) } }
+      ComputeEv::MaintDone(g, seq) => if ui_gen.takes(g) && seq == maint_seq.v { maintenance_pending.set(false) }
+      // (a page this epoch's and this ticket's: the only candidate of a first page is chosen at once; a failure keeps the
+      // page shown; a recovery that went through leaves recovery for the overview, as `onRecovered` does)
+      ComputeEv::Recovery(g, e, k, p, x, recovered) =>
+        if ui_gen.takes(g) && e == epoch.v && k == rec_ticket.v {
+          rec_pending.set(false)
+          if x != "" {
+            rec_error.set(comma_app::msg(if x == "cloud_unavailable" { "compute_cloud_unavailable" } else { "compute_action_failed" }))
+          } else if recovered {
+            rec_reset()
+            comma_app::compute_recovery_closed(true)
+          } else {
+            rec_page.set(p)
+            match p {
+              Some(page) if page.first && page.next_cursor == "" => { let c = page.candidates.to_array(); if c.length() == 1 { rec_pick.set(c[0].key) } }
+              _ => ()
+            }
+          }
+        }
     }
   })
   comma_app::set_compute_port(Some(comma_app::ComputePort::{
     node, maintenance, disk, node_pending, maintenance_pending, maintenance_unread: signals::signal(false), error, hidden, loading,
-    desktop: true, available: true, force_available: false, workspace: "", workspace_id: "", can_manage: true, read_only: false,
+    desktop: true, available: true, force_available: true, workspace: "", workspace_id: "", can_manage: true, read_only: false,
     run: fn(a : comma_app::ComputeAction) {
       if a.id == "desktop_app" {
         return
@@ -1044,16 +1591,46 @@ pub fn compute_node_host(on : Bool, account~ : () -> String = fn() { "" }) -> Op
       // (under way at once: the page holds its buttons from the press, not from when the thread takes it; one of a kind
       // already under way is not sent again)
       // (nothing is sent before this generation's state was said)
+      // (a confirmed reset, data-deleting uninstall or Force recovery takes over a maintenance request under way: its
+      // helper is ended at once, then this one runs; host-maintenance.ts `beginConfirmed`)
       let local = compute_is_maintenance(a.id)
       let busy = if local { maintenance_pending } else { node_pending }
-      if signals::untracked(fn() { busy.get() || loading.get() || hidden.get() }) {
+      let takes_over = local && compute_preempts(a.id) && (shown_active.v != 0 || signals::untracked(fn() { maintenance_pending.get() }))
+      if signals::untracked(fn() { (busy.get() && !takes_over) || loading.get() || hidden.get() }) {
         return
       }
+      if takes_over {
+        // (the run the page was told of, the page's own, a continued or a retried one; never one started since)
+        if shown_active.v != 0 { preempt.store(shown_active.v) }
+      }
       busy.set(true)
+      let seq = if local { maint_seq.v = maint_seq.v + 1; maint_seq.v } else { 0 }
       let maint = if a.maintenance_request == "" { "" } else { a.maintenance_request + "\n" + a.maintenance_outcome }
-      let _ = ch.send(ComputeCmd::Act(ui_gen.gen, epoch.v, a.id, a.workspace_id, bws, breg, brev, bconf, maint))
+      let _ = ch.send(ComputeCmd::Act(ui_gen.gen, epoch.v, a.id, a.workspace_id, bws, breg, brev, bconf, maint, seq))
     },
     refresh: fn() { let _ = ch.send(ComputeCmd::Refresh) },
+  }))
+  // (recovery while unbound: asked under this generation and the epoch shown; one at a time)
+  let rec_idle = fn() { !signals::untracked(fn() { rec_pending.get() || loading.get() || hidden.get() }) }
+  comma_app::set_compute_recovery_port(Some(comma_app::ComputeRecoveryPort::{
+    page: rec_page, pick: rec_pick, pending: rec_pending, error: rec_error,
+    discover: fn(ws, cursor) {
+      if rec_idle() {
+        rec_pending.set(true)
+        rec_error.set("")
+        let _ = ch.send(ComputeCmd::Discover(ui_gen.gen, epoch.v, rec_ticket.v, ws, cursor))
+      }
+    },
+    recover: fn(key, conf) {
+      if rec_idle() {
+        rec_pick.set("")
+        rec_pending.set(true)
+        rec_error.set("")
+        let _ = ch.send(ComputeCmd::Recover(ui_gen.gen, epoch.v, rec_ticket.v, key, conf))
+      }
+    },
+    // (the page's workspace changed: what was found, chosen or asked for the one before is let go)
+    forget: fn() { rec_reset() },
   }))
   // (the app's account as it changes: at once on this thread, what was shown is let go (a confirmation put away,
   // nothing under way, no state) and only a newer epoch is taken; the thread follows the vault and reads it cleanly)
@@ -1069,11 +1646,13 @@ pub fn compute_node_host(on : Bool, account~ : () -> String = fn() { "" }) -> Op
       error.set("")
       node_pending.set(false)
       maintenance_pending.set(false)
+      shown_active.v = 0
+      rec_reset()
     })
     let _ = ch.send(ComputeCmd::Session(ui_gen.gen))
   })
   compute_thread_ref.v = Some((worker, ch, quit))
-  Some(ComputeNodeThread::{ ch, ctx, quit })
+  Some(ComputeNodeThread::{ ch, ctx, quit, active, preempt })
 }
 
 ///|
@@ -1087,6 +1666,7 @@ pub fn compute_node_close() -> Unit {
       worker.close()
       compute_thread_ref.v = None
       comma_app::set_compute_port(None)
+      comma_app::set_compute_recovery_port(None)
     }
     None => ()
   }

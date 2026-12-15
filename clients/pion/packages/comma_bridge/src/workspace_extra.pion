@@ -8,6 +8,7 @@
 // - a Task archived from the pages is said in a notice once the core is done with it (useTaskArchive.ts): Task
 //   archived once it left the Tasks, Could not update task where the server refused it (a 409 included).
 
+import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_protocol"
@@ -50,8 +51,12 @@ pub struct ExtraBridge {
   net : NetBridge
   // Settings › Team Workspace's read & writes (team_settings_wire.pion).
   team_admin : TeamSettingsBridge
-  // Settings › Devices (devices_wire.pion).
+  // Settings › Devices (devices_wire.pion), and its workloads (compute_wire.pion): the core's version last given, whether
+  // Devices showed, whether the page was given its way to the core.
   devices : DevicesBridge
+  mut compute_seen : Int
+  mut compute_open : Bool
+  mut compute_asks : Bool
   // Settings › Models › Local model servers & host RPCs (local_models_wire.pion).
   local_models : LocalModelsBridge
   // Settings › Voice's samples (useVoicePreview.ts): the one asked of the core (its key, "" none), the core's count of
@@ -66,7 +71,7 @@ pub struct ExtraBridge {
 let voice_samples_most : Int = 16
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), local_models: LocalModelsBridge::new(), voice_sample_want: "", voice_sample_seq: 0, voice_samples: Map::new() }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, requests_watched: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, prefs_read_told: false, prefs_import_awaited: false, router_named: None, archiving: [], origin: "", account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new(), compute_seen: -1, compute_open: false, compute_asks: false, local_models: LocalModelsBridge::new(), voice_sample_want: "", voice_sample_seq: 0, voice_samples: Map::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
@@ -94,6 +99,10 @@ fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
   self.net.forget()
   self.team_admin.forget()
   self.devices.forget()
+  self.compute_seen = -1
+  self.compute_open = false
+  // (nothing of the page's workloads, choices or changes under way is kept for the next account or workspace)
+  comma_app::compute_workloads_reset("")
   self.local_models.forget()
 }
 
@@ -387,6 +396,7 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   self.net_from_model(tab)
   self.team_admin_from_model(tab)
   self.devices_from_model(tab)
+  self.compute_from_model(tab)
   self.local_models_from_model(tab)
   let watched = m.route.get() != comma_app_state::Route::Login && m.ui.workspace_id.get() != ""
   if watched != x.requests_watched {
@@ -1291,6 +1301,7 @@ fn Bridge::extra_from_core(self : Bridge) -> Unit {
   self.net_from_core()
   self.team_admin_from_core()
   self.devices_from_core()
+  self.compute_from_core()
   self.device_setup_from_core()
   self.local_models_from_core()
   let core = self.ports.core

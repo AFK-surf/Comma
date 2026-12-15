@@ -1,18 +1,15 @@
 import CoreGraphics
 import Foundation
 
-/// Anthropic computer-use vision-API limits that the agent's screenshots
-/// must fit inside: long edge ≤ 1568 px, total area ≤ 0.6 megapixels.
-/// Numeric values mirror legacy ComputerUse's `MAX_LONG_EDGE` /
-/// `MAX_PIXELS` exactly — the 0.6 MP budget is measured against
-/// 0.6 × 1024² (629_145.6), NOT a flat 600_000; the Anthropic spec is
-/// written in binary megapixels and using the decimal value would quietly
-/// downscale edge cases that legacy kept at native size.
+/// Vision-API image limits that the agent's screenshots must fit inside:
+/// long edge ≤ 1536 px (aligned with server-side `SalixMedia.ImageInput` so
+/// screenshots pass through without FFmpeg downscaling or coordinate drift),
+/// total area ≤ 0.6 binary megapixels (0.6 × 1024² = 629_145).
 ///
 /// Both modes size their screenshots with `fittedSize`, so the image the
 /// model sees is the image its coordinates are mapped against.
 public enum AnthropicImageLimits {
-    public static let maxLongEdgePixels: Int = 1568
+    public static let maxLongEdgePixels: Int = 1536
     public static let maxPixelArea: Int = 629_145
 
     /// The largest size with the source's aspect ratio that fits both

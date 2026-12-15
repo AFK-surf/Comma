@@ -546,42 +546,47 @@ test("a PDF thumbnail glides the pages to the page it names and keeps it chosen 
     await expect(target).toBeVisible();
 
     // Each scroll from the click on, until page 9 is at the view's top: where the pages are and which thumbnail is chosen.
-    const sampling = panel.evaluate(
-      (element) =>
-        new Promise<Array<{ top: number; chosen: string | null }>>((resolve) => {
-          // Only pages near the view are mounted: a page not there yet is not at the top.
-          const pageNumbered = (number: number) =>
-            element.querySelector(`[aria-label="PDF page ${number}"]`);
-          const viewport = pageNumbered(1)!.closest<HTMLElement>(
-            '[data-slot="scroll-area-viewport"]'
-          )!;
-          const offset = (number: number) => {
-            const found = pageNumbered(number);
-            return found
-              ? found.getBoundingClientRect().top - viewport.getBoundingClientRect().top
-              : Number.POSITIVE_INFINITY;
-          };
-          // The view starts at the top: page 1 sits at the gutter the chosen page arrives at.
-          const gutter = offset(1);
-          const samples: Array<{ top: number; chosen: string | null }> = [];
-          const sample = () => {
-            samples.push({
-              top: viewport.scrollTop,
-              chosen:
-                element
-                  .querySelector('nav [aria-current="page"]')
-                  ?.getAttribute("aria-label") ?? null,
-            });
-            if (Math.abs(offset(9) - gutter) < 1) {
-              viewport.removeEventListener("scroll", sample);
-              resolve(samples);
-            }
-          };
-          viewport.addEventListener("scroll", sample);
-        })
-    );
-    await target.click();
-    const samples = await sampling;
+    // The listener is in place before the click.
+    const sampling = await panel.evaluateHandle((element) => ({
+      done: new Promise<Array<{ top: number; chosen: string | null }>>((resolve) => {
+        // Only pages near the view are mounted: a page not there yet is not at the top.
+        const pageNumbered = (number: number) =>
+          element.querySelector(`[aria-label="PDF page ${number}"]`);
+        const viewport = pageNumbered(1)!.closest<HTMLElement>(
+          '[data-slot="scroll-area-viewport"]'
+        )!;
+        const offset = (number: number) => {
+          const found = pageNumbered(number);
+          return found
+            ? found.getBoundingClientRect().top - viewport.getBoundingClientRect().top
+            : Number.POSITIVE_INFINITY;
+        };
+        // The view starts at the top: page 1 sits at the gutter the chosen page arrives at.
+        const gutter = offset(1);
+        const samples: Array<{ top: number; chosen: string | null }> = [];
+        const sample = () => {
+          samples.push({
+            top: viewport.scrollTop,
+            chosen:
+              element
+                .querySelector('nav [aria-current="page"]')
+                ?.getAttribute("aria-label") ?? null,
+          });
+          if (Math.abs(offset(9) - gutter) < 1) {
+            viewport.removeEventListener("scroll", sample);
+            resolve(samples);
+          }
+        };
+        viewport.addEventListener("scroll", sample);
+      }),
+    }));
+    let samples: Array<{ top: number; chosen: string | null }>;
+    try {
+      await target.click();
+      samples = await sampling.evaluate((recording) => recording.done);
+    } finally {
+      await sampling.dispose();
+    }
     const moving = samples.slice(
       samples.findIndex((frame) => frame.chosen === "Page 9")
     );

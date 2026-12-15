@@ -226,7 +226,7 @@ defmodule SalixIM.MailInteractionTrTest do
              )
   end
 
-  test "a draft revision is delivered once and spends the notification budget once" do
+  test "a draft revision is delivered once per intent epoch" do
     c = observed() |> drafted()
 
     c =
@@ -241,8 +241,7 @@ defmodule SalixIM.MailInteractionTrTest do
         5_000_000
       )
 
-    spent = get_in(c, ["metadata", "proactive", @owner, "notified_at"])
-    assert spent == [5_000_000]
+    assert MailInteraction.tr_entries(c)[key()]["tr"]["delivered"] == epoch(c)
 
     # The same revision is never shown proactively again, on this device or another.
     for device <- ["mac-a", "mac-b"] do

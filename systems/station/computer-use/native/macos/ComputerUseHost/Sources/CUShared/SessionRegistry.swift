@@ -3,11 +3,19 @@ import Foundation
 
 /// Lock-protected user interruption flags readable synchronously from socket
 /// queues and mid-batch polling loops without waiting on `@MainActor` drain.
-private final class UserInterruptState: @unchecked Sendable {
+final class UserInterruptState: @unchecked Sendable {
     private let lock = NSLock()
     private var _stoppedByUser = false
     private var _pausedByUser = false
     private var _heldByRemoteUser = false
+    private var _takeoverGeneration: UInt64 = 0
+
+    /// Counts every pause and takeover, so work started before one can tell even after control came back.
+    var takeoverGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _takeoverGeneration
+    }
 
     var stoppedByUser: Bool {
         lock.lock()
@@ -39,6 +47,18 @@ private final class UserInterruptState: @unchecked Sendable {
         return _stoppedByUser || _pausedByUser || _heldByRemoteUser
     }
 
+    /// Runs `body` only while no stop, pause or takeover has come since `generation`, holding the lock that each
+    /// of them takes: one lands before `body` (and `body` does not run) or after it, never during it.
+    func run(ifUninterruptedSince generation: UInt64, _ body: () -> Void) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !_stoppedByUser, !_pausedByUser, !_heldByRemoteUser, _takeoverGeneration == generation else {
+            return false
+        }
+        body()
+        return true
+    }
+
     func setStopped(_ value: Bool) {
         lock.lock()
         _stoppedByUser = value
@@ -48,12 +68,14 @@ private final class UserInterruptState: @unchecked Sendable {
     func setPaused(_ value: Bool) {
         lock.lock()
         _pausedByUser = value
+        if value { _takeoverGeneration &+= 1 }
         lock.unlock()
     }
 
     func setRemoteHeld(_ value: Bool) {
         lock.lock()
         _heldByRemoteUser = value
+        if value { _takeoverGeneration &+= 1 }
         lock.unlock()
     }
 }
@@ -101,6 +123,15 @@ public final class SessionRegistry {
     /// True whenever the user stopped, paused locally, or took remote Control.
     public nonisolated var isInterruptedByUser: Bool {
         interruptState.isInterruptedByUser
+    }
+    /// Bumped by every local pause and remote takeover.
+    public nonisolated var takeoverGeneration: UInt64 {
+        interruptState.takeoverGeneration
+    }
+    /// Runs `body` (one input event) only if the user has not stopped, paused or taken control since `generation`;
+    /// none of them can land while it runs.
+    public nonisolated func run(ifUninterruptedSince generation: UInt64, _ body: () -> Void) -> Bool {
+        interruptState.run(ifUninterruptedSince: generation, body)
     }
     private var stoppedByUserSessionID: String?
 

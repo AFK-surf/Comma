@@ -222,8 +222,11 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         let _ = p.box(fn(slot : view::View) -> Unit {
           // (a refusal; else, for a Task, what holds its place back: nothing can run a sandbox, GitHub not connected or
           // its repositories not read, a Comma Station this app cannot reach)
-          slot.switch_by(nt_kept(m, fn() { let why = refused(); if why != "" || !tasking() { why } else { place_problem(m) } }), fn(er : view::View, why : String) -> Unit {
-            if why != "" {
+          slot.switch_by(nt_kept(m, fn() { let why = refused(); if why != "" { (true, why) } else if !tasking() { (false, "") } else { (false, place_problem(m)) } }), fn(er : view::View, said : (Bool, String)) -> Unit {
+            let (closes, why) = said
+            if closes {
+              refusal_banner(er, why, fn() { m.act(comma_app_state::AppAction::NewTaskType(field.text())) })
+            } else if why != "" {
               let _ = er.says(view::Live::Is(Some(view::said(view::Role::Alert, label=why))))
               let _ = words_node(er, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
             }
@@ -324,15 +327,19 @@ fn attach_button(parent : view::View, m : comma_app_state::AppModel, starting : 
   }, fn(b : view::View) {
     let side = comma_tokens::space_3xl + comma_tokens::space_xs
     let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    // (under the pointer its glyph lit text-primary; held its ground one step deeper, bg-tertiary, and its face sunk as a
+    // flat Button's: a mouse's press is never a scale)
+    let hand = comma_ui::hand(b, on=fn() { !starting() })
     comma_ui::face(
       b,
       fn() { comma_tokens::radius_full },
-      fn() { comma_ui::colors().fg_button },
+      fn() { let c = comma_ui::colors(); hand.ground(c.fg_button, c.fg_button, c.bg_tertiary) },
       edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
       shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+      insets=fn() { hand.sink() },
     )
     comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
-    let _ = comma_ui::icon_node(b, ic("PaperclipIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().markdown_icon_primary })
+    let _ = comma_ui::icon_node(b, ic("PaperclipIcon"), comma_tokens::space_xl, fn() { let c = comma_ui::colors(); hand.ink(c.markdown_icon_primary, c.text_primary) })
   }, disabled=starting)
 }
 
@@ -600,7 +607,7 @@ fn task_model_words(m : comma_app_state::AppModel) -> String {
       }
     }
     comma_app_state::NewTaskTarget::TargetComputer(station) =>
-      match m.new_task_computer_run_now(station) {
+      match m.new_task_computer_run_shown(station) {
         Some(r) => computer_run_words(r)
         None => msg("station_task_model")
       }
@@ -612,10 +619,25 @@ fn computer_run_words(r : comma_app_state::NewTaskComputerRun) -> String {
   if r.model != "" { r.model } else { msg("station_task_default_model") }
 }
 
+// A restored computer can label both chips while the draft still waits for live validation.
+// Creation and place settlement keep using new_task_place_now.
+fn shown_place(m : comma_app_state::AppModel) -> comma_app_state::NewTaskPlaceNow {
+  let place = m.new_task_place_now()
+  let c = m.new_task_computer.get()
+  if place == comma_app_state::NewTaskPlaceNow::PlaceWaiting && c.loading && c.station != "" && c.runs.length() > 0 {
+    return comma_app_state::NewTaskPlaceNow::PlaceReady(comma_app_state::NewTaskTarget::TargetComputer(c.station))
+  }
+  place
+}
+
 // (whose models the model chip offers: a Team Workspace's computer runs its Task in the cloud, on the cloud's models,
 // `inCloud = chosen === SALIX || onComputer`, #7034)
 fn model_target(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
-  match target_now(m) {
+  let target = match shown_place(m) {
+    comma_app_state::NewTaskPlaceNow::PlaceReady(t) => t
+    _ => target_now(m)
+  }
+  match target {
     comma_app_state::NewTaskTarget::TargetComputer(_) if m.workspace_team.get() => comma_app_state::NewTaskTarget::TargetCloud
     t => t
   }
@@ -660,7 +682,7 @@ fn task_model_vendor(m : comma_app_state::AppModel) -> String {
       }
     }
     comma_app_state::NewTaskTarget::TargetComputer(station) =>
-      match m.new_task_computer_run_now(station) {
+      match m.new_task_computer_run_shown(station) {
         Some(r) => {
           let rv = comma_icons::runtime_vendor(r.runtime)
           if rv != "" { rv } else { "comma" }
@@ -686,12 +708,16 @@ fn model_chip_glyph(g : view::View, vendor : String, ink~ : () -> Int64 = fn() {
 fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> Unit {
   let m = f.model
   let open = signals::signal(false)
+  // (no place yet (`chosen === undefined`): no model, not even the cloud's, before the place it is for settles)
   let menus = nt_kept(m, fn() {
+    if shown_place(m) == comma_app_state::NewTaskPlaceNow::PlaceWaiting {
+      return false
+    }
     match model_target(m) {
       comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => run_now() is Some(_)
       comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
       comma_app_state::NewTaskTarget::TargetStation(_, _) => true
-      comma_app_state::NewTaskTarget::TargetComputer(station) => m.new_task_computer_run_now(station) is Some(_)
+      comma_app_state::NewTaskTarget::TargetComputer(station) => m.new_task_computer_run_shown(station) is Some(_)
     }
   })
   let _ = parent.box(fn(holder : view::View) -> Unit {
@@ -702,10 +728,18 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
         return
       }
       if !has_models {
-        // (the cloud and a coding session read the catalog: `loading={!shownModels?.catalog && !shownModels?.error}`)
+        // (the cloud and a coding session read the catalog: `loading={!shownModels?.catalog && !shownModels?.error}`; a
+        // computer until its station said its runs, `profiles === null && !profilesFailed`; no place yet, none)
         disabled_model_chip(slot, loading=nt_kept(m, fn() {
-          match target_now(m) {
+          if shown_place(m) == comma_app_state::NewTaskPlaceNow::PlaceWaiting {
+            return false
+          }
+          match model_target(m) {
             comma_app_state::NewTaskTarget::TargetCloud | comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => m.new_task_models_loading.get()
+            comma_app_state::NewTaskTarget::TargetComputer(station) => {
+              let c = m.new_task_computer.get()
+              c.station != station || c.loading
+            }
             _ => false
           }
         }))
@@ -835,7 +869,7 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
           }
           comma_app_state::NewTaskTarget::TargetComputer(station) => {
             let c = m.new_task_computer.get()
-            let now = match m.new_task_computer_run_now(station) { Some(r) => r.key; None => "" }
+            let now = match m.new_task_computer_run_shown(station) { Some(r) => r.key; None => "" }
             let profiles : Array[String] = []
             for r in c.runs {
               if !profiles.contains(r.profile) {
@@ -1070,7 +1104,7 @@ fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : 
   // (`new_task_place_now`: waiting, "Machine" and a spinner, as PropertyChip's `loading` with nothing `shown`; ready, the
   // place's row's words; no longer listed, "Machine" (nothing `shown`); never the place's id)
   let now_words = nt_kept(m, fn() {
-    match m.new_task_place_now() {
+    match shown_place(m) {
       comma_app_state::NewTaskPlaceNow::PlaceReady(t) =>
         match chosen_place(place_rows(m), t, m.new_task_devices.get()) {
           Some(r) => r.chip
@@ -1080,7 +1114,7 @@ fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : 
     }
   })
   let icon = nt_kept(m, fn() {
-    match m.new_task_place_now() {
+    match shown_place(m) {
       comma_app_state::NewTaskPlaceNow::PlaceWaiting => "LoadingCircleIcon"
       comma_app_state::NewTaskPlaceNow::PlaceReady(t) => place_icon(t)
       comma_app_state::NewTaskPlaceNow::PlaceUnavailable(t) => place_icon(t)
@@ -2055,5 +2089,29 @@ fn task_create_card(card : view::View, m : comma_app_state::AppModel, a : comma_
       let words = if k == 2 { "station_task_together_start" } else if k == 1 { "task_requests_send" } else { "station_task_create" }
       let _ = comma_ui::button_node(b, fn() { msg(words) }, create, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { !ready() })
     })
+  })
+}
+
+///|
+/// A refusal in words until the person closes it or edits (NewStationTaskDialog.tsx's `error`, as People says it): `flex
+/// w-full items-start gap-xs rounded-lg bg-utility-error-50 py-xs ps-md pe-xs text-left text-xs text-error-primary`, its
+/// size-3.5 ExclamationTriangleIcon in an `h-4xl` box, its words `min-w-0 flex-1` padded to the button's height
+/// (`py-[calc((var(--spacing-3xl)-1lh)/2)]`), then CloseButton `md` (24 across, 16 X) in `text-error-primary`; `close`
+/// as it is pressed (the draft back to editing, the words kept: `setError(undefined)`).
+fn refusal_banner(parent : view::View, why : String, close : () -> Unit) -> Unit {
+  let _ = parent.box(fn(err : view::View) -> Unit {
+    let _ = err.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).radius(view::Live::Is(comma_tokens::radius_lg))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+    .ground(view::Live::By(fn() { comma_ui::colors().utility_error_50 })).says(view::Live::Is(Some(view::said(view::Role::Alert, label=why))))
+    let _ = err.box(fn(ib : view::View) -> Unit {
+      let _ = ib.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = comma_ui::icon_node(ib, ic("ExclamationTriangleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().text_error_primary })
+    })
+    let _ = err.box(fn(w : view::View) -> Unit {
+      let pad = (comma_tokens::space_3xl - comma_tokens::type_mini.line) / 2.0
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, pad, 0.0, pad)))
+      let _ = words_node(w, fn() { why }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+    let _ = comma_ui::close_button_node(err, fn() { msg("people_close") }, close, size=comma_ui::CloseSize::CloseMd, hover_ground=fn() { comma_ui::colors().button_tertiary_bg_hover }, rest_ink=fn() { comma_ui::colors().text_error_primary })
   })
 }

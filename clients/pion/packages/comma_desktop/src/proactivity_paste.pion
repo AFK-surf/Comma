@@ -412,6 +412,7 @@ pub enum ArbiterVerdict {
 pub struct ActiveProposalArbiter {
   explicit : Array[String]
   mut file_card_visible : Bool
+  mut explicit_file_card_visible : Bool
   mut proposal_float_visible : Bool
 }
 
@@ -420,6 +421,7 @@ pub fn ActiveProposalArbiter::new() -> ActiveProposalArbiter {
   ActiveProposalArbiter::{
     explicit: [],
     file_card_visible: false,
+    explicit_file_card_visible: false,
     proposal_float_visible: false,
   }
 }
@@ -430,61 +432,58 @@ pub fn ActiveProposalArbiter::explicit_active(self : ActiveProposalArbiter) -> B
 }
 
 ///|
-/// Updates an explicit surface's active state.
-/// Returns `(hide_file_card, preempt_proposal_float)`.
-pub fn ActiveProposalArbiter::set_explicit(self : ActiveProposalArbiter, surface : String, active : Bool) -> (Bool, Bool) {
+pub fn ActiveProposalArbiter::explicit_file_card_visible(self : ActiveProposalArbiter) -> Bool { self.explicit_file_card_visible }
+
+///|
+/// Updates an explicit surface's active state: `(hide_file_card, hide_explicit_file_card, preempt_proposal_float)`.
+pub fn ActiveProposalArbiter::set_explicit(self : ActiveProposalArbiter, surface : String, active : Bool) -> (Bool, Bool, Bool) {
   if active {
-    if !self.explicit.contains(surface) {
-      self.explicit.push(surface)
-    }
-    let hide_fc = self.file_card_visible
-    self.file_card_visible = false
-    let preempt_pf = self.proposal_float_visible
-    self.proposal_float_visible = false
-    (hide_fc, preempt_pf)
+    if !self.explicit.contains(surface) { self.explicit.push(surface) }
+    let hide_fc = self.file_card_visible; self.file_card_visible = false
+    let hide_exp = self.explicit_file_card_visible; self.explicit_file_card_visible = false
+    let preempt_pf = self.proposal_float_visible; self.proposal_float_visible = false
+    (hide_fc, hide_exp, preempt_pf)
   } else {
     let mut i = 0
     while i < self.explicit.length() {
-      if self.explicit[i] == surface {
-        let _ = self.explicit.remove(i)
-      } else {
-        i = i + 1
-      }
+      if self.explicit[i] == surface { let _ = self.explicit.remove(i) } else { i = i + 1 }
     }
-    (false, false)
+    (false, false, false)
   }
 }
 
 ///|
 pub fn ActiveProposalArbiter::request_proposal_float(self : ActiveProposalArbiter) -> ArbiterVerdict {
-  if self.explicit.length() > 0 || self.file_card_visible {
-    ArbiterVerdict::Suppressed
-  } else {
-    ArbiterVerdict::Show
-  }
+  if self.explicit.length() > 0 || self.file_card_visible || self.explicit_file_card_visible { ArbiterVerdict::Suppressed } else { ArbiterVerdict::Show }
 }
 
 ///|
-pub fn ActiveProposalArbiter::set_proposal_float_visible(self : ActiveProposalArbiter, visible : Bool) -> Unit {
-  self.proposal_float_visible = visible
-}
+pub fn ActiveProposalArbiter::set_proposal_float_visible(self : ActiveProposalArbiter, visible : Bool) -> Unit { self.proposal_float_visible = visible }
 
 ///|
 /// Requests showing a file card. Returns `(verdict, preempt_proposal_float)`.
 pub fn ActiveProposalArbiter::request_file_card(self : ActiveProposalArbiter) -> (ArbiterVerdict, Bool) {
-  if self.explicit.length() > 0 {
-    return (ArbiterVerdict::Suppressed, false)
-  }
-  let preempt_pf = self.proposal_float_visible
-  self.proposal_float_visible = false
+  if self.explicit.length() > 0 || self.explicit_file_card_visible { return (ArbiterVerdict::Suppressed, false) }
+  let preempt_pf = self.proposal_float_visible; self.proposal_float_visible = false
   self.file_card_visible = true
   (ArbiterVerdict::Show, preempt_pf)
 }
 
 ///|
-pub fn ActiveProposalArbiter::file_card_hidden(self : ActiveProposalArbiter) -> Unit {
-  self.file_card_visible = false
+pub fn ActiveProposalArbiter::file_card_hidden(self : ActiveProposalArbiter) -> Unit { self.file_card_visible = false }
+
+///|
+/// Requests showing an explicit file card: `(verdict, hide_proactive_file_card, preempt_proposal_float)`.
+pub fn ActiveProposalArbiter::request_explicit_file_card(self : ActiveProposalArbiter) -> (ArbiterVerdict, Bool, Bool) {
+  if self.explicit.length() > 0 { return (ArbiterVerdict::Suppressed, false, false) }
+  let hide_fc = self.file_card_visible; self.file_card_visible = false
+  let preempt_pf = self.proposal_float_visible; self.proposal_float_visible = false
+  self.explicit_file_card_visible = true
+  (ArbiterVerdict::Show, hide_fc, preempt_pf)
 }
+
+///|
+pub fn ActiveProposalArbiter::explicit_file_card_hidden(self : ActiveProposalArbiter) -> Unit { self.explicit_file_card_visible = false }
 
 // --- Governance (`ProactivityGovernance`) -----------------------------------------------------------------------
 
@@ -493,12 +492,6 @@ pub let DISMISS_TTL_MS : Int64 = 24L * 60L * 60L * 1000L
 
 ///|
 pub let APP_COOLDOWN_MS : Int64 = 30L * 60L * 1000L
-
-///|
-pub let MUTE_AFTER_REJECTIONS : Int = 3
-
-///|
-pub let MUTE_MS : Int64 = 7L * 24L * 60L * 60L * 1000L
 
 ///|
 pub let DAILY_SHOW_LIMIT : Int = 8
@@ -518,33 +511,16 @@ pub struct DismissKey {
 
 ///|
 #derive(Eq)
-pub struct MutedApp {
-  pub bundle_id : String
-  pub app_name : String
-  pub muted_until_ms : Int64
-}
-
-///|
-#derive(Eq)
-pub struct PersistedMute {
-  pub bundle_id : String
-  pub muted_until_ms : Int64
-}
-
-///|
-#derive(Eq)
 pub struct PersistedGovernance {
   pub version : Int
   pub day : String
   pub shown_today : Int
   pub t1_today : Int
-  pub mutes : Array[PersistedMute]
 }
 
 ///|
 #derive(Eq)
 pub enum ShowBlockReason {
-  Muted
   Cooldown
   DailyLimit
 }
@@ -588,19 +564,11 @@ fn taken_key_digest(key : DismissKey, win_id : Int) -> String {
 
 ///|
 pub fn encode_persisted_governance(g : PersistedGovernance) -> String {
-  let mutes_json : Array[json::Json] = []
-  for m in g.mutes {
-    mutes_json.push(comma_protocol::jobj([
-      ("bundleId", comma_protocol::jstr(m.bundle_id)),
-      ("mutedUntilMs", json::Json::Int(m.muted_until_ms)),
-    ]))
-  }
   comma_protocol::encode(comma_protocol::jobj([
     ("version", json::Json::Int(g.version.to_int64())),
     ("day", comma_protocol::jstr(g.day)),
     ("shownToday", json::Json::Int(g.shown_today.to_int64())),
     ("t1Today", json::Json::Int(g.t1_today.to_int64())),
-    ("mutes", json::Json::Array(mutes_json)),
   ]))
 }
 
@@ -627,23 +595,7 @@ pub fn parse_persisted_governance(raw : String) -> Option[PersistedGovernance] {
     Some(n) if n >= 0L => n.to_int()
     _ => return None
   }
-  let mutes_arr = match v.get("mutes") {
-    Some(json::Json::Array(xs)) if xs.length() <= 256 => xs
-    _ => return None
-  }
-  let mutes : Array[PersistedMute] = []
-  for item in mutes_arr {
-    let bid = match item.get_str("bundleId") {
-      Some(s) if s.length() <= 255 => s
-      _ => return None
-    }
-    let until = match item.get_i64("mutedUntilMs") {
-      Some(n) => n
-      None => return None
-    }
-    mutes.push(PersistedMute::{ bundle_id: bid, muted_until_ms: until })
-  }
-  Some(PersistedGovernance::{ version, day, shown_today, t1_today, mutes })
+  Some(PersistedGovernance::{ version, day, shown_today, t1_today })
 }
 
 ///|
@@ -653,9 +605,8 @@ pub struct ProactivityGovernance {
   mut shown_today : Int
   mut t1_today : Int
   dismissals : Array[(String, Int64)]
+  dismissed_paths : Map[String, Int64]
   cooldowns : Array[(String, Int64)]
-  rejections : Array[(String, Int)]
-  mutes : Array[MutedApp]
 }
 
 ///|
@@ -666,9 +617,8 @@ pub fn ProactivityGovernance::new(now_ms : Int64) -> ProactivityGovernance {
     shown_today: 0,
     t1_today: 0,
     dismissals: [],
+    dismissed_paths: Map::new(),
     cooldowns: [],
-    rejections: [],
-    mutes: [],
   }
 }
 
@@ -692,70 +642,35 @@ pub fn ProactivityGovernance::restore(self : ProactivityGovernance, state : Pers
       self.t1_today = state.t1_today
     }
   }
-  for m in state.mutes {
-    if m.muted_until_ms > now_ms {
-      let mut found = false
-      for existing in self.mutes {
-        if existing.bundle_id == m.bundle_id {
-          found = true
-          break
-        }
-      }
-      if !found {
-        self.mutes.push(MutedApp::{ bundle_id: m.bundle_id, app_name: m.bundle_id, muted_until_ms: m.muted_until_ms })
-      }
-    }
-  }
 }
 
 ///|
 pub fn ProactivityGovernance::persisted(self : ProactivityGovernance, now_ms : Int64) -> PersistedGovernance {
   self.roll_day(now_ms)
-  let active_mutes : Array[PersistedMute] = []
-  for m in self.muted_apps(now_ms) {
-    active_mutes.push(PersistedMute::{ bundle_id: m.bundle_id, muted_until_ms: m.muted_until_ms })
-  }
   PersistedGovernance::{
     version: 2,
     day: self.day,
     shown_today: self.shown_today,
     t1_today: self.t1_today,
-    mutes: active_mutes,
   }
 }
 
 ///|
 pub fn ProactivityGovernance::bump_auth_epoch(self : ProactivityGovernance) -> Int {
   self.auth_epoch = self.auth_epoch + 1
-  // Dismissals name files/conversations of the old account; device counters and mutes stay.
+  // Dismissals name files/conversations of the old account; device counters stay.
   self.dismissals.clear()
+  self.dismissed_paths.clear()
   self.auth_epoch
 }
 
 ///|
-pub fn ProactivityGovernance::muted_apps(self : ProactivityGovernance, now_ms : Int64) -> Array[MutedApp] {
-  let mut i = 0
-  while i < self.mutes.length() {
-    if self.mutes[i].muted_until_ms <= now_ms {
-      let _ = self.mutes.remove(i)
-    } else {
-      i = i + 1
-    }
-  }
-  self.mutes.copy()
-}
-
-///|
-pub fn ProactivityGovernance::show_blocked(self : ProactivityGovernance, app_bundle_id : String, now_ms : Int64) -> Option[ShowBlockReason] {
+pub fn ProactivityGovernance::show_blocked(self : ProactivityGovernance, app_bundle_id : String, now_ms : Int64, mono_ms~ : Int64 = -1L) -> Option[ShowBlockReason] {
   self.roll_day(now_ms)
-  for m in self.mutes {
-    if m.bundle_id == app_bundle_id && m.muted_until_ms > now_ms {
-      return Some(ShowBlockReason::Muted)
-    }
-  }
+  let cd_now = if mono_ms >= 0L { mono_ms } else { now_ms }
   let cd_key = "F|" + app_bundle_id
   for cd in self.cooldowns {
-    if cd.0 == cd_key && cd.1 > now_ms {
+    if cd.0 == cd_key && cd.1 > cd_now {
       return Some(ShowBlockReason::Cooldown)
     }
   }
@@ -790,8 +705,17 @@ fn ProactivityGovernance::set_dismissal(self : ProactivityGovernance, digest : S
   self.dismissals.push((digest, until_ms))
 }
 
+fn ProactivityGovernance::prune_dismissed_paths(self : ProactivityGovernance, now_ms : Int64) -> Unit {
+  for k in self.dismissed_paths.keys() { if self.dismissed_paths.get(k) is Some(u) && u <= now_ms { self.dismissed_paths.remove(k) } }
+}
+fn ProactivityGovernance::note_dismissed_path(self : ProactivityGovernance, path : String, until_ms : Int64) -> Unit {
+  if !(self.dismissed_paths.get(path) is Some(prev) && prev >= until_ms) { self.dismissed_paths.set(path, until_ms) }
+}
+
 ///|
 pub fn ProactivityGovernance::is_dismissed(self : ProactivityGovernance, key : DismissKey, now_ms : Int64) -> Bool {
+  if self.dismissals.length() == 0 { return false }
+  match self.dismissed_paths.get(key.canonical_path) { Some(u) if u > now_ms => (); _ => return false }
   if self.is_quiet_digest(dismiss_key_digest(key), now_ms) {
     return true
   }
@@ -826,22 +750,13 @@ pub fn ProactivityGovernance::take_t1_call(self : ProactivityGovernance, now_ms 
 
 ///|
 pub fn ProactivityGovernance::record_accepted(self : ProactivityGovernance, key : DismissKey, now_ms : Int64) -> Unit {
-  let mut i = 0
-  while i < self.rejections.length() {
-    if self.rejections[i].0 == key.app_bundle_id {
-      let _ = self.rejections.remove(i)
-    } else {
-      i = i + 1
-    }
-  }
-  match key.window_id {
-    Some(wid) => self.set_dismissal(taken_key_digest(key, wid), now_ms + DISMISS_TTL_MS)
-    None => ()
-  }
+  self.prune_dismissed_paths(now_ms)
+  if key.window_id is Some(wid) { let u = now_ms + DISMISS_TTL_MS; self.set_dismissal(taken_key_digest(key, wid), u); self.note_dismissed_path(key.canonical_path, u) }
 }
 
 ///|
-pub fn ProactivityGovernance::record_rejected(self : ProactivityGovernance, key : DismissKey, app_name : String, explicit : Bool, now_ms : Int64) -> Bool {
+pub fn ProactivityGovernance::record_rejected(self : ProactivityGovernance, key : DismissKey, _app_name : String, explicit : Bool, now_ms : Int64, mono_ms~ : Int64 = -1L) -> Bool {
+  self.prune_dismissed_paths(now_ms)
   let mut i = 0
   while i < self.dismissals.length() {
     if self.dismissals[i].1 <= now_ms {
@@ -850,93 +765,28 @@ pub fn ProactivityGovernance::record_rejected(self : ProactivityGovernance, key 
       i = i + 1
     }
   }
-  if explicit {
-    self.set_dismissal(dismiss_key_digest(key), now_ms + DISMISS_TTL_MS)
-  }
+  if explicit { let u = now_ms + DISMISS_TTL_MS; self.set_dismissal(dismiss_key_digest(key), u); self.note_dismissed_path(key.canonical_path, u) }
+  let cd_now = if mono_ms >= 0L { mono_ms } else { now_ms }
   let cd_key = "F|" + key.app_bundle_id
   let mut cd_updated = false
   for j in 0..<self.cooldowns.length() {
     if self.cooldowns[j].0 == cd_key {
-      self.cooldowns[j] = (cd_key, now_ms + APP_COOLDOWN_MS)
+      self.cooldowns[j] = (cd_key, cd_now + APP_COOLDOWN_MS)
       cd_updated = true
       break
     }
   }
   if !cd_updated {
-    self.cooldowns.push((cd_key, now_ms + APP_COOLDOWN_MS))
-  }
-  let mut count = 1
-  let mut rej_idx = -1
-  for j in 0..<self.rejections.length() {
-    if self.rejections[j].0 == key.app_bundle_id {
-      count = self.rejections[j].1 + 1
-      rej_idx = j
-      break
-    }
-  }
-  if count >= MUTE_AFTER_REJECTIONS {
-    if rej_idx >= 0 {
-      let _ = self.rejections.remove(rej_idx)
-    }
-    let mut mute_updated = false
-    for j in 0..<self.mutes.length() {
-      if self.mutes[j].bundle_id == key.app_bundle_id {
-        self.mutes[j] = MutedApp::{ bundle_id: key.app_bundle_id, app_name, muted_until_ms: now_ms + MUTE_MS }
-        mute_updated = true
-        break
-      }
-    }
-    if !mute_updated {
-      self.mutes.push(MutedApp::{ bundle_id: key.app_bundle_id, app_name, muted_until_ms: now_ms + MUTE_MS })
-    }
-    return true
-  }
-  if rej_idx >= 0 {
-    self.rejections[rej_idx] = (key.app_bundle_id, count)
-  } else {
-    self.rejections.push((key.app_bundle_id, count))
+    self.cooldowns.push((cd_key, cd_now + APP_COOLDOWN_MS))
   }
   false
 }
 
 ///|
-pub fn ProactivityGovernance::unmute(self : ProactivityGovernance, bundle_id : String) -> Bool {
-  let mut had = false
-  let mut i = 0
-  while i < self.mutes.length() {
-    if self.mutes[i].bundle_id == bundle_id {
-      let _ = self.mutes.remove(i)
-      had = true
-    } else {
-      i = i + 1
-    }
-  }
-  let mut j = 0
-  while j < self.rejections.length() {
-    if self.rejections[j].0 == bundle_id {
-      let _ = self.rejections.remove(j)
-    } else {
-      j = j + 1
-    }
-  }
-  let cd_key = "F|" + bundle_id
-  let mut k = 0
-  while k < self.cooldowns.length() {
-    if self.cooldowns[k].0 == cd_key {
-      let _ = self.cooldowns.remove(k)
-    } else {
-      k = k + 1
-    }
-  }
-  had
-}
-
-///|
 pub fn ProactivityGovernance::reset_cooldowns(self : ProactivityGovernance) -> Unit {
   self.dismissals.clear()
+  self.dismissed_paths.clear()
   self.cooldowns.clear()
-  self.rejections.clear()
-  self.mutes.clear()
 }
 
 // --- Slack Channel Resolve 403 / Failure TTL Cache (`proactivity-service.ts:1043-1083`) -------------------------

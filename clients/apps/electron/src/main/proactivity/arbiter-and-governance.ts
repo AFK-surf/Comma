@@ -1,4 +1,4 @@
-// REQ-GOV-01: explicit surfaces preempt file cards, which preempt proposal rows. Persist budgets and mutes only.
+// REQ-GOV-01: explicit surfaces preempt file cards, which preempt proposal rows. Persist daily budgets only.
 import { createHash } from "node:crypto";
 
 import type { MainClock } from "../clock";
@@ -11,30 +11,54 @@ export class ActiveProposalArbiter {
   readonly #explicit = new Set<string>();
   #proposalFloatVisible = false;
   #fileCardVisible = false;
+  #explicitFileCardVisible = false;
   readonly #hideFileCard: () => void;
+  readonly #hideFileCardListeners = new Set<() => void>();
+  readonly #hideExplicitListeners = new Set<() => void>();
   readonly #proposalFloatPreempted = new Set<() => void>();
 
-  constructor({ hideFileCard }: { hideFileCard: () => void }) {
+  constructor({
+    hideFileCard = () => undefined,
+    hideExplicitFileCard,
+  }: { hideFileCard?: () => void; hideExplicitFileCard?: () => void } = {}) {
     this.#hideFileCard = hideFileCard;
+    if (hideExplicitFileCard) this.#hideExplicitListeners.add(hideExplicitFileCard);
   }
 
   get explicitActive() {
     return this.#explicit.size > 0;
   }
-
   get fileCardVisible() {
     return this.#fileCardVisible;
   }
+  get explicitFileCardVisible() {
+    return this.#explicitFileCardVisible;
+  }
+  onHideFileCard(listener: () => void) {
+    this.#hideFileCardListeners.add(listener);
+    return () => void this.#hideFileCardListeners.delete(listener);
+  }
+  onHideExplicitFileCard(listener: () => void) {
+    this.#hideExplicitListeners.add(listener);
+    return () => void this.#hideExplicitListeners.delete(listener);
+  }
+
+  #hideProactive() {
+    if (!this.#fileCardVisible) return;
+    this.#fileCardVisible = false;
+    this.#hideFileCard();
+    for (const listener of this.#hideFileCardListeners) listener();
+  }
 
   setExplicit(surface: string, active: boolean) {
-    if (active) {
-      this.#explicit.add(surface);
-      if (this.#fileCardVisible) {
-        this.#fileCardVisible = false;
-        this.#hideFileCard();
-      }
-      this.#preemptProposalFloat();
-    } else this.#explicit.delete(surface);
+    if (!active) return void this.#explicit.delete(surface);
+    this.#explicit.add(surface);
+    this.#hideProactive();
+    if (this.#explicitFileCardVisible) {
+      this.#explicitFileCardVisible = false;
+      for (const listener of this.#hideExplicitListeners) listener();
+    }
+    this.#preemptProposalFloat();
   }
 
   get proposalFloatVisible() {
@@ -46,8 +70,11 @@ export class ActiveProposalArbiter {
   }
 
   requestProposalFloat(): ArbiterVerdict {
-    if (this.#explicit.size > 0 || this.#fileCardVisible) return "suppressed";
-    return "show";
+    return this.#explicit.size > 0 ||
+      this.#fileCardVisible ||
+      this.#explicitFileCardVisible
+      ? "suppressed"
+      : "show";
   }
 
   onProposalFloatPreempted(listener: () => void) {
@@ -62,7 +89,7 @@ export class ActiveProposalArbiter {
   }
 
   requestFileCard(): ArbiterVerdict {
-    if (this.#explicit.size > 0) return "suppressed";
+    if (this.#explicit.size > 0 || this.#explicitFileCardVisible) return "suppressed";
     this.#preemptProposalFloat();
     this.#fileCardVisible = true;
     return "show";
@@ -71,14 +98,24 @@ export class ActiveProposalArbiter {
   fileCardHidden() {
     this.#fileCardVisible = false;
   }
+
+  requestExplicitFileCard(): ArbiterVerdict {
+    if (this.#explicit.size > 0) return "suppressed";
+    this.#hideProactive();
+    this.#preemptProposalFloat();
+    this.#explicitFileCardVisible = true;
+    return "show";
+  }
+
+  explicitFileCardHidden() {
+    this.#explicitFileCardVisible = false;
+  }
 }
 
 // -- Governance ---------------------------------------------------------------------
 
 export const DISMISS_TTL_MS = 24 * 60 * 60 * 1000;
 export const APP_COOLDOWN_MS = 30 * 60 * 1000;
-export const MUTE_AFTER_REJECTIONS = 3;
-export const MUTE_MS = 7 * 24 * 60 * 60 * 1000;
 export const DAILY_SHOW_LIMIT = 8;
 export const DAILY_T1_LIMIT = 120;
 
@@ -88,12 +125,6 @@ export interface DismissKey {
   peerHash: string;
   canonicalPath: string;
   windowId?: number;
-}
-
-export interface MutedApp {
-  bundleId: string;
-  appName: string;
-  mutedUntilMs: number;
 }
 
 const twoDigits = (n: number) => String(n).padStart(2, "0");
@@ -118,7 +149,6 @@ export interface PersistedGovernance {
   day: string;
   shownToday: number;
   t1Today: number;
-  mutes: { bundleId: string; mutedUntilMs: number }[];
 }
 
 export function isPersistedGovernance(value: unknown): value is PersistedGovernance {
@@ -128,15 +158,7 @@ export function isPersistedGovernance(value: unknown): value is PersistedGoverna
     (v.version === 1 || v.version === 2) &&
     typeof v.day === "string" &&
     Number.isInteger(v.shownToday) &&
-    Number.isInteger(v.t1Today) &&
-    Array.isArray(v.mutes) &&
-    v.mutes.length <= 256 &&
-    v.mutes.every(
-      (mute) =>
-        typeof mute?.bundleId === "string" &&
-        mute.bundleId.length <= 255 &&
-        Number.isFinite(mute.mutedUntilMs)
-    )
+    Number.isInteger(v.t1Today)
   );
 }
 
@@ -146,8 +168,6 @@ export class ProactivityGovernance {
   #authEpoch = 0;
   readonly #dismissals = new Map<string, number>();
   readonly #cooldowns = new Map<string, number>();
-  readonly #rejections = new Map<string, number>();
-  readonly #mutes = new Map<string, MutedApp>();
   #day: string;
   #shownToday = 0;
   #t1Today = 0;
@@ -164,13 +184,6 @@ export class ProactivityGovernance {
       this.#shownToday = Math.max(this.#shownToday, state.shownToday);
       this.#t1Today = Math.max(this.#t1Today, state.t1Today);
     }
-    for (const mute of state.mutes)
-      if (mute.mutedUntilMs > now && !this.#mutes.has(mute.bundleId))
-        this.#mutes.set(mute.bundleId, {
-          bundleId: mute.bundleId,
-          appName: mute.bundleId,
-          mutedUntilMs: mute.mutedUntilMs,
-        });
   }
 
   persisted(): PersistedGovernance {
@@ -180,10 +193,6 @@ export class ProactivityGovernance {
       day: this.#day,
       shownToday: this.#shownToday,
       t1Today: this.#t1Today,
-      mutes: this.mutedApps().map(({ bundleId, mutedUntilMs }) => ({
-        bundleId,
-        mutedUntilMs,
-      })),
     };
   }
 
@@ -197,7 +206,7 @@ export class ProactivityGovernance {
 
   bumpAuthEpoch() {
     this.#authEpoch++;
-    // Dismissals name files and conversations of the old account: they go. Device counters and mutes stay.
+    // Dismissals name files and conversations of the old account: they go. Device counters stay.
     this.#dismissals.clear();
     return this.#authEpoch;
   }
@@ -221,18 +230,9 @@ export class ProactivityGovernance {
     };
   }
 
-  mutedApps(): MutedApp[] {
-    const now = this.#clock.now();
-    for (const [bundleId, mute] of this.#mutes)
-      if (mute.mutedUntilMs <= now) this.#mutes.delete(bundleId);
-    return [...this.#mutes.values()];
-  }
-
-  showBlocked(appBundleId: string): "muted" | "cooldown" | "daily_limit" | null {
+  showBlocked(appBundleId: string): "cooldown" | "daily_limit" | null {
     this.#rollDay();
     const now = this.#clock.now();
-    const mute = this.#mutes.get(appBundleId);
-    if (mute && mute.mutedUntilMs > now) return "muted";
     const cooldown = this.#cooldowns.get(`F|${appBundleId}`);
     if (cooldown !== undefined && cooldown > now) return "cooldown";
     if (this.#shownToday >= DAILY_SHOW_LIMIT) return "daily_limit";
@@ -240,6 +240,7 @@ export class ProactivityGovernance {
   }
 
   isDismissed(key: DismissKey) {
+    if (this.#dismissals.size === 0) return false;
     return (
       this.#quiet(dismissKeyDigest(key)) ||
       (key.windowId !== undefined && this.#quiet(takenKeyDigest(key, key.windowId)))
@@ -273,7 +274,6 @@ export class ProactivityGovernance {
   }
 
   recordAccepted(key: DismissKey) {
-    this.#rejections.delete(key.appBundleId);
     if (key.windowId !== undefined)
       this.#dismissals.set(
         takenKeyDigest(key, key.windowId),
@@ -283,7 +283,7 @@ export class ProactivityGovernance {
 
   recordRejected(
     key: DismissKey,
-    appName: string,
+    _appName: string,
     { explicit }: { explicit: boolean }
   ) {
     const now = this.#clock.now();
@@ -291,32 +291,11 @@ export class ProactivityGovernance {
       if (until <= now) this.#dismissals.delete(digest);
     if (explicit) this.#dismissals.set(dismissKeyDigest(key), now + DISMISS_TTL_MS);
     this.#cooldowns.set(`F|${key.appBundleId}`, now + APP_COOLDOWN_MS);
-    const count = (this.#rejections.get(key.appBundleId) ?? 0) + 1;
-    this.#rejections.set(key.appBundleId, count);
-    if (count >= MUTE_AFTER_REJECTIONS) {
-      this.#rejections.delete(key.appBundleId);
-      this.#mutes.set(key.appBundleId, {
-        bundleId: key.appBundleId,
-        appName,
-        mutedUntilMs: now + MUTE_MS,
-      });
-      this.#changed();
-    }
-  }
-
-  unmute(bundleId: string) {
-    const had = this.#mutes.delete(bundleId);
-    this.#rejections.delete(bundleId);
-    this.#cooldowns.delete(`F|${bundleId}`);
-    if (had) this.#changed();
-    return had;
   }
 
   resetCooldowns() {
     this.#dismissals.clear();
     this.#cooldowns.clear();
-    this.#rejections.clear();
-    this.#mutes.clear();
     this.#changed();
   }
 }
@@ -367,13 +346,19 @@ export const FUNNEL_STAGES = [
   "no_evidence",
   "no_evidence_lexical",
   "no_candidates",
-  "t0_direct",
+  "t0_selected",
+  "t0_exact_selected",
+  "t0_l0_selected",
+  "t0_shown",
   "t1_budget_cap",
   "t1_sent",
+  "t1_selected",
   "t1_shown",
+  "t1_skipped",
   "t1_abstained",
   "t1_timeout",
   "t1_no_answer",
+  "host_skipped",
   "abstained_other",
 ] as const;
 export type FunnelStage = (typeof FUNNEL_STAGES)[number];
@@ -385,7 +370,7 @@ export interface TelemetryRecord {
   ms?: number;
   outcome?: OutcomeKind;
   reason?: string;
-  via?: "T0-A" | "T0-B" | "T1";
+  via?: "T0-A" | "T1";
   shadow?: boolean;
 }
 

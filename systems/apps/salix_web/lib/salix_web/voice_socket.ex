@@ -91,7 +91,8 @@ defmodule SalixWeb.VoiceSocket do
       attached_mono: nil,
       metrics_ms: nil,
       last_audio_mono: now(),
-      last_pong_mono: now()
+      last_pong_mono: now(),
+      text_only?: false
     }
 
     if SalixCluster.NodeLifecycle.draining?() do
@@ -165,6 +166,21 @@ defmodule SalixWeb.VoiceSocket do
     end
   end
 
+  defp event({:call_mode, info}, %{phase: :live} = state) do
+    send(state.call, {:voice_carrier, :call_mode, info, self()})
+    {:ok, state}
+  end
+
+  defp event({:call_command, info}, %{phase: :live} = state) do
+    send(state.call, {:voice_carrier, :call_command, info, self()})
+    {:ok, state}
+  end
+
+  defp event({:task_cancelled, info}, %{phase: :live} = state) do
+    send(state.call, {:voice_carrier, :task_cancelled, info, self()})
+    {:ok, state}
+  end
+
   defp event({:hangup, reason}, %{phase: :live} = state) do
     send(state.call, {:voice_carrier, :hangup, reason, self()})
     SystemsClock.send_after(self(), :ending_timeout, state.timers.ending_ms)
@@ -192,8 +208,10 @@ defmodule SalixWeb.VoiceSocket do
       key_id: key["key_id"],
       key_expires_at: expires_at_ms(key["expires_at"]),
       display_name: start.display_name || key["name"],
+      local_device_id: start.local_device_id,
       principal: Salix.Control.GroupApiKeys.principal(key),
-      key_name: key["name"]
+      key_name: key["name"],
+      text_only?: start[:text_only?] == true
     }
 
     with {:ok, %{call_id: call_id}} <- SalixVoice.admit(attrs),
@@ -228,7 +246,9 @@ defmodule SalixWeb.VoiceSocket do
         inbound: Pacing.inbound(audio_format),
         outbound: Pacing.outbound(audio_format, slow_reader_ms: state.timers.slow_reader_ms),
         attached_mono: now(),
-        last_audio_mono: now()
+        last_audio_mono: now(),
+        # A resumed socket takes it from the call.
+        text_only?: info[:text_only?] == true
     }
 
     {frames, codec} =
@@ -255,7 +275,8 @@ defmodule SalixWeb.VoiceSocket do
     opts = [
       group_id: state.group_id,
       key_id: state.key["key_id"],
-      audio_format: resume.audio_format
+      audio_format: resume.audio_format,
+      local_device_id: resume.local_device_id
     ]
 
     case SalixVoice.resume(resume.resume_token, self(), opts) do
@@ -331,9 +352,17 @@ defmodule SalixWeb.VoiceSocket do
       when phase in [:live, :ending],
       do: push(state, [{:call_state, call_state}])
 
+  def handle_info({:voice_call, :call_mode, mode, device_id}, %{phase: phase} = state)
+      when phase in [:live, :ending],
+      do: push(state, [{:call_mode, mode, device_id}])
+
   def handle_info({:voice_call, :delegation, update}, %{phase: phase} = state)
       when phase in [:live, :ending],
       do: push(state, [{:delegation, update}])
+
+  def handle_info({:voice_call, :file, file}, %{phase: phase} = state)
+      when phase in [:live, :ending],
+      do: push(state, [{:file, file}])
 
   # A resumed socket took the call over: close without ending it.
   def handle_info({:voice_call, :replaced}, %{call: pid} = state) when is_pid(pid) do
@@ -357,7 +386,8 @@ defmodule SalixWeb.VoiceSocket do
 
   def handle_info(:ping, state) do
     cond do
-      state.phase in [:live, :ending] and
+      # A text-only channel sends no audio: pings keep it.
+      state.phase in [:live, :ending] and not state.text_only? and
           elapsed_ms(state.last_audio_mono) > state.timers.idle_ms ->
         close_error(state, :idle_timeout, "no caller audio for 60 s")
 

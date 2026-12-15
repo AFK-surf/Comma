@@ -3,6 +3,8 @@
 // T0 requires evidence of user intent; T1 may also rank passive observations.
 
 pub let HOT_POOL_MAX_AGE_MS : Int64 = 1209600000L // 14 days
+pub let EPHEMERAL_CLIPBOARD_SHOT_TTL_MS : Int64 = 1_800_000L // 30 minutes
+pub let EPHEMERAL_CLIPBOARD_SHOT_MAX_COUNT : Int = 8
 pub let HOT_POOL_MAX_ENTRIES : Int = 2000
 pub let HOT_POOL_MAX_BYTES : Int = 2097152 // 2 MiB
 pub let HOT_POOL_MAX_PATH_BYTES : Int = 512
@@ -109,6 +111,7 @@ pub struct HotFile {
   pub opened_at_ms : Option[Int64]
   pub mut modified_at_ms : Option[Int64]
   pub mut context : Option[String]
+  pub ephemeral_expires_at_ms : Option[Int64]
 }
 
 #derive(Eq)
@@ -487,8 +490,10 @@ pub struct HotFilePool {
   max_bytes : Int
   // Least-recently-seen first; refresh by removing and re-appending.
   order : Array[String]
+  ephemeral_paths : Array[String]
   entries_map : Map[String, HotFile]
   mut total_bytes : Int
+  pub mut rev : Int
 }
 
 pub fn HotFilePool::new(
@@ -505,8 +510,10 @@ pub fn HotFilePool::new(
     max_entries,
     max_bytes,
     order: [],
+    ephemeral_paths: [],
     entries_map: Map::new(),
     total_bytes: 0,
+    rev: 0,
   }
 }
 
@@ -545,6 +552,7 @@ fn HotFilePool::remove_internal(self : HotFilePool, path : String) -> Unit {
     Some(entry) => {
       self.entries_map.remove(path)
       order_remove(self.order, path)
+      if entry.ephemeral_expires_at_ms is Some(_) { order_remove(self.ephemeral_paths, path) }
       self.total_bytes = self.total_bytes - hot_file_entry_bytes(entry)
     }
     None => ()
@@ -561,25 +569,33 @@ fn HotFilePool::evict_overflow(self : HotFilePool) -> Unit {
   }
 }
 
+fn HotFilePool::is_expired(entry : HotFile, now : Int64) -> Bool {
+  now - entry.last_seen_ms > HOT_POOL_MAX_AGE_MS || (entry.ephemeral_expires_at_ms is Some(exp) && now >= exp)
+}
+
 fn HotFilePool::expire(self : HotFilePool, now : Int64) -> Unit {
   while self.order.length() > 0 {
     let oldest = self.order[0]
     match self.entries_map.get(oldest) {
-      Some(entry) => {
-        if now - entry.last_seen_ms <= HOT_POOL_MAX_AGE_MS {
-          break
-        }
-        self.remove_internal(oldest)
-      }
-      None => {
-        let _ = self.order.remove(0)
-      }
+      Some(e) if now - e.last_seen_ms <= HOT_POOL_MAX_AGE_MS => break
+      Some(_) => self.remove_internal(oldest)
+      None => { let _ = self.order.remove(0) }
+    }
+  }
+  let mut i = 0
+  while i < self.ephemeral_paths.length() {
+    let p = self.ephemeral_paths[i]
+    match self.entries_map.get(p) {
+      Some(e) if e.ephemeral_expires_at_ms is Some(exp) && now >= exp => self.remove_internal(p)
+      Some(_) => i = i + 1
+      None => { let _ = self.ephemeral_paths.remove(i) }
     }
   }
 }
 
 fn HotFilePool::insert_internal(self : HotFilePool, entry : HotFile) -> Unit {
   self.order.push(entry.path)
+  if entry.ephemeral_expires_at_ms is Some(_) { self.ephemeral_paths.push(entry.path); while self.ephemeral_paths.length() > EPHEMERAL_CLIPBOARD_SHOT_MAX_COUNT { self.remove_internal(self.ephemeral_paths[0]) } }
   self.entries_map.set(entry.path, entry)
   self.total_bytes = self.total_bytes + hot_file_entry_bytes(entry)
   self.evict_overflow()
@@ -749,21 +765,17 @@ pub fn HotFilePool::admit(self : HotFilePool, admission : HotFileAdmission) -> H
     opened_at_ms: merged_open,
     modified_at_ms: merged_modified,
     context: merged_context,
+    ephemeral_expires_at_ms: if admission.allowed_temp_dir is Some(_) { Some(now + EPHEMERAL_CLIPBOARD_SHOT_TTL_MS) } else { None },
   }
   self.insert_internal(entry)
+  self.rev += 1
   HotFileAdmitResult::Admitted(entry)
 }
 
 pub fn HotFilePool::get(self : HotFilePool, path : String) -> Option[HotFile] {
   match self.entries_map.get(path) {
-    Some(entry) => {
-      if (self.now_ms)() - entry.last_seen_ms > HOT_POOL_MAX_AGE_MS {
-        self.remove_internal(path)
-        return None
-      }
-      Some(entry)
-    }
-    None => None
+    Some(entry) if HotFilePool::is_expired(entry, (self.now_ms)()) => { self.remove_internal(path); None }
+    other => other
   }
 }
 
@@ -870,13 +882,16 @@ pub fn HotFilePool::mark_recommended(self : HotFilePool, path : String) -> Unit 
 }
 
 pub fn HotFilePool::remove(self : HotFilePool, path : String) -> Unit {
+  if self.entries_map.get(path).is_some() { self.rev += 1 }
   self.remove_internal(path)
 }
 
 pub fn HotFilePool::clear(self : HotFilePool) -> Unit {
   self.order.clear()
+  self.ephemeral_paths.clear()
   self.entries_map.clear()
   self.total_bytes = 0
+  self.rev += 1
 }
 
 // --- WorkingSet (1:1 with working-set.ts) ---

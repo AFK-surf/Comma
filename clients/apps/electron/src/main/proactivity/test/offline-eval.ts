@@ -54,7 +54,7 @@ const decisionSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("shown"),
       file: z.string(),
-      via: z.enum(["T0-A", "T0-B", "T1"]),
+      via: z.enum(["T0-A", "T1"]),
     })
     .strict(),
   z.object({ kind: z.literal("abstained"), reason: z.string() }).strict(),
@@ -698,7 +698,7 @@ export async function liveLaneF(
       });
       if (!response.ok) return null;
       const parsed = fileDecideResponseSchema.safeParse(await response.json());
-      return parsed.success ? parsed.data : null;
+      return parsed.success && parsed.data.ok ? parsed.data : null;
     } catch {
       return null;
     }

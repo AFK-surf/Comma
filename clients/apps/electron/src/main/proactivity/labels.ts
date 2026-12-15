@@ -6,11 +6,7 @@ export interface ProactivityLabels {
   copy: string;
   dismiss: string;
   attachUnavailable: string;
-  reason(
-    via: "T0-A" | "T0-B" | "T1",
-    source: HotFileSource | undefined,
-    ageMs: number
-  ): string;
+  reason(via: "T0-A" | "T1", source: HotFileSource | undefined, ageMs: number): string;
   source(source: HotFileSource | undefined): string;
   age(ms: number): string;
   sampleImageName: string;
@@ -77,11 +73,9 @@ const english: ProactivityLabels = {
   dismiss: "Dismiss",
   attachUnavailable: "Changed — copy or drag in",
   reason: (via, source, ageMs) =>
-    via === "T0-B"
-      ? "Matches the name you typed"
-      : via === "T1"
-        ? "Suggested for this message"
-        : sentence(englishSentences, source, ageMs),
+    via === "T1"
+      ? "Suggested for this message"
+      : sentence(englishSentences, source, ageMs),
   source: (source) => sources[source ?? "user_dir_write"][1],
   age: (ms) => age(ms, ["s ago", "m ago", "h ago", "d ago"]),
   sampleImageName: "Screenshot 2026-12-10 at 14.32.png",
@@ -94,11 +88,7 @@ const chinese: ProactivityLabels = {
   dismiss: "关闭",
   attachUnavailable: "内容已变，请复制或拖入",
   reason: (via, source, ageMs) =>
-    via === "T0-B"
-      ? "匹配你输入的文件名"
-      : via === "T1"
-        ? "适合这条消息"
-        : sentence(chineseSentences, source, ageMs),
+    via === "T1" ? "适合这条消息" : sentence(chineseSentences, source, ageMs),
   source: (source) => sources[source ?? "user_dir_write"][2],
   age: (ms) => age(ms, [" 秒前", " 分钟前", " 小时前", " 天前"]),
   sampleImageName: "Screenshot 2026-12-10 at 14.32.png",

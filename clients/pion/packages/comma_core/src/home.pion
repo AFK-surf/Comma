@@ -100,7 +100,8 @@ fn Core::bump_home(self : Core) -> Unit {
   self.live.ver_home = self.live.ver_home + 1
 }
 
-fn Core::open_home_chat(self : Core) -> Unit {
+fn Core::open_home_chat(self : Core) -> Unit { self.open_home_chat_with(true) }
+fn Core::open_home_chat_with(self : Core, user_open : Bool) -> Unit {
   let w = match self.current_ws() {
     Some(w) => w
     None => {
@@ -119,15 +120,13 @@ fn Core::open_home_chat(self : Core) -> Unit {
   let h = self.live.home
   if h.workspace != w.id || h.group != w.group_id {
     // Another workspace: its own chat (the one before stays as any chat does).
-    match self.home_conversation() {
-      Some(c) => self.close_chat(c)
-      None => ()
-    }
-    self.dispose_released_chats()
+    let prev = self.home_conversation()
     self.live.home = HomeState::{ ..new_home(), workspace: w.id, group: w.group_id }
+    match prev { Some(c) => self.close_chat(c); None => () }
+    self.dispose_released_chats()
   }
   let h = self.live.home
-  h.open = true
+  if user_open { h.open = true }
   match h.status {
     HomeStatus::Ready(c) => {
       let chat = self.chat(h.group, c)
@@ -181,14 +180,14 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
         HomeStatus::Ready(_) => ()
         _ => h.status = HomeStatus::Provisioning(retry)
       }
-      self.set_live_timer(LiveTimer::HomeRetry(self.lease_gen(), ws), comma_protocol::assistant_chat_wait_ms(retry))
+      if h.open || self.voice_call.home_keepalive || self.home_queued_count() > 0 {
+        self.set_live_timer(LiveTimer::HomeRetry(self.lease_gen(), ws), comma_protocol::assistant_chat_wait_ms(retry))
+      }
     }
     Ok(comma_protocol::AssistantChat::Ready(conv)) => {
-      match self.home_conversation() {
-        Some(before) => if before != conv.id { self.close_chat(before) }
-        None => ()
-      }
+      let prev = self.home_conversation()
       h.status = HomeStatus::Ready(conv.id)
+      match prev { Some(before) => if before != conv.id { self.close_chat(before) }; None => () }
       h.kept = false
       let k = self.acct_key("home_chat:" + ws)
       if self.kept.get(k) != Some(conv.id) {
@@ -209,7 +208,7 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
       // Atomically migrate both pre-restart disk records and live Home sends into `sends:<conv_id>` BEFORE deleting
       // `home_sends:<ws>`, then open chat and release in strict FIFO order.
       self.migrate_home_to_chat(ws, c)
-      if h.open {
+      if h.open || self.voice_call.home_keepalive {
         self.open_chat(conv.group_id, conv.id)
       }
       self.release_held()

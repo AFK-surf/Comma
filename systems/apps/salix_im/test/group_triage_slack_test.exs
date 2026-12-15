@@ -514,7 +514,10 @@ defmodule SalixIM.GroupTriageSlackTest do
                station_tasks: fn _group -> [waiting] end
              )
 
-    assert_received {:router_handoff, content, _metadata, _source_id, [assigned: false]}
+    assert_received {:router_handoff, content, metadata, _source_id, [assigned: false]}
+    # The target is a person's, and the batch still says it holds an app's.
+    assert metadata["triage_contains_app"] == true
+    refute Map.has_key?(metadata, "app_authored")
     assert content =~ "- #{alert} GitHub (B0GH) [bot/app]: CI failed on main: deploy-api"
     assert content =~ "\n  | - 1795080000.000200 Lin (U0LEAD): approved"
     refute content =~ "\n- 1795080000.000200"
@@ -970,7 +973,8 @@ defmodule SalixIM.GroupTriageSlackTest do
                [human_id]
              ).rows
 
-    assert_received {:router_handoff, _, _, _, _}
+    assert_received {:router_handoff, _, human_meta, _, _}
+    assert human_meta["triage_contains_app"] == false
     assert_received {:evaluated, _, _}
   end
 

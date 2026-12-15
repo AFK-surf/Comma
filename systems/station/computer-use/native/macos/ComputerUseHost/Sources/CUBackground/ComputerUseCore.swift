@@ -126,6 +126,14 @@ struct ComputerUseSnapshotFile: Codable {
 }
 
 public enum ComputerUseError: Error, CustomStringConvertible {
+    var daemonResponse: DaemonResponse {
+        var response = DaemonResponse.failure(description)
+        if case .screenRecordingPermissionRequired = self { response.deniedPermission = .screenRecording }
+        return response
+    }
+
+    case screenLocked
+    case screenRecordingPermissionRequired
     case accessibilityPermissionDenied
     case appNotRunning(String)
     case windowNotFound(app: String, title: String?)
@@ -149,6 +157,10 @@ public enum ComputerUseError: Error, CustomStringConvertible {
 
     public var description: String {
         switch self {
+        case .screenLocked:
+            return "screenLocked: This Mac is locked. Unlock it first."
+        case .screenRecordingPermissionRequired:
+            return "screenRecordingPermissionRequired: Allow Comma Computer Use in System Settings → Privacy & Security → Screen Recording."
         case .accessibilityPermissionDenied:
             return "Accessibility permission is required for this process"
         case let .appNotRunning(app):
@@ -484,7 +496,8 @@ public enum ComputerUseSnapshotStore {
     /// before a user takeover/pause is deterministically rejected on load.
     @discardableResult
     public static func invalidateAll() -> UInt64 {
-        epochState.advance()
+        BackgroundClickPrimerCache.shared.invalidate()
+        return epochState.advance()
     }
 
     public static var currentEpoch: UInt64 {
@@ -499,13 +512,14 @@ public enum ComputerUseSnapshotStore {
     }
 
     /// Returns true only when `path` resolves directly inside `rootURL`
-    /// (following symlinks) and has a `.png` file extension.
+    /// (following symlinks) and has a `.png`, `.jpg`, or `.jpeg` file extension.
     public static func isAllowedScreenshotPath(_ path: String) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let rootResolved = rootURL.resolvingSymlinksInPath().standardizedFileURL
         let fileResolved = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().standardizedFileURL
-        guard fileResolved.pathExtension.lowercased() == "png" else { return false }
+        let ext = fileResolved.pathExtension.lowercased()
+        guard ext == "png" || ext == "jpg" || ext == "jpeg" else { return false }
         return fileResolved.deletingLastPathComponent().path == rootResolved.path
     }
 
@@ -520,8 +534,8 @@ public enum ComputerUseSnapshotStore {
         rootURL.appendingPathComponent("\(snapshotID).json")
     }
 
-    static func screenshotURL(for snapshotID: String) -> URL {
-        rootURL.appendingPathComponent("\(snapshotID).png")
+    static func screenshotURL(for snapshotID: String, ext: String = "png") -> URL {
+        rootURL.appendingPathComponent("\(snapshotID).\(ext)")
     }
 
     static func save(snapshot: RuntimeAppSnapshot) throws -> ComputerUseSnapshotMetadata {
@@ -532,7 +546,9 @@ public enum ComputerUseSnapshotStore {
         let screenshotSize: CGSizeCodable?
 
         if let sourceScreenshotURL = snapshot.screenshotURL {
-            let targetURL = screenshotURL(for: snapshotID)
+            let sourceExt = sourceScreenshotURL.pathExtension.lowercased()
+            let targetExt = (sourceExt == "jpg" || sourceExt == "jpeg") ? "jpg" : "png"
+            let targetURL = screenshotURL(for: snapshotID, ext: targetExt)
             if FileManager.default.fileExists(atPath: targetURL.path) {
                 try FileManager.default.removeItem(at: targetURL)
             }
@@ -588,6 +604,16 @@ public enum ComputerUseSnapshotStore {
     }
 }
 
+package enum ScreenAccess {
+    @TaskLocal package static var isScreenLocked: @Sendable () -> Bool = {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    static func requireUnlocked() throws {
+        if isScreenLocked() { throw ComputerUseError.screenLocked }
+    }
+}
+
 enum ComputerUseCore {
     static func listRunningApps() -> [RunningAppDescriptor] {
         NSWorkspace.shared.runningApplications
@@ -616,6 +642,7 @@ enum ComputerUseCore {
         selection: WindowSelection = .init(),
         screenshotPolicy: ScreenshotCapturePolicy = .auto(prefer: true)
     ) throws -> RuntimeAppSnapshot {
+        try ScreenAccess.requireUnlocked()
         guard AXIsProcessTrusted() else {
             throw ComputerUseError.accessibilityPermissionDenied
         }
@@ -756,6 +783,7 @@ enum ComputerUseCore {
         snapshotID: String,
         requireStableFrame: Bool = false
     ) throws -> (metadata: ComputerUseSnapshotMetadata, snapshot: RuntimeAppSnapshot, fromCache: Bool) {
+        try ScreenAccess.requireUnlocked()
         if let cached = ComputerUseRevisionStore.shared.entry(for: snapshotID) {
             if !cached.snapshot.app.isTerminated,
                cuAttribute(cached.snapshot.windowElement, name: kAXRoleAttribute as String) as String? != nil
@@ -789,6 +817,7 @@ enum ComputerUseCore {
         snapshotID: String,
         elementIndex: Int
     ) throws -> (metadata: ComputerUseSnapshotMetadata, snapshot: RuntimeAppSnapshot, node: RuntimeAXNode, fromCache: Bool) {
+        try ScreenAccess.requireUnlocked()
         if let cached = ComputerUseRevisionStore.shared.entry(for: snapshotID),
            !cached.snapshot.app.isTerminated,
            cuAttribute(cached.snapshot.windowElement, name: kAXRoleAttribute as String) as String? != nil,
@@ -827,6 +856,8 @@ enum ComputerUseCore {
     static func validateSnapshot(_ metadata: ComputerUseSnapshotMetadata) throws -> RuntimeAppSnapshot {
         do {
             return try captureSnapshot(metadata: metadata, screenshotPolicy: .never)
+        } catch ComputerUseError.screenLocked {
+            throw ComputerUseError.screenLocked
         } catch {
             throw ComputerUseError.staleState(appName: metadata.appName)
         }
@@ -971,7 +1002,7 @@ enum ComputerUseCore {
         }
 
         // The settled tree is current: only its window's picture is added.
-        let screenshotCapture = BackgroundWindowCapture.captureWindowScreenshot(windowID: latestSnapshot.windowID)
+        let screenshotCapture = try BackgroundWindowCapture.captureWindowScreenshot(windowID: latestSnapshot.windowID)
         return RuntimeAppSnapshot(
             app: latestSnapshot.app,
             appElement: latestSnapshot.appElement,
@@ -1012,6 +1043,7 @@ enum ComputerUseCore {
         preferredWindowFrame: CGRect? = nil,
         requireExactWindowID: Bool = false
     ) throws -> RuntimeAppSnapshot {
+        try ScreenAccess.requireUnlocked()
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         configureAXMessagingTimeout(appElement)
         ChromiumAccessibilityActivation.shared.activateIfNeeded(
@@ -1048,7 +1080,7 @@ enum ComputerUseCore {
         }
 
         let screenshotCapture = screenshotPolicy.shouldCapture(nodeCount: nodes.count)
-            ? BackgroundWindowCapture.captureWindowScreenshot(windowID: windowMatch.cgWindow.windowID)
+            ? try BackgroundWindowCapture.captureWindowScreenshot(windowID: windowMatch.cgWindow.windowID)
             : nil
 
         let fingerprint = fingerprint(

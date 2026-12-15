@@ -241,6 +241,12 @@ export type ChatParticipantStatus = {
   waitTool?: string | undefined;
   /** When the current wait, or the tool call it waits on, began, in ms since the epoch. */
   waitStartedAt?: number | undefined;
+  /** Canonical name of the public tool call currently running for this Participant. */
+  toolName?: string | undefined;
+  /** Bounded public goal of the running tool call. */
+  toolGoal?: string | undefined;
+  /** Bounded public target of the running tool call. */
+  toolTarget?: string | undefined;
   actorId?: string | undefined;
   actorRole?: "router" | "worker" | undefined;
   conversationId: string;
@@ -509,6 +515,10 @@ export type ConversationChannelOptions = {
     conversation: CommaConversation;
     messages: readonly ChatMessage[];
   }) => void;
+  onInitialCanonicalSnapshot?: (input: {
+    conversation: CommaConversation;
+    messages: readonly ChatMessage[];
+  }) => void;
   onLocalFilesCommitted?: (
     files: readonly CommaLocalFileRef[],
     committedAtMs: number | undefined
@@ -550,6 +560,9 @@ export class ConversationChannel {
         conversation: CommaConversation;
         messages: readonly ChatMessage[];
       }) => void)
+    | undefined;
+  private readonly onInitialCanonicalSnapshot:
+    | ConversationChannelOptions["onInitialCanonicalSnapshot"]
     | undefined;
   private readonly onLocalFilesCommitted:
     | ((files: readonly CommaLocalFileRef[], committedAtMs: number | undefined) => void)
@@ -662,6 +675,7 @@ export class ConversationChannel {
     this.conversationId = options.conversationId;
     this.onLocalFilesCommitted = options.onLocalFilesCommitted;
     this.onCanonicalMessagesAppended = options.onCanonicalMessagesAppended;
+    this.onInitialCanonicalSnapshot = options.onInitialCanonicalSnapshot;
     this.env = normalizeEnv(options.env);
     if (options.initialState) {
       this.state = options.initialState;
@@ -2313,6 +2327,15 @@ export class ConversationChannel {
             state: p.state,
             status: p.status,
             updatedAt: p.updated_at,
+            ...(p.state === "active" && p.wait_tool ? { waitTool: p.wait_tool } : {}),
+            ...(p.state === "active" && p.wait_started_at !== undefined
+              ? { waitStartedAt: p.wait_started_at }
+              : {}),
+            ...(p.state === "active" && p.tool_name ? { toolName: p.tool_name } : {}),
+            ...(p.state === "active" && p.tool_goal ? { toolGoal: p.tool_goal } : {}),
+            ...(p.state === "active" && p.tool_target
+              ? { toolTarget: p.tool_target }
+              : {}),
             ...(p.issue ? { issue: p.issue } : {}),
             ...(p.issue && participantIssueDetail(p.issue_detail)
               ? { issueDetail: participantIssueDetail(p.issue_detail) }
@@ -2897,6 +2920,15 @@ export class ConversationChannel {
       if (appended.length > 0) {
         this.onCanonicalMessagesAppended({ conversation, messages: appended });
       }
+    } else if (
+      !suspiciousEmpty &&
+      nextServerMessages.length > 0 &&
+      this.onInitialCanonicalSnapshot
+    ) {
+      this.onInitialCanonicalSnapshot({
+        conversation,
+        messages: nextServerMessages,
+      });
     }
     if (opts.streamIncarnation !== undefined) {
       this.visibleReplyPresentation = reconcileVisibleReplySnapshot(
@@ -3856,6 +3888,7 @@ export function normalizeServerMessages(
     const sourceMessageIds = exactOrderedStringArrayValue(
       message.metadata?.source_message_ids
     );
+    const voiceCallId = stringValue(message.metadata?.voice_call_id);
     const next: ChatMessage = {
       actorId: message.actor_type === "agent" ? message.agent_id : undefined,
       actorRole: messageActorRole(message, conversationKind),
@@ -3897,6 +3930,7 @@ export function normalizeServerMessages(
         : {}),
       ...(endsTurn(message) ? { endsTurn: true as const } : {}),
       ...(continuesTurn(message, messageType) ? { continuesTurn: true as const } : {}),
+      ...(voiceCallId ? { voiceCallId } : {}),
       ...normalizedReplyFields(message, hiddenWatchReplies),
       parts,
       refs: blockViews.refs,
@@ -5592,6 +5626,11 @@ function sameParticipantStatuses(
       x.state !== y.state ||
       x.status !== y.status ||
       x.updatedAt !== y.updatedAt ||
+      x.waitTool !== y.waitTool ||
+      x.waitStartedAt !== y.waitStartedAt ||
+      x.toolName !== y.toolName ||
+      x.toolGoal !== y.toolGoal ||
+      x.toolTarget !== y.toolTarget ||
       x.issue !== y.issue ||
       !sameIssueDetail(x.issueDetail, y.issueDetail)
     ) {

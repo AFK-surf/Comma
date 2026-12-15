@@ -124,7 +124,7 @@ impl Controls {
                     ),
                 };
             let opacity = 1.0 - 0.65 * look.disabled;
-            let zoom = 1.0 - 0.06 * look.pressed;
+            let zoom = 1.0_f32;
             let drawing = ink.group(|context| unsafe {
                 context.SetTransform(
                     &(Matrix3x2::translation(-center.X, -center.Y)

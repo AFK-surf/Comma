@@ -18,15 +18,19 @@ import {
   type PersistedGovernance,
 } from "./arbiter-and-governance";
 import type {
+  FileCardAnchoredPlacement,
   FileCardHostEvent,
-  FileCardHostBridge,
-  FileCardPlacement,
+  FileCardRect,
   FileCardShow,
   ProactiveProposalsShow,
-  ProposalActionEvent,
-  ProposalClosedEvent,
-  ProposalsHeldEvent,
 } from "./file-card-host-bridge";
+import {
+  FileCardPresenter,
+  type FileCardHostLike,
+  type FileCardOcrEvent,
+  type FileCardSlotEvent,
+  type ProposalOverlayListener,
+} from "./file-card-presenter";
 import {
   withDeadline,
   isThumbnailCandidate,
@@ -46,8 +50,10 @@ import {
 import {
   LaneFEngine,
   READABLE_THREAD_TYPES,
-  T1_BUDGET_MS,
   type FileDecidePort,
+  hasStrongL0SendCue,
+  isL0FreshT0,
+  matchesL0ForFile,
   type LaneFDecision,
   type ThreadAnchor,
 } from "./lane-f-engine";
@@ -67,8 +73,10 @@ import {
   BULK_PASTE_CHARS,
   ContextTracker,
   hasHardRefusal,
+  hasSendOrFileCue,
   hardVeto,
   inputTextHash,
+  isBenignAppend,
   isBuiltInBlockedBundleId,
   laneFEntry,
   looksLikeBulkPaste,
@@ -106,11 +114,15 @@ import {
   type AnchorObservation,
 } from "./anchor-trigger";
 
-type AdmissionStamp = { authEpoch: number; admissionEpoch: number } | null;
+const UNLOCKED_ENV = { locked: false, sessionActive: true, screenSharing: false };
+type AdmissionStamp = {
+  authEpoch: number;
+  admissionEpoch: number;
+  privacyEpoch: number;
+} | null;
 
 export interface ProactivityProvider {
   state(input: void): Promise<ProactivityState>;
-  unmuteApp(input: { bundleId: string }): Promise<{ ok: boolean }>;
   resetCooldowns(input: Record<string, never>): Promise<{ ok: boolean }>;
   openAccessibilityPermission(
     input: Record<string, never>
@@ -118,7 +130,7 @@ export interface ProactivityProvider {
   previewFileCard(input: {
     variant: "image" | "file";
     allowAutoPaste: boolean;
-    anchorRect?: FileCardShow["anchorRect"] | undefined;
+    anchorRect?: FileCardRect | undefined;
   }): Promise<{ shown: boolean }>;
   pickAuthorizedDocFolder(
     input: Record<string, never>
@@ -143,7 +155,6 @@ export interface AnchorObserver {
 
 export const unavailableProactivityProvider: ProactivityProvider = {
   state: async () => offProactivityState,
-  unmuteApp: async () => ({ ok: false }),
   resetCooldowns: async () => ({ ok: false }),
   openAccessibilityPermission: async () => ({ opened: false }),
   pickAuthorizedDocFolder: async () => null,
@@ -181,25 +192,7 @@ export interface SensorHandle {
   readonly session: Pick<SensorSession, "send" | "request"> | undefined;
 }
 
-export type FileCardHostLike = Pick<
-  FileCardHostBridge,
-  | "show"
-  | "reposition"
-  | "updateMode"
-  | "hide"
-  | "showProposals"
-  | "repositionProposals"
-  | "hideProposals"
-  | "quit"
-> &
-  Partial<Pick<FileCardHostBridge, "ocrImage">>;
-
-export interface ProposalOverlayListener {
-  action(event: ProposalActionEvent): void;
-  closed?(event: ProposalClosedEvent): void;
-  held?(event: ProposalsHeldEvent): void;
-  lost(): void;
-}
+export type { FileCardHostLike, ProposalOverlayListener } from "./file-card-presenter";
 
 export interface ProactivityServiceDeps {
   // Explicit consent to use excerpts. Watching metadata grants no content access.
@@ -211,7 +204,8 @@ export interface ProactivityServiceDeps {
     events: SensorEvents,
     onFailure: (reason: "launch_failed" | "hello_timeout") => void
   ) => SensorHandle;
-  createCardHost: (onEvent: (event: FileCardHostEvent) => void) => FileCardHostLike;
+  createCardHost?: (onEvent: (event: FileCardHostEvent) => void) => FileCardHostLike;
+  fileCardPresenter?: FileCardPresenter | undefined;
   statProbe: StatProbe;
   spotlight: SpotlightProbe;
   thumbnail: ThumbnailProbe;
@@ -241,7 +235,7 @@ export interface ProactivityServiceDeps {
   appearance?: () => FileCardShow["appearance"];
   labels?: () => ProactivityLabels;
   pasteAdapters?: readonly PasteAdapter[];
-  previewAnchor?: () => FileCardShow["anchorRect"] | undefined;
+  previewAnchor?: () => FileCardRect | undefined;
   sampleThumbnail?: () => string | null;
   /** Status-only diagnostic hook: never pass user text, window titles, paths, OCR, or URLs. */
   logDiag?: (
@@ -256,8 +250,8 @@ const ENVIRONMENT_UNREPORTED: DeviceEnvironment = {
   screenSharing: false,
 };
 
-const MAX_SENSOR_RESTARTS = 3;
-const SENSOR_RESTART_DELAY_MS = 5_000;
+const SENSOR_RESTART_BASE_DELAY_MS = 5_000;
+const SENSOR_RESTART_MAX_DELAY_MS = 300_000;
 export const SENSOR_STABLE_MS = 30_000;
 export const CARD_AUTO_DISMISS_MS = 10_000;
 export const REPEAT_SHOW_FREE_MS = 60_000;
@@ -273,14 +267,16 @@ interface VisibleCard {
   mode: "attach" | "copy_or_drag";
   preview: boolean;
   shown: boolean;
+  dragState?: "idle" | "dragging" | "leaving" | undefined;
   settledAtMs: number;
   lastKeyAtMs: number;
-  anchorRect: FileCardShow["anchorRect"];
-  placement?: FileCardPlacement | undefined;
+  anchorRect: FileCardRect;
+  placement?: FileCardAnchoredPlacement | undefined;
   moment?: { contextEpoch: number; inputTextHash: string } | undefined;
   cancelTimer?: (() => void) | undefined;
 }
 
+const DRAG_PRESERVING_HIDE_RE = /^(?:context|text|target|intent)_changed$|^vetoed$/;
 export const RECALL_POOL_MAX_ENTRIES = 800;
 export const RECALL_POOL_MAX_BYTES = 1024 * 1024;
 
@@ -338,6 +334,8 @@ export class ProactivityService implements ProactivityProvider {
   readonly #engine: LaneFEngine;
   readonly #workingSet: WorkingSet;
   readonly #arbiter: ActiveProposalArbiter;
+  readonly #presenter: FileCardPresenter;
+  readonly #unsubHideCard: () => void;
   readonly #tracker = new ContextTracker();
   readonly #adapters: readonly PasteAdapter[];
   readonly #realpath: (path: string) => Promise<string | null>;
@@ -349,9 +347,8 @@ export class ProactivityService implements ProactivityProvider {
   #proposalListener: ProposalOverlayListener | undefined;
   #proposalsUp = false;
   #proposalWindow: number | undefined;
-  #proposalRect: FileCardShow["anchorRect"] | undefined;
+  #proposalRect: FileCardRect | undefined;
   #sensor: SensorHandle | undefined;
-  #cardHost: FileCardHostLike | undefined;
   #stopWatchers: ((() => void) & { reset?(): void }) | undefined;
   #prewarmDue = true;
   #prewarm: { authEpoch: number; missed: boolean; stop: () => void } | undefined;
@@ -360,25 +357,35 @@ export class ProactivityService implements ProactivityProvider {
   #environment: DeviceEnvironment = ENVIRONMENT_UNREPORTED;
   #lastFocus: SensorFocus | undefined;
   #lastText = "";
+  #lastThreadAnchor: ThreadAnchor | undefined;
+  #imeComposing = false;
+  #imePending: "none" | "debounce" | "fresh_evidence" = "none";
+  #deferredImeShow: (() => void) | undefined;
   #lastChangeAtMs = 0;
   #localOnlyEpoch = -1;
   #clipboardChangeCount: number | null = null;
   #cancelDebounce: (() => void) | undefined;
   #card: VisibleCard | undefined;
+  #lastFunnelDigest = "";
+  #lastFunnelEmitMs: number | null = null;
   #cardSeq = 0;
   #restarts = 0;
   #cancelRestart: (() => void) | undefined;
   #cancelStable: (() => void) | undefined;
   #pasteInFlight = false;
   #policyEpoch = 0;
+  #lastFocusPolicyEpoch = -1;
   #admissionEpoch = 0;
+  #privacyEpoch = 0;
   #docReads = new AbortController();
   #lifecycleSeq = 0;
   readonly #governanceReady: Promise<void>;
   #latestFocusEligible = false;
+  #lastFocusPrivacyVetoed = false;
   // Even identical text can belong to a newer decision.
   #decisionSeq = 0;
   #activeEvalSeq: number | undefined;
+  #activeEvalStartText: string | undefined;
   #pendingOcrReeval:
     | { authEpoch: number; contextEpoch: number; inputTextHash: string }
     | undefined;
@@ -452,15 +459,45 @@ export class ProactivityService implements ProactivityProvider {
       realpath: this.#realpath,
       workingSet: this.#workingSet,
     });
-    this.#arbiter = new ActiveProposalArbiter({
-      hideFileCard: () => this.#hideCard("explicit_surface"),
+    if (deps.fileCardPresenter) {
+      this.#presenter = deps.fileCardPresenter;
+      this.#arbiter = deps.fileCardPresenter.arbiter;
+    } else {
+      this.#arbiter = new ActiveProposalArbiter();
+      this.#presenter = new FileCardPresenter({
+        createCardHost: deps.createCardHost!,
+        arbiter: this.#arbiter,
+      });
+    }
+    this.#unsubHideCard = this.#arbiter.onHideFileCard(() =>
+      this.#hideCard("explicit_surface")
+    );
+    this.#presenter.setOcrListener((event) => this.#onOcrEvent(event));
+    this.#presenter.setProposalListener({
+      action: (event) => this.#proposalListener?.action(event),
+      closed: (event) => this.#proposalListener?.closed?.(event),
+      held: (event) => this.#proposalListener?.held?.(event),
+      lost: () => {
+        if (!this.#proposalsUp) return;
+        this.#proposalsUp = false;
+        this.#trackWindow(undefined);
+        this.#proposalListener?.lost();
+      },
     });
     this.#adapters = deps.pasteAdapters ?? DEFAULT_PASTE_ADAPTERS;
+  }
+
+  #clearIme() {
+    this.#imeComposing = false;
+    this.#imePending = "none";
+    this.#deferredImeShow = undefined;
   }
 
   #invalidate({ admission = true } = {}) {
     this.#policyEpoch++;
     if (admission) this.#admissionEpoch++;
+    this.#lastThreadAnchor = undefined;
+    this.#clearIme();
     this.#shownMoment = undefined;
     if (this.#card) this.#card.moment = undefined;
     this.#docReads.abort();
@@ -471,7 +508,9 @@ export class ProactivityService implements ProactivityProvider {
   #cancelInFlightDecision() {
     this.#pendingSlack = undefined;
     this.#activeEvalSeq = undefined;
+    this.#activeEvalStartText = undefined;
     this.#pendingOcrReeval = undefined;
+    this.#deferredImeShow = undefined;
     this.#decisionSeq++;
     this.#decisionAbort.abort();
     this.#decisionAbort = new AbortController();
@@ -510,8 +549,10 @@ export class ProactivityService implements ProactivityProvider {
     if (!settings) return true;
     if (settings.blockedAppBundleIds.includes(card.binding.appBundleId)) return true;
     const title = card.binding.focusAtShow.window?.title ?? "";
-    return settings.blockedWindowPatterns.some((pattern) =>
-      windowExcluded(pattern, title)
+    const origin = card.binding.focusAtShow.window?.pageOrigin ?? "";
+    return settings.blockedWindowPatterns.some(
+      (pattern) =>
+        windowExcluded(pattern, title) || (!!origin && windowExcluded(pattern, origin))
     );
   }
 
@@ -522,21 +563,26 @@ export class ProactivityService implements ProactivityProvider {
     if (
       !this.#policyAllows() ||
       this.#cardExcluded() ||
-      (this.#card?.via === "T1" && !settings.fileCloudRankEnabled)
+      (this.#card?.via === "T1" && !settings.fileCloudRankEnabled) ||
+      (this.#card?.via === "T0-A" && !settings.fileLocalMatchEnabled)
     )
       this.#hideCard("settings_changed");
-    const wasRunning = this.#sensor !== undefined;
-    await this.#syncSensorLifecycle();
-    if (
-      wasRunning &&
-      this.#sensor &&
+    const filterChanged =
       JSON.stringify([
         previous?.blockedAppBundleIds,
         previous?.blockedWindowPatterns,
       ]) !==
-        JSON.stringify([settings.blockedAppBundleIds, settings.blockedWindowPatterns])
-    )
-      this.#configureSensor();
+      JSON.stringify([settings.blockedAppBundleIds, settings.blockedWindowPatterns]);
+    if (filterChanged && this.#lastFocus) {
+      const was = this.#lastFocusPrivacyVetoed;
+      this.#lastFocusPrivacyVetoed =
+        was || anchorVetoed(this.#lastFocus, UNLOCKED_ENV, this.#vetoSettings());
+      if (!was && this.#lastFocusPrivacyVetoed) this.#privacyEpoch += 1;
+      if (this.#lastFocusPrivacyVetoed) this.#hideCard("settings_changed");
+    }
+    const wasRunning = this.#sensor !== undefined;
+    await this.#syncSensorLifecycle();
+    if (wasRunning && this.#sensor && filterChanged) this.#configureSensor();
     this.#publish();
     this.#prewarmIfDue();
   }
@@ -566,10 +612,9 @@ export class ProactivityService implements ProactivityProvider {
     this.#invalidate();
     if (!enabled) {
       this.#hideCard("feature_off");
-      // Lanes T and R's rows go with the card host, at once.
+      // Lanes T and R's rows go with the card host, at once; an explicit card keeps the host alive.
       if (this.#proposalsUp) this.hideProposals({ immediate: true });
-      this.#cardHost?.quit();
-      this.#cardHost = undefined;
+      this.#presenter.releaseProactivity();
     }
     await this.#syncSensorLifecycle();
     this.#publish();
@@ -591,7 +636,10 @@ export class ProactivityService implements ProactivityProvider {
     this.#engine.reset();
     this.#tracker.reset();
     this.#lastFocus = undefined;
+    this.#lastFocusPrivacyVetoed = false;
     this.#lastText = "";
+    this.#lastThreadAnchor = undefined;
+    this.#clearIme();
     this.#lastFocusDiagKey = "";
     this.#lastFocusDiag = undefined;
     this.#lastEvalDiag = undefined;
@@ -636,7 +684,7 @@ export class ProactivityService implements ProactivityProvider {
     this.#trackWindow(
       proposals.targetWindowNumber > 0 ? proposals.targetWindowNumber : undefined
     );
-    this.#host().showProposals({
+    this.#presenter.showProposals({
       ...proposals,
       appearance: this.#deps.appearance?.() ?? proposals.appearance,
     });
@@ -646,7 +694,7 @@ export class ProactivityService implements ProactivityProvider {
     if (!this.#proposalsUp) return;
     this.#proposalsUp = false;
     this.#trackWindow(undefined);
-    this.#cardHost?.hideProposals({ immediate });
+    this.#presenter.hideProposals({ immediate });
   }
 
   #trackWindow(windowId: number | undefined) {
@@ -673,7 +721,7 @@ export class ProactivityService implements ProactivityProvider {
     )
       return;
     this.#proposalRect = message.frame;
-    this.#cardHost?.repositionProposals(message.frame, message.windowId);
+    this.#presenter.repositionProposals(message.frame, message.windowId);
   }
 
   setProposalListener(listener: ProposalOverlayListener | undefined) {
@@ -715,6 +763,9 @@ export class ProactivityService implements ProactivityProvider {
 
   async close() {
     await this.#stop({ keepPause: false });
+    this.#unsubHideCard();
+    this.#presenter.setProposalListener(undefined);
+    this.#presenter.setOcrListener(undefined);
   }
 
   #stopWatching() {
@@ -726,13 +777,14 @@ export class ProactivityService implements ProactivityProvider {
     this.#environment = ENVIRONMENT_UNREPORTED;
     this.#status = "starting";
     this.#publish();
-    const sensor = this.#deps.createSensor(this.#sensorEvents(), () => {
+    const fail = () => {
       if (this.#sensor !== sensor) return;
-      // The sensor never came: nothing is watched for it either.
       this.#stopWatching();
       this.#status = "error";
       this.#publish();
-    });
+      this.#scheduleSensorRestart(sensor);
+    };
+    const sensor = this.#deps.createSensor(this.#sensorEvents(), fail);
     this.#sensor = sensor;
     this.#stopWatchers = this.#deps.watchFiles?.(
       (path, source, stamp) => void this.#admit(path, source, source, stamp),
@@ -741,11 +793,7 @@ export class ProactivityService implements ProactivityProvider {
     try {
       await sensor.start();
     } catch {
-      if (this.#sensor === sensor) {
-        this.#stopWatching();
-        this.#status = "error";
-        this.#publish();
-      }
+      fail();
     }
   }
 
@@ -756,10 +804,11 @@ export class ProactivityService implements ProactivityProvider {
     this.#cancelStable?.();
     this.#cancelStable = undefined;
     this.#hideCard("sensor_off");
-    this.#cardHost?.quit();
-    this.#cardHost = undefined;
+    this.#arbiter.setExplicit("computer_use", false);
+    this.#emitFunnelSummary(true);
     this.#proposalsUp = false;
     this.#proposalWindow = undefined;
+    this.#presenter.releaseProactivity();
     this.#stopWatching();
     const sensor = this.#sensor;
     this.#sensor = undefined;
@@ -820,11 +869,23 @@ export class ProactivityService implements ProactivityProvider {
     this.#anchorObserver?.sensorRunning(false);
     this.#status = "error";
     this.#publish();
-    if (this.#restarts >= MAX_SENSOR_RESTARTS) return;
-    this.#restarts++;
-    this.#cancelRestart = this.#clock.setTimer(SENSOR_RESTART_DELAY_MS, () => {
-      if (this.#sensor !== sensor || !this.#settings?.sensorEnabled || this.#paused)
-        return;
+    this.#scheduleSensorRestart(sensor);
+  }
+
+  #scheduleSensorRestart(sensor: SensorHandle) {
+    const active = () =>
+      this.#sensor === sensor &&
+      this.#featureEnabled &&
+      !!this.#settings?.sensorEnabled &&
+      !this.#paused;
+    if (this.#cancelRestart || !active()) return;
+    const delay = Math.min(
+      SENSOR_RESTART_MAX_DELAY_MS,
+      SENSOR_RESTART_BASE_DELAY_MS * 2 ** Math.min(this.#restarts++, 10)
+    );
+    this.#cancelRestart = this.#clock.setTimer(delay, () => {
+      this.#cancelRestart = undefined;
+      if (!active()) return;
       void sensor
         .stop()
         .then(() => {
@@ -909,6 +970,30 @@ export class ProactivityService implements ProactivityProvider {
       t0Size,
       cloudRankEnabled: !!this.#settings?.fileCloudRankEnabled,
     });
+    if (this.#sensor) this.#emitFunnelSummary(false);
+  }
+
+  #emitFunnelSummary(force: boolean) {
+    if (!this.#deps.logDiag) return;
+    const snap = this.#telemetry.funnelSnapshot();
+    const digest = JSON.stringify(snap);
+    if (digest === this.#lastFunnelDigest || Object.values(snap).every((n) => n === 0))
+      return;
+    const now = this.#monotonicNow();
+    if (!force && this.#lastFunnelEmitMs === null)
+      return void (this.#lastFunnelEmitMs = now);
+    if (!force && now - this.#lastFunnelEmitMs! < 300_000) return;
+    this.#lastFunnelDigest = digest;
+    this.#lastFunnelEmitMs = now;
+    const t0 = this.#telemetry.percentiles("f_t0_stable_to_unoccluded_receipt");
+    const tot = this.#telemetry.percentiles("f_total_with_debounce");
+    this.#deps.logDiag("funnel_summary", {
+      ...snap,
+      t0_p50_ms: t0?.p50 ?? null,
+      t0_p99_ms: t0?.p99 ?? null,
+      total_p50_ms: tot?.p50 ?? null,
+      total_p99_ms: tot?.p99 ?? null,
+    });
   }
 
   #onClipboardScreenshot(msg: Extract<SensorToMain, { type: "clipboard_screenshot" }>) {
@@ -929,9 +1014,7 @@ export class ProactivityService implements ProactivityProvider {
   }
 
   #triggerOcr(path: string, authEpoch: number, label?: string) {
-    const host = this.#host();
     if (
-      !host.ocrImage ||
       this.#ocrPending.size >= 4 ||
       [...this.#ocrPending.values()].some((p) => p.path === path)
     )
@@ -939,14 +1022,18 @@ export class ProactivityService implements ProactivityProvider {
     const id = `ocr-${++this.#ocrSeq}`;
     const cancel = this.#clock.setTimer(5_000, () => this.#ocrPending.delete(id));
     this.#ocrPending.set(id, { path, authEpoch, ...(label ? { label } : {}), cancel });
-    host.ocrImage(id, path);
+    if (!this.#presenter.ocrImage(id, path)) {
+      this.#ocrPending.delete(id);
+      cancel();
+    }
   }
 
   #admissionStamp(): AdmissionStamp {
-    if (!this.#policyAllows()) return null;
+    if (!this.#policyAllows() || this.#lastFocusPrivacyVetoed) return null;
     return {
       authEpoch: this.#governance.authEpoch,
       admissionEpoch: this.#admissionEpoch,
+      privacyEpoch: this.#privacyEpoch,
     };
   }
 
@@ -975,7 +1062,9 @@ export class ProactivityService implements ProactivityProvider {
     if (
       stamp.admissionEpoch !== this.#admissionEpoch ||
       stamp.authEpoch !== this.#governance.authEpoch ||
-      !this.#policyAllows()
+      !this.#policyAllows() ||
+      (!recallOnly &&
+        (stamp.privacyEpoch !== this.#privacyEpoch || this.#lastFocusPrivacyVetoed))
     )
       return (this.#logAdmit(source, false, "epoch_changed"), "dropped");
     if (!canonical) return (this.#logAdmit(source, false, "unresolved"), "unresolved");
@@ -987,6 +1076,7 @@ export class ProactivityService implements ProactivityProvider {
       return (this.#logAdmit(source, false, "dir_mismatch"), "dropped");
     const unvetoed =
       !!this.#lastFocus &&
+      !this.#lastFocusPrivacyVetoed &&
       !anchorVetoed(this.#lastFocus, this.#environment, this.#vetoSettings());
     const canOcr = source === "screenshot" && (!!clipShotDir || unvetoed);
     const label =
@@ -1017,8 +1107,10 @@ export class ProactivityService implements ProactivityProvider {
     if (source === "ax_document")
       this.#workingSet.observeFront({ kind: "file", key: canonical }, edge ?? null);
     if (source === "clipboard_file_url") this.#workingSet.noteClipboard(canonical);
-    if (!recallOnly && typeof entry !== "string" && tierOfSource(source) === "T0")
+    if (!recallOnly && typeof entry !== "string" && tierOfSource(source) === "T0") {
+      this.#prewarmCardHost();
       this.#maybeReevaluateForFreshEvidence();
+    }
     return "offered";
   }
 
@@ -1073,6 +1165,9 @@ export class ProactivityService implements ProactivityProvider {
 
   #onFocusMoved(focusChangeEpoch: number) {
     if (!this.#sensor) return;
+    this.#latestFocusEligible = false;
+    this.#lastThreadAnchor = undefined;
+    this.#clearIme();
     this.#cancelInFlightDecision();
     const card = this.#card;
     if (
@@ -1087,14 +1182,17 @@ export class ProactivityService implements ProactivityProvider {
     if (!this.#sensor) return;
     // Lane F is for signed-in members only, and nothing is read while paused.
     if (!this.#identity.sessionId || this.#paused) {
+      this.#clearIme();
       this.#cancelInFlightDecision();
       this.#hideCard("signed_out");
       this.#lastText = "";
+      this.#lastThreadAnchor = undefined;
       return;
     }
     // Vetoes first: of a vetoed frame only what identifies the place is kept (to tell a context change), never its
     // text, document or page.
     this.#pendingSlack = undefined;
+    let pendingSlack: { key: string; raw: SensorFocus } | undefined;
     const veto = hardVeto(raw, this.#environment, this.#vetoSettings());
     const focus = veto ? withoutContent(raw) : raw;
     // Lanes T and R see the window and its anchor URL (never its text), or only that a privacy veto is in force.
@@ -1141,23 +1239,34 @@ export class ProactivityService implements ProactivityProvider {
             return;
           }
           cache.set(key, info);
-          if (pending?.key === key && windowId === pending.raw.window?.windowId)
-            this.#onFocus(pending.raw);
+          if (
+            pending?.key === key &&
+            windowId != null &&
+            windowId === pending.raw.window?.windowId
+          ) {
+            if (this.#imeComposing) {
+              const resolved =
+                !anchorVetoed(pending.raw, this.#environment, this.#vetoSettings()) &&
+                this.#settings?.fileCloudRankEnabled
+                  ? readableThread(slackArchive(url, info))
+                  : undefined;
+              if (resolved && !this.#lastThreadAnchor) {
+                this.#lastThreadAnchor = resolved;
+                if (this.#imePending === "none") this.#imePending = "fresh_evidence";
+              }
+            } else this.#onFocus(pending.raw);
+          }
         });
       }
-      if (typeof result !== "object") {
-        this.#cancelInFlightDecision();
-        this.#latestFocusEligible = false;
-        this.#hideCard("context_changed");
-        this.#anchorObserver?.focus({
-          windowId: raw.window.windowId,
-          url: null,
-          frame: raw.window.frame,
-        });
-        if (result === "pending") this.#pendingSlack = { key, raw };
-        return;
+      if (typeof result === "object")
+        raw = {
+          ...raw,
+          window: { ...raw.window, anchorUrl: slackArchive(url, result) },
+        };
+      else {
+        if (result === "pending") pendingSlack = { key, raw };
+        raw = { ...raw, window: { ...raw.window, anchorUrl: null } };
       }
-      raw = { ...raw, window: { ...raw.window, anchorUrl: slackArchive(url, result) } };
     }
     if (privacyVetoed) this.#anchorObserver?.privacyVeto();
     else {
@@ -1181,10 +1290,14 @@ export class ProactivityService implements ProactivityProvider {
         localWriting: lw,
       });
     }
+    const localSlackKey = ref
+      ? `slack-web:${ref.team}/${ref.channel}/${ref.ts}`
+      : undefined;
     const threadAnchor =
       !privacyVetoed && this.#settings?.fileCloudRankEnabled
         ? readableThread(raw.window?.anchorUrl)
         : undefined;
+    const trackerKey = localSlackKey ?? threadAnchor?.key;
     // The sensor vetoes browser composers before reading a field. Only a window can host this card.
     const browserThread =
       veto === "not_allowlisted" &&
@@ -1218,6 +1331,29 @@ export class ProactivityService implements ProactivityProvider {
       });
     }
     const wasEligible = this.#latestFocusEligible;
+    const imeFocus =
+      veto === "ime_composing" && raw.element && !focus.element
+        ? { ...focus, element: { ...raw.element, value: null, markedTextLength: null } }
+        : focus;
+    if (
+      veto === "ime_composing" &&
+      !privacyVetoed &&
+      wasEligible &&
+      this.#tracker.matchesIdentity(imeFocus, trackerKey)
+    ) {
+      this.#imeComposing = true;
+      if (pendingSlack) this.#pendingSlack = pendingSlack;
+      if (this.#card && !this.#card.preview) this.#follow(this.#card, focus);
+      return;
+    }
+    const wasPrivacyVetoed = this.#lastFocusPrivacyVetoed;
+    const fpv = anchorVetoed(raw, UNLOCKED_ENV, this.#vetoSettings());
+    if (!wasPrivacyVetoed && fpv) this.#privacyEpoch += 1;
+    this.#lastFocusPrivacyVetoed = fpv;
+    if (wasPrivacyVetoed && !fpv) this.#prewarmIfDue();
+    let imePending = this.#imeComposing ? this.#imePending : "none";
+    const deferredImeShow = this.#imeComposing ? this.#deferredImeShow : undefined;
+    this.#clearIme();
     this.#latestFocusEligible = eligible;
     // A focus that stops being eligible (another field, a tiny box, a veto) ends whatever was in flight for it,
     // without dropping unrelated file/screenshot admissions already in progress.
@@ -1245,8 +1381,11 @@ export class ProactivityService implements ProactivityProvider {
       );
     }
     const previousText = this.#lastText;
+    const prevThreadAnchor = this.#lastThreadAnchor;
+    this.#lastThreadAnchor = threadAnchor;
     this.#lastFocus = focus;
-    const contextChanged = this.#tracker.observe(focus, threadAnchor?.key);
+    this.#lastFocusPolicyEpoch = this.#policyEpoch;
+    const contextChanged = this.#tracker.observe(focus, trackerKey);
     const text = focus.element?.value ?? "";
     if (text !== previousText || (threadAnchor && contextChanged))
       this.#lastChangeAtMs = this.#clock.now();
@@ -1261,10 +1400,23 @@ export class ProactivityService implements ProactivityProvider {
     )
       this.#localOnlyEpoch = this.#tracker.epoch;
 
-    // Only a new context, a new text or a box that just became eligible starts a new decision; a frame that only
-    // moved or resized the same box keeps the decision in flight (it shows at the latest frame).
+    // Only a new context, a non-benign text edit or a box that just became eligible starts a new decision;
+    // benign appends keep an in-flight evaluation alive (rechecked against live text before commit).
+    const textChanged = text !== previousText;
+    const preserveInFlightEval =
+      !contextChanged &&
+      wasEligible &&
+      eligible &&
+      textChanged &&
+      this.#activeEvalSeq !== undefined &&
+      this.#activeEvalStartText !== undefined &&
+      isBenignAppend(this.#activeEvalStartText, text) &&
+      isBenignAppend(previousText, text);
     const newMoment =
-      contextChanged || text !== previousText || !wasEligible || !eligible;
+      contextChanged ||
+      (textChanged && !preserveInFlightEval) ||
+      !wasEligible ||
+      !eligible;
     if (newMoment) this.#cancelInFlightDecision();
 
     // A card leaves with its moment: another window, tab or field, a cleared box, a veto, a box no longer eligible,
@@ -1272,6 +1424,8 @@ export class ProactivityService implements ProactivityProvider {
     // focus message itself, well inside 50 ms; a card that no longer fits the text goes and the text is judged again.
     if (this.#card && !this.#card.preview) {
       const card = this.#card;
+      const shownText = card.binding.focusAtShow.element?.value ?? "";
+      const stepOk = text === previousText || isBenignAppend(previousText, text);
       if (
         contextChanged ||
         !eligible ||
@@ -1279,47 +1433,81 @@ export class ProactivityService implements ProactivityProvider {
       )
         this.#hideCard(contextChanged ? "context_changed" : "vetoed");
       else if (hasHardRefusal(text)) this.#hideCard("intent_changed");
-      // A ranked card stays only through spacing and punctuation: any other edit, an added clause included ("，等审批
-      // 通过以后"), may change what the ranker judged, so the card goes and the settled text is judged again.
       else if (card.via === "T1") {
-        if (
-          substance(text) !== substance(card.binding.focusAtShow.element?.value ?? "")
-        )
-          this.#hideCard("text_changed");
+        if (!stepOk || !isBenignAppend(shownText, text)) this.#hideCard("text_changed");
         else this.#follow(card, focus);
-      } else if (!cardFitsText(card.binding.fileName, text))
-        this.#hideCard("target_changed");
-      else this.#follow(card, focus);
+      } else if (parseFileMention(shownText).hasExplicitMention) {
+        if (!cardFitsText(card.binding.fileName, text))
+          this.#hideCard("target_changed");
+        else this.#follow(card, focus);
+      } else {
+        const file = this.#pool.get(card.binding.path);
+        if (
+          !stepOk ||
+          parseFileMention(text).hasExplicitMention ||
+          !isBenignAppend(shownText, text) ||
+          !(file ? matchesL0ForFile(text, file) : hasStrongL0SendCue(text))
+        )
+          this.#hideCard("target_changed");
+        else this.#follow(card, focus);
+      }
     }
-    if (!newMoment || !eligible || !this.#policyAllows()) return;
+    if (pendingSlack) this.#pendingSlack = pendingSlack;
+    const canEval = eligible && this.#policyAllows();
+    if (!newMoment && canEval && !(this.#card && !this.#card.preview)) {
+      if (deferredImeShow) {
+        deferredImeShow();
+        if (this.#card && !this.#card.preview) return;
+        if (imePending === "none") imePending = "debounce";
+      }
+      if (imePending === "fresh_evidence" || (!prevThreadAnchor && threadAnchor))
+        return this.#maybeReevaluateForFreshEvidence();
+    }
+    if ((!newMoment && imePending !== "debounce") || !canEval) return;
     if (this.#card && !this.#card.preview) return;
+    if (!newMoment && (this.#cancelDebounce || this.#activeEvalSeq !== undefined))
+      return;
     const allowShort = browserThread && (contextChanged || !wasEligible);
     const entry = laneFEntry(text, allowShort);
     if (entry.kind === "length") return;
+    if (entry.kind === "evaluate" && hasSendOrFileCue(text)) this.#prewarmCardHost();
     const lastKeyAtMs = this.#lastChangeAtMs;
     this.#cancelDebounce = this.#clock.setTimer(stableTextDelayMs(focus), () => {
       this.#cancelDebounce = undefined;
+      if (this.#imeComposing) return void (this.#imePending = "debounce");
+      const liveFocus = this.#lastFocus ?? focus;
       if (entry.kind === "evaluate")
-        void this.#evaluate(focus, lastKeyAtMs, threadAnchor);
+        void this.#evaluate(liveFocus, lastKeyAtMs, this.#lastThreadAnchor);
       else if (this.#policyAllows()) {
-        this.#logEval(focus.app?.bundleId ?? "", "abstain", "hard_refusal");
         this.#telemetry.funnel("hard_refusal");
+        this.#logEval(liveFocus.app?.bundleId ?? "", "abstain", "hard_refusal");
       }
     });
   }
 
   #maybeReevaluateForFreshEvidence() {
+    if (this.#imeComposing) {
+      if (this.#imePending === "none") this.#imePending = "fresh_evidence";
+      return;
+    }
     const focus = this.#lastFocus;
+    const allowShort =
+      !!this.#lastThreadAnchor &&
+      focus?.veto === "not_allowlisted" &&
+      !!focus.app &&
+      BROWSER_BUNDLE_IDS.includes(focus.app.bundleId);
+    const vetoSettings = this.#vetoSettings();
     if (
-      !this.#policyAllows() ||
-      !this.#latestFocusEligible ||
+      !this.#isEligibleForSideEffect(this.#lastFocusPolicyEpoch) ||
       this.#card ||
       this.#cancelDebounce ||
-      this.#activeEvalSeq !== undefined ||
       !focus ||
-      !this.#lastText ||
+      anchorVetoed(focus, this.#environment, vetoSettings) ||
+      (!allowShort &&
+        (!this.#lastText ||
+          hardVeto(focus, this.#environment, vetoSettings) !== null)) ||
       this.#clock.now() - this.#lastChangeAtMs > 15_000 ||
-      laneFEntry(this.#lastText, false).kind !== "evaluate"
+      laneFEntry(this.#lastText, allowShort).kind !== "evaluate"
     )
       return;
     if (
@@ -1327,15 +1515,26 @@ export class ProactivityService implements ProactivityProvider {
       this.#shownMoment.inputTextHash === inputTextHash(this.#lastText)
     )
       return;
-    const threadAnchor =
-      !anchorVetoed(focus, this.#environment, this.#vetoSettings()) &&
-      this.#settings?.fileCloudRankEnabled
-        ? readableThread(focus.window?.anchorUrl)
-        : undefined;
+    if (this.#activeEvalSeq !== undefined) {
+      this.#pendingOcrReeval = {
+        authEpoch: this.#governance.authEpoch,
+        contextEpoch: this.#tracker.epoch,
+        inputTextHash: inputTextHash(this.#lastText),
+      };
+      return;
+    }
     const lastKeyAtMs = this.#lastChangeAtMs;
     this.#cancelDebounce = this.#clock.setTimer(stableTextDelayMs(focus), () => {
       this.#cancelDebounce = undefined;
-      void this.#evaluate(focus, lastKeyAtMs, threadAnchor);
+      if (this.#imeComposing) {
+        if (this.#imePending === "none") this.#imePending = "fresh_evidence";
+        return;
+      }
+      void this.#evaluate(
+        this.#lastFocus ?? focus,
+        lastKeyAtMs,
+        this.#lastThreadAnchor
+      );
     });
   }
 
@@ -1351,7 +1550,7 @@ export class ProactivityService implements ProactivityProvider {
       return;
     card.anchorRect = frame;
     card.placement = placement;
-    this.#cardHost?.reposition(card.binding.cardId, frame, placement);
+    this.#presenter.reposition("proactivity", card.binding.cardId, frame, placement);
   }
 
   #vetoSettings() {
@@ -1397,16 +1596,18 @@ export class ProactivityService implements ProactivityProvider {
     const seq = this.#decisionSeq;
     const signal = this.#decisionAbort.signal;
     this.#activeEvalSeq = seq;
+    this.#activeEvalStartText = text;
     try {
       const current = () => {
         const now = this.#currentGuard();
+        const liveText = this.#lastText;
         return (
           seq === this.#decisionSeq &&
           this.#isEligibleForSideEffect(policyEpoch) &&
           now.authEpoch === guard.authEpoch &&
           now.contextEpoch === guard.contextEpoch &&
           now.windowId === guard.windowId &&
-          now.inputTextHash === guard.inputTextHash
+          (liveText === text || isBenignAppend(text, liveText))
         );
       };
       await this.#governanceReady;
@@ -1417,7 +1618,9 @@ export class ProactivityService implements ProactivityProvider {
       );
       const blocked =
         this.#governance.showBlocked(app.bundleId) ??
-        (this.#arbiter.explicitActive ? "explicit_surface" : null);
+        (this.#arbiter.explicitActive || this.#arbiter.explicitFileCardVisible
+          ? "explicit_surface"
+          : null);
       if (blocked) return abstain(blocked);
       const key = scopeKey(
         focus,
@@ -1454,11 +1657,6 @@ export class ProactivityService implements ProactivityProvider {
       if (decision.kind === "abstain") return abstain(decision.reason);
       if (!current() || this.#card) return abstain("context_moved");
       if (decision.via !== "T1" && !this.#settings?.fileLocalMatchEnabled) return;
-      const remainingMs =
-        decision.via === "T1"
-          ? T1_BUDGET_MS - (this.#monotonicNow() - settledAtMonoMs)
-          : THUMBNAIL_TIMEOUT_MS;
-      const thumbBudgetMs = Math.max(0, Math.min(THUMBNAIL_TIMEOUT_MS, remainingMs));
       const { candidate } = decision;
       const { file } = candidate;
       const isImage = isThumbnailCandidate(file.ext);
@@ -1467,68 +1665,96 @@ export class ProactivityService implements ProactivityProvider {
       // one there; anywhere else, as before.
       const readable =
         file.tier === "T0" || !inAskingFolder(file.path, this.#deps.homeDirectory);
-      const thumbnail =
-        isImage && readable && thumbBudgetMs > 0
-          ? await withDeadline(
-              this.#clock,
-              thumbBudgetMs,
-              this.#deps.thumbnail(file.path, thumbBudgetMs),
-              null
-            )
-          : null;
       const dismissKey = dismissal(file.path);
-      if (!this.#canCommitShow(seq, policyEpoch, dismissKey) || !current()) return;
-      if (this.#arbiter.requestFileCard() === "suppressed")
-        return abstain("explicit_surface");
-      const labels = this.#labels();
-      const adapter =
-        element &&
-        verifiedPasteAdapter(this.#adapters, {
-          bundleId: app.bundleId,
-          role: element.role,
-          version: app.appVersion ?? null,
+      const commit = () => {
+        if (!this.#canCommitShow(seq, policyEpoch, dismissKey) || !current()) return;
+        if (decision.via === "T0-A" && !parseFileMention(text).hasExplicitMention) {
+          const liveNow = this.#clock.now();
+          const liveFresh = this.#pool
+            .entries()
+            .filter(
+              (f) =>
+                !this.#governance.isDismissed(dismissal(f.path)) &&
+                isL0FreshT0(f, liveNow)
+            );
+          const only = liveFresh.length === 1 ? liveFresh[0] : undefined;
+          if (
+            !only ||
+            only.path !== file.path ||
+            only.t0SeenMs !== file.t0SeenMs ||
+            !matchesL0ForFile(this.#lastText, only)
+          )
+            return abstain("target_changed");
+        }
+        if (this.#arbiter.requestFileCard() === "suppressed")
+          return abstain("explicit_surface");
+        const labels = this.#labels();
+        const adapter =
+          element &&
+          verifiedPasteAdapter(this.#adapters, {
+            bundleId: app.bundleId,
+            role: element.role,
+            version: app.appVersion ?? null,
+          });
+        const cardId = `pf-${guard.authEpoch}-${++this.#cardSeq}`;
+        const ageMs = this.#clock.now() - file.lastSeenMs;
+        const latest = this.#lastFocus ?? focus;
+        const anchor = cardFrame(latest) ?? frame;
+        const placement = cardPlacementFor(latest);
+        const card: VisibleCard = {
+          binding: {
+            cardId,
+            path: file.path,
+            fileName: file.fileName,
+            stat: candidate.stat,
+            scopeKey: key,
+            windowId,
+            pid: app.pid,
+            appBundleId: app.bundleId,
+            elementHash: latest.elementHash,
+            clipboardChangeCount: this.#clipboardChangeCount,
+            focusAtShow: latest,
+          },
+          via: decision.via,
+          dismissKey,
+          appName: app.name,
+          mode: adapter ? "attach" : "copy_or_drag",
+          preview: false,
+          shown: false,
+          settledAtMs,
+          lastKeyAtMs,
+          anchorRect: placement ? withinWindow(anchor, latest.window?.frame) : anchor,
+          placement,
+        };
+        this.#logEval(app.bundleId, "show", decision.via);
+        this.#showCard(card, labels, {
+          source: file.sources.at(-1),
+          ageMs,
+          ext: file.ext,
+          fileKind: isImage ? "image" : "file",
+          thumbnailPngBase64: null,
         });
-      const cardId = `pf-${guard.authEpoch}-${++this.#cardSeq}`;
-      const ageMs = this.#clock.now() - file.lastSeenMs;
-      const latest = this.#lastFocus ?? focus;
-      const anchor = cardFrame(latest) ?? frame;
-      const placement = cardPlacementFor(latest);
-      const card: VisibleCard = {
-        binding: {
-          cardId,
-          path: file.path,
-          fileName: file.fileName,
-          stat: candidate.stat,
-          scopeKey: key,
-          windowId,
-          pid: app.pid,
-          appBundleId: app.bundleId,
-          elementHash: focus.elementHash,
-          clipboardChangeCount: this.#clipboardChangeCount,
-          focusAtShow: focus,
-        },
-        via: decision.via,
-        dismissKey,
-        appName: app.name,
-        mode: adapter ? "attach" : "copy_or_drag",
-        preview: false,
-        shown: false,
-        settledAtMs,
-        lastKeyAtMs,
-        anchorRect: placement ? withinWindow(anchor, latest.window?.frame) : anchor,
-        placement,
+        if (isImage && readable) {
+          void withDeadline(
+            this.#clock,
+            THUMBNAIL_TIMEOUT_MS,
+            this.#deps.thumbnail(file.path, THUMBNAIL_TIMEOUT_MS).catch(() => null),
+            null
+          ).then((png) => {
+            if (png && this.#card?.binding.cardId === cardId && this.#policyAllows())
+              this.#presenter.updateThumbnail("proactivity", cardId, png);
+          });
+        }
       };
-      this.#logEval(app.bundleId, "show", decision.via);
-      this.#showCard(card, labels, {
-        source: file.sources.at(-1),
-        ageMs,
-        ext: file.ext,
-        fileKind: isImage ? "image" : "file",
-        thumbnailPngBase64: thumbnail,
-      });
+      if (this.#imeComposing) {
+        if (seq === this.#decisionSeq && current()) this.#deferredImeShow = commit;
+        return;
+      }
+      commit();
     } finally {
       if (this.#activeEvalSeq === seq) {
         this.#activeEvalSeq = undefined;
+        this.#activeEvalStartText = undefined;
         const pendingOcr = this.#pendingOcrReeval;
         this.#pendingOcrReeval = undefined;
         if (
@@ -1540,6 +1766,28 @@ export class ProactivityService implements ProactivityProvider {
           pendingOcr.inputTextHash === inputTextHash(this.#lastText)
         ) {
           this.#maybeReevaluateForFreshEvidence();
+        } else if (!this.#card && !this.#cancelDebounce && this.#lastText !== text) {
+          if (this.#imeComposing) this.#imePending = "debounce";
+          else if (
+            this.#policyAllows() &&
+            this.#latestFocusEligible &&
+            laneFEntry(this.#lastText).kind === "evaluate"
+          ) {
+            const liveFocus = this.#lastFocus ?? focus;
+            const lastKeyAt = this.#lastChangeAtMs;
+            this.#cancelDebounce = this.#clock.setTimer(
+              stableTextDelayMs(liveFocus),
+              () => {
+                this.#cancelDebounce = undefined;
+                if (this.#imeComposing) return void (this.#imePending = "debounce");
+                void this.#evaluate(
+                  this.#lastFocus ?? liveFocus,
+                  lastKeyAt,
+                  this.#lastThreadAnchor
+                );
+              }
+            );
+          }
         }
       }
     }
@@ -1565,27 +1813,36 @@ export class ProactivityService implements ProactivityProvider {
         inputTextHash: inputTextHash(this.#lastText),
       };
     const { binding, mode, placement, anchorRect, preview } = card;
-    this.#host().show({
-      cardId: binding.cardId,
-      fileName: binding.fileName,
-      fileExtension: ext.toUpperCase(),
-      fileKind,
-      filePath: binding.path,
-      reason: labels.reason(card.via, source, ageMs),
-      sourceLabel: labels.source(source),
-      ageLabel: labels.age(ageMs),
-      thumbnailPngBase64,
-      actionMode: mode,
-      primaryActionLabel: mode === "attach" ? labels.attach : labels.copy,
-      anchorRect,
-      ...(placement ? { placement } : {}),
-      targetWindowNumber: binding.windowId,
-      appearance: this.#deps.appearance?.() ?? "system",
-      ...(preview ? { preview: true } : {}),
-      dismissLabel: labels.dismiss,
-      autoDismissMs: preview ? PREVIEW_AUTO_DISMISS_MS : CARD_AUTO_DISMISS_MS,
-    });
+    const shown = this.#presenter.showProactive(
+      {
+        cardId: binding.cardId,
+        fileName: binding.fileName,
+        fileExtension: ext.toUpperCase(),
+        fileKind,
+        filePath: binding.path,
+        reason: labels.reason(card.via, source, ageMs),
+        sourceLabel: labels.source(source),
+        ageLabel: labels.age(ageMs),
+        thumbnailPngBase64,
+        actionMode: mode,
+        primaryActionLabel: mode === "attach" ? labels.attach : labels.copy,
+        anchorRect,
+        ...(placement ? { placement } : {}),
+        targetWindowNumber: binding.windowId,
+        appearance: this.#deps.appearance?.() ?? "system",
+        ...(preview ? { preview: true } : {}),
+        dismissLabel: labels.dismiss,
+        autoDismissMs: preview ? PREVIEW_AUTO_DISMISS_MS : CARD_AUTO_DISMISS_MS,
+      },
+      undefined,
+      (event) => this.#onCardEvent(event)
+    );
+    if (!shown) {
+      this.#forgetCard(card, "explicit_surface");
+      return false;
+    }
     this.#awaitShown(card);
+    return true;
   }
 
   #monotonicNow() {
@@ -1599,61 +1856,34 @@ export class ProactivityService implements ProactivityProvider {
     });
   }
 
-  #onHostEvent(event: FileCardHostEvent) {
-    const card = this.#card;
-    if (event.type === "proposalAction") {
-      this.#proposalListener?.action(event);
-      return;
-    }
-    if (event.type === "proposalClosed") {
-      this.#proposalListener?.closed?.(event);
-      return;
-    }
-    if (event.type === "proposalsHeld") {
-      this.#proposalListener?.held?.(event);
-      return;
-    }
-    if (event.type === "ocrResult") {
-      const pending = this.#ocrPending.get(event.requestId);
-      if (!pending) return;
-      pending.cancel();
-      this.#ocrPending.delete(event.requestId);
-      if (
-        pending.authEpoch !== this.#governance.authEpoch ||
-        !this.#policyAllows() ||
-        !event.text
-      )
-        return;
-      const summary = formatScreenshotContext(
-        pending.label ? [pending.label] : [],
-        event.text
-      );
-      if (summary) {
-        this.#pool.setContext(pending.path, summary);
-        if (
-          this.#activeEvalSeq !== undefined &&
-          this.#lastText &&
-          !this.#card &&
-          laneFEntry(this.#lastText, false).kind === "evaluate"
-        ) {
-          this.#pendingOcrReeval = {
-            authEpoch: this.#governance.authEpoch,
-            contextEpoch: this.#tracker.epoch,
-            inputTextHash: inputTextHash(this.#lastText),
-          };
-        } else {
-          this.#maybeReevaluateForFreshEvidence();
-        }
-      }
-      return;
-    }
+  #onOcrEvent(event: FileCardOcrEvent) {
     if (event.type === "exited") {
       this.#clearPendingOcr();
-      if (this.#proposalsUp) {
-        this.#proposalsUp = false;
-        this.#trackWindow(undefined);
-        this.#proposalListener?.lost();
-      }
+      return;
+    }
+    const pending = this.#ocrPending.get(event.requestId);
+    if (!pending) return;
+    pending.cancel();
+    this.#ocrPending.delete(event.requestId);
+    if (
+      pending.authEpoch !== this.#governance.authEpoch ||
+      !this.#policyAllows() ||
+      !event.text
+    )
+      return;
+    const summary = formatScreenshotContext(
+      pending.label ? [pending.label] : [],
+      event.text
+    );
+    if (summary) {
+      this.#pool.setContext(pending.path, summary);
+      this.#maybeReevaluateForFreshEvidence();
+    }
+  }
+
+  #onCardEvent(event: FileCardSlotEvent) {
+    const card = this.#card;
+    if (event.type === "exited") {
       if (card) this.#forgetCard(card, "host_exited");
       return;
     }
@@ -1688,12 +1918,15 @@ export class ProactivityService implements ProactivityProvider {
             "f_t0_stable_to_unoccluded_receipt",
             now - card.settledAtMs
           );
+        this.#telemetry.funnel(card.via === "T1" ? "t1_shown" : "t0_shown");
         this.#telemetry.outcome("shown", { via: card.via });
+        this.#emitFunnelSummary(false);
         this.#publish();
         return;
       }
       case "skipped":
-        this.#deps.logDiag?.("host_skipped", { reason: event.reason });
+        if (!card.preview)
+          this.#deps.logDiag?.("host_skipped", { reason: event.reason });
         this.#forgetCard(card, "host_skipped");
         return;
       case "closed":
@@ -1711,9 +1944,16 @@ export class ProactivityService implements ProactivityProvider {
     }
   }
 
-  #host(): FileCardHostLike {
-    this.#cardHost ??= this.#deps.createCardHost((event) => this.#onHostEvent(event));
-    return this.#cardHost;
+  #prewarmCardHost() {
+    if (
+      this.#policyAllows() &&
+      !this.#lastFocusPrivacyVetoed &&
+      !(
+        this.#lastFocus &&
+        anchorVetoed(this.#lastFocus, this.#environment, this.#vetoSettings())
+      )
+    )
+      this.#presenter.prewarm();
   }
 
   #labels() {
@@ -1725,13 +1965,18 @@ export class ProactivityService implements ProactivityProvider {
     this.#card = undefined;
     card.cancelTimer?.();
     this.#arbiter.fileCardHidden();
-    if (!card.preview) this.#telemetry.outcome("withdrawn", { reason, via: card.via });
+    if (!card.preview) {
+      if (!card.shown && /^(host_skipped|no_receipt|host_exited)$/.test(reason))
+        this.#telemetry.funnel("host_skipped");
+      this.#telemetry.outcome("withdrawn", { reason, via: card.via });
+    }
   }
 
   // Repeat the synchronous guards after any asynchronous thumbnail work.
   #canCommitShow(seq: number, policyEpoch: number, dismissKey: DismissKey) {
     return (
       seq === this.#decisionSeq &&
+      !this.#imeComposing &&
       this.#isEligibleForSideEffect(policyEpoch) &&
       this.#card === undefined &&
       !this.#governance.isDismissed(dismissKey) &&
@@ -1743,20 +1988,50 @@ export class ProactivityService implements ProactivityProvider {
     const card = this.#card;
     if (!card) return;
     this.#cancelInFlightDecision();
+    const nonPrivacy =
+      !card.preview &&
+      DRAG_PRESERVING_HIDE_RE.test(reason) &&
+      !this.#lastFocusPrivacyVetoed &&
+      this.#policyAllows();
+    if (nonPrivacy && card.dragState === "leaving") return;
+    if (nonPrivacy && card.dragState === "dragging") {
+      card.dragState = "leaving";
+      this.#presenter.hide("proactivity", card.binding.cardId, {
+        immediate: false,
+        keepSlot: true,
+      });
+      return;
+    }
     this.#forgetCard(card, reason);
-    this.#cardHost?.hide(card.binding.cardId, { immediate });
+    this.#presenter.hide("proactivity", card.binding.cardId, { immediate });
   }
 
   async #onCardAction(
     card: VisibleCard,
-    action: "attach" | "copy" | "drag_started" | "dismiss"
+    action: Extract<FileCardHostEvent, { type: "action" }>["action"]
   ) {
     if (card.preview) {
-      this.#hideCard("preview_done", { immediate: false });
+      if (action !== "drag_started" && action !== "drag_cancelled")
+        this.#hideCard("preview_done", { immediate: false });
       return;
     }
+    const ds = card.dragState ?? "idle";
     switch (action) {
+      case "drag_started":
+        if (ds === "idle") card.dragState = "dragging";
+        return;
+      case "drag_cancelled":
+        card.dragState = "idle";
+        if (ds === "leaving") this.#forgetCard(card, "drag_cancelled");
+        return;
+      case "drag_completed":
+        if (ds !== "idle" && !this.#lastFocusPrivacyVetoed && this.#policyAllows()) {
+          card.dragState = "idle";
+          this.#accept(card);
+        }
+        return;
       case "dismiss": {
+        if (ds !== "idle") return;
         this.#cancelInFlightDecision();
         this.#governance.recordRejected(card.dismissKey, card.appName, {
           explicit: true,
@@ -1767,17 +2042,14 @@ export class ProactivityService implements ProactivityProvider {
         this.#publish();
         return;
       }
-      case "drag_started": {
-        this.#accept(card);
-        return;
-      }
       case "copy": {
+        if (ds !== "idle" || this.#imeComposing) return;
         const ok = await this.#copy(card.binding.path);
         if (ok && this.#card === card) this.#accept(card);
         return;
       }
       case "attach": {
-        if (this.#pasteInFlight) return;
+        if (ds !== "idle" || this.#imeComposing || this.#pasteInFlight) return;
         const adapter = verifiedPasteAdapter(this.#adapters, {
           bundleId: card.binding.appBundleId,
           role: card.binding.focusAtShow.element?.role ?? null,
@@ -1798,7 +2070,8 @@ export class ProactivityService implements ProactivityProvider {
           if (outcome.status === "downgraded") {
             const labels = this.#labels();
             card.mode = "copy_or_drag";
-            this.#cardHost?.updateMode(
+            this.#presenter.updateMode(
+              "proactivity",
               card.binding.cardId,
               labels.copy,
               labels.attachUnavailable
@@ -1885,11 +2158,6 @@ export class ProactivityService implements ProactivityProvider {
       accessibilityGranted: this.#accessibilityGranted,
       filesAndFoldersScope: "electron_main",
       screenRecordingRequested: false,
-      mutedApps: this.#governance.mutedApps().map((mute) => ({
-        bundleId: mute.bundleId,
-        appName: mute.appName,
-        mutedUntilMs: mute.mutedUntilMs,
-      })),
       allowlistedPasteApps: this.#adapters.map((adapter) => ({
         bundleId: adapter.bundleId,
         appName: adapter.appName,
@@ -1941,12 +2209,6 @@ export class ProactivityService implements ProactivityProvider {
     return this.#snapshot();
   }
 
-  async unmuteApp({ bundleId }: { bundleId: string }) {
-    const ok = this.#governance.unmute(bundleId);
-    this.#publish();
-    return { ok };
-  }
-
   async resetCooldowns() {
     this.#governance.resetCooldowns();
     this.#publish();
@@ -1986,7 +2248,7 @@ export class ProactivityService implements ProactivityProvider {
   }: {
     variant: "image" | "file";
     allowAutoPaste: boolean;
-    anchorRect?: FileCardShow["anchorRect"] | undefined;
+    anchorRect?: FileCardRect | undefined;
   }) {
     this.#hideCard("preview_replaced");
     const labels = this.#labels();
@@ -2023,14 +2285,14 @@ export class ProactivityService implements ProactivityProvider {
       anchorRect: anchor,
     };
     const image = variant === "image";
-    this.#showCard(card, labels, {
+    const shown = this.#showCard(card, labels, {
       source: image ? "screenshot" : "download_complete",
       ageMs: 0,
       ext,
       fileKind: variant,
       thumbnailPngBase64: image ? (this.#deps.sampleThumbnail?.() ?? null) : null,
     });
-    return { shown: true };
+    return { shown };
   }
 }
 
@@ -2045,10 +2307,6 @@ function withoutContent(focus: SensorFocus): SensorFocus {
         ? { ...focus.element, value: null }
         : null,
   };
-}
-
-function substance(text: string) {
-  return text.replace(/[\p{P}\p{Z}\s]/gu, "");
 }
 
 export function localCardStays(fileName: string, text: string) {
@@ -2079,7 +2337,7 @@ function cardFrame(focus: SensorFocus) {
   return focus.veto === "not_allowlisted" ? focus.window?.frame : focus.element?.frame;
 }
 
-function cardPlacementFor(focus: SensorFocus): FileCardPlacement | undefined {
+function cardPlacementFor(focus: SensorFocus): FileCardAnchoredPlacement | undefined {
   if (focus.veto === "not_allowlisted") return { kind: "inside", avoidRect: null };
   const bundleId = focus.app?.bundleId;
   const element = focus.element;
@@ -2099,9 +2357,9 @@ function cardPlacementFor(focus: SensorFocus): FileCardPlacement | undefined {
 }
 
 function withinWindow(
-  frame: FileCardShow["anchorRect"],
-  window: FileCardShow["anchorRect"] | null | undefined
-): FileCardShow["anchorRect"] {
+  frame: FileCardRect,
+  window: FileCardRect | null | undefined
+): FileCardRect {
   if (!window) return frame;
   const x = Math.max(frame.x, window.x);
   const y = Math.max(frame.y, window.y);
@@ -2110,10 +2368,7 @@ function withinWindow(
   return width > 0 && height > 0 ? { x, y, width, height } : frame;
 }
 
-function sameRect(
-  a: FileCardShow["anchorRect"] | null,
-  b: FileCardShow["anchorRect"] | null
-) {
+function sameRect(a: FileCardRect | null, b: FileCardRect | null) {
   if (!a || !b) return a === b;
   return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }

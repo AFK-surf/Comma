@@ -648,9 +648,9 @@ defmodule CommaWeb.ProactiveTrTest do
     home
   end
 
-  defp notified(ctx) do
+  defp notified_bucket(ctx) do
     {:ok, conversation} = Conversations.get_group_conversation_record(ctx.group, home!(ctx))
-    length(get_in(conversation, ["metadata", "proactive", ctx.user["id"], "notified_at"]) || [])
+    get_in(conversation, ["metadata", "proactive", ctx.user["id"], "notified_at"])
   end
 
   # --- Tests
@@ -971,7 +971,7 @@ defmodule CommaWeb.ProactiveTrTest do
     assert %{status: 403, body: %{"error" => "consent_revoked"}} = get(ctx, path)
   end
 
-  test "at night in the owner's timezone a proposal is neither shown nor charged; after 09:00 it is",
+  test "at night in the owner's timezone a proposal is not shown; after 09:00 it is delivered without writing budget spend",
        ctx do
     Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
     tokyo!(ctx)
@@ -987,23 +987,22 @@ defmodule CommaWeb.ProactiveTrTest do
 
       [value] = conversation |> MailInteraction.tr_entries() |> Map.values()
 
-      # The ordinary notifications spent (the Home conversation stamps them on its own clock).
-      {value, length(get_in(conversation, ["metadata", "proactive", owner, "notified_at"]) || [])}
+      {value, get_in(conversation, ["metadata", "proactive", owner, "notified_at"])}
     end
 
-    # @t0 is 22:40 in Tokyo: judged, observed, not shown and not charged.
+    # @t0 is 22:40 in Tokyo: judged, observed, not shown.
     assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours"}} = trigger(ctx)
-    assert {value, 0} = state.()
+    assert {value, nil} = state.()
     refute value["tr"]["delivered"]
 
-    # 09:05 in Tokyo: the same judgment reaches the owner and spends one notification.
+    # 09:05 in Tokyo: the same judgment reaches the owner without writing legacy spend arrays.
     advance(10 * 3_600_000 + 25 * 60_000)
     assert %{body: %{"ok" => true, "lane" => "T"}} = trigger(ctx)
-    assert {value, 1} = state.()
+    assert {value, nil} = state.()
     assert value["tr"]["delivered"] == value["message_id"]
   end
 
-  test "a ready draft waits out the night: no claim, no lease, no charge; after 09:00 it is claimed once",
+  test "a ready draft waits out the night: no claim, no lease; after 09:00 it is claimed once",
        ctx do
     row = draft_queued!(ctx)
     mail_key = MailInteraction.tr_key(row.root_key)
@@ -1014,7 +1013,7 @@ defmodule CommaWeb.ProactiveTrTest do
     assert %{body: %{"ok" => false, "skipped_reason" => "quiet_hours"}} = trigger(ctx)
     refute Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id
     refute entry(ctx, mail_key)["tr"]["delivered"]
-    assert notified(ctx) == 0
+    assert notified_bucket(ctx) == nil
 
     # 09:05 in Tokyo.
     advance(10 * 3_600_000 + 25 * 60_000)
@@ -1024,13 +1023,14 @@ defmodule CommaWeb.ProactiveTrTest do
 
     assert id == row.id
     assert Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id == "mac-a"
-    assert notified(ctx) == 1
+    assert entry(ctx, mail_key)["tr"]["delivered"] == entry(ctx, mail_key)["message_id"]
+    assert notified_bucket(ctx) == nil
   end
 
   # 21:59:59.900 in Tokyo the day after @t0 (22:40), within a draft's 24 hours.
   @before_quiet 23 * 3_600_000 + 20 * 60_000 - 100
 
-  test "a claim that starts before 22:00 and writes after it is neither shown nor charged", ctx do
+  test "a claim that starts before 22:00 and writes after it is not shown", ctx do
     row = draft_queued!(ctx)
     mail_key = MailInteraction.tr_key(row.root_key)
     tokyo!(ctx)
@@ -1043,13 +1043,13 @@ defmodule CommaWeb.ProactiveTrTest do
              trigger(ctx)
 
     refute entry(ctx, mail_key)["tr"]["delivered"]
-    assert notified(ctx) == 0
+    assert notified_bucket(ctx) == nil
 
     # The lease taken before 22:00 stays with this device (it may claim again; another waits a minute).
     assert Repo.get(EphemeralProactiveDraft, row.id).claimed_device_id == "mac-a"
   end
 
-  test "a T proposal admitted before 22:00 and written after it is neither shown nor charged",
+  test "a T proposal admitted before 22:00 and written after it is not shown",
        ctx do
     Fake.update(:decide, &%{&1 | r: 2_000, t: 9_000})
     tokyo!(ctx)
@@ -1063,7 +1063,7 @@ defmodule CommaWeb.ProactiveTrTest do
 
     assert [value] = conversation |> MailInteraction.tr_entries() |> Map.values()
     refute value["tr"]["delivered"]
-    assert notified(ctx) == 0
+    assert notified_bucket(ctx) == nil
   end
 
   test "Home's commands never reach a T/R proposal; a command a pre-split row left pending finishes only by its replay",

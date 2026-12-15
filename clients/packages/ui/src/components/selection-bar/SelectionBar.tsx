@@ -7,7 +7,7 @@ export const selectionBarButtonClasses =
   "inline-flex shrink-0 items-center justify-center gap-xs overflow-hidden rounded-full " +
   "border border-button-secondary-border bg-button-secondary-bg py-xs text-sm font-medium " +
   "text-button-secondary-fg shadow-xs transition-[background-color,scale] duration-[160ms] " +
-  "ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-secondary active:scale-[0.97] " +
+  "ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-secondary " +
   "focus:outline-none focus-visible:shadow-focus-gray-shadow-xs motion-reduce:transition-none";
 
 export interface SelectionBarProps {

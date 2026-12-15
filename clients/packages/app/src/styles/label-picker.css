@@ -102,12 +102,6 @@
   border-radius: inherit;
 }
 
-.comma-label-swatch:active {
-  transform: scale(var(--motion-scale-tactile-pressed));
-  transition-duration: var(--motion-duration-press-travel);
-  transition-timing-function: var(--motion-easing-press-travel);
-}
-
 .comma-label-swatch svg {
   width: var(--spacing-lg);
   height: var(--spacing-lg);
@@ -215,10 +209,6 @@
   content: "";
   position: absolute;
   inset: calc(-1 * var(--spacing-xs));
-}
-
-.comma-label-eyedropper:active {
-  transform: scale(var(--motion-scale-tactile-pressed));
 }
 
 .comma-label-eyedropper svg {

@@ -201,7 +201,8 @@ pub enum ScreenNow {
 }
 
 ///|
-/// A host that can show a computer's screen: `mount(slot, device, task, screen)` shows it in `slot` and says whether it did,
+/// A host that can show a computer's screen: `mount(slot, device, task, screen, apps)` shows it in `slot` (an `app` screen
+/// showing `apps`) and says whether it did,
 /// `now(device)` how it stands, `retry(device)` connects it again; `control(device)` whether the view drives it now,
 /// `choose(device, on)` Watch or Control, `refused(device)` why the computer did not let it drive ("" it did, or was
 /// not asked), `again(device)` whether it shows again after it showed (Reconnecting); `stats(device)` its figures
@@ -209,7 +210,7 @@ pub enum ScreenNow {
 /// picture's size, None while none shows; `copied(device)` how many copies made on the screen it put on this device's
 /// clipboard, and whether the last was text. None gives it yet: the panel says the screen cannot be shown here.
 pub struct ScreenPort {
-  mount : (view::View, String, String, String) -> Bool
+  mount : (view::View, String, String, String, Array[String]) -> Bool
   now : (String) -> ScreenNow
   retry : (String) -> Unit
   control : (String) -> Bool
@@ -219,6 +220,49 @@ pub struct ScreenPort {
   stats : (String) -> Option[ScreenStats]
   picture : (String) -> Option[(view::View, Int, Int)]
   copied : (String) -> (Int, Bool)
+  // What its station said of it: an agent's lease, a phone, whether it may be driven (`ScreenFacts`).
+  facts : (String) -> ScreenFacts
+  // How it debugs a device of the computer (screen_debug.pion); None where the host does not.
+  debug : Option[ScreenDebugPort]
+  // `look(slot, device, screen, apps)` shows `device`'s `screen` (`app` showing `apps`, none the frontmost; a device's
+  // id) in `slot` for computer_use_screen.pion's card: a view of its own beside the sidebar's (neither closes the
+  // other), watching until the card asks for Control; let go with the slot. None where the host shows no screen.
+  look : (view::View, String, String, Array[String]) -> Option[ScreenLook]
+}
+
+///|
+/// A card's screen: how it stands, its picture's width over its height (0 until its first config), whether it drives
+/// now, Watch or Control asked (`choose`), why the computer did not let it drive ("" it did, or was not asked), and
+/// whether it may be driven at all, and a device's name as its station listed it for the view (None: not listed, or
+/// not yet). It is driven only as its card asks, and only while the card fills the route.
+pub struct ScreenLook {
+  now : () -> ScreenNow
+  ratio : () -> Double
+  control : () -> Bool
+  // Watch or Control asked; whether it is what the view wants now (a station from before keeps what it opened with).
+  choose : (Bool) -> Bool
+  refused : () -> String
+  can : () -> Bool
+  listed : () -> Option[String]
+  // A device not listed, or another instance in its place: its view let go, looked at anew after a wait.
+  gone : () -> Bool
+}
+
+///|
+/// What a screen's station said of it: whether an agent's lease on it lasts (None: not said, a station from before),
+/// whether it is a person's phone (`ListedScreen.phone`), and whether this view may drive it (a device only as the
+/// instance its station listed).
+#derive(Eq)
+pub struct ScreenFacts {
+  pub agent : Option[Bool]
+  pub phone : Bool
+  pub can_control : Bool
+}
+
+///|
+/// Nothing said: no lease known, no phone, and it may be driven.
+pub fn screen_facts_none() -> ScreenFacts {
+  ScreenFacts::{ agent: None, phone: false, can_control: true }
 }
 
 let screen_port : signals::Ref[Option[ScreenPort]] = signals::ref_new(None)
@@ -307,17 +351,137 @@ pub fn screen_control_refusal(why : String) -> String {
 
 // (the panel: the toolbar over the stage, the host's picture on it, over that how it stands while there is none
 // (ScreenStreamStage.tsx: `.comma-remote-screen-failure` with Try again, `secondary-gray sm`, or Connecting…))
+// (each screen panel made, one more; those shown now: what a screenshot's notice is asked about in)
+let screen_panel_serial : signals::Ref[Int] = signals::ref_new(0)
+let screen_panels_shown : Array[Int] = []
+
 fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab) -> Unit {
   let m = f.model
+  screen_panel_serial.v = screen_panel_serial.v + 1
+  let panel = screen_panel_serial.v
   let _ = p.box(fn(col : view::View) -> Unit {
     let _ = col.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("remote_screen_tab")))))
     let head = col.box(fn(_h : view::View) -> Unit { () })
+    let mounted_ref = signals::ref_new(false)
+    let facts = fn() { match screen_port.v { Some(port) if mounted_ref.v => (port.facts)(s.device); _ => screen_facts_none() } }
+    // (a simulator or an emulator (`platformOf`) has its Watch and Control under its picture: room kept for them, so
+    // choosing does not move it)
+    let simulated = fn() { s.task == "" && screen_simulated(s.screen, facts().phone) }
     let stage = col.box(fn(st : view::View) -> Unit {
       let _ = st.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      .padding(view::Live::By(fn() { (0.0, 0.0, 0.0, if simulated() { screen_choice_room } else { 0.0 }) }))
     })
-    let mounted = match screen_port.v { Some(port) => (port.mount)(stage, s.device, s.task, s.screen); None => false }
+    let mounted = match screen_port.v { Some(port) => (port.mount)(stage, s.device, s.task, s.screen, s.apps); None => false }
+    mounted_ref.v = mounted
     let now = fn() { match screen_port.v { Some(port) if mounted => (port.now)(s.device); _ => ScreenNow::ScreenFailed("no_transport") } }
-    screen_toolbar(head, f, s, mounted, now)
+    let live = fn() { now() == ScreenNow::ScreenLive }
+    // (the frame held to ask about, from Ask Comma till it is put away: the stage and the bars under it take nothing
+    // meanwhile; its pixels let go with the panel)
+    let held = ScreenHolding::new()
+    screen_panels_shown.push(panel)
+    // (let go: its frame's pixels, its notice, a screenshot asked about in it)
+    let _ = col.owns(fn() {
+      match held.now.v { Some(h) => (h.release)(); None => () }
+      for i, x in screen_panels_shown {
+        if x == panel {
+          let _ = screen_panels_shown.remove(i)
+          break
+        }
+      }
+      m.unsay(screen_debug_toast_of(panel))
+      let a = m.ui.screen_asked.untracked()
+      if a.1 == panel && a.2.length() > 0 {
+        m.ui.screen_asked.set((a.0, a.1, Bytes::new(0)))
+      }
+    })
+    let put_away = fn() { held.put(None) }
+    let free = fn() { held.get() is None }
+    let _ = stage.presses(view::Live::By(free))
+    screen_toolbar(head, f, s, mounted, now, simulated, facts, held)
+    let shots = signals::signal(0)
+    // (a screenshot as it is taken, a while in the stage's corner: its count, its name and PNG)
+    let shot : signals::Signal[(Int, String, Bytes)] = signals::signal((0, "", Bytes::new(0)))
+    match screen_port.v {
+      Some(port) if mounted => {
+        let control = fn() { (port.control)(s.device) }
+        // (ScreenStreamPanel.tsx: a lease that starts puts a simulator on Watch, one that ends, or none, on Control; a
+        // station from before says nothing of leases, and both stay on the stage once the picture comes)
+        let agent_was : signals::Ref[Option[Bool]] = signals::ref_new(None)
+        col.reacts(fn() { facts().agent }, fn(a : Option[Bool]) {
+          let was = agent_was.v
+          agent_was.v = a
+          if a is None || a == was || !signals::untracked(simulated) {
+            return
+          }
+          // (taken back only where this view may drive it)
+          if a == Some(false) && !signals::untracked(fn() { facts().can_control }) {
+            return
+          }
+          (port.choose)(s.device, a == Some(false))
+        })
+        let chooses = fn() {
+          let a = facts().agent
+          simulated() && (a == Some(true) || (a == Some(false) && !control()) || (a is None && live()))
+        }
+        screen_stage_choice(stage, chooses, control, fn() { facts().can_control }, fn(on : Bool) { (port.choose)(s.device, on) })
+        screen_shutter(stage, shots)
+        // (only while it is driven, and only what its station lists: a station from before lists none, and neither
+        // does a phone or a computer's screen)
+        match port.debug {
+          Some(dp) =>
+          col.show(fn() { (port.control)(s.device) && (match (dp.caps)(s.device) { Some(c) => c.actions.length() > 0; None => false }) }, fn(slot : view::View) -> Unit {
+            let _ = slot.shrink(view::Live::Is(0.0)).presses(view::Live::By(free))
+            slot.switch_by(fn() { (dp.caps)(s.device) }, fn(b : view::View, caps : Option[ScreenDebugCaps]) -> Unit {
+              match caps {
+                Some(c) => screen_debug_bar(b, f, s, port, dp, c, live, fn() { comma_ui::cause(fn() { shots.set(shots.untracked() + 1) }) }, fn(name : String, png : Bytes) { comma_ui::cause(fn() { shot.set((shot.untracked().0 + 1, name, png)) }) }, panel)
+                None => ()
+              }
+            })
+          })
+          None => ()
+        }
+        let pad = fn() { if simulated() { screen_choice_room } else { 0.0 } }
+        let hold_png = fn(png : Bytes) {
+          match screen_hold_png(png) {
+            Some(h) => held.put(Some(h))
+            None => ()
+          }
+        }
+        // (the screenshot last taken in the stage's corner while nothing is held; pressed, held to ask about)
+        stage.switch_by(fn() { if free() { shot.get().0 } else { 0 } }, fn(slot : view::View, n : Int) -> Unit {
+          if n == 0 {
+            return
+          }
+          let (_, name, png) = shot.untracked()
+          let (sw, sh) = stage.laid_size()
+          screen_shot_thumb(slot, sw, sh, msg("remote_screen_ask_comma") + ": " + name, png, signals::untracked(pad), fn() { hold_png(png) }, fn() { comma_ui::cause(fn() { shot.set((0, "", Bytes::new(0))) }) })
+        })
+        // (a frame held, however: the corner's screenshot gone, not back as it is put away)
+        col.reacts(fn() { held.key.get() != "" }, fn(on : Bool) { if on { shot.set((0, "", Bytes::new(0))) } }, at_start=false)
+        // (Ask Comma on a screenshot's notice of this panel: held as the corner's is, its bytes let go of then; one of a
+        // panel shown no more, let go of)
+        col.reacts(fn() { m.ui.screen_asked.get() }, fn(a : (Int, Int, Bytes)) {
+          if a.2.length() == 0 || (a.1 != panel && screen_panels_shown.contains(a.1)) {
+            return
+          }
+          m.ui.screen_asked.set((a.0, a.1, Bytes::new(0)))
+          if a.1 == panel {
+            hold_png(a.2)
+          }
+        }, at_start=false)
+        // (the frame held, over the stage and the bars under it, under the toolbar)
+        col.switch_by(fn() { held.key.get() }, fn(ov : view::View, src : String) -> Unit {
+          match held.now.v {
+            Some(h) if src != "" => {
+              let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(comma_tokens::space_5xl), Some(0.0), Some(0.0)))
+              screen_mark_node(ov, f, h, (s.device, if s.screen == "app" { "display" } else { s.screen }, screen_title(s)), fn() { match stage.laid_size_told() { Some((_, sh)) => sh; None => 0.0 } }, pad, put_away)
+            }
+            _ => ()
+          }
+        })
+      }
+      _ => ()
+    }
     // (a copy made on the screen while it is driven, put on this device's clipboard by the host: said, as
     // ScreenStreamStage.tsx's `onCopied` toast)
     match screen_port.v {
@@ -360,13 +524,19 @@ fn screen_device_name(screen : String) -> String {
   if i >= 0 { screen.slice(i + 1, screen.length()).to_string() } else { screen }
 }
 
+///|
+/// A screen panel's name (ScreenStreamPanel.tsx `title`): the desktop, the app it shows, or the device's.
+pub fn screen_title(s : comma_app_state::ScreenTab) -> String {
+  if s.screen == "display" { msg("remote_screen_desktop") } else if s.screen == "app" { if s.apps.length() > 0 { s.apps.join(", ") } else { msg("remote_screen_app") } } else { screen_device_name(s.screen) }
+}
+
 // The bar's controls' height (`--comma-remote-screen-button: var(--comma-icon-button-size)`: spacing-3xl + spacing-xs).
 let screen_bar_button : Double = comma_tokens::space_3xl + comma_tokens::space_xs
 
 // (`.comma-remote-screen-toolbar`: spacing-5xl high, `gap-md px-lg` over a 0.5px border-primary foot; its name over how
 // it stands (`.comma-remote-screen-title`: `text-sm font-medium` on text-xs's line, its line `text-xs text-tertiary`),
 // Watch and Control, but for a Task's sandbox, then the tools (`screen_panel.pion`) at the far end)
-fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mounted : Bool, now : () -> ScreenNow) -> Unit {
+fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mounted : Bool, now : () -> ScreenNow, simulated : () -> Bool, facts : () -> ScreenFacts, held : ScreenHolding) -> Unit {
   let port = fn() -> Option[ScreenPort] { if mounted { screen_port.v } else { None } }
   let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
   let line = fn() -> String {
@@ -382,17 +552,22 @@ fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mou
   }
   let _ = h.box(fn(t : view::View) -> Unit {
     let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    let _ = words_node(t, fn() { if s.screen == "display" { msg("remote_screen_desktop") } else { screen_device_name(s.screen) } }, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = words_node(t, fn() { screen_title(s) }, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
     let _ = words_node(t, line, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
   })
   match port() {
     // (a computer's own display and a device of it (a phone, an emulator, a simulator) are driven here; a Task's
     // sandbox is watched)
-    Some(pt) if s.task == "" => screen_segments(h, fn() { (pt.control)(s.device) }, fn(on : Bool) { (pt.choose)(s.device, on) })
+    // (a simulator or an emulator has them on the stage instead: screen_debug.pion `screen_stage_choice`)
+    Some(pt) if s.task == "" =>
+    h.show(fn() { !simulated() }, fn(g : view::View) -> Unit {
+      let _ = g.shrink(view::Live::Is(0.0))
+      screen_segments(g, fn() { (pt.control)(s.device) }, fn() { facts().can_control }, fn(on : Bool) { (pt.choose)(s.device, on) })
+    })
     _ => ()
   }
   match port() {
-    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive })
+    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive }, held)
     None => ()
   }
   let _ = h.box(fn(rule : view::View) -> Unit {
@@ -403,13 +578,13 @@ fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mou
 // (ScreenStreamPanel.tsx `ScreenPanelControlSegments`, `.comma-remote-screen-segments`: Watch and Control `gap-xs`, each
 // a `tertiary-gray xs` button the bar's height, `px-sm rounded-sm text-xs`, the chosen one under a sliding
 // `rounded-sm bg-sidebar-bg-item`; no track of its own)
-fn screen_segments(h : view::View, control : () -> Bool, choose : (Bool) -> Unit) -> Unit {
+fn screen_segments(h : view::View, control : () -> Bool, can : () -> Bool, choose : (Bool) -> Unit) -> Unit {
   let _ = h.box(fn(g : view::View) -> Unit {
     let _ = g.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0)).says(view::Live::By(fn() { Some(view::said(view::Role::Group, label=msg("remote_screen_control"))) }))
     let seg = comma_ui::segmented_indicator_node(g, fn() { if control() { "control" } else { "watch" } }, fn() { comma_tokens::radius_sm }, fn() { comma_ui::colors().sidebar_bg_item })
     for one in [("watch", false), ("control", true)] {
       let (key, on) = one
-      let b = comma_ui::button_node(g, fn() { if on { msg("remote_screen_control") } else { msg("remote_screen_watch") } }, fn() { choose(on) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_sm, 0.0), height=screen_bar_button, words=comma_tokens::type_mini, corner=comma_tokens::radius_sm, hover_ground=fn() { comma_ui::colors().sidebar_bg_item })
+      let b = comma_ui::button_node(g, fn() { if on { msg("remote_screen_control") } else { msg("remote_screen_watch") } }, fn() { choose(on) }, disabled=fn() { on && !can() }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, compact=(comma_tokens::space_sm, 0.0), height=screen_bar_button, words=comma_tokens::type_mini, corner=comma_tokens::radius_sm, hover_ground=fn() { comma_ui::colors().sidebar_bg_item })
       seg.register(key, b)
     }
   })

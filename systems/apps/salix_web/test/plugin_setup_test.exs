@@ -456,9 +456,10 @@ defmodule Salix.Control.PluginSetupTest do
              })
   end
 
-  test "X does not select App-only credentials after an incomplete OAuth lookup", context do
+  test "OAuthBindings paginates past 64 bindings in select_provider_record and get_by_alias",
+       context do
     for index <- 1..65 do
-      id = "oauth-other-#{index}"
+      id = "oauth-other-#{String.pad_leading(Integer.to_string(index), 3, "0")}"
 
       assert {:ok, _} =
                Salix.Control.Store.put_new(
@@ -467,16 +468,44 @@ defmodule Salix.Control.PluginSetupTest do
                )
     end
 
-    assert {:error, :oauth_binding_lookup_incomplete} =
+    assert {:error, :not_found} =
              OAuthBindings.select_provider_record(context.group_id, "x", "x")
 
-    assert {:error, {:missing_oauth, _}} =
-             Salix.Bindings.MCPCredentials.resolve(%{
-               "mcp_id" => "mcp1_0000000000000000009",
-               "tenant_id" => context.tenant_id,
-               "group_id" => context.group_id,
-               "config_values" => %{"X_BEARER_TOKEN" => "app-only-fallback"}
-             })
+    assert {:error, :not_found} =
+             OAuthBindings.get_by_alias(context.group_id, "x", "x")
+
+    assert {:ok, _} =
+             Salix.Control.Store.put_new(
+               SalixStore.Keys.ctl_oauth_group_binding(context.group_id, "oauth-zz-x"),
+               %{"binding_id" => "oauth-zz-x", "provider" => "x", "alias" => "x"}
+             )
+
+    assert {:ok, %{"binding_id" => "oauth-zz-x"}} =
+             OAuthBindings.select_provider_record(context.group_id, "x", "x")
+
+    assert {:ok, %{"binding_id" => "oauth-zz-x"}} =
+             OAuthBindings.get_by_alias(context.group_id, "x", "x")
+  end
+
+  defmodule StalledOAuthPaginationS3 do
+    def list(_prefix, _opts), do: {:ok, %{objects: [], next: "stalled-cursor"}}
+  end
+
+  test "OAuthBindings returns :invalid_pagination on repeating continuation token", context do
+    prev = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    SystemsRuntime.put_env(:salix_store, :s3_backend, StalledOAuthPaginationS3)
+
+    on_exit(fn ->
+      if is_nil(prev),
+        do: SystemsRuntime.delete_env(:salix_store, :s3_backend),
+        else: SystemsRuntime.put_env(:salix_store, :s3_backend, prev)
+    end)
+
+    assert {:error, :invalid_pagination} =
+             OAuthBindings.select_provider_record(context.group_id, "x", "x")
+
+    assert {:error, :invalid_pagination} =
+             OAuthBindings.get_by_alias(context.group_id, "x", "x")
   end
 
   defp plugin_status(context, plugin_id) do

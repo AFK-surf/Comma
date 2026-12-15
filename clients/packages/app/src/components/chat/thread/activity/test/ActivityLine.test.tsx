@@ -3,6 +3,7 @@ import { initializeCommaI18n } from "@comma/i18n";
 import { render, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
+import { testEpoch } from "@comma/test-utils/test-clock";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react";
 import { ParticipantStatusSlot } from "../ActivityLine";
@@ -1049,6 +1050,176 @@ describe("ParticipantStatusSlot", () => {
       expect(alert).not.toHaveTextContent("the model request failed");
       view.unmount();
     }
+  });
+
+  it("shows Task Worker live tool execution with elapsed time, milestone fallback, and priority boundaries", () => {
+    // 1. Active Worker running web.search (EN + ZH)
+    const enSearch = render(
+      slotView(
+        {
+          participantStatuses: [
+            { ...worker, toolName: "web.search", toolTarget: "elixir otp 29" },
+          ],
+          liveMilestone: "Checking dependencies",
+        },
+        "en"
+      )
+    );
+    expect(currentSummary(enSearch.container)).toHaveTextContent(
+      "Searching for “elixir otp 29”"
+    );
+    expect(enSearch.getByTestId("participant-status-slot")).toHaveAttribute(
+      "title",
+      "Searching for “elixir otp 29”"
+    );
+    enSearch.unmount();
+
+    const zhSearch = render(
+      slotView(
+        {
+          participantStatuses: [
+            { ...worker, toolName: "web.read_pages", toolTarget: "docs.example.com" },
+          ],
+        },
+        "zh-CN"
+      )
+    );
+    expect(currentSummary(zhSearch.container)).toHaveTextContent(
+      "正在阅读 docs.example.com"
+    );
+    zhSearch.unmount();
+
+    // 2. Active Worker with env.exec toolGoal + waitStartedAt shows elapsed time after 5s
+    const execView = render(
+      slotView(
+        {
+          participantStatuses: [
+            {
+              ...worker,
+              toolName: "env.exec",
+              toolGoal: "Running integration tests",
+              waitTool: "env.exec",
+              waitStartedAt: testEpoch,
+            },
+          ],
+          liveMilestone: "Compiled backend",
+        },
+        "en"
+      )
+    );
+    expect(currentSummary(execView.container)).toHaveTextContent(
+      "Running integration tests"
+    );
+    act(() => {
+      vi.advanceTimersByTime(12_000);
+    });
+    expect(currentSummary(execView.container)).toHaveTextContent(
+      "Running integration tests · 12s"
+    );
+    expect(execView.getByTestId("participant-status-slot")).toHaveAttribute(
+      "title",
+      "Running integration tests · 12s"
+    );
+    execView.unmount();
+
+    // 3. No live tool -> shows liveMilestone
+    const milestoneView = render(
+      slotView(
+        {
+          participantStatuses: [worker],
+          liveMilestone: "Drafting migration plan",
+        },
+        "en"
+      )
+    );
+    expect(currentSummary(milestoneView.container)).toHaveTextContent(
+      "Drafting migration plan"
+    );
+    expect(milestoneView.getByTestId("participant-status-slot")).toHaveAttribute(
+      "title",
+      "Drafting migration plan"
+    );
+    milestoneView.unmount();
+
+    // 4. Error overrides both live tool and liveMilestone
+    const errorView = render(
+      slotView(
+        {
+          participantStatuses: [
+            {
+              ...worker,
+              state: "error",
+              issue: "model_connection_failed",
+              toolName: "web.search",
+              toolGoal: "Should not show",
+            },
+          ],
+          liveMilestone: "Should not show either",
+        },
+        "en"
+      )
+    );
+    expect(errorView.getByTestId("participant-status-slot")).toHaveAttribute(
+      "data-state",
+      "error"
+    );
+    expect(errorView.container).not.toHaveTextContent("Should not show");
+    errorView.unmount();
+
+    // 5. Only Router active -> never attaches Worker's liveMilestone to Router
+    const routerOnlyView = render(
+      slotView(
+        {
+          participantStatuses: [router],
+          liveMilestone: "Worker milestone",
+        },
+        "en"
+      )
+    );
+    expect(currentSummary(routerOnlyView.container)).not.toHaveTextContent(
+      "Worker milestone"
+    );
+    routerOnlyView.unmount();
+
+    // 6. workerStarting shows liveMilestone
+    const startingView = render(
+      slotView(
+        {
+          participantStatuses: [],
+          workerStarting: true,
+          liveMilestone: "Preparing workspace",
+        },
+        "en"
+      )
+    );
+    expect(currentSummary(startingView.container)).toHaveTextContent(
+      "Preparing workspace"
+    );
+    startingView.unmount();
+
+    // 7. Quiet internal tool does not leak internal tool name and falls back to liveMilestone
+    const quietToolView = render(
+      slotView(
+        {
+          participantStatuses: [
+            {
+              ...worker,
+              toolName: "im_api.internal.send_message",
+              waitTool: "im_api.internal.send_message",
+            },
+          ],
+          liveMilestone: "Reviewing thread context",
+        },
+        "en"
+      )
+    );
+    expect(currentSummary(quietToolView.container)).toHaveTextContent(
+      "Reviewing thread context"
+    );
+    expect(quietToolView.container).not.toHaveTextContent(
+      "im_api.internal.send_message"
+    );
+    quietToolView.unmount();
   });
 });
 

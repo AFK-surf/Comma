@@ -138,11 +138,32 @@ defmodule Comma.PersonalIMTest do
     assert PersonalIM.trusted_target?(reloaded, "lark", "open_id", "ou_peer")
     refute PersonalIM.trusted_target?(reloaded, "lark", "chat_id", "oc_1")
 
-    # Invalid provider / target_type / > 50 targets rejected.
+    # Slack is now a supported provider; unknown providers / > 50 targets rejected.
+    assert {:ok, slack_updated} =
+             PersonalIM.update_settings(user, session, ws.salix_group_id, %{
+               "trusted_targets" => [
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0TEST123",
+                   "label" => "#engineering"
+                 }
+               ]
+             })
+
+    assert length(slack_updated["trusted_targets"]) == 1
+
+    assert PersonalIM.trusted_target?(
+             Repo.get!(Workspace, ws.id),
+             "slack",
+             "chat_id",
+             "C0TEST123"
+           )
+
     assert {:error, {:bad_request, _}} =
              PersonalIM.update_settings(user, session, ws.salix_group_id, %{
                "trusted_targets" => [
-                 %{"provider" => "slack", "target_type" => "chat_id", "target_id" => "C1"}
+                 %{"provider" => "discord", "target_type" => "chat_id", "target_id" => "C1"}
                ]
              })
 

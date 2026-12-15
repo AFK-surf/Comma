@@ -413,9 +413,9 @@ pub fn key_step(state : KeyState, press : KeyPress, now_ms : Double, platform : 
       match e.1 {
         Binding::Chord(k) =>
           // (⌘/Ctrl+N stays the browser's: new-task has no default there; while typing, only whitelisted primary-modifier
-          // chords are allowed: GoSearch, NewTask, ToggleCommaChat)
+          // chords are allowed. Like the macOS Settings shortcut, ⌘, / Ctrl+, never edits text.)
           if k == press && !(browser && e.0 == Shortcut::NewTask && e.1 == default_binding(e.0, platform)) {
-            if !typing || (primary_held && (e.0 == Shortcut::GoSearch || e.0 == Shortcut::NewTask || e.0 == Shortcut::ToggleCommaChat)) {
+            if !typing || (primary_held && (e.0 == Shortcut::GoSettings || e.0 == Shortcut::GoSearch || e.0 == Shortcut::NewTask || e.0 == Shortcut::ToggleCommaChat)) {
               return (Some(e.0), keys_idle)
             }
           }

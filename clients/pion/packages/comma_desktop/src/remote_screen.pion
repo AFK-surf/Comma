@@ -39,12 +39,19 @@ import "view"
 /// the station's bytes come to `bytes` as they come, then once `ended(code, why)` (code "" it finished, else why it
 /// failed: `unreachable`, `forbidden`, …), both on the render thread. `write(id, bytes)` sends frames on it,
 /// `close(id)` ends it, then nothing more is said of it. `listed(id)` is the screen as the station listed it for the
-/// view (its `clipboard` types), null where it is not known.
+/// view (its `clipboard` types), null where it is not known. `debug(device, screen, action, query, bytes, ended,
+/// moved)` opens one debug action of a device's (`/screens/<id>/debug/<action>`, remote_screen_debug.pion) as `open`
+/// does a view, `moved(written)` told once its stream went to the mesh and as the mesh writes what was given it: its
+/// body written by `write`, then `finish(id)` ends its writing side; `ack_read(id, n)` takes up `n` bytes of a paced
+/// answer (`record-stop`'s), which is read only so far ahead.
 pub struct ScreenWay {
   open : (String, String, String, String, (Bytes) -> Unit, (String, String) -> Unit) -> Int
   write : (Int, Bytes) -> Unit
   close : (Int) -> Unit
   listed : (Int) -> json::Json
+  debug : (String, String, String, Array[(String, String)], (Bytes) -> Unit, (String, String) -> Unit, (Int64) -> Unit) -> Int
+  finish : (Int) -> Unit
+  ack_read : (Int, Int) -> Unit
 }
 
 // The station's clipboard frame (`clipboard`, kind 4): a copy made on the screen, to a view that drives it.
@@ -59,6 +66,9 @@ let decoder_failures : Int = 3
 let frames_let_go : Int = 60
 // Seconds of frames handed to the decoder with none done before that counts as the decoder failing.
 let stalled_after_s : Int = 5
+// A card's device not listed, or another instance in its place: looked at anew after these (ms), the last again and
+// again.
+let look_again_ms : Array[Double] = [1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
 
 ///|
 /// One open screen in its panel.
@@ -119,6 +129,21 @@ pub struct ScreenView {
   mut played : Bool
   mut failures : Int
   mut let_go : Int
+  // The device's instance it first showed (its station's listing), asked for whenever it opens again: another in its
+  // place is refused (`409`), not shown as this one.
+  mut bound_instance : String
+  // Whether an agent's lease on the device lasts, as its station last said (None: not said).
+  agent : signals::Signal[Option[Bool]]
+  // What the person (or a lease) wants of the open view, Watch or Control, and the one `control` frame sent for it and
+  // not yet said back by its station: never a second while one is (the one wanted then is sent once it is said back).
+  mut want_control : Bool
+  mut control_in_flight : Option[Bool]
+  // The debug actions under way, by their stream: what gives each up (remote_screen_debug.pion).
+  debugs : Map[Int, () -> Unit]
+  // The apps an `app` view shows (a card's: `look`; none the frontmost).
+  mut apps : Array[String]
+  // A device's view that last ended as not listed (`unsupported`) or with another instance in its place (`409`).
+  mut gone : Bool
 }
 
 ///|
@@ -142,7 +167,8 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
     shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
     closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], pending: 0, stalled: 0, codec: "",
-    played: false, failures: 0, let_go: 0,
+    played: false, failures: 0, let_go: 0, bound_instance: "", agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [],
+    gone: false,
   }
 }
 
@@ -315,9 +341,10 @@ fn cursor_of(shape : String) -> view::Cursor {
   }
 }
 
-/// Whether this view may drive what it shows: a computer's own display or a device of it, not a Task's sandbox.
+/// Whether this view may drive what it shows: a computer's own display, an app of it or a device of it, not a Task's
+/// sandbox.
 fn ScreenView::drives_here(self : ScreenView) -> Bool {
-  self.task == "" && (self.screen == "display" || self.touch)
+  self.task == "" && (self.screen == "display" || self.screen == "app" || self.touch)
 }
 
 /// Sends one input event while it drives an open view; nothing while it watches.
@@ -487,8 +514,12 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
   self.stream = Some(ui::Stream::new(shown=fn(ts : Double) { if gen == self.gen { self.frame_done(ts) } }, broken=fn() { if gen == self.gen { self.broke() } }))
   self.stream_no.set(gen)
   self.switches = None
-  self.opened = self.control.untracked()
+  self.control_in_flight = None
+  // (it opens as it is wanted, and drives only once its station says so)
+  self.opened = self.want_control
+  self.drop_control()
   self.ended_said = None
+  self.gone = false
   self.says = false
   self.silent = false
   self.quiet = 0
@@ -506,7 +537,7 @@ pub fn ScreenView::open(self : ScreenView) -> Unit {
   self.rate = None
   self.figures.set(comma_app::screen_stats_none())
   self.reader = comma_mesh::ScreenFrameReader::new()
-  self.call = (self.way.open)(self.device, self.task, self.screen, comma_mesh::screen_ask(self.codecs, self.opened), fn(b : Bytes) {
+  self.call = (self.way.open)(self.device, self.task, self.screen, comma_mesh::screen_ask(self.codecs, self.opened, instance=self.bound_instance, apps=self.apps), fn(b : Bytes) {
     if gen == self.gen {
       self.bytes(b)
     }
@@ -595,24 +626,57 @@ fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
   if st.alive {
     self.says = true
   }
-  if self.switches is None && st.control is Some(_) {
-    self.switches = Some(st.switches)
-    // (switched while it opened: said now that the view runs, or, where the station keeps what it opened with, back)
-    if self.control.untracked() != self.opened {
-      if st.switches {
-        self.write(comma_mesh::screen_control(self.control.untracked()))
-      } else {
-        self.control.set(self.opened)
-      }
-    }
+  // (a device's instance, as its station listed it for this view, bound by its first word: a view opened again before
+  // a picture showed asks for that one, never another in its place)
+  if self.touch && self.bound_instance == "" && self.call >= 0 {
+    self.bound_instance = match (self.way.listed)(self.call).get("instance") { Some(json::Json::Str(i)) => i; _ => "" }
   }
+  // (what the station says this view does is what it does: it drives only once said to, a refusal or a view it does
+  // not let drive, opened again or not, watches; while a `control` frame is not said back, what it says before is old
+  // and let be; what was wanted meanwhile goes once it is)
   if st.refused != "" {
+    self.control_in_flight = None
+    self.want_control = false
+    self.drop_control()
     self.refused.set(st.refused)
-    self.let_go(false)
-    self.control.set(false)
+  } else {
+    match st.control {
+      Some(b) if self.switches is None => {
+        self.switches = Some(st.switches)
+        // (switched while it opened: said now that the view runs; else as the station answered the view's ask)
+        if self.want_control != self.opened && st.switches {
+          self.send_control(self.want_control)
+          if !b {
+            self.drop_control()
+          }
+        } else {
+          self.said_control(b)
+        }
+      }
+      Some(b) =>
+      match self.control_in_flight {
+        Some(sent) if sent == b => {
+          self.control_in_flight = None
+          if b && self.want_control {
+            self.control.set(true)
+          } else {
+            self.drop_control()
+          }
+          if self.want_control != b {
+            self.send_control(self.want_control)
+          }
+        }
+        Some(_) => ()
+        None => self.said_control(b)
+      }
+      None => ()
+    }
   }
   if st.cursor is Some(_) {
     self.cursor.set(st.cursor)
+  }
+  if st.agent is Some(_) && st.agent != self.agent.untracked() {
+    self.agent.set(st.agent)
   }
   if st.ended != "" && st.ended != "finished" {
     self.ended_said = Some((if st.ended_code != "" { st.ended_code } else { "screen_ended" }, st.ended))
@@ -642,6 +706,9 @@ fn ScreenView::frame_done(self : ScreenView, ts : Double) -> Unit {
   self.failures = 0
   self.let_go = 0
   if !self.live {
+    if self.touch && self.bound_instance == "" {
+      self.bound_instance = match (self.way.listed)(self.call).get("instance") { Some(json::Json::Str(i)) => i; _ => "" }
+    }
     self.live = true
     self.shown = true
     self.tries = 0
@@ -704,7 +771,9 @@ fn ScreenView::ended(self : ScreenView, code : String, why : String) -> Unit {
   let (code, why) = match self.ended_said { Some(said) if code == "" => said; _ => (code, why) }
   match self.input { Some(f) => f.drop(); None => () }
   self.held.clear()
-  if self.shown && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) && self.again_later() {
+  // (a device not listed, or another instance in its place: not opened again as the one bound, which is refused (`409`))
+  self.gone = self.touch && (code == "unsupported" || code == "http_409")
+  if self.shown && !self.gone && comma_app::screen_failure_retries(code) && comma_app::screen_failure_retries(why) && self.again_later() {
     return
   }
   // (the words where they say more than the code does: an app that went is said by its words alone)
@@ -729,8 +798,13 @@ fn ScreenView::again_later(self : ScreenView) -> Bool {
   true
 }
 
+// (failed: nothing waits to open it, and it watches; Try again opens it so)
 fn ScreenView::fail(self : ScreenView, why : String) -> Unit {
+  (self.cancel_wait)()
   self.live = false
+  self.want_control = false
+  self.control_in_flight = None
+  self.drop_control()
   self.now.set(comma_app::ScreenNow::ScreenFailed(why))
 }
 
@@ -789,19 +863,53 @@ pub fn ScreenView::retry(self : ScreenView) -> Unit {
 /// as it is asked now; one whose station keeps what it opened with stays as it is. Before it watches, what waits for
 /// the next frame is dropped and what is held down let go of.
 pub fn ScreenView::choose(self : ScreenView, on : Bool) -> Unit {
-  if self.control.untracked() == on || self.switches == Some(false) || (on && !self.drives_here()) {
+  if self.want_control == on || !self.may_switch() || (on && !self.may_drive()) {
     return
   }
+  self.want_control = on
   if on {
+    // (it drives only once its station says it does)
     self.refused.set("")
   } else {
-    match self.input { Some(f) => f.drop(); None => () }
-    self.let_go(false)
+    self.drop_control()
   }
-  self.control.set(on)
-  if self.switches == Some(true) {
-    self.write(comma_mesh::screen_control(on))
+  if self.switches == Some(true) && self.control_in_flight is None {
+    self.send_control(on)
   }
+}
+
+// (its station switches it, or has not said yet: a station from before keeps what the view opened with)
+fn ScreenView::may_switch(self : ScreenView) -> Bool {
+  self.switches != Some(false)
+}
+
+// (Control may be asked of it: one not failed that switches and may drive what it shows, a device only as the
+// instance its station listed, bound once it first said how it stands)
+fn ScreenView::may_drive(self : ScreenView) -> Bool {
+  !(self.now.untracked() is comma_app::ScreenNow::ScreenFailed(_)) && self.may_switch() && self.drives_here() && (!self.touch || self.bound_instance != "")
+}
+
+// (watching now, the wish as it was: what is held let go of first, nothing more sent)
+fn ScreenView::drop_control(self : ScreenView) -> Unit {
+  match self.input { Some(f) => f.drop(); None => () }
+  self.let_go(false)
+  self.control.set(false)
+}
+
+// (as its station says, with nothing asked of it in flight: what it does, and what is wanted)
+fn ScreenView::said_control(self : ScreenView, b : Bool) -> Unit {
+  self.want_control = b
+  if b {
+    self.control.set(true)
+  } else {
+    self.drop_control()
+  }
+}
+
+// (the one `control` frame in flight)
+fn ScreenView::send_control(self : ScreenView, on : Bool) -> Unit {
+  self.control_in_flight = Some(on)
+  self.write(comma_mesh::screen_control(on))
 }
 
 ///|
@@ -812,6 +920,14 @@ pub fn ScreenView::close(self : ScreenView) -> Unit {
   }
   self.let_go(false)
   self.closed = true
+  let under_way : Array[() -> Unit] = []
+  for k in self.debugs.keys() {
+    match self.debugs.get(k) { Some(d) => under_way.push(d); None => () }
+  }
+  for d in under_way {
+    d()
+  }
+  self.debugs.clear()
   (self.cancel_wait)()
   (self.cancel_tick)()
   self.drop_call()
@@ -823,13 +939,14 @@ pub fn ScreenView::close(self : ScreenView) -> Unit {
 
 ///|
 /// The sidebar's screens shown over `way`, by device: the one mounted last.
-pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs) -> comma_app::ScreenPort {
+pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = screen_codecs, save~ : (String, Bytes, (Result[String, String]) -> Unit) -> Unit = fn(name : String, b : Bytes, told : (Result[String, String]) -> Unit) { keep_download(name, b, told) }, pick~ : (Array[String], (Option[(String, Int64, String)]) -> Unit) -> Unit = screen_app_pick, files~ : Option[ScreenFiles] = None) -> comma_app::ScreenPort {
   let views : Map[String, ScreenView] = Map::new()
   let of = fn(device : String) -> Option[ScreenView] { views.get(device) }
   comma_app::ScreenPort::{
-    mount: fn(slot : view::View, device : String, task : String, screen : String) -> Bool {
+    mount: fn(slot : view::View, device : String, task : String, screen : String, apps : Array[String]) -> Bool {
       match views.get(device) { Some(old) => old.close(); None => () }
       let v = ScreenView::new(way, device, task, screen, codecs())
+      v.apps = apps
       views.set(device, v)
       let _ = slot.owns(fn() {
         match views.get(device) {
@@ -859,6 +976,60 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
       }
     },
     copied: fn(device : String) { match of(device) { Some(v) => v.copies.get(); None => (0, false) } },
+    facts: fn(device : String) {
+      match of(device) {
+        Some(v) => {
+          let _ = v.now.get()
+          let listed = if v.call >= 0 { (v.way.listed)(v.call) } else { json::Json::Null }
+          let phone = match listed.get("phone") { Some(json::Json::Bool(b)) => b; _ => false }
+          comma_app::ScreenFacts::{ agent: v.agent.get(), phone, can_control: v.drives_here() && (!v.touch || v.bound_instance != "") }
+        }
+        None => comma_app::screen_facts_none()
+      }
+    },
+    debug: match files { Some(fl) => Some(screen_debug_port(of, fl, save, pick)); None => None },
+    // (a card's: a view of its own, never one of the sidebar's by device, so neither closes the other; it takes the
+    // person's input only once the card asks for Control. A device not listed, or another instance in its place, lets
+    // its view go and is looked at anew, watching and bound to none, after 1, 2, 4, 8, then 15 s; a refusal stands)
+    look: fn(slot : view::View, device : String, screen : String, apps : Array[String]) {
+      let cur : signals::Ref[Option[ScreenView]] = signals::ref_new(None)
+      let round = signals::signal(0)
+      let tries = signals::ref_new(0)
+      slot.switch_by(fn() { round.get() }, fn(s : view::View, _n : Int) {
+        let _ = s.fill()
+        let v = ScreenView::new(way, device, "", screen, codecs())
+        v.apps = apps
+        cur.v = Some(v)
+        v.mount(s)
+        s.reacts(fn() { v.now.get() }, fn(n : comma_app::ScreenNow) {
+          match n {
+            comma_app::ScreenNow::ScreenFailed(_) if v.gone => {
+              let wait = look_again_ms[if tries.v < look_again_ms.length() { tries.v } else { look_again_ms.length() - 1 }]
+              tries.v = tries.v + 1
+              let _ = ui::after(s, wait, fn() { round.set(round.untracked() + 1) })
+            }
+            comma_app::ScreenNow::ScreenLive => tries.v = 0
+            _ => ()
+          }
+        })
+      })
+      let at = fn() { let _ = round.get(); match cur.v { Some(v) => v; None => abort("a look's view") } }
+      Some(comma_app::ScreenLook::{
+        now: fn() { at().now.get() },
+        ratio: fn() { let f = at().figures.get(); if f.width > 0 && f.height > 0 { f.width.to_double() / f.height.to_double() } else { 0.0 } },
+        control: fn() { at().control.get() },
+        choose: fn(on : Bool) { let v = at(); v.choose(on); v.want_control == on },
+        refused: fn() { at().refused.get() },
+        can: fn() { let v = at(); let _ = v.now.get(); v.may_drive() },
+        listed: fn() {
+          let v = at()
+          let _ = v.now.get()
+          let l = if v.call >= 0 { (v.way.listed)(v.call) } else { json::Json::Null }
+          match l { json::Json::Object(_) => Some(match l.get("title") { Some(json::Json::Str(t)) => t; _ => "" }); _ => None }
+        },
+        gone: fn() { let v = at(); match v.now.get() { comma_app::ScreenNow::ScreenFailed(_) => v.gone; _ => false } },
+      })
+    },
   }
 }
 
@@ -868,6 +1039,9 @@ struct CoreView {
   key : String
   bytes : (Bytes) -> Unit
   ended : (String, String) -> Unit
+  // A debug action's: told its stream went and what the mesh wrote of it, each time that moved (-1 not yet told).
+  moved : (Int64) -> Unit
+  mut told : Int64
 }
 
 ///|
@@ -912,6 +1086,16 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
       if key_of(v.id) == "" {
         continue
       }
+      match core.station_duplex(v.key) {
+        Some(d) if d.sent && d.written != v.told => {
+          v.told = d.written
+          (v.moved)(d.written)
+        }
+        _ => ()
+      }
+      if key_of(v.id) == "" {
+        continue
+      }
       let end = match core.station_duplex(v.key) {
         Some(d) if d.phase == comma_core::DuplexPhase::Ended => Some(("", ""))
         Some(d) if d.phase == comma_core::DuplexPhase::Failed => Some((d.error, d.message))
@@ -928,14 +1112,18 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
       }
     }
   }
+  let add = fn(kind : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) -> CoreView {
+    next.v = next.v + 1
+    let v = CoreView::{ id: next.v, key: kind + next.v.to_string(), bytes, ended, moved, told: -1L }
+    views.push(v)
+    if hook.v < 0 {
+      hook.v = each_frame(pump)
+    }
+    v
+  }
   ScreenWay::{
     open: fn(device : String, task : String, screen : String, ask : String, bytes : (Bytes) -> Unit, ended : (String, String) -> Unit) {
-      next.v = next.v + 1
-      let v = CoreView::{ id: next.v, key: "screen-view-" + next.v.to_string(), bytes, ended }
-      views.push(v)
-      if hook.v < 0 {
-        hook.v = each_frame(pump)
-      }
+      let v = add("screen-view-", bytes, ended, fn(_n : Int64) { () })
       dispatch(comma_core::CoreCmd::OpenScreenView(v.key, "", device, screen, [(comma_mesh::SCREEN_HEADER, ask)].to_imm()))
       if task != "" {
         dispatch(comma_core::CoreCmd::KeepSandboxScreen(v.key, task))
@@ -961,6 +1149,23 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
         None => json::Json::Null
       }
     },
+    debug: fn(device : String, screen : String, action : String, query : Array[(String, String)], bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) {
+      let v = add("screen-debug-", bytes, ended, moved)
+      dispatch(comma_core::CoreCmd::OpenScreenDebug(v.key, "", device, screen, action, query.to_imm()))
+      v.id
+    },
+    finish: fn(id : Int) {
+      let key = key_of(id)
+      if key != "" {
+        dispatch(comma_core::CoreCmd::DuplexCloseWrite(key))
+      }
+    },
+    ack_read: fn(id : Int, n : Int) {
+      let key = key_of(id)
+      if key != "" {
+        dispatch(comma_core::CoreCmd::DuplexAckRead(key, n))
+      }
+    },
   }
 }
 
@@ -976,6 +1181,6 @@ fn drop_view(views : Array[CoreView], id : Int) -> Unit {
 
 ///|
 /// The sidebar's screens on `way`; None where the app has no way to a station's screen (the panel says so).
-pub fn install_remote_screen(way : Option[ScreenWay]) -> Unit {
-  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w)); None => None })
+pub fn install_remote_screen(way : Option[ScreenWay], files~ : Option[ScreenFiles] = None) -> Unit {
+  comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w, files~)); None => None })
 }

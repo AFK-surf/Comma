@@ -14,6 +14,8 @@ public struct VoiceCallState: Sendable, Equatable {
     public var phase: VoiceCallPhase = .idle
     public var maxDurationSeconds: Int?
     public var startedByServer = false
+    /// Only the server can confirm that this call accepts typed commands.
+    public var routerCall: Bool?
     public var receivedAudio = false
     public var result: VoiceCallResult?
     public init() {}

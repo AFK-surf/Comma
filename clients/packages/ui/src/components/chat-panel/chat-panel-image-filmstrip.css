@@ -119,19 +119,6 @@
     }
   }
 
-  .chat-panel-image-filmstrip-navigation[data-pointer-pressed="true"]:not(
-      [aria-disabled="true"]
-    ) {
-    scale: var(--motion-scale-action-pressed);
-    transition:
-      color var(--motion-duration-state-change) var(--motion-easing-smooth-out),
-      background-color var(--motion-duration-state-change)
-        var(--motion-easing-smooth-out),
-      opacity var(--motion-duration-state-change)
-        var(--motion-easing-surface-smooth-out),
-      scale var(--motion-duration-feedback-in) var(--motion-easing-smooth-out);
-  }
-
   .chat-panel-image-filmstrip-navigation:focus-visible {
     box-shadow: var(--shadow-focus-gray-shadow-xs);
   }

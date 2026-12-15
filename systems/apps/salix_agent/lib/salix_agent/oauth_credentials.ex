@@ -395,7 +395,7 @@ defmodule SalixAgent.OAuthCredentials do
          {:ok, conn_id} <- connection_id(binding),
          {:ok, conn} <- load_connection(conn_id),
          :ok <- check_status(conn) do
-      with {:ok, proxy_required?} <- member_egress_proxy_required?(ref, conn, opts) do
+      with {:ok, proxy_required?} <- member_egress_proxy_required?(ref, binding, conn, opts) do
         if proxy_required? do
           resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts)
         else
@@ -416,6 +416,7 @@ defmodule SalixAgent.OAuthCredentials do
 
   defp member_egress_proxy_required?(
          %{provider: provider, alias: alias_name, value: value},
+         _binding,
          conn,
          opts
        )
@@ -437,7 +438,21 @@ defmodule SalixAgent.OAuthCredentials do
     end
   end
 
-  defp member_egress_proxy_required?(_ref, _conn, _opts), do: {:ok, false}
+  defp member_egress_proxy_required?(
+         %{provider: "slack", value: value},
+         _binding,
+         conn,
+         opts
+       ) do
+    if opts[:for_command] == true and value != "client_id" and
+         EgressPolicy.has_member_im_send_scope?("slack", conn) do
+      {:ok, true}
+    else
+      {:ok, false}
+    end
+  end
+
+  defp member_egress_proxy_required?(_ref, _binding, _conn, _opts), do: {:ok, false}
 
   defp resolve_member_egress_proxy(ref, tenant, conn_id, conn, opts) do
     owner = opts[:acting_for]
@@ -457,7 +472,12 @@ defmodule SalixAgent.OAuthCredentials do
              owner: owner
            }) do
       base_env_var = "#{String.upcase(ref.provider)}_API_BASE_URL"
-      proxy_url = "#{base_url}/v1/oauth/egress-proxy/#{ref.provider}"
+
+      proxy_url =
+        if ref.provider == "slack",
+          do: "#{base_url}/v1/oauth/egress-proxy/slack/api",
+          else: "#{base_url}/v1/oauth/egress-proxy/#{ref.provider}"
+
       {:ok, proxy_token, true, [{base_env_var, proxy_url, false}]}
     else
       {:error, reason} when is_binary(reason) -> {:error, reason}
@@ -468,16 +488,20 @@ defmodule SalixAgent.OAuthCredentials do
   defp require_egress_owner(_provider, owner) when is_binary(owner) and owner != "", do: :ok
 
   defp require_egress_owner(provider, _owner) do
+    cred_label = if provider == "slack", do: "slack", else: "#{provider}-member"
+
     {:error,
-     "#{provider}-member credential with IM send scopes requires an acting owner for oauth egress proxy"}
+     "#{cred_label} credential with IM send scopes requires an acting owner for oauth egress proxy"}
   end
 
   defp require_egress_base_url(_provider, base) when is_binary(base) and base != "",
     do: {:ok, base}
 
   defp require_egress_base_url(provider, _base) do
+    cred_label = if provider == "slack", do: "slack", else: "#{provider}-member"
+
     {:error,
-     "#{provider}-member credential with IM send scopes requires oauth egress proxy (public_base_url is not configured); use im.call_api for reads or personal_im.send_message for owner-confirmed sends"}
+     "#{cred_label} credential with IM send scopes requires oauth egress proxy (public_base_url is not configured); use im.call_api for reads or personal_im.send_message for owner-confirmed sends"}
   end
 
   defp normalize_public_base_url(url) when is_binary(url) do

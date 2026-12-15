@@ -14,6 +14,7 @@ final class CardPanel: NSPanel {
             defer: false
         )
         isOpaque = false
+        sharingType = .none
         backgroundColor = .clear
         // No container, no shadow: only the content and the blur behind it.
         hasShadow = false
@@ -32,6 +33,13 @@ final class CardPanel: NSPanel {
         setAccessibilitySubrole(.floatingWindow)
         // The field samples the windows behind this one (FieldLayers).
         BackdropPrivate.hostLayersInWindowServer(self)
+    }
+
+    func configureWindowStyle(floating: Bool) {
+        level = floating ? .floating : .normal
+        collectionBehavior = floating
+            ? [.transient, .ignoresCycle, .fullScreenAuxiliary, .moveToActiveSpace]
+            : [.transient, .ignoresCycle, .fullScreenAuxiliary]
     }
 
     /// Clears `scrollWheel` from the WindowServer event mask; tests may override to simulate
@@ -156,6 +164,8 @@ final class CardHostingView: NSHostingView<CardRoot> {
     private lazy var fileDragSource = FileDragSource(view: self)
     /// How far a press must travel before it is a drag, so a shaky click stays a click.
     static let dragThreshold: CGFloat = 4
+    /// Test hook to intercept `beginFileDrag` before AppKit enters a modal drag session.
+    var onBeginFileDrag: (([NSDraggingItem], NSEvent) -> Bool)?
 
     required init(rootView: CardRoot) {
         super.init(rootView: rootView)
@@ -192,6 +202,16 @@ final class CardHostingView: NSHostingView<CardRoot> {
         )
         addTrackingArea(area)
         tracking = area
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        controller?.refreshDragImagesIfNeeded()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        controller?.refreshDragImagesIfNeeded()
     }
 
     override func mouseEntered(with event: NSEvent) { pointerMoved(event) }
@@ -252,13 +272,17 @@ final class CardHostingView: NSHostingView<CardRoot> {
         // Never a drag without a file: a preview, or an empty path (which
         // would name the host's own folder).
         guard let controller, let content = controller.model.content, content.canDrag,
-              let frame = controller.visualFrameInView()
+              let frame = controller.dragHandleFrameInView()
         else { return }
-        let url = URL(fileURLWithPath: content.filePath)
+        let components = controller.dragImageComponents()
+        guard !components.isEmpty else { return }
+        let url = URL(fileURLWithPath: content.filePath, isDirectory: false)
         let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-        // The image starts where the file is drawn, so it stays under the
-        // pointer exactly where it was grabbed.
-        item.setDraggingFrame(frame, contents: controller.dragImage())
+        // The components start pixel-aligned with the on-screen icon + filename,
+        // so grabbing anywhere from the icon to the end of the title never jumps.
+        item.draggingFrame = frame
+        item.imageComponentsProvider = { components }
+        if onBeginFileDrag?([item], mouseDownEvent ?? event) == true { return }
         let session = beginDraggingSession(with: [item], event: mouseDownEvent ?? event, source: fileDragSource)
         session.animatesToStartingPositionsOnCancelOrFail = true
         session.draggingFormation = .none
@@ -285,7 +309,7 @@ final class FileDragSource: NSObject, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        view?.controller?.dragEnded()
+        view?.controller?.dragEnded(completed: !operation.isEmpty)
     }
 
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }

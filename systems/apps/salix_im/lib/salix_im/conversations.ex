@@ -492,6 +492,21 @@ defmodule SalixIM.Conversations do
   def group_triage_task?(_conversation), do: false
 
   @doc """
+  Whether `conversation` is a Quick Control Computer direct Worker Task
+  (`SalixIM.QuickCuaTask`): created straight from a text-only QCC call without
+  waking the Router, with its result and progress pushed directly back to the
+  live `CallActor`. Remains visible in the workspace so clicking a step bubble
+  opens the Task.
+  """
+  def quick_cua_task?(%{
+        "kind" => "agent_task",
+        "metadata" => %{"quick_cua_direct" => true}
+      }),
+      do: true
+
+  def quick_cua_task?(_conversation), do: false
+
+  @doc """
   Whether `conversation` is the Task the Workspace owner made by accepting
   another person's Task Request (`Comma.TaskRequests`, written only by
   `create_requested_task/3` as `metadata.task_request.id`). Its Router is its

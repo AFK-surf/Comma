@@ -126,7 +126,11 @@ private final class Dictation {
     private var connected = false
     private var connectWaiter: CheckedContinuation<Void, Never>?
 
-    init(draft: String = "", ticket: DictationTicket? = DictationTicket(url: "wss://comma.test/v1/comma/dictation", ticket: "t")) {
+    init(
+        draft: String = "",
+        ticket: DictationTicket? = DictationTicket(url: "wss://comma.test/v1/comma/dictation", ticket: "t"),
+        requireSpeechForClips: Bool = false
+    ) {
         source = LiveDictation(
             draft: draft,
             ticket: { ticket },
@@ -138,7 +142,8 @@ private final class Dictation {
                 return socket
             },
             encodeAudio: probe.encode,
-            listens: false
+            listens: false,
+            requireSpeechForClips: requireSpeechForClips
         )
         source.onText = { [unowned self] text in
             if let textWaiter {
@@ -221,6 +226,54 @@ struct LiveDictationTests {
         dictation.probe.reply(63..<70, "tail")
         #expect(await sending.value == "first second tail")
         #expect(dictation.probe.waitingPolicies == [false, false, true])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func needingSpeechSilenceIsNeverAClipAndSpeechStillIs() async {
+        let dictation = Dictation(ticket: nil, requireSpeechForClips: true)
+        // A minute and more of silence, with pauses the room's noise made: nothing to transcribe.
+        dictation.source.hear(pcm(1), through: 30, paused: true)
+        dictation.source.hear(pcm(1), through: 70, paused: true)
+        for _ in 0..<20 { await Task.yield() }
+        #expect(dictation.probe.requested.isEmpty)
+        // Speech, then its pause: only it is a clip.
+        dictation.source.hear(pcm(1), through: 71, paused: false, began: true)
+        dictation.source.hear(pcm(1), through: 73, paused: true)
+        await dictation.probe.waitForRequests(1)
+        #expect(dictation.probe.requested == [70..<73])
+        dictation.probe.reply(70..<73, "Open Mail")
+        #expect(await dictation.shown() == "Open Mail")
+        // More silence, then Enter: still nothing more to transcribe.
+        dictation.source.hear(pcm(1), through: 140, paused: true)
+        #expect(await dictation.source.serverWords(waitForSlot: true) == "Open Mail")
+        #expect(dictation.probe.requested == [70..<73])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func needingSpeechASocketLostBeforeItsFirstWordsClipsOnlyFromTheSpeech() async {
+        let dictation = Dictation(requireSpeechForClips: true)
+        await dictation.waitForSocket()
+        // 70 s of silence on a socket that gives no words, then speech, then the socket is lost.
+        dictation.source.hear(pcm(1), through: 70, paused: false)
+        dictation.source.hear(pcm(1), through: 71, paused: false, began: true)
+        dictation.socket.say(.unavailable)
+        await dictation.socket.waitForCancel()
+        await dictation.probe.waitForRequests(1)
+        // Only the speech, with its short run-up: never the silence before it.
+        #expect(dictation.probe.requested == [69.5..<71])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func enterBeforeTheFirstWordsAsksTheOpenSocketForThem() async {
+        let dictation = Dictation()
+        await dictation.waitForSocket()
+        dictation.source.hear(pcm(0.5), through: 0.5, paused: false)
+        // Enter with the socket up but no words yet: it is asked for its last words, not dropped for clips.
+        _ = await dictation.source.finish()
+        #expect(dictation.socket.ended)
+        #expect(!dictation.socket.cancelled)
+        let sending = Task { await dictation.source.serverWords(waitForSlot: true) }
+        dictation.socket.say(.final(segment: 0, text: "Open Calendar"))
+        dictation.socket.say(.done)
+        #expect(await sending.value == "Open Calendar")
+        #expect(dictation.probe.requested.isEmpty)
     }
 
     @Test(.timeLimit(.minutes(1))) func aSocketThatFailsKeepsItsWordsAndClipsTheRest() async {

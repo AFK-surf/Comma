@@ -66,6 +66,7 @@ object ViewerImageBundles {
     }
 
     private fun Bundle.putSource(source: MediaSource) {
+        source.groupId?.let { putString("group_id", it) }
         when (source) {
             is MediaSource.AgentResource -> {
                 putString("source", "agent")
@@ -86,13 +87,18 @@ object ViewerImageBundles {
         }
     }
 
-    private fun Bundle.source(): MediaSource? = when (getString("source")) {
-        "agent" -> MediaSource.AgentResource(getString("agent_id")!!, ref())
-        "attachment" -> MediaSource.MessageAttachment(getString("conversation_id")!!,
-            getString("message_id")!!, getInt("index", -1),
-            takeIf { it.containsKey("ref_uuid") }?.ref())
-        "upload" -> MediaSource.UploadedFile(getString("path")!!)
-        else -> null
+    private fun Bundle.source(): MediaSource? {
+        val groupId = if (containsKey("group_id")) {
+            getString("group_id")?.takeIf(String::isNotBlank) ?: return null
+        } else null
+        return when (getString("source")) {
+            "agent" -> MediaSource.AgentResource(getString("agent_id")!!, ref(), groupId)
+            "attachment" -> MediaSource.MessageAttachment(getString("conversation_id")!!,
+                getString("message_id")!!, getInt("index", -1),
+                takeIf { it.containsKey("ref_uuid") }?.ref(), groupId)
+            "upload" -> MediaSource.UploadedFile(getString("path")!!, groupId)
+            else -> null
+        }
     }
 
     fun read(bundle: Bundle): ViewerImage? = runCatching {

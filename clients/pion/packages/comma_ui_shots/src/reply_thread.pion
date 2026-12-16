@@ -101,9 +101,6 @@ let reply_thread_prepare : String = "wait 300\nmove 620 420\nwheel -150\nwait 50
 
 fn reply_thread_shots(dir : String, wanted : (String) -> Bool) -> Int {
   let mut failed = 0
-  // (the composer's reply line is there and gone in one step (`reply_bar`), the conversation over it as much shorter
-  // and taller at once: once as the reply is chosen, once as the thread closes)
-  ui::sizes_steady_known([("", 2)])
   for dark in [false, true] {
     let mode = if dark { "dark" } else { "light" }
     comma_ui::set_dark(Some(dark))

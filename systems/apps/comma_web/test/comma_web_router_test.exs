@@ -7516,16 +7516,21 @@ defmodule CommaWeb.RouterTest do
   end
 
   test "human Admin billing commands use a typed boundary and server operator identity" do
-    package_code = "comma_admin_#{SystemsRuntime.Proc.unique_integer([:positive])}"
-    package_version = "2026-07"
+    package_code = "comma_personal"
+    package_version = "2026-12-monthly"
+    {:ok, _} = BillingCommerce.sync_local_pricing_catalog(Comma.Billing.PricingV1.catalog())
 
-    seed_billing_package!(
-      package_code,
-      package_version,
-      "comma",
-      "one_time",
-      "Admin test package"
-    )
+    {:ok, _} =
+      BillingCommerce.put_provider_price(%{
+        package_code: package_code,
+        package_version: package_version,
+        provider: "stripe",
+        provider_lookup_key: "comma_personal_monthly_v1",
+        provider_price_id: "price_admin_personal",
+        currency: "usd",
+        amount_minor: 990,
+        metadata: %{"comma_purchasable" => true}
+      })
 
     {browser_session, token} =
       browser_cookie_login!("billing-operator@comma.surf", @admin_origin)

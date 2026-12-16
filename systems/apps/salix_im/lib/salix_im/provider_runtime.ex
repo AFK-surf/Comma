@@ -31,7 +31,7 @@ defmodule SalixIM.ProviderRuntime do
   @default_telegram_timeout_s 0
   @telegram_updates ~w(message edited_message channel_post edited_channel_post callback_query my_chat_member message_reaction)
   @default_receive_timeout_ms 15_000
-  @default_task_timeout_ms 20_000
+  @default_task_timeout_ms 25_000
   @default_max_concurrency 32
 
   def start_link(opts \\ []) do
@@ -114,8 +114,9 @@ defmodule SalixIM.ProviderRuntime do
       |> num()
       |> max(1)
 
-    connects
-    |> SystemsClock.async_stream(&poll_connect/1,
+    SystemsClock.async_stream_nolink(
+      connects,
+      &poll_connect/1,
       ordered: true,
       max_concurrency: max_concurrency,
       timeout: timeout_ms,
@@ -293,7 +294,7 @@ defmodule SalixIM.ProviderRuntime do
     case req_get("#{base}/bot#{token}/getUpdates",
            params: params,
            retry: false,
-           connect_options: [protocols: [:http1]],
+           connect_options: [protocols: [:http1], timeout: 5_000],
            receive_timeout: @default_receive_timeout_ms
          ) do
       {:ok, %{status: status, body: %{"ok" => true, "result" => updates}}}
@@ -366,7 +367,7 @@ defmodule SalixIM.ProviderRuntime do
            headers: SalixIM.WeChatAPI.headers(token),
            retry: false,
            redirect: false,
-           connect_options: [protocols: [:http1]],
+           connect_options: [protocols: [:http1], timeout: 5_000],
            receive_timeout: @default_receive_timeout_ms
          ) do
       {:ok, %{status: status, body: body}} when status in 200..299 ->

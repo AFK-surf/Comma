@@ -147,7 +147,7 @@ test "drive local snapshot merge preserves loaded remote spaces and remote files
 
 // (this device's node as Drive shows it: `DriveRoute.tsx` `localSyncAvailable={nodeReady}`, `DriveFileList.tsx`
 // `DriveNodeState` over an empty list and its bar over a list that shows files)
-fn drive_node_setup(node : comma_app_state::DriveNodeStatus, files~ : Bool = true) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+fn drive_node_setup(node : comma_app_state::DriveNodeStatus, files~ : Bool = true, first_frame~ : Bool = false) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
   let m = comma_app_state::AppModel::new(
     route=comma_app_state::Route::Place(comma_app_state::Nav::Drive),
     w=1440.0,
@@ -161,7 +161,7 @@ fn drive_node_setup(node : comma_app_state::DriveNodeStatus, files~ : Bool = tru
   let fx = effects_of(m)
   let t = page(m, w=1440.0, h=900.0)
   m.act(comma_app_state::AppAction::Resized(1440.0, 900.0, 0.0))
-  t.run_for(400.0)
+  if first_frame { t.frame(ms=0.0) } else { t.run_for(400.0) }
   (m, fx, t)
 }
 
@@ -254,7 +254,7 @@ test "every reason the desktop gives is said without its path, command or exit" 
   }
 }
 
-// (the Comma mark on the starting page: its box `size-8`, and the pictures drawn in it at full or partial opacity)
+// (the Comma mark on the starting page: its box `size-8`, and the clipped vector ink actually drawn in it)
 fn dn_mark_ink(t : ui::Tester) -> (Int, String) {
   let side = comma_ui::tw(8.0)
   let marks : Array[view::Drawn] = []
@@ -267,30 +267,46 @@ fn dn_mark_ink(t : ui::Tester) -> (Int, String) {
     return (-1, "no mark")
   }
   let m = marks[0]
-  let mut n = 0
-  let parts : Array[String] = []
-  for d in t.drawn() {
-    match d.image {
-      Some(_) =>
-        if d.tint == comma_ui::colors().text_disabled && d.alpha > 0.05 && d.x < m.x + m.w && d.x + d.w > m.x && d.y < m.y + m.h && d.y + d.h > m.y {
-          n = n + 1
-          parts.push("(" + d.x.to_string() + "," + d.y.to_string() + " " + d.w.to_string() + "x" + d.h.to_string() + " a" + d.alpha.to_string() + ")")
-        }
-      None => ()
+  // The raster tile may include padding. Check the renderer's clip, then
+  // sample the tile itself so an empty path cannot count as visible ink.
+  let mut tinted = false
+  for shape in t.drawn_shapes() {
+    let (x, y, w, h, _, c) = shape
+    if x < m.x + m.w && x + w > m.x && y < m.y + m.h && y + h > m.y &&
+       (c >> 8) == (comma_ui::colors().text_disabled >> 8) && (c & 0xFFL) > 12L {
+      tinted = true
     }
   }
-  (n, "mark at " + m.x.to_string() + "," + m.y.to_string() + ": " + parts.join(" "))
+  if !tinted { return (0, "no visible text-disabled shape in the mark") }
+  for r in t.drawn_instances() {
+    // Invar retains an antialiasing margin in 16..19. The rounded clip itself
+    // is at 60..63 (Float coordinates, including the page entry offset).
+    if (r[5] == 11.0 || r[5] == 18.0) && r[0] < m.x + m.w && r[0] + r[2] > m.x && r[1] < m.y + m.h && r[1] + r[3] > m.y {
+      if r[24] <= 0.0 || (r[60] - m.x).abs() > 0.001 || (r[61] - m.y).abs() > 0.001 ||
+         (r[62] - m.x - m.w).abs() > 0.001 || (r[63] - m.y - m.h).abs() > 0.001 {
+        return (0, "mark at \{m.x},\{m.y}, clip \{r[60]},\{r[61]} to \{r[62]},\{r[63]}")
+      }
+    }
+  }
+  let mut n = 0
+  for j in 0..<side.to_int() {
+    for i in 0..<side.to_int() {
+      if t.shape_cover(m.x + i.to_double() + 0.5, m.y + j.to_double() + 0.5) > 0.5 { n += 1 }
+    }
+  }
+  (n, "mark at \{m.x},\{m.y}: \{n} covered pixels")
 }
 
 test "the starting page's Comma mark is drawn from its first frame and through its whole cycle" {
-  let (_, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting, files=false)
+  let (_, _, t) = drive_node_setup(comma_app_state::DriveNodeStatus::NodeStarting, files=false, first_frame=true)
   let (n0, s0) = dn_mark_ink(t)
-  debug_assert(n0 > 0, "first frame: " + s0)
+  debug_assert(n0 > 200, "first frame: " + s0)
   for step in [300.0, 600.0, 900.0, 1200.0, 1500.0, 1800.0, 2100.0, 2400.0, 2700.0, 3000.0, 3300.0] {
     t.run_for(300.0)
     let (n, s) = dn_mark_ink(t)
-    debug_assert(n > 0, "at +" + step.to_string() + " ms: " + s)
+    debug_assert(n > 200, "at +" + step.to_string() + " ms: " + s)
   }
+  t.dispose()
 }
 
 fn dn_count(t : ui::Tester, words : String) -> Int {

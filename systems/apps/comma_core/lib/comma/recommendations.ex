@@ -222,7 +222,7 @@ defmodule Comma.Recommendations do
         with {:ok, updated} <-
                profile |> RecommendationProfile.settings_changeset(attrs) |> Repo.update(),
              :ok <- maybe_enqueue_source_refresh(updated, selected_changed?),
-             :ok <- retain_member_pool(updated) do
+             :ok <- retain_member_pool(profile, updated) do
           updated
         else
           {:error, reason} -> Repo.rollback(reason)
@@ -339,7 +339,7 @@ defmodule Comma.Recommendations do
             )
             |> Repo.update!()
 
-          :ok = retain_member_pool(updated)
+          :ok = retain_member_pool(updated, :check)
           updated
         end
       end)
@@ -349,7 +349,19 @@ defmodule Comma.Recommendations do
   # The member source item pool holds only sources that the member collects
   # now. Turning a source off or losing it deletes its items in the transaction
   # that changes the setting.
-  defp retain_member_pool(profile) do
+  defp retain_member_pool(previous, updated) when is_struct(previous) and is_struct(updated) do
+    removed =
+      MemberSourceItems.enabled_source_ids(previous) --
+        MemberSourceItems.enabled_source_ids(updated)
+
+    MemberSourceItems.retain_sources(
+      updated.id,
+      MemberSourceItems.enabled_source_ids(updated),
+      removed_source_ids: removed
+    )
+  end
+
+  defp retain_member_pool(profile, :check) when is_struct(profile) do
     MemberSourceItems.retain_sources(profile.id, MemberSourceItems.enabled_source_ids(profile))
   end
 
@@ -575,7 +587,7 @@ defmodule Comma.Recommendations do
 
           case profile |> RecommendationProfile.settings_changeset(updates) |> Repo.update() do
             {:ok, updated} ->
-              :ok = retain_member_pool(updated)
+              :ok = retain_member_pool(profile, updated)
               public_envelope(updated)
 
             {:error, changeset} ->

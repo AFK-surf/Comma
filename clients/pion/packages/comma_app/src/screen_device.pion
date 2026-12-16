@@ -1,0 +1,194 @@
+// ScreenDeviceFrame.tsx and ScreenMenus.tsx, over the current view's station listing.
+import "comma_app_state"
+import "comma_tokens"
+import "signals"
+import "view"
+
+fn screen_choice_for(facts : ScreenFacts, screen : String) -> Option[comma_app_state::ScreenChoice] {
+  for row in facts.choices {
+    if row.id == screen { return Some(row) }
+  }
+  None
+}
+
+fn screen_choice_name(row : comma_app_state::ScreenChoice) -> String {
+  if row.id == "display" { return msg("remote_screen_desktop") }
+  if row.id == "app" { return msg("remote_screen_app") }
+  for part in row.title.split(" · ") {
+    if part.length() > 0 { return part.to_string() }
+    break
+  }
+  screen_device_name(row.id)
+}
+
+fn screen_handset(id : String) -> Bool {
+  id.starts_with("android:") || id.starts_with("simulator:")
+}
+
+fn screen_picker(g : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort) -> Unit {
+  let m = f.model
+  let facts = fn() { (port.facts)(s.device) }
+  let current = fn() { screen_choice_for(facts(), s.screen) }
+  let choices = fn() {
+    let out : Array[comma_app_state::ScreenChoice] = []
+    let local = m.devices.get().local
+    for row in facts().choices {
+      // An app needs its own selection. A local display would show this very window.
+      if row.id == "display" {
+        if local != "" && local != s.device { out.push(row) }
+      } else if screen_handset(row.id) && row.instance != "" {
+        out.push(row)
+      }
+    }
+    out
+  }
+  let open = signals::signal(false)
+  let confirm = signals::signal(false)
+  let busy = signals::signal(false)
+  let target = signals::signal(("", ""))
+  let gen = m.ui.workspace_gen.untracked()
+  let alive = signals::ref_new(true)
+  let _ = g.owns(fn() { alive.v = false })
+  let valid = fn() { alive.v && gen == m.ui.workspace_gen.get() }
+  let matches = fn() {
+    valid() && (match current() { Some(row) => row.closable && row.instance == target.get().0; None => false })
+  }
+  g.reacts(fn() { confirm.get() && !matches() }, fn(stale : Bool) { if stale { confirm.set(false) } })
+  g.show(fn() { valid() && (choices().length() > 0 || (facts().agent == Some(true) && screen_handset(s.screen))) }, fn(slot : view::View) {
+    let anchor = screen_action(slot, f.layer, "ChevronDownSmallIcon", fn() { msg("remote_screen_devices") }, fn() { comma_ui::cause(fn() { open.set(!open.untracked()) }) }, pressed=fn() { open.get() })
+    comma_ui::menu_node(f.layer, anchor, open, fn() {
+      let rows : Array[comma_ui::MenuRow] = []
+      let listed = facts()
+      for row in choices() {
+        let shown = row.id == s.screen
+        let agent = if shown { listed.agent.unwrap_or(row.agent) } else { row.agent }
+        let note = if agent { msg("remote_screen_agent_using") } else if !shown && row.instance != "" { msg("remote_screen_device_running") } else { "" }
+        rows.push(comma_ui::menu_item(screen_choice_name(row), fn() {
+          if !shown && valid() {
+            m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Screen(s).id())))
+            m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(s.device, row.id)))
+          }
+        }, checked=shown, note~, key=row.id + row.instance))
+      }
+      if rows.length() == 0 && listed.agent == Some(true) {
+        rows.push(comma_ui::menu_item(screen_title(s), fn() { () }, checked=true, note=msg("remote_screen_agent_using")))
+      }
+      match current() {
+        Some(row) if row.closable => {
+          let name = screen_choice_name(row)
+          rows.push(comma_ui::menu_item(msg("remote_screen_shut_down_device", args=[("device", name)]), fn() {
+            target.set((row.instance, name))
+            if matches() && !busy.untracked() { confirm.set(true) }
+          }, divided=true, disabled=busy.get(), key=row.instance))
+        }
+        _ => ()
+      }
+      rows
+    }, label=msg("remote_screen_devices"), live=true, along=view::Along::End)
+  })
+  comma_ui::dialog_node(f.layer, confirm, fn() { msg("remote_screen_close_device_title", args=[("device", target.get().1)]) }, owner=g, description=fn() { msg("remote_screen_close_device_body") }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("remote_screen_close_device_cancel") }, fn() { confirm.set(false) })
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("remote_screen_close_device") }, fn() {
+      if !confirm.untracked() || busy.untracked() || !matches() { return }
+      confirm.set(false)
+      busy.set(true)
+      (port.shutdown)(s.device, s.screen, target.untracked().0, fn(ok : Bool) {
+        if !valid() { return }
+        busy.set(false)
+        if ok {
+          m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Screen(s).id())))
+        } else {
+          m.say("", said="remote_screen_close_device_failed", tone=comma_app_state::NoticeTone::NoticeFailed)
+        }
+      })
+    }, hierarchy=comma_ui::Hierarchy::Destructive)
+  })
+}
+
+fn screen_device_buttons(stage : view::View, f : Frame, s : comma_app_state::ScreenTab, port : ScreenPort, facts : () -> ScreenFacts, control : () -> Bool, simulated : () -> Bool) -> Unit {
+  let primary = if f.model.platform == comma_app_state::Platform::MacOS { "⌘" } else { "Ctrl" }
+  let choice_room = fn() { if simulated() { screen_choice_room } else { 0.0 } }
+  let keys = fn() -> Option[comma_app_state::ScreenChoice] {
+    if !control() { return None }
+    match screen_choice_for(facts(), s.screen) {
+      Some(r) if r.buttons.length() > 0 || r.poses.length() > 0 => Some(r)
+      _ => None
+    }
+  }
+  // The video (and therefore its touch target) fits the content box. The
+  // controls are overlaid in its padding, never over the picture.
+  let gap = comma_tokens::space_md
+  let group = screen_bar_button + 2.0 * comma_tokens::space_xs
+  let wide = fn() {
+    let (_, h) = stage.laid_size_told().unwrap_or((0.0, 0.0))
+    h < choice_room() + 4.0 * group + 4.0 * (screen_bar_button + comma_tokens::space_xs) + 4.0 * gap ||
+      (match (port.stats)(s.device) { Some(st) => st.width > st.height; None => false })
+  }
+  let _ = stage.padding(view::Live::By(fn() {
+    let bottom = choice_room()
+    if keys() is None { return (0.0, 0.0, 0.0, bottom) }
+    if wide() {
+      let (w, _) = stage.laid_size_told().unwrap_or((0.0, 0.0))
+      let full = 4.0 * group + 4.0 * (screen_bar_button + comma_tokens::space_xs) + 3.0 * gap
+      let lines = if w >= full { 1.0 } else if w >= full / 2.0 { 2.0 } else { 4.0 }
+      (0.0, 0.0, 0.0, bottom + (group + gap) * lines)
+    } else {
+      (0.0, 0.0, group + 2.0 * gap, bottom)
+    }
+  }))
+  stage.switch_by(keys, fn(slot : view::View, choice : Option[comma_app_state::ScreenChoice]) {
+    let _ = slot.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let row = match choice { Some(r) => r; None => return }
+    let actions = row.actions(true, "")
+    let poses : Array[(String, String, String, Array[String])] = []
+    for pose in row.poses {
+      for pair in comma_app_state::screen_poses {
+        if pair.0 == pose {
+          poses.push((pair.1, if pose == "closed" { "PhoneDynamicIslandIcon" } else if pose == "book" { "BookIcon" } else { "TabletIcon" }, pose, []))
+        }
+      }
+    }
+    let groups = [
+      [("home", "HomeIcon", "", [primary, "⇧", "H"]), ("lock", "LockIcon", "", [primary, "L"])],
+      [("volume_up", "VolumeUpIcon", "", [primary, "↑"]), ("volume_down", "VolumeDownIcon", "", [primary, "↓"])],
+      [("rotate", "ReloadIcon", "", [primary, "→"])],
+      poses,
+    ]
+    slot.switch_by(wide, fn(container : view::View, horizontal : Bool) {
+      let _ = container.over(view::Live::Is(true)).points(view::Live::Is(false))
+      .lines_up(view::Live::Is(Some(if horizontal { view::Along::Middle } else { view::Along::End })))
+      .lies_along(view::Live::Is(if horizontal { view::Lies::End } else { view::Lies::Middle }))
+      .padding(view::Live::By(fn() { (0.0, 0.0, if horizontal { 0.0 } else { gap }, choice_room()) }))
+      let _ = container.box(fn(bar : view::View) {
+        let _ = bar.row(view::Live::Is(horizontal)).gap(view::Live::Is(comma_tokens::space_md)).points(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        if horizontal {
+          let _ = bar.wraps(view::Live::Is(Some(comma_tokens::space_md))).lies_along(view::Live::Is(view::Lies::Middle))
+        }
+        for group in groups {
+          let mut any = false
+          for item in group {
+            if item.2 != "" || actions.contains(item.0) { any = true }
+          }
+          if !any { continue }
+          let _ = bar.box(fn(g : view::View) {
+            let xs = comma_tokens::space_xs
+            let _ = g.row(view::Live::Is(horizontal)).gap(view::Live::Is(xs)).padding(view::Live::Is((xs, xs, xs, xs))).shrink(view::Live::Is(0.0))
+            comma_ui::face(g, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+            for item in group {
+              let (action, icon, pose, shortcut) = item
+              if pose == "" && !actions.contains(action) { continue }
+              let pressed = fn() { pose != "" && pose == (if facts().pose == "" { "open" } else { facts().pose }) }
+              let label = fn() { msg("remote_screen_" + action) }
+              let b = screen_action(g, f.layer, icon, label, fn() {
+                if control() && !pressed() { (port.press)(s.device, s.screen, action) }
+              }, side=if horizontal { view::Side::Top } else { view::Side::Left }, pressed~, shortcut~, quarter_turn=action == "unfold")
+              if pose != "" {
+                let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label(), pressed=pressed())) }))
+              }
+            }
+          })
+        }
+      })
+    })
+  })
+}

@@ -7,7 +7,8 @@ import {
 import { Effect } from "effect";
 import { ChatError } from "../../api";
 import type { AttachmentUploadInput } from "../../model/conversationChannel";
-import { isTaskFilePath, taskFileTask } from "../../model/protocol";
+import { inlineImageMediaTypeOf } from "../../model/inlineMedia";
+import { isTaskFilePath, taskFileOwner } from "../../model/protocol";
 import type { ChatSessionBoundary } from "../entries/sessionBoundary";
 import type {
   ChatCoordinatorOptions,
@@ -69,9 +70,7 @@ export class GroupImagePreviews {
             validated.blobRef
           );
         } else {
-          const taskId = isTaskFilePath(validated.path)
-            ? (taskFileTask(validated.path) ?? validated.conversationId)
-            : undefined;
+          const taskId = taskFileOwner(validated.path, validated.conversationId);
           if (isTaskFilePath(validated.path) && !taskId) {
             return yield* new ChatError("Workspace image response is unavailable.");
           }
@@ -88,11 +87,17 @@ export class GroupImagePreviews {
           validated.source === "agent-blob" ? validated.fileName : validated.path;
       }
       boundary.assertCurrent();
+      const resolvedMediaType = inlineImageMediaTypeOf({
+        fileName,
+        mimeType: mediaType,
+      });
       if (
         image.size === 0 ||
         image.size > chatAttachmentUploadMaxBytes ||
         (validated.source === "agent-blob" && image.size !== validated.blobRef.size) ||
-        !groupImageMediaTypeMatchesPath(mediaType, fileName)
+        !resolvedMediaType ||
+        (validated.source === "group-file" &&
+          !inlineImageMediaTypeOf({ mimeType: mediaType }))
       ) {
         return yield* new ChatError("Workspace image response is unavailable.");
       }
@@ -103,7 +108,7 @@ export class GroupImagePreviews {
         return yield* new ChatError("Workspace image previews are unavailable.");
       }
       const preview = yield* Effect.tryPromise({
-        try: () => Promise.resolve(render({ bytes, mediaType })),
+        try: () => Promise.resolve(render({ bytes, mediaType: resolvedMediaType })),
         catch: (error) =>
           new ChatError(error instanceof Error ? error.message : String(error), {
             cause: error,
@@ -117,19 +122,5 @@ export class GroupImagePreviews {
 
 /** The previewable image type a file's name says it is; none for any other (HEIC is uploaded as its JPEG). */
 export function imageMediaTypeOfName(name: string) {
-  const extension = name.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
-  if (extension === "png") return "image/png";
-  if (extension === "jpg" || extension === "jpeg") return "image/jpeg";
-  if (extension === "gif") return "image/gif";
-  if (extension === "webp") return "image/webp";
-  return undefined;
-}
-
-function groupImageMediaTypeMatchesPath(mediaType: string, path: string) {
-  const normalizedMediaType = mediaType.trim().toLowerCase();
-  const normalizedPath = path.toLowerCase();
-  if (normalizedPath.endsWith(".png")) return normalizedMediaType === "image/png";
-  if (normalizedPath.endsWith(".gif")) return normalizedMediaType === "image/gif";
-  if (normalizedPath.endsWith(".webp")) return normalizedMediaType === "image/webp";
-  return normalizedMediaType === "image/jpeg";
+  return inlineImageMediaTypeOf({ fileName: name });
 }

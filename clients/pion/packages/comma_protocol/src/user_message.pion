@@ -821,17 +821,33 @@ pub fn split_user_task_mentions(text : String) -> Array[UserTextSegment] {
   out
 }
 
+// (inlineMedia.ts `inlineMediaBasename`: the suffix of the last `/` or `\` segment before any `?`/`#`, past its first
+// character)
 fn lower_ext(name : String) -> String {
-  let mut dot = -1
+  let mut end = name.length()
   for i in 0..<name.length() {
-    if name.code_unit_at(i) == 0x2E {
+    let c = name.code_unit_at(i)
+    if c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  let bare = name.slice(0, end).trim(" \t\n\u{b}\u{c}\r\u{a0}\u{feff}").to_string()
+  let mut base = 0
+  let mut dot = -1
+  for i in 0..<bare.length() {
+    let c = bare.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      base = i + 1
+      dot = -1
+    } else if c == 0x2E {
       dot = i
     }
   }
-  if dot < 0 || dot >= name.length() - 1 {
+  if dot <= base || dot >= bare.length() - 1 {
     return ""
   }
-  ascii_lower(name.slice(dot + 1, name.length()).to_string())
+  ascii_lower(bare.slice(dot + 1, bare.length()).to_string())
 }
 
 ///|

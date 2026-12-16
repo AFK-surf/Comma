@@ -36,6 +36,30 @@ defmodule SalixIM.TaskExecutionTest do
     def task_loops(_group, _conversations), do: {:error, :unavailable}
   end
 
+  defmodule DelegatedReadFaultS3 do
+    @moduledoc false
+    alias SalixStore.S3.Fake
+
+    def list(prefix, opts \\ []), do: Fake.list(prefix, opts)
+    def put(key, body, opts \\ []), do: Fake.put(key, body, opts)
+    def head(key), do: Fake.head(key)
+    def delete(key, opts \\ []), do: Fake.delete(key, opts)
+
+    def get(key, opts \\ []) do
+      case SystemsRuntime.get_env(:salix_im, :task_execution_fault) do
+        {^key, counter} ->
+          if :atomics.sub_get(counter, 1, 1) >= 0 do
+            {:error, :storage_unavailable}
+          else
+            Fake.get(key, opts)
+          end
+
+        _ ->
+          Fake.get(key, opts)
+      end
+    end
+  end
+
   defmodule Delivery do
     def notify_conversation(agent, source),
       do: SalixIM.TestSupport.ConversationDelivery.notify(__MODULE__, agent, source)
@@ -404,6 +428,64 @@ defmodule SalixIM.TaskExecutionTest do
     {:ok, record} = Conversations.get_group_conversation_record(f.group, task["conversation_id"])
     assert record["owner_user_id"] == f.user
     assert get_in(record, ["source_refs", "task_execution", "requester_id"]) == f.user
+  end
+
+  test "delegated connect first-read failure marks platform unknown without disclosing unconfirmed writes or degrading other platforms, and recovers",
+       f do
+    slack_connect = Ids.new_connect_id()
+
+    {:ok, _} =
+      CasRecord.create(Keys.ctl_im_connect(f.group, slack_connect), %{
+        "tenant_id" => f.tenant,
+        "group_id" => f.group,
+        "connect_id" => slack_connect,
+        "provider" => "slack",
+        "workspace_id" => "T1",
+        "connect_generation" => "generation1",
+        "bot_token" => "xoxb-test",
+        "app_id" => "A1",
+        "oauth_completed_at" => 1,
+        "inbound_agent_id" => f.router
+      })
+
+    {_task, context} = create_task(f)
+    fault_key = Keys.ctl_im_connect(f.group, f.connect)
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    counter = :atomics.new(1, [])
+    :atomics.put(counter, 1, 1)
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, DelegatedReadFaultS3)
+    SystemsRuntime.put_env(:salix_im, :task_execution_fault, {fault_key, counter})
+
+    on_exit(fn ->
+      SystemsRuntime.put_env(:salix_store, :s3_backend, prev_s3)
+      SystemsRuntime.delete_env(:salix_im, :task_execution_fault)
+    end)
+
+    assert {:ok, degraded} = Provider.discovery_catalog(f.worker, context)
+    assert "telegram" in degraded.unknown_providers
+    assert Enum.any?(degraded.connects, &(&1["provider"] == "internal"))
+
+    assert Enum.any?(
+             degraded.connects,
+             &(&1["provider"] == "slack" and &1["connect_id"] == slack_connect)
+           )
+
+    assert is_list(degraded.manuals["slack"]["apis"])
+
+    degraded_tg_apis = degraded.manuals["telegram"]["apis"]
+    assert Enum.any?(degraded_tg_apis, &(&1["safety"] == "read"))
+    refute Enum.any?(degraded_tg_apis, &(&1["name"] == "telegram.remove_reply_keyboard"))
+
+    # Subsequent catalog read after the transient fault recovers and restores the granted write.
+    assert {:ok, recovered} = Provider.discovery_catalog(f.worker, context)
+    refute "telegram" in recovered.unknown_providers
+    assert Enum.any?(recovered.connects, &(&1["connect_id"] == f.connect))
+
+    assert Enum.any?(
+             recovered.manuals["telegram"]["apis"],
+             &(&1["name"] == "telegram.remove_reply_keyboard")
+           )
   end
 
   for {legacy, threaded} <- [{false, true}, {true, true}, {true, false}] do

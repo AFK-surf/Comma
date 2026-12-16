@@ -12,6 +12,7 @@ defmodule SalixAgent.Tools.MCP do
   @normal_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.normal_tool_auto_wait_seconds()
   @user_interaction_auto_wait_seconds SalixAgent.Tools.AsyncPolicy.user_interaction_tool_auto_wait_seconds()
 
+  @callback snapshot(agent_id :: String.t()) :: {:ok, map()} | {:error, term()}
   @callback provider_state(agent_id :: String.t()) :: {:ok, map()} | {:error, term()}
   @callback dynamic_disclosure_entries(agent_id :: String.t()) ::
               {:ok, [map()]} | {:error, term()}
@@ -40,7 +41,7 @@ defmodule SalixAgent.Tools.MCP do
               args :: map(),
               ctx :: map()
             ) ::
-              {:ok, map()} | {:error, term()}
+              {:ok, map()} | {:tool_result, term()} | {:error, term()}
   @callback cancel_tool_call(
               agent_id :: String.t(),
               operation_id :: String.t(),
@@ -61,6 +62,8 @@ defmodule SalixAgent.Tools.MCP do
               args :: map()
             ) ::
               {:ok, term()} | {:error, term()}
+
+  @optional_callbacks snapshot: 1
 
   def defs do
     [
@@ -93,28 +96,69 @@ defmodule SalixAgent.Tools.MCP do
     ]
   end
 
-  def provider_state(ctx) when is_map(ctx) do
+  @doc false
+  def snapshot_with_status(ctx) when is_map(ctx) do
     case provider() do
       nil ->
-        %{}
+        {:unavailable, %{}, []}
+
+      mod ->
+        if SystemsRuntime.Proc.ensure_loaded?(mod) and function_exported?(mod, :snapshot, 1) do
+          case mod.snapshot(ctx_agent_id(ctx)) do
+            {:ok, %{status: :ok, provider_state: state, entries: entries}}
+            when is_map(state) and is_list(entries) ->
+              {:ok, state, entries}
+
+            {:ok, %{provider_state: state, entries: entries}}
+            when is_map(state) and is_list(entries) ->
+              {:unavailable, state, entries}
+
+            _ ->
+              {:unavailable, %{}, []}
+          end
+        else
+          {state_status, state} = provider_state_with_status(ctx)
+          {entries_status, entries} = dynamic_disclosure_entries_with_status(ctx)
+          status = if state_status == :ok and entries_status == :ok, do: :ok, else: :unavailable
+          {status, state, entries}
+        end
+    end
+  end
+
+  def provider_state(ctx) when is_map(ctx) do
+    {_status, state} = provider_state_with_status(ctx)
+    state
+  end
+
+  @doc false
+  def provider_state_with_status(ctx) when is_map(ctx) do
+    case provider() do
+      nil ->
+        {:unavailable, %{}}
 
       mod ->
         case mod.provider_state(ctx_agent_id(ctx)) do
-          {:ok, state} when is_map(state) -> state
-          _ -> %{}
+          {:ok, state} when is_map(state) -> {:ok, state}
+          _ -> {:unavailable, %{}}
         end
     end
   end
 
   def dynamic_disclosure_entries(ctx) do
+    {_status, entries} = dynamic_disclosure_entries_with_status(ctx)
+    entries
+  end
+
+  @doc false
+  def dynamic_disclosure_entries_with_status(ctx) do
     case provider() do
       nil ->
-        []
+        {:unavailable, []}
 
       mod ->
         case mod.dynamic_disclosure_entries(ctx_agent_id(ctx)) do
-          {:ok, entries} when is_list(entries) -> entries
-          _ -> []
+          {:ok, entries} when is_list(entries) -> {:ok, entries}
+          _ -> {:unavailable, []}
         end
     end
   end
@@ -367,6 +411,9 @@ defmodule SalixAgent.Tools.MCP do
     case String.split(rest, ".", parts: 2) do
       [binding_alias, tool_alias] when binding_alias != "" and tool_alias != "" ->
         case seam!().call_tool(ctx_agent_id(ctx), binding_alias, tool_alias, args, ctx) do
+          {:tool_result, result} ->
+            result
+
           {:ok, %{"status" => "sign_in_required", "sign_in" => sign_in, "request" => request}} ->
             await_sign_in("mcp." <> rest, sign_in, request, ctx)
 

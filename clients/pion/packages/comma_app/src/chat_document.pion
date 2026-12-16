@@ -85,8 +85,14 @@ fn doc_bar_words(parent : view::View, words : String, name~ : Bool = false) -> U
 /// Markdown file `id` (`cf`, read as `text`) of the open conversation as its page in the Chat Sidebar, over `layer` for
 /// its menus: the bar of its versions, the bar of an earlier version or of a comparison, then the page, which the
 /// person edits where the file is of a conversation.
-pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, id : String, cf : comma_app_state::ChatFile, text : String) -> Unit {
-  let thread = annotation_thread(m)
+pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, id : String, cf : comma_app_state::ChatFile, text : String, thread~ : String = "", select~ : Option[(String) -> Unit] = None) -> Unit {
+  let thread = if select is None { annotation_thread(m) } else { thread }
+  let choose = fn(next : String) {
+    match select {
+      Some(f) => f(next)
+      None => doc_select(m, id, next)
+    }
+  }
   let name = cf.name
   let edits = thread != ""
   let key = comma_app_state::doc_edit_key(thread, id, name)
@@ -141,7 +147,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
           comparing.set("")
         })
         reset()
-        doc_select(m, id, latest.key)
+        choose(latest.key)
       }
       None => comma_ui::cause(fn() { restoring.set(true) })
     }
@@ -191,7 +197,7 @@ pub fn chat_document_view(parent : view::View, layer : comma_ui::Layer, m : comm
           let v = vs[i]
           let (title, author) = doc_version_title(v, i + 1)
           let to = v.key
-          rows.push(comma_ui::menu_item(title, fn() { doc_select(m, id, to) }, checked=!draft && v.key == id, detail=author, shortcut=if i == vs.length() - 1 { msg("file_preview_document_version_current") } else { "" }, key=v.key))
+          rows.push(comma_ui::menu_item(title, fn() { choose(to) }, checked=!draft && v.key == id, detail=author, shortcut=if i == vs.length() - 1 { msg("file_preview_document_version_current") } else { "" }, key=v.key))
           i = i - 1
         }
         if draft {

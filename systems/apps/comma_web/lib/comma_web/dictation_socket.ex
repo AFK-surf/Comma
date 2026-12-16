@@ -36,8 +36,8 @@ defmodule CommaWeb.DictationSocket do
   provider recognized to its end without a word has no words: its final is
   empty, and a transcription not yet started is not asked. When the provider
   failed before it heard a word, there is no second hearing, and the
-  transcription's words stand. A socket opened with `fast=1` (Quick Control
-  Computer) skips that second hearing: the provider's words are final at once.
+  transcription's words stand. A socket opened with `fast=1` skips that second
+  hearing: the provider's words are final at once.
 
   Bounds: two sockets per member on a node, frames up to 16 KiB, three minutes
   of audio, five minutes of socket, two segments transcribed at once. Close
@@ -92,8 +92,8 @@ defmodule CommaWeb.DictationSocket do
   end
 
   @doc """
-  What transcribes a sealed segment again: the one `opts` gives, none for a fast socket (`fast=1`, Quick Control
-  Computer), whose provider's words are final at once, else the platform's dictation model.
+  What transcribes a sealed segment again: the one `opts` gives, none for a fast socket (`fast=1`),
+  whose provider's words are final at once, else the platform's dictation model.
   """
   def transcriber(query_params, opts) do
     cond do
@@ -108,6 +108,7 @@ defmodule CommaWeb.DictationSocket do
     provider = Keyword.get_lazy(opts, :provider, &ASR.provider/0)
 
     transcribe = transcriber(conn.query_params, opts)
+    utterances? = conn.query_params["utterances"] == "1"
 
     result =
       cond do
@@ -121,8 +122,13 @@ defmodule CommaWeb.DictationSocket do
         upgrade_adapter(
           conn,
           :websocket,
-          {__MODULE__, %{user_id: user_id, provider: provider, transcribe: transcribe},
-           [compress: false, max_frame_size: @max_frame_bytes]}
+          {__MODULE__,
+           %{
+             user_id: user_id,
+             provider: provider,
+             transcribe: transcribe,
+             utterances?: utterances?
+           }, [compress: false, max_frame_size: @max_frame_bytes]}
         )
 
       {:error, status, error} ->
@@ -158,6 +164,8 @@ defmodule CommaWeb.DictationSocket do
         standby_at: nil,
         segments: %{},
         next: 0,
+        utterance: if(Map.get(args, :utterances?, false), do: 0, else: nil),
+        pending_utterances: MapSet.new(),
         ending?: false,
         observed?: false,
         last_heard: now_ms(),
@@ -178,6 +186,18 @@ defmodule CommaWeb.DictationSocket do
         {segmenter, actions} = Segmenter.flush(state.segmenter)
         state = apply_actions(%{state | segmenter: segmenter, ending?: true}, actions)
         maybe_done(drop_standby(state), [])
+
+      {:ok, %{"type" => "cut", "utterance" => u}} when is_integer(u) and state.utterance == u ->
+        {segmenter, actions} = Segmenter.flush(state.segmenter)
+        state = apply_actions(%{state | segmenter: segmenter}, actions)
+        state = %{state | utterance: u + 1}
+        state = if state.standby, do: state, else: start_standby(state)
+
+        if has_pending_utterance?(state.segments, u) do
+          {:ok, %{state | pending_utterances: MapSet.put(state.pending_utterances, u)}}
+        else
+          frames(state, [{:text, utterance_done_frame(u)}])
+        end
 
       _ ->
         {:ok, state}
@@ -219,7 +239,9 @@ defmodule CommaWeb.DictationSocket do
       %{final?: false} = meta ->
         if meta.text == "", do: observe_first_result(meta)
         state = put_in(state.segments[segment].text, result.text)
-        {:push, {:text, frame("partial", meta.index, result.text)}, state}
+
+        {:push, {:text, frame("partial", meta.index, result.text, Map.get(meta, :utterance))},
+         state}
 
       _ ->
         {:ok, state}
@@ -231,7 +253,9 @@ defmodule CommaWeb.DictationSocket do
     case state.segments[segment] do
       %{final?: false, transcription: pending} = meta when pending in [:queued, :running] ->
         state = put_in(state.segments[segment], %{meta | text: result.text, heard?: true})
-        {:push, {:text, frame("partial", meta.index, result.text)}, state}
+
+        {:push, {:text, frame("partial", meta.index, result.text, Map.get(meta, :utterance))},
+         state}
 
       # Words the provider settled let a waiting transcription's words stand;
       # a final without text is a segment without words.
@@ -319,9 +343,14 @@ defmodule CommaWeb.DictationSocket do
       |> Map.values()
       |> Enum.reject(& &1.final?)
       |> Enum.sort_by(& &1.index)
-      |> Enum.map(&{:text, frame("final", &1.index, &1.text)})
+      |> Enum.map(&{:text, frame("final", &1.index, &1.text, Map.get(&1, :utterance))})
 
-    done(state, finals)
+    utterance_dones =
+      state.pending_utterances
+      |> Enum.sort()
+      |> Enum.map(&{:text, utterance_done_frame(&1)})
+
+    done(%{state | pending_utterances: MapSet.new()}, finals ++ utterance_dones)
   end
 
   def handle_info(_message, state), do: {:ok, state}
@@ -339,6 +368,7 @@ defmodule CommaWeb.DictationSocket do
 
         meta = %{
           index: state.next,
+          utterance: state.utterance,
           text: "",
           final?: false,
           # The provider settled its words, or gave up.
@@ -443,7 +473,24 @@ defmodule CommaWeb.DictationSocket do
         do: Map.delete(state.segments, segment),
         else: Map.put(state.segments, segment, meta)
 
-    maybe_done(%{state | segments: segments}, [{:text, frame("final", meta.index, text)}])
+    u = Map.get(meta, :utterance)
+    pushed = [{:text, frame("final", meta.index, text, u)}]
+
+    {pending, pushed} =
+      if u != nil and MapSet.member?(state.pending_utterances, u) and
+           not has_pending_utterance?(segments, u) do
+        {MapSet.delete(state.pending_utterances, u), pushed ++ [{:text, utterance_done_frame(u)}]}
+      else
+        {state.pending_utterances, pushed}
+      end
+
+    maybe_done(%{state | segments: segments, pending_utterances: pending}, pushed)
+  end
+
+  defp has_pending_utterance?(segments, utterance) do
+    Enum.any?(Map.values(segments), fn meta ->
+      Map.get(meta, :utterance) == utterance and not meta.final?
+    end)
   end
 
   defp start_standby(state) do
@@ -490,8 +537,14 @@ defmodule CommaWeb.DictationSocket do
     {:stop, :normal, close, Map.put(state, :observed?, true)}
   end
 
-  defp frame(type, index, text),
-    do: Jason.encode!(%{"type" => type, "segment" => index, "text" => text})
+  defp frame(type, index, text, utterance) do
+    payload = %{"type" => type, "segment" => index, "text" => text}
+    payload = if utterance != nil, do: Map.put(payload, "utterance", utterance), else: payload
+    Jason.encode!(payload)
+  end
+
+  defp utterance_done_frame(utterance),
+    do: Jason.encode!(%{"type" => "utterance_done", "utterance" => utterance})
 
   # How long the socket lasted; the provider's usage is counted from its audio.
   defp observe(%{started: started}, outcome) do

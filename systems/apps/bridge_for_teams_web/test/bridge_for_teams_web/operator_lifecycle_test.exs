@@ -211,23 +211,20 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   end
 
   test "an AI colleague's 90 days, a leave and the month after", ctx do
-    %{conn: owner_conn, owner: owner, org: org, lead: lead, lead2: lead2, lead3: lead3} = ctx
+    %{owner: owner, org: org, lead: lead, lead2: lead2, lead3: lead3} = ctx
     t0 = now_ms()
 
     # ---- D0: hire ----
     note("D0 hire by the org owner; lead is another member; #{@tz}")
 
-    %{"project" => %{"id" => id}} =
-      owner_conn
-      |> post(api(org, "/operators/hire"), %{
+    {:ok, %{id: id}} =
+      Operators.hire(org, owner, %{
         "name" => "Support colleague",
         "role_template" => "customer_support",
         "charter" => "Answer tickets within a day. Never promise refunds.",
         "lead_user_id" => lead.id,
         "timezone" => @tz
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     project = Repo.get!(Project, id)
@@ -684,8 +681,7 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
     )
 
     hire =
-      as(bystander)
-      |> post(api(org, "/operators/hire"), %{
+      Operators.hire(org, bystander, %{
         "name" => "Support colleague 2",
         "role_template" => "customer_support",
         "charter" => "Answer tickets within four hours.",
@@ -696,15 +692,14 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
 
     check(
       "Handover a member who did not lead it cannot take it over",
-      hire.status == 422,
-      hire.resp_body
+      match?({:error, {:invalid, "handover_from_project_id"}}, hire),
+      inspect(hire)
     )
 
     note("handover: Lead Three hires a successor that takes over")
 
-    %{"project" => %{"id" => next_id}} =
-      as(lead3)
-      |> post(api(org, "/operators/hire"), %{
+    {:ok, %{id: next_id}} =
+      Operators.hire(org, lead3, %{
         "name" => "Support colleague 2",
         "role_template" => "customer_support",
         "charter" => "Answer tickets within four hours.",
@@ -712,8 +707,6 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
         "timezone" => @tz,
         "handover_from_project_id" => id
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     successor = Repo.get!(Project, next_id)
@@ -799,12 +792,15 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
 
     drain_all()
 
-    as(owner)
-    |> patch(api(org, "/projects/#{project.id}/operator"), %{
-      "role_template" => "custom",
-      "charter" => "Answer tickets."
-    })
-    |> json_response(200)
+    project =
+      project
+      |> Ecto.Changeset.change()
+      |> Project.put_operator(%{
+        "operator_role_template" => "custom",
+        "operator_charter" => "Answer tickets.",
+        "operator_lead_user_id" => owner.id
+      })
+      |> Repo.update!()
 
     paused =
       as(owner) |> post(api(org, "/projects/#{project.id}/operator/pause"), %{"paused" => true})
@@ -1448,5 +1444,4 @@ defmodule BridgeForTeamsWeb.OperatorLifecycleTest do
   defp excerpt(prompt), do: prompt |> String.slice(0, 600) |> inspect()
 
   defp api(org, rest), do: "/dashboard/api/v1/orgs/#{org.slug}#{rest}"
-  defp data(%{"data" => data}), do: data
 end

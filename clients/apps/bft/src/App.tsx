@@ -174,7 +174,6 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
               org={route.org}
               orgName={context?.org.name}
               role={context?.org.role}
-              viewerId={context?.user.id}
             />
           )}
         </OrgRoute>
@@ -307,16 +306,6 @@ function OrgPage({ route }: { route: OrgPageRoute }) {
         />
       );
   }
-}
-
-/** A Swarm's Overview, told whether the viewer may open group triage. */
-function ProjectOverviewRoute(
-  props: Omit<Parameters<typeof ProjectOverviewPage>[0], "canTriage">
-) {
-  const { ready } = useOrgShell();
-  return (
-    <ProjectOverviewPage {...props} canTriage={ready?.capabilities.triage ?? false} />
-  );
 }
 
 /** What the pages of one organization share with its shell. */
@@ -511,7 +500,6 @@ function OrgOverview({ org }: { org: string }) {
         org={org}
         orgName={ready?.org.name}
         overview={unauthenticated ? { state: "loading" } : overview}
-        viewerId={ready?.user.id}
       />
     </PageArea>
   );
@@ -723,7 +711,7 @@ function SwarmPage({
           title={(data) => data.project.name}
         >
           {(overview, retry) => (
-            <ProjectOverviewRoute
+            <ProjectOverviewPage
               onRetry={retry}
               org={org}
               overview={overview}

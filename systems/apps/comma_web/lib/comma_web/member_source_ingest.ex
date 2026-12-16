@@ -23,7 +23,9 @@ defmodule CommaWeb.MemberSourceIngest do
   # Adaptive polling intervals:
   # - Active polling sources: 15 minutes (at most 96 bounded collections/day).
   # - Webhook-backed profiles (all enabled sources have active triggers): 60m fallback.
-  # - Billing cooldown active: 2 hours (matches ProactiveCheck billing cooldown).
+  # - Billing cooldown active: 2h -> 6h -> 20h (matches ProactiveCheck stepped cooldown;
+  #   background ingest and webhook reads skip external API calls until expiry or recovery,
+  #   combined with reconnect backoff via `max/2`).
   # - All enabled sources failing with permanent reconnect/identity errors: 1h -> 6h -> 24h.
   # - Zero enabled sources: 24 hours (keeps daily portrait/glossary alive without 96x/day churn).
   @interval_s 15 * 60
@@ -44,7 +46,8 @@ defmodule CommaWeb.MemberSourceIngest do
          true <- workspace["owner_user_id"] == user["id"] do
       _ = retire_legacy_defaults(user, session, group)
 
-      with {:ok, _job} <- insert(%{"group_id" => group, "user_id" => user["id"]}) do
+      with {:ok, job} <- insert(%{"group_id" => group, "user_id" => user["id"]}) do
+        maybe_wake_after_billing_recovery(workspace, user["id"], group, job)
         :ok
       end
     else
@@ -99,6 +102,96 @@ defmodule CommaWeb.MemberSourceIngest do
 
   def wake(_group, _owner), do: :ok
 
+  defp maybe_wake_after_billing_recovery(
+         workspace,
+         owner,
+         group,
+         %Oban.Job{conflict?: true, state: "scheduled"} = job
+       ) do
+    now = SystemsClock.utc_now()
+
+    with {:ok, profile} <- Recommendations.get_runtime_profile(workspace["id"], owner),
+         {:wake, denial_id} <- billing_recovery_wake_key(profile, workspace, now, job) do
+      wake_for_billing_recovery(group, owner, denial_id)
+    else
+      _ -> :ok
+    end
+  end
+
+  defp maybe_wake_after_billing_recovery(_workspace, _owner, _group, _job), do: :ok
+
+  defp billing_recovery_wake_key(profile, workspace, now, job) do
+    billing_deferred? = match?(%{"billing_cooldown_scheduled" => true}, job.meta)
+
+    recovered_denial_id =
+      case job.meta do
+        %{"billing_recovered_denial_id" => id} when is_binary(id) and id != "" -> id
+        _ -> nil
+      end
+
+    with [_ | _] = enabled <- MemberSourceItems.enabled_source_ids(profile),
+         false <- all_permanent_reconnect?(enabled, MemberSourceItems.states(profile.id)) do
+      case ProactiveCheck.billing_cooldown_state(profile.id, now) do
+        %{remaining_s: remaining_s, denial_id: denial_id} when remaining_s > 0 ->
+          if recovered_denial_id != denial_id and ProactiveCheck.billing_recovered?(workspace),
+            do: {:wake, denial_id},
+            else: :skip
+
+        _ ->
+          if billing_deferred?, do: {:wake, nil}, else: :skip
+      end
+    else
+      _ -> :skip
+    end
+  end
+
+  defp wake_for_billing_recovery(group, owner, denial_id) do
+    now = SystemsClock.utc_now()
+    args = %{"group_id" => group, "user_id" => owner}
+
+    {query, meta} =
+      case denial_id do
+        id when is_binary(id) ->
+          q =
+            from(j in Oban.Job,
+              where:
+                j.worker == "CommaWeb.MemberSourceIngest" and
+                  j.state == "scheduled" and
+                  fragment("? = ?", j.args, ^args) and
+                  fragment("coalesce(?->>'billing_recovered_denial_id', '') != ?", j.meta, ^id)
+            )
+
+          {q, %{"billing_cooldown_scheduled" => false, "billing_recovered_denial_id" => id}}
+
+        nil ->
+          q =
+            from(j in Oban.Job,
+              where:
+                j.worker == "CommaWeb.MemberSourceIngest" and
+                  j.state == "scheduled" and
+                  fragment("? = ?", j.args, ^args) and
+                  fragment("coalesce(?->>'billing_cooldown_scheduled', 'false') = 'true'", j.meta)
+            )
+
+          {q, %{"billing_cooldown_scheduled" => false}}
+      end
+
+    from(j in query,
+      update: [
+        set: [
+          state: "available",
+          scheduled_at: ^now,
+          meta: fragment("coalesce(?, '{}'::jsonb) || ?::jsonb", j.meta, ^meta)
+        ]
+      ]
+    )
+    |> Comma.Repo.update_all([])
+
+    :ok
+  rescue
+    _ -> :ok
+  end
+
   defp retire_legacy_defaults(user, session, group) do
     with {:ok, _workspace, ctx, _home} <- HomeMail.context(user, session, group) do
       ProactiveWatch.retire_defaults(ctx, user["id"])
@@ -140,12 +233,16 @@ defmodule CommaWeb.MemberSourceIngest do
          {:ok, workspace} <- Comma.Workspaces.authorize(user, %{}, profile.workspace_id),
          true <- workspace["owner_user_id"] == profile.user_id,
          {:ok, true} <- Proactive.automatic?(workspace["default_group_id"], profile.user_id) do
-      case ingest(workspace, profile.user_id, source_ids: [source_id], proactive: true) do
-        {:ok, outcome} ->
-          Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
+      if not ProactiveCheck.billing_cooldown_active?(profile.id) do
+        case ingest(workspace, profile.user_id, source_ids: [source_id], proactive: true) do
+          {:ok, outcome} ->
+            Logger.info("member_source_ingest signal outcome=#{inspect(outcome)}")
 
-        {:error, reason} ->
-          Logger.warning("member_source_ingest signal failed reason=#{inspect(reason, limit: 3)}")
+          {:error, reason} ->
+            Logger.warning(
+              "member_source_ingest signal failed reason=#{inspect(reason, limit: 3)}"
+            )
+        end
       end
 
       :ok
@@ -169,21 +266,73 @@ defmodule CommaWeb.MemberSourceIngest do
       # Task matters the owner already answered in the Task close here.
       CommaWeb.ProactiveTask.reconcile(ctx, home, owner)
 
-      case ingest(workspace, owner, proactive: true) do
-        {:ok, outcome} ->
-          Logger.info("member_source_ingest outcome=#{inspect(outcome)}")
+      now = SystemsClock.utc_now()
 
-        {:error, reason} ->
-          Logger.warning("member_source_ingest failed reason=#{inspect(reason, limit: 3)}")
-      end
+      {delay_s, meta} =
+        case billing_cooldown_gate(workspace, owner, now) do
+          {:skip, profile, remaining_s} ->
+            Logger.info(
+              "member_source_ingest skipped reason=billing_cooldown remaining_s=#{remaining_s}"
+            )
 
-      delay_s = next_poll_interval_s(workspace, owner)
+            {delay_s, billing_deferred?} =
+              interval_with_billing_flag(
+                profile,
+                MemberSourceItems.states(profile.id),
+                remaining_s,
+                now
+              )
+
+            {delay_s,
+             if(billing_deferred?, do: %{"billing_cooldown_scheduled" => true}, else: %{})}
+
+          mode ->
+            recovered_denial_id =
+              case mode do
+                {:recovered, denial_id} -> denial_id
+                :proceed -> nil
+              end
+
+            bypass_billing? = not is_nil(recovered_denial_id)
+
+            case ingest(workspace, owner,
+                   proactive: true,
+                   bypass_billing_cooldown: bypass_billing?
+                 ) do
+              {:ok, outcome} ->
+                Logger.info("member_source_ingest outcome=#{inspect(outcome)}")
+
+              {:error, reason} ->
+                Logger.warning("member_source_ingest failed reason=#{inspect(reason, limit: 3)}")
+            end
+
+            {delay_s, billing_deferred?} =
+              next_poll_interval(workspace, owner, bypass_billing_cooldown: bypass_billing?)
+
+            meta =
+              %{}
+              |> then(
+                &if(billing_deferred?,
+                  do: Map.put(&1, "billing_cooldown_scheduled", true),
+                  else: &1
+                )
+              )
+              |> then(
+                &if(recovered_denial_id,
+                  do: Map.put(&1, "billing_recovered_denial_id", recovered_denial_id),
+                  else: &1
+                )
+              )
+
+            {delay_s, meta}
+        end
 
       # The running collection is incomplete itself, so its successor is unique
       # only among scheduled collections. Two chains that meet there merge.
       with {:ok, _job} <-
              insert(%{"group_id" => group, "user_id" => owner},
                schedule_in: delay_s,
+               meta: meta,
                unique: [period: :infinity, fields: [:worker, :args], states: [:scheduled]]
              ),
            do: :ok
@@ -213,10 +362,14 @@ defmodule CommaWeb.MemberSourceIngest do
          read = Enum.filter(enabled, &(is_nil(opts[:source_ids]) or &1 in opts[:source_ids])) do
       if enabled == [] and not MemberSourceItems.has_pooled_data?(profile.id) do
         if opts[:proactive] == true do
+          bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
           # The portrait and glossary can still learn from Home messages,
           # memory notes, and Tasks even without external sources.
-          CommaWeb.MemberPortrait.enqueue(profile)
-          CommaWeb.MemberGlossary.enqueue(workspace["id"])
+          CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+
+          CommaWeb.MemberGlossary.enqueue(workspace["id"],
+            bypass_billing_cooldown: bypass_billing?
+          )
         end
 
         {:ok, %{new: 0, changed: 0}}
@@ -227,20 +380,38 @@ defmodule CommaWeb.MemberSourceIngest do
           # Triggers and the proactive consumer serve the owner's automatic
           # messages. Arrivals that Routine records wait for the next chain run.
           if opts[:proactive] == true do
+            bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
             if enabled != [], do: MemberSourceTriggers.ensure(workspace, profile.id)
             # The portrait tells the consumer which arrivals are the owner's.
-            CommaWeb.MemberPortrait.enqueue(profile)
+            CommaWeb.MemberPortrait.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
             # The same day's glossary refresh reads the same Home conversation.
-            CommaWeb.MemberGlossary.enqueue(workspace["id"])
+            CommaWeb.MemberGlossary.enqueue(workspace["id"],
+              bypass_billing_cooldown: bypass_billing?
+            )
+
             # What the owner left open in their own Slack messages, for the notebook.
-            if has_enabled_slack?(profile), do: CommaWeb.OpenThreads.enqueue(profile)
+            if has_enabled_slack?(profile),
+              do: CommaWeb.OpenThreads.enqueue(profile, bypass_billing_cooldown: bypass_billing?)
+
+            CommaWeb.ProactiveAttentionV2.maybe_enqueue(profile,
+              bypass_billing_cooldown: bypass_billing?
+            )
 
             if enabled != [] and
                  (MemberSourceItems.pending?(profile.id) or
                     CommaWeb.ProactiveMeetingPrep.due?(profile.id)) do
-              with {:ok, _job} <- ProactiveCheck.enqueue(profile.id), do: {:ok, counts}
+              with {:ok, _job} <-
+                     ProactiveCheck.enqueue(profile.id, bypass_billing_cooldown: bypass_billing?),
+                   do: {:ok, counts}
             else
-              if enabled != [], do: ProactiveCheck.schedule_wakeup(profile.id)
+              if enabled != [] do
+                ProactiveCheck.schedule_wakeup(
+                  profile.id,
+                  SystemsClock.system_time(:millisecond),
+                  bypass_billing_cooldown: bypass_billing?
+                )
+              end
+
               {:ok, counts}
             end
           else
@@ -253,44 +424,94 @@ defmodule CommaWeb.MemberSourceIngest do
     end
   end
 
-  defp next_poll_interval_s(workspace, owner) do
+  defp billing_cooldown_gate(workspace, owner, now) do
+    case Recommendations.get_runtime_profile(workspace["id"], owner) do
+      {:ok, profile} ->
+        case ProactiveCheck.billing_cooldown_state(profile.id, now) do
+          %{remaining_s: remaining_s, denial_id: denial_id} when remaining_s > 0 ->
+            if ProactiveCheck.billing_recovered?(workspace),
+              do: {:recovered, denial_id},
+              else: {:skip, profile, remaining_s}
+
+          _ ->
+            :proceed
+        end
+
+      _ ->
+        :proceed
+    end
+  end
+
+  defp next_poll_interval(workspace, owner, opts) do
     now = SystemsClock.utc_now()
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
 
     case Recommendations.get_runtime_profile(workspace["id"], owner) do
       {:ok, profile} ->
         states = MemberSourceItems.states(profile.id)
-        cooldown? = ProactiveCheck.billing_cooldown_active?(profile.id, now)
-        next_interval_s(profile, states, cooldown?, now)
+
+        billing_delay_s =
+          if bypass_billing?,
+            do: 0,
+            else: ProactiveCheck.billing_cooldown_remaining_s(profile.id, now)
+
+        interval_with_billing_flag(profile, states, billing_delay_s, now)
 
       _ ->
-        @zero_source_interval_s
+        {@zero_source_interval_s, false}
     end
   end
 
   @doc false
   def next_interval_s(profile, states, billing_cooldown?, now \\ SystemsClock.utc_now()) do
+    {delay_s, _billing_deferred?} =
+      interval_with_billing_flag(profile, states, billing_cooldown?, now)
+
+    delay_s
+  end
+
+  defp interval_with_billing_flag(profile, states, billing_cooldown?, now) do
     enabled = MemberSourceItems.enabled_source_ids(profile)
-    by_id = Map.new(states, &{&1.source_id, &1})
-    enabled_states = for id <- enabled, state = by_id[id], do: state
 
-    cond do
-      enabled == [] ->
-        @zero_source_interval_s
+    if enabled == [] do
+      {@zero_source_interval_s, false}
+    else
+      enabled_states = enabled_source_states(enabled, states)
 
-      billing_cooldown? ->
-        @billing_cooldown_interval_s
+      base_s =
+        cond do
+          all_permanent_reconnect?(enabled, enabled_states) ->
+            reconnect_backoff_s(enabled_states, now)
 
-      length(enabled_states) == length(enabled) and
-          Enum.all?(enabled_states, &permanent_reconnect_state?/1) ->
-        reconnect_backoff_s(enabled_states, now)
+          length(enabled_states) == length(enabled) and
+              Enum.all?(enabled_states, &healthy_webhook_state?/1) ->
+            @webhook_interval_s
 
-      length(enabled_states) == length(enabled) and
-          Enum.all?(enabled_states, &healthy_webhook_state?/1) ->
-        @webhook_interval_s
+          true ->
+            @interval_s
+        end
 
-      true ->
-        @interval_s
+      billing_s =
+        case billing_cooldown? do
+          true -> @billing_cooldown_interval_s
+          delay when is_integer(delay) and delay > 0 -> delay
+          _ -> 0
+        end
+
+      {max(base_s, billing_s), billing_s > base_s}
     end
+  end
+
+  defp enabled_source_states(enabled, states) do
+    by_id = Map.new(states, &{&1.source_id, &1})
+    for id <- enabled, state = by_id[id], do: state
+  end
+
+  defp all_permanent_reconnect?(enabled, states) do
+    enabled_states = enabled_source_states(enabled, states)
+
+    length(enabled_states) == length(enabled) and
+      Enum.all?(enabled_states, &permanent_reconnect_state?/1)
   end
 
   defp permanent_reconnect_state?(%{failure: %{"class" => class}} = state)
@@ -430,7 +651,8 @@ defmodule CommaWeb.MemberSourceIngest do
         :ok =
           MemberSourceItems.retain_sources(
             profile.id,
-            MemberSourceItems.enabled_source_ids(profile) -- withdrawn
+            MemberSourceItems.enabled_source_ids(profile) -- withdrawn,
+            removed_source_ids: withdrawn
           )
 
         {:ok, counts} =

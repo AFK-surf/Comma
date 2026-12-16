@@ -7,6 +7,7 @@ export type AdminSection =
   | "cmft"
   | "billing"
   | "free-models"
+  | "hosted-models"
   | "guest"
   | "audit";
 
@@ -32,6 +33,7 @@ export function adminSectionFromSearch(search: string): AdminSection {
     section === "cmft" ||
     section === "billing" ||
     section === "free-models" ||
+    section === "hosted-models" ||
     section === "guest" ||
     section === "audit"
     ? section

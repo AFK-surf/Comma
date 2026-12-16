@@ -8505,6 +8505,45 @@
       "repair": "rerun_step"
     },
     {
+      "id": "salix-20261216000000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261216000000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261216000000_expand_condensed_workspaces_standing_memory.exs",
+      "checksum": "sha256:8e8ad0a902f29001b2a7fe884073df517d13152eca5fce284ec5e6d8f4eda63f",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/condensed_workspaces.policy_epoch=present",
+        "postgres.column/condensed_workspaces.standing_memories=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
+      "id": "salix-20261216050000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261216050000,
+      "phase": "expand",
+      "source": "systems/apps/salix_store/priv/repo/migrations/20261216050000_add_effect_started_at_to_lark_suite_triage_batches.exs",
+      "checksum": "sha256:c0c3b06922afda9cdca2e9a9801b45ee8c7f22a11a6b73a210179da14f4d989c",
+      "execution": {
+        "transactional": true,
+        "idempotent": true,
+        "lockBudgetSeconds": 5,
+        "timeoutSeconds": 60
+      },
+      "postconditions": [
+        "postgres.column/lark_suite_triage_batches.effect_started_at=present"
+      ],
+      "repair": "rerun_step"
+    },
+    {
       "id": "bridge-20261214100000",
       "owner": "bridge_for_teams",
       "store": "postgres",
@@ -8541,6 +8580,17 @@
       ]
     },
     {
+      "id": "bridge-20261216000001",
+      "owner": "bridge_for_teams",
+      "store": "postgres",
+      "version": 20261216000001,
+      "source": "systems/apps/bridge_for_teams_core/priv/repo/migrations/20261216000001_add_standing_memory_enabled_to_organizations.exs",
+      "checksum": "sha256:40fb26a7446a04291b5ff3240c10f0fef805812cbe6610885391ccc90e9df545",
+      "postconditions": [
+        "bridge_for_teams.migration-ledger/20261216000001=applied-and-schema-ready"
+      ]
+    },
+    {
       "id": "comma-20261215120000",
       "owner": "comma_core",
       "store": "postgres",
@@ -8549,6 +8599,112 @@
       "checksum": "sha256:e326acc028f2920ea62edf3608a75900ee7d51ffb6a3f106ceb0a01bda277fa1",
       "postconditions": [
         "postgres.column/comma_member_source_states.lane_baselines=present-not-null"
+      ]
+    },
+    {
+      "id": "salix-20261216100000",
+      "owner": "salix_store",
+      "store": "postgres",
+      "version": 20261216100000,
+      "source": "systems/apps/salix_store/priv/release_migrations/20261216100000_drop_salix_session_handoffs.exs",
+      "checksum": "sha256:0236779b9c0c5ee840e7943e1b2e1459c8593bc0da19accd0cd138f3a9aef521",
+      "phase": "contract",
+      "compatibility": {
+        "oldRuntimeRead": false,
+        "oldRuntimeWrite": false
+      },
+      "safety": {
+        "destructive": true,
+        "backupRequired": true
+      },
+      "postconditions": [
+        "postgres.table/salix_session_handoffs=absent"
+      ]
+    },
+    {
+      "id": "comma-20261216110000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261216110000,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261216110000_add_prompt_to_comma_oauth_authorize_requests.exs",
+      "checksum": "sha256:6e6e7ea1d47d08dc7a931830dcce9adc538f5a3ce550f0eb8aa7010605d586b5",
+      "postconditions": [
+        "postgres.column/comma_oauth_authorize_requests.prompt=present-nullable",
+        "postgres.column/comma_oauth_authorize_requests.authenticated_session_id=present-nullable",
+        "postgres.column/comma_oauth_authorize_requests.authenticated_kind=present-nullable"
+      ]
+    },
+    {
+      "id": "comma-20261216123500",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261216123500,
+      "phase": "expand",
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261216123500_create_proactive_v2_shadow_tables.exs",
+      "checksum": "sha256:b78cc619d1bfe3ad86b9c6a457ebaad82a3421f7738065d0d4577a062af77869",
+      "postconditions": [
+        "postgres.table/comma_proactive_v2_states=present",
+        "postgres.index/comma_proactive_v2_states_pkey=valid",
+        "postgres.index/comma_proactive_v2_states_user_id_index=valid",
+        "postgres.constraint/comma_proactive_v2_states_sent_digests_bytes=present",
+        "postgres.constraint/comma_proactive_v2_states_shadow_decisions_bytes=present",
+        "postgres.constraint/comma_proactive_v2_states_dirty_nonneg=present",
+        "postgres.constraint/comma_proactive_v2_states_daily_calls_nonneg=present",
+        "postgres.constraint/comma_proactive_v2_states_daily_decisions_nonneg=present",
+        "postgres.table/comma_proactive_v2_notes=present",
+        "postgres.index/comma_proactive_v2_notes_pkey=valid",
+        "postgres.index/comma_proactive_v2_notes_profile_status_updated_index=valid",
+        "postgres.index/comma_proactive_v2_notes_profile_lane_status_index=valid",
+        "postgres.index/comma_proactive_v2_notes_profile_check_at_index=valid",
+        "postgres.constraint/comma_proactive_v2_notes_lane_check=present",
+        "postgres.constraint/comma_proactive_v2_notes_status_check=present",
+        "postgres.constraint/comma_proactive_v2_notes_speaker_tag_check=present",
+        "postgres.constraint/comma_proactive_v2_notes_trust_check=present",
+        "postgres.constraint/comma_proactive_v2_notes_visibility_check=present",
+        "postgres.constraint/comma_proactive_v2_notes_text_bytes=present",
+        "postgres.constraint/comma_proactive_v2_notes_anchor_bytes=present",
+        "postgres.constraint/comma_proactive_v2_notes_when_to_act_bytes=present",
+        "postgres.constraint/comma_proactive_v2_notes_invalid_reason_bytes=present",
+        "postgres.constraint/comma_proactive_v2_notes_invalid_consistency=present",
+        "postgres.column/comma_recommendation_profiles.proactive_v2_revocation_generation=present"
+      ]
+    },
+    {
+      "id": "comma-20261216140000",
+      "owner": "comma_core",
+      "store": "postgres",
+      "version": 20261216140000,
+      "source": "systems/apps/comma_core/priv/repo/migrations/20261216140000_add_issuer_to_oauth_idp_requests_and_codes.exs",
+      "checksum": "sha256:2228b4bbf83fb367dc0f7494579dfe8345bbbdbbbb04ced0ba074f8c45da6043",
+      "postconditions": [
+        "postgres.column/comma_oauth_authorize_requests.issuer=present-nullable",
+        "postgres.column/oauth_tokens.issuer=present-nullable"
+      ]
+    },
+    {
+      "id": "billing-20261216150000",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261216150000,
+      "phase": "expand",
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261216150000_create_billing_hosted_model_policies.exs",
+      "checksum": "sha256:72ee9112945376a0b7b650527b3af9ab142d9528e3a41f722c6eaa11f14dbc8a",
+      "postconditions": [
+        "billing_core.migration-ledger/20261216150000=hosted-model-policies-table-and-seeds-ready"
+      ]
+    },
+    {
+      "id": "billing-20261217000001",
+      "owner": "billing_core",
+      "store": "postgres",
+      "version": 20261217000001,
+      "source": "systems/apps/billing_core/priv/repo/migrations/20261217000001_seed_deepseek_flash_2027_prices.exs",
+      "checksum": "sha256:9baabb7181b5df1b2907833b3f342497b2726c8c64916c39d04bf797f1dd9ace",
+      "execution": {
+        "idempotent": true
+      },
+      "postconditions": [
+        "billing_core.migration-ledger/20261217000001=deepseek-flash-2027-prices-seeded"
       ]
     }
   ],

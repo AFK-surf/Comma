@@ -1,0 +1,139 @@
+// Tests for independent Live Control (`comma.cua.v1`) channel in `comma_core`.
+import "comma_protocol"
+
+fn lc_test_host(kind~ : comma_protocol::ClientKind = comma_protocol::ClientKind::Electron) -> FakeHost {
+  let info = HostInfo::{ ..test_host_info(), client_kind: kind }
+  let h = FakeHost::new(info)
+  h.seed_credential("tok-lc", "s-lc", "u-1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+  h
+}
+
+fn lc_key_json(key_id : String, url : String) -> String {
+  "{\"key_id\":\"" + key_id + "\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_test_secret\",\"sessions_url\":\"" + url + "\"}"
+}
+
+test "live_control: open mints 15m key, rewrites URL, isolates VoiceCall, and revokes on close" {
+  let h = lc_test_host()
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", Some("claude-haiku-5-5"))))
+  debug_assert(h.core.voice_call().phase == VoiceCallPhase::Idle, "VoiceCall untouched by LiveControl")
+  let ok = h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-1", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions"))
+  debug_assert(ok, "minted voice api key")
+  debug_assert(h.live_control_opens.length() == 1, "emitted LiveControlOpen")
+  let (cid, _gen, url, key, first) = h.live_control_opens[0]
+  debug_assert(url == "wss://salix.example.com/v1/agent-groups/g-1/live-control/sessions", "rewritten live-control URL")
+  debug_assert(key == "salix_vk_test_secret", "passes minted key to host only")
+  debug_assert(first.contains("\"session.start\"") && first.contains("\"claude-haiku-5-5\""), "session.start includes model_override")
+  h.lc_open(cid)
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Send("{\"type\":\"frame.prefetch\"}")))
+  debug_assert(h.live_control_sends.length() == 1 && h.live_control_sends[0].1.contains("frame.prefetch"), "forwarded Send frame")
+  h.lc_frame(cid, "{\"type\":\"pong\"}")
+  let evs = h.core.take_live_control_events()
+  debug_assert(evs.length() == 2, "received Opened + Frame events")
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Close))
+  debug_assert(h.live_control_closes == [cid], "emitted LiveControlClose")
+  let del_ok = h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-1", 204, "")
+  debug_assert(del_ok, "revoked voice key on close")
+}
+
+test "live_control: orphan key revoked when closed before mint responds" {
+  let h = lc_test_host()
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Close))
+  let ok = h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-orphan", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions"))
+  debug_assert(ok, "mint response delivered")
+  debug_assert(h.live_control_opens.length() == 0, "must not open socket for closed gen")
+  let del_ok = h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-orphan", 204, "")
+  debug_assert(del_ok, "orphan key immediately revoked")
+}
+
+test "live_control: invalid sessions_url fails closed and revokes key" {
+  let h = lc_test_host()
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-bad", "https://evil.example.com/bad"))
+  debug_assert(h.live_control_opens.length() == 0, "bad URL never opens socket")
+  let del_ok = h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-bad", 204, "")
+  debug_assert(del_ok, "key revoked on bad URL")
+  let evs = h.core.take_live_control_events()
+  debug_assert(evs.length() == 1, "emitted Closed event")
+  match evs[0] {
+    LiveControlEvent::Closed(_, 0, "bad_url") => ()
+    _ => panic("expected Closed(bad_url)")
+  }
+}
+
+test "live_control: non-desktop client fails closed without minting key" {
+  let h = lc_test_host(kind=comma_protocol::ClientKind::Web)
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  debug_assert(h.live_control_opens.length() == 0, "web cannot open live control")
+  let evs = h.core.take_live_control_events()
+  debug_assert(evs.length() == 1, "emitted unavailable Closed")
+}
+
+test "live_control: sign-out while connected sends session.stop, closes socket, and revokes key before gate closes" {
+  let h = lc_test_host()
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-so", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions")), "minted")
+  let cid = h.live_control_opens[0].0
+  h.lc_open(cid)
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.live_control_sends.length() == 1 && h.live_control_sends[0].1.contains("\"session.stop\""), "sign-out sends session.stop")
+  debug_assert(h.live_control_closes == [cid], "sign-out closes socket")
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-so", 204, ""), "sign-out revokes key with original lease")
+}
+
+test "live_control: sign-out during mint drops late response (no new-account revoke; 15m TTL expires server-side)" {
+  let h = lc_test_host()
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-late", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions"))
+  debug_assert(h.live_control_opens.length() == 0, "late mint after sign-out never opens socket")
+  debug_assert(!h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-late", 204, ""), "no DELETE issued after gate closed")
+}
+
+test "live_control: AddAccount and SwitchAccount revoke active key strictly under departing account lease" {
+  let h = lc_test_host()
+  // 1. AddAccount leaving A: sends session.stop + DELETE under A's lease before gate closes.
+  let lease_a = match h.core.lease() { Some(l) => l; None => panic("expected lease A") }
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-add", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions")), "minted vk-add")
+  let cid1 = h.live_control_opens[0].0
+  h.lc_open(cid1)
+  h.cmd(CoreCmd::Extra(ExtraCmd::AddAccount))
+  debug_assert(h.live_control_closes.contains(cid1), "AddAccount closes socket")
+  let mut del_add_ok = false
+  for r in h.sent {
+    if r.req.method == "DELETE" && r.req.path.ends_with("/vk-add") {
+      if r.req.lease is Some(l) && comma_protocol::lease_eq(l, lease_a) { del_add_ok = true }
+    }
+  }
+  debug_assert(del_add_ok, "AddAccount DELETE uses A's lease")
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-add", 204, ""), "revoked vk-add")
+
+  // 2. SwitchAccount A -> B: open LC on A (after switching back), then switch to B -> DELETE uses A's lease, not B's.
+  h.book.kept.push(BookCred::{
+    ref_: h.book.new_ref(), bearer: "tok-b", session_id: "s-b", user_id: "u-2", email: "kai@example.com",
+    expires_at: 2000000000L, audience: h.core.config().api_base_url,
+  })
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u-1")))
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+  let lease_a2 = match h.core.lease() { Some(l) => l; None => panic("expected lease A2") }
+  h.cmd(CoreCmd::LiveControl(LiveControlCmd::Open("ws-1", "dev-1", None)))
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, lc_key_json("vk-sw", "wss://salix.example.com/v1/agent-groups/g-1/voice/sessions")), "minted vk-sw")
+  let cid2 = h.live_control_opens[1].0
+  h.lc_open(cid2)
+  h.cmd(CoreCmd::Extra(ExtraCmd::SwitchAccount("u-2")))
+  debug_assert(h.live_control_closes.contains(cid2), "SwitchAccount closes socket")
+  let mut del_sw_ok = false
+  for r in h.sent {
+    if r.req.method == "DELETE" && r.req.path.ends_with("/vk-sw") {
+      if r.req.lease is Some(l) && comma_protocol::lease_eq(l, lease_a2) && !(match h.core.lease() { Some(lb) => comma_protocol::lease_eq(l, lb); None => false }) {
+        del_sw_ok = true
+      }
+    }
+  }
+  debug_assert(del_sw_ok, "SwitchAccount DELETE uses A's lease, never B's")
+}

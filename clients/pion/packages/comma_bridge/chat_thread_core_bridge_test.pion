@@ -119,3 +119,58 @@ test "reply joins: a send not yet taken joins by the message it replies to, the 
     comma_app_state::ReplyLink::{ message: "draft:d1", reply_to: "crid-1", thread_root: "" },
   ], "the pending reply by its parent, the stream by the last message it answers, as their rows are named: \{joins.length()}")
 }
+
+test "attachment cards keep an agent file's slot, extensionless MIME and blob size" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"text\",\"text\":\"Result\"},{\"type\":\"file\",\"file_name\":\"shot\",\"mime_type\":\"image/png\",\"workspace_path\":\"/uploads/shot\",\"size_bytes\":42},{\"type\":\"file\",\"workspace_path\":\"/uploads/large.png\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":10000001}}]}",
+  ])
+  let v = comma_core::ChatView::{ conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let files = chat_files_of_view(v)
+  debug_assert(files.length() == 2 && files[0].name == "shot" && files[0].mime == "image/png" && files[0].size == 42L, "the extensionless image's metadata")
+  debug_assert(comma_app_state::chat_file_key(files[0]) == "att:m1:1", "the message slot wins over the path")
+  debug_assert(files[1].name == "large.png" && files[1].size == 10000001L, "the path and blob supply missing metadata")
+}
+
+test "an image's title names it, and an ineligible one stays a file card on its message slot" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"m1\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"image\",\"title\":\"chart.png\",\"mime_type\":\"image/png\",\"size\":42},{\"type\":\"image\",\"title\":\"empty.png\",\"mime_type\":\"image/png\",\"size\":0,\"workspace_path\":\"/uploads/empty.png\"},{\"type\":\"image\",\"file_name\":\"blob.png\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":0}},{\"type\":\"image\",\"title\":\"diagram.svg\",\"mime_type\":\"image/svg+xml\",\"workspace_path\":\"/uploads/diagram.png\"}]}",
+  ])
+  let v = comma_core::ChatView::{ conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let files = chat_files_of_view(v)
+  debug_assert(files.length() == 4, "four attachments: \{files.length()}")
+  debug_assert(files[0].name == "chart.png" && comma_app_state::chat_file_previews_as_image(files[0]), "the title names an inline image")
+  debug_assert(!comma_app_state::chat_file_previews_as_image(files[1]) && !comma_app_state::chat_file_previews_as_image(files[2]), "a declared empty file stays a file card")
+  debug_assert(files[3].name == "diagram.svg" && !comma_app_state::chat_file_previews_as_image(files[3]), "an SVG stays a file card")
+  for f in files {
+    debug_assert(comma_app_state::chat_file_key(f).starts_with("att:m1:"), "no fallback to the workspace path: \{comma_app_state::chat_file_key(f)}")
+  }
+}
+
+test "an attachment's name and type come from its last path segment, never a directory, a dotfile or a trailing slash" {
+  let rows = ctb_rows([
+    "{\"message_id\":\"m2\",\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag-w\",\"content\":[{\"type\":\"image\",\"file_name\":\"/dir/.png\"},{\"type\":\"image\",\"file_name\":\"/dir.png/README\"},{\"type\":\"image\",\"mime_type\":\"image/png\"},{\"type\":\"image\",\"workspace_path\":\"/dir/\",\"mime_type\":\"image/png\"},{\"type\":\"image\",\"mime_type\":\"image/png\",\"blob_ref\":{\"kind\":\"blob\",\"uuid\":\"0123456789abcdef0123456789abcdef\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":5}},{\"type\":\"file\",\"file_name\":\"a.png\",\"mime_type\":\"image/png\",\"size\":0,\"size_bytes\":42},{\"type\":\"image\",\"mime_type\":\"image/png\",\"blob_ref\":{}},{\"type\":\"image\",\"mime_type\":\"image/png\",\"blob_ref\":{\"uuid\":\"0123456789ABCDEF0123456789ABCDEF\",\"hash\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":5}}]}",
+  ])
+  let v = comma_core::ChatView::{ conversation_id: "t1", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+  let files = chat_files_of_view(v)
+  debug_assert(files.length() == 8, "eight attachments: \{files.length()}")
+  debug_assert(comma_protocol::infer_mime_from_name("/dir/.png") == "" && comma_protocol::infer_mime_from_name("/dir.png/README") == "", "no type made up from a directory or a dotfile")
+  debug_assert(comma_protocol::infer_mime_from_name("C:\\a.v1\\b.PNG?x=1#y") == "image/png", "the last segment's suffix")
+  debug_assert(!comma_app_state::chat_file_previews_as_image(files[0]) && !comma_app_state::chat_file_previews_as_image(files[1]), "a dotfile or a directory dot stays a file card: \{files[0].mime} \{files[1].mime}")
+  debug_assert(files[2].name == "" && !comma_app_state::chat_file_previews_as_image(files[2]), "no name, path or blob stays a file card: \{files[2].name}")
+  debug_assert(files[3].name == "" && !comma_app_state::chat_file_previews_as_image(files[3]), "a trailing slash names nothing: \{files[3].name}")
+  debug_assert(files[4].name == "attachment" && comma_app_state::chat_file_previews_as_image(files[4]), "an agent's blob is an attachment: \{files[4].name}")
+  debug_assert(files[5].size == -1L && !comma_app_state::chat_file_previews_as_image(files[5]), "a declared size decides before size_bytes: \{files[5].size}")
+  debug_assert(files[6].name == "" && files[7].name == "" && !comma_app_state::chat_file_previews_as_image(files[6]) && !comma_app_state::chat_file_previews_as_image(files[7]), "an empty or malformed blob_ref is no blob: \{files[6].name} \{files[7].name}")
+}
+
+test "optimistic sends keep their own time across a long idle gap" {
+  for stamp in [0L, -1L, 1796583600000L, 1796583600L] {
+    let rows = ctb_rows(["{\"message_id\":\"old\",\"kind\":\"message\",\"created_at\":1796580000.0,\"actor_type\":\"user\",\"user_id\":\"user-lin\",\"content\":[{\"type\":\"text\",\"text\":\"Earlier\"}]}"])
+    rows.push(comma_core::ChatRow::Outgoing(comma_core::PendingSend::{ client_request_id: "pending", text: "Later", status: comma_core::SendStatus::Sending, created_at: stamp, message_type: None }))
+    let v = comma_core::ChatView::{ conversation_id: "c", group_id: "g", title: "", rows, composer: "", has_older: false, older_cursor: "", loading: false, loading_older: false, live: false, error: None, history_known: true, reply_to: None, participant_status: None, sync_warning: "", activity: None, reply_wait: comma_core::ReplyWait::NotAwaited }
+    let msgs = thread_of(Some(v))
+    debug_assert(msgs.length() == 2 && msgs[0].at_ms == 1796580000000L && msgs[1].id == "pending", "history then pending")
+    let want = if stamp <= 0L { 1796580000000L } else { 1796583600000L }
+    debug_assert(msgs[1].at_ms == want, "pending \{stamp}: expected \{want}, got \{msgs[1].at_ms}")
+  }
+}

@@ -138,6 +138,11 @@ defmodule SalixIM.ConversationServer do
   def set_task_status(_group_id, _conversation_id, _status, _version, _user_id),
     do: {:error, {:bad_request, "expected_updated_at must be a positive integer"}}
 
+  def append_quick_cua_turn(group_id, task_id, router_id, attrs),
+    do: call(group_id, task_id, {:append_quick_cua_turn, router_id, attrs})
+
+  def close_quick_cua_task(group_id, task_id), do: call(group_id, task_id, :close_quick_cua_task)
+
   @doc false
   def cancel_quick_cua_if_active(group_id, conversation_id)
       when is_binary(group_id) and group_id != "" and is_binary(conversation_id) and

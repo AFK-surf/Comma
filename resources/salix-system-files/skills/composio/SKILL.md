@@ -89,6 +89,15 @@ params={...})` with `connect_id="internal"` inside params.
 3. Run it with `composio.execute`. The provider data is in the result's
    `data` field. When the group has several connections for one toolkit,
    pin one with `connected_account_id`.
+4. For `GMAIL_SEND_EMAIL`, `GMAIL_REPLY_TO_THREAD`, and
+   `GMAIL_CREATE_EMAIL_DRAFT`, you can pass an optional verified Gmail Send-As
+   alias in `from_email`. For sent messages, check `actual_from` and
+   `from_alias_applied` in `data`; for drafts, check `actual_from` and
+   `draft_from_matched` (Gmail verifies Send-As aliases only when a draft is
+   actually sent). The `from_email` path requires a raw Gmail `thread_id` (no
+   prefixed IDs) and does not support extra arguments such as attachments,
+   signatures, or timezone/quote options; omit `from_email` when those are
+   needed.
 
 ## Failure Playbook
 

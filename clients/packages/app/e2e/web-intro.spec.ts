@@ -35,7 +35,7 @@ test("a first sign-in on the web shows the intro card, not the onboarding, until
     // Read once its entrance has settled.
     await card.evaluate(async (element) => {
       await Promise.allSettled(
-        element.getAnimations({ subtree: true }).map((animation) => animation.finished)
+        element.getAnimations().map((animation) => animation.finished)
       );
     });
     expect(

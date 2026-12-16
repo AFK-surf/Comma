@@ -128,6 +128,90 @@ defmodule BillingStripe.PriceSyncTest do
     assert Enum.count(calls, &match?({:price, _, _}, &1)) == 3
   end
 
+  test "pre-sync keeps the exclusive personal price closed until its sale flag is synchronized" do
+    %{packages: packages, versions: versions} = catalog = Comma.Billing.PricingV1.catalog()
+    personal = Enum.find(versions, &(&1.package_code == "comma_personal"))
+    package = Enum.find(packages, &(&1.code == "comma_personal"))
+    catalog = %{catalog | packages: [package], versions: [personal]}
+    key = personal.provider_lookup_key
+
+    assert {:ok, %{provider_prices: [%{metadata: %{"comma_purchasable" => false}}]}} =
+             BillingStripe.sync_prices(catalog)
+
+    assert {:price,
+            %{
+              metadata: created_metadata,
+              lookup_key: ^key,
+              unit_amount: 990,
+              recurring: %{interval: "month"},
+              tax_behavior: "exclusive"
+            }, _} =
+             Enum.find(stripe_calls(), &match?({:price, _, _}, &1))
+
+    refute Map.has_key?(created_metadata, :comma_purchasable)
+    opts = [dry_run: true, verify_local_mapping: true]
+    sale_check = [dry_run: true, require_purchasable: true]
+
+    assert {:ok, %{provider_prices: [%{metadata: %{"comma_purchasable" => false}}]}} =
+             BillingStripe.sync_prices(catalog, opts)
+
+    assert {:error, {:provider_price_not_purchasable, ^key}} =
+             BillingStripe.sync_prices(catalog, sale_check)
+
+    Agent.update(BillingStripe.TestAPI.Recorder, fn calls ->
+      Enum.map(calls, fn
+        {:price, params, opts} ->
+          {:price, put_in(params, [:metadata, :comma_purchasable], "true"), opts}
+
+        call ->
+          call
+      end)
+    end)
+
+    assert {:error, {:provider_price_mapping_conflict, ^key}} =
+             BillingStripe.sync_prices(catalog, sale_check)
+
+    assert {:ok, _} = BillingStripe.sync_prices(catalog)
+
+    assert {:ok, %{provider_prices: [%{metadata: %{"comma_purchasable" => true}}]}} =
+             BillingStripe.sync_prices(catalog, sale_check)
+
+    Agent.update(BillingStripe.TestAPI.Recorder, fn calls ->
+      Enum.map(calls, fn
+        {:price, params, opts} -> {:price, %{params | tax_behavior: "inclusive"}, opts}
+        call -> call
+      end)
+    end)
+
+    assert {:error, {:provider_price_drift, ^key, :tax_behavior}} =
+             BillingStripe.sync_prices(catalog, opts)
+  end
+
+  test "a bridge price must point at a product marked bridge" do
+    %{packages: [package | _], versions: [version | _]} = catalog()
+    package = %{package | surface: "bridge"}
+    version = %{version | surface: "bridge"} |> Map.put(:tax_behavior, "exclusive")
+    catalog = %{catalog() | packages: [package], versions: [version]}
+
+    assert {:ok, _} = BillingStripe.sync_prices(catalog)
+
+    assert {:ok, _} =
+             BillingStripe.sync_prices(catalog, dry_run: true, verify_local_mapping: true)
+
+    Agent.update(BillingStripe.TestAPI.Recorder, fn calls ->
+      Enum.map(calls, fn
+        {:product, params, opts} ->
+          {:product, put_in(params, [:metadata, :surface], "comma"), opts}
+
+        call ->
+          call
+      end)
+    end)
+
+    assert {:error, {:provider_product_drift, "test_value"}} =
+             BillingStripe.sync_prices(catalog, dry_run: true)
+  end
+
   test "fails fast when an existing Stripe lookup key points at incompatible terms" do
     SystemsRuntime.put_env(:billing_stripe, :stripe_api, __MODULE__.DriftAPI)
 

@@ -1,0 +1,9 @@
+test "Swarm paths escape each id and the title takes 200 Unicode characters of the first line" {
+  debug_assert(swarm_request_detail_path("w/1", "a/b") == "/v1/comma/workspaces/w%2F1/swarm-requests/a%2Fb", "path")
+  debug_assert(swarm_requests_before_path("w", "a+b") == "/v1/comma/workspaces/w/swarm-requests?before=a%2Bb", "cursor")
+  let mut title = ""
+  for _ in 0..<200 { title = title + "中" }
+  let words = title + "x\nmore"
+  let j = send_swarm_request_body("o", "s", words, "key")
+  debug_assert(j.get_str("title") == Some(title) && j.get_str("content") == Some(words) && j.get_str("client_request_id") == Some("key"), "title and original content")
+}

@@ -4,6 +4,7 @@
 // and the installed list.
 
 import "comma_app_state"
+import "comma_ui"
 import "ui"
 import "view"
 
@@ -50,7 +51,7 @@ test "Chat: a turn's chips send their words; Tab in the empty composer takes the
   t.dispose()
 }
 
-test "Chat: Reply (the message's menu) quotes a message over the composer; the close button lets it go; a send goes as the reply" {
+test "Chat: Reply (the message's menu) gathers the thread without a second quote; Escape closes it; a send goes as the reply" {
   let (m, fx, t) = smoke_task_page()
   // (the menu at the pointer comes over the thread's words as it opens)
   ui::words_over_known([("", 8)])
@@ -65,10 +66,11 @@ test "Chat: Reply (the message's menu) quotes a message over the composer; the c
     Some(r) => debug_assert(r.message_id == "m-t2" && r.thread == "t-smoke" && r.from == "Worker" && r.excerpt == "简报已完成：", "the target: \{r.excerpt}")
     None => debug_assert(false, "Reply set no target")
   }
-  debug_assert(shows(t, "Worker: 简报已完成："), "the quote over the composer: \{joined(drawn_words(t))}")
-  t.click(view::Role::Button, label=msg("common_close") + " " + msg("chat_reply"))
-  t.run_for(300.0)
-  debug_assert(m.reply_target.get() == None && !shows(t, "Worker: 简报已完成："), "closed: no quote")
+  let gathered = fn() { t.query(view::Role::Group, label=msg("chat_reply_thread")) is Some(_) }
+  debug_assert(gathered() && !shows(t, "Worker: 简报已完成："), "the thread alone shows the message")
+  m.act(comma_app_state::AppAction::Key(comma_app_state::key("Escape"), 0.0, true))
+  t.run_for(400.0)
+  debug_assert(m.reply_target.get() == None && !gathered(), "Escape closes the thread")
   t.right_click(wx + 4.0, wy + 4.0)
   t.run_for(300.0)
   t.click(view::Role::MenuItem, label=msg("chat_reply"))
@@ -78,7 +80,31 @@ test "Chat: Reply (the message's menu) quotes a message over the composer; the c
   t.key(ui::key_enter)
   t.run_for(300.0)
   debug_assert(fx.contains(comma_app_state::Effect::SendReply("t-smoke", "Agreed", "m-t2")), "sent as the reply")
-  debug_assert(m.reply_target.get() == None && !shows(t, "Worker: 简报已完成："), "sent: the quote goes")
+  debug_assert(m.reply_target.get() == None && gathered(), "sent: the thread stays open")
+  t.dispose()
+}
+
+test "Chat: a composer without a reply layer shows the quote and its close button" {
+  let m = comma_app_state::AppModel::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = composer_zone(root, fn(_s : String) { () }, model=m, thread="t-smoke")
+  }, w=720.0, h=280.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(300.0)
+  let choose = fn() { m.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ thread: "t-smoke", message_id: "m-t2", from: "Worker", excerpt: "简报已完成：" })) }
+  choose()
+  t.run_for(300.0)
+  debug_assert(shows(t, "Worker: 简报已完成："), "the quote over the composer")
+  t.click(view::Role::Button, label=msg("common_close") + " " + msg("chat_reply"))
+  t.run_for(300.0)
+  debug_assert(m.reply_target.get() == None && !shows(t, "Worker: 简报已完成："), "closed: no quote")
+  choose()
+  t.run_for(300.0)
+  m.act(comma_app_state::AppAction::ReplyThreadLayer("other", true))
+  t.run_for(100.0)
+  debug_assert(shows(t, "Worker: 简报已完成："), "another conversation's layer leaves the quote")
+  m.act(comma_app_state::AppAction::ReplyThreadLayer("t-smoke", true))
+  t.run_for(300.0)
+  debug_assert(!shows(t, "Worker: 简报已完成：") && m.reply_target.get() is Some(_), "a layer mounted later takes over without losing the pick")
   t.dispose()
 }
 
@@ -325,7 +351,7 @@ test "Plugins: the MCPs tab lists the MCP servers and searches them; View all li
   t.dispose()
 }
 
-test "Chat: Reply on the Router's reply in Home quotes it over Home's composer; an excerpt never cuts an emoji in two" {
+test "Chat: Reply on the Router's reply in Home opens its thread; an excerpt never cuts an emoji in two" {
   let m2 = comma_app_state::AppModel::new(chat=comma_app_state::fixture_home_chat())
   let t2 = page(m2)
   // (the menu fading in over the words it was asked on: its motion)
@@ -341,7 +367,7 @@ test "Chat: Reply on the Router's reply in Home quotes it over Home's composer; 
     Some(r) => debug_assert(r.thread == "home" && r.message_id == "m-2", "Home's reply target")
     None => debug_assert(false, "no target")
   }
-  debug_assert(shows(t2, "Comma: 本周发布计划"), "quoted over Home's composer: \{joined(drawn_words(t2))}")
+  debug_assert(t2.query(view::Role::Group, label=msg("chat_reply_thread")) is Some(_) && shows(t2, "本周发布计划") && !shows(t2, "Comma: 本周发布计划"), "Home shows the message in its thread alone")
   t2.dispose()
   let a138 = { let sb = StringBuilder::new(); for _ in 0..<138 { sb.write_string("a") }; sb.to_string() }
   let long = a138 + "😀" + "tail"

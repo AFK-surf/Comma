@@ -1,0 +1,375 @@
+// A real composer send precedes the bridge's pending row, acknowledgement and streaming reply.
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn send_scroll_turn(m : comma_app_state::AppModel, t : ui::Tester, sc : view::Scroll, thread : String, base : Array[comma_app_state::Message], n : Int, composer~ : Bool = true) -> Array[comma_app_state::Message] {
+  let cr = "cr-\{n}"
+  let words = "Draft report \{n}"
+  let at = comma_app_state::fixture_now_ms + n.to_int64() * 90L * 60000L
+  if composer {
+    let fx = cas_effects(m)
+    let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    let field = fields[fields.length() - 1].rect
+    t.tap(field.0 + field.2 * 0.5, field.1 + field.3 * 0.5)
+    t.type_text(words)
+    t.run_for(150.0)
+    if n == 2 {
+      let vh = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect.3
+      debug_assert(sc.most() - sc.drawn_now() < 2.0 * vh, "within glide range")
+    }
+    t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+    debug_assert(fx.contains(comma_app_state::Effect::SendMessage(thread, words)), "composer sent \{words} to \{thread}")
+  }
+  let region = fn() {
+    let areas = t.all(view::Role::ScrollArea, label=msg("chat_region"))
+    areas[areas.length() - 1].rect
+  }
+  let pending = comma_app_state::Message::{ id: cr, from: "", at_ms: at, parts: [comma_app_state::Part::Said(words)] }
+  let sent = comma_app_state::Message::{ ..pending, id: "sent-\{n}" }
+  for row in [pending, sent] {
+    m.act(comma_app_state::AppAction::SentRows(thread, [(row.id, cr, n)]))
+    m.act(comma_app_state::AppAction::ChatLoaded(thread, cas_join(base, [row])))
+    t.frame(ms=16.0)
+    if n == 2 && row.id == cr {
+      debug_assert(sc.glides_to_foot(), "the second send glides from the previous turn")
+    }
+    t.run_shown(800.0)
+    let area = region()
+    let y = ton_said_y(t, words)
+    debug_assert(sc.at_foot_now() && (sc.most() - sc.drawn_now()).abs() <= 1.0 && y >= area.1 && y + 24.0 <= area.1 + area.3, "\{row.id} visible at foot: y=\{y} at=\{sc.drawn_now()} most=\{sc.most()} foot=\{sc.at_foot_now()}")
+  }
+  let area = region()
+  let stamp = comma_app_state::message_stamp(at, m.clock.get(), false)
+  let limit = sc.drawn_now() + ton_said_y(t, stamp) - area.1 - chat_thread_inset
+  let mut body = "Release report:"
+  let mut rows = cas_join(base, [sent])
+  // Feed the same 45 paragraphs in batches or continuously, one per frame.
+  for i in 0..<(if composer { 16 } else { 46 }) {
+    if i > 0 {
+      body = body + if !composer { "\n\nSection \{i}" } else { "\n\nSection \{i}\n\nThe checks passed.\n\nMore details follow." }
+    }
+    let reply = comma_app_state::Message::{ id: "draft:\{n}", from: "Worker", at_ms: at + 1000L, parts: [comma_app_state::Part::Markdown(body)] }
+    let next = cas_join(base, [sent, reply])
+    if i > 0 {
+      debug_assert(tail_markdown_stream_delta(rows, next) == Some(body), "incremental markdown \{i}")
+    }
+    rows = next
+    m.act(comma_app_state::AppAction::ChatLoaded(thread, rows))
+    for frame in 0..<(if composer { 4 } else { 1 }) {
+      t.frame(ms=16.0)
+      let expected = if sc.most() < limit { sc.most() } else { limit }
+      debug_assert((sc.drawn_now() - expected).abs() <= 1.0, "chunk \{i} frame \{frame}: at=\{sc.drawn_now()} most=\{sc.most()} limit=\{limit}")
+    }
+  }
+  t.run_shown(400.0)
+  debug_assert(sc.most() > 150.0 && sc.follows_now() && !sc.at_foot_now() && (ton_said_y(t, stamp) - area.1 - chat_thread_inset).abs() <= 1.0, "turn \{n} capped at its timestamp")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_back_to_bottom")) is Some(_), "Back to bottom shown")
+  rows
+}
+
+fn send_scroll_home(count : Int, twice~ : Bool = false, away~ : Bool = false) -> Unit {
+  let base = cas_messages(count)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  debug_assert(sc.at_foot_now() && (sc.most() == 0.0) == (count == 2), "Home starts at its foot")
+  if away {
+    let a = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+    t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -1200.0)
+    t.run_shown(600.0)
+    debug_assert(!sc.follows_now(), "reading history")
+  }
+  let first = send_scroll_turn(m, t, sc, "home", base, 1, composer=!away)
+  if twice {
+    let _ = send_scroll_turn(m, t, sc, "home", first, 2)
+  }
+  cas_done(t)
+}
+
+test "Send scroll: Home follows from the bottom through acknowledgement and streaming" {
+  send_scroll_home(30)
+}
+
+test "Send scroll: short Home grows past one screen" {
+  send_scroll_home(2)
+}
+
+test "Send scroll: a second send glides from a capped turn" {
+  send_scroll_home(30, twice=true)
+}
+
+test "Send scroll: a send outside the composer returns from history" {
+  send_scroll_home(30, away=true)
+}
+
+test "Send scroll: Task follows the pending and confirmed send" {
+  let base = cas_messages(30)
+  let m = cas_task_model("t-long", base)
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  debug_assert(sc.most() > 0.0 && sc.at_foot_now(), "Task starts at its foot")
+  let _ = send_scroll_turn(m, t, sc, "t-long", base, 1)
+  cas_done(t)
+}
+
+test "Send scroll: Back to bottom glides and follows the next message" {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m)
+  let sc = made[made.length() - 1]
+  let a = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -350.0)
+  t.run_shown(600.0)
+  t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+  t.frame(ms=16.0)
+  debug_assert(sc.glides_to_foot(), "gliding back")
+  t.run_shown(800.0)
+  debug_assert(sc.at_foot_now(), "landed")
+  let before = sc.most()
+  m.act(comma_app_state::AppAction::ChatLoaded("home", csg_streamed(base, 3)))
+  t.run_shown(400.0)
+  debug_assert(sc.at_foot_now() && sc.most() > before && (sc.most() - sc.drawn_now()).abs() <= 1.0, "following after landing")
+  cas_done(t)
+}
+
+test "Send scroll: Inbox follows through acknowledgement and streaming" {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("t-smoke"))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", base))
+  let (t, made) = cas_tester(m)
+  let _ = send_scroll_turn(m, t, made[made.length() - 1], "t-smoke", base, 1)
+  cas_done(t)
+}
+
+test "Send scroll: an oversized send holds its start on the first frame" {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let fx = cas_effects(m)
+  let (t, made) = cas_tester(m, h=390.0)
+  let sc = made[made.length() - 1]
+  let mut words = "Report"
+  for i in 0..<100 {
+    words = words + "\nSection \{i}"
+  }
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text(words)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  debug_assert(fx.contains(comma_app_state::Effect::SendMessage("home", words)), "sent the whole report")
+  let row = ton_ask_row("cr-report", words)
+  m.act(comma_app_state::AppAction::SentRows("home", [(row.id, row.id, 1)]))
+  m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(base, [row])))
+  t.frame(ms=16.0)
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let y = ton_said_y(t, comma_app_state::message_stamp(row.at_ms, m.clock.get(), false))
+  debug_assert(sc.most() - sc.drawn_now() > area.3 && (y - area.1 - chat_thread_inset).abs() <= 1.0, "first frame: stamp=\{y} target=\{area.1 + chat_thread_inset} at=\{sc.drawn_now()} most=\{sc.most()} height=\{area.3}")
+  cas_done(t)
+}
+
+test "Send scroll: a Task in the sidebar follows its own composer" {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(chat=[])
+  let (t, made) = cas_tester(m, w=1920.0)
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask("t-q4")))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-q4", base))
+  t.run_shown(800.0)
+  let _ = send_scroll_turn(m, t, made[made.length() - 1], "t-q4", base, 1)
+  cas_done(t)
+}
+
+test "Send scroll: a gathered reply thread follows its own streaming reply" {
+  let m = rtg_model(rtg_short(), rtg_short_links())
+  let fx = cas_effects(m)
+  let (t, _) = rtg_page(m)
+  rtg_open(m, "m2")
+  t.run_for(800.0)
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("Draft report")
+  t.run_for(150.0)
+  t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+  debug_assert(fx.contains(comma_app_state::Effect::SendReply("t-smoke", "Draft report", "m2")), "sent in the open thread")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatReplyJoins([rtg_link("cr", "m2", ""), rtg_link("draft:d", "cr", "")]))))
+  let sent = cas_join(rtg_short(), [rtg_said("cr", "Draft report", 6)])
+  let mut body = "Release report:"
+  for i in 0..<16 {
+    body = body + "\n\nSection \{i}\n\nThe checks passed."
+    m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", cas_join(sent, [rtg_agent("draft:d", body, 7)])))
+    t.run_for(300.0)
+    debug_assert(rtg_back(t) == 0, "gathered thread stays at its foot through chunk \{i}")
+  }
+  let area = t.get(view::Role::ScrollArea, label=msg("chat_reply_thread")).rect
+  let y = rtg_y(t, "Section 15")
+  debug_assert(y >= area.1 && y < area.1 + area.3, "latest section in sight: \{y}")
+  rtg_done(t)
+}
+
+fn send_scroll_edge(t : ui::Tester, m : comma_app_state::AppModel, base : Array[comma_app_state::Message], n : Int, words : String, composer~ : Bool = true, thread~ : String = "home") -> Array[comma_app_state::Message] {
+  if composer {
+    let fx = cas_effects(m)
+    let fields = t.all(view::Role::TextField, label=msg("chat_composer_placeholder"))
+    let field = fields[fields.length() - 1].rect
+    t.tap(field.0 + field.2 * 0.5, field.1 + field.3 * 0.5)
+    t.type_text(words)
+    t.frame(ms=8.0)
+    t.click(view::Role::Button, label=msg("ui_ai_send_message"))
+    debug_assert(fx.contains(comma_app_state::Effect::SendMessage(thread, words)), "sent turn \{n}")
+  }
+  let row = comma_app_state::Message::{ ..ton_ask_row("cr-\{n}", words), at_ms: comma_app_state::fixture_now_ms + n.to_int64() * 90L * 60000L }
+  let rows = cas_join(base, [row])
+  m.act(comma_app_state::AppAction::SentRows(thread, [(row.id, row.id, n)]))
+  m.act(comma_app_state::AppAction::ChatLoaded(thread, rows))
+  rows
+}
+
+fn send_scroll_report() -> String {
+  let mut words = "Report"
+  for i in 0..<100 {
+    words = words + "\nSection \{i}"
+  }
+  words
+}
+
+fn send_scroll_stamp(t : ui::Tester, m : comma_app_state::AppModel, rows : Array[comma_app_state::Message]) -> Double {
+  ton_said_y(t, comma_app_state::message_stamp(rows[rows.length() - 1].at_ms, m.clock.get(), false))
+}
+
+test "Send scroll: an oversized external send from history starts at its top" (world : World) {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m, h=390.0)
+  let sc = made[made.length() - 1]
+  let a = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -1200.0)
+  t.run_shown(600.0)
+  debug_assert(!sc.follows_now(), "away")
+  let rows = send_scroll_edge(t, m, base, 1, send_scroll_report(), composer=false)
+  t.frame(ms=16.0)
+  let y = send_scroll_stamp(t, m, rows)
+  io_println("away tall: first=\{y} target=\{a.1 + chat_thread_inset} follows=\{sc.follows_now()} at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(sc.follows_now(), "the tall send follows from its first frame")
+  debug_assert((y - a.1 - chat_thread_inset).abs() <= 1.0, "first frame holds the top")
+  m.act(comma_app_state::AppAction::ChatLoaded("home", csg_streamed(rows, 10)))
+  t.run_shown(600.0)
+  io_println("away tall: after growth follows=\{sc.follows_now()} at=\{sc.drawn_now()} most=\{sc.most()}")
+  debug_assert(sc.follows_now(), "the tall send keeps following as the reply grows")
+  debug_assert((send_scroll_stamp(t, m, rows) - y).abs() <= 1.0, "held through growth")
+  t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+  t.run_shown(800.0)
+  debug_assert(sc.at_foot_now(), "button returns to the end")
+  cas_done(t)
+}
+
+fn send_scroll_glide(action : String) -> Unit {
+  let base = cas_messages(30)
+  let m = comma_app_state::AppModel::new(tasks=[], chat=base)
+  let (t, made) = cas_tester(m, h=460.0)
+  let sc = made[made.length() - 1]
+  let a = t.get(view::Role::ScrollArea, label=msg("chat_region")).rect
+  let target = a.1 + chat_thread_inset
+  let mut rows = base
+  if action == "near" {
+    t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -10.0)
+    t.run_shown(600.0)
+    debug_assert((sc.most() - sc.drawn_now() - 10.0).abs() <= 1.0, "ten pixels away")
+  } else {
+    let first = send_scroll_edge(t, m, base, 1, "First", composer=false)
+    rows = csg_streamed(first, 8)
+    m.act(comma_app_state::AppAction::ChatLoaded("home", rows))
+    t.run_shown(800.0)
+    let gap = sc.most() - sc.drawn_now()
+    debug_assert(sc.follows_now() && gap > 32.0 && gap < 2.0 * a.3, "first turn capped within range: \{gap} vh=\{a.3}")
+  }
+  let second = send_scroll_edge(t, m, rows, 2, if action == "tall" { send_scroll_report() } else { "Second" })
+  // Send becomes the dictation button. Keep its hover tooltip out of the moving transcript.
+  t.move_to(a.0 + 8.0, a.1 + a.3 * 0.5)
+  debug_assert(sc.glides_to_foot(), "second send starts a glide gap=\{sc.most() - sc.drawn_now()} vh=\{a.3}")
+  if action == "back" {
+    t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
+  }
+  t.frame(ms=8.0)
+  if action == "wheel" {
+    t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -180.0)
+    t.run_shown(600.0)
+    let at = sc.drawn_now()
+    m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(second, [ton_long_reply("more")])))
+    t.run_shown(600.0)
+    debug_assert(!sc.follows_now() && (sc.drawn_now() - at).abs() <= 1.0, "the wheel keeps control")
+  } else if action == "tall" {
+    for i in 0..<60 {
+      t.frame(ms=16.0)
+      let y = send_scroll_stamp(t, m, second)
+      debug_assert(y < 0.0 || y >= target - 1.0, "overshoot at \{i}: y=\{y} target=\{target}")
+    }
+    let y = send_scroll_stamp(t, m, second)
+    debug_assert((y - target).abs() <= 1.0, "second turn held at \{target}, got \{y}")
+  } else {
+    let last = if action == "third" {
+      debug_assert(sc.glides_to_foot(), "third send during glide")
+      send_scroll_edge(t, m, second, 3, "Third")
+    } else { second }
+    t.run_shown(800.0)
+    m.act(comma_app_state::AppAction::ChatLoaded("home", cas_join(last, [ton_long_reply("more")])))
+    t.run_shown(800.0)
+    if action == "back" {
+      debug_assert(sc.at_foot_now(), "explicit return cancels the pending limit")
+    } else {
+      let y = send_scroll_stamp(t, m, last)
+      debug_assert((y - target).abs() <= 1.0, "latest turn anchored at \{target}, got \{y}")
+    }
+  }
+  cas_done(t)
+}
+
+test "Send scroll: wheel interrupts a glide" { send_scroll_glide("wheel") }
+test "Send scroll: explicit return during a glide cancels the pending limit" { send_scroll_glide("back") }
+test "Send scroll: third send supersedes the gliding second turn" { send_scroll_glide("third") }
+test "Send scroll: ten pixel glide keeps the new limit" { send_scroll_glide("near") }
+test "Send scroll: gliding to a tall second turn never passes its start" { send_scroll_glide("tall") }
+
+test "B23 Home: sending from history shows the pending bubble on the first frame" {
+  let base = cas_messages(40)
+  send_from_history(comma_app_state::AppModel::new(tasks=[], chat=base), "home", base)
+}
+
+test "B23 Inbox: sending from history shows the pending bubble on the first frame" {
+  let base = cas_messages(40)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::InboxOpen("t-smoke"))
+  m.act(comma_app_state::AppAction::ChatLoaded("t-smoke", base))
+  send_from_history(m, "t-smoke", base)
+}
+
+test "B23 Task: sending from history shows the pending bubble on the first frame" {
+  let base = cas_messages(40)
+  send_from_history(cas_task_model("t-long", base), "t-long", base)
+}
+
+test "B23 sidebar Task: sending from history shows the pending bubble on the first frame" {
+  send_from_history(comma_app_state::AppModel::new(chat=[]), "t-q4", cas_messages(40), sidebar=true)
+}
+
+fn send_from_history(m : comma_app_state::AppModel, thread : String, base : Array[comma_app_state::Message], sidebar~ : Bool = false) -> Unit {
+  let (t, made) = cas_tester(m, w=if sidebar { 1920.0 } else { 1440.0 })
+  if sidebar {
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenTask(thread)))
+    m.act(comma_app_state::AppAction::ChatLoaded(thread, base))
+    t.run_shown(800.0)
+  }
+  t.check_looks(false)
+  let sc = made[made.length() - 1]
+  let areas = t.all(view::Role::ScrollArea, label=msg("chat_region"))
+  let a = areas[areas.length() - 1].rect
+  t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -880.0)
+  t.run_shown(600.0)
+  debug_assert(!sc.follows_now() && csg_seen(t, msg("chat_back_to_bottom")), "reading history")
+  let words = "New question"
+  let _ = send_scroll_edge(t, m, base, 1, words, thread~)
+  for i in 0..<50 {
+    t.frame(ms=1000.0 / 60.0)
+    let gap = sc.most() - sc.drawn_now()
+    let y = ton_said_y(t, words)
+    let pill = csg_seen(t, msg("chat_back_to_bottom"))
+    debug_assert(gap.abs() <= 1.0 && !pill && y >= a.1 && y + 24.0 <= a.1 + a.3, "frame \{i}: gap=\{gap} y=\{y} pill=\{pill}")
+  }
+  cas_done(t)
+}

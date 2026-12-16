@@ -46,6 +46,7 @@ import {
 import { CoreError, share, type Runner, type Scoped } from "@comma/core-kernel";
 import { Duration, Effect, Fiber, Queue } from "effect";
 import { after, cancel, type ChatEnv, type TimerHandle } from "../env";
+import { inlineImageMediaTypeOf } from "./inlineMedia";
 import {
   composeMessageWithAttachments,
   isAllowedAttachment,
@@ -272,8 +273,8 @@ export type AgentBlobImagePreviewRef = {
 };
 
 /**
- * An image a message carries by its place in it (`attachmentIndex`), with no other source to preview it from: read
- * where its conversation keeps it (`chat.readGroupImage`, source `attachment`).
+ * An image a message carries by its place in it (`attachmentIndex`), authorized
+ * as the message itself is (`chat.readGroupImage`, source `attachment`).
  */
 export type MessageImagePreviewRef = {
   fileName: string;
@@ -297,7 +298,8 @@ export type PendingSend = {
   clientRequestId: string;
   createdAt: number;
   error: string | undefined;
-  failureAction?: "billing" | undefined;
+  /** `billing`: add credits; `model`: the plan does not include the hosted model, so sending again is refused again. */
+  failureAction?: "billing" | "model" | undefined;
   /** How the words came (`quick_chat`), sent with them. */
   messageType?: "quick_chat" | undefined;
   skills: { location: string }[] | undefined;
@@ -4977,12 +4979,7 @@ function isBrief(
 }
 
 function localFileAttachmentBlockType(mediaType: string | undefined) {
-  const normalized = mediaType?.trim().toLowerCase();
-  return normalized === "image/jpeg" ||
-    normalized === "image/jpg" ||
-    normalized === "image/png" ||
-    normalized === "image/gif" ||
-    normalized === "image/webp"
+  return inlineImageMediaTypeOf({ mimeType: mediaType })
     ? ("image" as const)
     : ("file" as const);
 }
@@ -5844,6 +5841,8 @@ function sendErrorDetail(error: unknown, locale: CommaLocale) {
           return commaMessages.chat_billing_account_inactive({}, { locale });
         case "missing_account":
           return commaMessages.chat_billing_account_missing({}, { locale });
+        case "model_not_in_plan":
+          return commaMessages.chat_billing_model_not_in_plan({}, { locale });
         default:
           return commaMessages.chat_billing_unavailable({}, { locale });
       }
@@ -5857,12 +5856,12 @@ function sendErrorDetail(error: unknown, locale: CommaLocale) {
   return error instanceof Error ? error.message : undefined;
 }
 
-function sendFailureAction(error: unknown): "billing" | undefined {
-  return error instanceof CommaApiError &&
-    error.body?.error === "billing_unavailable" &&
-    error.body.reason === "insufficient_credits"
-    ? "billing"
-    : undefined;
+function sendFailureAction(error: unknown): "billing" | "model" | undefined {
+  if (!(error instanceof CommaApiError) || error.body?.error !== "billing_unavailable")
+    return undefined;
+  if (error.body.reason === "insufficient_credits") return "billing";
+  if (error.body.reason === "model_not_in_plan") return "model";
+  return undefined;
 }
 
 /** An upload the server turned away for what the file is: sending it again is turned away again. */

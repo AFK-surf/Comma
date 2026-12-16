@@ -1,0 +1,18 @@
+// How the host's mesh says each station link runs (`Input::MeshVia`, stations.pion): kept by link, a change of nothing
+// none, and what the links of the account before said (before its `MeshReset`) dropped, late or not.
+
+test "station via: kept by link; another account's late word, said before its reset, dropped" {
+  let h = tw_host()
+  h.mesh_via("st_1@ws_1", "relay")
+  debug_assert(h.core.station_via("ws_1", "st_1") == "relay" && h.core.station_via("ws_2", "st_1") == "", "by link")
+  // (the account changes with an endpoint bound: every link let go, the first reset)
+  h.core.stations.endpoint = "ep"
+  h.core.stations_forget()
+  debug_assert(h.core.station_via("ws_1", "st_1") == "", "let go")
+  h.mesh_via("st_1@ws_1", "direct")
+  debug_assert(h.core.stations.mesh_epoch == 1 && h.core.station_via("ws_1", "st_1") == "", "the first reset; the account before's word, late: dropped")
+  h.mesh_via("st_1@ws_1", "direct", epoch=1)
+  debug_assert(h.core.station_via("ws_1", "st_1") == "direct", "this account's")
+  h.mesh_via("st_1@ws_1", "", epoch=1)
+  debug_assert(h.core.station_via("ws_1", "st_1") == "", "gone")
+}

@@ -1,0 +1,83 @@
+{
+  "rpc": {
+    "open": { "op": "open", "session_id": "s1", "max_width": 1280, "crop": "active_window", "watchdog_ms": 5000 },
+    "frame_req": {
+      "op": "frame_req", "session_id": "s1", "max_width": 1280, "crop": "active_window",
+      "zoom_rect": null, "min_frame_seq": 0, "min_capture_ts_ms": 0
+    },
+    "act": {
+      "op": "act", "session_id": "s1", "action_id": "a1", "expected_frame_seq": 1, "expected_geom_gen": 1,
+      "anchor_window_id": 7, "action": { "type": "click", "x": 120, "y": 80 }, "return_frame_after_ms": 80
+    },
+    "heartbeat": { "op": "heartbeat", "session_id": "s1" },
+    "close": { "op": "close", "session_id": "s1" },
+    "ack": { "ok": true, "type": "ack" }
+  },
+  "daemon": {
+    "open": {
+      "control": "live.control", "auth_token": "test-token", "session_id": "s1",
+      "options": { "max_width": 1280, "crop": "active_window", "watchdog_ms": 5000 }
+    },
+    "ack": { "ok": true, "type": "ack", "session_id": "s1", "watchdog_ms": 5000 },
+    "frame_req": {
+      "id": "1", "op": "frame_req", "max_width": 1280, "crop": "active_window",
+      "zoom_rect": null, "min_frame_seq": 0, "min_capture_ts_ms": 0
+    },
+    "frame": {
+      "id": "1", "ok": true, "type": "frame", "frame_seq": 1, "capture_ts_ms": 100, "display_id": 1, "geom_gen": 1,
+      "crop_origin_pt": { "x": 0, "y": 0 }, "crop_size_pt": { "width": 640, "height": 480 },
+      "image_width": 1280, "image_height": 960, "secure_input": false, "jpeg_base64": "/9j/2Q==",
+      "active_window": {
+        "window_id": 7, "pid": 12, "app_name": "Example", "bundle_id": "com.example.app",
+        "bounds_pt": { "x": 0, "y": 0, "width": 640, "height": 480 }
+      }
+    },
+    "act": {
+      "id": "2", "op": "act", "action_id": "a1", "expected_frame_seq": 1, "expected_geom_gen": 1,
+      "anchor_window_id": 7, "action": { "type": "click", "x": 120, "y": 80 }, "return_frame_after_ms": 80
+    },
+    "act_receipt": {
+      "id": "2", "ok": true, "type": "act_receipt", "action_id": "a1", "outcome": "posted", "reason": null,
+      "snapped_ax": null, "cursor_pt": { "x": 120, "y": 80 }, "post_action_ts_ms": 200, "elapsed_ms": 85,
+      "next_frame": {
+        "frame_seq": 2, "capture_ts_ms": 280, "display_id": 1, "geom_gen": 1,
+        "crop_origin_pt": { "x": 0, "y": 0 }, "crop_size_pt": { "width": 640, "height": 480 },
+        "image_width": 1280, "image_height": 960, "secure_input": false, "jpeg_base64": "/9j/2Q==",
+        "active_window": {
+          "window_id": 7, "pid": 12, "app_name": "Example", "bundle_id": "com.example.app",
+          "bounds_pt": { "x": 0, "y": 0, "width": 640, "height": 480 }
+        }
+      }
+    },
+    "heartbeat": { "id": "3", "op": "heartbeat" },
+    "heartbeat_ack": { "id": "3", "ok": true, "type": "ack" },
+    "error": { "id": "4", "ok": false, "type": "error", "code": "capture_failed", "message": "capture failed" },
+    "stop": { "id": "5", "op": "stop" },
+    "stop_ack": { "id": "5", "ok": true, "type": "ack" }
+  },
+  "client": {
+    "start": { "type": "session.start", "device_id": "device-1", "environment": "desktop", "crop": "active_window", "model_override": "claude-haiku-5-5" },
+    "command": { "type": "user.command", "command_id": "c1", "text": "Click Example" },
+    "ping": { "type": "ping" },
+    "stop": { "type": "session.stop", "reason": "user_stop" }
+  },
+  "server": {
+    "started": { "type": "session.started", "session_id": "s1", "model": "claude-haiku-5-5", "coord_space": "pixel" },
+    "idle": { "type": "status", "state": "idle", "step": 0, "detail": null },
+    "observing": { "type": "status", "state": "observing", "step": 1, "detail": null },
+    "acting": { "type": "status", "state": "acting", "step": 1, "detail": null },
+    "step": {
+      "type": "step", "step": 1, "action_id": "a1", "action": { "type": "click", "x": 120, "y": 80 },
+      "receipt": {
+        "action_id": "a1", "outcome": "posted", "reason": null, "snapped_ax": null,
+        "cursor_pt": { "x": 120, "y": 80 }, "post_action_ts_ms": 200, "elapsed_ms": 85
+      },
+      "ttft_ms": 100, "elapsed_ms": 210
+    },
+    "say": { "type": "say", "text": "Finished" },
+    "done": { "type": "done", "command_id": "c1", "say": "Finished", "steps": 1 },
+    "handoff": { "type": "handoff", "command_id": "c1", "reason": "task", "summary": "Review Example" },
+    "error": { "type": "error", "code": "permission_denied", "message": "permission denied" },
+    "pong": { "type": "pong" }
+  }
+}

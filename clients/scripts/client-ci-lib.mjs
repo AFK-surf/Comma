@@ -118,10 +118,11 @@ const outsideElectron = [
 export function electronCiChanged(paths) {
   return paths.some(
     (path) =>
-      isClientCiPath(path) &&
-      !isComputerUseCiPath(path) &&
-      !path.endsWith(".md") &&
-      !outsideElectron.some((prefix) => path.startsWith(prefix))
+      path === ".github/scripts/e2e-native-key.sh" ||
+      (isClientCiPath(path) &&
+        !isComputerUseCiPath(path) &&
+        !path.endsWith(".md") &&
+        !outsideElectron.some((prefix) => path.startsWith(prefix)))
   );
 }
 

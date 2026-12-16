@@ -2,7 +2,7 @@ defmodule SalixAgent.BillingAvailability do
   @moduledoc "Financial refusal results shared by paid runtime operations."
 
   @denials ~w(insufficient_credits account_inactive missing_account sandbox_restricted
-              keepalive_requires_metered_billing)
+              keepalive_requires_metered_billing model_not_in_plan hosted_model_policy_conflict)
 
   def error(decision, opts \\ [])
 
@@ -123,6 +123,12 @@ defmodule SalixAgent.BillingAvailability do
 
   defp message("sandbox_restricted", _guest?, _scope),
     do: "Managed sandboxes are not available for this account. Run the Task on your own station."
+
+  defp message("model_not_in_plan", _guest?, _scope),
+    do: "This model is not included in your plan. Choose a model your plan includes."
+
+  defp message("hosted_model_policy_conflict", _guest?, _scope),
+    do: "Your subscriptions include different models. Cancel the older plan, or contact support."
 
   defp message("keepalive_requires_metered_billing", _guest?, _scope),
     do:

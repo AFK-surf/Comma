@@ -1419,6 +1419,29 @@ defmodule CommaCoreTest do
     assert fetched["id"] == hidden_child["conversation_id"]
   end
 
+  test "the Task list hides direct QCC Tasks but step bubbles can read them by ID" do
+    {user, workspace, session} = setup_user_workspace("qcc-list@example.com")
+    group_id = workspace["default_group_id"]
+    %{"conversation_id" => regular} = RuntimeFake.put_conversation(workspace)
+
+    %{"conversation_id" => direct} =
+      RuntimeFake.put_conversation(workspace, %{"metadata" => %{"quick_cua_direct" => true}})
+
+    assert {:ok, %{"data" => [%{"id" => ^regular}]}} =
+             Comma.Conversations.list_page(user, session, group_id, [])
+
+    assert {:ok, %{"id" => ^direct}} = Comma.Conversations.get(user, session, group_id, direct)
+
+    assert {:ok, %{"id" => ^direct}} =
+             Comma.Conversations.preview(user, session, group_id, direct)
+
+    assert {:error, :not_found} =
+             Comma.Conversations.preview(user, session, group_id, direct, exclude_quick_cua: true)
+
+    assert {:ok, %{"data" => [%{"id" => ^direct}]}} =
+             Comma.Conversations.task_summaries(user, session, group_id, [direct])
+  end
+
   test "Task review acceptance forwards the exact canonical version to Salix" do
     {user, workspace, session} = setup_user_workspace("task-review@example.com")
 

@@ -48,6 +48,7 @@ defmodule CommaWeb.MemberPortrait do
 
   alias CommaWeb.{
     HomeMail,
+    ProactiveCheck,
     ProactivePeriodicRetry,
     RecommendationComposioMemberSource,
     RecommendationOAuthSource,
@@ -127,8 +128,15 @@ defmodule CommaWeb.MemberPortrait do
   @leading_label_re ~r/\A(名字与账号|alias|职责|duty|进行中|ongoing|常在|place|偏好|preference|兴趣|interest|不归你|exclusion)\s*[:：]\s*/iu
 
   @doc "Queues the day's portrait refresh; later calls the same day join it."
-  def enqueue(%RecommendationProfile{} = profile),
-    do: %{"profile_id" => profile.id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+  def enqueue(%RecommendationProfile{} = profile, opts \\ []) when is_list(opts) do
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+
+    if not bypass_billing? and ProactiveCheck.billing_cooldown_active?(profile.id) do
+      {:ok, :billing_cooldown}
+    else
+      %{"profile_id" => profile.id} |> new() |> then(&Oban.insert(Comma.Oban, &1))
+    end
+  end
 
   @impl Oban.Worker
   def timeout(_job), do: 120_000

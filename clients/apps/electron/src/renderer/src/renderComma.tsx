@@ -8,6 +8,7 @@ import {
   ProactivePreviewWindow,
   PointToAskWindow,
   SitePermissionMenuApp,
+  BrowserAgentControlOverlay,
   BrowserInspectionComposer,
   CommaClientSettingsI18nProvider,
   CommaElectronClientSettingsProvider,
@@ -41,6 +42,13 @@ const isBrowserInspectionComposer = location.hash.startsWith(
 if (isBrowserInspectionComposer) {
   document.documentElement.dataset.commaWindowRole = "browser-inspection-composer";
   document.body.dataset.commaWindowRole = "browser-inspection-composer";
+}
+const isBrowserAgentControlOverlay = location.hash.startsWith(
+  "#/browser-agent-control"
+);
+if (isBrowserAgentControlOverlay) {
+  document.documentElement.dataset.commaWindowRole = "browser-agent-control";
+  document.body.dataset.commaWindowRole = "browser-agent-control";
 }
 const isPointToAsk = rendererRole === "point-to-ask";
 const isSitePermissionMenu = rendererRole === "site-permission-menu";
@@ -87,10 +95,22 @@ setToastsEnabled(
   !isAccessory &&
     !isMeetingRecorderWindow &&
     !isBrowserInspectionComposer &&
+    !isBrowserAgentControlOverlay &&
     !isProactivePreviewWindow
 );
 
 async function renderComma() {
+  if (isBrowserAgentControlOverlay) {
+    initializeCommaI18n([
+      resolveLocalePreference(defaultCommaClientSettings.localePreference),
+    ]);
+    createRoot(root!).render(
+      <StrictMode>
+        <BrowserAgentControlOverlay />
+      </StrictMode>
+    );
+    return;
+  }
   const bridge = getNativeBridge();
   // Start opening the utility-process core channel concurrently with reading
   // preferences so main/onboarding/recorder windows do not serialize both IPCs.

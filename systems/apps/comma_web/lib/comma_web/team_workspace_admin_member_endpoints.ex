@@ -44,6 +44,7 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpoints do
     binding_provisioning: 409,
     stale_binding_version: 409,
     teams_subscription_required: 409,
+    team_seat_limit_reached: 402,
     billing_account_not_found: 409,
     rate_limited: 429,
     invite_rate_limited: 429,
@@ -110,6 +111,8 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpoints do
   def http_error(reason) when is_map_key(@status, reason),
     do: {Map.fetch!(@status, reason), reason}
 
+  def http_error({:team_seat_limit_reached, _}), do: {402, :team_seat_limit_reached}
+
   def http_error(reason), do: TeamWorkspaceAdminAuth.http_error(reason)
 
   defp with_target(conn, workspace_id, fun) do
@@ -133,6 +136,10 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpoints do
   defp respond(conn, {:ok, %{} = body}), do: send_json(conn, 200, body)
   defp respond(conn, {:error, reason}), do: error(conn, reason)
   defp respond(conn, _other), do: error(conn, :bft_subsystem_unavailable)
+
+  defp error(conn, {:team_seat_limit_reached, details}) do
+    send_json(conn, 402, Map.put(details, :error, "team_seat_limit_reached"))
+  end
 
   defp error(conn, reason) do
     {status, code} = http_error(reason)

@@ -486,7 +486,29 @@ defmodule SalixIM.ConversationSource do
      [source_message_id: source, no_wake: payload[:no_wake] == true]}
   end
 
-  defp materialize(_binding, _message, record), do: ConversationDelivery.materialize_agent(record)
+  defp materialize(binding, _message, record) do
+    with {:ok, agent, payload, opts} <- ConversationDelivery.materialize_agent(record) do
+      task = binding.conversation
+
+      # The primary Worker keeps its profile through shutdown. QuickCuaTask
+      # checks the live Task status for both tool discovery and execution.
+      if Conversations.quick_cua_task?(task) and
+           task["task_worker_agent_id"] == agent and
+           SalixIM.TaskSessionSlots.primary_worker?(binding.participant) and
+           get_in(task, ["metadata", "voice_cua_mode"]) == true do
+        flags = Map.take(task["metadata"], ["quick_cua_direct", "voice_cua_mode"])
+
+        flags =
+          if task["status"] in ~w(active ready_for_review),
+            do: flags,
+            else: Map.put(flags, "quick_cua_closed", true)
+
+        {:ok, agent, %{payload | trusted_origin: Map.merge(payload.trusted_origin, flags)}, opts}
+      else
+        {:ok, agent, payload, opts}
+      end
+    end
+  end
 
   def recover(candidate) do
     with {:ok, conversation} <-

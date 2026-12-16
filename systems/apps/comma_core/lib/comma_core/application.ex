@@ -102,11 +102,14 @@ defmodule CommaCore.Application do
     end
   end
 
+  # Native (`client_id`) and web (`web_client_id`) Sign in with Apple both
+  # verify ID tokens against Apple's keys.
   defp apple_auth_children do
-    case SystemsRuntime.get_env(:comma_core, :apple_auth, [])[:client_id] do
-      id when is_binary(id) and id != "" -> [Comma.Auth.AppleKeys]
-      _ -> []
-    end
+    config = SystemsRuntime.get_env(:comma_core, :apple_auth, [])
+
+    if Enum.any?([config[:client_id], config[:web_client_id]], &(is_binary(&1) and &1 != "")),
+      do: [Comma.Auth.AppleKeys],
+      else: []
   end
 
   defp google_oidc_children do

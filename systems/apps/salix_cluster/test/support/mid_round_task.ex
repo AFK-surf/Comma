@@ -34,7 +34,6 @@ defmodule SalixCluster.TestSupport.MidRoundTask do
       UPDATE salix_sessions SET context_revision = NULL WHERE context_revision IS NOT NULL;
       DELETE FROM salix_session_archives;
       DELETE FROM salix_session_contexts;
-      DELETE FROM salix_session_handoffs;
       DELETE FROM salix_session_input_dedupe;
       DELETE FROM salix_session_inputs;
       DELETE FROM salix_session_records;

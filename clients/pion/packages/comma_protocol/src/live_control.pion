@@ -1,0 +1,214 @@
+// Live screen control (`comma.cua.v1`) protocol frames, URL derivation, and safe step labels.
+// Matches `docs/architecture/live-control-rfd.md` and `SalixVoice.LiveControl.Protocol`.
+import "json"
+
+pub let LIVE_CONTROL_SUBPROTOCOL : String = "comma.cua.v1"
+let LC_GROUP_PREFIX : String = "/v1/agent-groups/"
+let LC_VOICE_SUFFIX : String = "/voice/sessions"
+let LC_LIVE_SUFFIX : String = "/live-control/sessions"
+
+fn lc_valid_text(s : String) -> Bool { s.length() <= 4096 && js_trim(s) != "" }
+
+fn lc_find_byte(s : String, start : Int, target : Int) -> Int {
+  for i in start..<s.length() { if s.code_unit_at(i) == target { return i } }
+  -1
+}
+
+// nosem: javascript.lang.security.detect-insecure-websocket -- URL path rewrite only, no connection
+pub fn live_control_url_from_voice_url(sessions_url : String) -> Option[String] {
+  // nosem: javascript.lang.security.detect-insecure-websocket -- URL scheme prefix check only, no connection
+  let slen = if sessions_url.starts_with("wss://") { 6 } else if sessions_url.starts_with("ws://") { 5 } else { return None }
+  if lc_find_byte(sessions_url, slen, 0x23) >= 0 { return None }
+  let n = sessions_url.length()
+  let qpos = lc_find_byte(sessions_url, slen, 0x3F)
+  let cut = if qpos >= 0 { qpos } else { n }
+  let base = sessions_url.slice(0, cut)
+  let slash = lc_find_byte(base, slen, 0x2F)
+  if slash <= slen { return None }
+  let path = base.slice(slash, base.length())
+  if !path.starts_with(LC_GROUP_PREFIX) || !path.ends_with(LC_VOICE_SUFFIX) { return None }
+  if path.length() <= LC_GROUP_PREFIX.length() + LC_VOICE_SUFFIX.length() { return None }
+  let gid = path.slice(LC_GROUP_PREFIX.length(), path.length() - LC_VOICE_SUFFIX.length())
+  if gid == "" || lc_find_byte(gid, 0, 0x2F) >= 0 { return None }
+  Some(base.slice(0, slash) + LC_GROUP_PREFIX + gid + LC_LIVE_SUFFIX + sessions_url.slice(cut, n))
+}
+
+pub fn encode_live_control_start(
+  device_id : String,
+  environment~ : String = "desktop",
+  crop~ : String = "active_window",
+  model_override~ : Option[String] = None,
+) -> Option[String] {
+  if !lc_valid_text(device_id) || !lc_valid_text(environment) { return None }
+  if crop != "active_window" && crop != "display" { return None }
+  let ov = match model_override {
+    None => json::Json::Null
+    Some("claude-haiku-5-5") => jstr("claude-haiku-5-5")
+    Some("gpt-6.1-terra") => jstr("gpt-6.1-terra")
+    _ => return None
+  }
+  Some(encode(jobj([
+    ("type", jstr("session.start")), ("device_id", jstr(device_id)),
+    ("environment", jstr(environment)), ("crop", jstr(crop)), ("model_override", ov),
+  ])))
+}
+
+pub fn encode_live_control_command(command_id : String, text : String) -> Option[String] {
+  if !lc_valid_text(command_id) || !lc_valid_text(text) { return None }
+  Some(encode(jobj([("type", jstr("user.command")), ("command_id", jstr(command_id)), ("text", jstr(text))])))
+}
+
+pub fn encode_live_control_stop(reason~ : String = "user_stop") -> Option[String] {
+  if !lc_valid_text(reason) { return None }
+  Some(encode(jobj([("type", jstr("session.stop")), ("reason", jstr(reason))])))
+}
+
+pub fn encode_live_control_prefetch(draft~ : Option[String] = None) -> String {
+  let kind = ("type", jstr("frame.prefetch"))
+  match draft {
+    Some(d) if lc_valid_text(d) => encode(jobj([kind, ("draft", jstr(d))]))
+    _ => encode(jobj([kind]))
+  }
+}
+
+pub fn encode_live_control_cancel() -> String { encode(jobj([("type", jstr("user.cancel"))])) }
+
+pub fn encode_live_control_ping() -> String { encode(jobj([("type", jstr("ping"))])) }
+
+#derive(Eq)
+pub enum LiveControlServerFrame {
+  SessionStarted(String, String, String)
+  Status(String, Int, Option[String])
+  Step(Int, String, Option[String], Option[String], Option[String], Int)
+  Say(String); Done(String, String, Int); Handoff(String, String, String); Error(String, String); Pong
+}
+
+fn lc_non_neg_int(v : json::Json, key : String) -> Option[Int] {
+  match v.get(key) { Some(json::Json::Int(n)) if n >= 0L && n <= 2147483647L => Some(n.to_int()); _ => None }
+}
+
+fn lc_url_host(url : String) -> Option[String] {
+  let slen = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return None }
+  let mut end = url.length()
+  for i in slen..<url.length() {
+    let c = url.code_unit_at(i)
+    if c == 0x2F || c == 0x3F || c == 0x23 { end = i; break }
+  }
+  let mut auth = url.slice(slen, end)
+  let mut at = -1
+  for i in 0..<auth.length() { if auth.code_unit_at(i) == 0x40 { at = i } }
+  if at >= 0 { auth = auth.slice(at + 1, auth.length()) }
+  let host = if auth.starts_with("[") {
+    let close = lc_find_byte(auth, 1, 0x5D)
+    if close > 1 { auth.slice(0, close + 1) } else { return None }
+  } else {
+    let colon = lc_find_byte(auth, 0, 0x3A)
+    if colon >= 0 { auth.slice(0, colon) } else { auth }
+  }
+  if host == "" || lc_find_byte(host, 0, 0x20) >= 0 { return None }
+  Some(voice_bound_str(host, 128))
+}
+
+fn lc_valid_action_type(t : String) -> Bool {
+  match t {
+    "click" | "double_click" | "right_click" | "drag" | "scroll"
+    | "type" | "key" | "open_app" | "open_url" | "wait" | "zoom" => true
+    _ => false
+  }
+}
+
+fn lc_action_label(action : json::Json, action_type : String) -> Option[String] {
+  match action_type {
+    "type" => None
+    "open_app" => opt_non_empty(action, "name", 128, trim=true)
+    "open_url" => match action.get_str("url") { Some(u) => lc_url_host(js_trim(u)); None => None }
+    "key" => opt_non_empty(action, "key", 64, trim=true)
+    _ => None
+  }
+}
+
+pub fn decode_live_control_server_frame(text : String) -> Option[LiveControlServerFrame] {
+  let v = match json::parse(text) { Ok(j) => j; Err(_) => return None }
+  match v { json::Json::Object(_) => (); _ => return None }
+  let kind = match v.get_str("type") { Some(t) => t; None => return None }
+  match kind {
+    "session.started" => {
+      let sid = match opt_non_empty(v, "session_id", VOICE_MAX_STRING, trim=true) { Some(x) => x; None => return None }
+      let model = match opt_non_empty(v, "model", VOICE_MAX_STRING, trim=true) { Some(x) => x; None => return None }
+      let space = match v.get_str("coord_space") { Some("pixel") => "pixel"; Some("normalized_1000") => "normalized_1000"; _ => return None }
+      Some(LiveControlServerFrame::SessionStarted(sid, model, space))
+    }
+    "status" => {
+      let state = match v.get_str("state") {
+        Some("idle") | Some("observing") | Some("acting") | Some("paused_secure_input")
+        | Some("paused_user_takeover") | Some("handed_off") | Some("stopped") => v.get_str("state").unwrap_or("")
+        _ => return None
+      }
+      let step = match lc_non_neg_int(v, "step") { Some(n) => n; None => return None }
+      let detail = match v.get("detail") {
+        None | Some(json::Json::Null) => None
+        Some(json::Json::Str(s)) => { let t = js_trim(s); if t == "" { None } else { Some(voice_bound_str(t, VOICE_MAX_TEXT)) } }
+        _ => return None
+      }
+      Some(LiveControlServerFrame::Status(state, step, detail))
+    }
+    "step" => {
+      let step = match lc_non_neg_int(v, "step") { Some(n) if n >= 1 => n; _ => return None }
+      let action = match v.get("action") { Some(a) => match a { json::Json::Object(_) => a; _ => return None }; None => return None }
+      let action_type = match action.get_str("type") { Some(t) if lc_valid_action_type(t) => t; _ => return None }
+      let elapsed_ms = match lc_non_neg_int(v, "elapsed_ms") { Some(n) => n; None => return None }
+      match v.get("ttft_ms") {
+        None | Some(json::Json::Null) => ()
+        Some(json::Json::Int(n)) if n >= 0L && n <= 2147483647L => ()
+        _ => return None
+      }
+      let local_only = action_type == "wait" || action_type == "zoom"
+      if action_type == "zoom" && !(action.get("zoom_rect") is Some(json::Json::Object(_))) { return None }
+      let (outcome, reason) = if local_only {
+        match v.get("action_id") { Some(json::Json::Null) => (); _ => return None }
+        match v.get("receipt") { Some(json::Json::Null) => (None, None); _ => return None }
+      } else {
+        let aid = match v.get_str("action_id") { Some(x) if lc_valid_text(x) => x; _ => return None }
+        let r = match v.get("receipt") { Some(x) => match x { json::Json::Object(_) => x; _ => return None }; None => return None }
+        if r.get_str("action_id") != Some(aid) { return None }
+        let o = match r.get_str("outcome") {
+          Some("posted") => Some("posted"); Some("rejected") => Some("rejected"); Some("unknown") => Some("unknown"); _ => return None
+        }
+        (o, opt_non_empty(r, "reason", VOICE_MAX_STRING, trim=true))
+      }
+      Some(LiveControlServerFrame::Step(step, action_type, lc_action_label(action, action_type), outcome, reason, elapsed_ms))
+    }
+    "say" => match opt_non_empty(v, "text", VOICE_MAX_TEXT, trim=true) { Some(x) => Some(LiveControlServerFrame::Say(x)); None => None }
+    "done" => {
+      let cmd_id = match v.get_str("command_id") { Some(x) if lc_valid_text(x) => x; _ => return None }
+      let say = match v.get_str("say") { Some(s) => voice_bound_str(s, VOICE_MAX_TEXT); None => return None }
+      let steps = match lc_non_neg_int(v, "steps") { Some(n) => n; None => return None }
+      Some(LiveControlServerFrame::Done(cmd_id, say, steps))
+    }
+    "handoff" => {
+      let cmd_id = match v.get_str("command_id") { Some(x) if lc_valid_text(x) => x; _ => return None }
+      let reason = match opt_non_empty(v, "reason", VOICE_MAX_STRING, trim=true) { Some(x) => x; None => return None }
+      let summary = match opt_non_empty(v, "summary", VOICE_MAX_TEXT, trim=true) { Some(x) => x; None => return None }
+      Some(LiveControlServerFrame::Handoff(cmd_id, reason, summary))
+    }
+    "error" => {
+      let code = match opt_non_empty(v, "code", VOICE_MAX_STRING, trim=true) { Some(x) => x; None => return None }
+      let message = match opt_non_empty(v, "message", VOICE_MAX_TEXT, trim=true) { Some(x) => x; None => return None }
+      Some(LiveControlServerFrame::Error(code, message))
+    }
+    "pong" => Some(LiveControlServerFrame::Pong)
+    _ => None
+  }
+}
+
+pub fn live_control_step_label(action_type : String, app_or_label : Option[String]) -> String {
+  match action_type {
+    "click" => match app_or_label { Some(l) if l != "" => "Clicking " + l; _ => "Clicking" }
+    "double_click" => "Double-clicking"; "right_click" => "Right-clicking"
+    "drag" => "Dragging"; "scroll" => "Scrolling"; "type" => "Typing text"
+    "key" => match app_or_label { Some(k) if k != "" => "Pressing " + k; _ => "Pressing key" }
+    "open_app" => match app_or_label { Some(a) if a != "" => "Opening " + a; _ => "Opening app" }
+    "open_url" => match app_or_label { Some(u) if u != "" => "Opening " + u; _ => "Opening link" }
+    "wait" => "Waiting"; "zoom" => "Zooming in"; _ => "Working"
+  }
+}

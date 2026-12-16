@@ -1,3 +1,5 @@
+import type { Frame } from "@playwright/test";
+import { appendFileSync } from "node:fs";
 import { electron, expect, test } from "./electron-test";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -302,6 +304,17 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
       count += 1;
       btn.textContent = "Count: " + count;
     });
+    function record(type, event) {
+      console.info([
+        "demo-input", performance.timeOrigin, type, Number(event?.isTrusted ?? false),
+        Number(event?.target === btn), event?.clientX ?? 0, event?.clientY ?? 0, count,
+        event?.timeStamp ?? 0
+      ].join(" "));
+    }
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "pagehide"]) {
+      window.addEventListener(type, event => record(type, event));
+    }
+    record("ready");
     fetch("https://example.invalid/ping")
       .then(() => {
         document.getElementById("fetch-status").textContent = "allowed";
@@ -347,7 +360,49 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
       contributingSources: [],
     },
   };
+  // The assertion can exhaust the test timeout. Keep the evidence in the
+  // failure artifact as events arrive, even if the document goes away.
+  const evidence = test.info().outputPath("preview-input.jsonl");
+  const record = (event: object) =>
+    appendFileSync(evidence, JSON.stringify(event) + "\n");
   const app = await electron.launch({
+    main: {
+      arg: evidence,
+      beforeApp: ({ app: main }, path) => {
+        const fs = process.getBuiltinModule("node:fs");
+        main.on("browser-window-created", (_event, win) => {
+          const snapshot = (type: string) => {
+            if (win.isDestroyed()) return;
+            const url = win.webContents.getURL();
+            const role =
+              !url || url === "about:blank"
+                ? "pending"
+                : url.endsWith("#/proactive-preview")
+                  ? "preview"
+                  : "main";
+            fs.appendFileSync(
+              path,
+              JSON.stringify({
+                type,
+                id: win.id,
+                role,
+                focused: win.isFocused(),
+                visible: win.isVisible(),
+                bounds: win.getBounds(),
+              }) + "\n"
+            );
+          };
+          snapshot("created");
+          win.on("focus", () => snapshot("focus"));
+          win.on("blur", () => snapshot("blur"));
+          win.on("show", () => snapshot("show"));
+          win.on("hide", () => snapshot("hide"));
+          win.on("move", () => snapshot("move"));
+          win.on("resize", () => snapshot("resize"));
+          win.webContents.on("did-finish-load", () => snapshot("loaded"));
+        });
+      },
+    },
     args: [
       electronMain,
       "--lang=en-US",
@@ -362,11 +417,47 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
     },
   });
   try {
+    // Only the fixture's fixed event names and numeric fields may leave the frame.
+    app.context().on("console", (message) => {
+      const match =
+        /^demo-input ([\d.]+) (ready|pointerdown|mousedown|pointerup|mouseup|click|pagehide) ([01]) ([01]) (-?[\d.]+) (-?[\d.]+) (\d+) ([\d.]+)$/.exec(
+          message.text()
+        );
+      if (!match) return;
+      const [, generation, type, trusted, button, x, y, count, time] = match;
+      record({
+        type,
+        generation: Number(generation),
+        isTrusted: trusted === "1",
+        target: button === "1" ? "inc" : "other",
+        x: Number(x),
+        y: Number(y),
+        count: Number(count),
+        time: Number(time),
+      });
+    });
     const window = await findElectronWindowByNativeRole(
       app,
       "proactive-preview-window",
       30_000
     );
+    const frames = new Map<Frame, number>();
+    const traceFrame = (type: string, frame: Frame) => {
+      if (!frames.has(frame)) frames.set(frame, frames.size + 1);
+      const kind =
+        frame === window.mainFrame()
+          ? "host"
+          : frame.url() === "comma-preview://runtime/"
+            ? "runtime"
+            : frame.url().startsWith("blob:")
+              ? "document"
+              : "other";
+      record({ type, frame: frames.get(frame), kind });
+    };
+    for (const frame of window.frames()) traceFrame("present", frame);
+    window.on("frameattached", (frame) => traceFrame("frameattached", frame));
+    window.on("framenavigated", (frame) => traceFrame("framenavigated", frame));
+    window.on("framedetached", (frame) => traceFrame("framedetached", frame));
     await expect(
       window.locator('[data-slot="proactive-draft-preview"][data-state="open"]')
     ).toBeVisible();
@@ -387,7 +478,9 @@ test("renders an interactive HTML demo inside comma-preview://runtime/ with loca
         .frames()
         .some((candidate) => candidate.url() === "comma-preview://runtime/")
     ).toBe(true);
+    record({ type: "click-start" });
     await incButton.click();
+    record({ type: "click-end" });
     await expect(incButton).toHaveText("Count: 1");
 
     await expect(demoFrame.locator("#fetch-status")).toHaveText("blocked");

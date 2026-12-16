@@ -1,0 +1,108 @@
+// End-to-end runs of a coding Task's history pages racing through `FakeHost`: only the read an answer belongs to may
+// write the page or let the next earlier page be asked (the same account's new lease, another workspace and back, a
+// Task let go), an earlier page joins only where it ends at the page read, one not answered keeps its place to be
+// asked again, and no earlier page is asked while the latest is being read again. No network, no sleep.
+
+let CHR_WS2 : String = "/v1/comma/workspaces/ws_2/coding/sessions/t1"
+
+fn chr_read(h : FakeHost) -> Unit {
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "the latest page answered")
+}
+
+test "coding history race: the same account's new lease lets an earlier page be asked again, read again or not" {
+  let h = tw_host()
+  chr_read(h)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  let gen = h.core.lease_gen()
+  let ver = h.core.version_task_work()
+  debug_assert(h.core.coding_work("t1").history_earlier, "being read")
+  tq_session_changed(h)
+  debug_assert(h.core.lease_gen() != gen, "a new lease")
+  debug_assert(!h.core.coding_work("t1").history_earlier && h.core.version_task_work() > ver && ch_history(h).start == 2, "no longer being read, said at once, the page kept")
+  let _ = h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 2, "asked again under the new lease: \{ch_sent(h, TW_S + "/history?before=2")}")
+  // (the latest read again meanwhile: the earlier page asked under it is let go, and asked again after)
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(!h.core.coding_work("t1").history_earlier, "a new read lets the earlier page go")
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "the earlier page answered late")
+  debug_assert(ch_history(h).start == 2, "not joined onto the page being read again")
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "the latest answered")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 3 && h.core.coding_work("t1").history_earlier, "asked once more")
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "answered")
+  debug_assert(ch_history(h).start == 0 && ch_history(h).items.length() == 5, "joined")
+}
+
+test "coding history race: another workspace's earlier page never lets this one's go, there and back" {
+  let h = tw_host(more=",{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"kind\":\"standard\",\"name\":\"Two\",\"status\":\"ready\"}")
+  chr_read(h)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", CHR_WS2 + "/history", 200, CH_PAGE), "the second's latest answered")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "the first's earlier page answered")
+  debug_assert(h.core.coding_work("t1").history_earlier && ch_history(h).start == 2, "the second's still being read, its page as it was")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, CHR_WS2 + "/history?before=2") == 1, "one at a time still")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(h.respond("GET", CHR_WS2 + "/history?before=2", 200, CH_EARLIER), "the second's answered back in the first")
+  debug_assert(h.core.coding_work("t1").history is None && !h.core.coding_work("t1").history_earlier, "nothing of it lands")
+  chr_read(h)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 2, "the first's own asked again")
+}
+
+test "coding history race: an earlier page joins only where it ends at the page read; one not answered keeps its place" {
+  let h = tw_host()
+  chr_read(h)
+  // (the sandbox stopped: nothing answered, the place kept to ask again)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, "{\"available\":false,\"start\":0,\"total\":0,\"entries\":[],\"usage\":null}"), "answered")
+  debug_assert(ch_history(h).start == 2 && ch_history(h).items.length() == 3 && !h.core.coding_work("t1").history_earlier, "kept: \{ch_history(h).start}")
+  // (a page that does not end where the read one begins: not joined twice)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 2, "asked again")
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_PAGE), "the same page answered")
+  debug_assert(ch_history(h).start == 2 && ch_history(h).items.length() == 3, "not joined: \{ch_history(h).items.length()}")
+  // (no earlier page while the latest is read again)
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 2, "not asked while the latest is read")
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "answered")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 3, "asked once it is read")
+}
+
+test "coding history race: a Task let go from the latest 16 takes no late answer back" {
+  let h = tw_host()
+  chr_read(h)
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  for i in 2..=17 {
+    let t = "t" + i.to_string()
+    tw(h, TaskWorkCmd::ReadHistory(t))
+    debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/coding/sessions/" + t + "/history", 200, CH_EARLIER), t + " answered")
+  }
+  debug_assert(h.core.coding_work("t1").history is None && !h.core.coding_work_tasks().contains("t1"), "t1 let go")
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "its read answered late")
+  debug_assert(h.core.coding_work("t1").history is None && h.core.coding_work_tasks().length() == 16, "not taken back")
+}
+
+test "coding history race: a workspace left and come back to with no command between lets its earlier page be asked again" {
+  let h = tw_host(more=",{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"kind\":\"standard\",\"name\":\"Two\",\"status\":\"ready\"}")
+  chr_read(h)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(h.core.coding_work("t1").history_earlier, "being read")
+  let ver = h.core.version_task_work()
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "its answer comes in the other workspace")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  debug_assert(!h.core.coding_work("t1").history_earlier && h.core.version_task_work() > ver, "not being read once back, said")
+  chr_read(h)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 2 && h.core.coding_work("t1").history_earlier, "asked again")
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "answered")
+  debug_assert(ch_history(h).start == 0 && ch_history(h).items.length() == 5 && !h.core.coding_work("t1").history_earlier, "joined")
+}

@@ -32,9 +32,10 @@ import QuickChatCore
 /// all of it fades, and turning Reduce Motion on or off takes effect at once.
 @MainActor
 final class QuickCuaController {
+    static let pauseLength: Double = 0.75
     static let settleLimit: TimeInterval = 3.5
-    /// With live words shown by the pause, they go this soon if the server's do not come first.
-    static let fastSettleLimit: TimeInterval = 0.18
+    /// With live words shown by the pause, wait up to this long for the server's final words before falling back to them.
+    static let fastSettleLimit: TimeInterval = 2.0
     /// Words that stop changing for this long end a segment, should the microphone hear no pause.
     static let textPause: TimeInterval = 2.5
     /// A listening source this old is made anew, well before the server ends its connection.
@@ -59,18 +60,28 @@ final class QuickCuaController {
     /// What was said up to a pause, until its words settle.
     private final class Segment {
         let id = UUID().uuidString.lowercased()
-        let source: TranscriptSource
+        let slotId: Int?
+        let pausedAt: TimeInterval
+        var keys: [Int]
+        let activeApp: String?
         var words: String?
+        var closed = false
         var cancelLimit: (() -> Void)?
 
-        init(source: TranscriptSource) {
-            self.source = source
+        init(slotId: Int?, pausedAt: TimeInterval, keys: [Int], activeApp: String?) {
+            self.slotId = slotId
+            self.pausedAt = pausedAt
+            self.keys = keys
+            self.activeApp = activeApp
         }
     }
+
+    private static let expiredOwner = "__expired__"
 
     private let emit: (HostEvent) -> Void
     private let makeSource: (_ draft: String) -> TranscriptSource
     private let schedule: Schedule
+    private let now: () -> TimeInterval
     private let reduceMotion: () -> Bool
     private let panel: QuickCuaPanel
     let pill = QuickCuaPill()
@@ -80,13 +91,22 @@ final class QuickCuaController {
     private(set) var model = QuickCuaModel()
     private var strings = QuickCuaStrings.english
     private var failed = QuickChatStrings.english.sendFailed
+    private var microphoneDenied = QuickChatStrings.english.microphoneDenied
     private var speechUnavailable = QuickChatStrings.english.speechUnavailable
-    private var speechFailed = false
+    private var speechFailure: SpeechFailure?
     /// The listening Main named last: the overlay's run, requests and closing are its.
     private var epoch = 0
     /// Each opening's number: what a closing left to do is not done for a later opening.
     private var opening = 0
     private var source: TranscriptSource?
+    /// All pieces heard from the current listening source, in order.
+    private var pieces: [DictationPiece] = []
+    /// Piece index → owning segment ID (or `expiredOwner` tombstone).
+    private var pieceOwner: [Int: String] = [:]
+    /// Utterance slot IDs already delivered or expired on the current source; late pieces for them are dropped.
+    private var retiredSlots: Set<Int> = []
+    /// Utterance slot IDs explicitly completed via `onUtteranceDone`.
+    private var completedSlots: Set<Int> = []
     /// Speech began and has not paused yet.
     private var speechBegan = false
     private var segments: [Segment] = []
@@ -115,6 +135,7 @@ final class QuickCuaController {
         makeSource: @escaping (_ draft: String) -> TranscriptSource,
         panel: QuickCuaPanel = QuickCuaPanel(),
         schedule: @escaping Schedule = QuickCuaController.mainQueue,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         reduceMotion: @escaping () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion },
         isProcessAlive: @escaping (Int32) -> Bool = QuickCuaController.processAlive,
         watchProcessExit: @escaping ProcessExitWatch = QuickCuaController.watchExit,
@@ -124,6 +145,7 @@ final class QuickCuaController {
         self.makeSource = makeSource
         self.panel = panel
         self.schedule = schedule
+        self.now = now
         self.reduceMotion = reduceMotion
         self.isProcessAlive = isProcessAlive
         self.watchProcessExit = watchProcessExit
@@ -201,6 +223,7 @@ final class QuickCuaController {
     func configure(_ strings: QuickChatStrings) {
         self.strings = strings.cua ?? .english
         failed = strings.sendFailed
+        microphoneDenied = strings.microphoneDenied
         speechUnavailable = strings.speechUnavailable
         panel.contentView?.setAccessibilityLabel(self.strings.label)
         if isOpen { layOutPill() }
@@ -257,7 +280,7 @@ final class QuickCuaController {
         panel.unwatchEscape()
         pointerAway(handing)
         if model.close() { emit(.cuaDismiss(epoch: epoch)) }
-        speechFailed = false
+        speechFailure = nil
         pill.shimmer(false, reduced: true)
         pill.collapse(reduced: reduceMotion())
         // The steps fade as the capsule draws in.
@@ -283,7 +306,7 @@ final class QuickCuaController {
         guard model.phase != .idle else { return }
         // Nothing at Main, or a stop already on its way: the overlay only listens, and closes.
         guard model.atMain, !model.stopping else { return escapePressed() }
-        if model.stop(stopped: strings.stopped) { emit(.cuaStop(epoch: epoch)) }
+        if model.stop(stopped: strings.stopped) { emit(.cuaStop(epoch: epoch, keepListening: true)) }
         dropSegments()
         stopListening()
         listen()
@@ -360,8 +383,13 @@ final class QuickCuaController {
     /// "Listening" at least and, for a title, `QuickCuaPill.titleWidth` at most; centered, so it grows about its
     /// middle. The same again changes nothing, so a title that comes with each step keeps scrolling where it is.
     private func layOutPill(animated: Bool = false) {
-        let listening = speechFailed ? speechUnavailable : strings.listening
-        let title = speechFailed ? nil : model.taskTitle
+        let failureText: String? = switch speechFailure {
+        case .microphoneDenied: microphoneDenied
+        case .unavailable: speechUnavailable
+        case nil: nil
+        }
+        let listening = failureText ?? strings.listening
+        let title = failureText == nil ? model.taskTitle : nil
         let rest = QuickCuaPill.width(for: listening)
         let width = title.map { max(rest, min(QuickCuaPill.width(for: $0), QuickCuaPill.titleWidth)) } ?? rest
         let reduced = reduceMotion()
@@ -369,7 +397,7 @@ final class QuickCuaController {
         pill.show(title ?? listening, width: width, at: origin,
                   palette: QuickCuaPalette.current(panel.effectiveAppearance), scale: panel.backingScaleFactor,
                   reduced: reduced, animated: animated)
-        pill.shimmer(isOpen && !speechFailed, reduced: reduced)
+        pill.shimmer(isOpen && failureText == nil, reduced: reduced)
     }
 
     /// The colors of light or dark, on what shows.
@@ -442,28 +470,41 @@ final class QuickCuaController {
 
     // MARK: Listening
 
+    private func piece(_ index: Int) -> DictationPiece? { pieces.first { $0.index == index } }
+
+    private func words(of keys: [Int]) -> String {
+        let keySet = Set(keys)
+        let joined = pieces.reduce(into: "") { out, p in
+            guard keySet.contains(p.index) else { return }
+            let trimmed = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { out = SpeechText.joined(out, trimmed) }
+        }
+        return joined.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var openWords: String { words(of: pieces.compactMap { pieceOwner[$0.index] == nil ? $0.index : nil }) }
+    private var canRotate: Bool { source != nil && !speechBegan && segments.isEmpty && openWords.isEmpty }
+
     private func listen() {
         // A new microphone: what failed before may work now.
-        if speechFailed {
-            speechFailed = false
+        if speechFailure != nil {
+            speechFailure = nil
             layOutPill(animated: true)
         }
+        pieces = []
+        pieceOwner = [:]
+        retiredSlots = []
+        completedSlots = []
         let source = makeSource("")
         // The source keeps these: they hold neither it nor the controller.
-        source.onText = { [weak self, weak source] text in
+        source.onPieces = { [weak self, weak source] pieces in
             guard let self, let source, self.source === source else { return }
-            textQuiet?()
-            textQuiet = nil
-            // Only with no speech heard here: speech heard ends at its own pause, however slow its words come.
-            let quiet = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if !speechBegan, !quiet {
-                textQuiet = schedule(Self.textPause) { [weak self] in
-                    self?.textQuiet = nil
-                    self?.paused()
-                }
-            }
-            // Words taken back, nothing said, and the source past its age: it is made anew now.
-            if rotateWhenQuiet, !speechBegan, quiet { rotate() }
+            self.dictated(pieces)
+        }
+        source.onUtteranceDone = { [weak self, weak source] slotId in
+            guard let self, let source, self.source === source else { return }
+            self.completedSlots.insert(slotId)
+            self.settle()
         }
         source.onSpeech = { [weak self, weak source] edge in
             guard let self, let source, self.source === source else { return }
@@ -472,6 +513,8 @@ final class QuickCuaController {
                 speechBegan = true
                 textQuiet?()
                 textQuiet = nil
+                segments.last?.closed = true
+                settle()
             case .paused:
                 paused()
             }
@@ -481,10 +524,12 @@ final class QuickCuaController {
             level += (loudness - level) * (loudness > level ? 0.5 : 0.12)
             pill.setLevel(level)
         }
-        source.onFailure = { [weak self, weak source] _ in
+        source.onFailure = { [weak self, weak source] failure in
             guard let self, let source, self.source === source else { return }
-            speechFailed = true
-            layOutPill()
+            self.dropSegments()
+            self.stopListening()
+            self.speechFailure = failure
+            self.layOutPill()
         }
         self.source = source
         source.start()
@@ -494,16 +539,17 @@ final class QuickCuaController {
         idleRotate = schedule(Self.idleRotateLimit) { [weak self] in
             guard let self else { return }
             idleRotate = nil
-            let speaking = speechBegan || self.source?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            if speaking { rotateWhenQuiet = true } else { rotate() }
+            if canRotate { rotate() } else { rotateWhenQuiet = true }
         }
     }
 
-    /// The source is made anew: nothing is being said, so nothing is lost.
-    private func rotate() {
-        stopListening()
-        listen()
+    /// The source is made anew once quiet and nothing settles: nothing is lost.
+    private func maybeRotate() {
+        guard rotateWhenQuiet, canRotate else { return }
+        rotate()
     }
+
+    private func rotate() { stopListening(); listen() }
 
     private func stopListening() {
         idleRotate?()
@@ -511,6 +557,10 @@ final class QuickCuaController {
         rotateWhenQuiet = false
         source?.stop()
         source = nil
+        pieces = []
+        pieceOwner = [:]
+        retiredSlots = []
+        completedSlots = []
         speechBegan = false
         textQuiet?()
         textQuiet = nil
@@ -518,39 +568,115 @@ final class QuickCuaController {
         pill.setLevel(0)
     }
 
-    /// A pause: what was said so far becomes a segment, and the next words are heard at once.
+    /// Pieces heard from the persistent source. Pieces carrying `slotId` route strictly to their matching
+    /// segment (or are tombstoned if that slot already retired); legacy sources without `slotId` attach to an
+    /// open trailing segment while quiet.
+    private func dictated(_ newPieces: [DictationPiece]) {
+        guard source != nil, newPieces != pieces else { return }
+        let before = openWords
+        for p in newPieces where pieceOwner[p.index] == nil {
+            if let slotId = p.slotId {
+                if retiredSlots.contains(slotId) {
+                    pieceOwner[p.index] = Self.expiredOwner
+                } else if let seg = segments.first(where: { $0.slotId == slotId && $0.words == nil }) {
+                    // Drop any unfinalized live keys that were cleared during clip fallback.
+                    seg.keys.removeAll { key in !newPieces.contains(where: { $0.index == key }) }
+                    seg.keys.append(p.index)
+                    pieceOwner[p.index] = seg.id
+                }
+                continue
+            }
+            if let last = segments.last, !speechBegan, !last.closed, last.words == nil, piece(p.index) == nil {
+                last.keys.append(p.index)
+                pieceOwner[p.index] = last.id
+            }
+        }
+        pieces = newPieces
+        let nowWords = openWords
+        if nowWords != before {
+            textQuiet?()
+            textQuiet = nil
+            // Only with no speech heard here: speech heard ends at its own pause, however slow its words come.
+            if !speechBegan, !nowWords.isEmpty {
+                textQuiet = schedule(Self.textPause) { [weak self] in
+                    self?.textQuiet = nil
+                    self?.paused()
+                }
+            }
+        }
+        settle()
+        maybeRotate()
+    }
+
+    /// A pause: seals the current utterance on the source and binds its unowned pieces to a FIFO segment.
     private func paused() {
         speechBegan = false
         textQuiet?()
         textQuiet = nil
         guard let source else { return }
-        let segment = Segment(source: source)
+        let slotId = source.sealCurrentUtterance()
+        let segment = Segment(slotId: slotId, pausedAt: now(), keys: [], activeApp: frontmostApp())
+        for p in pieces where pieceOwner[p.index] == nil {
+            if let slotId, let pSlot = p.slotId, pSlot != slotId { continue }
+            segment.keys.append(p.index)
+            pieceOwner[p.index] = segment.id
+        }
         segments.append(segment)
         model.finish(segment.id)
-        self.source = nil
-        listen()
-        settle(segment)
+        settle()
+        if segment.words == nil {
+            let liveDraft = words(of: segment.keys)
+            emit(.cuaWarm(epoch: epoch, draft: liveDraft.isEmpty ? nil : liveDraft))
+            let fast = !liveDraft.isEmpty && !source.isClipFallbackActive
+            let limit = fast ? Self.fastSettleLimit : Self.settleLimit
+            segment.cancelLimit = schedule(limit) { [weak self, weak segment] in
+                guard let self, let segment, segment.words == nil else { return }
+                if fast, self.source?.isClipFallbackActive == true {
+                    let remaining = max(0, (segment.pausedAt + Self.settleLimit) - self.now())
+                    if remaining > 0 {
+                        segment.cancelLimit = self.schedule(remaining) { [weak self, weak segment] in
+                            guard let self, let segment else { return }
+                            self.complete(segment, self.words(of: segment.keys))
+                        }
+                        return
+                    }
+                }
+                self.complete(segment, self.words(of: segment.keys))
+            }
+        }
+        maybeRotate()
     }
 
-    /// The segment's settled words, or after the limit the words shown by then, whichever comes first: a short limit
-    /// when live words were shown by the pause, so they go at once and the old connection closes.
-    private func settle(_ segment: Segment) {
-        let source = segment.source
-        let shown = !source.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let limit = shown ? Self.fastSettleLimit : Self.settleLimit
-        segment.cancelLimit = schedule(limit) { [weak self] in self?.complete(segment, source.text) }
-        Task { [weak self] in
-            _ = await source.finish()
-            let settled = await source.serverWords(waitForSlot: true)
-            self?.complete(segment, settled ?? source.text)
+    /// Segments settle on explicit `onUtteranceDone` when supported (never guessing early on multi-segment
+    /// utterances), or when all owned pieces are final for legacy sources; then they deliver in FIFO order.
+    private func settle() {
+        let explicit = source?.usesExplicitUtteranceCompletion == true
+        var any = false
+        for segment in segments where segment.words == nil {
+            let ready: Bool
+            if explicit, let slotId = segment.slotId {
+                ready = completedSlots.contains(slotId)
+            } else {
+                ready = !segment.keys.isEmpty && segment.keys.allSatisfy { piece($0)?.isFinal == true }
+            }
+            guard ready else { continue }
+            segment.cancelLimit?()
+            segment.cancelLimit = nil
+            segment.words = words(of: segment.keys)
+            if let slotId = segment.slotId { retiredSlots.insert(slotId) }
+            source?.retireSlot(segment.slotId, pieceIndices: segment.keys)
+            any = true
         }
+        if any { deliver() }
     }
 
     private func complete(_ segment: Segment, _ words: String) {
         guard segment.words == nil else { return }
         segment.cancelLimit?()
-        segment.source.stop()
+        segment.cancelLimit = nil
         segment.words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let slotId = segment.slotId { retiredSlots.insert(slotId) }
+        source?.retireSlot(segment.slotId, pieceIndices: segment.keys)
         deliver()
     }
 
@@ -560,9 +686,10 @@ final class QuickCuaController {
             segments.removeFirst()
             guard model.take(first.id), !words.isEmpty else { continue }
             model.send(first.id)
-            emit(.cuaSubmit(requestId: first.id, text: words, epoch: epoch, activeApp: frontmostApp()))
+            emit(.cuaSubmit(requestId: first.id, text: words, epoch: epoch, activeApp: first.activeApp))
         }
         showRun()
+        maybeRotate()
     }
 
     /// Segments still settling never go, nor their limits fire.
@@ -570,7 +697,6 @@ final class QuickCuaController {
         for segment in segments {
             segment.cancelLimit?()
             segment.cancelLimit = nil
-            segment.source.stop()
         }
         segments = []
     }

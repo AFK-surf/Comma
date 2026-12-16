@@ -688,10 +688,11 @@ test("image attachments preview from their bytes, and MP3 and MP4 attachments pl
   ]);
   try {
     const panel = page.getByTestId("file-preview-panel");
-    await page.getByRole("button", { name: "Preview image.png", exact: true }).click();
-    const previewImg = panel.getByRole("img", { name: "image.png" });
-    await expect(previewImg).toBeVisible();
-    const imgWidth = await previewImg.evaluate((element: HTMLImageElement) =>
+    const inlineImg = page
+      .locator('[data-message-id="msg_file_0"] .comma-chat-inline-images')
+      .getByRole("img", { name: "image.png" });
+    await expect(inlineImg).toBeVisible();
+    const imgWidth = await inlineImg.evaluate((element: HTMLImageElement) =>
       element.complete
         ? element.naturalWidth
         : new Promise<number>((resolve, reject) => {
@@ -706,6 +707,11 @@ test("image attachments preview from their bytes, and MP3 and MP4 attachments pl
           })
     );
     expect(imgWidth).toBeGreaterThan(0);
+    await inlineImg.click();
+    await expect(
+      page.getByRole("dialog").getByRole("img", { name: "image.png" })
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Preview audio.mp3", exact: true }).click();
     const previewAudio = panel.locator("audio");
     await expect(previewAudio).toBeAttached();
@@ -874,6 +880,14 @@ test("Chat inline images retain their original source in messages and full-windo
     await expect(
       group.getByRole("button", { name: "Hide", exact: true })
     ).toHaveAttribute("aria-expanded", "true");
+    // Wait for all 4 inline images to render from the canonical message-attachment route
+    // before asserting that Add to Context performs zero additional attachment reads.
+    for (let index = 0; index < 4; index++) {
+      await expect(
+        group.getByRole("img", { name: `image-${index}.png` })
+      ).toBeVisible();
+    }
+    const readsAfterPreview = originals.length;
     // Add to Context names the original attachment, which the server stores by reference: nothing is read or uploaded.
     const addToContext = async (index: number) => {
       const stored = page.waitForResponse((response) =>
@@ -899,7 +913,7 @@ test("Chat inline images retain their original source in messages and full-windo
       ["msg_menu_images", 1],
       ["msg_menu_images", 2],
     ]);
-    expect(originals).toEqual([]);
+    expect(originals.slice(readsAfterPreview)).toEqual([]);
     expect(stub.uploads).toEqual([]);
     await expect(menu).toBeHidden();
     await page.keyboard.press("Escape");
@@ -910,7 +924,7 @@ test("Chat inline images retain their original source in messages and full-windo
     const file = await downloaded;
     expect(file.suggestedFilename()).toBe("image-3.png");
     expect(await readFile((await file.path())!)).toEqual(originalBytes[3]);
-    expect(originals).toEqual([3]);
+    expect(originals.slice(readsAfterPreview)).toEqual([3]);
 
     await group.getByRole("img", { name: "image-3.png" }).click({ button: "right" });
     await expect(menu).toBeVisible();
@@ -926,7 +940,7 @@ test("Chat inline images retain their original source in messages and full-windo
     // A real outside press reaches the modal underlay, not the obscured thread.
     await page.mouse.click(viewport!.x + 4, viewport!.y + 4);
     await expect(menu).toBeHidden();
-    expect(originals).toEqual([3]);
+    expect(originals.slice(readsAfterPreview)).toEqual([3]);
   } finally {
     await stub.close();
   }

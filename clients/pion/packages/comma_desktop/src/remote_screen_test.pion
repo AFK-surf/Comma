@@ -4,6 +4,7 @@
 // refused fails; the panel let go closes the view and its decoder.
 
 import "comma_app"
+import "comma_app_state"
 import "comma_i18n"
 import "comma_mesh"
 import "comma_protocol"
@@ -46,6 +47,8 @@ fn RsWay::way(self : RsWay) -> ScreenWay {
     },
     write: fn(id : Int, b : Bytes) { self.writes.push((id, b)) },
     close: fn(id : Int) { self.closes.push(id) },
+    screens: fn(_id : Int) { [] },
+    shutdown: fn(_id : Int, _instance : String, done : (Bool) -> Unit) { done(false) },
     listed: fn(_id : Int) { self.listed },
     debug: fn(_device : String, _screen : String, action : String, query : Array[(String, String)], bytes : (Bytes) -> Unit, ended : (String, String) -> Unit, moved : (Int64) -> Unit) {
       self.debugs.push((action, query))
@@ -310,7 +313,7 @@ test "remote screen: input helpers fit the picture, name the modifiers and split
 }
 
 // The core's way, over a FakeHost signed in to ws_1: the device's station read, linked, its list, then the view.
-fn rs_core_view(h : comma_core::FakeHost, device : String) -> Unit {
+fn rs_core_view(h : comma_core::FakeHost, device : String, phone~ : Bool = false) -> Unit {
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/" + device, 200, "{\"id\":\"" + device + "\",\"station_id\":\"mac-1\"}"), "the device's station read")
   if h.mesh_opens.length() == 0 {
     debug_assert(h.respond("GET", "/v1/comma/stations/me", 200, "{\"user\":{\"id\":\"u_1\"},\"workspaces\":[],\"relay_urls\":[],\"route_policy\":\"\"}"), "me")
@@ -318,8 +321,9 @@ fn rs_core_view(h : comma_core::FakeHost, device : String) -> Unit {
     debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/station-credential", 200, "{\"credential\":\"cred_1\",\"expires_at\":9999999999}"), "a credential")
   }
   let (list, req) = h.mesh_asks[h.mesh_asks.length() - 1]
-  debug_assert(req.path == "/screens", "its screens listed first: \{req.path}")
-  h.mesh_done(list, comma_core::MeshResult::MeshAnswered(200, [], "{\"screens\":[{\"id\":\"display\"}]}".to_bytes()))
+  debug_assert(req.path == (if phone { "/screens?devices=1" } else { "/screens" }), "its screens listed first: \{req.path}")
+  let body = if phone { "{\"screens\":[{\"id\":\"simulator:A\",\"instance\":\"one\",\"capabilities\":{\"closable\":true}}]}" } else { "{\"screens\":[{\"id\":\"display\"}]}" }
+  h.mesh_done(list, comma_core::MeshResult::MeshAnswered(200, [], body.to_bytes()))
 }
 
 test "remote screen: the core's way opens the device's display, writes in order, hands each piece on, and closes it" {
@@ -1112,5 +1116,133 @@ test "remote screen: a card's device driven after it showed, then no longer list
   debug_assert(w.asks.length() == 1, "not opened again as i-A: \{w.asks.length()}")
   rs_wait(t, 600.0)
   debug_assert(w.asks.length() == 2 && w.asks[1] == "{\"codecs\":[\"h264\"],\"control\":false}", "a view of its own after 1 s, watching, bound to none: \{w.asks.length()}")
+  t.dispose()
+}
+
+test "screen device: primary Right is Rotate once and does not leak the key release" {
+  let w = rs_way()
+  w.listed = json::Json::obj([("instance", json::Json::Str("one")), ("capabilities", json::Json::obj([("buttons", json::Json::Array([json::Json::Str("rotate")]))]))])
+  let (port, t) = rs_start(w, signals::signal(true), screen="android:emu-5554")
+  let _ = rs_live(w, t, port)
+  (port.choose)("dev_1", true)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true}"))
+  t.tap(200.0, 150.0)
+  let n = w.writes.length()
+  t.key(ui::key_code_right, mods=if desktop_os() == DesktopOs::MacOS { ui::mod_cmd } else { ui::mod_ctrl })
+  t.key_release(ui::key_code_right)
+  rs_wait(t, 20.0)
+  debug_assert(w.said(n) == [(comma_mesh::SCREEN_INPUT, "{\"t\":\"device\",\"name\":\"rotate\"}")], "rotate only")
+  t.dispose()
+}
+
+test "screen device: intent sends no buttons, confirmed control writes the exact device events and pose changes" {
+  let w = rs_way()
+  let id = "simulator:A"
+  w.listed = match json::parse_bytes("{\"instance\":\"one\",\"capabilities\":{\"buttons\":[\"volume\",\"home\",\"lock\",\"rotate\"],\"poses\":[\"closed\",\"book\",\"open\"]}}".to_bytes()) { Ok(v) => v; Err(_) => abort("listing") }
+  let (p, t) = rs_start(w, signals::signal(true), screen=id)
+  let _ = rs_live(w, t, p)
+  (p.choose)("dev_1", true)
+  let n = w.writes.length()
+  let press = fn(a : String) { (p.press)("dev_1", id, a) }
+  press("lock")
+  debug_assert(w.said(n).length() == 0, "await control")
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"control\":true,\"switches\":true,\"pose\":\"open\"}"))
+  for a in ["home", "lock", "volume_up", "volume_down", "rotate", "fold", "half_fold", "unfold", "unknown"] { press(a) }
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"pose\":\"book\"}"))
+  press("unfold")
+  let expected = [
+    "{\"t\":\"key\",\"kind\":\"down\",\"key\":\"h\",\"code\":\"KeyH\",\"mods\":12}",
+    "{\"t\":\"key\",\"kind\":\"up\",\"key\":\"h\",\"code\":\"KeyH\",\"mods\":12}",
+    "{\"t\":\"key\",\"kind\":\"down\",\"key\":\"l\",\"code\":\"KeyL\",\"mods\":4}",
+    "{\"t\":\"key\",\"kind\":\"up\",\"key\":\"l\",\"code\":\"KeyL\",\"mods\":4}",
+    "{\"t\":\"device\",\"name\":\"volume_up\"}",
+    "{\"t\":\"device\",\"name\":\"volume_down\"}",
+    "{\"t\":\"device\",\"name\":\"rotate\"}",
+    "{\"t\":\"pose\",\"name\":\"closed\"}",
+    "{\"t\":\"pose\",\"name\":\"book\"}",
+    "{\"t\":\"pose\",\"name\":\"open\"}",
+  ]
+  let said = w.said(n)
+  debug_assert(said.length() == expected.length(), "one event per press, two per key")
+  for i, e in expected { debug_assert(said[i] == (comma_mesh::SCREEN_INPUT, e), e) }
+  t.dispose()
+}
+
+test "screen device: retry preserves the pose and the person's takeover of an unchanged agent lease" {
+  let w = rs_way()
+  w.listed = rs_device("one")
+  let port = remote_screen_port(w.way(), codecs=fn() { ["h264"] })
+  let m = comma_app_state::AppModel::new(tasks=[])
+  comma_app::set_screen_view(Some(port))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::follow_device_prefs(root, m)
+    let layer = comma_app::own_layer(root, None)
+    comma_app::screen_panel_node(root, comma_app::Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A", apps: [] })
+  }, w=480.0, h=600.0, h264=true)
+  let _ = rs_live(w, t, port)
+  (w.bytes)(rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true,\"pose\":\"book\"}"))
+  t.run_for(400.0)
+  (port.choose)("dev_1", true)
+  let confirmed = rs_json(comma_mesh::SCREEN_STATE, "{\"agent\":true,\"control\":true,\"switches\":true}")
+  (w.bytes)(confirmed)
+  t.draw()
+  debug_assert((port.control)("dev_1"), "the person took control")
+  (port.retry)("dev_1")
+  t.draw()
+  let n = w.writes.length()
+  (w.bytes)(confirmed)
+  t.run_for(200.0)
+  debug_assert((port.control)("dev_1") && rd_controls(w, n).length() == 0, "the same lease does not switch back to Watch")
+  debug_assert((port.facts)("dev_1").pose == "book", "keep the last reported pose")
+  t.dispose()
+  comma_app::set_screen_view(None)
+}
+
+test "screen shutdown: the bound view asks once, delivers the station result once and releases the pump" {
+  let (h, _sigs, _b) = bh_rig()
+  h.seed_credential("tok_1", "s_1", "u_1", "lin@example.com")
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, bh_probe("s_1", "u_1", "lin@example.com")), "session")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, bh_page([bh_ws("ws_1", "Lin", "standard")])), "workspaces")
+  let hooks : Array[() -> Unit] = []
+  let jobs : Array[String] = []
+  let way = core_screen_way(h.core, fn(c : comma_core::CoreCmd) {
+    match c { comma_core::CoreCmd::CloseScreenDevice(key, _, _) => jobs.push(key); _ => () }
+    h.cmd(c)
+  }, each_frame=fn(f : () -> Unit) { hooks.push(f); 7 }, stop_frames=fn(_i : Int) { hooks.clear() })
+  let p = remote_screen_port(way, codecs=fn() { ["h264"] })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = (p.mount)(root, "dev_1", "", "simulator:A", [])
+  }, w=320.0, h=640.0, h264=true)
+  rs_core_view(h, "dev_1", phone=true)
+  let sid = h.mesh_duplexes[0].0
+  h.mesh_head(sid, 200, [])
+  let results : Array[Bool] = []
+  let close = fn(instance : String) { (p.shutdown)("dev_1", "simulator:A", instance, fn(ok : Bool) { results.push(ok) }) }
+  close("one")
+  h.mesh_chunk(sid, rs_json(comma_mesh::SCREEN_STATE, "{\"alive\":true}").to_string())
+  let pump = hooks[0]
+  pump()
+  close("old")
+  debug_assert(results == [false, false] && jobs.length() == 0, "before binding or with a stale instance")
+  for i, status in [409, 200] {
+    results.clear()
+    close("one")
+    let (id, req) = h.mesh_asks[h.mesh_asks.length() - 1]
+    debug_assert(jobs.length() == i + 1 && req.path == "/screens/simulator%3AA/close" && req.body == Some("{\"instance\":\"one\"}") && results.length() == 0, "await POST")
+    if status == 200 {
+      h.mesh_done(sid, comma_core::MeshResult::MeshAnswered(200, [], Bytes::new(0)))
+      pump()
+      debug_assert(results.length() == 0 && hooks.length() == 1, "video EOF is not a shutdown reply")
+    }
+    h.mesh_done(id, comma_core::MeshResult::MeshAnswered(status, [], "{}".to_bytes()))
+    pump()
+    pump()
+    debug_assert(results == [status == 200] && h.core.station_duplex(jobs[i]) is None, "one callback, job forgotten")
+  }
+  close("one")
+  debug_assert(results == [true, false] && jobs.length() == 2 && hooks.length() == 0, "no call, no shutdown; pump released")
   t.dispose()
 }

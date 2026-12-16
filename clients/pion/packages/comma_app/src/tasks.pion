@@ -2605,9 +2605,12 @@ fn task_detail_pane(
     // (the Task's model that cannot start: its card over the composer while it stands)
     task_run_blocked_card(page, f, id)
     let _ = composer_zone(page, fn(s : String) {
-      follow_foot(ts)
+      follow_send(ts)
       m.act(comma_app_state::AppAction::SendTo(id, s))
-    }, above=fn(v : view::View) { coding_pull_prompt(v, f, id) }, model=m, thread=id)
+    }, above=fn(v : view::View) {
+      coding_pull_prompt(v, f, id)
+      doc_import_prompt(v, f, id)
+    }, model=m, thread=id)
     // (the drop's overlay over the whole Task while files are held over it)
     let _ = page.box(fn(ov : view::View) -> Unit {
       let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
@@ -3096,8 +3099,8 @@ fn activity_hairline(li : view::View) -> Unit {
 // text-xs text-secondary`, hung its padding outside the column so its glyph lines up with what is above it; a row that
 // acts (`button.comma-task-activity-row`) fills `bg-quaternary-hover` at once under the pointer and pressed (it opts out
 // of the press scale); `.comma-task-activity-icon`: `w-xl h-[text-xs--line-height]` centred, its glyph `size-xl`
-// `text-fg-quaternary` (`[data-done]`: `text-fg-success-primary`))
-fn activity_row(parent : view::View, glyph : comma_icons::Icon, body : (view::View) -> Unit, done~ : Bool = false, press? : () -> Unit, label~ : String = "") -> Unit {
+// `text-fg-quaternary` (`[data-done]`: `text-fg-success-primary`; `[data-failed]`: `text-fg-error-primary`))
+fn activity_row(parent : view::View, glyph : comma_icons::Icon, body : (view::View) -> Unit, done~ : Bool = false, press? : () -> Unit, label~ : String = "", failed~ : Bool = false) -> Unit {
   let _ = parent.box(fn(fit : view::View) -> Unit {
     let _ = fit.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_md, 0.0, 0.0, 0.0)))
     let look = fn(r : view::View, acts : Bool) {
@@ -3107,7 +3110,7 @@ fn activity_row(parent : view::View, glyph : comma_icons::Icon, body : (view::Vi
       }
       let _ = r.box(fn(g : view::View) -> Unit {
         let _ = g.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::type_mini.line))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-        let _ = comma_ui::icon_node(g, glyph, comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if done { c.fg_success_primary } else { c.fg_quaternary } })
+        let _ = comma_ui::icon_node(g, glyph, comma_tokens::space_xl, fn() { let c = comma_ui::colors(); if failed { c.fg_error_primary } else if done { c.fg_success_primary } else { c.fg_quaternary } })
       })
       let _ = r.box(fn(t : view::View) -> Unit {
         let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -3356,8 +3359,8 @@ pub fn task_details_sections(p : view::View, f : Frame, id : String, switching :
   workers_section(p, m, id)
   environment_section(p, f, id, switching)
   loop_section(p, m, id)
-  coding_changes_section(p, f, id)
-  activity_section(p, m, id, gives_way~)
+  // (a coding Task's record stands in for its Activity: its steps come from the sandbox, not from milestones)
+  coding_record_sections(p, f, id, fn(v : view::View) { activity_section(v, m, id, gives_way~) })
 }
 
 // (TaskRunDialog: Run on another model: where it runs now, then the model to run it on, each under where it runs; Switch
@@ -4806,10 +4809,14 @@ pub fn message_task_facts(m : comma_app_state::AppModel, id : String) -> (Option
 
 // (a read's failure in words: product-inbox messages.ts productInboxErrorMessage)
 fn load_error_words(code : String) -> String {
-  if code == "network" || code == "timeout" {
+  if code == "network" || code == "timeout" || code == "upstream_unavailable" || code == "network_unavailable" {
     msg("product_inbox_network_unavailable")
-  } else if code.starts_with("bad_response") {
+  } else if code.starts_with("bad_response") || code == "protocol_mismatch" {
     msg("product_inbox_protocol_mismatch")
+  } else if code == "session_product_lease_unavailable" {
+    msg("product_inbox_session_lease_unavailable")
+  } else if code == "utility_unavailable" {
+    msg("product_inbox_utility_unavailable")
   } else {
     msg("product_inbox_unavailable")
   }

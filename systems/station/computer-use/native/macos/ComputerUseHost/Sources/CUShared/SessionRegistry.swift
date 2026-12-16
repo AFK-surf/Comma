@@ -8,6 +8,7 @@ final class UserInterruptState: @unchecked Sendable {
     private var _stoppedByUser = false
     private var _pausedByUser = false
     private var _heldByRemoteUser = false
+    private var _pendingRemoteHoldRefresh = false
     private var _takeoverGeneration: UInt64 = 0
 
     /// Counts every pause and takeover, so work started before one can tell even after control came back.
@@ -39,6 +40,18 @@ final class UserInterruptState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _pausedByUser || _heldByRemoteUser
+    }
+
+    var isIdleExpirySuspended: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pausedByUser || _heldByRemoteUser || _pendingRemoteHoldRefresh
+    }
+
+    func clearPendingRemoteHoldRefresh() {
+        lock.lock()
+        _pendingRemoteHoldRefresh = false
+        lock.unlock()
     }
 
     var isInterruptedByUser: Bool {
@@ -74,8 +87,14 @@ final class UserInterruptState: @unchecked Sendable {
 
     func setRemoteHeld(_ value: Bool) {
         lock.lock()
+        let wasHeld = _heldByRemoteUser
         _heldByRemoteUser = value
-        if value { _takeoverGeneration &+= 1 }
+        if value {
+            _pendingRemoteHoldRefresh = false
+            _takeoverGeneration &+= 1
+        } else if wasHeld {
+            _pendingRemoteHoldRefresh = true
+        }
         lock.unlock()
     }
 }
@@ -91,9 +110,14 @@ public final class SessionRegistry {
 
     private var backgroundFactory: Factory?
     private var backgroundHelp: String?
+    private enum PhysicalScreenOwner: Equatable { case none, liveControl(UUID), session(UUID) }
     private let interruptState = UserInterruptState()
+    private nonisolated static let liveControlLock = NSLock()
+    private nonisolated(unsafe) static var physicalOwner: PhysicalScreenOwner = .none
+    private var activePhysicalLeaseToken: UUID?
 
     public private(set) var active: ModeRuntime?
+    public var hasActiveOrActivatingSession: Bool { active != nil || activatingRuntime != nil }
     public private(set) var activeMode: ModeKind?
     public private(set) var activeSessionID: String?
     public private(set) var activeTitle: String?
@@ -142,11 +166,60 @@ public final class SessionRegistry {
     private var activatingTitle: String?
     private var cancelActivating = false
 
+    public func isCancelledDuringActivation(_ runtime: ModeRuntime) -> Bool {
+        activatingRuntime === runtime && cancelActivating
+    }
+
     /// Fail-open liveness lease: an abandoned session with no activity for
     /// `idleTimeout` seconds auto-releases so Computer Use never deadlocks.
-    public var idleTimeout: TimeInterval
-    private let now: () -> Date
-    private var lastActivityAt: Date?
+    public var idleTimeout: TimeInterval {
+        didSet {
+            scheduleIdleTimer()
+        }
+    }
+    private let monotonicNow: () -> TimeInterval
+    private let preferencesURL: URL
+    private var lastActivityAt: TimeInterval?
+    private var idleTimer: DispatchSourceTimer?
+    private var inFlightDispatches: Int = 0
+    private var sessionGeneration: UInt64 = 0
+    private static let maxClosedScopedSessionIDs = 256
+    private var closedScopedSessionIDSet: Set<String> = []
+    private var closedScopedSessionIDOrder: [String] = []
+    public nonisolated static let sessionAlreadyEndedMessage =
+        "session already ended; start a new session"
+
+    internal var hasActiveIdleTimerForTesting: Bool {
+        idleTimer != nil
+    }
+
+    private var canExpireForIdle: Bool {
+        active != nil && idleTimeout > 0 && inFlightDispatches == 0 && !interruptState.isIdleExpirySuspended
+    }
+
+    private static func isFencedDirectScreenSessionID(_ id: String?) -> Bool {
+        guard let id, let markerRange = id.range(of: ":direct-screen:") else { return false }
+        let suffix = id[markerRange.upperBound...]
+        guard let lastColon = suffix.lastIndex(of: ":") else { return false }
+        let sessionPart = suffix[..<lastColon]
+        let uuidPart = suffix[suffix.index(after: lastColon)...]
+        return !sessionPart.isEmpty && UUID(uuidString: String(uuidPart)) != nil
+    }
+
+    private func isClosedScopedSessionID(_ id: String?) -> Bool {
+        guard let id, Self.isFencedDirectScreenSessionID(id) else { return false }
+        return closedScopedSessionIDSet.contains(id)
+    }
+
+    private func recordClosedScopedSessionID(_ id: String?) {
+        guard let id, Self.isFencedDirectScreenSessionID(id) else { return }
+        guard closedScopedSessionIDSet.insert(id).inserted else { return }
+        closedScopedSessionIDOrder.append(id)
+        if closedScopedSessionIDOrder.count > Self.maxClosedScopedSessionIDs {
+            let evicted = closedScopedSessionIDOrder.removeFirst()
+            closedScopedSessionIDSet.remove(evicted)
+        }
+    }
 
     public static let defaultIdleTimeout: TimeInterval = 15 * 60
     public static let maxTitleLength = 80
@@ -167,14 +240,38 @@ public final class SessionRegistry {
     }
 
     init(
-        now: @escaping () -> Date = Date.init,
-        idleTimeout: TimeInterval = SessionRegistry.defaultIdleTimeout
+        now: (() -> Date)? = nil,
+        idleTimeout: TimeInterval = SessionRegistry.defaultIdleTimeout,
+        preferencesURL: URL = ComputerUsePreferences.preferencesURL
     ) {
-        self.now = now
+        if let now {
+            self.monotonicNow = { now().timeIntervalSinceReferenceDate }
+        } else {
+            self.monotonicNow = { ProcessInfo.processInfo.systemUptime }
+        }
         self.idleTimeout = idleTimeout
+        self.preferencesURL = preferencesURL
     }
 
     // MARK: - Registration
+
+    public nonisolated static func acquireLiveControl(id: UUID = UUID()) -> UUID? { acquireOwner(.liveControl(id)) ? id : nil }
+    public nonisolated static func releaseLiveControl(id: UUID) { releaseOwner(.liveControl(id)) }
+    public nonisolated static func isLiveControlActive(id: UUID) -> Bool { liveControlLock.withLock { physicalOwner == .liveControl(id) } }
+    public nonisolated static var hasActiveLiveControl: Bool { liveControlLock.withLock { if case .liveControl = physicalOwner { return true }; return false } }
+    public nonisolated static func acquirePhysicalSession(id: UUID = UUID()) -> UUID? { acquireOwner(.session(id)) ? id : nil }
+    public nonisolated static func releasePhysicalSession(id: UUID) { releaseOwner(.session(id)) }
+    private nonisolated static func acquireOwner(_ next: PhysicalScreenOwner) -> Bool {
+        liveControlLock.withLock { guard physicalOwner == .none else { return false }; physicalOwner = next; return true }
+    }
+    private nonisolated static func releaseOwner(_ cur: PhysicalScreenOwner) { liveControlLock.withLock { if physicalOwner == cur { physicalOwner = .none } } }
+    public func ensurePhysicalScreenLeaseForActiveSession(for runtime: ModeRuntime? = nil) -> Bool {
+        if let runtime, active !== runtime, activatingRuntime !== runtime { return false }
+        if activePhysicalLeaseToken != nil { return true }
+        guard let tok = Self.acquirePhysicalSession() else { return false }; activePhysicalLeaseToken = tok; return true
+    }
+    private func releasePhysicalLease(token: UUID) { if activePhysicalLeaseToken == token { activePhysicalLeaseToken = nil }; Self.releasePhysicalSession(id: token) }
+    private func releasePhysicalLeaseIfNeeded() { if let tok = activePhysicalLeaseToken { releasePhysicalLease(token: tok) } }
 
     public func registerBackground(factory: @escaping Factory, help: String? = nil) {
         backgroundFactory = factory
@@ -219,6 +316,9 @@ public final class SessionRegistry {
         }
         expireActiveIfIdle()
         let callerID = Self.normalized(sessionId)
+        if isClosedScopedSessionID(callerID) {
+            return .failure(Self.sessionAlreadyEndedMessage)
+        }
         if let active {
             guard callerID == activeSessionID else {
                 return .failure(foreignSessionError(verb: "perform actions on"))
@@ -226,7 +326,19 @@ public final class SessionRegistry {
             if isPausedByUser {
                 return .failure(currentPauseMessage)
             }
-            lastActivityAt = now()
+            let generation = sessionGeneration
+            lastActivityAt = monotonicNow()
+            inFlightDispatches += 1
+            cancelIdleTimer()
+            defer {
+                if sessionGeneration == generation {
+                    inFlightDispatches = max(0, inFlightDispatches - 1)
+                    if self.active != nil {
+                        lastActivityAt = monotonicNow()
+                        scheduleIdleTimer()
+                    }
+                }
+            }
             return await active.dispatch(args: args)
         }
         if activatingRuntime != nil {
@@ -252,10 +364,13 @@ public final class SessionRegistry {
 
     public func recordThinking(_ text: String?, sessionId: String? = nil) {
         expireActiveIfIdle()
+        let callerID = Self.normalized(sessionId)
+        if isClosedScopedSessionID(callerID) { return }
         guard let active, !isPausedByUser else { return }
-        guard Self.normalized(sessionId) == activeSessionID else { return }
+        guard callerID == activeSessionID else { return }
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        lastActivityAt = now()
+        lastActivityAt = monotonicNow()
+        scheduleIdleTimer()
         active.recordThinking(text)
     }
 
@@ -292,6 +407,9 @@ public final class SessionRegistry {
     private func startSession(control: SessionControl) async -> DaemonResponse {
         expireActiveIfIdle()
         let callerID = Self.normalized(control.sessionId)
+        if isClosedScopedSessionID(callerID) {
+            return .failure(Self.sessionAlreadyEndedMessage)
+        }
         if let currentMode = activeMode {
             if callerID == activeSessionID {
                 return .failure("session already active in mode=\(currentMode.rawValue); call `stop` first")
@@ -319,7 +437,14 @@ public final class SessionRegistry {
             )
         }
         let mode = control.mode ?? .background
+        let isPhysical = !(control.background?.virtualDesktop ?? ComputerUsePreferences.showInNotch(from: preferencesURL))
+        var ownPhysicalToken: UUID?
+        if isPhysical {
+            guard let tok = Self.acquirePhysicalSession() else { return .failure("Computer Use is busy with an active live.control session") }
+            ownPhysicalToken = tok; activePhysicalLeaseToken = tok
+        }
         guard let factory = backgroundFactory else {
+            if let tok = ownPhysicalToken { releasePhysicalLease(token: tok) }
             return .failure("mode \(mode.rawValue) has no runtime registered")
         }
 
@@ -336,43 +461,60 @@ public final class SessionRegistry {
         do {
             try await runtime.activate(payload: control)
         } catch {
-            if activatingRuntime === runtime {
+            let wasOwned = activatingRuntime === runtime
+            if wasOwned {
                 activatingRuntime = nil
                 activatingSessionID = nil
                 activatingTitle = nil
                 cancelActivating = false
             }
             runtime.deactivate()
+            if let tok = ownPhysicalToken { releasePhysicalLease(token: tok) } else if wasOwned { releasePhysicalLeaseIfNeeded() }
             return .failure("activate failed: \(error)")
         }
 
-        let cancelled = cancelActivating || activatingRuntime !== runtime
-        if activatingRuntime === runtime {
+        let wasOwned = activatingRuntime === runtime
+        let cancelled = cancelActivating || !wasOwned
+        if wasOwned {
             activatingRuntime = nil
             activatingSessionID = nil
             activatingTitle = nil
             cancelActivating = false
         }
-        if cancelled {
+        if cancelled || isClosedScopedSessionID(callerID) {
             runtime.deactivate()
-            return .failure("session stopped during activation")
+            if let tok = ownPhysicalToken { releasePhysicalLease(token: tok) } else if wasOwned { releasePhysicalLeaseIfNeeded() }
+            return .failure(
+                isClosedScopedSessionID(callerID)
+                    ? Self.sessionAlreadyEndedMessage
+                    : "session stopped during activation"
+            )
         }
 
         active = runtime
         activeMode = mode
         activeSessionID = callerID
         activeTitle = title
-        lastActivityAt = now()
+        inFlightDispatches = 0
+        sessionGeneration &+= 1
+        interruptState.clearPendingRemoteHoldRefresh()
+        lastActivityAt = monotonicNow()
+        scheduleIdleTimer()
         return .success("session started (mode=\(mode.rawValue))")
     }
 
     private func stopSession(sessionId: String?) async -> DaemonResponse {
         expireActiveIfIdle()
         let callerID = Self.normalized(sessionId)
+        recordClosedScopedSessionID(callerID)
         if let active {
             guard callerID == activeSessionID else {
                 return .failure(foreignSessionError(verb: "stop"))
             }
+            cancelIdleTimer()
+            inFlightDispatches = 0
+            sessionGeneration &+= 1
+            interruptState.clearPendingRemoteHoldRefresh()
             active.deactivate()
             self.active = nil
             activeMode = nil
@@ -382,6 +524,7 @@ public final class SessionRegistry {
             stoppedByUser = false
             stoppedByUserSessionID = nil
             pausedByUser = false
+            releasePhysicalLeaseIfNeeded()
             return .success("session stopped")
         }
         if activatingRuntime != nil {
@@ -405,10 +548,12 @@ public final class SessionRegistry {
     public func pauseByUser(_ runtime: ModeRuntime) -> Bool {
         if let active, active === runtime {
             pausedByUser = true
+            cancelIdleTimer()
             return true
         }
         if let activating = activatingRuntime, activating === runtime {
             pausedByUser = true
+            cancelIdleTimer()
             return true
         }
         return false
@@ -419,7 +564,11 @@ public final class SessionRegistry {
     public func resumeByUser(_ runtime: ModeRuntime) -> Bool {
         if let active, active === runtime {
             pausedByUser = false
-            lastActivityAt = now()
+            lastActivityAt = monotonicNow()
+            if !heldByRemoteUser {
+                interruptState.clearPendingRemoteHoldRefresh()
+            }
+            scheduleIdleTimer()
             return true
         }
         if let activating = activatingRuntime, activating === runtime {
@@ -429,10 +578,32 @@ public final class SessionRegistry {
         return false
     }
 
+    /// Synchronizes the idle timer whenever local pause or remote hold changes:
+    /// cancels the timer while the user holds control so the session never expires
+    /// underneath them, and re-arms from now when control returns.
+    public func syncIdleTimerForHoldState() {
+        guard active != nil else {
+            interruptState.clearPendingRemoteHoldRefresh()
+            cancelIdleTimer()
+            return
+        }
+        if isPausedByUser {
+            cancelIdleTimer()
+        } else {
+            lastActivityAt = monotonicNow()
+            interruptState.clearPendingRemoteHoldRefresh()
+            scheduleIdleTimer()
+        }
+    }
+
     /// Refreshes the idle lease clock after a remote hold ends.
     public func touchActiveSessionActivity() {
         if active != nil {
-            lastActivityAt = now()
+            lastActivityAt = monotonicNow()
+            interruptState.clearPendingRemoteHoldRefresh()
+            scheduleIdleTimer()
+        } else {
+            interruptState.clearPendingRemoteHoldRefresh()
         }
     }
 
@@ -443,6 +614,10 @@ public final class SessionRegistry {
     public func stopByUser(_ runtime: ModeRuntime) -> Bool {
         if let active, active === runtime {
             let ownerID = activeSessionID
+            cancelIdleTimer()
+            inFlightDispatches = 0
+            sessionGeneration &+= 1
+            interruptState.clearPendingRemoteHoldRefresh()
             active.deactivate()
             self.active = nil
             activeMode = nil
@@ -452,6 +627,7 @@ public final class SessionRegistry {
             pausedByUser = false
             stoppedByUser = true
             stoppedByUserSessionID = ownerID
+            releasePhysicalLeaseIfNeeded()
             return true
         }
         if let activating = activatingRuntime, activating === runtime {
@@ -464,6 +640,7 @@ public final class SessionRegistry {
             pausedByUser = false
             stoppedByUser = true
             stoppedByUserSessionID = ownerID
+            releasePhysicalLeaseIfNeeded()
             return true
         }
         return false
@@ -477,7 +654,17 @@ public final class SessionRegistry {
             activatingTitle = nil
             activating.deactivate()
         }
-        guard let active else { return }
+        guard let active else {
+            cancelIdleTimer()
+            inFlightDispatches = 0
+            interruptState.clearPendingRemoteHoldRefresh()
+            releasePhysicalLeaseIfNeeded()
+            return
+        }
+        cancelIdleTimer()
+        inFlightDispatches = 0
+        sessionGeneration &+= 1
+        interruptState.clearPendingRemoteHoldRefresh()
         active.deactivate()
         self.active = nil
         activeMode = nil
@@ -487,13 +674,46 @@ public final class SessionRegistry {
         pausedByUser = false
         stoppedByUser = false
         stoppedByUserSessionID = nil
+        releasePhysicalLeaseIfNeeded()
     }
 
     // MARK: - Helpers
 
+    private func scheduleIdleTimer() {
+        cancelIdleTimer()
+        guard canExpireForIdle, let lastActivityAt else { return }
+        let generation = sessionGeneration
+        let elapsed = max(0, monotonicNow() - lastActivityAt)
+        let remaining = max(idleTimeout - elapsed, 0.005)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + remaining, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.sessionGeneration == generation else { return }
+                self.expireActiveIfIdle()
+                if self.sessionGeneration == generation, self.canExpireForIdle {
+                    self.scheduleIdleTimer()
+                }
+            }
+        }
+        idleTimer = timer
+        timer.resume()
+    }
+
+    private func cancelIdleTimer() {
+        if let timer = idleTimer {
+            idleTimer = nil
+            timer.cancel()
+        }
+    }
+
     private func expireActiveIfIdle() {
-        guard let active, idleTimeout > 0, let lastActivityAt else { return }
-        guard now().timeIntervalSince(lastActivityAt) >= idleTimeout else { return }
+        guard canExpireForIdle, let active, let lastActivityAt else { return }
+        guard monotonicNow() - lastActivityAt >= idleTimeout else { return }
+        cancelIdleTimer()
+        inFlightDispatches = 0
+        sessionGeneration &+= 1
+        interruptState.clearPendingRemoteHoldRefresh()
         active.deactivate()
         self.active = nil
         activeMode = nil
@@ -503,6 +723,7 @@ public final class SessionRegistry {
         pausedByUser = false
         stoppedByUser = false
         stoppedByUserSessionID = nil
+        releasePhysicalLeaseIfNeeded()
     }
 
     private static func normalized(_ value: String?) -> String? {

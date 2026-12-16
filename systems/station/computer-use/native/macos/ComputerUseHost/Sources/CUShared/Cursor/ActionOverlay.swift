@@ -223,9 +223,73 @@ final class ActionOverlayCursorView: NSView {
         fatalError("init(coder:) is unavailable")
     }
 
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        placeTip()
+    var hasActiveGlideAnimation: Bool { tipLayer.animation(forKey: "glidePosition") != nil }
+
+    var tipPosition: CGPoint { tipLayer.position }
+
+    var glidePositionAnimation: CAKeyframeAnimation? {
+        tipLayer.animation(forKey: "glidePosition") as? CAKeyframeAnimation
+    }
+
+    func setTipPosition(_ localPoint: CGPoint, canvasTheta: CGFloat) {
+        withoutActions {
+            tipLayer.position = localPoint
+            self.canvasTheta = canvasTheta
+            applyRotation()
+        }
+    }
+
+    static func unwrapAngles(_ angles: [CGFloat]) -> [CGFloat] {
+        guard var prev = angles.first else { return [] }
+        return [prev] + angles.dropFirst().map { a in
+            var d = (a - prev).truncatingRemainder(dividingBy: 2 * .pi)
+            if d > .pi { d -= 2 * .pi } else if d < -.pi { d += 2 * .pi }
+            prev += d; return prev
+        }
+    }
+
+    func animateGlide(
+        positions: [CGPoint], rotations: [CGFloat], keyTimes: [NSNumber], duration: CFTimeInterval, beginTime: CFTimeInterval
+    ) {
+        let unwrapped = Self.unwrapAngles(rotations)
+        guard let firstPos = positions.first, let lastPos = positions.last, let lastRot = unwrapped.last, duration > 0 else { return }
+        let localBegin = tipLayer.convertTime(beginTime, from: nil)
+        withoutActions {
+            tipLayer.removeAnimation(forKey: "glidePosition")
+            tipLayer.removeAnimation(forKey: "glideRotation")
+            tipLayer.position = lastPos
+            tipLayer.setAffineTransform(CGAffineTransform(rotationAngle: lastRot))
+        }
+        let path = CGMutablePath()
+        path.move(to: firstPos)
+        for p in positions.dropFirst() { path.addLine(to: p) }
+        let posAnim = CAKeyframeAnimation(keyPath: "position")
+        posAnim.path = path
+        posAnim.keyTimes = keyTimes
+        posAnim.calculationMode = .linear
+        posAnim.duration = duration
+        posAnim.beginTime = localBegin
+        posAnim.fillMode = .backwards
+        tipLayer.add(posAnim, forKey: "glidePosition")
+
+        let rotAnim = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        rotAnim.values = unwrapped
+        rotAnim.keyTimes = keyTimes
+        rotAnim.calculationMode = .linear
+        rotAnim.duration = duration
+        rotAnim.beginTime = localBegin
+        rotAnim.fillMode = .backwards
+        tipLayer.add(rotAnim, forKey: "glideRotation")
+    }
+
+    func stopGlideAnimation(at localPoint: CGPoint? = nil, canvasTheta: CGFloat) {
+        withoutActions {
+            tipLayer.removeAnimation(forKey: "glidePosition")
+            tipLayer.removeAnimation(forKey: "glideRotation")
+            if let localPoint { tipLayer.position = localPoint }
+            self.canvasTheta = canvasTheta
+            applyRotation()
+        }
     }
 
     /// Canvas-style heading (radians, y-down CCW), matching the demo's
@@ -353,10 +417,10 @@ final class ActionOverlayCursorView: NSView {
             )
         }
         let path = CGMutablePath()
-        path.move(to: pt(22, 16))
-        path.addLine(to: pt(80, 39))
-        path.addLine(to: pt(52, 49))
-        path.addLine(to: pt(43, 78))
+        path.move(to: pt(17, 13))
+        path.addLine(to: pt(75, 36))
+        path.addLine(to: pt(47, 46))
+        path.addLine(to: pt(38, 75))
         path.closeSubpath()
 
         ctx.saveGState()

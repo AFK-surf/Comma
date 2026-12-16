@@ -727,19 +727,30 @@ fn Bridge::install_new_task_source(self : Bridge) -> Unit {
     repos: fn() {
       let _ = f.places_rev.get()
       let v = core.coding_repos()
-      let list = match v.repos {
-        Some(xs) => {
-          let out : Array[comma_app::NewTaskRepo] = []
-          for r in xs {
-            out.push(comma_app::NewTaskRepo::{ owner: r.owner, name: r.name, default_branch: r.default_branch })
-          }
-          Some(out)
-        }
-        None => if v.error is Some(_) { Some([]) } else { None }
-      }
-      let (code, words) = v.error.unwrap_or(("", ""))
-      comma_app::NewTaskRepos::{ list, more: v.more, loading_more: v.loading_more, more_failed: v.more_failed, refusal: code, refusal_words: words }
+      picker_repos(v)
     },
+    picker: Some(comma_app::RepoBrowsePort::{
+      read: fn() {
+        let _ = f.places_rev.get()
+        let v = core.repo_picker()
+        let owners : Array[comma_app_state::RepoOwner] = []
+        for o in v.owners {
+          owners.push(comma_app_state::RepoOwner::{ login: o.login, kind: o.kind, avatar_ref: o.avatar_ref.unwrap_or("") })
+        }
+        comma_app::RepoBrowseView::{ owners, more: v.more, loading: v.loading, failed: v.failed, key: v.key, result: picker_repos(v.result), limited: v.limited }
+      },
+      send: fn(a : comma_app_state::RepoBrowse) {
+        let cmd = match a {
+          comma_app_state::RepoBrowse::Open => comma_core::CoreCmd::OpenRepoPicker
+          comma_app_state::RepoBrowse::Close => comma_core::CoreCmd::CloseRepoPicker
+          comma_app_state::RepoBrowse::MoreOwners => comma_core::CoreCmd::MoreRepoOwners
+          comma_app_state::RepoBrowse::Search(o, k, q) => comma_core::CoreCmd::SearchRepos(o, k, q)
+          comma_app_state::RepoBrowse::MoreResults => comma_core::CoreCmd::MoreRepoSearch
+        }
+        (self.ports.dispatch)(cmd)
+        self.sync()
+      },
+    }),
     more_repos: fn() {
       (self.ports.dispatch)(comma_core::CoreCmd::MoreCodingRepos)
       self.sync()
@@ -1570,4 +1581,19 @@ fn bot_of(bs : comma_core::PersonalMeetingSession) -> comma_app_state::PersonalM
     reason_code: bs.reason_code,
     error_reason: bs.error_reason,
   }
+}
+
+fn picker_repos(v : comma_core::CodingReposView) -> comma_app::NewTaskRepos {
+  let list = match v.repos {
+    Some(xs) => {
+      let out : Array[comma_app::NewTaskRepo] = []
+      for r in xs {
+        out.push(comma_app::NewTaskRepo::{ owner: r.owner, name: r.name, default_branch: r.default_branch })
+      }
+      Some(out)
+    }
+    None => if v.error is Some(_) { Some([]) } else { None }
+  }
+  let (code, words) = v.error.unwrap_or(("", ""))
+  comma_app::NewTaskRepos::{ list, more: v.more, loading_more: v.loading_more, more_failed: v.more_failed, refusal: code, refusal_words: words }
 }

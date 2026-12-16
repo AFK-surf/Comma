@@ -1,4 +1,6 @@
 import VerifiedKernel.Data
+import VerifiedKernel.Json
+import VerifiedKernel.Session.ProviderReplies
 
 /-! Admission of one tool call against the current terminal-reply scope.
 
@@ -29,6 +31,58 @@ private def trimmed (v : Term) : KernelM Term := do
   match ← text v with
   | .binary raw => pure (.binary (trim raw))
   | other => pure other
+
+/-- Fill omitted optional route parameters (such as `chat_id` for Signal, QQ,
+LINE, and WeCom) from `scope.targets` only when every matching target for
+`(tool, connect_id)` agrees on a single non-empty value. -/
+private def defaultOptionalParams (name args scope : Term) : KernelM Term := do
+  if !scope.isMap || !args.isMap then return args
+  let optional := VerifiedKernel.Session.ProviderReplies.optionalParamsForTool name
+  if optional.isEmpty then return args
+  let connect ← text (key args "connect_id")
+  let targets := match key scope "targets" with | .list xs => xs | _ => []
+  optional.foldlM (fun acc paramName => do
+    let current ← trimmed (key acc paramName)
+    if current != b "" then return acc
+    let values ← targets.filterMapM (fun target => do
+      if key target "tool" != name then return none
+      let params := key target "params"
+      if (← text (key params "connect_id")) != connect then return none
+      let val ← trimmed (key params paramName)
+      return if val != b "" then some val else none)
+    match uniq values with
+    | [only] => return acc.put (b paramName) only
+    | _ => return acc) args
+
+private def terminalDecisionRefusal (scope : Term) : KernelM String := do
+  let base := "A terminal decision reply must go to a person waiting in this activation."
+  if !scope.isMap then return base
+  let targets := match key scope "targets" with | .list xs => xs | _ => []
+  let mut seenParams : List Term := []
+  let mut formatted : List String := []
+  for target in targets do
+    if formatted.length ≥ 3 then break
+    let tool := key target "tool"
+    let params := key target "params"
+    if !tool.isBinary || !params.isMap || seenParams.contains params then continue
+    let .binary toolBytes := tool | continue
+    let some toolName := String.fromUTF8? toolBytes | continue
+    let some paramsBytes ← Json.encode params | continue
+    let some paramsJson := String.fromUTF8? paramsBytes | continue
+    seenParams := params :: seenParams
+    formatted := formatted ++ [s!"{toolName} with params {paramsJson}"]
+  let mut kept : List String := []
+  for item in formatted do
+    let candidate := kept ++ [item]
+    let label := if candidate.length == 1 then " Valid reply target: " else " Valid reply targets: "
+    let full := base ++ label ++ String.intercalate "; " candidate ++ "."
+    if full.utf8ByteSize ≤ 450 then
+      kept := candidate
+    else
+      break
+  if kept.isEmpty then return base
+  let label := if kept.length == 1 then " Valid reply target: " else " Valid reply targets: "
+  return base ++ label ++ String.intercalate "; " kept ++ "."
 
 private def matchingTarget (name args scope : Term) : KernelM Term := do
   let targets := key scope "targets"
@@ -148,6 +202,7 @@ def admit (call scope flags : Term) : KernelM Term := do
         (b "assistant_id", key scope "assistant_id"), (b "last_ack_message_id", key scope "last_ack_message_id"),
         (b "agent_id", key scope "agent_id"), (b "session_id", key scope "session_id")])
     return refuse "Telegram questions must be calls of this activation's person."
+  let args ← defaultOptionalParams name args scope
   if ← sourceSend name args scope then
     let args ← defaultReplyTarget name args scope
     let outcome := finalOutcome intent
@@ -164,7 +219,7 @@ def admit (call scope flags : Term) : KernelM Term := do
       return ok args nil
     return ok args nil
   if decision then
-    return refuse "A terminal decision reply must go to a person waiting in this activation."
+    return refuse (← terminalDecisionRefusal scope)
   if failure && key intent "reply_mode" == b "final" then
     return refuse "A runtime failure reply must target the current accepted source destination."
   return ok args nil

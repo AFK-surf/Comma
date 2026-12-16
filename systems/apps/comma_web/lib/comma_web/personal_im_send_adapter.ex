@@ -16,13 +16,28 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   alias Comma.{PersonalIM, Repo, Workspaces}
   alias Salix.Bindings.IMUserAccounts
   alias Salix.Control.{Groups, OAuthBindings}
-  alias SalixIM.Provider.LarkSuite.{Messages, Region}
+  alias SalixIM.Provider.LarkSuite.{Messages, Region, TargetVerification}
   alias SalixIM.Provider.Slack.PersonalMessages, as: SlackPersonalMessages
   alias SalixStore.OAuth.EgressPolicy
   alias SalixStore.OAuth.LarkSuite.ScopeCatalog
 
   @providers ~w(feishu lark slack)
   @target_types ~w(chat_id open_id)
+
+  @impl true
+  def sole_owner_workspace?(tenant_id, group_id)
+      when is_binary(tenant_id) and tenant_id != "" and is_binary(group_id) and group_id != "" do
+    with {:ok, owner_user_id} when is_binary(owner_user_id) and owner_user_id != "" <-
+           Workspaces.sole_owner_user_id(group_id),
+         %Workspace{salix_tenant_id: ^tenant_id} <-
+           Repo.get_by(Workspace, salix_group_id: group_id) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  def sole_owner_workspace?(_tenant_id, _group_id), do: false
 
   @impl true
   def disclosed?(tenant_id, group_id)
@@ -82,6 +97,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
          {:ok, settings} <- PersonalIM.get_settings_strict(workspace) do
       reply_to = blank_to_nil(params["reply_to_message_id"])
       reply_in_thread? = params["reply_in_thread"] == true
+      recipient = blank_to_nil(params["recipient"])
       binding_alias = binding["alias"]
 
       with {:ok, _resolved_reply_to} <-
@@ -94,18 +110,18 @@ defmodule CommaWeb.PersonalIMSendAdapter do
                workspace.salix_router_agent_id,
                user_id,
                binding_alias
+             ),
+           {:ok, %{label: target_label, verified: target_label_verified?}} <-
+             verify_target(
+               target_type,
+               target_id,
+               provider,
+               recipient,
+               group_id,
+               workspace.salix_router_agent_id,
+               user_id,
+               binding_alias
              ) do
-        {target_label, target_label_verified?} =
-          resolve_verified_target_label(
-            target_type,
-            target_id,
-            provider,
-            group_id,
-            workspace.salix_router_agent_id,
-            user_id,
-            binding_alias
-          )
-
         sender_open_id =
           blank_to_nil(connection["provider_account_id"]) ||
             blank_to_nil(binding["provider_account_id"])
@@ -146,6 +162,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
            "target_id" => target_id,
            "target_label" => target_label,
            "target_label_verified" => target_label_verified?,
+           "recipient" => recipient,
            "reply_to_message_id" => reply_to,
            "reply_in_thread" => reply_in_thread?,
            "text" => text,
@@ -154,6 +171,8 @@ defmodule CommaWeb.PersonalIMSendAdapter do
            "attribution_text" => attribution_text,
            "allowlisted" => allowlisted?,
            "workspace_id" => workspace.id,
+           "workspace_kind" => workspace.kind,
+           "workspace_binding_version" => workspace.binding_version,
            "org_id" => workspace.org_id
          }}
       end
@@ -169,7 +188,7 @@ defmodule CommaWeb.PersonalIMSendAdapter do
              is_map(send_spec) do
     with {:ok, user_id} <- parse_comma_user_principal(actor_principal),
          :ok <- reject_privacy_group(group_id),
-         {:ok, workspace} <- require_sole_owner_workspace(tenant_id, group_id, user_id),
+         {:ok, workspace} <- require_sole_owner_workspace_record(tenant_id, group_id, user_id),
          {:ok, provider} <- require_provider(send_spec["provider"]),
          {:ok, target_type} <- require_target_type(send_spec["target_type"]),
          {:ok, target_id} <- require_nonblank(send_spec["target_id"], "target_id"),
@@ -178,7 +197,9 @@ defmodule CommaWeb.PersonalIMSendAdapter do
       reply_to = blank_to_nil(send_spec["reply_to_message_id"])
 
       result =
-        with {:ok, org_policy} <- PersonalIM.fetch_org_policy(workspace.kind, workspace.org_id),
+        with :ok <- require_workspace_active(workspace),
+             :ok <- verify_workspace_binding_version(workspace, send_spec),
+             {:ok, org_policy} <- PersonalIM.fetch_org_policy(workspace.kind, workspace.org_id),
              :ok <- require_im_speak_enabled(workspace, org_policy),
              {:ok, connection, binding} <-
                require_verified_member_account(
@@ -198,6 +219,15 @@ defmodule CommaWeb.PersonalIMSendAdapter do
                  workspace.salix_router_agent_id,
                  user_id,
                  binding["alias"]
+               ),
+             {:ok, _verified_target} <-
+               maybe_reverify_target_on_card(
+                 send_spec["approval_mode"],
+                 provider,
+                 target_type,
+                 target_id,
+                 blank_to_nil(send_spec["recipient"]),
+                 token
                ),
              {:ok, resolved_reply_to} <-
                verify_reply_target_with_token(provider, reply_to, target_type, target_id, token),
@@ -277,6 +307,13 @@ defmodule CommaWeb.PersonalIMSendAdapter do
   end
 
   defp require_sole_owner_workspace(tenant_id, group_id, user_id) do
+    with {:ok, workspace} <- require_sole_owner_workspace_record(tenant_id, group_id, user_id),
+         :ok <- require_workspace_active(workspace) do
+      {:ok, workspace}
+    end
+  end
+
+  defp require_sole_owner_workspace_record(tenant_id, group_id, user_id) do
     with {:ok, ^user_id} <- Workspaces.sole_owner_user_id(group_id),
          %Workspace{salix_tenant_id: ^tenant_id} = workspace <-
            Repo.get_by(Workspace, salix_group_id: group_id) do
@@ -285,6 +322,23 @@ defmodule CommaWeb.PersonalIMSendAdapter do
       _ -> {:error, :not_sole_owner}
     end
   end
+
+  defp require_workspace_active(%Workspace{status: "active"}), do: :ok
+  defp require_workspace_active(%Workspace{}), do: {:error, :workspace_inactive}
+
+  defp verify_workspace_binding_version(%Workspace{kind: "team"} = workspace, send_spec) do
+    case send_spec["workspace_binding_version"] do
+      expected when is_integer(expected) ->
+        if workspace.binding_version == expected,
+          do: :ok,
+          else: {:error, :workspace_binding_changed}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp verify_workspace_binding_version(_workspace, _send_spec), do: :ok
 
   defp require_verified_member_account(
          group_id,
@@ -519,50 +573,54 @@ defmodule CommaWeb.PersonalIMSendAdapter do
     end
   end
 
-  defp resolve_verified_target_label(
+  defp verify_target(
          target_type,
          target_id,
-         "slack",
-         group_id,
-         agent_id,
-         user_id,
-         alias_name
-       ) do
-    with {:ok, token} <- resolve_user_token("slack", group_id, agent_id, user_id, alias_name) do
-      SlackPersonalMessages.resolve_target_label(token, target_type, target_id)
-    else
-      _ -> {nil, false}
-    end
-  rescue
-    _ -> {nil, false}
-  end
-
-  defp resolve_verified_target_label(
-         "chat_id",
-         target_id,
          provider,
+         recipient,
          group_id,
          agent_id,
          user_id,
          alias_name
        ) do
-    region = region_for(provider)
+    case resolve_user_token(provider, group_id, agent_id, user_id, alias_name) do
+      {:ok, token} ->
+        verify_target_with_token(provider, target_type, target_id, recipient, token)
 
-    with {:ok, token} <- resolve_user_token(provider, group_id, agent_id, user_id, alias_name),
-         connect = %{"user_access_token" => token, "member_only" => true},
-         {:ok, %{"name" => name}} when is_binary(name) <-
-           region.api.get(connect, "/im/v1/chats/#{URI.encode_www_form(target_id)}", %{}),
-         trimmed when trimmed != "" <- String.trim(name) do
-      {String.slice(trimmed, 0, 200), true}
-    else
-      _ -> {nil, false}
+      {:error, _} ->
+        if is_binary(recipient),
+          do: {:error, :target_verification_unavailable},
+          else: {:ok, %{label: nil, verified: false}}
     end
   rescue
-    _ -> {nil, false}
+    _ ->
+      if is_binary(recipient),
+        do: {:error, :target_verification_unavailable},
+        else: {:ok, %{label: nil, verified: false}}
   end
 
-  defp resolve_verified_target_label(_type, _id, _provider, _group, _agent, _uid, _alias),
-    do: {nil, false}
+  defp maybe_reverify_target_on_card("card", provider, target_type, target_id, recipient, token) do
+    verify_target_with_token(provider, target_type, target_id, recipient, token)
+  end
+
+  defp maybe_reverify_target_on_card(_mode, _provider, _type, _id, _recipient, _token),
+    do: {:ok, %{label: nil, verified: false}}
+
+  defp verify_target_with_token("slack", target_type, target_id, recipient, token) do
+    SlackPersonalMessages.verify_target(token, target_type, target_id, recipient)
+  end
+
+  defp verify_target_with_token(provider, target_type, target_id, recipient, token) do
+    connect = %{"user_access_token" => token, "member_only" => true}
+
+    TargetVerification.verify_target(
+      connect,
+      target_type,
+      target_id,
+      recipient,
+      region_for(provider)
+    )
+  end
 
   defp verify_content_sha256(send_spec) do
     expected = send_spec["content_sha256"]
@@ -641,6 +699,8 @@ defmodule CommaWeb.PersonalIMSendAdapter do
 
   defp blank_to_nil(_), do: nil
 
+  defp error_code(:delivery_outcome_unknown), do: "unknown_delivery_outcome_do_not_retry"
+  defp error_code({:target_recipient_mismatch, _details}), do: "target_recipient_mismatch"
   defp error_code(reason) when is_atom(reason), do: Atom.to_string(reason)
 
   defp error_code(reason) when is_binary(reason) do

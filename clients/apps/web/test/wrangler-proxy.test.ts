@@ -1,6 +1,36 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../wrangler.worker";
 
+function expectDocumentDefaults(
+  headers: Headers,
+  referrerPolicy = "strict-origin-when-cross-origin"
+) {
+  expect(headers.get("x-frame-options")).toBe("DENY");
+  expect(headers.get("x-content-type-options")).toBe("nosniff");
+  expect(headers.get("content-security-policy")).toBe(
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+  );
+  expect(headers.get("referrer-policy")).toBe(referrerPolicy);
+  expect(headers.get("permissions-policy")).toBe(
+    "camera=(self), microphone=(self), geolocation=(self), payment=()"
+  );
+}
+
+function expectRuntimeHeaders(headers: Headers) {
+  expect(headers.get("referrer-policy")).toBe("no-referrer");
+  expect(headers.get("x-content-type-options")).toBe("nosniff");
+  expect(headers.get("x-frame-options")).toBeNull();
+  expect(headers.get("permissions-policy")).toBeNull();
+}
+
+function expectTaskPanelHeaders(headers: Headers) {
+  expect(headers.get("x-frame-options")).toBeNull();
+  expect(headers.get("x-content-type-options")).toBe("nosniff");
+  expect(headers.get("content-security-policy")).toBe(
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org"
+  );
+}
+
 describe("Comma web static worker", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -84,6 +114,7 @@ describe("Comma web static worker", () => {
       error: "direct_api_origin_required",
     });
     expect(response.headers.get("cache-control")).toBe("no-store");
+    expectDocumentDefaults(response.headers);
     expect(assetsFetch).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -97,34 +128,75 @@ describe("Comma web static worker", () => {
     });
 
     expect(response.status).toBe(200);
+    expectDocumentDefaults(response.headers);
     expect(await response.text()).toBe("app");
     expect(assetsFetch).toHaveBeenCalledWith(request);
   });
 
-  it("serves the share page on the public link path without leaking its token", async () => {
-    // Asset HTML handling canonicalizes /share.html; the browser must not follow it.
-    const assetsFetch = vi.fn(async (request: Request) =>
-      new URL(request.url).pathname === "/share.html"
-        ? new Response(null, { status: 307, headers: { location: "/share" } })
-        : new Response("share page", {
-            status: 200,
-            headers: { "content-type": "text/html" },
-          })
-    );
+  it.each([
+    [`/s/${"a".repeat(43)}`, "/share.html", "/share"],
+    [`/c/${"g".repeat(24)}`, "/collab.html", "/collab"],
+  ])(
+    "serves %s without leaking its token",
+    async (tokenPath, assetPath, canonicalPath) => {
+      // Asset HTML handling canonicalizes /share.html; the browser must not follow it.
+      const assetsFetch = vi.fn(async (request: Request) =>
+        new URL(request.url).pathname === assetPath
+          ? new Response(null, { status: 307, headers: { location: canonicalPath } })
+          : new Response("token page", {
+              status: 200,
+              headers: { "content-type": "text/html" },
+            })
+      );
 
+      const response = await worker.fetch(
+        new Request(`https://app.comma.surf${tokenPath}`),
+        { ASSETS: { fetch: assetsFetch } }
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe("token page");
+      expectDocumentDefaults(response.headers, "no-referrer");
+      expect(response.headers.get("x-robots-tag")).toBe("noindex");
+      expect(response.headers.get("cache-control")).toBe("no-store");
+      expect(
+        assetsFetch.mock.calls.map(([request]) => new URL(request.url).pathname)
+      ).toEqual([assetPath, canonicalPath]);
+    }
+  );
+
+  it.each(["/task-panel", "/task-panel.html"])(
+    "allows Telegram to embed %s",
+    async (path) => {
+      const response = await worker.fetch(
+        new Request(`https://app.comma.surf${path}?source=telegram`),
+        { ASSETS: { fetch: async () => new Response("task panel") } }
+      );
+
+      expect(response.status).toBe(200);
+      expectTaskPanelHeaders(response.headers);
+    }
+  );
+
+  it("preserves an asset's existing security policies", async () => {
     const response = await worker.fetch(
-      new Request(`https://app.comma.surf/s/${"a".repeat(43)}`),
-      { ASSETS: { fetch: assetsFetch } }
+      new Request("https://app.comma.surf/settings"),
+      {
+        ASSETS: {
+          fetch: async () =>
+            new Response("app", {
+              headers: {
+                "referrer-policy": "no-referrer",
+                "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+              },
+            }),
+        },
+      }
     );
-
-    expect(response.status).toBe(200);
-    expect(await response.text()).toBe("share page");
     expect(response.headers.get("referrer-policy")).toBe("no-referrer");
-    expect(response.headers.get("x-robots-tag")).toBe("noindex");
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(
-      assetsFetch.mock.calls.map(([request]) => new URL(request.url).pathname)
-    ).toEqual(["/share.html", "/share"]);
+    expect(response.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'"
+    );
   });
 
   it("serves the app runtime as a sandboxed document without app content", async () => {
@@ -138,6 +210,7 @@ describe("Comma web static worker", () => {
     );
 
     expect(response.status).toBe(200);
+    expectRuntimeHeaders(response.headers);
     const policy = response.headers.get("content-security-policy") ?? "";
     expect(policy.split("; ")).toEqual(
       expect.arrayContaining([
@@ -162,6 +235,7 @@ describe("Comma web static worker", () => {
     );
 
     expect(response.status).toBe(200);
+    expectRuntimeHeaders(response.headers);
     const policy = response.headers.get("content-security-policy") ?? "";
     expect(policy.split("; ")).toEqual(
       expect.arrayContaining([
@@ -183,6 +257,7 @@ describe("Comma web static worker", () => {
       { ASSETS: { fetch: assetsFetch } }
     );
     expect(post.status).toBe(405);
+    expectRuntimeHeaders(post.headers);
     expect(assetsFetch).not.toHaveBeenCalled();
   });
 
@@ -200,7 +275,7 @@ describe("Comma web static worker", () => {
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("main app");
-    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expectDocumentDefaults(response.headers, "no-referrer");
     expect(response.headers.get("x-robots-tag")).toBe("noindex");
     expect(response.headers.get("cache-control")).toBe("no-store");
   });
@@ -219,7 +294,7 @@ describe("Comma web static worker", () => {
 
     expect(response.status).toBe(200);
     expect(await response.text()).toBe("main app");
-    expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+    expectDocumentDefaults(response.headers, "no-referrer");
     expect(response.headers.get("x-robots-tag")).toBe("noindex");
     expect(response.headers.get("cache-control")).toBe("no-store");
   });
@@ -272,7 +347,7 @@ describe("Comma web static worker", () => {
       expect(res.status).toBe(200);
       expect(await res.text()).toBe("pion-spa-root");
       expect(res.headers.get("cache-control")).toBe("no-store");
-      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+      expectDocumentDefaults(res.headers, "no-referrer");
       expect(res.headers.get("x-robots-tag")).toBe("noindex");
     }
 
@@ -283,6 +358,7 @@ describe("Comma web static worker", () => {
     expect(tp.status).toBe(200);
     expect(await tp.text()).toBe("pion-task-panel");
     expect(tp.headers.get("x-robots-tag")).toBe("noindex");
+    expectTaskPanelHeaders(tp.headers);
 
     const appRt = await worker.fetch(
       new Request("https://app-staging.comma.surf/app-runtime/"),
@@ -291,6 +367,7 @@ describe("Comma web static worker", () => {
     expect(appRt.status).toBe(200);
     expect(appRt.headers.get("content-security-policy")).toBeTruthy();
     expect(appRt.headers.get("x-robots-tag")).toBe("noindex");
+    expectRuntimeHeaders(appRt.headers);
 
     const htmlRt = await worker.fetch(
       new Request("https://app-staging.comma.surf/html-preview-runtime/"),
@@ -299,6 +376,7 @@ describe("Comma web static worker", () => {
     expect(htmlRt.status).toBe(200);
     expect(htmlRt.headers.get("content-security-policy")).toBeTruthy();
     expect(htmlRt.headers.get("x-robots-tag")).toBe("noindex");
+    expectRuntimeHeaders(htmlRt.headers);
 
     const aasa = await worker.fetch(
       new Request(

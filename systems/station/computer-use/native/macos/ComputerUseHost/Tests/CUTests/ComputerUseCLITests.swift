@@ -350,8 +350,8 @@ func structuralDiffEmitsCompactPatchAndFallsBackOnFullOrLargeChange() {
         forceFull: false
     )
     #expect(diffOut.text.contains("<app_state_diff base=\"snap-1\">"))
-    #expect(diffOut.text.contains("~ \t5 button Updated 5"))
-    #expect(diffOut.text.contains("+ \t25 text Saved!"))
+    #expect(diffOut.text.contains("~  5 button Updated 5"))
+    #expect(diffOut.text.contains("+  25 text Saved!"))
     #expect(!diffOut.text.contains("Item 10"))
 
     let fullOut = ComputerUseCore.formattedState(
@@ -363,6 +363,26 @@ func structuralDiffEmitsCompactPatchAndFallsBackOnFullOrLargeChange() {
     )
     #expect(fullOut.text.contains("<app_state>"))
     #expect(fullOut.text.contains("Item 10"))
+}
+
+@Test
+func parseWithOptionsHandlesNoHelpFlagAndDefaultsIncludeHelpTrue() throws {
+    let defaultParsed = try ComputerUseCLI.parseWithOptions(arguments: ["get-app-state", "--app", "Slack"])
+    #expect(defaultParsed.options.includeHelp)
+    #expect(!defaultParsed.options.full)
+
+    let noHelpParsed = try ComputerUseCLI.parseWithOptions(
+        arguments: ["get-app-state", "--app", "Slack", "--no-help"]
+    )
+    #expect(!noHelpParsed.options.includeHelp)
+    #expect(noHelpParsed.command == .getAppState(app: "Slack", windowTitle: nil))
+
+    let clickParsed = try ComputerUseCLI.parseWithOptions(
+        arguments: ["click", "--snapshot-id", "s1", "--element-index", "3", "--no-help", "--full", "false"]
+    )
+    #expect(!clickParsed.options.includeHelp)
+    #expect(!clickParsed.options.full)
+    #expect(clickParsed.command == .click(snapshotID: "s1", elementIndex: 3, x: nil, y: nil))
 }
 
 @Test

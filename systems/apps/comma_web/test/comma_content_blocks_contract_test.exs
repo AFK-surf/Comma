@@ -706,6 +706,9 @@ defmodule CommaWeb.CommaMessageResourceTest do
     assert Req.Response.get_header(download, "content-disposition") == [
              "attachment; filename*=UTF-8''Apple_Report_2026.pdf"
            ]
+
+    assert Req.Response.get_header(download, "x-frame-options") == []
+    assert Req.Response.get_header(download, "content-security-policy") == ["sandbox"]
   end
 
   @tag :worker_file_delivery

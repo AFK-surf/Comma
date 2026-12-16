@@ -1315,6 +1315,45 @@ defmodule SalixAgent.BrowserDriverTest do
     assert loop_res["dialog"]["type"] == "alert"
   end
 
+  test "observe: false skips receipt snapshot and supports @ref and loc= targets", %{
+    driver: driver,
+    tab: tab
+  } do
+    set_content(driver, tab, """
+    <input id="email" aria-label="Email">
+    <a href="/pricing">Pricing</a>
+    <button onclick="document.querySelector('output').textContent=document.querySelector('#email').value">Save</button>
+    <output></output>
+    """)
+
+    assert {:ok, snap} = Driver.request(driver, "snapshot", %{"tab_id" => tab})
+    email_ref = ref_of(snap["snapshot"], ~r/textbox "Email" \[e(\d+)\]/)
+
+    assert {:ok, fill_res} =
+             Driver.request(driver, "fill", %{
+               "tab_id" => tab,
+               "ref" => "@#{email_ref}",
+               "text" => "ada@example.test",
+               "observe" => false
+             })
+
+    refute Map.has_key?(fill_res, "snapshot")
+    assert fill_res["tab_id"] == tab
+
+    assert {:ok, batch_res} =
+             Driver.request(driver, "actions", %{
+               "tab_id" => tab,
+               "observe" => false,
+               "steps" => [
+                 %{"op" => "click", "target" => "loc=role:button:Save"}
+               ]
+             })
+
+    refute Map.has_key?(batch_res, "snapshot")
+    assert batch_res["steps_completed"] == 1
+    assert eval(driver, tab, "document.querySelector('output').textContent") == "ada@example.test"
+  end
+
   # The browser may open connections ahead and close some unused: the
   # request arrives on one of them.
   defp request_socket(listener) do

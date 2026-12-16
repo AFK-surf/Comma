@@ -11,7 +11,8 @@ defmodule BillingCore.LLMMetering do
     account_id = billing_account_id(fact)
 
     if present?(account_id) and not tenant_funded?(fact) do
-      with {:ok, free?} <- free_router_call?(fact),
+      with :ok <- admit_hosted_model(fact, account_id),
+           {:ok, free?} <- free_router_call?(fact),
            free? = free? and is_nil(settlement(fact)),
            result <-
              BillingCore.FeeControl.authorize(%{
@@ -55,6 +56,25 @@ defmodule BillingCore.LLMMetering do
     else
       :ok
     end
+  rescue
+    exception -> {:error, {exception.__struct__, Exception.message(exception)}}
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
+  @doc """
+  The hosted model allowance check of `before_llm_call/1` without the fee
+  check: for a platform key that serves a platform Router's request in
+  `record` billing (`SalixAgent.LLMMetering.platform_model_admit/1`).
+  As in `before_llm_call/1`, a call without a billing account is not
+  checked: the entry that dispatches it supplies the account.
+  """
+  def admit_model(fact) when is_map(fact) do
+    account_id = billing_account_id(fact)
+
+    if present?(account_id),
+      do: admit_hosted_model(fact, account_id),
+      else: :ok
   rescue
     exception -> {:error, {exception.__struct__, Exception.message(exception)}}
   catch
@@ -214,6 +234,67 @@ defmodule BillingCore.LLMMetering do
           provider: provider(fact),
           sku: sku(fact)
         })
+    end
+  end
+
+  # The hosted model allowance (docs/billing-models.md#hosted-model-allowance)
+  # runs before the fee check, through the same policy port. A policy module
+  # without `admit_model/1` admits every model. The in-memory `State` engine
+  # has no policy store. A refused model is a denial; a policy that cannot be
+  # read refuses the call and may be retried.
+  defp admit_hosted_model(fact, account_id) do
+    policy = SystemsRuntime.get_env(:billing_core, :llm_billing_policy)
+
+    if is_atom(policy) and not is_nil(policy) and Code.ensure_loaded?(policy) and
+         function_exported?(policy, :admit_model, 1) and
+         not match?(%BillingCore.State{}, fact[:state] || fact["state"]) do
+      case policy.admit_model(%{
+             billing_account_id: account_id,
+             model_purpose: fact[:model_purpose] || fact["model_purpose"],
+             provider: provider(fact),
+             model: request_model(fact),
+             settlement: settlement(fact),
+             repo: fact[:repo] || fact["repo"],
+             sql_runner: fact[:sql_runner] || fact["sql_runner"]
+           }) do
+        :ok ->
+          :ok
+
+        {:error, :model_not_in_plan} ->
+          hosted_model_denial(fact, account_id, "model_not_in_plan")
+
+        # Live subscriptions whose policies differ stay so until one ends: a
+        # denial, not a failure to retry.
+        {:error, :hosted_model_policy_conflict} ->
+          hosted_model_denial(fact, account_id, "hosted_model_policy_conflict")
+
+        _ ->
+          hosted_model_denial(fact, account_id, "hosted_model_policy_unavailable")
+      end
+    else
+      :ok
+    end
+  end
+
+  defp hosted_model_denial(fact, account_id, reason) do
+    {:error,
+     {:billing_unavailable,
+      %{
+        allowed?: false,
+        reason: reason,
+        billing_account_id: account_id,
+        resource_kind: :llm,
+        provider: provider(fact),
+        sku: sku(fact),
+        settlement: settlement(fact)
+      }}}
+  end
+
+  # The model id the request sends, before billing aliases.
+  defp request_model(fact) do
+    case fact[:model] || fact["model"] || fact[:sku] || fact["sku"] do
+      model when is_binary(model) -> String.trim(model)
+      _ -> nil
     end
   end
 

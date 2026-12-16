@@ -62,6 +62,9 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
     defp answer("POST", ["im", "v1", "chats"], _body),
       do: ok(%{"chat_id" => "oc_created", "chat_type" => "private"})
 
+    defp answer("GET", ["im", "v1", "chats", chat_id], _body),
+      do: ok(%{"chat_id" => chat_id, "name" => chat_id, "chat_status" => "normal"})
+
     # A message to a chat is of that chat. A topic group puts each message
     # into a thread of its own.
     defp answer("POST", ["im", "v1", "messages"], %{"receive_id" => chat_id}) do

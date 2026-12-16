@@ -149,27 +149,14 @@ defmodule SalixAgent.CondensedWorkspaceE2ETest do
         ]}}
     )
 
-    # The update was checked before it applied, and the round check ran
-    # beside the tool with the workspace and this round's call.
-    # The two checks run concurrently, so they arrive in either order.
-    states = for _ <- 1..2, do: await_decision!()
-    suitability = Enum.find(states, &Map.has_key?(&1, "proposed_statements"))
+    # The suitability check ran before the update applied; no per-tool-round
+    # Decision check or cw_wait runs on the hot path anymore.
+    suitability = await_decision!()
     assert suitability["proposed_statements"] == %{"statement_1" => "The launch is on Friday."}
-
-    round_check = Enum.find(states, &Map.has_key?(&1, "tool_calls"))
-    assert round_check["condensed_workspace"] == "(empty)"
-    assert [%{"tool" => _}] = round_check["tool_calls"]
 
     {pid, messages, _tools} = await_request!()
     request = text(messages)
     assert request =~ "- [s1] The launch is on Friday."
-    assert request =~ "Advisory check: your recent work appears to establish or change facts"
-
-    # The dashboard timeline sees both halves of the check: the transcript
-    # read beside the tools, and the next activation waiting for the answer.
-    settle_receive({:phase, %{phase: "cw_evidence", session_id: @first, duration_ms: read_ms}})
-    settle_receive({:phase, %{phase: "cw_wait", session_id: @first, duration_ms: wait_ms}})
-    assert read_ms >= 0 and wait_ms in 0..5_000
     # The tool result already holds revision 1, so the writer gets no copy.
     refute request =~ "Condensed Workspace, revision 1"
 

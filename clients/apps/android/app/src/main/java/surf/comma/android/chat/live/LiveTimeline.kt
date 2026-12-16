@@ -206,7 +206,7 @@ fun mapConversation(
     writers: MessageWriters = MessageWriters(),
     resolveMedia: (ChatAttachment) -> ChatAttachment = { it },
 ): LiveTimeline {
-    val builder = RowBuilder(state.conversationId.orEmpty(), tasks, resolveMedia, writers, state.workerSessions) { question ->
+    val builder = RowBuilder(state.groupId?.takeIf(String::isNotBlank), state.conversationId.orEmpty(), tasks, resolveMedia, writers, state.workerSessions) { question ->
         QuestionCardPayload.of(question, state.questionAttachments[question.messageId].orEmpty(), questionImages)
     }
     val placed = placeRequests(state.timeline, requests)
@@ -298,6 +298,7 @@ internal fun placeRequests(timeline: List<TimelineEntry>, requests: List<AgentRe
 }
 
 private class RowBuilder(
+    private val groupId: String?,
     private val conversationId: String,
     private val tasks: KnownTasks,
     private val resolveMedia: (ChatAttachment) -> ChatAttachment,
@@ -550,8 +551,8 @@ private class RowBuilder(
         extraInlineCards: List<LiveRowKinds.TaskRef>,
     ) {
         val attachments = message.attachments.mapIndexed { index, attachment ->
-            "$key#a${attachment.blockIndex.takeIf { it >= 0 } ?: "n$index"}" to attachment.toChatAttachment(conversationId, message.messageId, labels.file)
-        } + message.workspaceFiles.mapIndexed { index, file -> "$key#f$index" to file.toChatAttachment() }
+            "$key#a${attachment.blockIndex.takeIf { it >= 0 } ?: "n$index"}" to attachment.toChatAttachment(conversationId, message.messageId, labels.file, groupId)
+        } + workspaceAttachments(key, message.workspaceFiles)
         mediaRows(attachments, role, createdAt)
         if (taskList != null) {
             add("$key#tl", role, "", createdAt, LiveRowKinds.TASK_LIST, LiveRowKinds.encodeTaskList(taskList))
@@ -590,9 +591,11 @@ private class RowBuilder(
             rowEntries[id] = key
             if (failed) retryTargets[id] = pending.clientRequestId
         }
-        mediaRows(pending.workspaceFiles.mapIndexed { index, file -> "$key#f$index" to file.toChatAttachment() },
-            ChatRole.USER, pending.createdAt, pending)
+        mediaRows(workspaceAttachments(key, pending.workspaceFiles), ChatRole.USER, pending.createdAt, pending)
     }
+
+    private fun workspaceAttachments(key: String, files: List<WorkspaceFile>) =
+        files.mapIndexed { index, file -> "$key#f$index" to file.toChatAttachment(groupId) }
 
     /**
      * Unread messages between two shown ranges: a status line that starts a turn of its own, so
@@ -1136,21 +1139,28 @@ private fun shortIssue(issue: String): String? {
 
 private const val ISSUE_LIMIT = 140
 
-internal fun MessageAttachment.toChatAttachment(conversationId: String, messageId: String, fallback: String): ChatAttachment {
+internal fun MessageAttachment.toChatAttachment(
+    conversationId: String,
+    messageId: String,
+    fallback: String,
+    groupId: String? = null,
+): ChatAttachment {
+    val ownerGroup = groupId?.takeIf(String::isNotBlank)
     val name = fileName ?: title ?: workspacePath?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: fallback
     val ref = blobRef?.let { runCatching { MediaBlobRef(it.uuid, it.hash, it.size) }.getOrNull() }
     val source = when {
-        ref != null && !agentId.isNullOrBlank() -> MediaSource.AgentResource(agentId, ref)
-        downloadable -> MediaSource.MessageAttachment(conversationId, messageId, blockIndex, ref)
-        workspacePath != null && validUploadedPath(workspacePath) -> MediaSource.UploadedFile(workspacePath)
+        downloadable -> MediaSource.MessageAttachment(conversationId, messageId, blockIndex, ref, ownerGroup)
+        ref != null && !agentId.isNullOrBlank() -> MediaSource.AgentResource(agentId, ref, ownerGroup)
+        workspacePath != null && validUploadedPath(workspacePath) -> MediaSource.UploadedFile(workspacePath, ownerGroup)
         else -> null
     }
     val dimensions = if (widthPx != null && heightPx != null && widthPx > 0 && heightPx > 0) ImageDimensions(widthPx, heightPx) else null
     return ChatAttachment(MediaAttachment(name, mimeType, size ?: blobRef?.size, source), dimensions)
 }
 
-internal fun WorkspaceFile.toChatAttachment(): ChatAttachment {
-    val source = path.takeIf(::validUploadedPath)?.let(MediaSource::UploadedFile)
+internal fun WorkspaceFile.toChatAttachment(groupId: String? = null): ChatAttachment {
+    val ownerGroup = groupId?.takeIf(String::isNotBlank)
+    val source = path.takeIf(::validUploadedPath)?.let { MediaSource.UploadedFile(it, ownerGroup) }
     val dimensions = if (width != null && height != null && width > 0 && height > 0) ImageDimensions(width, height) else null
     return ChatAttachment(MediaAttachment(name, mimeType, size, source), dimensions)
 }

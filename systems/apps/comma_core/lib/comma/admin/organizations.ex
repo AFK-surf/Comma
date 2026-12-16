@@ -293,7 +293,7 @@ defmodule Comma.Admin.Organizations do
 
   defp eligibility(%{coverage: coverage, credits_per_seat: credits_per_seat}) do
     cond do
-      paid_coverage?(coverage) ->
+      BillingCore.TeamsAccess.blocks_manual_grant?(coverage) ->
         %{"allowed" => false, "blocked_reason" => "org_has_paid_coverage"}
 
       not (is_integer(credits_per_seat) and credits_per_seat > 0) ->
@@ -303,12 +303,6 @@ defmodule Comma.Admin.Organizations do
         %{"allowed" => true, "blocked_reason" => nil}
     end
   end
-
-  # The paid coverage that `TeamWorkspacePool.grant_monthly_manual_pool/1` refuses.
-  defp paid_coverage?(%{managed: true, active: true}), do: true
-  defp paid_coverage?(%{managed: true, has_future_paid_cycle: true}), do: true
-  defp paid_coverage?(%{managed: true, has_active_stripe_subscription: true}), do: true
-  defp paid_coverage?(_coverage), do: false
 
   defp public_coverage(nil), do: nil
 

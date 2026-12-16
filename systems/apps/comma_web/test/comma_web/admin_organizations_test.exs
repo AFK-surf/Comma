@@ -443,6 +443,87 @@ defmodule CommaWeb.AdminOrganizationsTest do
              post!(admin, "/v1/comma/admin/organizations/#{missing}/pool-grants", body, 404)
   end
 
+  test "self-serve paid seat increments are reflected in the list and detail after a refund",
+       %{admin: admin} do
+    assert {:ok, org} =
+             Orgs.create_org(%{name: "Paid self-serve", slug: "paid-self-serve-#{n()}"},
+               billing_tier: :self_serve
+             )
+
+    assert {:ok, _} =
+             BillingCommerce.sync_local_pricing_catalog(
+               BridgeForTeams.TeamWorkspaceSeats.catalog()
+             )
+
+    {package_code, version, _} = BillingCore.TeamsAccess.self_serve_seat_product()
+    starts = ~U[2027-01-01 00:00:00Z]
+    ends = ~U[2027-02-01 00:00:00Z]
+
+    {:ok, package} =
+      PackageCatalog.get_package_version(%{package_code: package_code, version: version})
+
+    assert {:ok, %{subscription: subscription, cycles: [cycle]}} =
+             BillingCommerce.Subscriptions.create_subscription(%{
+               surface: "bridge",
+               billing_account_id: org.billing_account_id,
+               product_owner_type: "organization",
+               product_owner_id: org.id,
+               package_code: package_code,
+               package_version: version,
+               source_type: "stripe_subscription",
+               source_id: "sub_self_serve",
+               source_event_id: "evt_self_serve_subscription",
+               idempotency_key: "self-serve-coverage",
+               periods: [
+                 %{cycle_key: "self-serve-coverage", valid_from: starts, expires_at: ends}
+               ]
+             })
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE billing_subscription_cycles SET source_metadata = $2 WHERE id = $1",
+      [cycle.id, %{"team_seat_invoice_quantities" => %{"in_base" => 1, "in_increase" => 2}}]
+    )
+
+    for {invoice, payment, seats, effective} <- [
+          {"in_base", "pi_admin_base", 1, starts},
+          {"in_increase", "pi_admin_increase", 3, @now}
+        ] do
+      assert {:ok, _} =
+               BillingCommerce.PaidCycles.record_invoice(
+                 subscription,
+                 package,
+                 invoice,
+                 %{
+                   provider: "stripe",
+                   payment_intent_id: payment,
+                   valid_from: effective,
+                   expires_at: ends,
+                   fully_refunded: false,
+                   disputes: %{},
+                   teams_seats: seats
+                 },
+                 @now
+               )
+    end
+
+    assert {:ok, _} =
+             BillingCommerce.PaymentRights.apply("pi_admin_base", "evt_admin_base_refund", fn ->
+               {:ok, %{type: :refund, full: true, amount: 8_000}}
+             end)
+
+    assert %{"data" => [%{"billing" => %{"purchased_seats" => 2}}]} =
+             get!(admin, "/v1/comma/admin/organizations?q=#{org.id}")
+
+    assert %{
+             "billing" => %{"coverage" => %{"purchased_seats" => 2}},
+             "monthly_pool_grant_eligibility" => %{
+               "allowed" => false,
+               "blocked_reason" => "org_has_paid_coverage"
+             }
+           } = get!(admin, "/v1/comma/admin/organizations/#{org.id}")
+  end
+
   test "grant batches count every month, past the listed windows", %{admin: admin} do
     {:ok, org} = Orgs.create_org(%{name: "Long Pool", slug: "long-pool-#{n()}"})
 

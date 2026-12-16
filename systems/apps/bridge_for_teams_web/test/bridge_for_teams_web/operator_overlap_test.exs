@@ -158,18 +158,44 @@ defmodule BridgeForTeamsWeb.OperatorOverlapTest do
     drain_all()
   end
 
-  defp upgrade(%{conn: conn, org: org, owner: owner}) do
+  defp upgrade(%{org: org, owner: owner}) do
     {:ok, plain} =
       Projects.create_project(org.id, %{"name" => "Overlap review"}, creator_user_id: owner.id)
 
     drain_all()
-    path = api(org, "/projects/#{plain.id}/operator")
 
-    conn
-    |> patch(path, %{"role_template" => "custom", "charter" => "Weekly review."})
-    |> json_response(200)
+    operator =
+      plain
+      |> Ecto.Changeset.change()
+      |> Project.put_operator(%{
+        "operator_role_template" => "custom",
+        "operator_charter" => "Weekly review.",
+        "operator_lead_user_id" => owner.id
+      })
+      |> Repo.update!()
 
-    {plain, path}
+    payload = %{
+      "project_id" => operator.id,
+      "mode" => "bootstrap",
+      "timezone" => "UTC",
+      "work_beat_cron" => "0 9 * * 1-5",
+      "actor_user_id" => owner.id
+    }
+
+    {:ok, _} = BridgeForTeams.Outbox.enqueue("project", operator.id, Operators.op(), payload)
+
+    {:ok, _} =
+      BridgeForTeams.Outbox.enqueue(
+        "project",
+        operator.id,
+        Operators.op(),
+        Map.merge(payload, %{
+          "verify" => true,
+          "not_before_ms" => SystemsClock.system_time(:millisecond) + 15 * 60_000
+        })
+      )
+
+    {operator, api(org, "/projects/#{operator.id}/operator")}
   end
 
   test "a held run that writes the old role is set right by the verify row", ctx do

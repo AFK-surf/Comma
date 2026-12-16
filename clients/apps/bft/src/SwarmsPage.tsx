@@ -22,17 +22,10 @@ import {
   type BftSwarmsPage,
 } from "./api";
 import { formatInteger, formatRelative } from "./format";
-import { HireOperatorDialog } from "./HireOperatorDialog";
 import { messages } from "./messages";
 import { projectHref } from "./navSpec";
 import { useApi } from "./resource";
-import {
-  presetTemplates,
-  takeHireDraft,
-  type HireDraft,
-  type OperatorTemplate,
-} from "./operatorModel";
-import { navigate, spaLinkClick, subscribeLocation } from "./router";
+import { navigate, spaLinkClick } from "./router";
 import { formatTargetSummary, SearchTargetPicker } from "./SearchTargetPicker";
 import { FormDialog, TextField, useConfirm, useWrite } from "./settingsForm";
 import { ErrorState, Skeleton } from "./states";
@@ -144,21 +137,12 @@ export function SwarmsPage({
   org,
   orgName,
   role,
-  viewerId,
 }: {
   org: string;
   orgName: string | undefined;
   /** The caller's organization role, once the shell has read it. */
   role: BftOrgRole | undefined;
-  /** The signed-in member, once known: the default lead of a hire. */
-  viewerId?: string | undefined;
 }) {
-  // An open hire dialog, with the role picked on the empty page or an
-  // agent's draft from a `#hire=` link, if any.
-  const [hiring, setHiring] = useState<{
-    template?: OperatorTemplate;
-    draft?: HireDraft;
-  } | null>(null);
   const [filter, setFilter] = useState("");
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
@@ -166,22 +150,6 @@ export function SwarmsPage({
   // Bumped by a new request, so the caller's list of requests reads again.
   const [requestsSent, setRequestsSent] = useState(0);
   const [deptDialog, setDeptDialog] = useState<"create" | BftDepartment | null>(null);
-
-  // A `#hire=` link opens the hire with its draft once, also when it arrives
-  // while the page is open. One that is not usable, or that arrives while a
-  // hire is being edited, opens nothing. Either way it leaves the address.
-  const hiringOpen = useRef(false);
-  useEffect(() => {
-    hiringOpen.current = hiring !== null;
-  }, [hiring]);
-  useEffect(() => {
-    const consume = () => {
-      const draft = takeHireDraft();
-      if (draft && !hiringOpen.current) setHiring({ draft });
-    };
-    consume();
-    return subscribeLocation(consume);
-  }, [org]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(filter.trim()), 250);
@@ -232,24 +200,13 @@ export function SwarmsPage({
             </button>
           ) : null}
           {viewer?.can_create ? (
-            <>
-              <button
-                className="bft-btn"
-                onClick={() => setCreating(true)}
-                type="button"
-              >
-                {t.create}
-              </button>
-              {viewerId ? (
-                <button
-                  className="bft-btn bft-btn-primary"
-                  onClick={() => setHiring({})}
-                  type="button"
-                >
-                  {messages.operators.hire}
-                </button>
-              ) : null}
-            </>
+            <button
+              className="bft-btn bft-btn-primary"
+              onClick={() => setCreating(true)}
+              type="button"
+            >
+              {t.create}
+            </button>
           ) : canRequest ? (
             <button
               className="bft-btn bft-btn-primary"
@@ -292,11 +249,7 @@ export function SwarmsPage({
           )
         ) : rows.length === 0 &&
           (query || departments.length === 0 || !canManageDepts) ? (
-          !query && viewer?.can_create && viewerId ? (
-            <OperatorTemplates onPick={(template) => setHiring({ template })} />
-          ) : (
-            <p className="bft-quiet">{query ? t.noMatches : t.empty}</p>
-          )
+          <p className="bft-quiet">{query ? t.noMatches : t.empty}</p>
         ) : (
           <ScrollArea
             className="bft-panel-scroll"
@@ -375,15 +328,6 @@ export function SwarmsPage({
           </ScrollArea>
         )}
       </section>
-      {hiring && viewerId ? (
-        <HireOperatorDialog
-          onClose={() => setHiring(null)}
-          org={org}
-          viewerId={viewerId}
-          {...(hiring.template ? { template: hiring.template } : {})}
-          {...(hiring.draft ? { draft: hiring.draft } : {})}
-        />
-      ) : null}
       {creating ? (
         <CreateSwarmDialog
           departments={canManageDepts ? departments : []}
@@ -642,39 +586,6 @@ function SwarmRow({
         {swarm.created_at ? (formatRelative(swarm.created_at) ?? "—") : "—"}
       </td>
     </tr>
-  );
-}
-
-/** The empty page's shortcuts: each ready-made role opens the hire with it. */
-function OperatorTemplates({
-  onPick,
-}: {
-  onPick: (template: OperatorTemplate) => void;
-}) {
-  const o = messages.operators;
-  return (
-    <div className="bft-panel-body">
-      <p className="bft-quiet bft-quiet-inline">{o.templatesTitle}</p>
-      <ul className="bft-list">
-        {presetTemplates.map((template) => (
-          <li className="bft-setting-row" key={template}>
-            <span className="bft-setting-row-main">
-              <span className="bft-truncate">{o.templates[template].title}</span>
-              <span className="bft-setting-row-sub">
-                {o.templates[template].description}
-              </span>
-            </span>
-            <button
-              className="bft-btn bft-btn-sm"
-              onClick={() => onPick(template)}
-              type="button"
-            >
-              {o.hireShort}
-            </button>
-          </li>
-        ))}
-      </ul>
-    </div>
   );
 }
 

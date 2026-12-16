@@ -92,7 +92,6 @@ struct SpeechPauseTests {
     }
 
     @Test func aShorterPauseCompletesSooner() {
-        // Quick CUA's 0.3 s: the same words pause 0.3 s after they end, not 0.6 s.
         #expect(pauses([(-60, 1), (-30, 0.5), (-60, 1)], length: 0.3) == [1.8])
         #expect(pauses([(-60, 1), (-30, 0.5), (-60, 1)]) == [2.1])
     }

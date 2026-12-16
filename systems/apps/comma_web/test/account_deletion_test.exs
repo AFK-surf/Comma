@@ -794,7 +794,8 @@ defmodule CommaWeb.AccountDeletionTest do
         state: "st",
         nonce: "no",
         code_challenge: code_challenge,
-        code_challenge_method: "S256"
+        code_challenge_method: "S256",
+        issuer: "https://comma.test"
       })
 
     assert {:ok, _} = Boruta.Oauth.Authorization.AccessToken.authorize(value: access_token)

@@ -47,7 +47,7 @@ import type {
 import type { QuickCuaCommand, QuickCuaStep } from "../quick-chat-host/messages";
 import type { MainClock } from "./clock";
 import { readMainLocale, type MainLocaleSource } from "./main-locale";
-import type { LocalApp, QuickCuaLocal } from "./quick-cua-local";
+import { CONNECTOR, type LocalApp, type QuickCuaLocal } from "./quick-cua-local";
 
 const MAX_STEPS = 6;
 const MAX_STEP = 160;
@@ -55,9 +55,14 @@ const MAX_TITLE = 120;
 /** A start of a request's words this long or longer, ending a word, is them again. */
 const MIN_REPEAT = 4;
 const TAKE_TIMEOUT_MS = 15_000;
+const DIAL_TIMEOUT_MS = 15_000;
 const LINGER_MS = 60_000;
 const UNUSED_LINGER_MS = 15_000;
 const MATCH_TIMEOUT_MS = 500;
+const MAX_PENDING_CANCELS = 32;
+const MAX_SETTLED_STOPS = 64;
+const MAX_STOPS_PER_TASK = 16;
+const MAX_TASK_MIN_STOPS = 64;
 
 type Failure = "unavailable" | "not_taken" | "busy" | "moved";
 /** A call Quick CUA made: its number and workspace. */
@@ -70,6 +75,8 @@ export interface QuickCuaOptions {
   subscribeCall(listener: (value: VoiceCallValue) => void): () => void;
   /** The workspace in focus. */
   workspace(): string | undefined;
+  /** Whether `workspace` supports voice calls and its capability metadata is ready. */
+  canVoice?(workspace: string): boolean;
   /** This computer's device in `workspace`, once its station connected there. */
   deviceId(workspace: string): string | undefined;
   /** Shows the Task `task` of `workspace`'s Group `group` in the main window. */
@@ -113,6 +120,26 @@ interface Request {
   cancelTimer: () => void;
 }
 
+interface QuickCuaView {
+  epoch: number;
+  workspace: string | undefined;
+  steps: QuickCuaStep[];
+  shown: Map<string, string>;
+  /** The Router took a request while it showed: the run ends on a step. */
+  took: boolean;
+}
+
+/** Bounded record of a stopped sent/taken request so late taskIds or call drops still cancel the Task. */
+interface PendingCancel {
+  readonly requestId: string;
+  readonly workspace: string;
+  readonly session: number;
+  readonly stop: number;
+  readonly generation: number | undefined;
+  delegationId?: string | undefined;
+  taskId?: string | undefined;
+}
+
 export class QuickCua {
   readonly #options: QuickCuaOptions;
   readonly #unsubscribe: () => void;
@@ -123,7 +150,11 @@ export class QuickCua {
   #used: number | null = null;
   #dials = 0;
   /** The call being dialled in this session: requests of its workspace wait for it. */
-  #dialing: { workspace: string; promise: Promise<number | "busy"> } | null = null;
+  #dialing: {
+    id: number;
+    workspace: string;
+    promise: Promise<number | "busy">;
+  } | null = null;
   #overlayOpen = false;
   #requests: Request[] = [];
   /** The last stop's number. */
@@ -134,26 +165,29 @@ export class QuickCua {
   #session = 0;
   /** The non-text-only voice call generation Quick CUA just asked to hang up: ignore its late topic updates. */
   #endingVoiceGen: number | null = null;
+  /** Generations whose `#dial` timed out and are being hung up: never reused by subsequent requests. */
+  #abandonedDials = new Set<number>();
   /**
    * The current call's Tasks (by `taskId`): the stops a cancel going now is for; the stops settled for it by a cancel
    * done, whose requests are over, a request coming to it later too; and the words of each request that came to one
    * (none of which its steps or title may repeat). New for each call.
    */
   #tasks = newTasks(null);
+  /** Bounded pending stop records keyed by `clientRequestId`, surviving call idle/drops within the same session. */
+  #pendingCancels = new Map<string, PendingCancel>();
+  /** In-flight Task cancellations keyed by `${session}\0${workspace}\0${taskId}`. */
+  #cancellingTasks = new Map<string, Set<number>>();
+  /** Settled Task cancellations keyed by `${session}\0${workspace}\0${taskId}` (cleared on session end). */
+  #cancelledTasks = new Map<string, Set<number>>();
+  /** Monotonic stop watermark per Task: any stop <= watermark was superseded by an unstopped request on that Task. */
+  #taskMinStop = new Map<string, number>();
   /** Requests go one after another. */
   #sending: Promise<void> = Promise.resolve();
   /**
    * The overlay is open: its listening (`epoch`) and workspace, and the steps of that workspace's requests. Requests of
    * another workspace go on, unseen.
    */
-  #view: {
-    epoch: number;
-    workspace: string | undefined;
-    steps: QuickCuaStep[];
-    shown: Map<string, string>;
-    /** The Router took a request while it showed: the run ends on a step. */
-    took: boolean;
-  } | null = null;
+  #view: QuickCuaView | null = null;
   /** The last status told, so an unchanged one is not told again. */
   #told = "";
   #cancelHangUp: (() => void) | undefined;
@@ -181,7 +215,11 @@ export class QuickCua {
   ): Promise<void> {
     if (this.#closed) return Promise.resolve();
     this.#overlayOpen = true;
-    const view = (this.#view ??= this.#newView(0, workspace));
+    const view =
+      this.#view ??
+      ((this.#view = this.#newView(0, workspace)),
+      this.#hydrateView(this.#view),
+      this.#view);
     // A run over: this request starts the next, with nothing of the last one's steps.
     if (this.#running(view.workspace) === 0) {
       view.steps = [];
@@ -215,10 +253,12 @@ export class QuickCua {
 
   /**
    * Hangs up an active non-text-only voice call before Quick CUA takes the microphone (idempotent per generation,
-   * never cancels already-dispatched cloud Tasks).
+   * never cancels already-dispatched cloud Tasks). Refuses to preempt when target workspace does not support voice.
    */
-  preemptVoiceCall(): void {
+  preemptVoiceCall(workspace: string | undefined = this.#options.workspace()): void {
     if (this.#closed) return;
+    if (!workspace) return;
+    if (this.#options.canVoice && !this.#options.canVoice(workspace)) return;
     const activeVoice = this.#liveVoice();
     if (
       !activeVoice ||
@@ -226,10 +266,13 @@ export class QuickCua {
       activeVoice.generation === this.#endingVoiceGen
     )
       return;
-    this.#endingVoiceGen = activeVoice.generation;
+    const generation = activeVoice.generation;
+    this.#endingVoiceGen = generation;
     void this.#options
-      .call("voiceCall.end", { generation: activeVoice.generation, textOnly: false })
-      .catch(() => undefined);
+      .call("voiceCall.end", { generation, textOnly: false })
+      .catch(() => {
+        if (this.#endingVoiceGen === generation) this.#endingVoiceGen = null;
+      });
   }
 
   /**
@@ -241,17 +284,27 @@ export class QuickCua {
     this.#overlayOpen = true;
     const view = this.#view;
     if (view && view.workspace === workspace) view.epoch = epoch;
-    else this.#view = this.#newView(epoch, workspace);
+    else {
+      this.#view = this.#newView(epoch, workspace);
+      this.#hydrateView(this.#view);
+    }
     this.#changed(true);
-    this.preemptVoiceCall();
+    this.preemptVoiceCall(workspace);
     const deviceId = workspace ? this.#options.deviceId(workspace) : undefined;
-    if (!workspace || !deviceId || this.#ownCall() || this.#dialing) return;
+    if (
+      !workspace ||
+      (this.#options.canVoice && !this.#options.canVoice(workspace)) ||
+      !deviceId ||
+      this.#ownCall() ||
+      this.#dialing
+    )
+      return;
     this.#callFor(workspace, { deviceId }).catch((error: unknown) => {
       log.warn(`Quick CUA could not dial ahead: ${errorMessage(error)}`);
     });
   }
 
-  #newView(epoch: number, workspace: string | undefined) {
+  #newView(epoch: number, workspace: string | undefined): QuickCuaView {
     return {
       epoch,
       workspace,
@@ -259,6 +312,26 @@ export class QuickCua {
       shown: new Map<string, string>(),
       took: false,
     };
+  }
+
+  /** Projects in-flight requests of `view.workspace` and the latest voiceCall snapshot onto a newly opened view. */
+  #hydrateView(view: QuickCuaView) {
+    for (const request of this.#requests) {
+      if (
+        request.state === "over" ||
+        request.stopped !== null ||
+        request.workspace !== view.workspace
+      )
+        continue;
+      if (request.state === "taken") {
+        view.took = true;
+        const delegation = this.#delegation(request);
+        if (!delegation) continue;
+        if (delegation.taskId) this.#asked(delegation.taskId).add(request.text);
+        const step = this.#step(delegation, this.#words(request, delegation));
+        if (step) this.#show(delegation.id, step, view.workspace);
+      }
+    }
   }
 
   /**
@@ -280,7 +353,17 @@ export class QuickCua {
       ended ||= view?.workspace === workspace;
       if (request.state === "queued" || request.state === "opening")
         this.#end(request, true);
-      else if (request.state === "sending") withdrawals.push(this.#withdraw(request));
+      else if (request.state === "sending") {
+        // Record before awaiting withdraw so call idle during a slow withdraw never drops the cancel.
+        this.#recordPendingCancel(request, workspace, stop);
+        withdrawals.push(
+          this.#withdraw(request).then((withdrawn) => {
+            if (withdrawn) this.#pendingCancels.delete(request.id);
+          })
+        );
+      } else {
+        this.#recordPendingCancel(request, workspace, stop);
+      }
     }
     // One status for all of it, ending on done.
     if (view && ended)
@@ -315,6 +398,12 @@ export class QuickCua {
   sessionEnded() {
     this.#session += 1;
     this.#dialing = null;
+    this.#sending = Promise.resolve();
+    this.#abandonedDials.clear();
+    this.#pendingCancels.clear();
+    this.#cancellingTasks.clear();
+    this.#cancelledTasks.clear();
+    this.#taskMinStop.clear();
     for (const request of this.#requests) {
       if (request.state === "sending") void this.#withdraw(request);
       this.#end(request);
@@ -396,6 +485,7 @@ export class QuickCua {
         },
         (error: unknown) => {
           if (request.state !== "sending") return;
+          this.#pendingCancels.delete(request.id);
           log.warn(`Quick CUA's request was not sent: ${errorMessage(error)}`);
           this.#fail(request, "not_taken");
         }
@@ -410,6 +500,18 @@ export class QuickCua {
     // Stopped meanwhile: it never goes.
     if (request.state !== "queued") return true;
     if (!app) return false;
+    if (
+      CONNECTOR.test(request.text.trimStart()) &&
+      this.#requests.some(
+        (prior) =>
+          prior.workspace === request.workspace &&
+          prior.stopped === null &&
+          (prior.state === "sending" ||
+            prior.state === "sent" ||
+            prior.state === "taken")
+      )
+    )
+      return false;
     if (this.#closed || moved()) {
       this.#fail(request, "moved");
       return true;
@@ -420,7 +522,7 @@ export class QuickCua {
     const locale = this.#locale();
     this.#push(
       {
-        text: line(messages.quick_control_computer_opening({ app: app.name }, locale)),
+        text: line(localWorkingText(app, locale)),
         state: "working",
       },
       request.workspace
@@ -438,8 +540,16 @@ export class QuickCua {
     if (opened)
       this.#push(
         {
-          text: line(messages.quick_control_computer_opened({ app: app.name }, locale)),
+          text: line(localDoneText(app, locale)),
           state: "done",
+        },
+        request.workspace
+      );
+    else
+      this.#push(
+        {
+          text: messages.quick_control_computer_failed({}, locale),
+          state: "failed",
         },
         request.workspace
       );
@@ -475,37 +585,57 @@ export class QuickCua {
       call &&
       call.textOnly &&
       call.workspace === workspace &&
-      call.generation !== null
+      call.generation !== null &&
+      !this.#abandonedDials.has(call.generation)
     )
       return call.generation;
     if (this.#dialing?.workspace === workspace) return await this.#dialing.promise;
     const preemptedGen =
       call && !call.textOnly && call.generation !== null ? call.generation : null;
-    if (preemptedGen !== null) this.#endingVoiceGen = preemptedGen;
-    // Another workspace's own text-only call: hang up when nothing of it runs; otherwise busy.
-    const other = call && this.#ownCall() ? this.#own : null;
-    if (call && call.textOnly && (!other || this.#runningOn(other.generation)))
+    if (
+      preemptedGen !== null &&
+      (!this.#options.canVoice || this.#options.canVoice(workspace))
+    )
+      this.#endingVoiceGen = preemptedGen;
+    // Another workspace's own text-only call, or an abandoned timed-out dial: hang up first.
+    const abandoned =
+      call &&
+      call.textOnly &&
+      call.generation !== null &&
+      this.#abandonedDials.has(call.generation)
+        ? { generation: call.generation, workspace: call.workspace ?? workspace }
+        : null;
+    const other = abandoned ?? (call && this.#ownCall() ? this.#own : null);
+    if (
+      call &&
+      call.textOnly &&
+      !abandoned &&
+      (!other || this.#runningOn(other.generation))
+    )
       return "busy";
-    const next = { workspace, promise: this.#dial(workspace, device, other) };
+    const dialId = ++this.#dials;
+    const next = {
+      id: dialId,
+      workspace,
+      promise: this.#dial(dialId, workspace, device, other),
+    };
     this.#dialing = next;
     try {
       return await next.promise;
-    } catch (error) {
-      if (preemptedGen !== null && this.#endingVoiceGen === preemptedGen)
-        this.#endingVoiceGen = null;
-      throw error;
     } finally {
       if (this.#dialing === next) this.#dialing = null;
     }
   }
 
   async #dial(
+    dial: number,
     workspace: string,
     device: { deviceId?: string },
     other: Own | null
   ): Promise<number | "busy"> {
     // Turned off, the session ended or another dialling followed: no call is made, or one made is hung up at once.
-    const [shutdowns, session, dial] = [this.#shutdowns, this.#session, ++this.#dials];
+    const [shutdowns, session] = [this.#shutdowns, this.#session];
+    const beforeDialGen = this.#call?.generation ?? 0;
     const stale = () =>
       dial !== this.#dials ||
       shutdowns !== this.#shutdowns ||
@@ -514,11 +644,61 @@ export class QuickCua {
       await this.#hangUp(other);
       if (stale() || this.#options.workspace() !== workspace) return "busy";
     }
-    const { generation } = (await this.#options.call("voiceCall.start", {
+    let timedOut = false;
+    let cancelTimer: (() => void) | undefined;
+    const startPromise = this.#options.call("voiceCall.start", {
       workspace,
       initialMode: "cua",
       ...device,
-    })) as { generation: number };
+    }) as Promise<{ generation: number }>;
+    let generation: number;
+    try {
+      const result = await Promise.race([
+        startPromise,
+        new Promise<never>((_, reject) => {
+          cancelTimer = this.#options.clock.setTimer(DIAL_TIMEOUT_MS, () => {
+            // Stale dial timer must never touch a newer generation's call.
+            if (this.#dialing?.id !== dial || stale()) {
+              reject(new Error("Voice call start superseded."));
+              return;
+            }
+            timedOut = true;
+            reject(new Error("Voice call start timed out."));
+          });
+        }),
+      ]);
+      generation = result.generation;
+    } catch (error) {
+      if (timedOut && this.#dialing?.id === dial && !stale()) {
+        const live = this.#live();
+        if (
+          live &&
+          live.textOnly &&
+          live.workspace === workspace &&
+          live.generation !== null &&
+          live.generation > beforeDialGen &&
+          live.generation !== this.#own?.generation
+        ) {
+          this.#abandonedDials.add(live.generation);
+          void this.#hangUp({ generation: live.generation, workspace }, false);
+        }
+        void startPromise
+          .then((late) => {
+            this.#abandonedDials.add(late.generation);
+            return this.#hangUp({ generation: late.generation, workspace }, false);
+          })
+          .catch(() => undefined);
+      } else if (stale()) {
+        void startPromise
+          .then((late) =>
+            this.#hangUp({ generation: late.generation, workspace }, false)
+          )
+          .catch(() => undefined);
+      }
+      throw error;
+    } finally {
+      cancelTimer?.();
+    }
     if (stale()) {
       void this.#hangUp({ generation, workspace }, false);
       return generation;
@@ -528,47 +708,161 @@ export class QuickCua {
     return generation;
   }
 
-  async #withdraw(request: Request) {
+  async #withdraw(request: Request): Promise<boolean> {
     try {
       const withdrawn = await this.#options.call("voiceCall.withdrawCommand", {
         id: request.id,
         ...(request.generation === undefined ? {} : { generation: request.generation }),
       });
-      if (withdrawn) this.#end(request);
+      if (withdrawn) {
+        this.#end(request);
+        return true;
+      }
+      return false;
     } catch (error) {
       log.warn(`Quick CUA could not withdraw a request: ${errorMessage(error)}`);
+      return false;
+    }
+  }
+
+  #recordPendingCancel(request: Request, workspace: string, stop: number) {
+    const delegation = this.#delegation(request);
+    this.#pendingCancels.delete(request.id);
+    this.#pendingCancels.set(request.id, {
+      requestId: request.id,
+      workspace,
+      session: request.session,
+      stop,
+      generation: request.generation,
+      delegationId: request.delegation ?? delegation?.id,
+      taskId: delegation?.taskId ?? undefined,
+    });
+    if (this.#pendingCancels.size > MAX_PENDING_CANCELS) {
+      const [oldest] = this.#pendingCancels.keys();
+      if (oldest !== undefined) this.#pendingCancels.delete(oldest);
+    }
+  }
+
+  /** Whether `stop` is still valid for `task` (strictly newer than the latest unstopped takeover watermark). */
+  #isStopValid(task: string, stop: number): boolean {
+    return stop > (this.#taskMinStop.get(task) ?? 0);
+  }
+
+  /** Advances `task`'s stop watermark to `this.#stops` so all earlier stops on `task` are permanently invalidated. */
+  #advanceTaskMinStop(task: string, workspace?: string) {
+    const minStop = Math.max(this.#taskMinStop.get(task) ?? 0, this.#stops);
+    if (minStop > 0) {
+      this.#taskMinStop.delete(task);
+      this.#taskMinStop.set(task, minStop);
+      if (this.#taskMinStop.size > MAX_TASK_MIN_STOPS) {
+        const active = new Set<string>();
+        for (const request of this.#requests) {
+          const id = this.#delegation(request)?.taskId;
+          if (id) active.add(id);
+        }
+        for (const entry of this.#pendingCancels.values()) {
+          if (entry.taskId) active.add(entry.taskId);
+        }
+        for (const key of this.#cancellingTasks.keys()) {
+          const sep = key.lastIndexOf("\u0000");
+          if (sep !== -1) active.add(key.slice(sep + 1));
+        }
+        for (const key of this.#taskMinStop.keys()) {
+          if (this.#taskMinStop.size <= MAX_TASK_MIN_STOPS) break;
+          if (!active.has(key)) this.#taskMinStop.delete(key);
+        }
+      }
+    }
+    for (const [id, entry] of this.#pendingCancels) {
+      if (
+        entry.taskId === task &&
+        (workspace === undefined || entry.workspace === workspace) &&
+        !this.#isStopValid(task, entry.stop)
+      ) {
+        this.#pendingCancels.delete(id);
+      }
+    }
+  }
+
+  #recordSettledStops(key: string, stops: Set<number>) {
+    const done = this.#cancelledTasks.get(key) ?? new Set<number>();
+    for (const stop of stops) {
+      done.delete(stop);
+      done.add(stop);
+      if (done.size > MAX_STOPS_PER_TASK) {
+        const [oldestStop] = done.values();
+        if (oldestStop !== undefined) done.delete(oldestStop);
+      }
+    }
+    this.#cancelledTasks.delete(key);
+    this.#cancelledTasks.set(key, done);
+    if (this.#cancelledTasks.size > MAX_SETTLED_STOPS) {
+      const [oldest] = this.#cancelledTasks.keys();
+      if (oldest !== undefined) this.#cancelledTasks.delete(oldest);
     }
   }
 
   /**
-   * Cancels the Tasks of the taken requests asked to stop, once per Task; its requests are then over.
+   * Cancels the Tasks of the taken/stopped requests asked to stop, once per Task; its requests are then over.
+   * Independent of whether the voice call stays connected while resolving the Group or calling cancel.
    */
   async #cancelTasks() {
-    const call = this.#call;
-    const tasks = this.#tasks;
-    if (!call || call.generation !== tasks.for) return;
-    const due = new Map<string, { workspace: string; stops: Set<number> }>();
-    for (const request of this.#requests) {
-      if (request.stopped === null || request.state !== "taken") continue;
-      const task = this.#delegation(request)?.taskId;
-      if (!task) continue;
-      // Its stop is settled for this Task (cancelled): it is over with it, even coming to the Task late.
-      if (tasks.cancelled.get(task)?.has(request.stopped)) {
-        this.#released(request, task, tasks.for);
-        this.#end(request);
-        continue;
+    const session = this.#session;
+    const due = new Map<
+      string,
+      {
+        workspace: string;
+        task: string;
+        session: number;
+        stops: Set<number>;
       }
-      if (!request.workspace || tasks.cancelling.has(task)) continue;
-      const next = due.get(task) ?? {
-        workspace: request.workspace,
+    >();
+    const addDue = (workspace: string, task: string, stop: number) => {
+      if (this.#goesOn(task)) {
+        this.#advanceTaskMinStop(task, workspace);
+        return false;
+      }
+      if (!this.#isStopValid(task, stop)) return false;
+      const key = cancelKey(session, workspace, task);
+      if (this.#cancelledTasks.get(key)?.has(stop)) return true;
+      if (this.#cancellingTasks.has(key)) return false;
+      const next = due.get(key) ?? {
+        workspace,
+        task,
+        session,
         stops: new Set<number>(),
       };
-      next.stops.add(request.stopped);
-      due.set(task, next);
+      next.stops.add(stop);
+      due.set(key, next);
+      return false;
+    };
+    for (const request of this.#requests) {
+      if (request.stopped === null || request.state !== "taken" || !request.workspace)
+        continue;
+      if (request.session !== session) continue;
+      const task = this.#delegation(request)?.taskId;
+      if (!task || !this.#isStopValid(task, request.stopped)) continue;
+      if (addDue(request.workspace, task, request.stopped)) {
+        this.#released(request, task, request.generation ?? null);
+        this.#pendingCancels.delete(request.id);
+        this.#end(request);
+      }
+    }
+    for (const entry of this.#pendingCancels.values()) {
+      if (
+        entry.session !== session ||
+        !entry.taskId ||
+        !this.#isStopValid(entry.taskId, entry.stop)
+      )
+        continue;
+      if (addDue(entry.workspace, entry.taskId, entry.stop)) {
+        this.#releasedById(entry.delegationId, entry.taskId, entry.generation ?? null);
+        this.#pendingCancels.delete(entry.requestId);
+      }
     }
     await Promise.all(
-      [...due].map(([task, { workspace, stops }]) =>
-        this.#cancel(task, workspace, stops)
+      [...due.values()].map(({ task, workspace, session: s, stops }) =>
+        this.#cancel(task, workspace, s, stops)
       )
     );
   }
@@ -577,61 +871,105 @@ export class QuickCua {
    * Cancels `task` for `stops`, once: then their requests of it are over; should it fail, they run again. Stops asked
    * meanwhile get their own turn once this one is through.
    */
-  async #cancel(task: string, workspace: string, stops: Set<number>) {
+  async #cancel(task: string, workspace: string, session: number, stops: Set<number>) {
+    const key = cancelKey(session, workspace, task);
     const tasks = this.#tasks;
-    const ofStops = (request: Request) =>
+    const ofBatch = (request: Request) =>
       request.stopped !== null &&
+      request.session === session &&
+      request.workspace === workspace &&
       stops.has(request.stopped) &&
       this.#delegation(request)?.taskId === task;
-    const settle = (settled: Map<string, Set<number>>) => {
-      const done = settled.get(task) ?? new Set<number>();
-      for (const stop of stops) done.add(stop);
-      settled.set(task, done);
-      for (const request of this.#requests)
-        if (ofStops(request)) this.#end(request, true);
-    };
+    const ofStops = (request: Request) =>
+      ofBatch(request) && this.#isStopValid(task, request.stopped!);
+    const pendingOfBatch = (entry: PendingCancel) =>
+      entry.session === session &&
+      entry.workspace === workspace &&
+      stops.has(entry.stop) &&
+      entry.taskId === task;
+    const pendingOfStops = (entry: PendingCancel) =>
+      pendingOfBatch(entry) && this.#isStopValid(task, entry.stop);
+    const hasWork = () =>
+      this.#requests.some(ofStops) ||
+      [...this.#pendingCancels.values()].some(pendingOfStops);
     const stillValid = () =>
-      this.#tasks === tasks && this.#requests.some(ofStops) && !this.#goesOn(task);
-    if (this.#goesOn(task)) return;
+      !this.#closed && this.#session === session && hasWork() && !this.#goesOn(task);
+    if (this.#goesOn(task)) {
+      this.#advanceTaskMinStop(task, workspace);
+      return;
+    }
     const attempt = async () => {
       const group = await this.#group(workspace);
-      // What may have changed while the Group was read: the call, these stops' requests (over by themselves), or a
-      // request not stopped that the Task now runs too.
+      // What may have changed while the Group was read: the session, these stops' requests, or an unstopped request on the Task.
       if (!stillValid()) return;
       const stopped = await this.#stopTask(group, workspace, task, stillValid);
-      if (!stopped || this.#tasks !== tasks) return;
-      // Cancelled: the requests of these stops are over, whatever the Router says after, and free their places.
-      for (const request of this.#requests.filter(ofStops))
-        this.#released(request, task, tasks.for);
-      settle(tasks.cancelled);
+      if (!stopped || this.#closed || this.#session !== session) return;
+      // Cancelled: tell the active call (only if still on the same generation) and settle requests/pending records.
+      const notified = new Set<string>();
+      for (const request of this.#requests.filter(ofBatch)) {
+        if (request.delegation) notified.add(request.delegation);
+        this.#released(request, task, request.generation ?? null);
+      }
+      for (const entry of [...this.#pendingCancels.values()].filter(pendingOfBatch)) {
+        if (entry.delegationId && !notified.has(entry.delegationId)) {
+          notified.add(entry.delegationId);
+          this.#releasedById(entry.delegationId, task, entry.generation ?? null);
+        }
+        this.#pendingCancels.delete(entry.requestId);
+      }
+      this.#recordSettledStops(key, stops);
+      if (this.#tasks === tasks) {
+        const callDone = tasks.cancelled.get(task) ?? new Set<number>();
+        for (const stop of stops) callDone.add(stop);
+        tasks.cancelled.set(task, callDone);
+      }
+      for (const request of this.#requests)
+        if (ofBatch(request)) this.#end(request, true);
       this.#changed();
     };
-    tasks.cancelling.set(task, stops);
+    this.#cancellingTasks.set(key, stops);
     try {
       await attempt();
     } catch (error) {
-      // The call changed or another unstopped request took over this Task meanwhile: ignore silently.
-      if (!stillValid()) return;
-      log.warn(`Quick CUA could not stop: ${errorMessage(error)}`);
-      // The Task goes on: these stops' requests run again, and the overlay says so, its stop button there to try again.
-      for (const request of this.#requests)
-        if (ofStops(request)) request.stopped = null;
-      this.#push(
-        {
-          text: messages.quick_control_computer_stop_failed({}, this.#locale()),
-          state: "failed",
-        },
-        workspace
-      );
-      this.#changed(true);
+      // The session changed or another unstopped request took over this Task meanwhile: ignore silently,
+      // but fall through past `finally` so any newer valid stops (e.g. B's) still get their turn.
+      if (stillValid()) {
+        log.warn(`Quick CUA could not stop: ${errorMessage(error)}`);
+        // The Task goes on: only still-valid stops' requests run again, and the overlay says so, its stop button there to try again.
+        for (const entry of [...this.#pendingCancels.values()].filter(pendingOfStops)) {
+          this.#pendingCancels.delete(entry.requestId);
+        }
+        for (const request of this.#requests)
+          if (ofStops(request)) request.stopped = null;
+        this.#push(
+          {
+            text: messages.quick_control_computer_stop_failed({}, this.#locale()),
+            state: "failed",
+          },
+          workspace
+        );
+        this.#changed(true);
+      }
     } finally {
-      if (tasks.cancelling.get(task) === stops) tasks.cancelling.delete(task);
+      if (this.#cancellingTasks.get(key) === stops) this.#cancellingTasks.delete(key);
     }
-    // However this turn ended, stops asked meanwhile get theirs.
-    const waiting = this.#requests.some(
-      (r) => r.state === "taken" && r.stopped !== null && !stops.has(r.stopped)
-    );
-    if (this.#tasks === tasks && waiting) await this.#cancelTasks();
+    // However this turn ended, any still-valid stops asked meanwhile (e.g. B's newer stop) get theirs.
+    const waiting =
+      this.#requests.some((r) => {
+        if (r.state !== "taken" || r.stopped === null || stops.has(r.stopped))
+          return false;
+        const rTask = this.#delegation(r)?.taskId;
+        return Boolean(rTask && this.#isStopValid(rTask, r.stopped));
+      }) ||
+      [...this.#pendingCancels.values()].some(
+        (e) =>
+          e.session === session &&
+          e.taskId &&
+          !stops.has(e.stop) &&
+          this.#isStopValid(e.taskId, e.stop)
+      );
+    if (!this.#closed && this.#session === session && waiting)
+      await this.#cancelTasks();
   }
 
   /** Stops `task`: Salix Tasks use `tasks.setStatus(cancelled)` with version fencing; station Tasks use `tasks.cancel`. */
@@ -648,7 +986,8 @@ export class QuickCua {
     }
     const summary = await this.#options.taskSummary(group, task, { skipCache: false });
     if (!stillValid()) return false;
-    if (!summary) throw new Error("Task summary unavailable.");
+    if (!summary || summary.status_pending === true)
+      throw new Error("Task summary unavailable.");
     if (isTerminalTaskStatus(summary.status)) return true;
     if (summary.runs_on?.kind === "stillfail") {
       await this.#options.call("tasks.cancel", { group, conversation: task });
@@ -692,14 +1031,21 @@ export class QuickCua {
     } catch (error) {
       if (!stillValid()) return false;
       if (retryOnConflict && isConflictError(error) && this.#options.taskSummary) {
-        await this.#options.call("tasks.refresh", { workspace }).catch(() => undefined);
+        await this.#options
+          .call("tasks.refresh", { workspace, conversations: [task] })
+          .catch(() => undefined);
         if (!stillValid()) return false;
         const fresh = await this.#options.taskSummary(group, task, {
           skipCache: true,
           afterVersion: version,
         });
         if (!stillValid()) return false;
-        if (fresh) {
+        if (
+          fresh &&
+          fresh.status_pending !== true &&
+          typeof fresh.updated_at === "number" &&
+          fresh.updated_at > version
+        ) {
           if (isTerminalTaskStatus(fresh.status)) return true;
           return await this.#cancelSalixTask(
             group,
@@ -720,10 +1066,25 @@ export class QuickCua {
    * its place. An older core or server without it changes nothing here.
    */
   #released(request: Request, task: string, generation: number | null) {
-    if (!request.delegation || generation === null) return;
+    this.#releasedById(request.delegation, task, generation);
+  }
+
+  #releasedById(
+    delegationId: string | undefined,
+    task: string,
+    generation: number | null
+  ) {
+    if (
+      !delegationId ||
+      generation === null ||
+      !this.#call ||
+      this.#call.phase === "idle" ||
+      this.#call.generation !== generation
+    )
+      return;
     void this.#options
       .call("voiceCall.taskCancelled", {
-        delegationId: request.delegation,
+        delegationId,
         taskId: task,
         generation,
       })
@@ -779,6 +1140,19 @@ export class QuickCua {
     // A delegation takes the request it names (`client_request_id`): the person's spoken ones name none.
     for (const delegation of value.delegations) {
       if (!delegation.clientRequestId) continue;
+      const pending = this.#pendingCancels.get(delegation.clientRequestId);
+      if (
+        pending &&
+        pending.workspace === value.workspace &&
+        (pending.generation === undefined || pending.generation === value.generation)
+      ) {
+        if (!isRunning(delegation)) {
+          this.#pendingCancels.delete(delegation.clientRequestId);
+        } else {
+          pending.delegationId = delegation.id;
+          if (delegation.taskId) pending.taskId = delegation.taskId;
+        }
+      }
       const request = this.#requests.find(
         (r) =>
           r.id === delegation.clientRequestId &&
@@ -802,13 +1176,29 @@ export class QuickCua {
       // Its call ended, or another took its number (a value from before it was made is not its end): what was not over
       // never will be.
       else if (request.seen) {
-        if (request.stopped !== null) this.#end(request);
-        else this.#fail(request, "not_taken");
+        if (request.stopped !== null) {
+          // If the stopped request never produced a taskId before its call ended, drop its pending record.
+          const pending = this.#pendingCancels.get(request.id);
+          if (pending && !pending.taskId) this.#pendingCancels.delete(request.id);
+          this.#end(request);
+        } else this.#fail(request, "not_taken");
         continue;
       }
       const delegation = this.#delegation(request);
-      if (!delegation) continue;
-      if (delegation.taskId) this.#asked(delegation.taskId).add(request.text);
+      if (!delegation) {
+        // A taken delegation disappearing from a complete snapshot of the same call converged/terminated.
+        if (request.state === "taken" && this.#onItsCall(request, value)) {
+          this.#end(request, true);
+        }
+        continue;
+      }
+      if (delegation.taskId) {
+        this.#asked(delegation.taskId).add(request.text);
+        if (request.stopped === null && isRunning(delegation)) {
+          // An unstopped request is running this Task: advance its stop watermark to invalidate earlier stops.
+          this.#advanceTaskMinStop(delegation.taskId, request.workspace);
+        }
+      }
       delegated.push([request, delegation]);
     }
     for (const [request, delegation] of delegated) {
@@ -819,6 +1209,7 @@ export class QuickCua {
       if (step) this.#show(delegation.id, step, request.workspace);
       if (!isRunning(delegation)) this.#end(request);
     }
+    this.#pruneAsked();
     this.#changed();
     void this.#cancelTasks();
   }
@@ -906,12 +1297,12 @@ export class QuickCua {
     return own && same && call?.textOnly ? call : undefined;
   }
 
-  /** Quick CUA's own call, when nothing of it runs or waits to go, and once used, the overlay is closed. */
+  /** Quick CUA's own call, when nothing of it runs or waits to go, and once used, the overlay of its workspace is closed. */
   #idleOwn(): Own | null {
     const [call, own] = [this.#ownCall(), this.#own];
     return own &&
       call &&
-      !(this.#usedOwn && this.#view) &&
+      !(this.#usedOwn && this.#view && this.#view.workspace === own.workspace) &&
       !this.#runningOn(own.generation) &&
       !this.#requests.some((r) => r.state === "queued") &&
       !call.delegations.some((d) => this.#keeps(d))
@@ -976,7 +1367,24 @@ export class QuickCua {
     request.state = "over";
     request.cancelTimer();
     this.#requests = this.#requests.filter((r) => r !== request);
+    this.#pruneAsked();
     if (!quietly) this.#changed();
+  }
+
+  #pruneAsked() {
+    if (this.#tasks.asked.size === 0) return;
+    const active = new Set<string>();
+    for (const d of this.#call?.delegations ?? []) {
+      if (d.taskId) active.add(d.taskId);
+    }
+    for (const r of this.#requests) {
+      if (r.state === "over") continue;
+      const taskId = this.#delegation(r)?.taskId;
+      if (taskId) active.add(taskId);
+    }
+    for (const taskId of this.#tasks.asked.keys()) {
+      if (!active.has(taskId)) this.#tasks.asked.delete(taskId);
+    }
   }
 
   // MARK: The overlay
@@ -1149,6 +1557,45 @@ function repeats(text: string, asked: string): boolean {
 /** Writing with no spaces between its words. */
 const UNSPACED =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
+function localWorkingText(
+  app: LocalApp,
+  locale: { locale: ReturnType<typeof readMainLocale> }
+): string {
+  if (!app.volume)
+    return messages.quick_control_computer_opening({ app: app.name }, locale);
+  const zh = locale.locale.toLowerCase().startsWith("zh");
+  if (app.volume.kind === "mute") {
+    return app.volume.muted
+      ? zh
+        ? "正在静音…"
+        : "Muting…"
+      : zh
+        ? "正在取消静音…"
+        : "Unmuting…";
+  }
+  return zh ? "正在调节音量…" : "Adjusting volume…";
+}
+
+function localDoneText(
+  app: LocalApp,
+  locale: { locale: ReturnType<typeof readMainLocale> }
+): string {
+  if (!app.volume)
+    return messages.quick_control_computer_opened({ app: app.name }, locale);
+  const zh = locale.locale.toLowerCase().startsWith("zh");
+  if (app.volume.kind === "mute") {
+    return app.volume.muted ? (zh ? "已静音" : "Muted") : zh ? "已取消静音" : "Unmuted";
+  }
+  if (app.volume.kind === "set") {
+    return zh ? `音量已调至 ${app.volume.percent}%` : `Volume ${app.volume.percent}%`;
+  }
+  return zh ? "音量已调节" : "Volume updated";
+}
+
+function cancelKey(session: number, workspace: string, task: string): string {
+  return `${session}\u0000${workspace}\u0000${task}`;
+}
 
 function newTasks(generation: number | null) {
   return {

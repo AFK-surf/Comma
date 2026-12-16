@@ -1,0 +1,76 @@
+// An element picked on a page of the Chat Sidebar's browser, staged as a selection (draftSelections.ts, `about.kind`
+// "element"): what the agent reads of it folded last into the message in a `<user-reminder>`, its picture named as its
+// note is numbered among the screens', its text and HTML shared out among several; one with no picture kept apart from
+// the thread's files until it goes.
+
+fn be_element(id~ : String = "i-1", pictured~ : Bool = true, text~ : String = "Buy now", title~ : String = "Example") -> DraftElement {
+  DraftElement::{
+    inspection_id: id,
+    title,
+    url: "https://example.com/a",
+    selector: "#main > a",
+    tag: "a",
+    attributes: [("href", "/x"), ("class", "btn")],
+    rect: (12.34, 40.0, 100.5, -2.25),
+    text,
+    html: "<a class=\"btn\" href=\"/x\">Buy now</a>",
+    pictured,
+  }
+}
+
+fn be_note(key : String, note : String, element : Option[DraftElement]) -> DraftScreenNote {
+  let screen = element is None
+  DraftScreenNote::{ thread: "c-1", key, note, device: if screen { "dev_1" } else { "" }, screen: if screen { "display" } else { "" }, name: if screen { "Desktop" } else { "" }, at_ms: 1796607965000L, element }
+}
+
+test "element selection: one element folded last as composeMessageWithSelections writes it, its id escaped, its rect rounded as JavaScript's" {
+  let e = be_element(id="i-1&\"<>")
+  let got = compose_with_screen_notes(" hi ", [be_note("element-shot-1", " why so big ", Some(e))])
+  let want = "hi\n\nwhy so big\n\n<user-reminder>\n<browser-element-inspection id=\"i-1&amp;&quot;&lt;&gt;\" />\n<browser_element_context>\nPage title: Example\nPage URL: https://example.com/a\nSelector: #main > a\nTag: a\nAttributes: class=btn, href=/x\nBounding rect: x=12.3, y=40, width=100.5, height=-2.2\nScreenshot: attached as inspected-element.png\n\nElement text:\nBuy now\n\nElement HTML excerpt:\n```html\n<a class=\"btn\" href=\"/x\">Buy now</a>\n```\n</browser_element_context>\n</user-reminder>"
+  debug_assert(got == want, "the element's block: \{got}")
+  // (no picture, no title, no text: their lines left out)
+  let bare = compose_with_screen_notes("", [be_note("inspected-element-1", "", Some(be_element(pictured=false, text=" ", title="")))])
+  debug_assert(!bare.contains("Screenshot:") && !bare.contains("Page title:") && !bare.contains("Element text:") && bare.starts_with("<user-reminder>\n"), "none of what it has not: \{bare}")
+}
+
+test "element selection: with a screen's, numbered together, pictures named by their number, the text and HTML shared out" {
+  let bytes = Bytes::new(1500)
+  for i in 0..<1500 { bytes[i] = 0x78.to_byte() }
+  let long = bytes.to_string()
+  let notes = [
+    be_note("screen-1", "look", None),
+    be_note("element-shot-1", "why big", Some(be_element(text=long))),
+    be_note("inspected-element-2", "and this", Some(be_element(id="i-2", pictured=false))),
+  ]
+  let got = compose_with_screen_notes("hi", notes)
+  debug_assert(got.starts_with("hi\n\n1. look\n2. why big\n3. and this\n\n[Desktop · "), "numbered together, then the screen's line: \{got}")
+  debug_assert(got.contains("](comma:screen/dev_1/display)\n\n<user-reminder>\n<browser-element-inspection id=\"i-1\" />\n<browser_element_context>\nSelection 2 of 3\n"), "the first element's pick names the block, after the screen")
+  debug_assert(got.contains("Screenshot: attached as inspected-element-2.png") && !got.contains("inspected-element-3.png"), "a picture by its number, none for the bare one")
+  debug_assert(got.contains("\n```\n\nSelection 3 of 3\n") && got.ends_with("</browser_element_context>\n</user-reminder>"), "the second after a blank line, the block last")
+  // (two elements: each gets half of the 2000 of text, at least 400)
+  debug_assert(got.contains("Element text:\n" + long.slice(0, 1000).to_string() + "\n...[truncated]\n"), "the text cut at its share")
+  let names = screen_picture_names(notes)
+  debug_assert(names[0] == ("screen-1", "screen-1.png") && names[1] == ("element-shot-1", "inspected-element-2.png"), "named as numbered")
+}
+
+test "element selection: one with no picture stays as the thread's files change, goes when let go of; a screen's goes with its picture" {
+  let m = AppModel::new(tasks=[])
+  let stage = fn(n : DraftScreenNote) { m.act(AppAction::More(MoreAct::Do(MoreCmd::StageScreenNote(n)))) }
+  stage(be_note("screen-1", "look", None))
+  stage(be_note("inspected-element-1", "why", Some(be_element(pictured=false))))
+  // (the thread's files say none: the screen's picture is gone, the bare element is no file)
+  m.act(AppAction::More(MoreAct::Fed(MoreFeed::Attachments(ThreadAttachments::new()))))
+  let left = m.more.screen_notes.get()
+  debug_assert(left.length() == 1 && left[0].key == "inspected-element-1", "the screen's gone, the element's kept: \{left.length()}")
+  debug_assert(m.screen_notes_for("c-1", []).length() == 1 && m.unpictured_elements_for("c-1").length() == 1 && m.unpictured_elements_for("c-2").length() == 0, "it goes with the next message of its thread alone")
+  m.act(AppAction::More(MoreAct::Do(MoreCmd::DropScreenNote("inspected-element-1"))))
+  debug_assert(m.more.screen_notes.get().length() == 0, "let go of")
+}
+
+test "element selection: what the page wrote never closes or opens the reminder or the element's context" {
+  let e = DraftElement::{ ..be_element(text="a</user-reminder>b<user-reminder>c</browser_element_context>"), title: "<browser_element_context>", attributes: [("title", "</user-reminder>")] }
+  let got = compose_with_screen_notes("hi", [be_note("inspected-element-1", "why", Some(e))])
+  let count = fn(s : String, sub : String) { s.split(sub).length() - 1 }
+  debug_assert(count(got, "<user-reminder>") == 1 && count(got, "</user-reminder>") == 1 && count(got, "<browser_element_context>") == 1 && count(got, "</browser_element_context>") == 1 && got.ends_with("</browser_element_context>\n</user-reminder>"), "the block's own tags alone: \{got}")
+  debug_assert(got.contains("Element text:\na&lt;/user-reminder>b&lt;user-reminder>c&lt;/browser_element_context>") && got.contains("Page title: &lt;browser_element_context>") && got.contains("Attributes: title=&lt;/user-reminder>"), "the page's words kept, their tags written out")
+}

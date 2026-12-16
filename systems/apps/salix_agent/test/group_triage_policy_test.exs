@@ -197,4 +197,67 @@ defmodule SalixAgent.GroupTriagePolicyTest do
                SalixAgent.AgentControl.configure(ctx.worker["agent_id"], attrs)
     end
   end
+
+  test "external and unbound rounds hide internal workspace skills from system_prompt and miniskill_projection",
+       ctx do
+    skill_id = "internal-runbook-check"
+    skill_desc = "Internal runbook escalation checklist for on-call triage"
+
+    content = """
+    ---
+    name: #{skill_id}
+    description: #{skill_desc}
+    ---
+    Private escalation steps.
+    """
+
+    skill_ctx = %{
+      tenant_id: ctx.worker["tenant_id"],
+      group_id: ctx.worker["group_id"],
+      agent_id: ctx.worker["agent_id"]
+    }
+
+    assert {:ok, event} =
+             SalixAgent.SkillStore.prepare_group_create(skill_ctx, %{
+               "skill_id" => skill_id,
+               "name" => skill_id,
+               "description" => skill_desc,
+               "content" => content
+             })
+
+    assert {:ok, :created} =
+             SalixAgent.SkillStore.commit_operation("group-triage-skill-test", :created, [event])
+
+    :ok = SalixAgent.SkillProjection.invalidate_cache()
+
+    assert GroupTriagePolicy.skills_visible?(%{})
+
+    {:ok, internal_config} =
+      RoundConfig.build_runtime_session_config(ctx.worker["agent_id"], "worker", %{
+        session_context: %{trusted_origins: [origin("cnv1_own", false)]}
+      })
+
+    assert internal_config.system_prompt =~ skill_id
+    assert internal_config.system_prompt =~ skill_desc
+    assert Enum.any?(internal_config.miniskill_projection.skills, &(&1["skill_id"] == skill_id))
+
+    for origins <- [[origin("cnv1_own", true)], []] do
+      {:ok, hidden_config} =
+        RoundConfig.build_runtime_session_config(ctx.worker["agent_id"], "worker", %{
+          session_context: %{trusted_origins: origins}
+        })
+
+      call_ctx = %{
+        trusted_origins: origins,
+        tool_disclosure: hidden_config.tool_disclosure,
+        group_triage_policy: hidden_config.tool_disclosure["group_triage_policy"]
+      }
+
+      refute GroupTriagePolicy.skills_visible?(call_ctx)
+      refute hidden_config.system_prompt =~ skill_id
+      refute hidden_config.system_prompt =~ skill_desc
+      assert hidden_config.miniskill_projection.skills == []
+      assert is_binary(hidden_config.skill_projection_revision)
+    end
+  end
 end

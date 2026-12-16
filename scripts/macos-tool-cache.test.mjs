@@ -221,6 +221,8 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
   const { promisify } = await import("node:util");
   const run = promisify(execFile);
   // The gateway serves one unified read view; each host writes its own view.
+  let peerDuringLock;
+  const requests = [];
   const objects = new Map();
   const puts = [];
   const s3BaseMs = Date.parse("2026-01-01T00:00:00.000Z");
@@ -228,6 +230,10 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
     const url = new URL(req.url, "http://gateway");
     const [, bucket, ...rest] = url.pathname.split("/");
     const key = rest.join("/");
+    if (key.endsWith("/node-modules/fixture.tar")) {
+      requests.push(bucket === "lock" ? `lock ${req.method}` : req.method);
+      if (bucket === "lock" && req.method === "PUT") peerDuringLock?.();
+    }
     if (req.method === "GET" && !key) {
       const prefix = url.searchParams.get("prefix");
       const listed = [...objects]
@@ -635,7 +641,7 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
 
     // A complete dependency archive transfers once and retains relative links.
     // A second producer cannot overwrite the immutable install for that key.
-    const snapshot = async (host, mode, archive) =>
+    const snapshot = async (host, mode, archive, policy = "immutable") =>
       run(
         "bash",
         [
@@ -644,12 +650,14 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
           "node-modules",
           "fixture",
           archive,
+          policy,
         ],
         {
           env: {
             ...process.env,
             RUNNER_OS: "macOS",
             SYNCH_CACHE_SHARED_DIRECTORY: host.shared,
+            SYNCH_S3_LOCK_BUCKET: "lock",
           },
         },
       );
@@ -661,6 +669,7 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
     const archiveB = join(root, "install-b.tar");
     execFileSync("tar", ["-cf", archiveA, "-C", source, "."]);
     await snapshot(hosts[0], "save", archiveA);
+    assert.deepEqual(requests, ["HEAD", "lock PUT", "HEAD", "PUT", "lock DELETE"]);
     await snapshot(hosts[1], "restore", archiveB);
     const restored = join(root, "dependency-restored");
     mkdirSync(restored);
@@ -670,12 +679,23 @@ test("runners on one LAN share tool caches through the Synchronicity gateway", a
       "dependency",
     );
     const uploaded = puts.length;
+    requests.length = 0;
     await snapshot(hosts[1], "save", archiveB);
     assert.equal(puts.length, uploaded);
+    assert.deepEqual(requests, ["HEAD"]);
+    requests.length = 0;
+    await snapshot(hosts[1], "save", archiveB, "mutable");
+    assert.deepEqual(requests, ["lock PUT", "PUT", "lock DELETE"]);
     rmSync(archiveB);
     const object = [...objects.keys()].find((key) =>
       key.endsWith("/node-modules/fixture.tar"),
     );
+    const peer = objects.get(object);
+    objects.delete(object);
+    peerDuringLock = () => objects.set(object, peer);
+    requests.length = 0;
+    await snapshot(hosts[0], "save", archiveA);
+    assert.deepEqual(requests, ["HEAD", "lock PUT", "HEAD", "lock DELETE"]);
     objects.set(object, {
       body: Buffer.from("truncated archive"),
       at: new Date(s3BaseMs + (puts.length + 1) * 1000).toISOString(),
@@ -790,6 +810,222 @@ test("a guest restores main's install and installs only what its lockfile change
   }
 });
 
+test("E2E restores only exact filtered trees and updates only full installs", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "comma e2e-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cache = join(root, "cache");
+  const rules = join(root, "e2e-node-modules.sh");
+  const script = join(root, "install-node-modules.sh");
+  writeFileSync(script, readFileSync(installer));
+  writeFileSync(
+    rules,
+    readFileSync(join(installer, "..", "e2e-node-modules.sh")),
+  );
+  writeFileSync(join(root, "electron-prefetch.sh"), 'echo electron >> "$LOG"');
+  writeFileSync(join(root, "synch-snapshot.sh"), 'echo "$1 $2 $3" >> "$LOG"');
+  const kept = [
+    "node_modules/pkg/index.js",
+    "clients/node_modules/local/with space.js",
+    "node_modules/@electron-forge/plugin-vite/index.d.ts",
+    "node_modules/@recappi/sdk/sdk.map",
+    "node_modules/@neon-rs/load/index.d.mts",
+    "node_modules/velopack/lib/index.map",
+    "systems/station/node_modules/dep/index.d.ts",
+  ];
+  const omitted = [
+    "node_modules/pkg/index.d.ts",
+    "node_modules/pkg/index.d.mts",
+    "clients/node_modules/local/bundle.map",
+    "website/node_modules/dep/index.js",
+    "systems/other/node_modules/dep/index.js",
+    ...[
+      "@effect/tsgo-darwin-arm64",
+      "@typescript",
+      "workerd",
+      "@cloudflare",
+      "wrangler",
+      "miniflare",
+      "likec4",
+      "@likec4",
+    ].map((name) => `node_modules/${name}/tool`),
+  ];
+  writeFileSync(
+    join(root, "pnpm"),
+    `#!/bin/sh
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+if [ "$1" = install ]; then
+  if [ -f node_modules/pkg/index.js ]; then
+    test -f node_modules/pkg/index.d.ts
+    echo update >> "$LOG"
+  else
+    echo install >> "$LOG"
+  fi
+  for path in ${[...kept, ...omitted].map((path) => `"${path}"`).join(" ")}; do
+    mkdir -p "$(dirname "$path")"
+    echo ok > "$path"
+  done
+  ln -sfn pkg node_modules/alias
+else
+  test -f node_modules/alias/index.js
+  echo prepare >> "$LOG"
+fi
+`,
+    { mode: 0o755 },
+  );
+  const run = (lock, scope = "e2e", event = "push") => {
+    const repo = mkdtempSync(join(root, "guest-"));
+    execFileSync("git", ["init", "-q", repo]);
+    writeFileSync(join(repo, "pnpm-lock.yaml"), lock);
+    mkdirSync(join(repo, "clients"));
+    const log = join(repo, "calls");
+    execFileSync("bash", [script, "--ignore-scripts"], {
+      cwd: join(repo, "clients"),
+      stdio: "pipe",
+      env: {
+        ...process.env,
+        PATH: `${root}:${process.env.PATH}`,
+        LOG: log,
+        GITHUB_EVENT_NAME: event,
+        GITHUB_REF: "refs/heads/main",
+        COMMA_NODE_MODULES_CACHE: cache,
+        COMMA_NODE_MODULES_SCOPE: scope,
+        COMMA_NODE_MODULES_SNAPSHOTS: "1",
+      },
+    });
+    return { repo, calls: readFileSync(log, "utf8").trim().split("\n") };
+  };
+  const archives = (scope) => readdirSync(join(cache, scope));
+  const cold = run("one");
+  const [first] = archives("e2e");
+  assert.ok(cold.calls.includes("install"));
+  assert.ok(cold.calls.includes(`save node-modules-e2e ${first.slice(0, -4)}`));
+  assert.deepEqual(archives("main"), []);
+  const hit = run("one", "e2e", "pull_request");
+  assert.deepEqual(hit.calls, ["prepare", "electron"]);
+  for (const path of kept) assert.ok(existsSync(join(hit.repo, path)), path);
+  for (const path of omitted)
+    assert.ok(!existsSync(join(hit.repo, path)), path);
+
+  const miss = run("two", "e2e", "pull_request");
+  assert.ok(miss.calls.includes("install"));
+  assert.ok(!miss.calls.includes("newest node-modules-e2e -"));
+  assert.deepEqual(archives("e2e"), [first]);
+  run("two", "");
+  const full = archives("main");
+  const fromFull = run("two");
+  assert.ok(fromFull.calls.includes("prepare"));
+  assert.ok(!fromFull.calls.includes("install"));
+  assert.ok(!archives("e2e").includes(first));
+  assert.equal(archives("e2e").length, 1);
+  const [second] = archives("e2e");
+  writeFileSync(rules, readFileSync(rules, "utf8").replace("*.map", "*.other"));
+  run("two");
+  assert.ok(!archives("e2e").includes(second));
+  assert.ok(
+    existsSync(join(run("two").repo, "clients/node_modules/local/bundle.map")),
+  );
+  assert.ok(run("three").calls.includes("update"));
+  assert.deepEqual(archives("main"), full);
+});
+
+test("mobile guests share only core installs and compile catalogs at the repository root", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "comma core-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const cache = join(root, "cache");
+  const script = join(root, "install-node-modules.sh");
+  writeFileSync(script, readFileSync(installer));
+  writeFileSync(join(root, "electron-prefetch.sh"), 'echo electron >> "$LOG"');
+  writeFileSync(join(root, "synch-snapshot.sh"), 'echo "$1 $2 $3" >> "$LOG"');
+  writeFileSync(
+    join(root, "pnpm"),
+    `#!/bin/sh
+set -eu
+test -f pnpm-lock.yaml
+echo "$*" >> "$LOG"
+if [ -n "$COMMA_I18N_CACHE" ]; then echo "$COMMA_I18N_CACHE" >> "$LOG"; fi
+if [ "$1" = install ]; then
+  if [ -f node_modules/scope ]; then cat node_modules/scope >> "$LOG"; fi
+  mkdir -p node_modules
+  echo "$COMMA_NODE_MODULES_SCOPE" > node_modules/scope
+else
+  test "$(cat node_modules/scope)" = core
+fi
+`,
+    { mode: 0o755 },
+  );
+  const run = (guest, lock, extra = {}) => {
+    const repo = join(root, guest);
+    mkdirSync(join(repo, "clients"), { recursive: true });
+    execFileSync("git", ["init", "-q", repo]);
+    writeFileSync(join(repo, "pnpm-lock.yaml"), lock);
+    const log = join(repo, "calls");
+    execFileSync("bash", [script], {
+      cwd: extra.COMMA_NODE_MODULES_SCOPE === "" ? repo : join(repo, "clients"),
+      stdio: "pipe",
+      env: {
+        ...process.env,
+        PATH: `${root}:${process.env.PATH}`,
+        LOG: log,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+        COMMA_NODE_MODULES_CACHE: cache,
+        COMMA_NODE_MODULES_SCOPE: "core",
+        COMMA_I18N_CACHE: "",
+        ...extra,
+      },
+    });
+    return readFileSync(log, "utf8").trim().split("\n");
+  };
+  const install =
+    "install --frozen-lockfile --prefer-offline --ignore-scripts --filter @comma/core... --config.node-linker=isolated --config.public-hoist-pattern=@inlang/plugin-*";
+  const compile = "--filter @comma/i18n compile";
+  const catalogs = join(root, "comma-i18n-core");
+  const archives = (scope) => readdirSync(join(cache, scope)).sort();
+  const full = run("full", "a", { COMMA_NODE_MODULES_SCOPE: "" });
+  const [main] = archives("main");
+  assert.ok(full.includes("install --frozen-lockfile --prefer-offline"));
+  assert.ok(!full.includes(catalogs));
+  assert.ok(full.includes(`save node-modules-main ${main.slice(0, -4)}`));
+
+  const cold = run("mobile", "a");
+  const [first] = archives("core");
+  assert.notEqual(first, main);
+  const key = first.slice(0, -4);
+  assert.deepEqual(cold, [
+    `restore node-modules-core ${key}`,
+    "newest node-modules-core -",
+    install,
+    compile,
+    catalogs,
+    `save node-modules-core ${key}`,
+  ]);
+  const branch = { GITHUB_EVENT_NAME: "pull_request" };
+  assert.deepEqual(run("hit", "a", branch), [compile, catalogs]);
+  const custom = join(root, "custom");
+  assert.deepEqual(run("override", "a", { ...branch, COMMA_I18N_CACHE: custom }), [
+    compile,
+    custom,
+  ]);
+  const delta = run("delta", "b");
+  const second = archives("core").find((name) => name !== first);
+  const next = second.slice(0, -4);
+  assert.deepEqual(delta, [
+    `restore node-modules-core ${next}`,
+    install,
+    "core",
+    compile,
+    catalogs,
+    `save node-modules-core ${next}`,
+  ]);
+  assert.deepEqual(archives("main"), [main]);
+  assert.deepEqual(run("hosted", "b", { COMMA_NODE_MODULES_CACHE: "" }), [install, compile]);
+  assert.throws(
+    () => run("unknown", "b", { COMMA_NODE_MODULES_SCOPE: "bogus" }),
+    /Unknown COMMA_NODE_MODULES_SCOPE: bogus/,
+  );
+});
+
 test("a runner without the host-shared cache installs from the store and prefetches Electron", () => {
   const root = mkdtempSync(join(tmpdir(), "comma cold modules-"));
   try {
@@ -827,7 +1063,7 @@ test("a runner without the host-shared cache installs from the store and prefetc
       { mode: 0o755 },
     );
     writeFileSync(join(bin, "sudo"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    const install = (...args) => {
+    const install = (restored, ...args) => {
       writeFileSync(log, "");
       execFileSync("bash", [installer, ...args], {
         cwd: join(repo, "clients"),
@@ -835,6 +1071,7 @@ test("a runner without the host-shared cache installs from the store and prefetc
           ...process.env,
           PATH: `${bin}:${process.env.PATH}`,
           COMMA_NODE_MODULES_CACHE: "",
+          COMMA_NODE_MODULES_RESTORED: restored,
           COMMA_ELECTRON_PREFETCH: "1",
           electron_config_cache: join(root, "electron-cache"),
           CALLS: log,
@@ -843,13 +1080,23 @@ test("a runner without the host-shared cache installs from the store and prefetc
       return readFileSync(log, "utf8").trim().split("\n");
     };
     // Without dependency build scripts, the workspace's prepare runs once.
-    assert.deepEqual(install("--ignore-scripts"), [
+    const fromStore = [
       "pnpm install --frozen-lockfile --prefer-offline --ignore-scripts",
       "pnpm run --if-present prepare",
       "electron-prefetch",
+    ];
+    assert.deepEqual(install("", "--ignore-scripts"), fromStore);
+    // A restore without pnpm metadata still needs an install.
+    assert.deepEqual(install("true", "--ignore-scripts"), fromStore);
+    mkdirSync(join(repo, "node_modules"));
+    writeFileSync(join(repo, "node_modules/.modules.yaml"), "layoutVersion: 5");
+    assert.deepEqual(install("true", "--ignore-scripts"), [
+      "pnpm run --if-present prepare",
+      "electron-prefetch",
     ]);
-    // With them, pnpm install runs prepare itself.
-    assert.deepEqual(install(), [
+    assert.deepEqual(install("false", "--ignore-scripts"), fromStore);
+    // With dependency scripts, pnpm install runs prepare itself.
+    assert.deepEqual(install("true"), [
       "pnpm install --frozen-lockfile --prefer-offline",
       "electron-prefetch",
     ]);
@@ -922,4 +1169,57 @@ test("a guest takes the npm mirror its LAN names, or its synch gateway's host, w
     server.kill();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("the E2E snapshot key tracks native inputs and the installed toolchain", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "native key-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script = fileURLToPath(
+    new URL("../.github/scripts/e2e-native-key.sh", import.meta.url),
+  );
+  const bin = join(cwd, "node_modules/.bin");
+  mkdirSync(bin, { recursive: true });
+  for (const tool of ["sw_vers", "xcodebuild", "xcrun", "node-gyp"]) {
+    writeFileSync(join(bin, tool), '#!/bin/sh\necho "$0 $* v1"\n', {
+      mode: 0o755,
+    });
+  }
+  const key = (env = {}) =>
+    execFileSync("bash", [script], {
+      cwd,
+      stdio: "pipe",
+      encoding: "utf8",
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...env },
+    }).trim();
+  const stage = (path, value) => {
+    mkdirSync(join(cwd, path, ".."), { recursive: true });
+    writeFileSync(join(cwd, path), value);
+    execFileSync("git", ["add", "--", path], { cwd });
+  };
+  execFileSync("git", ["init", "-q"], { cwd });
+  stage("README.md", "first");
+  assert.throws(() => key(), /No tracked macOS native inputs/);
+  const inputs = [
+    "clients/apps/electron/native/macos/MenuBarHost/main.swift",
+    "clients/apps/electron/native/macos/FileApplications/binding.gyp",
+    "clients/apps/electron/native/macos/FontFamilies/src/font_families.mm",
+    "clients/packages/chat-contract/generated/CommaChatWire.generated.swift",
+  ];
+  for (const path of inputs) stage(path, "original");
+  const original = key();
+  assert.match(original, /^e2e-macos-native-v1-[a-f0-9]{16}$/);
+  assert.equal(key(), original);
+  stage("README.md", "second");
+  assert.equal(key(), original);
+  for (const path of inputs) {
+    stage(path, "changed");
+    assert.notEqual(key(), original, path);
+    stage(path, "original");
+  }
+  assert.notEqual(key({ COMMA_BUILD_FLAVOR: "staging-fixture" }), original);
+  writeFileSync(join(bin, "xcodebuild"), "#!/bin/sh\necho Xcode-2\n");
+  const upgraded = key();
+  assert.notEqual(upgraded, original);
+  writeFileSync(join(bin, "node-gyp"), "#!/bin/sh\necho v2\n");
+  assert.notEqual(key(), upgraded);
 });

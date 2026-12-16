@@ -1,0 +1,109 @@
+// Unit tests for `comma.cua.v1` subprotocol negotiation and audio/silence isolation in `voice_ws.pion`.
+
+import "comma_protocol"
+import "comma_tls"
+
+test "parse_upgrade_response accepts comma.cua.v1 and rejects wrong or case-mismatched subprotocols" {
+  let accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+  let cua_hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: keep-alive, Upgrade\r\n" +
+    "Sec-WebSocket-Accept: " + accept + "\r\n" +
+    "Sec-WebSocket-Protocol: comma.cua.v1"
+
+  debug_assert(
+    parse_upgrade_response(cua_hs, accept, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL).is_ok(),
+    "accepts comma.cua.v1 when requested",
+  )
+  debug_assert(
+    parse_upgrade_response(cua_hs, accept).is_err(),
+    "default voice subprotocol rejects comma.cua.v1",
+  )
+
+  let voice_hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Accept: " + accept + "\r\n" +
+    "Sec-WebSocket-Protocol: comma.voice.v1"
+  debug_assert(
+    parse_upgrade_response(voice_hs, accept, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL).is_err(),
+    "comma.cua.v1 rejects comma.voice.v1",
+  )
+
+  let upper_hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Accept: " + accept + "\r\n" +
+    "Sec-WebSocket-Protocol: COMMA.CUA.V1"
+  debug_assert(
+    parse_upgrade_response(upper_hs, accept, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL).is_err(),
+    "rejects case-mismatched COMMA.CUA.V1",
+  )
+
+  let missing_proto_hs = "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Accept: " + accept
+  debug_assert(
+    parse_upgrade_response(missing_proto_hs, accept, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL).is_err(),
+    "rejects missing Sec-WebSocket-Protocol",
+  )
+}
+
+test "publish_voice_ws_opened disables voice audio and 15s binary silence for comma.cua.v1" {
+  for text_only in [true, false] {
+    let slot = VoiceCallSlot::new(7, text_only~)
+    let intr = comma_tls::Interrupt::new()
+    let out_q = VoiceOutboundQueue::new(intr)
+    let events : Channel[NetEvent] = Channel::new(8)
+    let (opened, start_media) = publish_voice_ws_opened(
+      42, slot, out_q, events, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL,
+    )
+    debug_assert(opened && !start_media, "comma.cua.v1 publishes without media or binary silence")
+    match events.try_recv() {
+      Ok(Some(NetEvent::LiveControlOpened(id))) => debug_assert(id == 42, "LiveControlOpened emitted")
+      _ => panic("expected LiveControlOpened")
+    }
+    debug_assert(slot.keep_alive.load() == 0, "no 15s binary silence keep-alive for comma.cua.v1")
+    debug_assert(!slot.take_audio_started(), "no voice audio started for comma.cua.v1")
+    debug_assert(!out_q.has_pending(), "no binary PCM queued for comma.cua.v1")
+  }
+  // Default voice subprotocol still opts in to media/keep-alive, and slot reuse requires matching subprotocol.
+  let vslot = VoiceCallSlot::new(8, text_only=true)
+  let lc_slot = VoiceCallSlot::new(8, text_only=true, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL)
+  debug_assert(can_reuse_voice_slot(vslot, 8, comma_protocol::VOICE_SUBPROTOCOL), "same call_gen + voice subprotocol reuses slot")
+  debug_assert(!can_reuse_voice_slot(vslot, 8, comma_protocol::LIVE_CONTROL_SUBPROTOCOL), "voice slot refused for comma.cua.v1")
+  debug_assert(can_reuse_voice_slot(lc_slot, 8, comma_protocol::LIVE_CONTROL_SUBPROTOCOL), "same call_gen + cua subprotocol reuses slot")
+  debug_assert(!can_reuse_voice_slot(lc_slot, 8, comma_protocol::VOICE_SUBPROTOCOL), "cua slot refused for comma.voice.v1")
+  lc_slot.revoke()
+  debug_assert(!can_reuse_voice_slot(lc_slot, 8, comma_protocol::LIVE_CONTROL_SUBPROTOCOL), "revoked slot never reused")
+  let vq = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+  let vev : Channel[NetEvent] = Channel::new(8)
+  let (vopen, vmedia) = publish_voice_ws_opened(43, vslot, vq, vev)
+  debug_assert(vopen && vmedia, "comma.voice.v1 keeps media/keep-alive enabled")
+}
+
+test "live_control socket close does not stop voice audio and rejects binary frames" {
+  let audio_ch : Channel[VoiceAudioCmd] = Channel::new(4)
+  let mgr = VoiceSocketManager::new(override_ch=Some(audio_ch))
+  let lc_slot = VoiceCallSlot::new(9, text_only=true, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL)
+  mgr.active_slot = Some(lc_slot)
+  mgr.close_call(false)
+  debug_assert(!(audio_ch.try_recv() is Ok(Some(_))), "closing comma.cua.v1 never sends VoiceAudioCmd::Stop")
+
+  let intr = comma_tls::Interrupt::new()
+  let out_q = VoiceOutboundQueue::new(intr)
+  let events : Channel[NetEvent] = Channel::new(4)
+  let res = dispatch_ws_step(WsParseStep::Frame(WsFrame::Binary(Bytes::new(4))), 11, lc_slot, out_q, events)
+  debug_assert(res == Some((Some(1003), "binary_frame")), "comma.cua.v1 rejects binary frames with 1003")
+
+  let _ = dispatch_ws_step(WsParseStep::Frame(WsFrame::Text("{\"type\":\"pong\"}")), 11, lc_slot, out_q, events)
+  match events.try_recv() {
+    Ok(Some(NetEvent::LiveControlFrame(11, t))) => debug_assert(t.contains("pong"), "typed LiveControlFrame emitted")
+    _ => panic("expected LiveControlFrame")
+  }
+  match ws_ev_closed(11, 1000, "done", comma_protocol::LIVE_CONTROL_SUBPROTOCOL) {
+    NetEvent::LiveControlClosed(11, 1000, "done") => ()
+    _ => panic("expected LiveControlClosed")
+  }
+}

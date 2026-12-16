@@ -80,18 +80,20 @@ export const ChatPanelPreviewCard = ({
       ref={cardRef}
     >
       <div className="chat-panel-preview-card-header">
-        {icon ? (
-          <span aria-hidden="true" className="chat-panel-preview-card-icon">
-            {icon}
-          </span>
-        ) : null}
-        <div className="chat-panel-preview-card-details">
-          <p className="chat-panel-preview-card-title" title={title}>
-            {title}
-          </p>
-          {subtitle ? (
-            <p className="chat-panel-preview-card-subtitle">{subtitle}</p>
+        <div className="chat-panel-preview-card-main">
+          {icon ? (
+            <span aria-hidden="true" className="chat-panel-preview-card-icon">
+              {icon}
+            </span>
           ) : null}
+          <div className="chat-panel-preview-card-details">
+            <p className="chat-panel-preview-card-title" title={title}>
+              {title}
+            </p>
+            {subtitle ? (
+              <p className="chat-panel-preview-card-subtitle">{subtitle}</p>
+            ) : null}
+          </div>
         </div>
         <div className="chat-panel-preview-card-actions">
           {openIn ? (
@@ -107,10 +109,10 @@ export const ChatPanelPreviewCard = ({
             // The frame of a file row's Open in: a card's one control reads the same in both.
             <Button
               aria-label={openName}
-              className={cx(secondaryActionTreatment, "px-lg")}
+              className={cx(secondaryActionTreatment, "min-w-0 max-w-full px-lg")}
               onPress={onOpen}
             >
-              {openLabel}
+              <span className="truncate">{openLabel}</span>
             </Button>
           )}
         </div>

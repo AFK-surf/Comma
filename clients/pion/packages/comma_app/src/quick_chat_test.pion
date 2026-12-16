@@ -637,3 +637,37 @@ test "quick chat R14 P1: non_mod_key_down_seq + non_mod_keys_held suppresses emp
   })
   debug_assert(release_a_then_shift == 1, "R14 P1 (5/5): release A then tap Shift MUST start mic once, got \{release_a_then_shift}")
 }
+
+test "B23 Quick Chat: cancel animates every display frame and stops on close" {
+  let m = qc_test_model()
+  let drawn : Array[NameDropValues] = []
+  let exits = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_effect_node(root, m, on_frame=fn(v, _, _) { drawn.push(v) }, on_exit_done=fn() {
+      exits.v = exits.v + 1
+      m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+    })
+    quick_chat_panel_node(root, m, auto_focus=false)
+  }, w=1280.0, h=720.0, theme=comma_ui::ui_theme, platform=0)
+  t.check_looks(false)
+  t.draw()
+  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, "Motion check")))
+  t.run_shown(900.0)
+  t.key(ui::key_escape)
+  let mut alpha = 1.0
+  for i in 0..<10 {
+    let n = drawn.length()
+    t.frame(ms=1000.0 / 120.0)
+    let a = match qcw_drawn(t, "Motion check") { Some(d) => d.alpha, None => -1.0 }
+    debug_assert(drawn.length() > n && drawn[drawn.length() - 1].backdrop < drawn[n - 1].backdrop, "missing cancel frame \{i}")
+    debug_assert(a > 0.0 && a < alpha, "words at frame \{i}: \{alpha} -> \{a}")
+    alpha = a
+  }
+  t.run_shown(900.0)
+  let stopped = drawn.length()
+  t.frame(ms=16.0)
+  debug_assert(exits.v == 1 && drawn.length() == stopped, "cancel ends once and stops drawing")
+  t.dispose()
+}

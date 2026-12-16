@@ -31,6 +31,13 @@ defmodule CommaWeb.Auth do
       CommaWeb.OauthIdpConsent.authorize_path?(conn.request_path) ->
         conn
 
+      # The hosted login page resolves its own cookie session the same way:
+      # its form posts enforce same-origin + the stashed request's CSRF token,
+      # and its provider callbacks carry a one-time grant bound to a cookie
+      # (CommaWeb.OauthIdpLogin). Apple's callback is a cross-site POST.
+      CommaWeb.OauthIdpLogin.path?(conn.request_path) ->
+        conn
+
       integration_public_path?(conn.request_path) ->
         conn
 

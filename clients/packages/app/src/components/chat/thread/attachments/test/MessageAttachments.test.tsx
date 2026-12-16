@@ -2,10 +2,11 @@ import { render, screen, within } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { describe, expect, it, vi } from "vitest";
-import type { ChatAttachment } from "@comma/core/chat";
+import { MAX_ATTACHMENT_BYTES, type ChatAttachment } from "@comma/core/chat";
 import type { CallFn } from "@comma/core-client";
 import type { CommaNativeBridge } from "@comma/native-bridge";
 import { LocalFilePreviews } from "../../../channel/LocalFilePreviews";
+import { groupFileSource } from "../../../../../runtime-files/fileSources";
 import { ThreadFileSourceContext } from "../../threadContexts";
 import { readAttachmentImage } from "../images/readAttachmentImage";
 import { MessageAttachments } from "../MessageAttachments";
@@ -286,5 +287,212 @@ describe("MessageAttachments", () => {
         task: "cnv1_collab",
       },
     ]);
+  });
+
+  it("renders agent file-block PNG attachments inline via attachment source instead of file cards", async () => {
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:agent-file-png-preview");
+    const revokeObjectURL = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+    const core = createScriptedCore({
+      calls: (name) => (name === "chat.readGroupImage" ? png : null),
+    });
+    const bridge = {
+      localFiles: {
+        preview: vi.fn(async () => ({ status: "unavailable" as const })),
+      },
+    } as unknown as CommaNativeBridge;
+    const previews = new LocalFilePreviews(core.client, bridge, {
+      conversationId: "cnv1_collab",
+      groupId: "grp_host",
+      session: {
+        audience: "app",
+        authorityInstanceId: "auth_1",
+        generation: 1,
+        sessionId: "sess_1",
+      },
+    });
+    previews.ensure();
+    let unmount: (() => void) | undefined;
+    try {
+      ({ unmount } = render(
+        core.wrap(
+          <ThreadFileSourceContext.Provider
+            value={{ conversationId: "cnv1_collab", groupId: "grp_host" }}
+          >
+            <MessageAttachments
+              attachments={[
+                {
+                  agentId: "agt_worker",
+                  attachmentIndex: 1,
+                  blobRef: {
+                    hash: "a".repeat(64),
+                    kind: "blob",
+                    size: png.byteLength,
+                    uuid: "1".repeat(32),
+                  },
+                  blockType: "file",
+                  fileName: "shot1_base.png",
+                },
+                {
+                  attachmentIndex: 2,
+                  blockType: "file",
+                  fileName: "shot2_field.png",
+                },
+                {
+                  agentId: "agt_worker",
+                  attachmentIndex: 3,
+                  blobRef: {
+                    hash: "b".repeat(64),
+                    kind: "blob",
+                    size: MAX_ATTACHMENT_BYTES + 1,
+                    uuid: "2".repeat(32),
+                  },
+                  blockType: "file",
+                  fileName: "oversized.png",
+                },
+                {
+                  attachmentIndex: 4,
+                  blockType: "file",
+                  fileName: "mislabeled.png",
+                  mimeType: "application/pdf",
+                },
+              ]}
+              messageId="msg_agent_file_pngs"
+              onPreviewLocalFile={(ref) => previews.acquire(ref)}
+              section="all"
+            />
+          </ThreadFileSourceContext.Provider>
+        )
+      ));
+
+      const first = await screen.findByRole("img", { name: "shot1_base.png" });
+      const second = await screen.findByRole("img", { name: "shot2_field.png" });
+      expect(first).toHaveAttribute("src", "blob:agent-file-png-preview");
+      expect(second).toHaveAttribute("src", "blob:agent-file-png-preview");
+      expect(
+        screen.queryByTestId("chat-attachment-file-msg_agent_file_pngs-0")
+      ).toBeNull();
+      expect(
+        screen.queryByTestId("chat-attachment-file-msg_agent_file_pngs-1")
+      ).toBeNull();
+      expect(
+        screen.getByTestId("chat-attachment-file-msg_agent_file_pngs-2")
+      ).toHaveTextContent("oversized.png");
+      expect(
+        screen.getByTestId("chat-attachment-file-msg_agent_file_pngs-3")
+      ).toHaveTextContent("mislabeled.png");
+      expect(core.sentTo("chat.readGroupImage")).toEqual([
+        expect.objectContaining({
+          conversationId: "cnv1_collab",
+          fileName: "shot1_base.png",
+          groupId: "grp_host",
+          index: 1,
+          messageId: "msg_agent_file_pngs",
+          source: "attachment",
+        }),
+        expect.objectContaining({
+          conversationId: "cnv1_collab",
+          fileName: "shot2_field.png",
+          groupId: "grp_host",
+          index: 2,
+          messageId: "msg_agent_file_pngs",
+          source: "attachment",
+        }),
+      ]);
+    } finally {
+      unmount?.();
+      previews.dispose();
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+    }
+  });
+
+  it("does not fall through to workspacePath when an image block fails eligibility", () => {
+    const onPreviewLocalFile = vi.fn(async () => ({
+      release: () => {},
+      url: "blob:should-not-load",
+    }));
+    const attachments: ChatAttachment[] = [
+      {
+        attachmentIndex: 0,
+        blockType: "image",
+        fileName: "mislabeled.png",
+        mimeType: "application/pdf",
+        workspacePath: "/uploads/abcdefghijklmnopqrstuv-mislabeled.png",
+      },
+      {
+        blockType: "image",
+        fileName: "oversized.png",
+        mimeType: "image/png",
+        size: 10_000_001,
+        workspacePath: "/uploads/abcdefghijklmnopqrstuv-oversized.png",
+      },
+    ];
+
+    render(
+      <MessageAttachments
+        attachments={attachments}
+        messageId="msg_ineligible_image_blocks"
+        onPreviewLocalFile={onPreviewLocalFile}
+        section="all"
+      />
+    );
+
+    expect(
+      screen.getByTestId("chat-attachment-file-msg_ineligible_image_blocks-0")
+    ).toHaveTextContent("mislabeled.png");
+    expect(
+      screen.getByTestId("chat-attachment-file-msg_ineligible_image_blocks-1")
+    ).toHaveTextContent("oversized.png");
+    expect(onPreviewLocalFile).not.toHaveBeenCalled();
+  });
+
+  it("aligns task file ownership in groupFileSource and readAttachmentImage", async () => {
+    expect(
+      groupFileSource("grp_host", "cur-task", "/task/other-task/uploads/abc-shot.png")
+    ).toEqual({
+      group: "grp_host",
+      path: "/task/other-task/uploads/abc-shot.png",
+      source: "group-file",
+      task: "other-task",
+    });
+    expect(
+      groupFileSource("grp_host", "cur-task", "/task/design/uploads/final.png")
+    ).toEqual({
+      group: "grp_host",
+      path: "/task/design/uploads/final.png",
+      source: "group-file",
+      task: "cur-task",
+    });
+
+    const call = vi.fn(async () => ({
+      bytes: new Uint8Array([1, 2, 3]),
+      type: "image/png",
+    }));
+    await readAttachmentImage({
+      attachment: {
+        blockType: "image",
+        fileName: "shot.png",
+        workspacePath: "/task/other-task/uploads/abc-shot.png",
+      },
+      call: call as never,
+      messageId: "msg_1",
+      previewUrl: "blob:preview",
+      sourceContext: { conversationId: "cur-task", groupId: "grp_host" },
+    });
+    expect(call).toHaveBeenCalledWith(
+      "files.read",
+      {
+        group: "grp_host",
+        path: "/task/other-task/uploads/abc-shot.png",
+        source: "group-file",
+        task: "other-task",
+      },
+      undefined
+    );
   });
 });

@@ -259,6 +259,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminReadTest do
       assert owner["permissions"]["capabilities"] == %{
                "can_update_org" => true,
                "can_manage_members" => true,
+               "can_invite" => true,
+               "can_manage_seats" => false,
+               "can_topup" => true,
                "can_manage_models" => true,
                "can_leave_org" => false,
                "is_sole_owner" => true
@@ -290,6 +293,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminReadTest do
       assert member["permissions"]["capabilities"] == %{
                "can_update_org" => false,
                "can_manage_members" => false,
+               "can_invite" => false,
+               "can_manage_seats" => false,
+               "can_topup" => false,
                "can_manage_models" => false,
                "can_leave_org" => true,
                "is_sole_owner" => false
@@ -372,12 +378,15 @@ defmodule BridgeForTeams.TeamWorkspaceAdminReadTest do
                "directory_member_count" => 3,
                "occupied_seats" => 3,
                "remaining_seats" => nil,
+               "pending_target" => nil,
+               "pending_operation_key" => nil,
+               "seat_limit" => nil,
                "over_purchased_seats" => false,
                "active_bindings_count" => 3,
                "pending_bindings_count" => 0
              }
 
-      assert unmanaged["usage"]["upgrade_placeholder"] == false
+      assert unmanaged["permissions"]["capabilities"]["can_manage_seats"] == false
 
       make_managed!(ctx.org, 2)
       managed = overview!("cu_owner", "ws_owner")
@@ -399,7 +408,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminReadTest do
 
       solo = overview!("cu_solo", "ws_solo")
       assert solo["general"]["billing_tier"] == "self_serve"
-      assert solo["usage"]["upgrade_placeholder"] == true
+      assert solo["permissions"]["capabilities"]["can_invite"] == true
+      assert solo["permissions"]["capabilities"]["can_topup"] == true
+      assert solo["permissions"]["capabilities"]["can_manage_seats"] == false
 
       assert %{
                "purchased_seats" => 0,

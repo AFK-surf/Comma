@@ -206,6 +206,21 @@ defmodule SalixAgent.ToolPolicyTest do
     refute prompt =~ "station.list lists the workspace's Stations"
   end
 
+  test "router_sandbox static system prompt stays within size budget" do
+    desc =
+      SalixAgent.SystemPromptDump.describe(
+        role: "router",
+        cloud_vm_retired: true,
+        with_screens: true,
+        builtin_skills: true,
+        agent_prompt: nil
+      )
+
+    # Guardrail against static prompt prose bloat (ToolDisclosure + BuiltinSkills are ~31.7 KB).
+    assert desc["sections"]["prose_chars"] <= 34_000
+    assert desc["bytes"] <= 66_560
+  end
+
   defp callable_names(role) do
     ctx = SalixAgent.TestSupport.with_plugin_projection(%{agent_id: "policy-agent"})
     disclosure = ToolDisclosure.materialize(role, :internal, ctx)

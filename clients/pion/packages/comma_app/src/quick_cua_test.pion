@@ -74,3 +74,13 @@ test "quick cua (R2 P2): the band of light crosses the title glyph by glyph, lef
   ui::set_reduced_motion(None)
   t.dispose()
 }
+
+test "B9 volume copy follows the current locale" {
+  let before = locale()
+  set_locale(.ZhCn)
+  debug_assert(quick_volume_words(.Mute(true), false) == "正在静音…" && quick_volume_words(.Mute(false), true) == "已取消静音", "mute")
+  debug_assert(quick_volume_words(.Set(30), true) == "音量已调至 30%", "set")
+  set_locale(.En)
+  debug_assert(quick_volume_words(.Step(false), false) == "Adjusting volume…" && quick_volume_words(.Set(30), true) == "Volume 30%", "volume")
+  set_locale(before)
+}

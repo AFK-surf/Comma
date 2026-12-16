@@ -482,8 +482,14 @@ describe("ChatCoordinator", () => {
         async () => new Blob([Uint8Array.of(1)], { type: "image/svg+xml" })
       ),
     } as Partial<PromiseChatApi> as PromiseChatApi;
+    const octetStreamApi = {
+      fetchGroupFile: vi.fn(
+        async () => new Blob([Uint8Array.of(1)], { type: "application/octet-stream" })
+      ),
+    } as Partial<PromiseChatApi> as PromiseChatApi;
     const oversized = new ChatCoordinator({ createApi: () => oversizedApi });
     const mismatched = new ChatCoordinator({ createApi: () => mismatchedApi });
+    const octetStream = new ChatCoordinator({ createApi: () => octetStreamApi });
 
     await expect(
       oversized.readGroupImage({
@@ -499,8 +505,16 @@ describe("ChatCoordinator", () => {
         source: "group-file",
       })
     ).rejects.toThrow("Workspace image response is unavailable.");
+    await expect(
+      octetStream.readGroupImage({
+        groupId: "grp_1",
+        path: `/uploads/${"d".repeat(22)}-untyped.png`,
+        source: "group-file",
+      })
+    ).rejects.toThrow("Workspace image response is unavailable.");
     oversized.close();
     mismatched.close();
+    octetStream.close();
   });
 
   it("reuses unchanged session projections when another session changes", () => {

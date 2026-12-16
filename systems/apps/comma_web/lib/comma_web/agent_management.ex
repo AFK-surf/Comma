@@ -7,38 +7,104 @@ defmodule CommaWeb.AgentManagement do
   keep their choice. A Task's Worker Session can take its own catalog model, or
   a runtime model when the Task runs on a station. A Team Workspace takes and
   runs only the models its organization allows (`Comma.TeamModelPolicy`).
+
+  On top of that, platform credentials serve only the models the billing
+  account's hosted model allowance allows (`SalixAgent.HostedModelPolicy`,
+  docs/billing-models.md#hosted-model-allowance): a followed platform model,
+  a kept choice or a Session's choice outside it runs the allowance's
+  default model. The Tenant's own Profiles (BYOK, BYOA, BYOS) are not
+  limited. A Team Workspace's catalog choices run on platform keys, so the
+  allowance limits them too.
   """
   @behaviour SalixAgent.AgentManagement.Ports
 
   alias Comma.TeamModelPolicy
+  alias SalixAgent.HostedModelPolicy
 
   defdelegate project_id(scope), to: Salix.Bindings.AgentManagement
 
   # A BridgeForTeams org has a default Task model above its Groups, and so
   # has the org of a Team Workspace (`Comma.TeamModelPolicy`). A standard
   # Workspace's Group has its own (Settings > Models) or none.
+  # A default that the hosted model allowance does not allow gives way to
+  # its default model; nil (the platform model) is governed when it runs.
   def default_task_model(scope) do
-    case team_policy(scope) do
-      {:ok, policy} -> {:ok, TeamModelPolicy.default_for(policy, "worker")}
-      :not_team -> Salix.Bindings.AgentManagement.default_task_model(scope)
+    default =
+      case team_policy(scope) do
+        {:ok, policy} ->
+          {:ok, TeamModelPolicy.default_for(policy, "worker"), true}
+
+        :not_team ->
+          with {:ok, default} <- Salix.Bindings.AgentManagement.default_task_model(scope),
+               do: {:ok, default, false}
+
+        {:error, _reason} = error ->
+          error
+      end
+
+    with {:ok, choice, team?} when not is_nil(choice) <- default do
+      HostedModelPolicy.govern_with(fn -> hosted_policy(scope) end, choice,
+        role: "worker",
+        platform_catalog: team?
+      )
+    else
+      {:ok, nil, _team?} -> {:ok, nil}
       {:error, _reason} = error -> error
     end
   end
 
   # A Team Workspace runs only the models its org allows
   # (`Comma.TeamModelPolicy.govern/3`), whatever an Agent or a Session chose
-  # before the org changed its policy. Other Groups run their choice.
+  # before the org changed its policy. Other Groups run their choice. Then
+  # every Group runs platform credentials only on the models its billing
+  # account's hosted model allowance allows (`SalixAgent.HostedModelPolicy`).
+  # An allowance that cannot be read stops an execution and leaves a
+  # displayed choice as it is.
   def govern_model(scope, choice, context) do
-    case team_policy(scope) do
-      {:ok, policy} ->
-        with {:ok, governed} <- TeamModelPolicy.govern(policy, choice, context),
-             do: {:ok, execution_choice(governed, context)}
+    governed =
+      case team_policy(scope) do
+        {:ok, policy} ->
+          with {:ok, governed} <- TeamModelPolicy.govern(policy, choice, context),
+               do: {:ok, execution_choice(governed, context), true}
 
-      :not_team ->
-        {:ok, choice}
+        :not_team ->
+          if workspace_for(scope) == :other_product,
+            do: :other_product,
+            else: {:ok, choice, false}
+
+        {:error, _reason} = error ->
+          error
+      end
+
+    case governed do
+      {:ok, governed, team?} ->
+        case HostedModelPolicy.govern_with(fn -> hosted_policy(scope) end, governed,
+               role: context[:role],
+               platform_catalog: team?
+             ) do
+          {:error, _reason} = error ->
+            if context[:purpose] == :selection, do: {:ok, governed}, else: error
+
+          result ->
+            result
+        end
+
+      # A CFT swarm: its organization's override or class
+      # (`Salix.Bindings.AgentManagement.govern_model/3`).
+      :other_product ->
+        Salix.Bindings.AgentManagement.govern_model(scope, choice, context)
 
       {:error, _reason} = error ->
         error
+    end
+  end
+
+  # The hosted model allowance of the Group's billing account.
+  defp hosted_policy(scope) do
+    case group_for(scope) do
+      {:ok, group} -> HostedModelPolicy.for_group(group)
+      {:error, :not_found} -> {:ok, HostedModelPolicy.unrestricted()}
+      {:error, _reason} -> {:error, :hosted_model_policy_unavailable}
     end
   end
 
@@ -85,6 +151,7 @@ defmodule CommaWeb.AgentManagement do
         # (`execution_choice/2`); a standard Workspace's on its own Profiles.
         with true <- choice["kind"] in kinds || {:error, :invalid_model_configuration},
              {:ok, choice} <- task_choice(workspace, choice),
+             :ok <- hosted_choice(scope, choice, TeamModelPolicy.team?(workspace)),
              do:
                SalixAgent.ModelChoice.choose(choice, scope.tenant_id,
                  served: not TeamModelPolicy.team?(workspace),
@@ -115,14 +182,39 @@ defmodule CommaWeb.AgentManagement do
     with :ok <- TeamModelPolicy.check(workspace, choice), do: {:ok, choice}
   end
 
+  # A Session's new choice that platform credentials would serve must be in
+  # the hosted model allowance (`model_not_in_plan`).
+  defp hosted_choice(scope, choice, team?) do
+    if HostedModelPolicy.platform_model(choice, platform_catalog: team?) == :not_platform do
+      :ok
+    else
+      with {:ok, policy} <- hosted_policy(scope) do
+        if HostedModelPolicy.allows_choice?(policy, choice, platform_catalog: team?),
+          do: :ok,
+          else: {:error, :model_not_in_plan}
+      end
+    end
+  end
+
   # A standard Workspace has no model governance: its Router may choose every
   # model. A Team Workspace's Router may choose only those its org allows.
+  # Either way the Router lists a platform-served model only when the hosted
+  # model allowance allows it, so a QCC `gpt-6.1-terra` override falls back
+  # (`SalixAgent.VoiceCuaModel`).
   def model_filter(scope) do
     case workspace_for(scope) do
       {:ok, workspace} ->
-        if TeamModelPolicy.team?(workspace),
-          do: {:ok, TeamModelPolicy.model_filter(workspace["org_model_policy"])},
-          else: SalixAgent.AgentManagement.Ports.no_model_filter()
+        team? = TeamModelPolicy.team?(workspace)
+
+        filter =
+          if team?,
+            do: TeamModelPolicy.model_filter(workspace["org_model_policy"]),
+            else: &Function.identity/1
+
+        {:ok,
+         HostedModelPolicy.model_filter_result(hosted_policy(scope), filter,
+           platform_catalog: team?
+         )}
 
       :other_product ->
         Salix.Bindings.AgentManagement.model_filter(scope)

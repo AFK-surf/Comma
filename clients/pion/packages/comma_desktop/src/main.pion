@@ -542,7 +542,9 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let cua_wake = WakeClock::new()
   let (cua_apps_worker, cua_apps_ctx) : (ui::Worker[CuaAppCmd, CuaAppEv], ui::WorkerCtx[CuaAppCmd, CuaAppEv]) = ui::Worker::pair()
   let cua_apps_stop = AtomicInt::new(0)
-  let cua = install_quick_cua(bridge, book, quick, cua_wake, cua_apps_worker)
+  let lc_enabled = mac && comma_net::live_control_enabled(w)
+  let lc_model = if lc_enabled { comma_bridge::normalize_live_control_model(env_get(w, "COMMA_LIVE_CONTROL_MODEL").unwrap_or("")) } else { None }
+  let cua = install_quick_cua(bridge, book, quick, cua_wake, cua_apps_worker, live_control=lc_enabled, live_control_model=lc_model)
   cua.attach_dictation(qc_dict)
   shell.cua = Some(cua)
   let _ = ui::on_before_frame(fn() { cua.follow(signals::untracked(fn() { bridge.model.pref_on("quickChatEnabled", true) })) })
@@ -670,6 +672,7 @@ fn window(w : World, opts : Opts, info : BuildInfo, role : StartRole) -> Int {
   let point_hover_gen = AtomicInt::new(0)
   let pa_env = if mac { env_get(w, "COMMA_POINT_ASK").unwrap_or("").trim() } else { "" }
   let point_ask = install_point_ask(bridge, app.core, fn(cmd : comma_core::CoreCmd) { app.dispatch(cmd) }, point_worker, point_hover_gen, if mac { if pa_env != "" { pa_env } else { comma_app_state::point_to_ask_default } } else { "off" })
+  cua.pair_with(point_ask)
   point_ask.attach_station_host(station_host)
   let (pta_worker,pta_ctx) : (ui::Worker[PointLease,Unit],ui::WorkerCtx[PointLease,Unit]) = ui::Worker::pair()
   if mac {

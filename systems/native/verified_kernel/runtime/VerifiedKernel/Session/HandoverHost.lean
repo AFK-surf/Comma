@@ -4,6 +4,7 @@ import VerifiedKernel.Session.Query.Compaction
 import VerifiedKernel.Session.Query.State
 import VerifiedKernel.Session.Query.Reply
 import VerifiedKernel.Session.HandoverPolicy
+import VerifiedKernel.Session.TranscriptCore
 import VerifiedKernel.Provider.Error
 import VerifiedKernel.Inspect
 import Std.Data.HashSet.Basic
@@ -22,7 +23,8 @@ source message id, or a `handover` event first.
 
 Facts (string keys, every one optional): `now_ms`, `cache_ttl_ms`, `cache_touch_ms` with
 `cache_touch_generation`, `reread_cost_micros`, `cold_threshold_micros`, `cold_override`,
-`cold_enabled`, `context_tokens`, `context_cap`, `profile_id`, `model`, `protocol`, and
+`cold_enabled`, `evictable_tokens`, `marginal_min_tokens`, `keep_cost_micros`,
+`handover_cost_micros`, `context_tokens`, `context_cap`, `profile_id`, `model`, `protocol`, and
 `source_message_id`. -/
 
 namespace VerifiedKernel.Session.HandoverHost
@@ -162,7 +164,11 @@ def cacheFacts (generation : Nat) (facts : Term) (manual : Option Manual) : Cach
     profile := textOf (pick facts "profile_id"),
     model := textOf (pick facts "model"),
     protocol := textOf (pick facts "protocol"),
-    manual := manual }
+    manual := manual,
+    evictableTokens := natOf (pick facts "evictable_tokens"),
+    marginalMinTokens := natOf (pick facts "marginal_min_tokens"),
+    keepCostMicros := natOf (pick facts "keep_cost_micros"),
+    handoverCostMicros := natOf (pick facts "handover_cost_micros") }
 
 /-- The reason a generation starts now, if any. -/
 def reasonFor (state facts : Term) (manual : Option Manual) : KernelM (Option Reason) := do
@@ -180,16 +186,19 @@ def required (state facts : Term) : KernelM Bool := do
 continuation round still answers. A human request that a model call already saw is not kept
 verbatim: inside a long activation it may lie before the cut, and the preamble names it
 (`pendingSources`) for the agent to read back. -/
-def handoverStartId (state : Term) (messages : List Term) : KernelM Term := do
-  let candidates := [← CompactionQuery.freshUserInputStartId state messages,
-    ← StateQuery.pendingAssistantId state, ← CompactionQuery.toolContinuationStartId state messages]
+def handoverStartId (state : Term) (messages : List Term) (includeNoWake : Bool := true) : KernelM Term := do
+  let freshStart ←
+    if includeNoWake then CompactionQuery.freshUserInputStartId state messages
+    else CompactionQuery.freshWakeableInputStartId state messages
+  let candidates := [freshStart, ← StateQuery.pendingAssistantId state,
+    ← CompactionQuery.toolContinuationStartId state messages]
   match candidates.filter (· != nil) with
   | [] => return nil
   | first :: rest => rest.foldlM minimum first
 
 /-- The messages before the earliest boundary that must reach a model round verbatim. -/
-def dropUnfinished (state : Term) (messages : List Term) : KernelM (List Term) := do
-  let start ← handoverStartId state messages
+def dropUnfinished (state : Term) (messages : List Term) (includeNoWake : Bool := true) : KernelM (List Term) := do
+  let start ← handoverStartId state messages includeNoWake
   if start == nil then return messages
   let mut kept : Array Term := #[]
   for message in messages do
@@ -205,15 +214,26 @@ def fencedLive (state : Term) : KernelM (List Term) := do
   sanitize (← asList (← CompactionQuery.liveMessages state))
 
 /-- The live window without the unfinished activation suffix, sanitized. -/
-def compactableLive (state : Term) : KernelM (List Term) := do
-  sanitize (← dropUnfinished state (← asList (← CompactionQuery.liveMessages state)))
+def compactableLive (state : Term) (includeNoWake : Bool := true) : KernelM (List Term) := do
+  sanitize (← dropUnfinished state (← asList (← CompactionQuery.liveMessages state)) includeNoWake)
 
-/-- Where the new generation starts: the greatest message id of the compactable window that
-ends a tool-closed group of the whole live window. No tool call before it has its result after
-it. `none` when the window has no such boundary. -/
-def boundary (state : Term) : KernelM (Option Term) := do
-  let full ← fencedLive state
-  let live ← compactableLive state
+/-- Whether `found` belongs to the Session's current generation and compaction watermark,
+matching `StateQuery.observedPromptTokens` (including legacy gen-0 records without `request_*`). -/
+private def matchesObservedGeneration (state found : Term) : KernelM Bool := do
+  let sequence ← StateQuery.pick found "request_summary_sequence"
+  let watermark ← StateQuery.pick found "request_compacted_through"
+  let currentSequence := (← field state "summary_sequence").default (i 0)
+  let currentWatermark := (← field state "compacted_through").default (i 0)
+  return (sequence.isInteger && watermark.isInteger &&
+      sequence.numericEq currentSequence && watermark.numericEq currentWatermark) ||
+    (sequence == nil && watermark == nil &&
+      currentSequence.numericEq (i 0) && currentWatermark.numericEq (i 0))
+
+/-- Where the new generation starts, given an already-projected `full := fencedLive state`:
+the greatest message id of the compactable window that ends a tool-closed group of `full`.
+No tool call before it has its result after it. `none` when the window has no such boundary. -/
+def boundaryFromFull (state : Term) (full : List Term) (includeNoWake : Bool := true) : KernelM (Option Term) := do
+  let live ← compactableLive state includeNoWake
   let groups ← CompactionQuery.toolClosedGroups full
   let ends : Std.HashSet Int := groups.foldl (fun acc grp =>
     match grp.getLast? with
@@ -224,6 +244,12 @@ def boundary (state : Term) : KernelM (Option Term) := do
     let id := CompactionQuery.compactionMessageId message
     if id.isInteger && ends.contains (integerValue id) then found := some id
   return found
+
+/-- Where the new generation starts: the greatest message id of the compactable window that
+ends a tool-closed group of the whole live window. No tool call before it has its result after
+it. `none` when the window has no such boundary. -/
+def boundary (state : Term) (includeNoWake : Bool := true) : KernelM (Option Term) := do
+  boundaryFromFull state (← fencedLive state) includeNoWake
 
 /-! ## The handover event -/
 
@@ -246,12 +272,17 @@ def recentConversations (messages : List Term) : List Term := Id.run do
 in progress when the first message after the boundary continues an activation (it is not new user
 input or its paired pre-delivery context). Its messages are the newest run of user messages at or
 before the boundary. -/
-def pendingSources (messages : List Term) (start through : Int) : List Term := Id.run do
+def pendingSources (messages : List Term) (start ackFloor through : Int) : List Term := Id.run do
   let next := messages.find? fun message =>
     let id := integerValue (CompactionQuery.compactionMessageId message)
     let role := CompactionQuery.both message "role"
     id > through && role != b "summary" &&
       !(role == b "user" && CompactionQuery.both message "no_wake" == a "true")
+  let floor :=
+    match next with
+    | none => start
+    | some message =>
+      if CompactionQuery.both message "role" == b "runtime" then ackFloor else start
   match next with
   | none => return []
   | some message => if isUser message then return []
@@ -259,7 +290,7 @@ def pendingSources (messages : List Term) (start through : Int) : List Term := I
   for message in messages.reverse do
     let id := integerValue (CompactionQuery.compactionMessageId message)
     if id > through then continue
-    if id ≤ start then break
+    if id ≤ floor then break
     if isUser message then
       let seq := CompactionQuery.both message "seq"
       out := (if seq.isInteger then seq else CompactionQuery.compactionMessageId message) :: out
@@ -283,6 +314,7 @@ def handoverEvent (state : Term) (reason : Reason) (clear : Bool) (through : Ter
   let covered ← StateQuery.coveredSeq state through
   let previous := state.get (a "handover")
   let before := integerValue ((← field state "compacted_through").default (i 0))
+  let ackFloor := max before (integerValue ((← field state "last_ack_message_id").default (i 0)))
   let cut := integerValue through
   let messages := wrap ((← field state "messages").default (list []))
   let earlier := if previous.isMap then integerValue (pick previous "user_message_count") else 0
@@ -297,7 +329,7 @@ def handoverEvent (state : Term) (reason : Reason) (clear : Bool) (through : Ter
     (b "mode", b (if clear then "clear" else "afresh")),
     (b "handover_through", through), (b "previous_seq_through", covered),
     (b "user_message_count", i count), (b "long_chat", Term.bool (count > Int.ofNat HandoverQuery.longChat)),
-    (b "pending_source_message_ids", list (pendingSources messages before cut)),
+    (b "pending_source_message_ids", list (pendingSources messages before ackFloor cut)),
     (b "recent_conversations", list (recentConversations messages)),
     (b "active_async_tools", list tools), (b "wait", waitFacts)]
   return .map [(b "type", b "handover"), (b "session_id", sid), (b "summary_sequence", generation),
@@ -323,12 +355,27 @@ def prepare (state args : Term) : KernelM Term := do
   let done (status : String) (reason : Term) : KernelM Term := do
     let outcome := result status reason
     return .tuple [a "done", outcome, list (← resultEvents sid outcome source)]
-  let live ← compactableLive state
-  let admitted ← CompactionQuery.admission state (.tuple [Term.bool manual.isSome, ← lastId state live])
+  let defaultIncludeNoWake := manual != some .clear
+  let live ← compactableLive state defaultIncludeNoWake
+  let mut admitted ← CompactionQuery.admission state (.tuple [Term.bool manual.isSome, ← lastId state live])
+  let mut includeNoWake := defaultIncludeNoWake
+  if admitted == a "no_new_live_messages" && includeNoWake then
+    if (← reasonFor state facts manual) == some .overflow then
+      let overflowLive ← compactableLive state false
+      admitted ← CompactionQuery.admission state (.tuple [Term.bool manual.isSome, ← lastId state overflowLive])
+      if admitted == a "ok" then includeNoWake := false
   if admitted != a "ok" then return ← done "noop" admitted
   let some reason ← reasonFor state facts manual | return ← done "noop" (a "below_threshold")
-  let some through ← boundary state | return ← done "noop" (a "no_tool_closed_boundary")
-  if ← atMost through ((← field state "compacted_through").default (i 0)) then
+  let watermark := (← field state "compacted_through").default (i 0)
+  let mut throughOpt ← boundary state includeNoWake
+  if reason == .overflow && includeNoWake then
+    let needsFallback ← match throughOpt with
+      | none => pure true
+      | some t => atMost t watermark
+    if needsFallback then
+      throughOpt ← boundary state false
+  let some through := throughOpt | return ← done "noop" (a "no_tool_closed_boundary")
+  if ← atMost through watermark then
     return ← done "noop" (a "no_new_live_messages")
   let event ← handoverEvent state reason (manual == some .clear) through
   let outcome := result "handed_over" (b reason.name)
@@ -418,10 +465,88 @@ def lastCallQuery (state : Term) : KernelM Term := do
   | some c => return .map [(b "generation", i c.generation), (b "at_ms", i c.atMs), (b "tokens", i c.tokens)]
   | none => return nil
 
+/-- Single-pass lookup of the newest fenced assistant call with authoritative Lean
+`HandoverPolicy.expired` evaluation: returns `%{"tokens", "expired", "generation"}`. -/
+def observedCallQuery (state facts : Term) : KernelM Term := do
+  let generation := (natOf (← field state "summary_sequence")).getD 0
+  let found ← StateQuery.findFirst (fun message => do
+    if (← StateQuery.pick message "role") != b "assistant" then return false
+    let tokens ← StateQuery.pick message "input_tokens"
+    return tokens.isInteger && integerValue tokens > 0)
+    (wrap (← field state "messages")).reverse
+  if found == nil then
+    return .map [(b "tokens", i 0), (b "expired", Term.bool false), (b "generation", i generation)]
+  if !(← matchesObservedGeneration state found) then
+    return .map [(b "tokens", i 0), (b "expired", Term.bool false), (b "generation", i generation)]
+  let tokens := (natOf (← StateQuery.pick found "input_tokens")).getD 0
+  let createdAt := (natOf (← StateQuery.pick found "created_at")).getD 0
+  let repair ← StateQuery.repairRequired state
+  let expired :=
+    if repair then false
+    else
+      let call := HandoverPolicy.Call.mk generation (createdAt * 1000) tokens none none none
+      HandoverPolicy.expired (cacheFacts generation facts none) call
+  return .map [(b "tokens", i tokens), (b "expired", Term.bool expired), (b "generation", i generation)]
+
+/-- Single-pass four-quadrant partition of the live window against the real handover `boundary`
+and the newest fenced model call (`lcid` is the model's output, so `msgId < lcid` was observed
+and `msgId >= lcid` was not yet in `observed_tokens`). Returns:
+- `has_boundary`: whether a valid tool-closed cut exists after `compacted_through`
+- `kept_observed_tokens`: `msgId < lcid` and kept after the cut (or `!hasBoundary`)
+- `new_evictable_tokens`: `msgId >= lcid` and cuttable (`hasBoundary && msgId <= through`)
+- `new_kept_tokens`: `msgId >= lcid` and kept after the cut (or `!hasBoundary`) -/
+def marginalWindowQuery (state : Term) : KernelM Term := do
+  let zero := Term.map [
+    (b "has_boundary", Term.bool false),
+    (b "kept_observed_tokens", i 0),
+    (b "new_evictable_tokens", i 0),
+    (b "new_kept_tokens", i 0)
+  ]
+  let found ← StateQuery.findFirst (fun message => do
+    if (← StateQuery.pick message "role") != b "assistant" then return false
+    let tokens ← StateQuery.pick message "input_tokens"
+    return tokens.isInteger && integerValue tokens > 0)
+    (wrap (← field state "messages")).reverse
+  if found == nil then return zero
+  if !(← matchesObservedGeneration state found) then return zero
+  let lcid := integerValue (CompactionQuery.compactionMessageId found)
+  let compactedThrough := integerValue ((← field state "compacted_through").default (i 0))
+  let full ← fencedLive state
+  let throughOpt ← boundaryFromFull state full
+  let hasBoundary := match throughOpt with
+    | some t => integerValue t > compactedThrough
+    | none => false
+  let through := match throughOpt with
+    | some t => integerValue t
+    | none => compactedThrough
+  let mut keptObservedBytes : Int := 0
+  let mut newEvictableBytes : Int := 0
+  let mut newKeptBytes : Int := 0
+  for msg in full do
+    let bytes ← messageBytes msg
+    let b := if bytes.isInteger && integerValue bytes > 0 then integerValue bytes else 0
+    let msgId := integerValue (CompactionQuery.compactionMessageId msg)
+    if msgId < lcid then
+      if !hasBoundary || msgId > through then
+        keptObservedBytes := keptObservedBytes + b
+    else
+      if hasBoundary && msgId <= through then
+        newEvictableBytes := newEvictableBytes + b
+      else
+        newKeptBytes := newKeptBytes + b
+  return .map [
+    (b "has_boundary", Term.bool hasBoundary),
+    (b "kept_observed_tokens", i (Int.ofNat (keptObservedBytes.toNat / 4))),
+    (b "new_evictable_tokens", i (Int.ofNat (newEvictableBytes.toNat / 4))),
+    (b "new_kept_tokens", i (Int.ofNat (newKeptBytes.toNat / 4)))
+  ]
+
 /-- Name → operation. -/
 def table : OpTable :=
   [("compaction_required?", fun state facts => return Term.bool (← required state facts)),
    ("handover_reason", reasonQuery),
+   ("handover_observed_call", observedCallQuery),
+   ("handover_marginal_window", fun state _ => marginalWindowQuery state),
    ("last_model_call", fun state _ => lastCallQuery state),
    ("activation_plan", activationPlan),
    ("context_overflow_pending?", fun state _ => return Term.bool (← overflowPending state)),

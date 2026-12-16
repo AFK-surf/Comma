@@ -73,6 +73,10 @@ struct Link {
   mut credential : String
   // Requests waiting for the link to be ready, or for its renewal.
   waiting : Array[Int]
+  // How its connection runs now (`mesh.nextVia`: "direct", "relay" or "salix"; "" not yet said), and whether that is
+  // being followed.
+  mut via : String
+  mut following : Bool
 }
 
 struct AskState {
@@ -101,6 +105,8 @@ enum Op {
   OnAsk(Int, ExSlot)
   // A socket through Salix: its opening (`mesh.carry`), then its close (`mesh.carried`).
   OnCarry(Int, Bool)
+  // How a link's connection runs, said once it changes (`mesh.nextVia`): the link and the connection it asks of.
+  OnVia(String, Int64)
 }
 
 pub struct MeshHub {
@@ -116,10 +122,12 @@ pub struct MeshHub {
   // result is still waited for, to close what it opened.
   carries : Map[Int, Int64]
   dropped : Map[Int, Bool]
+  // How each link's connection came to run since `take_vias` (its link, "" once it went).
+  vias : Array[(String, String)]
 }
 
 pub fn MeshHub::new(c : MeshCaller, endpoint : MeshEndpoint) -> MeshHub {
-  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0, carries: Map::new(), dropped: Map::new() }
+  MeshHub::{ c, endpoint, links: Map::new(), asks: Map::new(), owner: Map::new(), done: [], taken: 0, carries: Map::new(), dropped: Map::new(), vias: [] }
 }
 
 ///|
@@ -232,8 +240,57 @@ pub fn MeshHub::reset(self : MeshHub) -> Unit {
       None => ()
     }
   }
+  for key in self.links.keys() {
+    self.via_gone(key)
+  }
   self.links.clear()
   self.done.clear()
+}
+
+///|
+/// How the links' connections came to run since the last take, in order: each link's "direct", "relay" or "salix", ""
+/// once its connection went (the TypeScript client's `link.via` of an online station).
+pub fn MeshHub::take_vias(self : MeshHub) -> Array[(String, String)] {
+  let out = self.vias.copy()
+  self.vias.clear()
+  out
+}
+
+fn MeshHub::via_gone(self : MeshHub, key : String) -> Unit {
+  match self.links.get(key) {
+    Some(l) => if l.via != "" { self.vias.push((key, "")) }
+    None => ()
+  }
+}
+
+// (the next change of how the link's connection runs, after `last`)
+fn MeshHub::follow_via(self : MeshHub, key : String, l : Link) -> Unit {
+  l.following = true
+  let last = if l.via == "" { json::Json::Null } else { json::Json::Str(l.via) }
+  self.start(Op::OnVia(key, l.conn), "mesh.nextVia", json::Json::obj([("id", json::Json::Int(l.conn)), ("last", last)]), None)
+}
+
+// (`{ via, closed }`, clients/packages/mesh/native: `via` null while the connection lives with no path chosen, as when
+// the network changes; followed on until it closed, failed or said something else)
+fn MeshHub::on_via(self : MeshHub, key : String, conn : Int64, a : MeshAnswer) -> Unit {
+  let l = match self.links.get(key) {
+    Some(l) if l.conn == conn => l
+    _ => return
+  }
+  l.following = false
+  let (via, open) = match (a.error, a.json.get("via"), a.json.get("closed")) {
+    ("", Some(json::Json::Str(v)), Some(json::Json::Bool(false))) => (v, true)
+    ("", Some(json::Json::Str(v)), None) => (v, v != "")
+    ("", Some(json::Json::Null), Some(json::Json::Bool(false))) => ("", true)
+    _ => ("", false)
+  }
+  if via != l.via {
+    l.via = via
+    self.vias.push((key, via))
+  }
+  if open {
+    self.follow_via(key, l)
+  }
 }
 
 ///|
@@ -243,9 +300,18 @@ pub fn MeshHub::link_count(self : MeshHub) -> Int {
 }
 
 ///|
-/// Whether a request is under way.
+/// Whether a request is under way (following how a link's connection runs is none).
 pub fn MeshHub::busy(self : MeshHub) -> Bool {
-  self.asks.length() > 0 || self.owner.length() > 0
+  if self.asks.length() > 0 {
+    return true
+  }
+  for k in self.owner.keys() {
+    match self.owner.get(k) {
+      Some(Op::OnVia(_, _)) => ()
+      _ => return true
+    }
+  }
+  false
 }
 
 ///|
@@ -443,7 +509,7 @@ fn MeshHub::route(self : MeshHub, id : Int) -> Unit {
         }
       }
     None => {
-      let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, waiting: [id] }
+      let l = Link::{ key: a.link, phase: LinkPhase::Connecting, conn: -1L, control: -1L, reader: MeshFrameReader::new(), credential: a.credential, waiting: [id], via: "", following: false }
       self.links.set(a.link, l)
       // (through Salix as well: its packets are dropped while no socket carries them)
       let addr = MeshAddr::{ id: a.station, relays: a.relays, ips: a.ips, salix: true }
@@ -525,7 +591,11 @@ fn MeshHub::check(self : MeshHub, id : Int) -> Unit {
       }
       st.out_closed = closed
       st.x = None
-      self.drop_link(st.ask.link)
+      // (only the connection it went on: another's late word never lets go a link dialled since)
+      match self.links.get(st.ask.link) {
+        Some(l) if l.conn == x.conn => self.drop_link(st.ask.link)
+        _ => ()
+      }
       self.route(id)
     } else {
       self.finish(id, MeshOutcome::Failed(e.code, e.message))
@@ -575,11 +645,12 @@ fn MeshHub::fail_link(self : MeshHub, key : String, outcome : MeshOutcome, code 
 }
 
 fn MeshHub::drop_link(self : MeshHub, key : String) -> Unit {
+  self.via_gone(key)
   self.links.remove(key)
   let mine : Array[Int64] = []
   for k in self.owner.keys() {
     match self.owner.get(k) {
-      Some(Op::OnLink(lk, _)) => if lk == key { mine.push(k) }
+      Some(Op::OnLink(lk, _)) | Some(Op::OnVia(lk, _)) => if lk == key { mine.push(k) }
       _ => ()
     }
   }
@@ -591,6 +662,9 @@ fn MeshHub::drop_link(self : MeshHub, key : String) -> Unit {
 
 fn MeshHub::ready(self : MeshHub, l : Link) -> Unit {
   l.phase = LinkPhase::Ready
+  if !l.following {
+    self.follow_via(l.key, l)
+  }
   let ids = l.waiting.copy()
   l.waiting.clear()
   for id in ids {
@@ -673,6 +747,7 @@ pub fn MeshHub::step(self : MeshHub, timeout_ms : Int) -> Array[(Int, MeshOutcom
         match op {
           Op::OnLink(key, step) => self.on_link(key, step, a)
           Op::OnCarry(id, opened) => self.on_carry(id, opened, a)
+          Op::OnVia(key, conn) => self.on_via(key, conn, a)
           Op::OnAsk(id, slot) =>
           match self.asks.get(id) {
             Some(st) =>

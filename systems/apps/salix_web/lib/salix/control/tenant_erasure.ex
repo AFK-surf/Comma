@@ -1050,7 +1050,6 @@ defmodule Salix.Control.TenantErasure do
 
       for table <- [
             "salix_session_archives",
-            "salix_session_handoffs",
             "salix_session_input_dedupe",
             "salix_session_inputs",
             "salix_session_records",

@@ -13,6 +13,7 @@ defmodule SalixWeb.Router do
   """
   use Plug.Router
 
+  plug(SalixWeb.SecurityHeaders)
   plug(:match)
   plug(SystemsObservability.HTTPPlug, endpoint: :salix_api)
   plug(SalixWeb.CORS)
@@ -1298,6 +1299,10 @@ defmodule SalixWeb.Router do
   # comma.voice.v1: voice agent keys only.
   get "/v1/agent-groups/:group_id/voice" do
     SalixWeb.VoiceRoutes.readiness(conn, group_id)
+  end
+
+  get "/v1/agent-groups/:group_id/live-control/sessions" do
+    SalixWeb.VoiceRoutes.live_control(conn, group_id)
   end
 
   get "/v1/agent-groups/:group_id/voice/sessions" do

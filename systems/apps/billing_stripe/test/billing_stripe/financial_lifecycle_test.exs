@@ -45,6 +45,45 @@ defmodule BillingStripe.FinancialLifecycleTest do
     :ok
   end
 
+  test "retired prices still renew and the new paid personal period issues 80M" do
+    for {key, months, amount, credits} <- [
+          {"comma_value_v1", 1, 2_000, 20_000_000},
+          {"comma_value_annual_v1", 12, 20_000, 20_000_000},
+          {"comma_personal_monthly_v1", 1, 990, 80_000_000}
+        ] do
+      account = "ba_paid_" <> key
+      starts = ~U[2026-12-01 00:00:00Z]
+      renews = DateTime.shift(starts, month: months)
+      ends = DateTime.shift(renews, month: months)
+
+      initial = invoice(account, "in_first_" <> key, "pi_first_" <> key, key, starts, renews)
+      renewal = invoice(account, "in_renew_" <> key, "pi_renew_" <> key, key, renews, ends)
+
+      assert initial["amount_paid"] == amount
+      assert {:ok, _} = deliver("evt_first_" <> key, "invoice.paid", initial, starts)
+      assert {:ok, _} = deliver("evt_renew_" <> key, "invoice.paid", renewal, renews)
+      assert {:ok, _} = deliver("evt_renew_" <> key, "invoice.paid", renewal, renews)
+
+      repo = BillingCore.Repo
+
+      assert [[count]] =
+               Ecto.Adapters.SQL.query!(
+                 repo,
+                 "SELECT count(*) FROM billing_subscription_cycles WHERE billing_account_id = $1",
+                 [account]
+               ).rows
+
+      assert count == 2 * months
+
+      assert [[^credits]] =
+               Ecto.Adapters.SQL.query!(
+                 repo,
+                 "SELECT original_credits FROM credit_grants WHERE billing_account_id = $1 AND valid_from = $2",
+                 [account, renews]
+               ).rows
+    end
+  end
+
   test "annual paid upgrades retain invoice attribution and refund only the upgrade's unspent rights" do
     account = "ba_paid_upgrade"
 

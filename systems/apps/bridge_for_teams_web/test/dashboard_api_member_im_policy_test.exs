@@ -13,6 +13,27 @@ defmodule BridgeForTeamsWeb.DashboardAPIMemberImPolicyTest do
     %{conn: log_in_user(conn, owner), org: org, owner: owner}
   end
 
+  test "owner can read and toggle standing_memory_enabled without polluting IM capabilities", %{
+    conn: conn,
+    org: org
+  } do
+    path = "/dashboard/api/v1/orgs/#{org.slug}/settings/member-im-policy"
+
+    assert %{
+             "standing_memory_enabled" => false,
+             "disabled_personal_im_capabilities" => []
+           } =
+             conn
+             |> put(path, %{"standing_memory_enabled" => false})
+             |> json_response(200)
+             |> Map.fetch!("data")
+
+    assert %{
+             "standing_memory_enabled" => false,
+             "disabled_personal_im_capabilities" => []
+           } = conn |> get(path) |> json_response(200) |> Map.fetch!("data")
+  end
+
   test "owner and admin read and update member-im-policy; regular member gets 403", %{
     conn: conn,
     org: org
@@ -29,7 +50,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIMemberImPolicyTest do
 
     assert %{
              "require_directory_email_match" => false,
-             "personal_im_attribution_suffix" => false
+             "personal_im_attribution_suffix" => false,
+             "standing_memory_enabled" => true
            } = conn |> get(path) |> json_response(200) |> Map.fetch!("data")
 
     assert %{

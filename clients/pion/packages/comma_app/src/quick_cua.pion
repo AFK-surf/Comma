@@ -10,6 +10,7 @@
 
 import "comma_app_state"
 import "comma_icons"
+import "comma_i18n"
 import "comma_tokens"
 import "comma_ui"
 import "headless"
@@ -172,11 +173,11 @@ pub fn quick_cua_node(parent : view::View, over : () -> comma_app_state::QuickCu
 fn cua_pill(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay, ui_ : comma_app_state::QuickCuaUi) -> Unit {
   let words = fn() {
     let o = over()
-    if o.title != "" { o.title } else { msg(o.words) }
+    if o.title != "" { o.title } else { msg(o.words, args=[("productName", "Comma")]) }
   }
   let target = fn() {
     let o = over()
-    let rest = quick_cua_pill_width(msg(o.words))
+    let rest = quick_cua_pill_width(msg(o.words, args=[("productName", "Comma")]))
     if o.title == "" {
       return rest
     }
@@ -357,4 +358,15 @@ fn cua_button(parent : view::View, over : () -> comma_app_state::QuickCuaOverlay
       })
     })
   })
+}
+
+pub fn quick_volume_words(action : comma_app_state::QuickVolume, done : Bool) -> String {
+  let zh = locale() == comma_i18n::Locale::ZhCn
+  match action {
+    .Mute(true) => if done { if zh { "已静音" } else { "Muted" } } else if zh { "正在静音…" } else { "Muting…" }
+    .Mute(false) => if done { if zh { "已取消静音" } else { "Unmuted" } } else if zh { "正在取消静音…" } else { "Unmuting…" }
+    _ if !done => if zh { "正在调节音量…" } else { "Adjusting volume…" }
+    .Set(n) => (if zh { "音量已调至 " } else { "Volume " }) + n.to_string() + "%"
+    .Step(_) => if zh { "音量已调节" } else { "Volume updated" }
+  }
 }

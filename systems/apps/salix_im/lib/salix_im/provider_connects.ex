@@ -33,6 +33,9 @@ defmodule SalixIM.ProviderConnects do
   }
 
   @connect_scan_max_records 1_000
+  @polled_index_read_concurrency 16
+  @polled_index_read_timeout_ms 20_000
+  @default_stale_index_delete_timeout_ms 5_000
   @socket_index_grace_ms 10 * 60_000
   @telegram_allowed_chats_max 200
   @active_connect_lookup_max_keys 1_000
@@ -148,13 +151,23 @@ defmodule SalixIM.ProviderConnects do
 
   @doc "Resolve one current Router-owned connection for a validated Task grant."
   def get_delegatable_connect_by_id(group_id, connect_id, provider) do
+    case get_delegatable_connect_by_id_with_status(group_id, connect_id, provider) do
+      {:ok, connect} -> {:ok, connect}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  @doc false
+  def get_delegatable_connect_by_id_with_status(group_id, connect_id, provider) do
     with {:ok, group} <- GroupDirectory.get_group(group_id),
          {:ok, router_scope} <- GroupDirectory.scope_for_agent(group["router_agent_id"]),
          {:ok, connect} <- get_agent_visible_connect_by_id(router_scope, connect_id, provider),
          true <- tool_visible_connect?(connect) do
       {:ok, connect}
     else
-      _ -> {:error, :not_found}
+      false -> {:error, :not_found}
+      {:error, :not_found} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -388,11 +401,13 @@ defmodule SalixIM.ProviderConnects do
 
   defp with_socket_secret(connect), do: connect
 
-  defp polled_connect?(rec),
-    do:
-      rec["provider"] in ["telegram", "wechat"] and
-        rec["runtime_mode"] != "webhook" and
-        rec["status"] != "pending"
+  defp polled_connect?(%{"provider" => "wechat"} = rec),
+    do: rec["runtime_mode"] != "webhook" and rec["status"] in ["prepared", "connected"]
+
+  defp polled_connect?(%{"provider" => "telegram"} = rec),
+    do: rec["runtime_mode"] != "webhook" and rec["status"] != "pending"
+
+  defp polled_connect?(_rec), do: false
 
   @doc """
   Indexes a polled Telegram or WeChat connect for
@@ -504,18 +519,75 @@ defmodule SalixIM.ProviderConnects do
   defp unwrap_index_pass({:partial, _failed_keys, first_error}), do: first_error
   defp unwrap_index_pass({:error, _reason} = error), do: error
 
+  defp load_indexed_polled_connects([]), do: {:ok, []}
+
   defp load_indexed_polled_connects(objects) do
-    Enum.reduce_while(objects, {:ok, []}, fn object, {:ok, acc} ->
-      case indexed_polled_connect(object) do
-        {:ok, :skip} -> {:cont, {:ok, acc}}
-        {:ok, rec} -> {:cont, {:ok, [rec | acc]}}
-        {:error, _reason} = error -> {:halt, error}
-      end
+    SystemsClock.async_stream_nolink(
+      objects,
+      &indexed_polled_connect/1,
+      max_concurrency: @polled_index_read_concurrency,
+      ordered: true,
+      timeout: @polled_index_read_timeout_ms,
+      on_timeout: :kill_task
+    )
+    |> Enum.reduce_while({:ok, {[], []}}, fn
+      {:ok, {:ok, :skip}}, {:ok, acc} ->
+        {:cont, {:ok, acc}}
+
+      {:ok, {:ok, {:stale, key}}}, {:ok, {records, stale_keys}} ->
+        {:cont, {:ok, {records, [key | stale_keys]}}}
+
+      {:ok, {:ok, rec}}, {:ok, {records, stale_keys}} ->
+        {:cont, {:ok, {[rec | records], stale_keys}}}
+
+      {:ok, {:error, _reason} = error}, {:ok, _acc} ->
+        {:halt, error}
+
+      {:exit, reason}, {:ok, _acc} ->
+        {:halt, {:error, {:connect_index_read_failed, reason}}}
     end)
     |> case do
-      {:ok, records} -> {:ok, Enum.reverse(records)}
-      error -> error
+      {:ok, {records, stale_keys}} ->
+        cleanup_stale_polled_index_keys(Enum.reverse(stale_keys))
+        {:ok, Enum.reverse(records)}
+
+      error ->
+        error
     end
+  end
+
+  defp cleanup_stale_polled_index_keys([]), do: :ok
+
+  defp cleanup_stale_polled_index_keys(stale_keys) do
+    stale_keys
+    |> Enum.take(@polled_index_read_concurrency)
+    |> SystemsClock.async_stream_nolink(
+      &safe_delete_index/1,
+      max_concurrency: @polled_index_read_concurrency,
+      ordered: false,
+      timeout: stale_index_delete_timeout_ms(),
+      on_timeout: :kill_task
+    )
+    |> Enum.each(fn _ -> :ok end)
+  end
+
+  defp stale_index_delete_timeout_ms do
+    :salix_im
+    |> SystemsRuntime.get_env(
+      :polled_index_delete_timeout_ms,
+      @default_stale_index_delete_timeout_ms
+    )
+    |> num()
+    |> max(1)
+  end
+
+  defp safe_delete_index(key) do
+    _ = S3.delete(key)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
   end
 
   defp indexed_polled_connect(%{key: key}) do
@@ -530,16 +602,15 @@ defmodule SalixIM.ProviderConnects do
                  rec["group_id"] == group_id and rec["connect_id"] == connect_id do
               {:ok, rec}
             else
-              _ = S3.delete(key)
-              {:ok, :skip}
+              {:ok, {:stale, key}}
             end
 
           {:error, :not_found} ->
             if now() - num(entry["created_at"]) > @socket_index_grace_ms do
-              _ = S3.delete(key)
+              {:ok, {:stale, key}}
+            else
+              {:ok, :skip}
             end
-
-            {:ok, :skip}
 
           {:error, reason} ->
             {:error, {:connect_record_unavailable, connect_key, reason}}
@@ -1856,6 +1927,12 @@ defmodule SalixIM.ProviderConnects do
   defdelegate dispatch_quick_cua_task(group_id, router_agent_id, attrs),
     to: SalixIM.QuickCuaTask,
     as: :dispatch
+
+  defdelegate append_quick_cua_turn(group_id, task_id, router_id, attrs),
+    to: SalixIM.QuickCuaTask,
+    as: :append_turn
+
+  defdelegate close_quick_cua_task(group_id, task_id), to: SalixIM.QuickCuaTask, as: :close
 
   defdelegate cancel_quick_cua_task(group_id, conversation_id),
     to: SalixIM.QuickCuaTask,
@@ -3779,8 +3856,17 @@ defmodule SalixIM.ProviderConnects do
       |> Map.put("updated_at", now())
     end)
     |> case do
-      {:ok, _} -> :ok
-      other -> other
+      {:ok, rec} ->
+        if rec["provider"] == "wechat" do
+          cleanup_stale_polled_index_keys([
+            Keys.ctl_im_polled_connect(rec["connect_id"] || trim(connect_id))
+          ])
+        end
+
+        :ok
+
+      other ->
+        other
     end
   end
 

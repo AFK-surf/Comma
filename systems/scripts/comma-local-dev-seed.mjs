@@ -7,7 +7,6 @@ const defaults = {
   creditGrantGeneration: 1,
   email: "comma-local@example.com",
   sessionTtlSeconds: 10 * 365 * 24 * 60 * 60,
-  redeemCode: "COMMA-LOCAL-DEV-20M",
   workspaceName: "Comma Local Dev",
   bootstrapMaxAttempts: 60,
   bootstrapPollMs: 2_000,
@@ -43,10 +42,6 @@ async function apiRequest(fetchImpl, config, method, pathName, options = {}) {
     throw new ApiError(method, pathName, response.status, payload);
   }
   return options.includeStatus ? { status: response.status, payload } : payload;
-}
-
-function acceptedError(error, expected) {
-  return error instanceof ApiError && expected.includes(error.payload?.error);
 }
 
 function assertSafeSeedTarget(apiBaseUrl, optIn) {
@@ -210,76 +205,20 @@ async function findOrCreateWorkspace(fetchImpl, config, token) {
   return workspace;
 }
 
-async function ensureCredits(fetchImpl, config, workspace) {
-  const redeemCode =
-    config.creditGrantGeneration === 1
-      ? config.redeemCode
-      : `${config.redeemCode}-V${config.creditGrantGeneration}`;
-  const versions = await apiRequest(
+async function ensureCredits(fetchImpl, config, user, workspace) {
+  await apiRequest(
     fetchImpl,
     config,
-    "GET",
-    "/v1/comma/admin/billing/package-versions?surface=comma",
-  );
-  const packageVersion = versions.data.find(
-    (version) => version.package_code === "comma_addon_20m",
-  );
-
-  if (!packageVersion) {
-    throw new Error(
-      "Comma 20M local package is missing; release migration did not finish.",
-    );
-  }
-
-  try {
-    await apiRequest(
-      fetchImpl,
-      config,
-      "POST",
-      "/v1/comma/admin/billing/redeem-codes",
-      {
-        body: {
-          code: redeemCode,
-          code_type: "one_time_package",
-          package_code: packageVersion.package_code,
-          package_version: packageVersion.version,
-          surface: "comma",
-          per_account_limit: 1,
-          metadata: { source: "comma-local-dev-seed" },
-        },
+    "POST",
+    `/v1/comma/admin/users/${encodeURIComponent(user.id)}/workspace-credits`,
+    {
+      body: {
+        local_dev: true,
+        workspace_id: workspace.id,
+        idempotency_key: `comma-local-dev:${workspace.id}:credits-v${config.creditGrantGeneration}`,
       },
-    );
-  } catch (error) {
-    if (!acceptedError(error, ["redeem_code_exists"])) throw error;
-  }
-
-  try {
-    await apiRequest(
-      fetchImpl,
-      config,
-      "POST",
-      "/v1/comma/admin/billing/redeem-codes/apply",
-      {
-        body: {
-          code: redeemCode,
-          billing_account_id: workspace.billing_account_id,
-          surface: "comma",
-          product_owner_type: "workspace",
-          product_owner_id: workspace.id,
-          idempotency_key: `comma-local-dev:${workspace.id}:credits-v${config.creditGrantGeneration}`,
-          operator: {
-            id: "comma-local-dev-seed",
-            type: "system",
-            reason: "bootstrap deterministic local Chat and Task testing",
-          },
-        },
-      },
-    );
-  } catch (error) {
-    if (!acceptedError(error, ["redeem_code_account_limit_reached"])) {
-      throw error;
-    }
-  }
+    },
+  );
 }
 
 export async function seedLocalDev(options = {}) {
@@ -351,7 +290,7 @@ export async function seedLocalDev(options = {}) {
     throw new Error(`Workspace ${workspace.id} has no canonical Group.`);
   }
 
-  await ensureCredits(fetchImpl, config, workspace);
+  await ensureCredits(fetchImpl, config, user, workspace);
 
   const conversation = await apiRequest(
     fetchImpl,

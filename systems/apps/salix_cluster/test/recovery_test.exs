@@ -37,7 +37,6 @@ defmodule SalixCluster.RecoveryTest do
       DELETE FROM salix_capability_requests;
       DELETE FROM salix_session_archives;
       DELETE FROM salix_session_contexts;
-      DELETE FROM salix_session_handoffs;
       DELETE FROM salix_session_input_dedupe;
       DELETE FROM salix_session_inputs;
       DELETE FROM salix_session_records;

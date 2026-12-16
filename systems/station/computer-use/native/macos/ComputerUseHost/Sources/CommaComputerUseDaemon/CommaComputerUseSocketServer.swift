@@ -218,9 +218,12 @@ final class CommaComputerUseSocketServer {
         }
 
         guard !accumulated.isEmpty else { return }
+        let nl = accumulated.firstIndex(of: 10)
+        let firstLineData = nl.map { Data(accumulated[..<$0]) } ?? accumulated
+        let trailingData = nl.map { Data(accumulated[accumulated.index(after: $0)...]) } ?? Data()
 
         guard
-            let requestString = String(data: accumulated, encoding: .utf8)?
+            let requestString = String(data: firstLineData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
             let requestData = requestString.data(using: .utf8)
         else {
@@ -232,7 +235,10 @@ final class CommaComputerUseSocketServer {
         do {
             request = try CommaComputerUseRequest(data: requestData, authToken: authToken)
         } catch CommaSocketUnauthorizedError.unauthorized {
-            sendStreamMessage(.final(.failure("Unauthorized computer_use request")), to: clientSocket)
+            if let raw = (try? JSONSerialization.jsonObject(with: requestData)) as? [String: Any], (raw["control"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "live.control" {
+                let err = "{\"ok\":false,\"type\":\"error\",\"code\":\"permission_denied\",\"message\":\"Unauthorized live.control request\"}\n"
+                _ = err.withCString { Darwin.write(clientSocket, $0, strlen($0)) }
+            } else { sendStreamMessage(.final(.failure("Unauthorized computer_use request")), to: clientSocket) }
             return
         } catch {
             sendStreamMessage(.final(.failure("Invalid JSON request")), to: clientSocket)
@@ -243,6 +249,14 @@ final class CommaComputerUseSocketServer {
             ScreenStreamConnection(socket: clientSocket).run(options: viewOptions) {
                 self.beginProcessShutdown(excluding: clientSocket)
             }
+            return
+        }
+
+        if let liveControlOptions = request.liveControlOptions {
+            LiveControlConnection(socket: clientSocket).run(
+                options: liveControlOptions, sessionId: request.sessionId, initialPending: trailingData,
+                restart: { self.beginProcessShutdown(excluding: clientSocket) }
+            )
             return
         }
 
@@ -260,6 +274,7 @@ final class CommaComputerUseSocketServer {
         }
 
         if let held = request.userHoldValue {
+            LiveControlTakeoverHub.shared.notifyUserHold(held)
             onRemoteUserHold?(held)
             sendStreamMessage(.final(.success()), to: clientSocket)
             return
@@ -383,6 +398,8 @@ struct CommaComputerUseRequest {
     let sessionId: String?
     /// Set for the `screen.view` control: the connection becomes a screen view (ScreenStreamConnection.swift).
     let viewOptions: [String: Any]?
+    /// Set for the `live.control` control: persistent NDJSON frame/action channel (LiveControlConnection.swift).
+    let liveControlOptions: [String: Any]?
     /// Set for the `user-hold` control: remote Control state toggled in Comma's screen panel.
     let userHoldValue: Bool?
 
@@ -425,6 +442,7 @@ struct CommaComputerUseRequest {
 
         let control = (object["control"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         viewOptions = control == "screen.view" ? (object["view"] as? [String: Any] ?? [:]) : nil
+        liveControlOptions = control == "live.control" ? (object["options"] as? [String: Any] ?? object) : nil
         userHoldValue = control?.lowercased() == "user-hold" ? (object["held"] as? Bool ?? false) : nil
 
         if let control = object["control"] as? String,

@@ -233,3 +233,15 @@ test "new task state: a Team Workspace's computer makes a cloud Task bound to it
   }
   debug_assert(m.new_task_work_device("work-device:dev_air") == Some("dev_air"), "a computer with no station named by its device")
 }
+
+test "A removed Swarm cannot be submitted as a personal grant" {
+  let m = nt_model()
+  let key = swarm_key("lab", "design")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded({ ..settings_feed_empty, swarm_targets: [SwarmOrg::{ id: "lab", name: "Lab", swarms: [("design", "Design")] }] })))
+  let _ = m.dispatch(AppAction::NewTaskKind("request"))
+  let _ = m.dispatch(AppAction::NewTaskRecipient(key, "Design"))
+  let _ = m.dispatch(AppAction::NewTaskType("Review"))
+  debug_assert(!m.target_full(key), "was offered")
+  let _ = m.dispatch(AppAction::Settings(SettingsAction::Loaded(settings_feed_empty)))
+  debug_assert(m.target_full(key) && m.dispatch(AppAction::NewTaskSubmit).length() == 0, "no send after removal")
+}

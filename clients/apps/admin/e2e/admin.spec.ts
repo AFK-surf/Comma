@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
+import type { AdminOauthClient } from "../src/adminSchemas";
 
 const apiBaseUrl = "http://127.0.0.1:65535";
 const sessionId = "11111111-1111-4111-8111-111111111111";
@@ -1165,6 +1166,9 @@ test("OAuth client lifecycle keeps one-time secrets ephemeral", async ({ page })
     "POST /v1/comma/admin/oauth-clients/oauth_sync_e2e/enable",
   ]);
   for (const write of oauthWrites) {
+    if (write.path === "/v1/comma/admin/oauth-clients") {
+      expect(write.body.first_party).toBe(false);
+    }
     expect(write.body.reason).toEqual(expect.any(String));
     expect(write.body.confirmation).toEqual(expect.any(String));
     expect(write.body.idempotency_key).toEqual(expect.any(String));
@@ -1416,14 +1420,7 @@ interface CodeRecord {
   status: string;
 }
 
-interface OauthClientRecord {
-  confidential: boolean;
-  created_at: string;
-  disabled_at: string | null;
-  id: string;
-  name: string;
-  redirect_uris: string[];
-}
+type OauthClientRecord = typeof AdminOauthClient.Encoded;
 
 interface SessionRecord {
   authenticated_at: number | null;
@@ -1499,6 +1496,7 @@ async function installSignedInAdmin(
       confidential: true,
       created_at: "2026-09-01T10:00:00Z",
       disabled_at: null,
+      first_party: false,
       id: "oauth_sync_e2e",
       name: "Synchronicity",
       redirect_uris: ["https://sync.example.com/auth/callback/oidc"],
@@ -1793,15 +1791,15 @@ async function installSignedInAdmin(
     }
 
     if (`${method} ${url.pathname}` === "POST /v1/comma/admin/oauth-clients") {
-      const body = request.postDataJSON() as {
-        confidential: boolean;
-        name: string;
-        redirect_uris: string[];
-      };
+      const body = request.postDataJSON() as Pick<
+        OauthClientRecord,
+        "confidential" | "first_party" | "name" | "redirect_uris"
+      >;
       const created: OauthClientRecord = {
         confidential: body.confidential,
         created_at: "2026-09-03T10:00:00Z",
         disabled_at: null,
+        first_party: Boolean(body.first_party),
         id: "oauth_support_e2e",
         name: body.name,
         redirect_uris: body.redirect_uris,
@@ -1823,10 +1821,20 @@ async function installSignedInAdmin(
       /^\/v1\/comma\/admin\/oauth-clients\/([^/]+)\/(rotate-secret|disable|enable)$/
     );
     if (method === "POST" && oauthLifecycleMatch) {
-      const client = oauthClients.find((entry) => entry.id === oauthLifecycleMatch[1])!;
-      const action = oauthLifecycleMatch[2];
-      if (action === "disable") client.disabled_at = "2026-09-03T10:05:00Z";
-      if (action === "enable") client.disabled_at = null;
+      const [, id, action] = oauthLifecycleMatch;
+      const index = oauthClients.findIndex((entry) => entry.id === id);
+      let client = oauthClients[index];
+      if (!client) {
+        await fulfillJson(route, { error: "not_found" }, 404, headers);
+        return;
+      }
+      if (action === "disable" || action === "enable") {
+        client = {
+          ...client,
+          disabled_at: action === "disable" ? "2026-09-03T10:05:00Z" : null,
+        };
+        oauthClients[index] = client;
+      }
       await fulfillJson(
         route,
         action === "rotate-secret"

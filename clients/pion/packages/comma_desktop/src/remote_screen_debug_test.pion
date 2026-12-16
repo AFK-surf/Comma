@@ -213,7 +213,7 @@ test "screen debug: a computer's own screen is debugged nowhere; a lease and a p
   pw.listed = match json::parse("{\"id\":\"android:R5\",\"phone\":true}") { Ok(v) => v; Err(_) => abort("json") }
   let (pp, pt) = rs_start(pw, signals::signal(true), screen="android:R5", files=Some(rd_files(w, rd_dir(w))))
   let _ = rs_live(pw, pt, pp)
-  debug_assert((pp.facts)("dev_1") == comma_app::ScreenFacts::{ agent: None, phone: true, can_control: false }, "a phone, no instance listed: not driven")
+  debug_assert((pp.facts)("dev_1") == comma_app::ScreenFacts::{ ..comma_app::screen_facts_none(), agent: None, phone: true, can_control: false }, "a phone, no instance listed: not driven")
   let ptold : Array[Result[comma_app::ScreenDebugAnswer, String]] = []
   let _ = ((rd_debug(pp)).act)("dev_1", "screenshot", [], fn(r) { ptold.push(r) })
   debug_assert(ptold.length() == 1 && ptold[0] is Err(_) && pw.debugs.length() == 0, "no instance known: nothing asked")

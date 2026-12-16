@@ -227,7 +227,7 @@ defmodule SalixWeb.TaskStations do
   def runs_runtime?(_models, _provider, _stillfail?), do: false
 
   defp cloud_accounts(scope, %{"provider" => provider}) do
-    case SalixWeb.StationLLM.tier() do
+    case SalixWeb.StationLLM.tier(scope) do
       {:ok, %{"station_runtime" => ^provider}} ->
         :ok
 

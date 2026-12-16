@@ -827,7 +827,12 @@ defmodule SalixIM.GroupTriage.SlackDigestSnapshot do
 
   defp do_load_tasks(group_id, connect_id, cursor, page, by_thread, by_id) do
     opts =
-      [kind: "agent_task", limit: @task_page_limit, exclude_parent_reported_children: true]
+      [
+        kind: "agent_task",
+        limit: @task_page_limit,
+        exclude_parent_reported_children: true,
+        exclude_quick_cua: true
+      ]
       |> maybe_put_kw(:cursor, cursor)
 
     case Conversations.list_group_conversations(group_id, opts) do

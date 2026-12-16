@@ -26,7 +26,12 @@ test "Quick Chat samples new desktop mips and leaves unaffected pixels transpare
     debug_assert(fx.run(overlay, uniforms=blur.to_uniforms(), inputs=[desktop.texture_id()]), "draw with mips")
     guard overlay.read_rgba() is Some((_, _, pixels)) else { panic("read overlay") }
     debug_assert((pixels[center].to_int().to_double() - level * 127.5).abs() <= 2.0, "blur reaches this frame's mean")
-    debug_assert(pixels[center + 3] == pixels[center] && pixels[3].to_int() == 0 && pixels[edge + 3].to_int() == 0, "premultiplied over black, clear above and beside")
+    // The live Dock has moved since capture. White now sits under the captured black stripe.
+    let alpha = pixels[center + 3].to_int()
+    let composite = pixels[center].to_int() + (255 - alpha)
+    debug_assert((composite.to_double() - level * 127.5).abs() <= 2.0, "no live Dock bleeds into the blurred capture")
+    debug_assert(alpha == 255, "opaque blur core")
+    debug_assert(pixels[3].to_int() == 0 && pixels[edge + 3].to_int() == 0 && pixels[edge + 4095].to_int() == 0, "clear above and on both sides")
   }
   effect.present(0.0)
   let fallback = effect.values(1.6, false, 0.0)

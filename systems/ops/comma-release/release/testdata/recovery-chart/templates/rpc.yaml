@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: comma-recovery-rpc
+data:
+  comma: |
+{{ .Files.Get "comma" | indent 4 }}

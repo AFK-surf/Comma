@@ -203,8 +203,12 @@ class AuthMediaHttpTest {
         val timeline = FakeChatViewCore()
         val repository = ChatView(sessions, timeline)
         val loader = MediaImageLoader.open(context, http, MediaFileStore(http, media, downloaded, scope), scope, File(folder.root, "images"))
+        var localPreviews = emptyMap<MediaSource, ViewerImage.Local>()
         val draft = ChatImageDraft(http, AndroidImagePreprocessor(context.contentResolver, File(folder.root, "outgoing")),
-            AndroidPickedFileRefs(context.contentResolver), scope, repository) { image, _, session -> loader.remember(image, session) }
+            AndroidPickedFileRefs(context.contentResolver), scope, repository) { image, local, session, groupId ->
+            loader.remember(image, session, groupId)
+            localPreviews = localPreviews + (MediaSource.UploadedFile(image.path, groupId) to local)
+        }
         // The first upload fails when asked to; the core uploads, so no upload request is the app's.
         timeline.uploads = !failUpload
         fun attached() = timeline.calls.filter { it.first == "chatView.attach" }
@@ -232,13 +236,17 @@ class AuthMediaHttpTest {
             val failed = repository.awaitState { it.timeline.filterIsInstance<TimelineEntry.Pending>()
                 .any { pending -> pending.pending.status == PendingStatus.FAILED } }
             val resolve = { attachment: surf.comma.android.chat.model.ChatAttachment ->
-                attachment.copy(dimensions = attachment.file.source?.let(loader::dimensions))
+                attachment.copy(
+                    dimensions = attachment.file.source?.let(loader::dimensions),
+                    preview = attachment.file.source?.let(localPreviews::get),
+                )
             }
             val mapped = mapConversation(failed, resolveMedia = resolve)
             val pendingImage = mapped.rows.single { it.attachment != null }
             assertEquals(requestId, mapped.retryTargets[pendingImage.id])
             assertEquals(AttachmentDisplay.IMAGE, pendingImage.attachment!!.display)
             assertEquals(ImageDimensions(120, 60), pendingImage.attachment.dimensions)
+            assertTrue(pendingImage.attachment.preview != null)
             val sent = timeline.sends.first()
             assertEquals(requestId, sent.getString("clientRequestId"))
             assertEquals(text, sent.getString("text"))
@@ -252,20 +260,124 @@ class AuthMediaHttpTest {
             assertEquals(if (failUpload) 1 else 0, timeline.calls.count { it.first == "chatView.retryAttachment" })
             val displayed = mapConversation(confirmed, resolveMedia = resolve).rows.single { it.attachment != null }
             assertEquals(pendingImage.id, displayed.id)
-            assertEquals(ImageDimensions(120, 60), displayed.attachment!!.dimensions)
+            assertEquals(pendingImage.attachment.file.source, displayed.attachment!!.file.source)
+            assertEquals(pendingImage.attachment.preview, displayed.attachment.preview)
+            assertEquals(ImageDimensions(120, 60), displayed.attachment.dimensions)
             assertEquals(135f, AttachmentCardRenderer(1).bodyHeightDp(displayed, 360f), 0.1f)
             // The uploaded file, as the server keeps it under its path.
             val uploaded = attached().last().second.getJSONArray("files").getJSONObject(0)
             downloads.serve(MediaSource.UploadedFile(path).fileSource("g-alice"),
                 java.util.Base64.getDecoder().decode(uploaded.getJSONObject("bytes").getString("\$bytes")))
             val view = ImageView(context)
-            val binding = loader.bind(view, displayed.attachment.image()!!, 120, visible = true)
+            val binding = loader.bind(view, displayed.attachment.viewerItem() as ViewerImage.Remote, 120, visible = true)
             settled { view.drawable != null }
             assertEquals(60, view.layoutParams.height)
             assertTrue(view.drawable.intrinsicWidth <= 120)
             assertEquals(path, downloads.calls.last { it.first == "downloads.start" }.second.getJSONObject("source").getString("path"))
             binding.close()
             assertTrue(File(folder.root, "outgoing").walkTopDown().none { it.isFile })
+        } finally {
+            draft.close(); repository.close(); loader.close()
+        }
+    }
+
+    @Test fun collaborativeTaskComposerSendUsesHostGroupKeepsLocalPreviewAndRejectsScopeSwitch() = runBlocking {
+        signIn() // main Group A ("g-alice")
+        val context = RuntimeEnvironment.getApplication()
+        val hostGroup = "g-host-b"
+        val taskId = "task-collab"
+        val baseScope = auth.conversationScope.value!!
+        val collabScope = surf.comma.android.auth.ConversationScope(
+            baseScope.generation, baseScope.accountId, hostGroup, taskId, baseScope.workspaceId
+        )
+        val mutableScopes = kotlinx.coroutines.flow.MutableStateFlow<surf.comma.android.auth.ConversationScope?>(collabScope)
+        val sessions = object : ConversationSessions {
+            override val scopes: kotlinx.coroutines.flow.StateFlow<surf.comma.android.auth.ConversationScope?> = mutableScopes
+            override fun isCurrent(scope: surf.comma.android.auth.ConversationScope): Boolean =
+                mutableScopes.value === scope && auth.isCurrentGeneration(scope.generation)
+        }
+        val timeline = FakeChatViewCore()
+        val repository = ChatView(sessions, timeline)
+        val loader = MediaImageLoader.open(context, http, MediaFileStore(http, media, downloaded, scope), scope, File(folder.root, "collab-images"))
+        var localPreviews = emptyMap<MediaSource, ViewerImage.Local>()
+        var onRemember: (() -> Unit)? = null
+        val draft = ChatImageDraft(http, AndroidImagePreprocessor(context.contentResolver, File(folder.root, "collab-outgoing")),
+            AndroidPickedFileRefs(context.contentResolver), scope, repository) { image, local, session, groupId ->
+            loader.remember(image, session, groupId)
+            localPreviews = localPreviews + (MediaSource.UploadedFile(image.path, groupId) to local)
+            onRemember?.invoke()
+        }
+        timeline.uploads = true
+        try {
+            repository.start()
+            repository.setForeground(true)
+            repository.awaitState { it.groupId == hostGroup && it.conversationId == taskId && it.cacheLoaded }
+            val input = File(folder.root, "collab-picked.png")
+            val bitmap = Bitmap.createBitmap(120, 60, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+            input.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            bitmap.recycle()
+            val selection = listOf(ComposerAttachment("collab-photo", Uri.fromFile(input),
+                PickedFile.describe(context.contentResolver, Uri.fromFile(input))))
+            val requestId = draft.requestId
+            draft.add(selection)
+            settled { runBlocking { draft.states()["collab-photo"] == AttachmentUploadState.Done } }
+
+            // 1. Composer send succeeds in host Group B even though signed-in session is Group A.
+            assertTrue(draft.send("hello collab", selection))
+            val sendCall = timeline.sends.first()
+            assertEquals(hostGroup, sendCall.getString("group"))
+            assertEquals(taskId, sendCall.getString("conversation"))
+
+            // 2. Pending/failed row carries host Group B and hits the same local preview & dimensions cache.
+            val failed = repository.awaitState { it.timeline.filterIsInstance<TimelineEntry.Pending>()
+                .any { pending -> pending.pending.status == PendingStatus.FAILED } }
+            val resolve = { attachment: surf.comma.android.chat.model.ChatAttachment ->
+                attachment.copy(
+                    dimensions = attachment.file.source?.let(loader::dimensions),
+                    preview = attachment.file.source?.let(localPreviews::get),
+                )
+            }
+            val pendingRow = mapConversation(failed, resolveMedia = resolve).rows.single { it.attachment != null }
+            val pendingSource = pendingRow.attachment!!.file.source as MediaSource.UploadedFile
+            assertEquals(hostGroup, pendingSource.groupId)
+            assertTrue(pendingRow.attachment.preview != null)
+            assertEquals(ImageDimensions(120, 60), pendingRow.attachment.dimensions)
+
+            // 3. Retry and confirmation stay on host Group B and match the exact same MediaSource key.
+            timeline.accept = true
+            repository.retry(requestId)
+            val confirmed = repository.awaitState { it.timeline.any { it is TimelineEntry.Message } }
+            val retryCall = timeline.calls.last { it.first == "chatView.retry" }.second
+            assertEquals(hostGroup, retryCall.getString("group"))
+            assertEquals(taskId, retryCall.getString("conversation"))
+            assertEquals(requestId, retryCall.getString("clientRequestId"))
+            val confirmedRow = mapConversation(confirmed, resolveMedia = resolve).rows.single { it.attachment != null }
+            assertEquals(pendingSource, confirmedRow.attachment!!.file.source)
+            assertEquals(pendingRow.attachment.preview, confirmedRow.attachment.preview)
+            assertEquals(ImageDimensions(120, 60), confirmedRow.attachment.dimensions)
+
+            // 4. Remote load for the confirmed row requests host Group B (never Group A).
+            val uploaded = timeline.calls.last { it.first == "chatView.attach" }.second.getJSONArray("files").getJSONObject(0)
+            downloads.serve(pendingSource.fileSource(hostGroup),
+                java.util.Base64.getDecoder().decode(uploaded.getJSONObject("bytes").getString("\$bytes")))
+            val view = ImageView(context)
+            val binding = loader.bind(view, confirmedRow.attachment.viewerItem() as ViewerImage.Remote, 120, visible = true)
+            settled { view.drawable != null }
+            assertEquals(hostGroup, downloads.calls.last { it.first == "downloads.start" }.second.getJSONObject("source").getString("group"))
+            binding.close()
+
+            // 5. Switching scope mid-send rejects the stale send before calling Core.
+            val staleSelection = listOf(ComposerAttachment("collab-photo-2", Uri.fromFile(input),
+                PickedFile.describe(context.contentResolver, Uri.fromFile(input))))
+            draft.add(staleSelection)
+            settled { runBlocking { draft.states()["collab-photo-2"] == AttachmentUploadState.Done } }
+            val sendsBefore = timeline.sends.size
+            val otherScope = surf.comma.android.auth.ConversationScope(
+                baseScope.generation, baseScope.accountId, "g-other", "task-other", baseScope.workspaceId
+            )
+            onRemember = { mutableScopes.value = otherScope }
+            assertFalse(draft.send("stale send", staleSelection))
+            assertEquals(sendsBefore, timeline.sends.size)
         } finally {
             draft.close(); repository.close(); loader.close()
         }
@@ -279,7 +391,7 @@ class AuthMediaHttpTest {
         val remembered = mutableListOf<UploadedImage>()
         // Only images are made ready on the device; the core never gets a video's bytes.
         val draft = ChatImageDraft(http, { error("a video is not an image") }, AndroidPickedFileRefs(context.contentResolver),
-            scope, repository) { image, _, _ -> remembered += image }
+            scope, repository) { image, _, _, _ -> remembered += image }
         try {
             repository.start()
             repository.setForeground(true)

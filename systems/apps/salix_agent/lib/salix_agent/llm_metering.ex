@@ -10,6 +10,14 @@ defmodule SalixAgent.LLMMetering do
   @callback before_llm_call(map()) :: {:ok, map()} | :ok | {:error, term()}
   @callback after_llm_call(map()) :: {:ok, map()} | :ok | {:error, term()}
 
+  @doc """
+  The hosted model allowance check alone (`BillingCore.LLMMetering.admit_model/1`),
+  for a platform key that serves a platform Router's request in `record`
+  billing, which asks no fee check.
+  """
+  @callback admit_model(map()) :: :ok | {:error, term()}
+  @optional_callbacks admit_model: 1
+
   def before_llm_call(fact), do: safe_call(:before_llm_call, fact)
 
   @doc """
@@ -77,12 +85,21 @@ defmodule SalixAgent.LLMMetering do
   def tenant_funded_route?(_llm), do: false
 
   @doc """
-  The dispatch option that asks `platform_admit/1` before a platform key
-  serves a platform Router's route in `deduct` billing
-  (`SalixAgent.AccountPool`).
+  The dispatch option (`platform_admit`) that `SalixAgent.AccountPool` asks
+  before a platform key serves a platform Router's route, with the route's
+  billing: `deduct` asks the fee check (`platform_admit/1`), `record` the
+  hosted model allowance alone (`platform_model_admit/1`). Every entry that
+  dispatches a platform Router's route sets it; without it the platform keys
+  of either billing do not serve, and the Tenant's own Profiles stay
+  candidates.
   """
-  @spec platform_admit_fun(map()) :: (-> :ok | {:ok, map()} | {:error, term()})
-  def platform_admit_fun(fact) when is_map(fact), do: fn -> platform_admit(fact) end
+  @spec platform_admit_fun(map()) :: (String.t() -> :ok | {:ok, map()} | {:error, term()})
+  def platform_admit_fun(fact) when is_map(fact) do
+    fn
+      "record" -> platform_model_admit(fact)
+      _deduct -> platform_admit(fact)
+    end
+  end
 
   defp route_scope(llm) do
     Enum.find_value(llm, fn
@@ -156,6 +173,36 @@ defmodule SalixAgent.LLMMetering do
 
       {:error, _reason} ->
         {:error, %{reason: "fee_control_error"}}
+    end
+  end
+
+  @doc """
+  The hosted model allowance check before a platform key serves a platform
+  Router's request in `record` billing (`SalixAgent.AccountPool`): the
+  request's meter fact, platform-funded and settled by `record`. The
+  platform records such a call at no charge, so no fee check runs, but a
+  model outside the billing account's allowance is refused. Answers `:ok`
+  or `{:error, decision}`, as `platform_admit/1` does.
+  """
+  def platform_model_admit(fact) when is_map(fact) do
+    impl = impl()
+
+    fact =
+      Map.merge(fact, %{
+        credential_scope: "platform",
+        tenant_account_pool: false,
+        settlement: "record"
+      })
+
+    result =
+      if SystemsRuntime.Proc.ensure_loaded?(impl) and function_exported?(impl, :admit_model, 1),
+        do: safe_call(:admit_model, fact),
+        else: :ok
+
+    case result do
+      :ok -> :ok
+      {:error, {:billing_unavailable, decision}} -> {:error, decision}
+      _failed -> {:error, %{reason: "hosted_model_policy_unavailable"}}
     end
   end
 

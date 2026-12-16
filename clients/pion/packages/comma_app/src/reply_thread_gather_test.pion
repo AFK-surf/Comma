@@ -120,7 +120,7 @@ fn rtg_assert_way(ys : Array[Double], from : Double, to : Double, label : String
   let mut between = 0
   let mut prev = from
   for i, y in ys {
-    debug_assert((y - prev) * dir >= -0.51, "\{label}: frame \{i} goes back: \{prev} -> \{y}")
+    debug_assert((y - prev) * dir >= -0.5, "\{label}: frame \{i} goes back: \{prev} -> \{y}")
     debug_assert((y - prev).abs() <= far * most + 1.0, "\{label}: frame \{i} jumps \{(y - prev).abs()} of \{far}")
     if (y - from).abs() > 1.0 && (y - to).abs() > 1.0 {
       between += 1
@@ -128,7 +128,7 @@ fn rtg_assert_way(ys : Array[Double], from : Double, to : Double, label : String
     prev = y
   }
   debug_assert(between >= 4, "\{label}: \{between} frames on the way between \{from} and \{to}: \{rtg_s(ys)}")
-  debug_assert((ys[ys.length() - 1] - to).abs() <= 0.51, "\{label}: it ends at \{to}, not \{ys[ys.length() - 1]}")
+  debug_assert((ys[ys.length() - 1] - to).abs() <= 0.5, "\{label}: it ends at \{to}, not \{ys[ys.length() - 1]}")
 }
 
 test "reply thread: the whole thread gathers above the composer, each message flown from its row and back, one of it drawn in every frame" {
@@ -366,7 +366,12 @@ test "reply thread: Back to bottom is the thread's own while it is open, by the 
   debug_assert(!seen_in_layer(newest), "the wheel took the thread up off its foot")
   debug_assert(rtg_back(t) == 1, "the thread off its own foot shows its own Back to bottom: \{rtg_back(t)}")
   t.click(view::Role::Button, label=msg("chat_back_to_bottom"))
-  t.run_for(600.0)
+  // Back to bottom puts the thread at its foot immediately. Its last row must stay there.
+  let foot = rtg_y(t, newest)
+  for _ in 0..<25 {
+    t.frame(ms=16.0)
+    debug_assert((rtg_y(t, newest) - foot).abs() <= 0.5, "no rebound after reaching the foot")
+  }
   debug_assert(m.reply_thread_root("t-smoke") == Some("u-0"), "Back to bottom keeps the thread open")
   debug_assert(seen_in_layer(newest) && rtg_back(t) == 0, "it brings the thread to its own foot, and goes")
   debug_assert((sc.drawn_now() - held).abs() <= 1.0, "the conversation under it not moved by it")
@@ -868,6 +873,58 @@ test "reply thread: a row taken for another message as the list scrolls replies 
     debug_assert(picked == "u-\{q.0}", "Reply on question \{q.0} picks it, not \{picked}")
     m.act(comma_app_state::AppAction::ClearReplyTarget)
     t.run_for(600.0)
+  }
+  rtg_done(t)
+}
+
+test "reply thread: Reply at the foot starts on both drawn rows and returns without reversing" {
+  let (msgs, _) = rtg_long()
+  let words = ["Confirm the deployment", "The deployment is ready"]
+  msgs.push(rtg_said("root", words[0], 3600))
+  msgs.push(rtg_agent("answer", words[1], 3660))
+  msgs.push(rtg_said("later", "Next topic", 3720))
+  msgs.push(rtg_agent("last", "Other work", 3780))
+  let m = rtg_model(msgs, [rtg_link("answer", "root", "root")])
+  let (t, made) = rtg_page(m)
+  let sc = made[made.length() - 1]
+  let (x, y) = drawn_at(t, words[1])
+  t.right_click(x + 4.0, y + 4.0)
+  t.run_for(400.0)
+  let before = [rtg_y(t, words[0]), rtg_y(t, words[1])]
+  debug_assert(sc.follows_now() && sc.most() > 0.0 && (sc.most() - sc.drawn_now()).abs() < 0.5, "following the foot")
+  let track = fn() -> Array[Array[Double]] {
+    let ys : Array[Array[Double]] = [[], []]
+    // click and tap already drew the first frame. Do not advance past it.
+    for f in 0..<25 {
+      if f > 0 {
+        t.frame(ms=if f % 3 == 1 { 16.0 } else { 17.0 })
+      }
+      for i, w in words {
+        ys[i].push(rtg_y(t, w))
+      }
+    }
+    ys
+  }
+  let height = fn() { t.get(view::Role::ScrollArea, label=msg("chat_region")).rect.3 }
+  let h = height()
+  let scroll = sc.drawn_now()
+  t.click(view::Role::MenuItem, label=msg("chat_reply"))
+  let dy = sc.drawn_now() - scroll
+  let dh = height() - h
+  let enter = track()
+  let layer = t.get(view::Role::Group, label=msg("chat_reply_thread"))
+  t.tap(700.0, layer.rect.1 + 8.0)
+  let leave = track()
+  debug_assert(dy == 0.0 && dh == 0.0, "scroll delta \{dy}, height delta \{dh}, before \{rtg_s(before)}, root \{rtg_s(enter[0])}, reply \{rtg_s(enter[1])}, back root \{rtg_s(leave[0])}, back reply \{rtg_s(leave[1])}")
+  for i, w in words {
+    let end = enter[i][24]
+    for y in enter[i] {
+      debug_assert(y >= before[i] - 0.5, "\{w} moved above its row: \{before[i]} -> \{y}")
+    }
+    debug_assert((leave[i][0] - end).abs() <= 0.5, "\{w} leaves from its gathered position")
+    debug_assert((enter[i][0] - before[i]).abs() <= 0.5 && end > before[i], "\{w} starts at \{before[i]}: \{rtg_s(enter[i])}")
+    rtg_assert_way(enter[i], before[i], end, w)
+    rtg_assert_way(leave[i], end, before[i], w)
   }
   rtg_done(t)
 }

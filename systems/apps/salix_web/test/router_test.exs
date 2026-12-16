@@ -899,6 +899,82 @@ defmodule SalixWeb.RouterTest do
     # Comma release uses this non-credentialed preflight contract to prove that
     # Salix control-plane paths were not captured by CommaWeb Cookie authority.
     assert Req.Response.get_header(resp, "access-control-allow-credentials") == []
+    assert Req.Response.get_header(resp, "vary") == ["origin"]
+    assert Req.Response.get_header(resp, "x-frame-options") == ["DENY"]
+  end
+
+  test "v1 CORS preflight rejects origins outside the allowlist" do
+    for origins <- [
+          ["https://evil.example.com"],
+          ["null"],
+          [""],
+          ["http://127.0.0.1:5173", "https://evil.example.com"]
+        ] do
+      conn = salix_preflight(origins)
+      assert conn.status == 403
+      assert conn.halted
+      assert Jason.decode!(conn.resp_body) == %{"error" => "origin_not_allowed"}
+      assert Plug.Conn.get_resp_header(conn, "vary") == ["origin"]
+      assert Plug.Conn.get_resp_header(conn, "x-frame-options") == ["DENY"]
+      assert_no_cors_grant(conn)
+    end
+  end
+
+  test "v1 CORS preflight without an Origin returns no grant" do
+    conn = salix_preflight([])
+    assert conn.status == 204
+    assert conn.halted
+    assert Plug.Conn.get_resp_header(conn, "vary") == ["origin"]
+    assert_no_cors_grant(conn)
+  end
+
+  test "an empty Salix allowlist rejects the Comma development origin" do
+    previous = SystemsRuntime.get_env(:salix_web, :allowed_origins)
+    SystemsRuntime.put_env(:salix_web, :allowed_origins, [])
+    on_exit(fn -> restore_env(:salix_web, :allowed_origins, previous) end)
+
+    conn = salix_preflight(["http://127.0.0.1:5173"])
+    assert conn.status == 403
+    assert_no_cors_grant(conn)
+  end
+
+  test "a non-preflight request with an unlisted Origin reaches the route and varies on Origin" do
+    conn =
+      Plug.Test.conn(:get, "/health")
+      |> Plug.Conn.put_req_header("origin", "https://evil.example.com")
+      |> Plug.Conn.put_resp_header("vary", "Accept-Encoding, Origin, origin")
+      |> SalixWeb.Router.call(SalixWeb.Router.init([]))
+
+    assert conn.status == 200
+    assert Plug.Conn.get_resp_header(conn, "vary") == ["Accept-Encoding, Origin"]
+    assert Plug.Conn.get_resp_header(conn, "x-frame-options") == ["DENY"]
+    assert Plug.Conn.get_resp_header(conn, "x-content-type-options") == ["nosniff"]
+    assert Plug.Conn.get_resp_header(conn, "referrer-policy") == ["no-referrer"]
+
+    assert Plug.Conn.get_resp_header(conn, "permissions-policy") == [
+             "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+           ]
+
+    assert Plug.Conn.get_resp_header(conn, "content-security-policy") == [
+             "frame-ancestors 'none'"
+           ]
+
+    assert_no_cors_grant(conn)
+  end
+
+  defp salix_preflight(origins) do
+    conn = Plug.Test.conn(:options, "/v1/admin/tenants")
+    origin_headers = Enum.map(origins, &{"origin", &1})
+
+    %{conn | req_headers: origin_headers ++ conn.req_headers}
+    |> SalixWeb.Router.call(SalixWeb.Router.init([]))
+  end
+
+  defp assert_no_cors_grant(conn) do
+    refute Enum.any?(conn.resp_headers, fn {name, _} ->
+             String.starts_with?(name, "access-control-allow-") or
+               name == "access-control-max-age"
+           end)
   end
 
   test "materializes managed OAuth and its MCP binding through the unified integration route" do

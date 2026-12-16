@@ -1,9 +1,10 @@
 // The Android screen source (src/screens/android.ts) against a fake adb and a fake scrcpy program: never a real adb,
 // device or emulator. The fake is reached by its absolute path alone, and no test here looks on PATH.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -668,44 +669,53 @@ esac
 test("adb's devices are followed as the screens are asked for, and let go of a while after with none there", SKIP, async () => {
   const saved = wall.after;
   const due: [number, () => void][] = [];
-  wall.after = (ms, f) => (due.push([ms, f]), () => {});
   const dir = mkdtempSync(join(tmpdir(), "android-rest-"));
   dirs.push(dir);
   const adb = join(dir, "adb");
-  const started = join(dir, "started"), stopped = join(dir, "stopped");
-  followed(started, stopped);
   writeFileSync(adb, `#!/bin/sh
-case "$*" in
-  track-devices*)
-    trap 'echo x >> "${stopped}"; kill "$held"; exit 0' TERM
-    sleep 60 > /dev/null 2>&1 &
-    held=$!
-    printf '0000'
-    echo x >> "${started}"
-    wait ;;
-esac
-`);
-  chmodSync(adb, 0o755);
+printf '0000'
+exec sleep 60
+`, { mode: 0o755 });
+  const processes = channel("child_process");
+  // Node publishes the child before it sets spawnargs. Check the arguments once spawn returns.
+  const children: ChildProcess[] = [];
+  const capture = (message: unknown) => children.push((message as { process: ChildProcess }).process);
+  const spawned = () => children.filter((c) => c.spawnfile === adb && c.spawnargs.length === 3 && c.spawnargs[1] === "track-devices" && c.spawnargs[2] === "-l");
   let looked = 0;
   const androids = new AndroidScreens({ screens: makeScreens(), adb: () => (looked++, adb), serverPort: SERVER_PORT, file: adb });
-  const count = (path: string) => readFileSync(path, "utf8").length / 2;
+  const refresh = async (n: number) => {
+    const ready = androids.refresh();
+    const followers = spawned();
+    assert.equal(followers.length, n);
+    const child = followers[n - 1]!;
+    const closed = once(child, "close");
+    // The first refresh waits for the listing. A later refresh can return before its new child says anything.
+    const listing = n === 1 ? ready : Promise.all([ready, once(child.stdout!, "data")]).then(([, [data]]) => {
+      assert.equal(data.toString(), "0000");
+    });
+    await Promise.race([listing, closed.then(([code, signal]) => assert.fail(`adb closed before its listing: ${code ?? signal}`))]);
+    return { child, closed };
+  };
+  processes.subscribe(capture);
+  wall.after = (ms, f) => (due.push([ms, f]), () => {});
   try {
     assert.equal(looked, 0, "not from the start");
-    void androids.refresh();
-    await until(() => count(started) === 1);
-    // The while after it, none there: let go of, and not followed again by itself.
+    const first = await refresh(1);
     for (const [ms, f] of due.splice(0)) if (ms >= 60_000) f();
-    await until(() => count(stopped) === 1);
-    // (a wrong follow-up of the process's end has no event: turns of the loop give it the time to show, and a passing
-    // run does not rest on them)
-    for (let i = 0; i < 200; i++) await readFile(started);
+    assert.ok(first.child.killed, "idle adb did not receive a stop request");
+    // The source registered its close handler first, so any retry is on the clock when this await resumes.
+    assert.deepEqual(await first.closed, [null, "SIGTERM"]);
     assert.deepEqual(due.map(([ms]) => ms), []);
-    assert.equal(count(started), 1);
-    void androids.refresh();
-    await until(() => count(started) === 2);
+    assert.equal(spawned().length, 1);
+    const second = await refresh(2);
+    assert.notEqual(second.child, first.child);
+    androids.close();
+    assert.deepEqual(await second.closed, [null, "SIGTERM"]);
   } finally {
+    processes.unsubscribe(capture);
     wall.after = saved;
     androids.close();
+    for (const child of spawned()) if (!child.killed && child.exitCode === null && child.signalCode === null) child.kill();
   }
 });
 

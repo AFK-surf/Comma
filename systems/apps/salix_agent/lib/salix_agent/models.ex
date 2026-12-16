@@ -33,6 +33,37 @@ defmodule SalixAgent.Models do
     end
 
   @anthropic_efforts anthropic_efforts
+
+  # `{source, downcased request id} => catalog id`. Two catalog models that
+  # share a request id at one source would make a route ambiguous: the
+  # catalog fails to compile.
+  route_ids =
+    for model <- @list,
+        {source, %{"model" => request}} <-
+          Map.to_list(model["routes"]) ++ Map.to_list(model["listed_routes"] || %{}),
+        reduce: %{} do
+      acc ->
+        key = {source, String.downcase(request)}
+        id = model["id"]
+
+        case acc do
+          %{^key => other} when other != id ->
+            raise "model catalog route #{inspect(key)} names #{other} and #{id}"
+
+          _ ->
+            Map.put(acc, key, id)
+        end
+    end
+
+  @route_ids route_ids
+
+  # Billing provider names (`SalixAgent.LLMProvider.normalize_provider/1`)
+  # that differ from catalog source ids.
+  @provider_sources %{
+    "gemini" => ["gemini", "google"],
+    "kimi" => ["kimi", "moonshotai", "moonshotai-cn", "kimi-code"],
+    "glm" => ["glm", "zai", "zai-coding-cn"]
+  }
   @recent_months 3
 
   @doc "The price and model data the catalog was generated from."
@@ -182,6 +213,68 @@ defmodule SalixAgent.Models do
     else
       _ -> :error
     end
+  end
+
+  @doc """
+  The catalog id of the model that `provider` serves for `request_model`,
+  the id an outbound request names (`~deepseek/deepseek-flash-latest` at
+  `openrouter` is `deepseek-flash`). Without a matching route, a request
+  that names a catalog id itself maps to it when that model's vendor is the
+  provider. `:error` otherwise.
+  """
+  @spec catalog_id(term(), term()) :: {:ok, String.t()} | :error
+  def catalog_id(provider, request_model)
+      when is_binary(provider) and is_binary(request_model) do
+    provider = provider |> String.trim() |> String.downcase()
+    request = String.trim(request_model)
+    sources = Map.get(@provider_sources, provider, [provider])
+
+    Enum.find_value(sources, fn source ->
+      case Map.fetch(@route_ids, {source, String.downcase(request)}) do
+        {:ok, id} -> {:ok, id}
+        :error -> nil
+      end
+    end) ||
+      case Map.fetch(@by_id, request) do
+        {:ok, %{"vendor" => vendor}} -> if vendor in sources, do: {:ok, request}, else: :error
+        :error -> :error
+      end
+  end
+
+  def catalog_id(_provider, _request_model), do: :error
+
+  @doc """
+  Whether a hosted model policy (`BillingCore.HostedModels`) allows the
+  catalog model `id`: an `unrestricted` policy allows every model; an
+  allowlist allows the ids in `models` and the catalog models whose
+  `(vendor, family)` is in `families`, matched exactly.
+  """
+  @spec policy_allows?(map(), String.t()) :: boolean()
+  def policy_allows?(%{"mode" => "unrestricted"}, _id), do: true
+
+  def policy_allows?(%{"mode" => "allowlist"} = policy, id) when is_binary(id) do
+    id in (policy["models"] || []) or
+      case get(id) do
+        {:ok, %{"vendor" => vendor, "family" => family}} ->
+          %{"vendor" => vendor, "family" => family} in (policy["families"] || [])
+
+        _ ->
+          false
+      end
+  end
+
+  def policy_allows?(_policy, _id), do: false
+
+  @doc """
+  The catalog ids an allowlist policy names: its `models` that are in the
+  catalog and every catalog model of its `families`, in catalog order.
+  `:all` for an unrestricted policy.
+  """
+  @spec policy_model_ids(map()) :: [String.t()] | :all
+  def policy_model_ids(%{"mode" => "unrestricted"}), do: :all
+
+  def policy_model_ids(policy) when is_map(policy) do
+    for model <- @list, policy_allows?(policy, model["id"]), do: model["id"]
   end
 
   @doc "Catalog models that at least one of the given sources serves."

@@ -87,6 +87,15 @@ defmodule BillingCore.Pricing do
     end
   end
 
+  @doc """
+  Whether metering prices the LLM token components of `(provider, sku)` by
+  context tier (`component:short_context` and `component:long_context`,
+  `lookup_component/2`) rather than as the bare component.
+  """
+  @spec context_tiered?(String.t(), String.t()) :: boolean()
+  def context_tiered?(provider, sku),
+    do: is_integer(context_threshold(%{provider: provider, sku: sku}))
+
   @openai_long_context_skus for base <- ~w(gpt-6-sol gpt-6-astra gpt-6-luna gpt-6.1-sol),
                                 name <- [base, "openai/" <> base],
                                 do: name

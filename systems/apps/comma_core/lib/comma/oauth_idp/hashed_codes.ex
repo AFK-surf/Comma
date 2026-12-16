@@ -19,6 +19,12 @@ defmodule Comma.OauthIdp.HashedCodes do
   the code — deliberately: an authorization code is single-presentation,
   and a probe by an attacker must not leave it alive.
 
+  **Issuer binding**: `create/1` stores the issuer of the request that
+  issued the code (`Comma.OauthIdp.request_issuer/0`) in the same
+  transaction; `get_by/1` claims the code and returns it only when the
+  token request's issuer is the same. `NULL` (codes issued before the
+  binding) is the primary issuer.
+
   The struct returned by a successful claim carries `revoked_at: nil`
   so the core's own validity check passes for the single winner; the
   core's post-issuance `revoke/1` then finds the row already revoked and
@@ -40,17 +46,23 @@ defmodule Comma.OauthIdp.HashedCodes do
   def get_by(value: value, redirect_uri: redirect_uri) do
     hashed = OauthIdp.hash_token(value)
 
+    # `issuer` is not a field of Boruta's schema; it is read as a column.
     claim =
       from(t in Ecto.Token,
         where:
           t.type == "code" and t.value == ^hashed and t.redirect_uri == ^redirect_uri and
-            is_nil(t.revoked_at)
+            is_nil(t.revoked_at),
+        select: fragment("issuer")
       )
 
     case repo().update_all(claim, set: [revoked_at: SystemsClock.utc_now()]) do
-      {1, _} ->
-        row = repo().one!(from(t in Ecto.Token, where: t.type == "code" and t.value == ^hashed))
-        %{OauthMapper.to_oauth_schema(row) | revoked_at: nil}
+      {1, [issuer]} ->
+        # A code presented at another issuer's token endpoint is burned and
+        # fails like an unknown code (OAuth mix-up defense).
+        if OauthIdp.stored_issuer(issuer) == OauthIdp.request_issuer() do
+          row = repo().one!(from(t in Ecto.Token, where: t.type == "code" and t.value == ^hashed))
+          %{OauthMapper.to_oauth_schema(row) | revoked_at: nil}
+        end
 
       {0, _} ->
         nil
@@ -91,13 +103,26 @@ defmodule Comma.OauthIdp.HashedCodes do
     hashed_changeset =
       put_change(changeset, :value, OauthIdp.hash_token(plaintext))
 
-    case repo().insert(hashed_changeset) do
-      {:ok, row} ->
-        {:ok, %{OauthMapper.to_oauth_schema(row) | value: plaintext}}
+    issuer = OauthIdp.request_issuer()
 
-      {:error, changeset} ->
-        {:error, "Could not create code : #{Ecto.Errors.message_from_changeset(changeset)}"}
-    end
+    # The code and its issuer binding are written in one transaction, so no
+    # code row ever exists without its issuer.
+    repo().transaction(fn ->
+      case repo().insert(hashed_changeset) do
+        {:ok, row} ->
+          {1, _} =
+            repo().update_all(from(t in "oauth_tokens", where: t.id == type(^row.id, :binary_id)),
+              set: [issuer: issuer]
+            )
+
+          %{OauthMapper.to_oauth_schema(row) | value: plaintext}
+
+        {:error, changeset} ->
+          repo().rollback(
+            "Could not create code : #{Ecto.Errors.message_from_changeset(changeset)}"
+          )
+      end
+    end)
   end
 
   @impl Boruta.Oauth.Codes

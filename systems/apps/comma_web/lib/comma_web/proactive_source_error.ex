@@ -62,6 +62,8 @@ defmodule CommaWeb.ProactiveSourceError do
 
   @billing_cancel_tokens ~w(
     insufficient_credits
+    model_not_in_plan
+    hosted_model_policy_conflict
     account_inactive
     missing_account
     sandbox_restricted

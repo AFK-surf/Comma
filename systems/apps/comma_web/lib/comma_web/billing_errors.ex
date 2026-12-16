@@ -6,7 +6,8 @@ defmodule CommaWeb.BillingErrors do
 
   alias Salix.Bindings.AgentConversations
 
-  @known_reasons ~w(insufficient_credits account_inactive missing_account sandbox_restricted)
+  @known_reasons ~w(insufficient_credits account_inactive missing_account sandbox_restricted
+                     model_not_in_plan hosted_model_policy_conflict)
 
   @doc "Allowlisted billing denial reason extracted from a FeeControl decision or reason string."
   @spec billing_reason(term()) :: String.t()

@@ -1322,7 +1322,6 @@
   "apps/salix_store/test/search_document_envelope_test.exs": 0.2,
   "apps/salix_store/test/segment_log_test.exs": 0.1,
   "apps/salix_store/test/service_routes_test.exs": 0.3,
-  "apps/salix_store/test/session_handoffs_test.exs": 0.1,
   "apps/salix_store/test/session_identity_migration_e2e_test.exs": 0.0,
   "apps/salix_store/test/sig_v4_presign_test.exs": 0.0,
   "apps/salix_store/test/slack_group_triage_test.exs": 0.3,

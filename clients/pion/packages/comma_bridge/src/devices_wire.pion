@@ -128,7 +128,7 @@ fn device_kind(d : comma_protocol::DeviceRecord) -> String {
   }
 }
 
-fn device_row(d : comma_protocol::DeviceRecord, now : Int64) -> comma_app_state::DeviceRow {
+fn device_row(d : comma_protocol::DeviceRecord, now : Int64, via : (String) -> String) -> comma_app_state::DeviceRow {
   let runtimes : Array[comma_app_state::DeviceRuntimeRow] = []
   for r in d.runtimes {
     runtimes.push(comma_app_state::DeviceRuntimeRow::{
@@ -148,6 +148,7 @@ fn device_row(d : comma_protocol::DeviceRecord, now : Int64) -> comma_app_state:
     connected: d.connected,
     access: d.access,
     station_id: d.station_id,
+    link: via(d.station_id),
     screen_view: d.screen_view,
     tasks_readiness: d.tasks_readiness,
     task_models: d.task_models,
@@ -164,18 +165,18 @@ fn device_row(d : comma_protocol::DeviceRecord, now : Int64) -> comma_app_state:
 }
 
 ///|
-/// Settings › Devices' part of the model as the core holds it.
-pub fn devices_feed_of(v : comma_core::SettingsDevicesView) -> comma_app_state::DevicesFeed {
+/// Settings › Devices' part of the model as the core holds it, with how this device reaches each station now (`via`).
+pub fn devices_feed_of(v : comma_core::SettingsDevicesView, via~ : (String) -> String = fn(_s) { "" }) -> comma_app_state::DevicesFeed {
   let rows : Array[comma_app_state::DeviceRow] = []
   for d in v.devices {
-    rows.push(device_row(d, v.now))
+    rows.push(device_row(d, v.now, via))
   }
   comma_app_state::DevicesFeed::{
     workspace: v.workspace,
     local: v.local,
     local_resolving: v.local_resolving,
     rows,
-    cloud: match v.cloud { Some(c) => Some(device_row(c, v.now)); None => None },
+    cloud: match v.cloud { Some(c) => Some(device_row(c, v.now, via)); None => None },
     has_more: v.has_more,
     loaded: !v.loading,
     loading: v.loading,
@@ -200,7 +201,8 @@ fn Bridge::devices_from_core(self : Bridge) -> Unit {
     return
   }
   x.seen = ver
-  let base = devices_feed_of(core.settings_devices())
+  let shown = core.settings_devices()
+  let base = devices_feed_of(shown, via=fn(station) { core.station_via(shown.workspace, station) })
   let feed = if x.local_access_err != "" && x.local_access_ws == base.workspace && !base.access_failed {
     comma_app_state::DevicesFeed::{ ..base, access_failed: true, access_error: x.local_access_err }
   } else {

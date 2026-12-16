@@ -161,7 +161,8 @@ fn Core::restore_workspace_meta(self : Core, v : json::Json) -> Unit {
 
 // Before a new list is kept (`#noteLost`): the workspace worked in gone from it and not one that recovers by itself
 // is lost; a lost one listed again is worked in again.
-fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Workspace]) -> Unit {
+fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Workspace]) -> Bool {
+  let mut restored = false
   let listed = fn(id : String) -> Bool {
     for w in after {
       if w.id == id {
@@ -178,6 +179,7 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
         self.current_workspace = Some(l.id)
         self.clear_task_previews()
         self.keep_lost()
+        restored = true
       }
     None =>
       match self.current_workspace {
@@ -187,6 +189,7 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
               if !listed(id) && !recovers(match self.ws_meta.get(id) { Some((k, _, _)) => k; None => "" }) {
                 self.lost_ws = Some(LostWorkspaceInfo::{ id, name: w.name, org_name: self.workspace_org_name(id) })
                 self.current_workspace = None
+                self.invalidate_task_list_reads()
                 self.forget_recommendations()
                 self.forget_upcoming_meetings()
                 self.clear_task_previews()
@@ -199,4 +202,5 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
   }
   self.ws_meta = meta
   self.keep_rights(v)
+  restored
 }

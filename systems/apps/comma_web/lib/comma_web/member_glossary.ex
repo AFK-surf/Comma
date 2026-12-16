@@ -61,7 +61,18 @@ defmodule CommaWeb.MemberGlossary do
     ]
 
   require Logger
-  alias CommaWeb.{HomeMail, ProactivePeriodicRetry, RecommendationRenderer, RecommendationRuntime}
+  import Ecto.Query, only: [from: 2]
+  alias Comma.Data.{RecommendationProfile, Workspace}
+  alias Comma.Repo
+
+  alias CommaWeb.{
+    HomeMail,
+    ProactiveCheck,
+    ProactivePeriodicRetry,
+    RecommendationRenderer,
+    RecommendationRuntime
+  }
+
   alias Salix.Bindings.MeetingGlossary
   alias SalixAgent.{AgentActor, AgentWorkspace, StorageAuthorization}
   alias SalixIM.Conversations
@@ -85,13 +96,39 @@ defmodule CommaWeb.MemberGlossary do
   @entry ~r/\A-\s+(.*?)\s*→\s*(.+?)（(correction|name) (\d{4}-\d{2}-\d{2})）\s*\z/u
 
   @doc "Queues today's refresh for a Workspace; later calls the same day join it."
-  def enqueue(workspace_id) when is_binary(workspace_id) do
-    %{"workspace_id" => workspace_id, "date" => Date.to_iso8601(today())}
-    |> new()
-    |> then(&Oban.insert(Comma.Oban, &1))
+  def enqueue(workspace_id, opts \\ [])
+
+  def enqueue(workspace_id, opts) when is_binary(workspace_id) and is_list(opts) do
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+
+    if not bypass_billing? and owner_billing_cooldown_active?(workspace_id) do
+      {:ok, :billing_cooldown}
+    else
+      %{"workspace_id" => workspace_id, "date" => Date.to_iso8601(today())}
+      |> new()
+      |> then(&Oban.insert(Comma.Oban, &1))
+    end
   end
 
-  def enqueue(_workspace_id), do: :ok
+  def enqueue(_workspace_id, _opts), do: :ok
+
+  defp owner_billing_cooldown_active?(workspace_id) do
+    case Repo.one(
+           from(w in Workspace,
+             join: p in RecommendationProfile,
+             on: p.workspace_id == w.id and p.user_id == w.owner_user_id,
+             where: w.id == ^workspace_id,
+             select: p.id,
+             limit: 1
+           )
+         ) do
+      profile_id when is_binary(profile_id) ->
+        ProactiveCheck.billing_cooldown_active?(profile_id)
+
+      _ ->
+        false
+    end
+  end
 
   @impl Oban.Worker
   def timeout(_job), do: 120_000

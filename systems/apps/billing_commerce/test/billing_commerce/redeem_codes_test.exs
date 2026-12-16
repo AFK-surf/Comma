@@ -53,7 +53,7 @@ defmodule BillingCommerce.RedeemCodesTest do
     assert {:ok, %{data: []}} = RedeemCodes.list_redemptions(%{redeem_code_id: code_id})
   end
 
-  test "admin command id deduplicates code creation without replaying plaintext" do
+  test "committed code creation can replay after issuance closes without replaying plaintext" do
     attrs = %{
       admin_command_id: SystemsRuntime.Proc.uuid(),
       code: "comma-admin-command-once",
@@ -67,7 +67,16 @@ defmodule BillingCommerce.RedeemCodesTest do
     assert {:ok, %{id: code_id, code: "COMMA-ADMIN-COMMAND-ONCE"}} =
              RedeemCodes.create_code(attrs)
 
-    assert {:already_applied, replay} = RedeemCodes.create_code(attrs)
+    {:ok, command} = BillingCommerce.RedeemCodeCommands.legacy_create(attrs)
+    closed = fn _ -> {:error, :plan_not_purchasable} end
+    assert {:already_applied, replay} = RedeemCodes.create_code(command, closed)
+
+    assert {:error, :plan_not_purchasable} =
+             RedeemCodes.create_code(
+               %{command | admin_command_id: SystemsRuntime.Proc.uuid()},
+               closed
+             )
+
     assert replay.id == code_id
     refute Map.has_key?(replay, :code)
   end

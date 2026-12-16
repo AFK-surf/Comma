@@ -87,6 +87,14 @@ structure CacheFacts where
   model : Option String := none
   protocol : Option String := none
   manual : Option Manual := none
+  /-- Optional evictable (variable history) token count for marginal `cold_cache` sizing. -/
+  evictableTokens : Option Nat := none
+  /-- Optional minimum evictable tokens for marginal `cold_cache` (defaults to `coldFrom`). -/
+  marginalMinTokens : Option Nat := none
+  /-- Estimated cold-write cost (micro-USD) of keeping the full context in this generation. -/
+  keepCostMicros : Option Nat := none
+  /-- Estimated cold-write cost (micro-USD) of rebuilding the new generation after handover. -/
+  handoverCostMicros : Option Nat := none
   deriving Repr, Inhabited
 
 /-- From this many prompt tokens a cold or switched context is worth a new generation. -/
@@ -117,13 +125,34 @@ def expired (f : CacheFacts) (c : Call) : Bool :=
   | none => false
   | some ttl => decide (max c.atMs (f.touchMs.getD 0) + ttl < f.nowMs)
 
+/-- Marginal `cold_cache` decision when marginal mode is active (`evictableTokens` is `some`).
+Requires both `evictable ≥ minTok` and `keepCost - handoverCost ≥ threshold f`. When
+`evictableTokens` is `some` but either cost is missing (unpriced model), returns `some false`
+so marginal mode does not fall back to legacy total-token sizing. Returns `none` when
+`evictableTokens` is `none` (legacy mode). -/
+def marginalWorth (f : CacheFacts) : Option Bool :=
+  match f.evictableTokens with
+  | none => none
+  | some evictable =>
+    match f.keepCostMicros, f.handoverCostMicros with
+    | some keepCost, some handoverCost =>
+      let minTok := f.marginalMinTokens.getD coldFrom
+      some (decide (minTok ≤ evictable) && decide (threshold f ≤ keepCost - handoverCost))
+    | _, _ => some false
+
 /-- The context is worth rereading in a new generation: the Session's choice; else the Group's
-default, with a zero threshold for every expired cache, a large context, or a reread that costs
-at least the threshold. -/
+default, with a zero threshold for every expired cache, marginal savings when marginal mode is
+active, or (legacy mode) a large context or a reread that costs at least the threshold. -/
 def coldWorth (f : CacheFacts) (tokens : Nat) : Bool :=
   match f.override with
   | some choice => choice
-  | none => f.enabled && (threshold f == 0 || decide (coldFrom ≤ tokens) || pricedAbove f)
+  | none =>
+    if !f.enabled then false
+    else if threshold f == 0 then true
+    else
+      match marginalWorth f with
+      | some w => w
+      | none => decide (coldFrom ≤ tokens) || pricedAbove f
 
 /-- `cold_cache` for call `c`. -/
 def cold (f : CacheFacts) (c : Call) : Bool := expired f c && coldWorth f c.tokens

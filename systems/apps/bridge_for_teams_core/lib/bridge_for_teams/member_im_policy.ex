@@ -35,13 +35,15 @@ defmodule BridgeForTeams.MemberImPolicy do
   @type policy :: %{
           require_directory_email_match: boolean(),
           personal_im_attribution_suffix: boolean(),
-          disabled_personal_im_capabilities: [String.t()]
+          disabled_personal_im_capabilities: [String.t()],
+          standing_memory_enabled: boolean()
         }
 
   @default_policy %{
     require_directory_email_match: false,
     personal_im_attribution_suffix: false,
-    disabled_personal_im_capabilities: []
+    disabled_personal_im_capabilities: [],
+    standing_memory_enabled: true
   }
 
   @doc "Ordered list of controllable personal IM capability packs (aligned with `ScopeCatalog.capabilities/0`)."
@@ -55,7 +57,8 @@ defmodule BridgeForTeams.MemberImPolicy do
       require_directory_email_match: org.require_directory_email_match == true,
       personal_im_attribution_suffix: org.personal_im_attribution_suffix == true,
       disabled_personal_im_capabilities:
-        normalize_stored_capabilities(org.disabled_personal_im_capabilities)
+        normalize_stored_capabilities(org.disabled_personal_im_capabilities),
+      standing_memory_enabled: org.standing_memory_enabled != false
     }
   end
 
@@ -69,15 +72,16 @@ defmodule BridgeForTeams.MemberImPolicy do
                  where: o.id == ^uuid,
                  select:
                    {o.require_directory_email_match, o.personal_im_attribution_suffix,
-                    o.disabled_personal_im_capabilities}
+                    o.disabled_personal_im_capabilities, o.standing_memory_enabled}
                )
              ) do
-          {require_match, force_suffix, disabled_caps} ->
+          {require_match, force_suffix, disabled_caps, standing_memory_enabled} ->
             {:ok,
              %{
                require_directory_email_match: require_match == true,
                personal_im_attribution_suffix: force_suffix == true,
-               disabled_personal_im_capabilities: normalize_stored_capabilities(disabled_caps)
+               disabled_personal_im_capabilities: normalize_stored_capabilities(disabled_caps),
+               standing_memory_enabled: standing_memory_enabled != false
              }}
 
           nil ->
@@ -133,6 +137,12 @@ defmodule BridgeForTeams.MemberImPolicy do
                   requested,
                   :disabled_personal_im_capabilities,
                   before.disabled_personal_im_capabilities
+                ),
+              standing_memory_enabled:
+                Map.get(
+                  requested,
+                  :standing_memory_enabled,
+                  before.standing_memory_enabled
                 )
             }
 
@@ -181,7 +191,11 @@ defmodule BridgeForTeams.MemberImPolicy do
       Map.has_key?(attrs, :disabled_personal_im_capabilities) or
         Map.has_key?(attrs, "disabled_personal_im_capabilities")
 
-    if not has_match? and not has_suffix? and not has_disabled? do
+    has_standing_memory? =
+      Map.has_key?(attrs, :standing_memory_enabled) or
+        Map.has_key?(attrs, "standing_memory_enabled")
+
+    if not has_match? and not has_suffix? and not has_disabled? and not has_standing_memory? do
       {:error, :invalid_policy}
     else
       with {:ok, map1} <-
@@ -200,8 +214,16 @@ defmodule BridgeForTeams.MemberImPolicy do
                "personal_im_attribution_suffix",
                has_suffix?
              ),
-           {:ok, map3} <- maybe_put_disabled_capabilities(map2, attrs, has_disabled?) do
-        {:ok, map3}
+           {:ok, map3} <- maybe_put_disabled_capabilities(map2, attrs, has_disabled?),
+           {:ok, map4} <-
+             maybe_put_bool(
+               map3,
+               attrs,
+               :standing_memory_enabled,
+               "standing_memory_enabled",
+               has_standing_memory?
+             ) do
+        {:ok, map4}
       end
     end
   end
@@ -283,12 +305,14 @@ defmodule BridgeForTeams.MemberImPolicy do
         "before" => %{
           "require_directory_email_match" => before.require_directory_email_match,
           "personal_im_attribution_suffix" => before.personal_im_attribution_suffix,
-          "disabled_personal_im_capabilities" => before.disabled_personal_im_capabilities
+          "disabled_personal_im_capabilities" => before.disabled_personal_im_capabilities,
+          "standing_memory_enabled" => before.standing_memory_enabled
         },
         "after" => %{
           "require_directory_email_match" => next.require_directory_email_match,
           "personal_im_attribution_suffix" => next.personal_im_attribution_suffix,
-          "disabled_personal_im_capabilities" => next.disabled_personal_im_capabilities
+          "disabled_personal_im_capabilities" => next.disabled_personal_im_capabilities,
+          "standing_memory_enabled" => next.standing_memory_enabled
         }
       }
     })

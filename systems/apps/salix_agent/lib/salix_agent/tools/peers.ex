@@ -53,6 +53,8 @@ defmodule SalixAgent.Tools.Peers do
       and the process-wide serialization gate are not ported.
   """
 
+  require SystemsRuntime.Proc
+
   alias SalixAgent.{
     AgentActor,
     AgentControl,
@@ -290,11 +292,6 @@ defmodule SalixAgent.Tools.Peers do
       ctx
     )
 
-    SalixAgent.TriageWriteGuard.authorize_events!(
-      [%{"type" => "vfs_write", "path" => c.dst_path}],
-      ctx
-    )
-
     {stream, reported_size} = read_copy_source(ctx, c.src_env, c.src_path)
     {stream, count_fn} = counted_stream(stream)
 
@@ -357,7 +354,6 @@ defmodule SalixAgent.Tools.Peers do
     # A copy into a peer's VFS commits here rather than as one of this call's
     # events, so it answers to the Group's memory writers itself.
     SalixAgent.Tools.Memory.authorize_events!([event], ctx)
-    SalixAgent.TriageWriteGuard.authorize_events!([event], ctx)
 
     billing_context =
       Map.get(ctx, :billing_context) || Map.get(ctx, "billing_context") || %{}
@@ -889,15 +885,38 @@ defmodule SalixAgent.Tools.Peers do
         end)
         |> force_direct_screen(ctx)
 
-      case env_dispatch(ctx, target, :computer_use, [payload]) do
-        {:ok, response} when is_map(response) ->
-          computer_use_result(action, response, target, ctx)
+      case begin_direct_screen_call(payload, action, ctx, target) do
+        {:deferred_to_drain} ->
+          Jason.encode!(%{"result" => "session closing after in-flight actions finish"})
 
-        {:error, :no_environment} ->
-          unavailable!("env.computer_use", ctx, target)
+        {:already_closed} ->
+          Jason.encode!(%{"result" => "session already ended"})
 
-        {:error, reason} ->
-          raise "computer_use failed: #{inspect(reason)}"
+        {:dispatch, payload, lease_token, call_kind} ->
+          result =
+            try do
+              env_dispatch(ctx, target, :computer_use, [payload])
+            catch
+              kind, reason ->
+                SalixAgent.DirectScreenComputerUse.finish_call(lease_token, :unknown)
+                :erlang.raise(kind, reason, __STACKTRACE__)
+            end
+
+          if lease_token != nil do
+            outcome = classify_direct_screen_outcome(call_kind, result)
+            SalixAgent.DirectScreenComputerUse.finish_call(lease_token, outcome)
+          end
+
+          case result do
+            {:ok, response} when is_map(response) ->
+              computer_use_result(action, response, target, ctx)
+
+            {:error, :no_environment} ->
+              unavailable!("env.computer_use", ctx, target)
+
+            {:error, reason} ->
+              raise "computer_use failed: #{inspect(reason)}"
+          end
       end
     end
   end
@@ -958,7 +977,7 @@ defmodule SalixAgent.Tools.Peers do
   # Phone and Quick CUA (QCC) calls act on the person's physical screen: they never start the Notch virtual
   # desktop, whatever the model passed, and use their own daemon session so they never join (or end) a chat's
   # virtual-desktop session of the same agent. Only a Comma chat's Computer Use follows the desktop's preference.
-  @direct_screen_actions ~w(start get_app_state script)
+  @direct_screen_actions ~w(start get_app_state script mode_help)
 
   defp force_direct_screen(%{"action" => action} = payload, ctx) do
     case SalixStore.VoiceDevicePolicy.direct_screen(ctx) do
@@ -987,6 +1006,282 @@ defmodule SalixAgent.Tools.Peers do
         raise "'args' must be a JSON object"
     end
   end
+
+  @direct_screen_end_actions ~w(end stop)
+  @direct_screen_passive_actions ~w(
+    help mode_help status permissions_status list_apps list_applications list_windows
+    read_image open_permission_flow
+  )
+
+  defp direct_screen_session_id(%{"session_scope" => "direct-screen"}, ctx) when is_map(ctx) do
+    case Map.get(ctx, :session_id) || Map.get(ctx, "session_id") do
+      id when is_binary(id) and id != "" -> id
+      _ -> nil
+    end
+  end
+
+  defp direct_screen_session_id(_payload, _ctx), do: nil
+
+  defp direct_screen_call_kind(action) do
+    normalized = action |> String.replace("-", "_") |> String.downcase()
+
+    cond do
+      normalized in @direct_screen_end_actions -> :end
+      normalized in @direct_screen_passive_actions -> :passive
+      true -> :activating
+    end
+  end
+
+  @max_direct_screen_reconciles 8
+
+  defp begin_direct_screen_call(payload, action, ctx, target) do
+    cond do
+      target.environment_id == "" or SalixAgent.Stations.station_id(target) != nil ->
+        {:dispatch, payload, nil, :passive}
+
+      true ->
+        case direct_screen_session_id(payload, ctx) do
+          nil ->
+            {:dispatch, payload, nil, :passive}
+
+          session_id ->
+            kind = direct_screen_call_kind(action)
+
+            actor_opts =
+              case Map.get(ctx, :session_actor_pid) do
+                pid when SystemsRuntime.Proc.is_process(pid) -> [actor_pid: pid]
+                _ -> []
+              end
+
+            begin_result =
+              SalixAgent.DirectScreenComputerUse.begin_call(
+                ctx.agent_id,
+                session_id,
+                target,
+                kind,
+                actor_opts
+              )
+
+            resolve_direct_screen_begin(
+              begin_result,
+              payload,
+              session_id,
+              ctx,
+              target,
+              kind,
+              0
+            )
+        end
+    end
+  end
+
+  defp resolve_direct_screen_begin(
+         {:ok, :deferred_to_drain},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ),
+       do: {:deferred_to_drain}
+
+  defp resolve_direct_screen_begin(
+         {:ok, :already_closed},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ),
+       do: {:already_closed}
+
+  defp resolve_direct_screen_begin(
+         {:ok, lease_scope, lease_token},
+         payload,
+         _session_id,
+         _ctx,
+         _target,
+         kind,
+         _attempts
+       ),
+       do: {:dispatch, Map.put(payload, "session_scope", lease_scope), lease_token, kind}
+
+  defp resolve_direct_screen_begin(
+         {:reconcile_first, old_scope, reconcile_token},
+         payload,
+         session_id,
+         ctx,
+         target,
+         kind,
+         attempts
+       )
+       when attempts < @max_direct_screen_reconciles do
+    reconcile_payload = %{
+      "environment" => target.environment_id,
+      "action" => "end",
+      "session_scope" => old_scope
+    }
+
+    reconcile_result =
+      try do
+        env_dispatch(ctx, target, :computer_use, [reconcile_payload])
+      catch
+        kind_err, reason ->
+          SalixAgent.DirectScreenComputerUse.finish_call(reconcile_token, :unknown)
+          :erlang.raise(kind_err, reason, __STACKTRACE__)
+      end
+
+    outcome = classify_direct_screen_outcome(:end, reconcile_result)
+
+    next =
+      SalixAgent.DirectScreenComputerUse.finish_reconcile_and_begin(reconcile_token, outcome)
+
+    resolve_direct_screen_begin(next, payload, session_id, ctx, target, kind, attempts + 1)
+  end
+
+  defp resolve_direct_screen_begin(
+         {:reconcile_first, _old_scope, reconcile_token},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ) do
+    SalixAgent.DirectScreenComputerUse.finish_call(reconcile_token, :unknown)
+
+    raise "computer_use: direct-screen reconciliation budget reached; retry shortly"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:cancelled},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ) do
+    raise "computer_use: direct-screen session was ended before starting"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:error, :reconcile_failed},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ) do
+    raise "computer_use: previous direct-screen session could not be closed yet; retry once the device reconnects"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:error, :session_closing},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ) do
+    raise "computer_use: direct-screen session is still closing; retry shortly"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:error, :reconcile_capacity_full},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         _kind,
+         _attempts
+       ) do
+    raise "computer_use: too many pending direct-screen closures on this device; retry once reconnected"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:error, :tracker_unavailable},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         :activating,
+         _attempts
+       ) do
+    raise "computer_use: direct-screen session tracker unavailable; retry shortly"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:error, :tracker_unavailable},
+         _payload,
+         _session_id,
+         _ctx,
+         _target,
+         :end,
+         _attempts
+       ) do
+    raise "computer_use: direct-screen session tracker unavailable; retry end shortly"
+  end
+
+  defp resolve_direct_screen_begin(
+         {:error, :tracker_unavailable},
+         payload,
+         session_id,
+         _ctx,
+         _target,
+         :passive,
+         _attempts
+       ) do
+    {:dispatch, Map.put(payload, "session_scope", "direct-screen:#{session_id}"), nil, :passive}
+  end
+
+  defp classify_direct_screen_outcome(:end, {:ok, %{"ok" => true}}), do: :ended
+
+  defp classify_direct_screen_outcome(:end, {:ok, %{"ok" => false, "error" => error}}) do
+    if SalixAgent.DirectScreenComputerUse.foreign_owner_error?(error), do: :ended, else: :unknown
+  end
+
+  defp classify_direct_screen_outcome(:end, _other), do: :unknown
+
+  defp classify_direct_screen_outcome(:activating, {:ok, %{"ok" => true}}), do: :acquired
+
+  defp classify_direct_screen_outcome(:activating, {:ok, %{"ok" => false} = response}) do
+    if response["auto_started"] != true and definite_not_started_error?(response["error"]) do
+      :not_started
+    else
+      :unknown
+    end
+  end
+
+  defp classify_direct_screen_outcome(:activating, {:error, :no_environment}), do: :not_started
+  defp classify_direct_screen_outcome(:activating, {:error, _reason}), do: :unknown
+  defp classify_direct_screen_outcome(_kind, _result), do: :unknown
+
+  defp definite_not_started_error?(error) when is_binary(error) do
+    lower = String.downcase(error)
+
+    Enum.any?(
+      [
+        "another session",
+        "another task",
+        "activate failed",
+        "permission",
+        "invalid",
+        "unknown action",
+        "no active session",
+        "not supported",
+        "session already ended",
+        "stopped this computer use session"
+      ],
+      &String.contains?(lower, &1)
+    )
+  end
+
+  defp definite_not_started_error?(_), do: false
 
   @max_inline_screenshot_bytes 512 * 1024
   @max_inline_screenshot_b64_bytes 4 * div(@max_inline_screenshot_bytes + 2, 3)
@@ -1548,6 +1843,9 @@ defmodule SalixAgent.Tools.Peers do
        args={app: "<name or bundle id>"}) directly. When no session is active, it
        auto-starts background mode and returns authoritative help alongside the
        snapshot_id, accessibility tree, and screenshot; follow that help verbatim.
+       Always pass the app the user requested. Do not act on the previous
+       window just because it was active. For physical-screen phone or Quick CUA
+       sessions (virtual_desktop: false), follow the connector's help for window focus.
        Call action="start" explicitly only if you need to pre-launch multiple apps
        (args.apps) or set a custom args.title (args.virtual_desktop only in a chat).
        Do NOT activate or bring target apps to the foreground via env.exec (never run

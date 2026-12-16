@@ -1,0 +1,60 @@
+import "comma_protocol"
+
+test "list reads: an unanswered first page is unreachable and retries after one second" {
+  let h = tlr_host()
+  let path = "/v1/comma/groups/g_1/conversations?archive=include"
+  debug_assert(h.respond("GET", path, 502, "{\"error\":\"upstream_unavailable\"}"), "list asked")
+  debug_assert(h.core.tasks_view().error == Some("network_unavailable"), "unreachable list")
+  h.advance(999L)
+  debug_assert(!h.has_request("GET", path), "backoff")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", path), "retry")
+}
+
+test "list reads: Inbox keeps its cursor when the upstream is unreachable" {
+  let h = lv_host_with(lv_page(["a"], Some("old")))
+  h.cmd(CoreCmd::LoadMoreInbox)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=old", 502, "{\"error\":\"upstream_unavailable\"}"), "next page asked")
+  debug_assert(h.core.inbox().more_error == Some("network_unavailable") && h.core.tasks.next_cursor == Some("old"), "unreachable next page")
+}
+
+test "list reads: Task Feed reports an unanswered read as unreachable" {
+  let h = tf_host()
+  h.cmd(CoreCmd::TaskFeed(TaskFeedCmd::Show(false)))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/task-feed", 502, "{\"error\":\"upstream_unavailable\"}"), "feed asked")
+  debug_assert(tf_feed(h).error == "network_unavailable" && !tf_feed(h).loading, "unreachable feed")
+}
+
+test "list reads: upstream failure without HTTP status still schedules a retry" {
+  let h = lv_host_with(lv_page(["a"], Some("old")))
+  let e = comma_protocol::ApiError::{ code: "upstream_unavailable", message: "", status: None }
+  h.core.on_task_list_error("ws_1", h.core.tasks.list_req_gen, e)
+  debug_assert(h.core.tasks.list_retry_timer.is_some(), "retry scheduled")
+  debug_assert(h.core.tasks_view().error == Some("network_unavailable"), "unreachable list without status")
+  h.core.on_feed_page_error(true, e)
+  debug_assert(tf_feed(h).error == "network_unavailable", "unreachable feed without status")
+  h.core.on_inbox_more_error("ws_1", "old", e)
+  debug_assert(h.core.inbox().more_error == Some("network_unavailable"), "unreachable next page without status")
+}
+
+test "list reads: session, protocol, storage and unrecognized errors have distinct categories" {
+  let h = tlr_host()
+  for pair in [("refused", "session_product_lease_unavailable"), ("signed_out", "session_product_lease_unavailable"), ("session_changed", "session_product_lease_unavailable"), ("bad_response", "protocol_mismatch"), ("bad_response: invalid page", "protocol_mismatch"), ("storage", "utility_unavailable"), ("other", "unknown")] {
+    let e = comma_protocol::ApiError::{ code: pair.0, message: "", status: if pair.0 == "refused" { Some(401) } else { None } }
+    h.core.on_task_list_error("ws_1", h.core.tasks.list_req_gen, e)
+    debug_assert(h.core.tasks_view().error == Some(pair.1), "category for \{pair.0}")
+  }
+}
+
+test "list reads: Tasks pagination reports an unreachable upstream and retries the same cursor" {
+  let h = lv_host_with(lv_page(["a"], Some("old")))
+  let path = "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=old"
+  h.cmd(CoreCmd::LoadMoreTasks)
+  debug_assert(h.respond("GET", path, 502, "{\"error\":\"upstream_unavailable\"}"), "next Tasks page asked")
+  let failed = h.core.tasks_view()
+  debug_assert(failed.error == Some("network_unavailable") && failed.more_failed, "unreachable Tasks page")
+  h.cmd(CoreCmd::LoadMoreTasks)
+  debug_assert(h.respond("GET", path, 200, lv_page(["b"], None)), "same cursor retried")
+  let recovered = h.core.tasks_view()
+  debug_assert(recovered.error == None && !recovered.more_failed && recovered.items.length() == 2, "retry cleared the error and kept both pages")
+}

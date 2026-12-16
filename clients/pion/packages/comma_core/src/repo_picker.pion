@@ -1,0 +1,165 @@
+// Each list owns one cancellable read. Cancelling removes the pending id, so even a late
+// answer to the same query after closing and reopening cannot settle a newer read.
+import "comma_protocol"
+import "json"
+
+struct BrowsePage {
+  mut page : Int
+  mut request : Option[Int]
+  mut more : Bool
+  mut failure : Option[String]
+}
+
+fn browse_start() -> BrowsePage {
+  BrowsePage::{ page: 0, request: None, more: true, failure: None }
+}
+
+struct RepoPickerState {
+  ws : String
+  mut open : Bool
+  accounts : BrowsePage
+  mut owners : Array[comma_protocol::CodingOwner]
+  mut search : BrowsePage
+  mut key : (String, String, String)
+  mut repos : Array[comma_protocol::CodingRepo]
+  mut limited : Bool
+}
+
+fn new_repo_picker(ws : String) -> RepoPickerState {
+  RepoPickerState::{ ws, open: false, accounts: browse_start(), owners: [], search: browse_start(), key: ("", "", ""), repos: [], limited: false }
+}
+
+///|
+pub struct RepoPickerView {
+  pub owners : Array[comma_protocol::CodingOwner]
+  pub more : Bool
+  pub loading : Bool
+  pub failed : Bool
+  pub key : (String, String, String)
+  pub result : CodingReposView
+  pub limited : Bool
+}
+
+///|
+pub fn Core::repo_picker(self : Core) -> RepoPickerView {
+  let p = if self.current_workspace == Some(self.devices.picker.ws) { self.devices.picker } else { new_repo_picker("") }
+  let a = p.accounts
+  let s = p.search
+  let first = s.page == 0
+  RepoPickerView::{
+    owners: p.owners, more: a.page > 0 && a.more, loading: a.request is Some(_), failed: a.failure is Some(_),
+    key: p.key, limited: p.limited,
+    result: CodingReposView::{
+      repos: if first { None } else { Some(p.repos) }, more: !first && s.more,
+      loading_more: !first && s.request is Some(_), more_failed: !first && s.failure is Some(_),
+      error: match s.failure { Some(e) if first => Some(("search_failed", e)); _ => None },
+    },
+  }
+}
+
+fn Core::open_repo_picker(self : Core) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  if ws.trim(" ").to_string() == "" || comma_protocol::utf16_length(ws) > 256 { return }
+  if self.devices.picker.ws != ws {
+    self.close_repo_picker(true)
+    self.devices.picker = new_repo_picker(ws)
+  }
+  let p = self.devices.picker
+  p.open = true
+  if p.accounts.page == 0 { self.browse_page(true) }
+}
+
+fn Core::close_repo_picker(self : Core, forget : Bool) -> Unit {
+  let p = self.devices.picker
+  if p.open {
+    self.search_repos("", "", "")
+    p.open = false
+    match p.accounts.request { Some(id) => self.cancel_request(id); None => () }
+    p.accounts.request = None
+  }
+  if forget { self.devices.picker = new_repo_picker("") }
+  self.devices.ver = self.devices.ver + 1
+}
+
+// A renewed lease may keep the same account and workspace. Preserve settled pages
+// but release both pending reads immediately, even if the old transport never replies.
+fn Core::interrupt_repo_picker(self : Core) -> Unit {
+  let p = self.devices.picker
+  if !p.open { return }
+  for b in [p.accounts, p.search] {
+    match b.request {
+      Some(id) => {
+        self.cancel_request(id)
+        b.request = None
+        b.failure = Some("")
+        self.devices.ver = self.devices.ver + 1
+      }
+      None => ()
+    }
+  }
+}
+
+fn Core::search_repos(self : Core, owner : String, kind : String, query : String) -> Unit {
+  let p = self.devices.picker
+  if !p.open { return }
+  if p.key == (owner, kind, query) && (p.search.request is Some(_) || owner == "") { return }
+  match p.search.request { Some(id) => self.cancel_request(id); None => () }
+  p.search = browse_start()
+  p.key = (owner, kind, query)
+  p.repos = []
+  p.limited = false
+  self.devices.ver = self.devices.ver + 1
+  if owner != "" { self.browse_page(false) }
+}
+
+fn Core::browse_page(self : Core, owners : Bool) -> Unit {
+  let p = self.devices.picker
+  let b = if owners { p.accounts } else { p.search }
+  if !p.open || self.current_workspace != Some(p.ws) || !b.more || b.request is Some(_) { return }
+  let page = b.page + 1
+  let (owner, kind, q) = p.key
+  let path = if owners { Some(comma_protocol::coding_owners_path(p.ws, page)) } else { comma_protocol::coding_search_path(p.ws, owner, kind, q, page) }
+  b.failure = None
+  match path {
+    Some(url) => b.request = self.api_request("GET", url, None, Pending::Live(self.lease_gen(), LiveReq::RepoBrowse(p.ws, owners, page)))
+    None => ()
+  }
+  if b.request is None { b.failure = Some("") }
+  self.devices.ver = self.devices.ver + 1
+}
+
+fn Core::on_browse_page(self : Core, gen : Int, ws : String, owners : Bool, page : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let p = self.devices.picker
+  if !p.open || p.ws != ws || self.current_workspace != Some(ws) { return }
+  let b = if owners { p.accounts } else { p.search }
+  b.request = None
+  if self.lease_gen() != gen {
+    b.failure = Some("")
+    self.devices.ver = self.devices.ver + 1
+    return
+  }
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if owners {
+      match comma_protocol::decode_coding_owners(v, p.owners) {
+        Ok((rows, more)) => {
+          b.more = more && rows.length() > p.owners.length()
+          p.owners = rows
+          b.page = page
+        }
+        Err(_) => b.failure = Some("")
+      }
+    } else {
+      match comma_protocol::decode_coding_search(v) {
+        Ok((rows, more, limited)) => {
+          let merged = comma_protocol::merge_coding_repos(p.repos, rows)
+          b.more = more && merged.length() > p.repos.length()
+          p.repos = merged
+          p.limited = limited
+          b.page = page
+        }
+        Err(_) => b.failure = Some("")
+      }
+    }
+  }, fn(e : comma_protocol::ApiError) { b.failure = Some(e.message) })
+  self.devices.ver = self.devices.ver + 1
+}

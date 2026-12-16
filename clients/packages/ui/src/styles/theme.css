@@ -688,7 +688,7 @@
   --blur-xl: 40px;
   --opacity-disabled: 0.5;
   --z-index-picture-in-picture: 40;
-  --z-index-modal-overlay: 50;
+  --z-index-modal-overlay: 100000;
   --font-weight-normal: 450;
   --font-weight-regular: 450;
   --font-weight-medium: 500;

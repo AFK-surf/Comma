@@ -791,14 +791,72 @@ defmodule SalixAgent.InternalSessionStore.PG do
   def history_info(agent_id, session_id) do
     history_snapshot(fn ->
       row = history_session(agent_id, session_id)
+      compacted_seq = row["compacted_seq"] || 0
+
+      clear_seq =
+        case row["context_revision"] do
+          rev when is_integer(rev) ->
+            case history_rows(
+                   "SELECT payload FROM salix_session_contexts WHERE agent_id = $1 AND session_id = $2 AND context_revision = $3",
+                   [agent_id, session_id, rev]
+                 ) do
+              [%{"payload" => payload}] when is_binary(payload) ->
+                case decode_context_clear_seq(payload, compacted_seq) do
+                  {:ok, seq} -> seq
+                  {:error, reason} -> HistoryRepo.rollback(reason)
+                end
+
+              _ ->
+                HistoryRepo.rollback(:context_missing)
+            end
+
+          _ ->
+            HistoryRepo.rollback(:context_missing)
+        end
 
       %{
         agent_id: agent_id,
         session_id: session_id,
         last_seq: row["last_seq"],
-        compacted_seq: row["compacted_seq"] || 0
+        compacted_seq: compacted_seq,
+        clear_seq: clear_seq
       }
     end)
+  end
+
+  defp decode_context_clear_seq(payload, compacted_seq) do
+    ctx = PGCodec.decode(payload)
+
+    if is_map(ctx) do
+      {:ok, recover_clear_seq(ctx, compacted_seq)}
+    else
+      {:error, :invalid_context}
+    end
+  rescue
+    _ -> {:error, :invalid_context}
+  end
+
+  defp recover_clear_seq(ctx, compacted_seq) when is_map(ctx) do
+    raw_clear_seq = Map.get(ctx, :clear_seq, Map.get(ctx, "clear_seq"))
+
+    cond do
+      is_integer(raw_clear_seq) and raw_clear_seq > 0 ->
+        raw_clear_seq
+
+      is_nil(raw_clear_seq) and clear_handover?(ctx) ->
+        compacted_seq
+
+      true ->
+        0
+    end
+  end
+
+  defp clear_handover?(ctx) do
+    case Map.get(ctx, :handover, Map.get(ctx, "handover")) do
+      %{"mode" => "clear"} -> true
+      %{mode: "clear"} -> true
+      _ -> false
+    end
   end
 
   # Pick the body location and copy the hot page in one MVCC snapshot. Cleanup
@@ -899,7 +957,7 @@ defmodule SalixAgent.InternalSessionStore.PG do
 
   defp history_session(agent_id, session_id) do
     case history_rows(
-           "SELECT birth_kind, deleted_at, control_payload IS NOT NULL AS materialized, last_seq, archived_through, compacted_seq FROM salix_sessions WHERE agent_id = $1 AND session_id = $2",
+           "SELECT birth_kind, deleted_at, control_payload IS NOT NULL AS materialized, last_seq, archived_through, compacted_seq, context_revision FROM salix_sessions WHERE agent_id = $1 AND session_id = $2",
            [agent_id, session_id]
          ) do
       [%{"birth_kind" => "internal", "deleted_at" => nil, "materialized" => true} = row] -> row
@@ -2296,6 +2354,8 @@ defmodule SalixAgent.InternalSessionStore.PG do
           scope ++ [next, PGCodec.encode(delta["context"])]
         )
 
+        maybe_sync_standing_memory_clear_seq!(scope, delta["context"], delta["columns"])
+
         next
       else
         previous["context_revision"]
@@ -2363,6 +2423,39 @@ defmodule SalixAgent.InternalSessionStore.PG do
       )
     end
   end
+
+  defp maybe_sync_standing_memory_clear_seq!([agent_id, session_id], context, columns)
+       when is_binary(agent_id) and is_binary(session_id) and is_map(context) do
+    compacted_seq =
+      case Map.get(columns || %{}, "compacted_seq") do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 0
+      end
+
+    clear_seq = recover_clear_seq(context, compacted_seq)
+
+    if is_integer(clear_seq) and clear_seq > 0 do
+      group_id =
+        try do
+          SalixStore.Ids.group_id_from_agent!(agent_id)
+        rescue
+          _ -> nil
+        end
+
+      if is_binary(group_id) and group_id != "" do
+        SalixStore.CondensedWorkspaces.advance_standing_clear_floor_in_tx!(
+          group_id,
+          agent_id,
+          session_id,
+          clear_seq
+        )
+      end
+    end
+
+    :ok
+  end
+
+  defp maybe_sync_standing_memory_clear_seq!(_scope, _context, _columns), do: :ok
 
   defp archive_refs(%Import{archive_refs: refs}), do: refs
   defp archive_refs(%Pending{archive_refs: refs}) when is_map(refs), do: refs

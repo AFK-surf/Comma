@@ -50,7 +50,13 @@ const message = (messageId: string, sourceMessageIds?: string[]) => ({
   role: "assistant",
   text: messageId,
 });
-function setup(enabled = true) {
+function setup(
+  enabled = true,
+  extra?: {
+    onOpen?: () => void;
+    dictationTicket?: PointToAskDeps["dictationTicket"];
+  }
+) {
   const clock = new ManualMainClock(100);
   const win = {
     originX: -1440,
@@ -124,6 +130,8 @@ function setup(enabled = true) {
     }),
     sendMessage,
     prepareScreenshotRef,
+    ...(extra?.onOpen ? { onOpen: extra.onOpen } : {}),
+    ...(extra?.dictationTicket ? { dictationTicket: extra.dictationTicket } : {}),
   };
   const controller = new PointToAskController(deps);
   if (enabled) controller.setEnabled(true);
@@ -1537,4 +1545,247 @@ it("atomically closes panel and unsubscribes late subscribeHome when select or s
     }
   );
   expect(t.sendMessage).not.toHaveBeenCalled();
+});
+
+it("fences concurrent bridge select A against UI select B with shared selectionGeneration and keeps a single Home subscription", async () => {
+  const onOpen = vi.fn();
+  const t = setup(true, { onOpen });
+  const hitA: ScreenPointerHit = {
+    found: true,
+    protected: false,
+    windowOnly: false,
+    pid: 101,
+    windowId: 11,
+    appName: "AppA",
+    bundleId: "com.example.AppA",
+    summary: "Button A",
+    bounds: { x: 10, y: 10, w: 80, h: 30 },
+  };
+  const hitB: ScreenPointerHit = {
+    found: true,
+    protected: false,
+    windowOnly: false,
+    pid: 202,
+    windowId: 22,
+    appName: "AppB",
+    bundleId: "com.example.AppB",
+    summary: "Button B",
+    bounds: { x: 200, y: 200, w: 90, h: 40 },
+  };
+  const snapA: ScreenPointerSnapshot = {
+    aborted: false,
+    protected: false,
+    windowOnly: false,
+    screenContext: {
+      app: { name: "AppA", bundle_id: "com.example.AppA" },
+      window: { title: "Win A" },
+      target: { role: "AXButton", bounds: hitA.bounds },
+      siblings: [],
+    },
+    screenshotPngBase64: "AAAA",
+  };
+  const snapB: ScreenPointerSnapshot = {
+    aborted: false,
+    protected: false,
+    windowOnly: false,
+    screenContext: {
+      app: { name: "AppB", bundle_id: "com.example.AppB" },
+      window: { title: "Win B" },
+      target: { role: "AXButton", bounds: hitB.bounds },
+      siblings: [],
+    },
+    screenshotPngBase64: "BBBB",
+  };
+
+  const gateA = Promise.withResolvers<ScreenPointerSnapshot>();
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hitA).mockResolvedValueOnce(hitB);
+  t.pointer.snapshotAsync
+    .mockImplementationOnce(() => gateA.promise)
+    .mockResolvedValueOnce(snapB);
+
+  const stops: ReturnType<typeof vi.fn>[] = [];
+  t.deps.subscribeHome.mockImplementation(async () => {
+    const stop = vi.fn();
+    stops.push(stop);
+    return stop;
+  });
+
+  // 1. Bridge hovers A and starts select A (suspended in snapshotAsync).
+  await t.controller.drive({ op: "hover", x: 15, y: 15 });
+  expect(onOpen).not.toHaveBeenCalled();
+  expect(t.controller.isUserOwned()).toBe(false);
+  const bridgeSelectA = t.controller.drive(
+    { op: "select" },
+    { signal: new AbortController().signal }
+  );
+  await Promise.resolve();
+
+  // 2. While A is awaiting snapshotAsync, UI hovers B (after 10ms hover throttle) and clicks B.
+  await t.deps.clock.advanceTo(t.deps.clock.now() + 20);
+  await t.controller.act({
+    selection: t.state.selection,
+    command: { action: "hover", x: 210, y: 210 },
+  });
+  await t.controller.act({
+    selection: t.state.selection,
+    command: { action: "select", x: 210, y: 210 },
+  });
+
+  // 3. Now A's snapshotAsync resolves late: must be superseded without mutating panel or adding a 2nd subscription.
+  gateA.resolve(snapA);
+  expect(await bridgeSelectA).toMatchObject({
+    ok: false,
+    error: "selection_superseded",
+  });
+  expect(t.state.mode).toBe("panel");
+  expect(t.state.appName).toBe("AppB");
+  expect(t.deps.subscribeHome).toHaveBeenCalledTimes(1);
+
+  // 4. Submitting sends B's context, not A's, and closing cleans up the single Home subscription.
+  await t.controller.act({
+    selection: t.state.selection,
+    command: { action: "submit", text: "What is this?" },
+  });
+  expect(t.sendMessage).toHaveBeenCalledWith(
+    expect.objectContaining({
+      text: "What is this?",
+      screen_context: expect.objectContaining({
+        app: { name: "AppB", bundle_id: "com.example.AppB" },
+      }),
+    })
+  );
+  t.controller.cancel();
+  expect(stops).toHaveLength(1);
+  expect(stops[0]).toHaveBeenCalledOnce();
+});
+
+it("drops a stale bridge select that aborts after UI hovers another target without closing the overlay", async () => {
+  const t = setup();
+  const hitA: ScreenPointerHit = {
+    found: true,
+    protected: false,
+    windowOnly: false,
+    pid: 101,
+    windowId: 11,
+    appName: "AppA",
+    bundleId: "com.example.AppA",
+    summary: "Button A",
+    bounds: { x: 10, y: 10, w: 80, h: 30 },
+  };
+  const hitB: ScreenPointerHit = {
+    found: true,
+    protected: false,
+    windowOnly: false,
+    pid: 202,
+    windowId: 22,
+    appName: "AppB",
+    bundleId: "com.example.AppB",
+    summary: "Button B",
+    bounds: { x: 200, y: 200, w: 90, h: 40 },
+  };
+  const gateA = Promise.withResolvers<ScreenPointerSnapshot>();
+  t.pointer.hitTestAsync.mockResolvedValueOnce(hitA).mockResolvedValueOnce(hitB);
+  t.pointer.snapshotAsync.mockImplementationOnce(() => gateA.promise);
+
+  await t.controller.drive({ op: "hover", x: 15, y: 15 });
+  const selectA = t.controller.drive(
+    { op: "select" },
+    { signal: new AbortController().signal }
+  );
+  await Promise.resolve();
+
+  // While A's snapshotAsync is pending, user hovers B.
+  await t.deps.clock.advanceTo(t.deps.clock.now() + 20);
+  await t.controller.act({
+    selection: t.state.selection,
+    command: { action: "hover", x: 210, y: 210 },
+  });
+  expect(t.state.mode).toBe("picking");
+  expect(t.state.appName).toBe("AppB");
+
+  // A's snapshotAsync fails/aborts late: must be superseded silently without closing the overlay!
+  gateA.resolve({
+    aborted: true,
+    protected: false,
+    windowOnly: false,
+    screenContext: { app: { name: "AppA", bundle_id: "com.example.AppA" } },
+  });
+  expect(await selectA).toMatchObject({ ok: false, error: "selection_superseded" });
+  expect(t.state.mode).toBe("picking");
+  expect(t.state.appName).toBe("AppB");
+});
+
+it("tracks user vs bridge ownership: bridge drive skips onOpen, manual startPicking claims ownership and triggers onOpen, cancel resets ownership", async () => {
+  const onOpen = vi.fn();
+  const t = setup(true, { onOpen });
+
+  expect(t.controller.isUserOwned()).toBe(false);
+
+  // Bridge open does not fire onOpen (keeps QCC listening) and is bridge-owned.
+  const opened = await t.controller.drive({ op: "open" });
+  expect(opened).toMatchObject({ ok: true, state: { active: true, mode: "picking" } });
+  expect(onOpen).not.toHaveBeenCalled();
+  expect(t.controller.isUserOwned()).toBe(false);
+
+  // Manual user startPicking while bridge-owned switches to user-owned and fires onOpen.
+  t.controller.startPicking();
+  expect(onOpen).toHaveBeenCalledTimes(1);
+  expect(t.controller.isUserOwned()).toBe(true);
+  expect(t.state.mode).toBe("picking");
+
+  // Cancelling (e.g. workspace switch) clears ownership and closes the overlay.
+  t.controller.cancel();
+  expect(t.controller.isUserOwned()).toBe(false);
+  expect(await t.controller.drive({ op: "state" })).toMatchObject({
+    ok: true,
+    state: { active: false },
+  });
+
+  // Bridge open followed by bridge cancel also cleans up cleanly.
+  await t.controller.drive({ op: "open" });
+  expect(onOpen).toHaveBeenCalledTimes(1);
+  expect(t.controller.isUserOwned()).toBe(false);
+  const cancelled = await t.controller.drive({ op: "cancel" });
+  expect(cancelled).toMatchObject({ ok: true, state: { active: false } });
+  expect(t.controller.isUserOwned()).toBe(false);
+});
+
+it("marks bridge-owned views with bridgeOwned and rejects panel dictation while allowing manual dictation", async () => {
+  const onOpen = vi.fn();
+  const dictationTicket = vi.fn(async () => ({
+    ticket: "tok_1",
+    url: "wss://example.test/dictation",
+  }));
+  const t = setup(true, { onOpen, dictationTicket });
+
+  // Bridge opens and selects a target into panel mode: bridgeOwned is true and QCC stays listening (no onOpen).
+  const selected = await t.controller.drive({ op: "select", x: -230, y: 200 });
+  expect(selected).toMatchObject({ ok: true, state: { active: true, mode: "panel" } });
+  expect(t.state.bridgeOwned).toBe(true);
+  expect(t.controller.isUserOwned()).toBe(false);
+  expect(onOpen).not.toHaveBeenCalled();
+
+  // Main refuses both live dictationTicket and batch transcribeDictation in bridge-owned mode.
+  await expect(t.controller.dictationTicket()).rejects.toThrow(
+    "Point & Ask dictation unavailable while Quick Control Computer is active"
+  );
+  await expect(
+    t.controller.transcribeDictation({ audio: new Uint8Array([1, 2, 3]) })
+  ).rejects.toThrow(
+    "Point & Ask dictation unavailable while Quick Control Computer is active"
+  );
+  expect(dictationTicket).not.toHaveBeenCalled();
+  expect(onOpen).not.toHaveBeenCalled();
+  expect(t.controller.isUserOwned()).toBe(false);
+
+  // Manual user startPicking clears bridgeOwned, invokes onOpen, and permits dictationTicket.
+  t.controller.startPicking();
+  expect(t.state.bridgeOwned).toBeUndefined();
+  expect(t.controller.isUserOwned()).toBe(true);
+  expect(onOpen).toHaveBeenCalledTimes(1);
+  await expect(t.controller.dictationTicket()).resolves.toEqual({
+    ticket: "tok_1",
+    url: "wss://example.test/dictation",
+  });
+  expect(dictationTicket).toHaveBeenCalledTimes(1);
 });

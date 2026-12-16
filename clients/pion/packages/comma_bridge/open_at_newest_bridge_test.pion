@@ -306,3 +306,60 @@ test "Open at newest: a turn sent from Home's composer is held at its ask as the
     t.dispose()
   }
 }
+
+test "B23 Home: a send from history is visible before the host responds" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let history : Array[(String, String)] = []
+  for i in 0..<24 {
+    history.push(("user", "Earlier question \{i}"))
+    history.push(("agent", "Earlier answer \{i}\n\nThe review is complete."))
+  }
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () }, router_history=history)
+  let ports = app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false)
+  let mut offline = false
+  let b = Bridge::new(BridgePorts::{ ..ports, dispatch: fn(cmd : comma_core::CoreCmd) {
+    if offline {
+      app.host.cmd(cmd)
+      let _ = app.signals.apply(app.host.core)
+      (app.after_step)()
+    } else {
+      (ports.dispatch)(cmd)
+    }
+  } })
+  app.on_step(fn() { b.sync() })
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.check_looks(false)
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  t.run_shown(800.0)
+  let a = t.get(view::Role::ScrollArea, label=comma_app::msg("chat_region")).rect
+  for _ in 0..<22 {
+    t.wheel(a.0 + a.2 * 0.5, a.1 + a.3 * 0.5, -40.0)
+    t.frame(ms=1000.0 / 60.0)
+  }
+  t.run_shown(600.0)
+  debug_assert(oan_back_shown(t), "reading history")
+  t.click(view::Role::TextField, label=comma_app::msg("chat_composer_placeholder"))
+  t.type_text("Next question")
+  t.run_shown(150.0)
+  offline = true
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_send_message"))
+  t.frame(ms=1000.0 / 60.0)
+  let mut pending = false
+  match app.host.core.home_chat().chat {
+    Some(chat) => {
+      for row in chat.rows {
+        if row is comma_core::ChatRow::Outgoing(send) && send.text == "Next question" { pending = true }
+      }
+    }
+    None => ()
+  }
+  let mut y = -1.0
+  for d in t.drawn() {
+    if d.words == "Next question" && d.alpha > 0.5 { y = d.y }
+  }
+  debug_assert(pending && y >= a.1 && y + 24.0 <= a.1 + a.3 && !oan_back_shown(t), "pending=\{pending} y=\{y} pill=\{oan_back_shown(t)}")
+  t.dispose()
+}

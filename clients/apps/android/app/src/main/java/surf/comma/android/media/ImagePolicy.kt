@@ -68,20 +68,23 @@ object InlineMediaPolicy {
         "gif" to "image/gif", "webp" to "image/webp", "mp4" to "video/mp4", "m4v" to "video/mp4",
         "webm" to "video/webm")
 
-    fun normalize(mime: String?): String = when (val value = mime.orEmpty().trim().lowercase()) {
+    fun normalize(mime: String?): String = when (val value = mime.orEmpty().substringBefore(';').trim().lowercase()) {
         "image/jpg" -> "image/jpeg"
         "video/x-m4v" -> "video/mp4"
         else -> value
     }
 
     fun mime(fileName: String?, declaredMime: String?): String? {
-        val name = fileName.orEmpty().substringAfterLast('/')
-        val extension = name.substringAfterLast('.', "").lowercase()
+        val withoutQuery = fileName.orEmpty().substringBefore('?').substringBefore('#').trim()
+        val name = withoutQuery.substringAfterLast('/').substringAfterLast('\\')
+        val dot = name.lastIndexOf('.')
+        val hasExtension = dot > 0
+        val extension = if (hasExtension) name.substring(dot + 1).lowercase() else ""
         val inferred = extensions[extension]
         val declared = normalize(declaredMime)
         if (declared.isEmpty() || declared == "application/octet-stream") return inferred
         if (declared !in images && declared !in videos) return null
-        if (extension.isNotEmpty() && inferred != declared) return null
+        if (hasExtension && inferred != declared) return null
         return declared
     }
 

@@ -1,10 +1,10 @@
 // Add device's Comma device (packages/app devices/AddDevice.tsx, AddDeviceOption.tsx; packages/ui settings
 // DeviceSetupContent.tsx/.css, DeviceSettingsContent.tsx's DeviceSettingsRow): the option row in Add device's More
-// options, shown only where this app can set a device up over Bluetooth, and the wizard it opens
-// (`SettingsDialog::SetUpCommaDevice`). The wizard starts a setup as it opens and cancels it as it closes; it shows
-// the core's `deviceSetup` topic step by step: the devices found, pairing, the device's name and Wi-Fi, the setup's
-// phases, done or failed (Try again). The name and the password stay in the wizard until Join, which sends the name
-// first (the core trims and checks it), then the network.
+// options, shown only where this app can set a device up over Bluetooth (above the Linux server's), and the wizard it
+// opens (`SettingsDialog::SetUpCommaDevice`). The wizard starts a setup as it opens and cancels it as it closes; it
+// shows the core's `deviceSetup` topic step by step: the devices found, pairing, the device's name and Wi-Fi, the
+// setup's phases, done or failed (Try again). The name and the password stay in the wizard until Join, which sends the
+// name first (the core trims and checks it), then the network.
 
 import "comma_app_state"
 import "comma_tokens"
@@ -18,27 +18,105 @@ fn ds_do(m : comma_app_state::AppModel, kind : String, a~ : String = "", b~ : St
 }
 
 ///|
-/// Add device's More options (DeviceSettings.tsx MoreOptions + AddCommaDeviceOption): folded under its label; its
-/// one row (the Comma device's) only where Bluetooth setup is supported.
-fn add_device_more_options(parent : view::View, m : comma_app_state::AppModel) -> Unit {
-  parent.show(fn() { m.device_setup.get().supported }, fn(v : view::View) -> Unit {
+/// Add device's More options (DeviceSettings.tsx MoreOptions over AddDeviceOptions), folded under its label wherever a
+/// workspace is shown (`shownWorkspace`): the Comma device's row where Bluetooth setup is supported, then the Linux
+/// server's (LinuxComputeCommand.tsx).
+fn add_device_more_options(parent : view::View, m : comma_app_state::AppModel, copied : signals::Signal[String]) -> Unit {
+  parent.show(fn() { m.devices.get().workspace != "" || m.ui.workspace_id.get() != "" }, fn(v : view::View) -> Unit {
     let open = signals::signal(false)
     let _ = v.gap(view::Live::Is(comma_tokens::space_md))
     let _ = v.box(fn(t : view::View) -> Unit {
-      let _ = comma_ui::button_node(t, fn() { msg("settings_devices_more_options") }, fn() { comma_ui::cause(fn() { open.set(!open.get()) }) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, trailing=ic("ChevronDownIcon"))
+      // (its chevron `rotate-180` while open, over `--motion-duration-disclosure-turn`, Tailwind's `ease-out`)
+      let b = comma_ui::button_node(t, fn() { msg("settings_devices_more_options") }, fn() { comma_ui::cause(fn() { open.set(!open.get()) }) }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, trailing=ic("ChevronDownIcon"), trailing_made=fn(chevron : view::View) {
+        let turned = comma_ui::eased_by(chevron, fn() { open.get() }, if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_disclosure_turn }, tw_ease_out)
+        let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turned.shown(chevron) }))
+      })
+      let _ = b.says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=msg("settings_devices_more_options"), expanded=open.get())) }))
     })
     v.show(fn() { open.get() }, fn(c : view::View) -> Unit {
-      // (`rounded-lg border-[0.5px] border-primary`; the row `gap-lg px-lg py-md`)
-      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+      // (AddDeviceOptions: `rounded-lg border-[0.5px] border-primary overflow-hidden`, its rows parted by hairlines)
+      let _ = c.clips(view::Live::Is(true))
       comma_ui::face(c, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-      let _ = c.box(fn(w : view::View) -> Unit {
-        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
-        let _ = words_node(w, fn() { msg("settings_devices_option_comma_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
-        let _ = words_node(w, fn() { msg("devices_add_scan_description") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      let ble = fn() { m.device_setup.get().supported }
+      c.show(ble, fn(r : view::View) -> Unit {
+        add_device_option(r, fn() { msg("settings_devices_option_comma_title") }, fn() { msg("devices_add_scan_description") }, fn(a : view::View) {
+          row_button(a, fn() { msg("devices_add_comma") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SetUpCommaDevice) })
+        })
       })
-      row_button(c, fn() { msg("devices_add_comma") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::SetUpCommaDevice) })
+      let _ = c.box(fn(r : view::View) -> Unit {
+        r.show(ble, fn(h : view::View) -> Unit { device_rule(h) })
+        linux_compute_command(r, m, copied)
+      })
     })
   })
+}
+
+// (AddDeviceOption: `flex flex-col gap-md px-lg py-md`; its head `flex items-center gap-lg`, the title `text-sm
+// font-medium text-primary` over its line `text-xs text-tertiary`, its action at the end; what it shows under it)
+fn add_device_option(parent : view::View, title : () -> String, line : () -> String, action : (view::View) -> Unit, under~ : (view::View) -> Unit = fn(_u) { () }) -> Unit {
+  let _ = parent.box(fn(o : view::View) -> Unit {
+    let _ = o.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+    let _ = o.box(fn(c : view::View) -> Unit {
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+      let _ = c.box(fn(w : view::View) -> Unit {
+        let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+        let _ = words_node(w, title, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+        let _ = words_node(w, line, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+      action(c)
+    })
+    under(o)
+  })
+}
+
+// (LinuxComputeCommand: Get command, `common_loading` and held while it is asked; once issued, its command in place of
+// the button (DeviceInstallCommand with the Linux server's line); a failure said under it, Get command again)
+fn linux_compute_command(parent : view::View, m : comma_app_state::AppModel, copied : signals::Signal[String]) -> Unit {
+  parent.switch_by(fn() { let sf = m.settings_feed.get(); (sf.linux_command, sf.linux_command_failed, m.settings_busy("devices:linux")) }, fn(v : view::View, k : (Option[comma_app_state::DeviceEnrollmentView], Bool, Bool)) -> Unit {
+    let (issued, failed, busy) = k
+    add_device_option(v, fn() { msg("settings_devices_option_linux_title") }, fn() { msg("settings_devices_option_linux_hint") }, fn(a : view::View) {
+      if issued is None {
+        row_button(a, fn() { msg(if busy { "common_loading" } else { "settings_devices_option_get_command" }) }, fn() { act_do(m, comma_app_state::SettingsCmd::GetLinuxCommand) }, busy=fn() { busy })
+      }
+    }, under=fn(o : view::View) {
+      match issued {
+        // (DeviceInstallCommand: `flex flex-col gap-sm`)
+        Some(c) => {
+          let _ = o.box(fn(b : view::View) -> Unit {
+            let _ = b.gap(view::Live::Is(comma_tokens::space_sm))
+            setup_note(b, msg("settings_devices_linux_description"))
+            device_install_command(b, c, copied, "linux")
+          })
+        }
+        None => ()
+      }
+      if failed {
+        setup_note(o, msg("settings_devices_install_failed"), alert=true)
+      }
+    })
+  })
+}
+
+///|
+/// A one-time install command (AddComputerCommand.tsx DeviceInstallCommand): its well with Copy, then when it ends.
+/// Copy says Copied while this command (its `kind` and text) is the one of the dialog's copied last (`copied`).
+fn device_install_command(v : view::View, info : comma_app_state::DeviceEnrollmentView, copied : signals::Signal[String], kind : String) -> Unit {
+  let cmd_text = info.command
+  let mine = kind + "\n" + cmd_text
+  let _ = v.box(fn(well : view::View) -> Unit {
+    let _ = well.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
+    comma_ui::face(well, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    let _ = well.box(fn(cw : view::View) -> Unit {
+      // (`min-w-0 flex-1`: it gives way to Copy, never Copy to it)
+      let _ = cw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(cw, fn() { cmd_text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
+    })
+    let _ = comma_ui::button_node(well, fn() { if copied.get() == mine { msg("common_copied") } else { msg("common_copy") } }, fn() {
+      ui::clipboard_set(cmd_text)
+      copied.set(mine)
+    }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
+  })
+  let _ = words_node(v, fn() { msg("settings_devices_install_expires", args=[("time", time_hm_of(info.expires_at * 1000L))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
 }
 
 // (DeviceSetupStatus: `.comma-device-setup-status` p-xl, a 0.5px border-secondary, rounded-lg, bg-secondary; its 48px

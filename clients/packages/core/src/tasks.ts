@@ -39,6 +39,7 @@ import type {
   TaskWorkspace,
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
+import { listErrorCode } from "./list-errors.ts";
 import { readEvents } from "./sse.ts";
 import { getWorkspaceCapabilities } from "./workspace-capabilities.ts";
 import { WORKSPACES_DOC, type Workspaces } from "./workspaces.ts";
@@ -186,9 +187,13 @@ const withStatus = madeOnce(
   })
 );
 
-/** A task as a change a person made shows it, made once for the same task and status. */
+/** A task as a change a person made shows it, made once for the same task, status and pending state. */
 const staged = madeOnce(
-  (item: ProductInboxItem, status: string): ProductInboxItem => ({ ...item, status })
+  (item: ProductInboxItem, status: string, pending: boolean): ProductInboxItem => ({
+    ...item,
+    status,
+    ...(pending ? { statusPending: true } : {}),
+  })
 );
 
 const taskWorkspace = madeOnce(
@@ -198,21 +203,6 @@ const taskWorkspace = madeOnce(
     name: w.name,
   })
 );
-
-function errorCode(error: CoreError): NonNullable<ProductInboxListResult["errorCode"]> {
-  if (error.code === "network" || error.code === "timeout")
-    return "network_unavailable";
-  if (
-    error.code === "signed_out" ||
-    error.status === 401 ||
-    error.code === "session_changed" ||
-    error.code === "session_product_lease_unavailable"
-  )
-    return "session_product_lease_unavailable";
-  if (error.code === "bad_response") return "protocol_mismatch";
-  if (error.code === "storage") return "utility_unavailable";
-  return "unknown";
-}
 
 /** How long to wait before reading a workspace still being set up again: the server's `retry_after_seconds`, clamped. */
 function provisioningWaitMs(detail: unknown): number {
@@ -719,9 +709,14 @@ export class Tasks {
             return;
           }
           delete state.provisioning;
-          state.error = errorCode(error);
-          // Only a refusal carries its status: a 2xx the core could not read is a protocol mismatch.
-          if (error.status !== undefined && error.status >= 400)
+          state.error = listErrorCode(error);
+          // Only a refusal carries its status: a 2xx the core could not read is a protocol mismatch, and no answer
+          // has none.
+          if (
+            state.error !== "network_unavailable" &&
+            error.status !== undefined &&
+            error.status >= 400
+          )
             state.errorStatus = error.status;
           else delete state.errorStatus;
           this.#invalidate();
@@ -834,7 +829,7 @@ export class Tasks {
     }).pipe(
       // Said as the list says it (its error codes), for the page that asked.
       Effect.mapError(
-        (error) => new CoreError(errorCode(error), error.message, error.status)
+        (error) => new CoreError(listErrorCode(error), error.message, error.status)
       ),
       (read) =>
         ctx.scheduler.ask(
@@ -1017,7 +1012,7 @@ export class Tasks {
     const byTask = new Map(
       items.map((item) => [`${item.groupId}\n${item.conversationId}`, item])
     );
-    const shown = new Map<string, string>();
+    const shown = new Map<string, { status: string; pending: boolean }>();
     for (const [id, stage] of this.#stages) {
       const item = byTask.get(`${stage.groupId}\n${stage.conversationId}`);
       if (!item) {
@@ -1031,12 +1026,13 @@ export class Tasks {
         this.#stages.delete(id);
         continue;
       }
-      shown.set(item.id, stage.status);
+      shown.set(item.id, { status: stage.status, pending: !stage.settled });
     }
     return shown.size === 0
       ? items
-      : items.map((item) =>
-          shown.has(item.id) ? staged(item, shown.get(item.id)!) : item
-        );
+      : items.map((item) => {
+          const next = shown.get(item.id);
+          return next ? staged(item, next.status, next.pending) : item;
+        });
   }
 }

@@ -529,6 +529,7 @@ export class Core {
       this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces, (ws) =>
         this.chat.clientDeviceId(ws)
       );
+      this.chat.onClientDevicesChange(() => this.voiceCall?.localDeviceChanged());
       this.chat.activeVoiceCallId = () => this.voiceCall?.callId ?? null;
     } else registerNoVoiceCall(ctx);
     this.webSession?.start();

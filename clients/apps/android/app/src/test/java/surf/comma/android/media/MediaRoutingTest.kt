@@ -20,8 +20,13 @@ class MediaRoutingTest {
         assertEquals(AttachmentDisplay.VIDEO, display("a.m4v", "video/x-m4v"))
         assertEquals(AttachmentDisplay.VIDEO, display("a.webm", null))
         assertEquals(AttachmentDisplay.VIDEO, display("a.webm", "application/octet-stream"))
+        assertEquals(AttachmentDisplay.IMAGE, display(".screenshot", "image/png; charset=binary"))
+        assertEquals(AttachmentDisplay.VIDEO, display("clip.mp4?token=abc#t=3", "video/mp4; codecs=avc1"))
+        assertEquals(AttachmentDisplay.FILE, display("bundle.zip?name=cover.png", null))
+        assertEquals(AttachmentDisplay.IMAGE, display("/dir.v1/render", "image/png"))
         for ((name, mime) in listOf("a.svg" to "image/svg+xml", "a.html" to "text/html", "a.pdf" to "application/pdf",
-                "a.heic" to "image/heic", "a.mov" to "video/quicktime", "a.png" to "text/html", "a.mp4" to "image/png")) {
+                "a.heic" to "image/heic", "a.mov" to "video/quicktime", "a.png" to "text/html", "a.mp4" to "image/png",
+                "photo." to "image/png")) {
             assertEquals("$name $mime", AttachmentDisplay.FILE, display(name, mime))
         }
     }

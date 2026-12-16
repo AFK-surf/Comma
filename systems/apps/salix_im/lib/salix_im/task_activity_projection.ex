@@ -7,9 +7,7 @@ defmodule SalixIM.TaskActivityProjection do
   alias SalixStore.Repo
 
   def list(group_id, limit \\ 2) when is_integer(limit) and limit in 1..20 do
-    # Over-fetch within a small bound so parent-reported Worker child Tasks
-    # (`SalixIM.ChildTaskReport.reports_to_parent?/1`) do not crowd out the
-    # user-facing Tasks shown in Workspace activity or voice startup context.
+    # Fetch extra rows within a fixed bound for parent-reported and direct QCC Tasks.
     fetch_limit = min(limit * 4, 40)
 
     case Repo.query(
@@ -52,7 +50,10 @@ defmodule SalixIM.TaskActivityProjection do
               "deleted_at" => deleted
             })
           end)
-          |> Enum.reject(&SalixIM.ChildTaskReport.reports_to_parent?/1)
+          |> Enum.reject(
+            &(SalixIM.ChildTaskReport.reports_to_parent?(&1) or
+                SalixIM.Conversations.quick_cua_task?(&1))
+          )
           |> Enum.take(limit)
 
         {:ok, %{"data" => records}}

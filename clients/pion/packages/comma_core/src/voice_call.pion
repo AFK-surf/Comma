@@ -98,7 +98,7 @@ pub struct VoiceCallView {
   pub call_device : Option[String]
   // This call's typed requests with an id, oldest first (every waiting one and the 16 newest others).
   pub commands : Array[VoiceCallCommand]
-  // Tasks of this call's delegations asked to stop (`CancelTask`): (task_id, "cancelling" | "cancelled" | "failed").
+  // Tasks of this call's delegations asked to stop (`CancelTask`): (task_id, "cancelling" | "cancelled" | "failed" | "superseded").
   pub cancels : Array[(String, String)]
   pub transcripts : Array[VoiceCallTranscript]
   pub delegations : Array[VoiceCallDelegation]
@@ -116,8 +116,8 @@ pub enum VoiceCallCmd {
   // Ask Salix to take the call in a mode ("voice" | "cua"), on a device.
   SetMode(String, Option[String])
   // A typed request (`call.command`): text, device_id, client_request_id, the call it is for (0: the current one), and
-  // how long it may wait for the call (ms; 0 no limit): past that it fails, never sent late.
-  SendCommand(String, Option[String], Option[String], Int, Int64)
+  // how long it may wait for the call (ms; 0 no limit): past that it fails, never sent late. Last, the app at submission.
+  SendCommand(String, Option[String], Option[String], Int, Int64, Option[String])
   // Take back a waiting request: client_request_id, and its call (0: the current one).
   WithdrawCommand(String, Int)
   HangUp
@@ -126,8 +126,8 @@ pub enum VoiceCallCmd {
   // Hang up call `generation` only when it also takes text only (or not) and is in that workspace: never another
   // mode's or workspace's call (Quick Control Computer's own, `voiceCall.end` with `textOnly` and `workspace`).
   EndMatching(Int, Bool, String)
-  // Stop a delegation's Task of this call (`tasks.cancel`): its Group, its id.
-  CancelTask(String, String)
+  // Group, Task, call generation and the stopped requests sharing the Task.
+  CancelTask(String, String, Int, ImmArray[String])
   // The delegation's Task was cancelled (`voiceCall.taskCancelled`): delegation id, Task id, its call (0: the current
   // one). Told while connected and again as the call resumes, until Salix says the delegation ended.
   TaskCancelled(String, String, Int)
@@ -136,15 +136,25 @@ pub enum VoiceCallCmd {
   ReportAudio(comma_protocol::VoiceCallAudioStats)
   // Desktop media layer could not start capture/playback for logical call `call_gen` (e.g. "mic_denied", "mic_unavailable").
   MediaFailed(Int, String)
-  // Refresh the verified local device id for `workspace` on an active call before VoiceCallOpen (`session.start` / `session.resume`) is built.
+  // Refresh the workspace device for the handshake or backfill it on the connected socket.
   SetLocalDevice(String, Option[String])
 }
 
 enum VoiceCallReq {
   MintKey(Int, String)
   DeleteKey
-  // (call_gen, task_id)
-  CancelTask(Int, String)
+  TaskSummary(VoiceStop)
+  CancelTask(VoiceStop)
+}
+
+struct VoiceStop {
+  serial : Int
+  workspace : String
+  call_gen : Int
+  group : String
+  task : String
+  owners : Array[String]
+  after : Option[Int64]
 }
 
 enum VoiceCallTimer {
@@ -164,6 +174,8 @@ struct VoiceCallState {
   mut socket_url : String
   mut socket_key : String
   mut resume_token : String
+  mut sent_local_device_id : String
+  mut last_error : Option[String]
   mut last_reason : Option[String]
   mut end_seq : Int
   mut drop_deadline : Int64
@@ -181,6 +193,7 @@ struct VoiceCallState {
   // This call's delegations whose Task was cancelled here (delegation id, Task id), oldest first, at most 32.
   mut cancelled : Array[(String, String)]
   mut local_device_id : String
+  pending_cancels : Array[VoiceStop]
   mut home_keepalive : Bool
 }
 
@@ -219,6 +232,8 @@ fn new_voice_call_state(available : Bool) -> VoiceCallState {
     socket_url: "",
     socket_key: "",
     resume_token: "",
+    sent_local_device_id: "",
+    last_error: None,
     last_reason: None,
     end_seq: 0,
     drop_deadline: 0L,
@@ -233,6 +248,7 @@ fn new_voice_call_state(available : Bool) -> VoiceCallState {
     waiting: [],
     cancelled: [],
     local_device_id: "",
+    pending_cancels: [],
     home_keepalive: false,
   }
 }
@@ -269,10 +285,10 @@ fn Core::on_voice_call_cmd(self : Core, cmd : VoiceCallCmd) -> Unit {
         self.voice_call_start(ws, Some(device), device)
       }
     VoiceCallCmd::SetMode(mode, device) => self.voice_call_set_mode(mode, device)
-    VoiceCallCmd::SendCommand(text, device, id, gen, ttl) => self.voice_call_command(text, device, id, gen, ttl)
+    VoiceCallCmd::SendCommand(text, device, id, gen, ttl, app) => self.voice_call_command(text, device, id, gen, ttl, app)
     VoiceCallCmd::WithdrawCommand(id, gen) => self.voice_call_withdraw(id, gen)
     VoiceCallCmd::HangUp => self.voice_call_hang_up()
-    VoiceCallCmd::CancelTask(group, task) => self.voice_call_cancel_task(group, task)
+    VoiceCallCmd::CancelTask(group, task, gen, owners) => self.voice_call_cancel_task(group, task, gen, owners.to_array())
     VoiceCallCmd::TaskCancelled(d, task, gen) => self.voice_call_task_cancelled(d, task, gen)
     VoiceCallCmd::End(gen) => if gen == self.voice_call.view.call_gen { self.voice_call_hang_up() }
     VoiceCallCmd::EndMatching(gen, text_only, ws) => {
@@ -343,6 +359,8 @@ fn Core::voice_call_start(self : Core, raw_ws : String, cua : Option[Option[Stri
   vc.socket_url = ""
   vc.socket_key = ""
   vc.resume_token = ""
+  vc.sent_local_device_id = ""
+  vc.last_error = None
   vc.last_reason = None
   vc.drop_deadline = 0L
   vc.drop_attempts = 0
@@ -436,7 +454,7 @@ fn Core::voice_call_note(self : Core, id : Option[String], status : String) -> U
 }
 
 // `SendCommand`: sent now on a connected Router call, else held (at most 8) until Salix says whose call it is.
-fn Core::voice_call_command(self : Core, text : String, device : Option[String], id : Option[String], gen : Int, ttl : Int64) -> Unit {
+fn Core::voice_call_command(self : Core, text : String, device : Option[String], id : Option[String], gen : Int, ttl : Int64, app : Option[String]) -> Unit {
   let vc = self.voice_call
   if !voice_opt_id_ok(id, 64) {
     return
@@ -454,7 +472,13 @@ fn Core::voice_call_command(self : Core, text : String, device : Option[String],
     }
     return
   }
-  let frame = comma_protocol::encode_voice_command(text, device, id)
+  let name = comma_protocol::js_trim(app.unwrap_or(""))
+  let active_app = if name != "" && name.length() <= 128 { Some(name) } else { None }
+  let frame = comma_protocol::encode_voice_command(text, device, id, active_app~)
+  if frame.length() > comma_protocol::VOICE_MAX_COMMAND_FRAME_BYTES {
+    self.voice_call_note(id, "failed")
+    return
+  }
   if vc.view.phase == VoiceCallPhase::Connected && vc.view.router_call == Some(true) && vc.conn_id > 0 {
     self.emit(Effect::VoiceCallSend(vc.conn_id, frame))
     self.voice_call_note(id, "sent")
@@ -511,6 +535,8 @@ fn Core::voice_call_task_cancelled(self : Core, d : String, task : String, gen :
 // Salix answered: the mode asked for goes, and the requests that waited go (or fail when the call is not the Router's).
 fn Core::voice_call_answered(self : Core) -> Unit {
   let vc = self.voice_call
+  vc.last_error = None
+  self.voice_send_local_device()
   // (places freed while the socket was down are freed before a waiting request takes one)
   if vc.conn_id > 0 {
     for c in vc.cancelled {
@@ -590,6 +616,16 @@ fn Core::voice_call_set_local_device(self : Core, ws : String, device : Option[S
     Some(d) if comma_protocol::voice_id_ok(d, 128) => d
     _ => ""
   }
+  self.voice_send_local_device()
+}
+
+fn Core::voice_send_local_device(self : Core) -> Unit {
+  let vc = self.voice_call
+  let id = vc.local_device_id
+  if vc.view.phase == VoiceCallPhase::Connected && vc.conn_id > 0 && id != "" && id != vc.sent_local_device_id {
+    vc.sent_local_device_id = id
+    self.emit(Effect::VoiceCallSend(vc.conn_id, comma_protocol::encode_voice_local_device(id)))
+  }
 }
 
 fn Core::voice_call_media_failed(self : Core, call_gen : Int, reason : String) -> Unit {
@@ -623,6 +659,7 @@ fn Core::voice_call_hang_up(self : Core) -> Unit {
 }
 
 fn Core::forget_voice_call(self : Core) -> Unit {
+  self.voice_call.pending_cancels.clear()
   if self.voice_call.view.phase != VoiceCallPhase::Idle {
     self.voice_call_hang_up()
   } else if self.voice_call.view.last_end.is_some() {
@@ -633,11 +670,21 @@ fn Core::forget_voice_call(self : Core) -> Unit {
 fn Core::on_voice_call_http(self : Core, gen : Int, req : VoiceCallReq, r : HttpResult, timed_out : Bool) -> Unit {
   match req {
     VoiceCallReq::DeleteKey => ()
-    VoiceCallReq::CancelTask(call_gen, task) => {
-      let note = fn(status : String) {
-        if call_gen == self.voice_call.view.call_gen {
-          self.voice_call_cancel_note(task, status)
+    VoiceCallReq::TaskSummary(stop) => {
+      self.on_product(gen, r, timed_out, fn(v) {
+        if !self.voice_stop_valid(stop) { return }
+        for row in v.get_array("data").unwrap_or([]) {
+          if comma_protocol::decode_task(row, "$.data") is Ok(t) {
+            if t.id == stop.task && t.group_id == stop.group { return self.voice_stop_summary(stop, t) }
+          }
         }
+        self.voice_stop_done(stop, "failed")
+      },
+        fn(_) { if self.voice_stop_valid(stop) { self.voice_stop_done(stop, "failed") } })
+    }
+    VoiceCallReq::CancelTask(stop) => {
+      let note = fn(status : String) {
+        if self.voice_stop_valid(stop) { self.voice_stop_done(stop, status) }
       }
       self.on_product(gen, r, timed_out, fn(_v : json::Json) { note("cancelled") }, fn(_e : comma_protocol::ApiError) { note("failed") })
     }
@@ -666,6 +713,7 @@ fn Core::on_voice_call_http(self : Core, gen : Int, req : VoiceCallReq, r : Http
               vc.socket_key = created.key
               let cid = self.fresh_id()
               vc.conn_id = cid
+              vc.sent_local_device_id = vc.local_device_id
               let first = comma_protocol::encode_voice_start(
                 comma_protocol::VOICE_AUDIO_FORMAT,
                 comma_protocol::VOICE_CLIENT,
@@ -693,23 +741,95 @@ fn Core::on_voice_call_http(self : Core, gen : Int, req : VoiceCallReq, r : Http
   }
 }
 
-fn Core::voice_call_cancel_task(self : Core, group : String, task : String) -> Unit {
-  let vc = self.voice_call
-  if vc.view.phase == VoiceCallPhase::Idle || group == "" || task == "" {
-    return
+fn Core::voice_call_cancel_task(self : Core, group : String, task : String, gen : Int, owners : Array[String]) -> Unit {
+  let call = self.voice_call.view
+  if call.phase == VoiceCallPhase::Idle || gen != call.call_gen || task == "" { return }
+  for c in call.cancels {
+    if c == (task, "cancelling") { return }
   }
-  for c in vc.view.cancels {
-    if c.0 == task && c.1 == "cancelling" {
+  self.voice_call_cancel_note(task, "cancelling")
+  let stop = VoiceStop::{ serial: self.fresh_id(), workspace: call.workspace.unwrap_or(""), call_gen: gen, group, task, owners, after: None }
+  let pending = self.voice_call.pending_cancels
+  if pending.length() >= 32 { self.voice_stop_done(pending[0], "failed") }
+  pending.push(stop)
+  self.voice_read_stop(stop)
+}
+
+// HTTP work belongs to the account and workspace. Only its original call receives the outcome.
+fn Core::voice_stop_done(self : Core, stop : VoiceStop, status : String) -> Unit {
+  let vc = self.voice_call
+  for i, active in vc.pending_cancels {
+    if active.serial == stop.serial {
+      let _ = vc.pending_cancels.remove(i)
+      if vc.view.call_gen == stop.call_gen { self.voice_call_cancel_note(stop.task, status) }
       return
     }
   }
-  let path = comma_protocol::conversation_path(group, task) + "/cancel"
-  let p = Pending::VoiceCall(self.lease_gen(), VoiceCallReq::CancelTask(vc.view.call_gen, task))
-  if self.api_request("POST", path, Some(comma_protocol::jobj([])), p).is_none() {
-    self.voice_call_cancel_note(task, "failed")
-  } else {
-    self.voice_call_cancel_note(task, "cancelling")
+}
+
+// Recheck ownership after every asynchronous boundary, especially a conflict read.
+fn Core::voice_stop_valid(self : Core, stop : VoiceStop) -> Bool {
+  let call = self.voice_call.view
+  let mut pending = false
+  for active in self.voice_call.pending_cancels {
+    if active.serial == stop.serial { pending = true; break }
   }
+  if !pending { return false }
+  let ws = stop.workspace
+  // The stop belongs to the call even when another workspace comes to the front.
+  if stop.group == "" ||
+    (match self.workspace(ws) { Some(w) => w.group_id != stop.group; None => true }) {
+    self.voice_stop_done(stop, "failed")
+    return false
+  }
+  // The original delegation was verified before the read. Disconnecting cannot undo that stop.
+  if call.call_gen != stop.call_gen { return true }
+  let mut owned = false
+  for d in call.delegations {
+    if d.task_id == Some(stop.task) && (d.status == "started" || d.status == "progress") {
+      if d.request_id is Some(id) {
+        if !stop.owners.contains(id) {
+          self.voice_stop_done(stop, "superseded")
+          return false
+        }
+        owned = true
+      }
+    }
+  }
+  if !owned { self.voice_stop_done(stop, "superseded") }
+  owned
+}
+
+fn Core::voice_read_stop(self : Core, stop : VoiceStop) -> Unit {
+  if !self.voice_stop_valid(stop) { return }
+  // A conflict must bypass the listed row even while tasks.refresh is in flight.
+  if stop.after.is_none() && self.task_edit(stop.task).status != "pending" {
+    if self.listed_task(stop.task) is Some(t) {
+      if t.group_id == stop.group { return self.voice_stop_summary(stop, t) }
+    }
+  }
+  let path = "/v1/comma/groups/" + comma_protocol::enc(stop.group) + "/task-summaries?ids=" + comma_protocol::enc(stop.task)
+  let p = Pending::VoiceCall(self.lease_gen(), VoiceCallReq::TaskSummary(stop))
+  if self.api_request_within("GET", path, None, p, 5000L).is_none() {
+    self.voice_stop_done(stop, "failed")
+  }
+}
+
+fn Core::voice_stop_summary(self : Core, stop : VoiceStop, t : comma_protocol::TaskConversation) -> Unit {
+  if ["completed", "cancelled", "failed", "archived"].contains(t.status) {
+    return self.voice_stop_done(stop, "cancelled")
+  }
+  if t.runs_on.is_some() && stop.after.is_none() {
+    let path = comma_protocol::conversation_path(t.group_id, t.id) + "/cancel"
+    let p = Pending::VoiceCall(self.lease_gen(), VoiceCallReq::CancelTask(stop))
+    if self.api_request("POST", path, Some(comma_protocol::jobj([])), p).is_some() { return }
+  } else if t.runs_on.is_none() && t.kind == "agent_task" {
+    if t.updated_at is Some(at) {
+      let version = at.to_int64()
+      if version > stop.after.unwrap_or(-1L) && self.write_task_status(t.group_id, t.id, "cancelled", version, Some(stop)) { return }
+    }
+  }
+  self.voice_stop_done(stop, "failed")
 }
 
 fn Core::voice_call_cancel_note(self : Core, task : String, status : String) -> Unit {
@@ -720,6 +840,7 @@ fn Core::voice_call_cancel_note(self : Core, task : String, status : String) -> 
     }
   }
   list.push((task, status))
+  if list.length() > 64 { let _ = list.remove(0) }
   self.set_voice_view(VoiceCallView::{ ..self.voice_call.view, cancels: list })
 }
 
@@ -750,7 +871,12 @@ fn Core::on_voice_call_message(self : Core, conn_id : Int, text : String) -> Uni
     None => return
   }
   match frame {
-    comma_protocol::VoiceServerFrame::SessionStarted(token, agent_name, router_call, _resumed, call_id) => {
+    comma_protocol::VoiceServerFrame::Error(reason) => vc.last_error = Some(reason)
+    comma_protocol::VoiceServerFrame::SessionStarted(token, agent_name, router_call, resumed, call_id, format) => {
+      if vc.view.phase == VoiceCallPhase::Reconnecting &&
+        (!resumed || vc.view.call_id.is_none() || call_id != vc.view.call_id || format != Some(comma_protocol::VOICE_AUDIO_FORMAT)) {
+        return self.voice_call_finish(Some(self.make_voice_end("connected", "connection_lost")), false)
+      }
       match token {
         Some(t) => vc.resume_token = t
         None => ()
@@ -863,7 +989,7 @@ fn Core::on_voice_call_closed(self : Core, conn_id : Int, code : Int, close_reas
   let phase = vc.view.phase
   let reason = match vc.last_reason {
     Some(r) => r
-    None => close_reason
+    None => if close_reason != "" { close_reason } else { vc.last_error.unwrap_or("") }
   }
   if (phase == VoiceCallPhase::Connected || phase == VoiceCallPhase::Reconnecting) &&
     vc.last_reason.is_none() &&
@@ -924,6 +1050,7 @@ fn Core::on_voice_call_timer(self : Core, t : VoiceCallTimer) -> Unit {
       }
       let cid = self.fresh_id()
       vc.conn_id = cid
+      vc.sent_local_device_id = vc.local_device_id
       let first = comma_protocol::encode_voice_resume(
         vc.resume_token,
         comma_protocol::VOICE_AUDIO_FORMAT,
@@ -959,6 +1086,8 @@ fn Core::voice_call_finish(self : Core, last_end : Option[VoiceCallLastEnd], gra
   let key_id = vc.key_id
   vc.generation = vc.generation + 1
   vc.conn_id = 0
+  vc.sent_local_device_id = ""
+  vc.last_error = None
   vc.last_reason = None
   self.voice_call_stop_resume(true)
   self.voice_call_stop_metrics()
@@ -1093,7 +1222,12 @@ fn Core::voice_call_apply_delegation(self : Core, d : comma_protocol::VoiceDeleg
     if merged == cur {
       return
     }
-    list[idx] = merged
+    if cur.status != "done" && cur.status != "failed" && (d.status == "done" || d.status == "failed") {
+      let _ = list.remove(idx)
+      list.push(merged)
+    } else {
+      list[idx] = merged
+    }
   } else {
     list.push(VoiceCallDelegation::{
       id: d.id,
@@ -1105,6 +1239,15 @@ fn Core::voice_call_apply_delegation(self : Core, d : comma_protocol::VoiceDeleg
     })
   }
   self.set_voice_view(VoiceCallView::{ ..vc.view, delegations: bound_voice_delegations(list) })
+  // Invalidate on the update itself. A new owner can finish before the old HTTP reply arrives.
+  for stop in vc.pending_cancels.copy() {
+    if vc.view.workspace != Some(stop.workspace) { continue }
+    if stop.call_gen == vc.view.call_gen {
+      let _ = self.voice_stop_valid(stop)
+    } else if d.task_id == Some(stop.task) && d.request_id.is_some() {
+      self.voice_stop_done(stop, "superseded")
+    }
+  }
 }
 
 fn Core::voice_call_apply_transcript(self : Core, role : String, text : String, is_final : Bool) -> Unit {
@@ -1258,7 +1401,7 @@ test "voice_call reconnect backoff & resume without emitting VoiceCallClose mid-
   )
   let cid1 = h.voice_opens[0].0
   h.voice_open(cid1)
-  h.voice_msg(cid1, "{\"type\":\"session.started\",\"resume_token\":\"rt_2\"}")
+  h.voice_msg(cid1, "{\"type\":\"session.started\",\"call_id\":\"c\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_2\"}")
   let started_at = h.core.voice_call().connected_at
 
   // Drop with non-final 1006 -> Reconnecting, NO VoiceCallClose emitted!
@@ -1273,7 +1416,7 @@ test "voice_call reconnect backoff & resume without emitting VoiceCallClose mid-
   vc_ok(h.voice_opens[1].3.contains("\"resume_token\":\"rt_2\""))
   let cid2 = h.voice_opens[1].0
   h.voice_open(cid2)
-  h.voice_msg(cid2, "{\"type\":\"session.started\",\"resume_token\":\"rt_3\",\"resumed\":true}")
+  h.voice_msg(cid2, "{\"type\":\"session.started\",\"call_id\":\"c\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_3\",\"resumed\":true}")
   vc_eq(h.core.voice_call().phase, VoiceCallPhase::Connected)
   vc_eq(h.core.voice_call().connected_at, started_at)
   vc_eq(h.voice_closes.length(), 0)
@@ -1350,12 +1493,12 @@ test "voice_call cua: text only, asks cua on answer, holds at most 8 requests in
   vc_ok(h.voice_opens[0].3.contains("\"text_only\":true"))
   // Requests made before Salix answers wait, in order; the ninth is refused.
   for i in 0..<9 {
-    h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("do " + i.to_string(), Some("dev_1"), Some("r" + i.to_string()), gen, 0L)))
+    h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("do " + i.to_string(), Some("dev_1"), Some("r" + i.to_string()), gen, 0L, None)))
   }
   vc_eq(vc_status(h, "r0"), "waiting")
   vc_eq(vc_status(h, "r8"), "failed")
   // Another call's request or hang-up never reaches this one.
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("x", None, Some("rx"), gen + 7, 0L)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("x", None, Some("rx"), gen + 7, 0L, None)))
   vc_eq(vc_status(h, "rx"), "failed")
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::WithdrawCommand("r1", gen + 7)))
   vc_eq(vc_status(h, "r1"), "waiting")
@@ -1372,7 +1515,7 @@ test "voice_call cua: text only, asks cua on answer, holds at most 8 requests in
   vc_ok(h.voice_sends[2].1.contains("\"client_request_id\":\"r2\""))
   vc_eq(vc_status(h, "r7"), "sent")
   // Connected: a request goes at once; a delegation echoes its id.
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("now", None, Some("r9"), 0, 0L)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("now", None, Some("r9"), 0, 0L, None)))
   vc_eq(vc_status(h, "r9"), "sent")
   h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d1\",\"status\":\"started\",\"client_request_id\":\"r9\"}")
   h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d1\",\"status\":\"progress\",\"summary\":\"Opening\"}")
@@ -1389,7 +1532,7 @@ test "voice_call cua: waiting requests fail when the call is not the Router's or
   let h = vc_signed_in_host()
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
   let cid = vc_mint(h, "vk_d")
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("a", None, Some("a1"), 0, 0L)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("a", None, Some("a1"), 0, 0L, None)))
   h.voice_open(cid)
   h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\"}")
   // Salix has not said whose call it is: the request still waits.
@@ -1402,7 +1545,7 @@ test "voice_call cua: waiting requests fail when the call is not the Router's or
   // A call that ends with requests waiting: none reaches the next call.
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("b", None, Some("b1"), 0, 0L)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("b", None, Some("b1"), 0, 0L, None)))
   // A failed dial of a text-only call leaves no notice for the call surface.
   let _ = h.respond("POST", "/v1/comma/workspaces/ws_1/voice-api-keys", 402, "{\"error\":{\"code\":\"insufficient_credits\"}}")
   vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
@@ -1413,9 +1556,14 @@ test "voice_call cua: waiting requests fail when the call is not the Router's or
 test "voice_call CancelTask stops a delegation's Task once, its outcome on the call" {
   let h = vc_signed_in_host()
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
-  let _ = vc_mint(h, "vk_e")
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::CancelTask("grp_1", "t_1")))
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::CancelTask("grp_1", "t_1")))
+  let cid = vc_mint(h, "vk_e")
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"router_call\":true}")
+  h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d1\",\"status\":\"started\",\"task_id\":\"t_1\",\"client_request_id\":\"r1\"}")
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::CancelTask("grp_1", "t_1", h.core.voice_call().call_gen, ["r1"])))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::CancelTask("grp_1", "t_1", h.core.voice_call().call_gen, ["r1"])))
+  let _ = h.respond("GET", "/v1/comma/groups/grp_1/task-summaries?ids=t_1", 200,
+    "{\"data\":[{\"title\":\"Task\",\"kind\":\"agent_task\",\"id\":\"t_1\",\"group_id\":\"grp_1\",\"status\":\"active\",\"runs_on\":{\"kind\":\"stillfail\"}}]}")
   let mut asked = 0
   for req in h.sent {
     if req.req.method == "POST" && req.req.path == "/v1/comma/groups/grp_1/conversations/t_1/cancel" {
@@ -1432,8 +1580,8 @@ test "voice_call cua: a request whose wait ran out is never sent late" {
   let h = vc_signed_in_host()
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
   let cid = vc_mint(h, "vk_f")
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("late", None, Some("l1"), 0, 15000L)))
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("soon", None, Some("l2"), 0, 60000L)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("late", None, Some("l1"), 0, 15000L, None)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("soon", None, Some("l2"), 0, 60000L, None)))
   h.advance(15000L)
   h.voice_open(cid)
   h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"router_call\":true}")
@@ -1508,7 +1656,7 @@ test "voice_call TaskCancelled (R2 P2): told at once, again before waiting reque
   let gen = h.core.voice_call().call_gen
   let cid = vc_mint(h, "vk_tc")
   h.voice_open(cid)
-  h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt_1\",\"router_call\":true}")
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"call_id\":\"c\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_1\",\"router_call\":true}")
   // (the frames sent on a socket, in order)
   let on = fn(c : Int) { let out : Array[String] = []; for s in h.voice_sends { if s.0 == c { out.push(s.1) } }; out }
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::TaskCancelled("d1", "t1", gen)))
@@ -1517,12 +1665,12 @@ test "voice_call TaskCancelled (R2 P2): told at once, again before waiting reque
   h.voice_close(cid, 1006, "")
   vc_eq(h.core.voice_call().phase, VoiceCallPhase::Reconnecting)
   h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::TaskCancelled("d2", "t2", 0)))
-  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("later", None, Some("r1"), 0, 0L)))
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("later", None, Some("r1"), 0, 0L, None)))
   vc_eq(vc_status(h, "r1"), "waiting")
   h.advance(500L)
   let cid2 = h.voice_opens[h.voice_opens.length() - 1].0
   h.voice_open(cid2)
-  h.voice_msg(cid2, "{\"type\":\"session.started\",\"resume_token\":\"rt_2\",\"resumed\":true}")
+  h.voice_msg(cid2, "{\"type\":\"session.started\",\"call_id\":\"c\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_2\",\"resumed\":true}")
   let sent = on(cid2)
   let at = fn(f : String) { let mut i = -1; for j, s in sent { if i < 0 && s.contains(f) { i = j } }; i }
   vc_ok(at("\"delegation_id\":\"d1\"") >= 0 && at("\"delegation_id\":\"d2\"") >= 0)
@@ -1533,7 +1681,7 @@ test "voice_call TaskCancelled (R2 P2): told at once, again before waiting reque
   h.advance(500L)
   let cid3 = h.voice_opens[h.voice_opens.length() - 1].0
   h.voice_open(cid3)
-  h.voice_msg(cid3, "{\"type\":\"session.started\",\"resume_token\":\"rt_3\",\"resumed\":true}")
+  h.voice_msg(cid3, "{\"type\":\"session.started\",\"call_id\":\"c\",\"audio_format\":\"pcm16_24k\",\"resume_token\":\"rt_3\",\"resumed\":true}")
   let third = on(cid3)
   vc_ok(!third.contains(comma_protocol::encode_voice_task_cancelled("d1", "t1")))
   vc_ok(third.contains(comma_protocol::encode_voice_task_cancelled("d2", "t2")))
@@ -1547,4 +1695,143 @@ test "voice_call TaskCancelled (R2 P2): told at once, again before waiting reque
   for f in on(cid4) {
     vc_ok(!f.contains("task_cancelled"))
   }
+}
+
+test "B8 account reset releases the voice Home subscription" {
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
+  let cid = vc_mint(h, "vk_home")
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"router_call\":true}")
+  vc_eq(h.core.voice_call.home_keepalive, true)
+  h.core.forget_live()
+  vc_eq(h.core.voice_call.home_keepalive, false)
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+}
+
+test "B8 active_app is trimmed and checked in bytes before queueing" {
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
+  let cid = vc_mint(h, "vk_app")
+  let mut name = ""
+  for _i in 0..<32 { name = name + "💻" }
+  for app in ["　" + name + " ", name + "x", "\t　", ""] {
+    h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand("hello", None, None, 0, 0L, Some(app))))
+  }
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"router_call\":true}")
+  vc_eq(h.voice_sends.length(), 5)
+  vc_ok(h.voice_sends[1].1.contains("\"active_app\":\"" + name + "\""))
+  for i in 2..<5 { vc_ok(!h.voice_sends[i].1.contains("active_app")) }
+}
+
+test "B9 escaped command is bounded after encoding" {
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::StartCua("ws_1", None)))
+  let mut text = "a"
+  for _i in 0..<3000 { text = text + "\u{1}" }
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SendCommand(text, None, Some("r"), 0, 0L, None)))
+  vc_eq(h.core.voice_call().commands[0].status, "failed")
+}
+
+test "B9 reconnect requires the old call and its audio format" {
+  for tail in ["", ",\"resumed\":true", ",\"resumed\":true,\"audio_format\":\"pcm16_24k\",\"call_id\":\"other\"", ",\"resumed\":true,\"call_id\":\"a\",\"audio_format\":\"opus\"", ",\"call_id\":\"a\",\"audio_format\":\"pcm16_24k\""] {
+    let h = vc_signed_in_host()
+    h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+    let cid = vc_mint(h, "vk")
+    h.voice_open(cid)
+    h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"call_id\":\"a\"}")
+    h.voice_msg(cid, "{\"type\":\"error\",\"code\":4408}")
+    h.voice_close(cid, 4408, "")
+    vc_eq(h.core.voice_call().phase, VoiceCallPhase::Reconnecting)
+    h.advance(500L)
+    let next = h.voice_opens[1].0
+    h.voice_open(next)
+    h.voice_msg(next, "{\"type\":\"session.started\"" + tail + "}")
+    vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+    match h.core.voice_call().last_end { Some(e) => vc_ok(e.reason == "connection_lost"); None => vc_ok(false) }
+  }
+}
+
+test "B9 error fallback and close precedence" {
+  for reason in ["", "unauthorized"] {
+    let h = vc_signed_in_host()
+    h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+    let cid = vc_mint(h, "vk")
+    h.voice_open(cid)
+    h.voice_msg(cid, "{\"type\":\"error\",\"code\":4410,\"message\":\"other\"}")
+    h.voice_close(cid, 1000, reason)
+    match h.core.voice_call().last_end { Some(e) => vc_ok(e.reason == (if reason == "" { "4410" } else { reason })); None => vc_ok(false) }
+  }
+}
+
+test "B9 late local device is sent once to its workspace" {
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  let cid = vc_mint(h, "vk")
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\"}")
+  for ws in ["other", "ws_1", "ws_1"] {
+    h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SetLocalDevice(ws, Some("dev"))))
+  }
+  vc_eq(h.voice_sends.length(), 1)
+  vc_ok(h.voice_sends[0].1.contains("call.local_device"))
+}
+
+test "B9 terminal delegation survives eight earlier completions" {
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  let cid = vc_mint(h, "vk")
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\"}")
+  for i in 0..<10 {
+    let id = (i % 9).to_string()
+    let status = if i == 0 { "started" } else { "done" }
+    h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d" + id + "\",\"status\":\"" + status + "\"}")
+  }
+  let ds = h.core.voice_call().delegations
+  vc_eq(ds.length(), 8)
+  vc_eq(ds[7].id, "d0")
+}
+
+test "B9 device resolving during both handshakes and errors do not leak across connections" {
+  let h = vc_signed_in_host()
+  h.cmd(.VoiceCall(.StartLocal("ws_1", Some("first"))))
+  let cid = vc_mint(h, "vk")
+  h.voice_open(cid)
+  h.cmd(.VoiceCall(.SetLocalDevice("ws_1", Some("second"))))
+  vc_ok(h.voice_sends.is_empty())
+  let started = "{\"type\":\"session.started\",\"resume_token\":\"rt\",\"call_id\":\"current\",\"audio_format\":\"pcm16_24k\",\"resumed\":true}"
+  h.voice_msg(cid, started)
+  vc_eq(h.voice_sends, [(cid, comma_protocol::encode_voice_local_device("second"))])
+  h.voice_msg(cid, "{\"type\":\"error\",\"code\":\"insufficient_credits\"}")
+  h.voice_close(cid, 4410, "")
+  h.advance(500L)
+  let next = h.voice_opens[1].0
+  vc_ok(h.voice_opens[1].3.contains("second"))
+  h.voice_open(next)
+  h.cmd(.VoiceCall(.SetLocalDevice("ws_1", Some("third"))))
+  h.voice_msg(next, started)
+  h.cmd(.VoiceCall(.SetLocalDevice("ws_1", Some("third"))))
+  vc_eq(h.voice_sends[1], (next, comma_protocol::encode_voice_local_device("third")))
+  vc_eq(h.voice_sends.length(), 2)
+  h.voice_close(next, 1000, "")
+  vc_ok(h.core.voice_call().last_end.is_none())
+}
+
+test "B9 pending task stops retain the newest 32 and expire on logout" {
+  let h = vc_signed_in_host()
+  h.cmd(.VoiceCall(.StartCua("ws_1", None)))
+  let cid = vc_mint(h, "vk")
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"router_call\":true}")
+  for i in 0..<33 {
+    let id = "t" + i.to_string()
+    h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"" + id + "\",\"task_id\":\"" + id + "\",\"status\":\"progress\",\"client_request_id\":\"" + id + "\"}")
+    h.cmd(.VoiceCall(.CancelTask("grp_1", id, h.core.voice_call().call_gen, [id].to_imm())))
+  }
+  vc_eq(h.core.voice_call.pending_cancels.length(), 32)
+  vc_eq(h.core.voice_call.pending_cancels[0].task, "t1")
+  h.cmd(.SignOut)
+  vc_ok(h.core.voice_call.pending_cancels.is_empty())
 }

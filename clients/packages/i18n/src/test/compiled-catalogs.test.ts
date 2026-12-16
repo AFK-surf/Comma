@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -45,6 +46,23 @@ function checkout() {
 }
 
 describe("compiled message catalogs", () => {
+  it("tries a whole host copy before CI restores the Actions cache", async () => {
+    const first = checkout();
+    const cache = join(first.root, "cache");
+    const { directory, output } = checkout();
+    const probe = () =>
+      ensureCompiled({ directory, cache, isServer: viteIsServer, restoreOnly: true });
+    expect(await probe()).toBe("missing");
+    expect(existsSync(output)).toBe(false);
+    await first.ensure({ cache, isServer: viteIsServer });
+    expect(await probe()).toBe("restored");
+    expect(await probe()).toBe("current");
+    rmSync(output, { recursive: true });
+    rmSync(join(cache, readdirSync(cache)[0]!, "runtime.js"));
+    expect(await probe()).toBe("missing");
+    expect(existsSync(output)).toBe(false);
+  });
+
   it("compiles once for the same catalogs and again when one changes", async () => {
     const { messagesDirectory, output, compilations, ensure } = checkout();
 
@@ -200,5 +218,139 @@ describe("compiled message catalogs", () => {
 
     const third = checkout();
     expect(await third.ensure({ cache })).toBe("restored");
+  });
+});
+
+function declarations(change?: (files: Record<string, string>) => void) {
+  const { directory, output } = checkout();
+  const scripts = join(directory, "scripts");
+  mkdirSync(join(scripts, "declarations"), { recursive: true });
+  const generator = join(scripts, "declarations.mjs");
+  writeFileSync(generator, "first");
+  const files: Record<string, string> = {};
+  for (const name of ["runtime", "registry", "server", "messages"]) {
+    const source = `export const id = "${name}"`;
+    files[name + ".js"] = source;
+    const hash = createHash("sha256").update(source).digest("hex");
+    writeFileSync(
+      join(scripts, "declarations", name + ".d.ts.txt"),
+      `// ${hash}\nexport const id: "${name}";\n`
+    );
+  }
+
+  const header = "/* eslint-disable */\n";
+  const types = `/** @typedef {import('../runtime.js').LocalizedString} LocalizedString */
+/** @typedef {{}} HelloInputs */
+/** @typedef {{ name: NonNullable<unknown> }} GreetingInputs */
+/** @typedef {{ count: NonNullable<unknown>, label: NonNullable<unknown> }} ItemsInputs */
+`;
+  const options = '{ locale?: "en" | "zh-CN" }';
+  const index = (name: string, input: string, optional: boolean) => `/**
+* | output |
+* | --- |
+* | "export" |
+*/
+export const ${name} = /** @type {((inputs${optional ? "?" : ""}: ${input}, options?: ${options}) => LocalizedString) & import('../runtime.js').MessageMetadata<${input}, ${options}, {}>} */ ((inputs${optional ? " = {}" : ""}, options = {}) => {
+\tconst locale = experimentalStaticLocale ?? options.locale ?? getLocale()
+\tif (locale === "en") return __en.${name}(inputs)
+\treturn __zh_cn2.${name}(inputs)
+});`;
+  files["messages/_index.js"] =
+    `${header}import { getLocale, experimentalStaticLocale } from "../runtime.js"
+
+${types}import * as __en from "./en.js"
+import * as __zh_cn2 from "./zh-CN.js"
+${index("hello", "HelloInputs", true)}
+${index("greeting", "GreetingInputs", false)}
+${index("items", "ItemsInputs", false)}`;
+  for (const locale of ["en", "zh-CN"]) {
+    files[`messages/${locale}.js`] =
+      `${header}${types}import * as registry from "../registry.js"
+
+
+export const hello = /** @type {(inputs: HelloInputs) => LocalizedString} */ () => {
+\treturn /** @type {LocalizedString} */ (\`export\`)
+};
+
+export const greeting = /** @type {(inputs: GreetingInputs) => LocalizedString} */ (i) => {
+\treturn /** @type {LocalizedString} */ (\`Hello, \${i?.name}\`)
+};
+
+export const items = /** @type {(inputs: ItemsInputs) => LocalizedString} */ (i) => {const countPlural = registry.plural("${locale}", i?.count, {});
+\tif (countPlural === "one") return /** @type {LocalizedString} */ (\`\${i?.label} item\`);
+\tif (countPlural === "other") return /** @type {LocalizedString} */ (\`\${i?.label} items\`);
+\treturn /** @type {LocalizedString} */ ("items");
+};`;
+  }
+  change?.(files);
+  const calls: boolean[] = [];
+  const ensure = () =>
+    ensureCompiled({
+      directory,
+      compile: async ({ outdir, emitTsDeclarations }) => {
+        calls.push(emitTsDeclarations);
+        mkdirSync(join(outdir, "messages"), { recursive: true });
+        for (const [file, source] of Object.entries(files)) {
+          writeFileSync(join(outdir, file), source);
+          if (emitTsDeclarations)
+            writeFileSync(join(outdir, file.replace(/\.js$/, ".d.ts")), "native");
+        }
+      },
+    });
+  return {
+    calls,
+    ensure,
+    generator,
+    read: (file: string) => readFileSync(join(output, file + ".d.ts"), "utf8"),
+  };
+}
+
+describe("catalog declarations", () => {
+  it("preserves optional inputs, required plural inputs and message metadata in both locales", async () => {
+    const { calls, ensure, read } = declarations();
+    await ensure();
+    expect(calls).toEqual([false]);
+    expect(read("runtime")).toBe('export const id: "runtime";\n');
+    const index = read("messages/_index");
+    expect(index).toContain("export const hello: ((inputs?: HelloInputs, options?: {");
+    expect(index).toContain("export const greeting: ((inputs: GreetingInputs,");
+    expect(index).toContain("export const items: ((inputs: ItemsInputs, options?: {");
+    expect(index).toContain('locale?: "en" | "zh-CN";');
+    expect(index).toContain('import("../runtime.js").MessageMetadata<ItemsInputs, {');
+    for (const name of ["messages/en", "messages/zh-CN"]) {
+      expect(read(name)).toContain(
+        "export const items: (inputs: ItemsInputs) => LocalizedString;"
+      );
+      expect(read(name)).toContain(
+        "export type ItemsInputs = {\n    count: NonNullable<unknown>;\n    label: NonNullable<unknown>;\n};"
+      );
+    }
+  });
+
+  it.each([
+    "runtime.js",
+    "registry.js",
+    "server.js",
+    "messages.js",
+    "messages/en.js",
+    "messages/zh-CN.js",
+    "messages/_index.js",
+  ])("uses native declarations for an unexpected export in %s", async (file) => {
+    const { calls, ensure, read } = declarations((files) => {
+      files[file] += "\nexport {extra} from './extra.js';";
+    });
+    expect(await ensure()).toBe("compiled");
+    expect(calls).toEqual([false, true]);
+    expect(read("messages/_index")).toBe("native");
+    expect(await ensure()).toBe("current");
+  });
+
+  it("invalidates declarations when the generator changes", async () => {
+    const { calls, ensure, generator } = declarations();
+    await ensure();
+    expect(await ensure()).toBe("current");
+    writeFileSync(generator, "second");
+    expect(await ensure()).toBe("compiled");
+    expect(calls).toEqual([false, false]);
   });
 });

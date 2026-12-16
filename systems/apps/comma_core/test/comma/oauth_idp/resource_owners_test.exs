@@ -82,4 +82,16 @@ defmodule Comma.OauthIdp.ResourceOwnersTest do
 
     assert ResourceOwners.claims(ro, nil) == %{}
   end
+
+  test "email_verified is false for a review-login account", %{user: user} do
+    ro = %ResourceOwner{sub: user["id"], username: user["email"]}
+
+    Comma.Repo.get!(Comma.Accounts.User, user["id"])
+    |> Ecto.Changeset.change(review_login_code_hash: "review-code-hash")
+    |> Comma.Repo.update!()
+
+    claims = ResourceOwners.claims(ro, "openid email profile")
+    assert claims["email"] == "idp-ro@example.com"
+    assert claims["email_verified"] == false
+  end
 end

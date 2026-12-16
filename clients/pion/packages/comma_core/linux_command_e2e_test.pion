@@ -1,0 +1,119 @@
+// Add device › More options › Linux server through `FakeHost` (LinuxComputeCommand.tsx over compute-node-operations.ts
+// `computeNode.installCommand`): one request at a time, `{}` with its `idempotency-key`, the same key again after a
+// failure; the dialog closed, another workspace, the same account's new lease or signing out each leave nothing
+// under way, and an answer of a request let go lands nowhere. No network, no sleep.
+
+let LX_WS1 : String = "/v1/comma/workspaces/ws_1/compute-nodes/agent-vmm/install-commands"
+
+let LX_WS2 : String = "/v1/comma/workspaces/ws_2/compute-nodes/agent-vmm/install-commands"
+
+let LX_OK : String = "{\"command\":\"curl -fsSL https://comma.surf/l | sh -s -- tok\",\"expires_at\":\"2026-12-16T16:30:00Z\"}"
+
+fn lx_host() -> FakeHost {
+  tw_host(more=",{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"kind\":\"standard\",\"name\":\"Two\",\"status\":\"ready\"}")
+}
+
+fn lx_get(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::Extra(ExtraCmd::LinuxCommand))
+}
+
+// (the key the oldest unanswered request to `path` went with, "" none)
+fn lx_key(h : FakeHost, path : String) -> String {
+  match h.find("POST", path) {
+    Some(r) => {
+      debug_assert(r.req.body == Some("{}"), "its body: {}")
+      for x in r.req.headers {
+        if x.0 == "idempotency-key" {
+          return x.1
+        }
+      }
+      ""
+    }
+    None => ""
+  }
+}
+
+fn lx_busy(h : FakeHost) -> Bool {
+  h.core.extra().busy.contains("devices:linux")
+}
+
+fn lx_sent(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path == path {
+      n += 1
+    }
+  }
+  n
+}
+
+test "linux command: one at a time; a failure said, asked again under the same key; the command read" {
+  let h = lx_host()
+  lx_get(h)
+  let key = lx_key(h, LX_WS1)
+  debug_assert(key != "" && lx_busy(h), "asked with its key, under way")
+  lx_get(h)
+  debug_assert(lx_sent(h, LX_WS1) == 1, "never twice at once")
+  debug_assert(h.respond("POST", LX_WS1, 500, "{\"error\":{\"code\":\"server_error\"}}"), "refused")
+  debug_assert(!lx_busy(h) && h.core.extra().linux_command_error && h.core.extra().linux_command is None, "failed, said, no longer under way")
+  lx_get(h)
+  debug_assert(lx_key(h, LX_WS1) == key && lx_busy(h) && !h.core.extra().linux_command_error, "asked again under the same key")
+  debug_assert(h.respond("POST", LX_WS1, 200, "{\"command\":\"x\",\"expires_at\":\"2026-12-16T16:30:00+08:00\"}"), "an answer out of contract")
+  debug_assert(!lx_busy(h) && h.core.extra().linux_command_error, "a malformed answer is a failure")
+  lx_get(h)
+  debug_assert(lx_key(h, LX_WS1) == key, "the same key again")
+  debug_assert(h.respond("POST", LX_WS1, 200, LX_OK), "answered")
+  match h.core.extra().linux_command {
+    Some(c) => debug_assert(c.command == "curl -fsSL https://comma.surf/l | sh -s -- tok" && c.expires_at == 1797438600L && !lx_busy(h) && !h.core.extra().linux_command_error, "the command and when it ends")
+    None => debug_assert(false, "expected the command")
+  }
+  lx_get(h)
+  debug_assert(lx_sent(h, LX_WS1) == 0, "issued: not asked again")
+}
+
+test "linux command: the dialog closed lets it go; its answer lands nowhere; a new key next time" {
+  let h = lx_host()
+  lx_get(h)
+  let key = lx_key(h, LX_WS1)
+  h.cmd(CoreCmd::Extra(ExtraCmd::ClearEnrollment))
+  debug_assert(!lx_busy(h), "closed: not under way")
+  debug_assert(h.respond("POST", LX_WS1, 200, LX_OK), "answered late")
+  debug_assert(h.core.extra().linux_command is None && !h.core.extra().linux_command_error && !lx_busy(h), "dropped")
+  lx_get(h)
+  let again = lx_key(h, LX_WS1)
+  debug_assert(again != "" && again != key && lx_busy(h), "asked anew")
+}
+
+test "linux command: another workspace and back: nothing under way, the first's answer lands nowhere" {
+  let h = lx_host()
+  lx_get(h)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  lx_get(h)
+  let k2 = lx_key(h, LX_WS2)
+  debug_assert(k2 != "" && k2 != lx_key(h, LX_WS1) && lx_busy(h), "the second's own request, its own key")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  lx_get(h)
+  debug_assert(lx_busy(h) && lx_sent(h, LX_WS1) == 2, "back: never held by the request let go, asked anew")
+  debug_assert(h.respond("POST", LX_WS1, 200, LX_OK), "the first request answered late")
+  debug_assert(h.core.extra().linux_command is None && lx_busy(h), "lands nowhere: the one asked last still under way")
+  debug_assert(h.respond("POST", LX_WS2, 200, LX_OK), "the second's answered here")
+  debug_assert(h.core.extra().linux_command is None && lx_busy(h), "lands nowhere either")
+  debug_assert(h.respond("POST", LX_WS1, 500, "{\"error\":{\"code\":\"server_error\"}}"), "the last refused")
+  debug_assert(!lx_busy(h) && h.core.extra().linux_command_error, "said")
+}
+
+test "linux command: the same account's new lease and signing out leave nothing under way" {
+  let h = lx_host()
+  lx_get(h)
+  let key = lx_key(h, LX_WS1)
+  let gen = h.core.lease_gen()
+  tq_session_changed(h)
+  debug_assert(h.core.lease_gen() != gen && !lx_busy(h), "a new lease: not under way")
+  debug_assert(h.respond("POST", LX_WS1, 200, LX_OK), "answered under the old lease")
+  debug_assert(h.core.extra().linux_command is None, "dropped")
+  lx_get(h)
+  let again = lx_key(h, LX_WS1)
+  debug_assert(again == key && lx_busy(h), "asked again under the same key")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(!lx_busy(h), "signed out: not under way")
+}

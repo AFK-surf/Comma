@@ -1,0 +1,141 @@
+// How a link's connection runs (`mesh.nextVia`, MeshHub): followed from its link's hello on, one at a time per link,
+// on through a moment with no path (`{ via: null, closed: false }`), until it closed; renewed, let go, reset or dialled
+// again, nothing of the old connection's said. And a late failure of a connection gone never lets go the link dialled
+// after it. No library: the mesh's answers are given to the hub as `step` gives them (`comma_mesh_send` is a no-op).
+
+let HV_EP : MeshEndpoint = MeshEndpoint::{ handle: 1L, id: "me" }
+
+fn hv_link(h : MeshHub, key : String, conn : Int64) -> Link {
+  let l = Link::{ key, phase: LinkPhase::Hello, conn, control: conn + 1L, reader: MeshFrameReader::new(), credential: "c", waiting: [], via: "", following: false }
+  h.links.set(key, l)
+  h.ready(l)
+  l
+}
+
+// (the `nextVia`s under way for `key`: their ids)
+fn hv_following(h : MeshHub, key : String) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for k in h.owner.keys() {
+    match h.owner.get(k) {
+      Some(Op::OnVia(lk, _)) => if lk == key { out.push(k) }
+      _ => ()
+    }
+  }
+  out
+}
+
+// (the mesh answers `key`'s one `nextVia` with `body` (or fails it): as `step` hands it over)
+fn hv_get(h : MeshHub, key : String) -> Link {
+  match h.links.get(key) {
+    Some(l) => l
+    None => {
+      debug_assert(false, "no link " + key)
+      Link::{ key, phase: LinkPhase::Connecting, conn: -9L, control: -9L, reader: MeshFrameReader::new(), credential: "", waiting: [], via: "", following: false }
+    }
+  }
+}
+
+fn hv_say(h : MeshHub, key : String, body : String, error~ : String = "") -> Unit {
+  let ks = hv_following(h, key)
+  debug_assert(ks.length() == 1, "one nextVia under way for " + key + ": " + ks.length().to_string())
+  match h.owner.get(ks[0]) {
+    Some(Op::OnVia(lk, conn)) => {
+      h.owner.remove(ks[0])
+      let j = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
+      h.on_via(lk, conn, MeshAnswer::{ id: ks[0], json: j, error, bytes: None })
+    }
+    _ => ()
+  }
+}
+
+fn hv_said(h : MeshHub) -> String {
+  let out : Array[String] = []
+  for v in h.take_vias() {
+    out.push(v.0 + "=" + v.1)
+  }
+  out.join(",")
+}
+
+test "hub via: direct, no path a moment, relay, closed: followed through, one at a time, none once closed" {
+  let c = MeshCaller::new()
+  let h = MeshHub::new(c, HV_EP)
+  let _ = hv_link(h, "a@w", 10L)
+  debug_assert(hv_following(h, "a@w").length() == 1 && !h.busy(), "followed from its hello, no request under way")
+  hv_say(h, "a@w", "{\"via\":\"direct\",\"closed\":false}")
+  debug_assert(hv_said(h) == "a@w=direct", "direct")
+  let asked = c.next
+  hv_say(h, "a@w", "{\"via\":null,\"closed\":false}")
+  debug_assert(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 1 && c.next == asked + 1L, "no path a moment: said, followed on, one asked")
+  hv_say(h, "a@w", "{\"via\":\"relay\",\"closed\":false}")
+  debug_assert(hv_said(h) == "a@w=relay", "relay after it")
+  hv_say(h, "a@w", "{\"via\":null,\"closed\":true}")
+  debug_assert(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 0, "closed: said gone, followed no more")
+  // (an error or an answer out of shape ends it too)
+  let _ = hv_link(h, "b@w", 20L)
+  hv_say(h, "b@w", "{\"via\":\"salix\",\"closed\":false}")
+  hv_say(h, "b@w", "", error="closed")
+  debug_assert(hv_said(h) == "b@w=salix,b@w=" && hv_following(h, "b@w").length() == 0, "failed: gone")
+  let _ = hv_link(h, "e@w", 30L)
+  hv_say(h, "e@w", "[]")
+  debug_assert(hv_said(h) == "" && hv_following(h, "e@w").length() == 0, "out of shape: not followed on")
+}
+
+test "hub via: several stations each their own; a renewal asks nothing more; reset and dialling again say the old one gone" {
+  let h = MeshHub::new(MeshCaller::new(), HV_EP)
+  let a = hv_link(h, "a@w", 10L)
+  let _ = hv_link(h, "b@w", 20L)
+  hv_say(h, "a@w", "{\"via\":\"direct\",\"closed\":false}")
+  hv_say(h, "b@w", "{\"via\":\"relay\",\"closed\":false}")
+  debug_assert(hv_said(h) == "a@w=direct,b@w=relay", "each its own")
+  // (renewed: Ready again, still the one nextVia)
+  a.phase = LinkPhase::Renewing
+  h.ready(a)
+  debug_assert(hv_following(h, "a@w").length() == 1, "a renewal asks no second")
+  // (the connection went and is dialled again: the old one said gone, its late word dropped, the new one followed)
+  let old = hv_following(h, "a@w")[0]
+  h.drop_link("a@w")
+  debug_assert(hv_said(h) == "a@w=" && hv_following(h, "a@w").length() == 0, "gone, followed no more")
+  let _ = hv_link(h, "a@w", 11L)
+  h.on_via("a@w", 10L, MeshAnswer::{ id: old, json: json::Json::obj([("via", json::Json::Str("salix")), ("closed", json::Json::Bool(false))]), error: "", bytes: None })
+  debug_assert(hv_said(h) == "" && hv_following(h, "a@w").length() == 1, "the old connection's late word: nothing, one followed")
+  hv_say(h, "a@w", "{\"via\":\"direct\",\"closed\":false}")
+  debug_assert(hv_said(h) == "a@w=direct", "the new connection's")
+  h.reset()
+  // (the links in no set order)
+  let gone = hv_said(h)
+  debug_assert((gone == "a@w=,b@w=" || gone == "b@w=,a@w=") && h.owner.length() == 0 && !h.busy(), "reset: every one gone, nothing followed: " + gone)
+}
+
+test "hub: a late failure of a connection gone never lets go the link dialled after it" {
+  let h = MeshHub::new(MeshCaller::new(), HV_EP)
+  let ask = MeshAsk::{ link: "a@w", station: "a", relays: [], ips: [], credential: "c", method: "GET", path: "/x", headers: [], body: Bytes::new(0), timeout_ms: 10000 }
+  h.ask(1, ask)
+  h.ask(2, ask)
+  let l1 = hv_get(h, "a@w")
+  l1.conn = 10L
+  h.ready(l1)
+  let fail = fn(id : Int) {
+    match h.asks.get(id) {
+      Some(st) => match st.x { Some(x) => x.result = Some(Err(MeshError::new("disconnected", "went"))); None => () }
+      None => ()
+    }
+    h.check(id)
+  }
+  // (the first's connection went: the link dialled again, and ready)
+  fail(1)
+  let l2 = hv_get(h, "a@w")
+  debug_assert(l2.conn == -1L, "dialled again")
+  l2.conn = 20L
+  h.ready(l2)
+  // (the second's failure on the old connection comes after)
+  fail(2)
+  match h.links.get("a@w") {
+    Some(l) => debug_assert(l.conn == 20L && l.phase is LinkPhase::Ready, "the new link kept, ready")
+    None => debug_assert(false, "the new link let go")
+  }
+  let mut on_new = 0
+  for id in [1, 2] {
+    match h.asks.get(id) { Some(st) => match st.x { Some(x) => if x.conn == 20L { on_new += 1 }; None => () }; None => () }
+  }
+  debug_assert(on_new == 2, "both asked again on the new connection: " + on_new.to_string())
+}

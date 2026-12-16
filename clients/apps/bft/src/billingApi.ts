@@ -26,6 +26,7 @@ const autoTopupJobSchema = z.object({
 });
 
 export const billingOverviewSchema = z.object({
+  topup_available: z.boolean().optional(),
   remaining_credits: credits,
   expiring_credits: credits,
   prepaid_credits: credits,

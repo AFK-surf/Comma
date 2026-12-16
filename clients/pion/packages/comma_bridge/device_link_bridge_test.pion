@@ -1,0 +1,58 @@
+// Settings › Devices' Connection (useDeviceSettingsCategory.tsx `viaOf`) through the mesh's word, the core and the
+// bridge: each computer's station as this device reaches it now (direct, relay, salix) on its row, none once its
+// connection went or before the mesh said it.
+
+import "comma_app_state"
+import "comma_core"
+
+fn dl_dev(id : String, name : String, station : String) -> String {
+  "{\"device_id\":\"" + id + "\",\"name\":\"" + name + "\",\"status\":\"connected\",\"allows_operations\":true,\"access\":\"full\",\"station_id\":\"" + station + "\",\"os\":\"linux\",\"system_info\":{\"client_source\":\"connector\",\"hostname\":\"" + id + "\"}}"
+}
+
+test "devices bridge e2e: each station's Connection as the mesh says it, none once it went" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let answer = fn() {
+    let page = "{\"devices\":[" + dl_dev("mac-1", "Lin Mac", "st_mac") + "," + dl_dev("box-2", "Build box", "st_box") + "],\"cloud_vm\":null,\"next_cursor\":null}"
+    while app.host.respond("GET", SDB_WS + "?limit=20", 200, page) || app.host.respond("GET", SDB_WS + "/mac-1", 200, dl_dev("mac-1", "Lin Mac", "st_mac")) {
+      ()
+    }
+  }
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer()
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.set_local_device("mac-1")
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  app.settle()
+  let link = fn(id : String) { match b.model.devices.get().row(id) { Some(r) => r.link; None => "?" } }
+  debug_assert(link("box-2") == "" && link("mac-1") == "", "nothing said yet")
+  for via in ["direct", "relay", "salix"] {
+    app.host.mesh_via("st_box@ws_demo", via)
+    app.host.mesh_via("st_mac@ws_demo", via)
+    app.settle()
+    debug_assert(link("box-2") == via && link("mac-1") == via, "said: " + link("box-2"))
+  }
+  app.host.mesh_via("st_box@ws_other", "relay")
+  app.settle()
+  debug_assert(link("box-2") == "salix", "another workspace's link is not this one's")
+  let ver = app.host.core.version_settings_devices()
+  app.host.mesh_via("st_box@ws_demo", "salix")
+  debug_assert(app.host.core.version_settings_devices() == ver, "a change of nothing is not one")
+  app.host.mesh_via("st_box@ws_demo", "")
+  app.settle()
+  debug_assert(link("box-2") == "" && link("mac-1") == "salix", "gone: none")
+}

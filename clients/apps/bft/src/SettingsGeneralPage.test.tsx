@@ -6,6 +6,7 @@ import {
   createBftApi,
   orgContextSchema,
   settingsGeneralSchema,
+  type BftBillingPolicy,
   type BftM2squareCountry,
   type BftSettingsGeneral,
 } from "./api";
@@ -958,6 +959,129 @@ describe("Teams billing API", () => {
     expect(section.queryByRole("button", { name: "Manage billing" })).toBeNull();
     expect(section.queryByRole("button", { name: "Renew subscription" })).toBeNull();
     expect(section.queryByRole("textbox", { name: "Seats to purchase" })).toBeNull();
+  });
+
+  it("shows self-serve Team Workspace seat state and accepts extended billing_policy fields", () => {
+    const parsed = settingsGeneralSchema.parse({
+      ...general,
+      billing: null,
+      billing_policy: {
+        mode: "unmanaged",
+        billing_tier: "self_serve",
+        member_count: 3,
+        purchased_seats: 5,
+        occupied_seats: 3,
+        remaining_seats: 2,
+        pending_target: 8,
+        pending_operation_key: "op_123",
+        subscription_status: "active",
+        can_invite: true,
+        can_topup: false,
+        can_manage_seats: true,
+      },
+    });
+    const api = createTestApi();
+    render(
+      <ApiContext value={api}>
+        <SettingsGeneralPage data={parsed} onSaved={vi.fn()} org="acme" />
+      </ApiContext>
+    );
+    const section = within(
+      screen.getByRole("region", { name: "Team Workspace subscription" })
+    );
+    expect(
+      section.getByText("3 occupied / 5 purchased seats (2 remaining)")
+    ).toBeVisible();
+    expect(section.getByText("Subscription status: active")).toBeVisible();
+    expect(
+      section.getByText("Seat update in progress: targeting 8 seats.")
+    ).toBeVisible();
+    expect(section.queryByRole("link", { name: "Contact sales" })).toBeNull();
+  });
+
+  it("distinguishes unlaunched, unavailable, unsubscribed, and active zero-seat self-serve Team Workspace states", () => {
+    const api = createTestApi();
+    const billedNote =
+      "Billed at $80 / seat / month via Stripe. Each seat adds $80 in monthly credits to the shared organization pool.";
+    const cases: { policy: BftBillingPolicy; expected: string; extra?: () => void }[] =
+      [
+        {
+          policy: {
+            mode: "unmanaged",
+            billing_tier: "self_serve",
+            member_count: 2,
+            billing_unavailable: false,
+            can_manage_seats: false,
+          },
+          expected:
+            "Self-serve Team Workspace billing is not enabled for this workspace yet.",
+        },
+        {
+          policy: {
+            mode: "unmanaged",
+            billing_tier: "self_serve",
+            billing_unavailable: true,
+            can_manage_seats: true,
+          },
+          expected: "Seat and subscription status is temporarily unavailable.",
+        },
+        {
+          policy: {
+            mode: "unmanaged",
+            billing_tier: "self_serve",
+            member_count: 2,
+            purchased_seats: 0,
+            occupied_seats: 2,
+            remaining_seats: 0,
+            subscription_status: null,
+            billing_unavailable: false,
+            can_manage_seats: true,
+          },
+          expected: "No active Team Workspace subscription yet.",
+        },
+        {
+          policy: {
+            mode: "unmanaged",
+            billing_tier: "self_serve",
+            member_count: 2,
+            purchased_seats: 0,
+            occupied_seats: 2,
+            remaining_seats: 0,
+            pending_target: 4,
+            subscription_status: "active",
+            billing_unavailable: false,
+            can_manage_seats: true,
+          },
+          expected: "Seat update in progress: targeting 4 seats.",
+          extra: () => {
+            expect(
+              screen.queryByText("No active Team Workspace subscription yet.")
+            ).toBeNull();
+            expect(
+              screen.getByText("2 occupied / 0 purchased seats (0 remaining)")
+            ).toBeVisible();
+            expect(screen.getByText("Subscription status: active")).toBeVisible();
+          },
+        },
+      ];
+    for (const { policy, expected, extra } of cases) {
+      const { unmount } = render(
+        <ApiContext value={api}>
+          <SettingsGeneralPage
+            data={{ ...general, billing: null, billing_policy: policy }}
+            onSaved={vi.fn()}
+            org="acme"
+          />
+        </ApiContext>
+      );
+      const section = within(
+        screen.getByRole("region", { name: "Team Workspace subscription" })
+      );
+      expect(section.getByText(expected)).toBeVisible();
+      expect(section.queryByText(billedNote)).toBeNull();
+      extra?.();
+      unmount();
+    }
   });
 
   it("shows the mid-quarter seat addition note for an active Stripe subscription", () => {

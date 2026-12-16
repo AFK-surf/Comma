@@ -1,0 +1,559 @@
+// End-to-end wiring tests for `LiveControlClient` + `QuickCua` (`COMMA_LIVE_CONTROL=1` & default-off parity).
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+fn lc_answer_open(r : CuaRig, key_id~ : String = "vk-1") -> Int {
+  let body = "{\"key_id\":\"" + key_id + "\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  let ok = r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body)
+  debug_assert(ok, "minted live control key")
+  let cid = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_open(cid)
+  r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  cid
+}
+
+test "live_control: normalize_live_control_model accepts only exact allowed overrides" {
+  debug_assert(normalize_live_control_model("claude-haiku-5-5") == Some("claude-haiku-5-5"), "haiku")
+  debug_assert(normalize_live_control_model("gpt-6.1-terra") == Some("gpt-6.1-terra"), "terra")
+  debug_assert(normalize_live_control_model(" gpt-6.1-terra ") is None, "reject whitespace-padded model")
+  debug_assert(normalize_live_control_model("other-model") is None && normalize_live_control_model("") is None, "reject unknown")
+}
+
+test "quick_cua default-off: never opens LiveControl and preserves VoiceCall prewarm" {
+  let r = cua_rig()
+  debug_assert(r.q.summon(), "summoned")
+  debug_assert(r.host.live_control_opens.length() == 0, "default-off never touches live_control")
+  debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Calling, "default-off dials VoiceCall")
+}
+
+test "quick_cua live_control: prewarm, pause frame.prefetch, command, step/say/done redaction, and stop" {
+  let r = cua_rig()
+  r.q.set_live_control(true, model=Some("claude-haiku-5-5"))
+  debug_assert(r.q.summon(), "summoned with live_control")
+  debug_assert(r.host.core.voice_call().phase == comma_core::VoiceCallPhase::Idle, "live_control does not dial VoiceCall")
+  let cid = lc_answer_open(r)
+
+  // Pause while segment is still settling (words == None) immediately sends frame.prefetch.
+  r.speech(true)
+  r.heard([(0, "click submit", false)])
+  r.speech(false)
+  debug_assert(r.host.live_control_sends.length() == 1 && r.host.live_control_sends[0].1.contains("\"frame.prefetch\""), "pause triggers frame.prefetch")
+
+  // Final piece settles -> sends user.command.
+  r.heard([(0, "click submit", true)])
+  debug_assert(r.host.live_control_sends.length() == 2 && r.host.live_control_sends[1].1.contains("\"user.command\""), "settle sends user.command")
+  let cmd_id = "qcc-1-1-1"
+
+  // Step + independent redaction assertions: command prefix (collapsed ws/case), URL, salix_vk_, typed text + next-cmd clear.
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":1,\"action\":{\"type\":\"type\",\"text\":\"My  Secret\\tPass\"},\"action_id\":\"a1\",\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":42}")
+  r.q.tick()
+  debug_assert(r.q.lc.step_count == 1 && r.q.lc.step_elapsed_ms_total == 42, "tracks zero-PII step timing")
+  // (a) command prefix with collapsed whitespace/case
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"CLIC  action running\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[1].text == "Working", "command prefix falls back")
+  // (b) URL redaction
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"Opening https://x.test/secret?a=1 now\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[1].text == "Opening [link] now", "URL redacted to [link]")
+  // (c) salix_vk_ token redaction
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"Token salix_vk_abc123 used\"}")
+  r.q.tick()
+  debug_assert(!r.over().steps[1].text.contains("salix_vk_"), "salix_vk_ redacted")
+  // (d) typed text redaction (multi-space & case folded)
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"Entered my secret pass ok\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[1].text == "Working", "typed text falls back to Working")
+
+  r.host.lc_frame(cid, "{\"type\":\"handoff\",\"command_id\":\"" + cmd_id + "\",\"reason\":\"long\",\"summary\":\"Background job\"}")
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid), "handoff closes socket")
+  debug_assert(!r.host.live_control_sends[r.host.live_control_sends.length() - 1].1.contains("session.stop"), "no stop after handoff")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-1", 204, ""), "handoff revokes key")
+  r.host.lc_close(cid, 1000, "")
+  r.q.tick()
+  debug_assert(!r.q.lc.take_uncertain_halt(), "clean close")
+  let done = r.over()
+  debug_assert(done.steps[done.steps.length() - 1].text == "Handed off: Background job" && done.steps[done.steps.length() - 1].state == comma_app_state::QuickCuaStepState::CuaDone, "handoff prefix shown")
+
+  // Next command clears typed set so prior typed words are no longer redacted.
+  r.say("scroll page")
+  let next = lc_answer_open(r, key_id="vk-next")
+  debug_assert(next != cid && r.q.lc.cmd_sent, "new command runs on a fresh connection")
+  r.host.lc_frame(next, "{\"type\":\"say\",\"text\":\"Entered my secret pass ok\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[r.over().steps.length() - 1].text == "Entered my secret pass ok", "typed set cleared on next command")
+
+  // Disable / quit sends session.stop, closes socket, and revokes key.
+  r.q.set_enabled(false)
+  let last_send = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(last_send.contains("\"session.stop\""), "sends session.stop on shutdown")
+  debug_assert(r.host.live_control_closes.contains(next), "closes socket on shutdown")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-next", 204, ""), "revokes key on shutdown")
+}
+
+test "a rejected replacement keeps its error when the earlier command finishes handoff" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r)
+  r.say("review files")
+  let first = r.q.lc.cmd_id
+  r.say("scroll page")
+  let second = r.q.lc.cmd_id
+  r.host.lc_frame(cid, "{\"type\":\"error\",\"command_id\":\"" + second + "\",\"code\":\"step_failed\",\"message\":\"step failed\"}")
+  r.q.tick()
+  let error = r.over().steps[0]
+  debug_assert(error.state == comma_app_state::QuickCuaStepState::CuaFailed, "replacement rejected")
+  r.host.lc_frame(cid, "{\"type\":\"handoff\",\"command_id\":\"" + first + "\",\"reason\":\"long\",\"summary\":\"Review\"}")
+  r.q.tick()
+  r.host.lc_close(cid, 1000, "")
+  r.q.tick()
+  debug_assert(r.over().steps.length() == 1 && r.over().steps[0].text == error.text, "no interruption or stale success")
+}
+
+test "quick_cua live_control: 20s ping/pong half-open detection and 10s connect timeout" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  // 10s connect timeout before session.started closes connection and shows unavailable.
+  r.clock[0] = r.clock[0] + 10000L
+  r.q.tick()
+  debug_assert(r.over().steps.length() == 1 && r.over().steps[0].state == comma_app_state::QuickCuaStepState::CuaFailed, "10s connect timeout fails")
+  // Late mint response for timed-out attempt is revoked as an orphan key.
+  let stale_body = "{\"key_id\":\"vk-stale\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, stale_body), "stale mint answered")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-stale", 204, ""), "stale mint key revoked")
+
+  // Reopen, connect, test 20s ping -> pong -> 20s ping -> 20s no pong -> half-open disconnect.
+  r.q.close()
+  debug_assert(r.q.summon(), "resummoned")
+  let cid = lc_answer_open(r, key_id="vk-2")
+  r.clock[0] = r.clock[0] + 20000L
+  r.q.tick()
+  debug_assert(r.host.live_control_sends[r.host.live_control_sends.length() - 1].1.contains("\"ping\""), "sends ping at 20s")
+  r.host.lc_frame(cid, "{\"type\":\"pong\"}")
+  r.q.tick()
+  r.clock[0] = r.clock[0] + 20000L
+  r.q.tick()
+  // Second ping without pong -> next 20s tick disconnects half-open socket.
+  r.clock[0] = r.clock[0] + 20000L
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid), "half-open closes socket")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2", 204, ""), "half-open revokes key")
+}
+
+test "quick_cua live_control R2: bypasses local app match, fences workspace switch, and 15s dismiss + re-summon" {
+  // #1: LC mode sends 'open Calculator' to LC and never triggers local find_app/open_app even when local_on=true.
+  let r = cua_rig()
+  r.local_on[0] = true
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid1 = lc_answer_open(r, key_id="vk-r1")
+  r.say("open Calculator")
+  (r.q.ui().escape)()
+  debug_assert(r.finds.is_empty() && r.opens.is_empty(), "LC mode never triggers local app match/open")
+  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r1", 204, "")
+
+  // #2a: Queued command in ws-1 + switch to ws-2 before session.started -> never sends user.command & closes ws-1 LC.
+  r.q.close()
+  debug_assert(r.q.summon(), "summoned ws-1")
+  let body2 = "{\"key_id\":\"vk-r2\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body2), "minted ws-1")
+  let cid2 = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_open(cid2)
+  r.say("click ok")
+  let sends_before = r.host.live_control_sends.length()
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.host.lc_frame(cid2, "{\"type\":\"session.started\",\"session_id\":\"s2\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  debug_assert(r.host.live_control_sends.length() == sends_before, "stale ws-1 user.command never sent after switch to ws-2")
+  debug_assert(r.host.live_control_closes.contains(cid2), "ws-1 LC closed on workspace switch")
+  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r2", 204, "")
+
+  // #2b + #5: Hidden overlay (CuaIdle) workspace switch closes LC; dismiss during prewarm -> started -> 15s close; dismiss while running -> done -> 15s close; re-summon clears old steps.
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-1"))
+  debug_assert(r.q.summon(), "summoned for prewarm dismiss")
+  let body3 = "{\"key_id\":\"vk-r3\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body3), "minted r3")
+  let cid3 = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_open(cid3)
+  r.q.close()
+  r.host.lc_frame(cid3, "{\"type\":\"session.started\",\"session_id\":\"s3\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  debug_assert(!r.host.live_control_closes.contains(cid3), "still open before 15s")
+  r.clock[0] = r.clock[0] + 15000L
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid3), "prewarm dismiss closes 15s after session.started")
+  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r3", 204, "")
+
+  // Dismiss while running -> done -> 15s later closes; and re-summon clears old steps.
+  debug_assert(r.q.summon(), "summoned for running dismiss")
+  let cid4 = lc_answer_open(r, key_id="vk-r4")
+  r.say("check inbox")
+  r.q.close()
+  r.host.lc_frame(cid4, "{\"type\":\"done\",\"command_id\":\"" + r.q.lc.cmd_id + "\",\"say\":\"All clear\",\"steps\":1}")
+  r.q.tick()
+  debug_assert(!r.host.live_control_closes.contains(cid4), "running dismiss stays open until 15s after done")
+  r.clock[0] = r.clock[0] + 15000L
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid4), "running dismiss closes 15s after done")
+  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r4", 204, "")
+  // Re-summon clears old steps immediately (no stale flash), then close + switch ws while CuaIdle closes LC.
+  debug_assert(r.q.summon(), "re-summon clears old steps")
+  debug_assert(r.over().steps.is_empty(), "old steps cleared on re-summon")
+  let cid5 = lc_answer_open(r, key_id="vk-r5")
+  r.q.close()
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid5), "CuaIdle workspace switch closes LC")
+  let _ = r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-r5", 204, "")
+  let _ = cid1
+}
+
+test "quick_cua live_control R3: full-length typed redaction, safe key/open_url labels, and pre-tick cross-workspace summon" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned ws-1")
+  let cid = lc_answer_open(r, key_id="vk-r3a")
+  r.say("fill form")
+
+  // #3a: 170-char typed string echoed verbatim in say must match BEFORE 160-char truncation and fall back to Working.
+  let sb = StringBuilder::new()
+  for _i in 0..<17 { sb.write_string("secret0123") }
+  let long_secret = sb.to_string()
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":1,\"action\":{\"type\":\"type\",\"text\":\"" + long_secret + "\"},\"action_id\":\"a1\",\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"" + long_secret + "\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[r.over().steps.length() - 1].text == "Working", "170-char typed text redacted before 160-char truncation")
+
+  // #3b: key and open_url steps use fixed safe labels without echoing key combos or hostnames.
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":2,\"action\":{\"type\":\"key\",\"key\":\"cmd+k\"},\"action_id\":\"a2\",\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":3,\"action\":{\"type\":\"open_url\",\"url\":\"https://example.com/private\"},\"action_id\":\"a3\",\"receipt\":{\"action_id\":\"a3\",\"outcome\":\"posted\"},\"elapsed_ms\":10}")
+  r.q.tick()
+  let steps = r.over().steps
+  debug_assert(!steps[steps.length() - 2].text.contains("cmd+k") && steps[steps.length() - 2].text == "Pressing key", "key step hides shortcut")
+  debug_assert(!steps[steps.length() - 1].text.contains("example.com") && steps[steps.length() - 1].text == "Opening link", "open_url step hides hostname")
+
+  // #4: Hidden while running in ws-1 -> switch to ws-2 (no device ready in ws-2) -> summon BEFORE tick -> closes ws-1 and shows zero ws-1 steps.
+  r.q.close()
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  debug_assert(r.q.summon(), "summoned in ws-2 before tick")
+  debug_assert(r.host.live_control_closes.contains(cid), "ws-1 LC closed immediately on cross-workspace summon")
+  debug_assert(r.over().steps.is_empty(), "ws-2 never flashes ws-1 steps")
+}
+
+test "quick_cua live_control R4: unified raw-field sanitization blocks >128B open_app, >1000B say/done/handoff, and >4096B overflow" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-r4")
+
+  // (1) 170-byte typed text echoed via open_app.name (>128B protocol label bound) -> falls back to "Opening app".
+  r.say("enter note")
+  let sb170 = StringBuilder::new()
+  for _i in 0..<17 { sb170.write_string("token170xy") }
+  let s170 = sb170.to_string()
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":1,\"action\":{\"type\":\"type\",\"text\":\"" + s170 + "\"},\"action_id\":\"a1\",\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":5}")
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":2,\"action\":{\"type\":\"open_app\",\"name\":\"" + s170 + "\"},\"action_id\":\"a2\",\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"posted\"},\"elapsed_ms\":5}")
+  r.q.tick()
+  let st_app = r.over().steps[r.over().steps.length() - 1].text
+  debug_assert(st_app == "Opening app" && !st_app.contains("token170xy"), "170B typed text in open_app.name falls back to Opening app")
+
+  // (2) 1010-byte typed text echoed via say, done, and handoff (>1000B protocol bound) -> all fall back cleanly.
+  let sb1010 = StringBuilder::new()
+  for _i in 0..<101 { sb1010.write_string("long1010ab") }
+  let s1010 = sb1010.to_string()
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":3,\"action\":{\"type\":\"type\",\"text\":\"" + s1010 + "\"},\"action_id\":\"a3\",\"receipt\":{\"action_id\":\"a3\",\"outcome\":\"posted\"},\"elapsed_ms\":5}")
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"" + s1010 + "\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[r.over().steps.length() - 1].text == "Working", "1010B typed text in say falls back to Working")
+
+  // (3) >4096-byte field fails closed to fallback even without matching typed.
+  let sb4100 = StringBuilder::new()
+  for _i in 0..<410 { sb4100.write_string("over4096zz") }
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"text\":\"" + sb4100.to_string() + "\"}")
+  r.q.tick()
+  debug_assert(r.over().steps[r.over().steps.length() - 1].text == "Working", ">4096B say fails closed to Working")
+
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + r.q.lc.cmd_id + "\",\"say\":\"" + s1010 + "\",\"steps\":3}")
+  r.q.tick()
+  let st_done = r.over().steps[r.over().steps.length() - 1].text
+  debug_assert(st_done == "Done" && !st_done.contains("long1010ab"), "1010B typed text in done falls back to Done")
+
+  // New command for handoff 1010B check.
+  r.say("archive doc")
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"step\":1,\"action\":{\"type\":\"type\",\"text\":\"" + s1010 + "\"},\"action_id\":\"a4\",\"receipt\":{\"action_id\":\"a4\",\"outcome\":\"posted\"},\"elapsed_ms\":5}")
+  r.host.lc_frame(cid, "{\"type\":\"handoff\",\"command_id\":\"" + r.q.lc.cmd_id + "\",\"reason\":\"long\",\"summary\":\"" + s1010 + "\"}")
+  r.q.tick()
+  let st_ho = r.over().steps[r.over().steps.length() - 1].text
+  debug_assert(st_ho == "Handed off: Task accepted" && !st_ho.contains("long1010ab"), "1010B typed text in handoff falls back cleanly")
+}
+
+test "quick_cua live_control PR-2B: pause prefetch carries draft and >4096B draft falls back without draft" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let _cid = lc_answer_open(r, key_id="vk-2b1")
+
+  // Non-empty unsettled speech pause forwards trimmed draft in frame.prefetch.
+  r.speech(true)
+  r.heard([(0, "  open settings  ", false)])
+  r.speech(false)
+  let s0 = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(s0.contains("\"frame.prefetch\"") && s0.contains("\"draft\":\"open settings\""), "pause prefetch includes trimmed draft")
+
+  // >4096-byte draft falls back to frame.prefetch without draft field.
+  let sb = StringBuilder::new()
+  for _i in 0..<410 { sb.write_string("0123456789") }
+  r.q.lc.warm("ws-1", "dev-1", r.clock[0], draft=Some(sb.to_string()))
+  let s1 = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(s1.contains("\"frame.prefetch\"") && !s1.contains("\"draft\""), ">4096B draft omitted from frame.prefetch")
+}
+
+test "quick_cua live_control PR-2B: stop button cancels keeping socket, Esc stops and closes, cancel after done is no-op" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-2b2")
+  let opens_before = r.host.live_control_opens.length()
+
+  r.say("click archive")
+  (r.q.ui().stop)()
+  let last_cancel = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(last_cancel.contains("\"user.cancel\""), "stop button sends user.cancel")
+  debug_assert(!r.host.live_control_closes.contains(cid), "stop button keeps socket open")
+  let steps_after_cancel = r.over().steps
+  debug_assert(
+    steps_after_cancel[steps_after_cancel.length() - 1].text == "Stopped" &&
+      steps_after_cancel[steps_after_cancel.length() - 1].state == comma_app_state::QuickCuaStepState::CuaStopped,
+    "stop button appends CuaStopped",
+  )
+
+  // Next command reuses the live socket with zero new opens; done -> cancel (direct & UI stop) adds no Stopped bubble or sends.
+  r.say("click inbox")
+  debug_assert(r.host.live_control_opens.length() == opens_before, "reuses live socket after cancel")
+  let cmd2 = r.q.lc.cmd_id
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd2 + "\",\"say\":\"Opened inbox\",\"steps\":1}")
+  r.q.tick()
+  let steps_after_done = r.q.lc.steps().copy()
+  let sends_after_done = r.host.live_control_sends.length()
+  r.q.lc.cancel(r.clock[0])
+  debug_assert(r.q.lc.steps() == steps_after_done && r.host.live_control_sends.length() == sends_after_done, "direct cancel after done is a no-op")
+  (r.q.ui().stop)()
+  debug_assert(r.q.lc.steps() == steps_after_done && r.host.live_control_sends.length() == sends_after_done, "UI stop after done sends nothing and adds no Stopped bubble")
+  debug_assert(r.q.summon(), "resummon for Esc check")
+
+  // Esc while running sends session.stop and closes the socket.
+  r.say("scroll down")
+  (r.q.ui().escape)()
+  let last_stop = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(last_stop.contains("\"session.stop\""), "Esc sends session.stop")
+  debug_assert(r.host.live_control_closes.contains(cid), "Esc closes socket")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b2", 204, ""), "Esc revokes key")
+}
+
+test "quick_cua live_control PR-2B: barge-in submit reuses socket and ignores stale command_id frames" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-2b3")
+  let opens_before = r.host.live_control_opens.length()
+
+  r.say("open notes")
+  let cmd1 = r.q.lc.cmd_id
+  // Speak a second command while cmd1 is still running: preempts on the same open socket.
+  r.say("click save")
+  let cmd2 = r.q.lc.cmd_id
+  debug_assert(cmd2 != "" && cmd2 != cmd1, "barge-in replaces active command_id")
+  debug_assert(r.host.live_control_opens.length() == opens_before && !r.host.live_control_closes.contains(cid), "barge-in reuses live socket")
+  let last_send = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(last_send.contains("\"user.command\"") && last_send.contains(cmd2), "barge-in sends new user.command")
+
+  // Late step, say, non-fatal error, and done for stale cmd1 are silently ignored.
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cmd1 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a1\",\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":15}")
+  r.host.lc_frame(cid, "{\"type\":\"say\",\"command_id\":\"" + cmd1 + "\",\"text\":\"Old narration\"}")
+  r.host.lc_frame(cid, "{\"type\":\"error\",\"command_id\":\"" + cmd1 + "\",\"code\":\"step_failed\",\"message\":\"Old error\"}")
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd1 + "\",\"say\":\"Old done\",\"steps\":1}")
+  r.q.tick()
+  debug_assert(r.q.lc.cmd_id == cmd2 && r.q.lc.step_count == 0, "stale cmd1 frames never finish or pollute cmd2")
+  debug_assert(r.q.lc.steps().is_empty(), "stale cmd1 frames add zero steps")
+
+  // Matching cmd2 frames update the overlay normally.
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cmd2 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a2\",\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"posted\"},\"elapsed_ms\":20}")
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd2 + "\",\"say\":\"Saved\",\"steps\":1}")
+  r.q.tick()
+  let final_steps = r.over().steps
+  debug_assert(
+    final_steps[final_steps.length() - 1].text == "Saved" &&
+      final_steps[final_steps.length() - 1].state == comma_app_state::QuickCuaStepState::CuaDone,
+    "matching cmd2 completes overlay",
+  )
+}
+
+test "quick_cua live_control PR-2B: late outcome unknown after cancel disconnects and shows CuaFailed warning" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-2b4")
+
+  r.say("click send")
+  let cmd1 = r.q.lc.cmd_id
+  (r.q.ui().stop)()
+  debug_assert(r.q.lc.cmd_id == "" && !r.host.live_control_closes.contains(cid), "cancel clears cmd_id and keeps socket")
+
+  // Late step with receipt.outcome == "unknown" for the canceled command must still disconnect and warn.
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cmd1 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a9\",\"receipt\":{\"action_id\":\"a9\",\"outcome\":\"unknown\"},\"elapsed_ms\":30}")
+  r.q.tick()
+  debug_assert(r.host.live_control_closes.contains(cid), "late outcome=unknown closes socket even after cancel")
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2b4", 204, ""), "late outcome=unknown revokes key")
+  let steps = r.over().steps
+  debug_assert(
+    steps[steps.length() - 1].text == LC_UNCERTAIN_TEXT &&
+      steps[steps.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed,
+    "late outcome=unknown surfaces CuaFailed uncertain warning",
+  )
+}
+
+test "quick_cua live_control PR-2B R2: rejected preemption keeps active command stoppable" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let _cid = lc_answer_open(r, key_id="vk-2br1")
+
+  r.say("open calendar")
+  let cmd_a = r.q.lc.cmd_id
+  let sb = StringBuilder::new()
+  for _i in 0..<1366 { sb.write_string("中") }
+  let ok = r.q.lc.submit("qcc-over", sb.to_string(), "ws-1", "dev-1", r.clock[0])
+  debug_assert(!ok && r.q.lc.cmd_id == cmd_a && r.q.lc.running_count() == 1, "oversized preemption fails without wiping active cmd A")
+
+  (r.q.ui().stop)()
+  let last_send = r.host.live_control_sends[r.host.live_control_sends.length() - 1].1
+  debug_assert(last_send.contains("\"user.cancel\""), "Stop button still sends user.cancel for active cmd A")
+}
+
+fn lc_key_mints(h : comma_core::FakeHost) -> Int {
+  let mut n = 0
+  for s in h.sent { if s.req.method == "POST" && s.req.path.contains("/voice-api-keys") { n = n + 1 } }
+  n
+}
+
+test "quick_cua live_control PR-2B R2: disconnect after cancel surfaces interrupted warning" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-2br2")
+
+  // A -> preempt B -> UI Stop (user.cancel) -> late A done + un-scoped idle -> 1006 close must still warn, revoke key, and invalidate old heard_n.
+  r.say("draft email")
+  let cmd_a = r.q.lc.cmd_id
+  r.say("send email")
+  (r.q.ui().stop)()
+  let old_n = r.listens[r.listens.length() - 1]
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + cmd_a + "\",\"say\":\"Old A done\",\"steps\":1}")
+  r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0}")
+  r.q.tick()
+  r.host.lc_close(cid, 1006, "")
+  r.q.tick()
+  let steps = r.over().steps
+  debug_assert(
+    steps[steps.length() - 1].text == LC_INTERRUPTED_TEXT &&
+      steps[steps.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed,
+    "1006 close after cancel + stale A done/idle still surfaces LC_INTERRUPTED_TEXT CuaFailed",
+  )
+  debug_assert(r.host.respond("DELETE", "/v1/comma/workspaces/ws-1/voice-api-keys/vk-2br2", 204, ""), "1006 close revokes key")
+  let mints_before = lc_key_mints(r.host)
+  r.q.dictated(old_n, [(2, "late words", true)])
+  debug_assert(lc_key_mints(r.host) == mints_before && r.listens[r.listens.length() - 1] != old_n, "old heard_n invalidated on uncertain disconnect")
+}
+
+test "quick_cua live_control PR-2B R2: uncertain halt drops pending speech segment on same-tick expiry and late callback" {
+  // Path 1: same-tick segment expiry after outcome=unknown never mints a new key, reconnects, or sends user.command.
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let cid = lc_answer_open(r, key_id="vk-2br3a")
+  r.say("click pay")
+  let cmd1 = r.q.lc.cmd_id
+  r.speech(true)
+  r.heard([(1, "open calendar", false)])
+  r.speech(false)
+  debug_assert(r.q.segments.length() == 1 && r.q.segments[0].keys == [1] && r.q.segments[0].due == r.clock[0] + CUA_FAST_SETTLE_MS, "B queued with fresh key 1 and 2000ms fast settle")
+  let mints_before = lc_key_mints(r.host)
+  let opens_before = r.host.live_control_opens.length()
+  let sends_before = r.host.live_control_sends.length()
+  r.host.lc_frame(cid, "{\"type\":\"step\",\"command_id\":\"" + cmd1 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a1\",\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"unknown\"},\"elapsed_ms\":20}")
+  r.clock[0] = r.clock[0] + 2500L
+  r.q.tick()
+  debug_assert(lc_key_mints(r.host) == mints_before, "same-tick expiry mints zero new voice-api-keys")
+  debug_assert(r.host.live_control_opens.length() == opens_before, "same-tick expiry opens zero new LC connections")
+  debug_assert(r.host.live_control_sends.length() == sends_before, "same-tick expiry sends zero user.command")
+  let s1 = r.over().steps
+  debug_assert(s1[s1.length() - 1].text == LC_UNCERTAIN_TEXT && s1[s1.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed, "keeps uncertain warning on same-tick expiry")
+
+  // Path 2: late transcription callback from pre-halt listening is dropped without minting or reconnecting.
+  let r2 = cua_rig()
+  r2.q.set_live_control(true)
+  debug_assert(r2.q.summon(), "summoned r2")
+  let cid2 = lc_answer_open(r2, key_id="vk-2br3b")
+  r2.say("click delete")
+  let cmd2 = r2.q.lc.cmd_id
+  let old_n = r2.listens[r2.listens.length() - 1]
+  r2.speech(true)
+  r2.heard([(1, "confirm delete", false)])
+  r2.speech(false)
+  debug_assert(r2.q.segments.length() == 1 && r2.q.segments[0].keys == [1] && r2.q.segments[0].due == r2.clock[0] + CUA_FAST_SETTLE_MS, "B2 queued with fresh key 1 and 2000ms fast settle")
+  let mints2 = lc_key_mints(r2.host)
+  let opens2 = r2.host.live_control_opens.length()
+  let sends2 = r2.host.live_control_sends.length()
+  r2.host.lc_frame(cid2, "{\"type\":\"step\",\"command_id\":\"" + cmd2 + "\",\"step\":1,\"action\":{\"type\":\"click\"},\"action_id\":\"a2\",\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"unknown\"},\"elapsed_ms\":20}")
+  r2.q.tick()
+  r2.q.dictated(old_n, [(1, "confirm delete", true)])
+  r2.clock[0] = r2.clock[0] + 3000L
+  r2.q.tick()
+  debug_assert(lc_key_mints(r2.host) == mints2, "late callback mints zero new voice-api-keys")
+  debug_assert(r2.host.live_control_opens.length() == opens2, "late callback opens zero new LC connections")
+  debug_assert(r2.host.live_control_sends.length() == sends2, "late callback sends zero user.command")
+  let s2 = r2.over().steps
+  debug_assert(s2[s2.length() - 1].text == LC_UNCERTAIN_TEXT && s2[s2.length() - 1].state == comma_app_state::QuickCuaStepState::CuaFailed, "keeps uncertain warning after late callback")
+}
+
+test "quick_cua live_control PR-2B R2: pre-tick workspace switch blocks prefetch, pre-start cancel keeps socket, and idle status ignored while running" {
+  let r = cua_rig()
+  r.q.set_live_control(true)
+  debug_assert(r.q.summon(), "summoned")
+  let body = "{\"key_id\":\"vk-2br4\",\"name\":\"Live Control\",\"prefix\":\"vk_\",\"key\":\"salix_vk_sec\",\"sessions_url\":\"wss://salix.example.com/v1/agent-groups/g-1/voice/sessions\"}"
+  debug_assert(r.host.respond("POST", "/v1/comma/workspaces/ws-1/voice-api-keys", 200, body), "minted")
+  let cid = r.host.live_control_opens[r.host.live_control_opens.length() - 1].0
+  r.host.lc_open(cid)
+
+  // Cancel before session.started keeps socket open; late session.started does not flush canceled cmd.
+  r.say("queued before start")
+  (r.q.ui().stop)()
+  debug_assert(!r.host.live_control_closes.contains(cid), "pre-start cancel keeps socket open")
+  let sends_pre = r.host.live_control_sends.length()
+  r.host.lc_frame(cid, "{\"type\":\"session.started\",\"session_id\":\"s4\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+  r.q.tick()
+  debug_assert(r.host.live_control_sends.length() == sends_pre, "late session.started does not send canceled cmd")
+
+  // Next command reuses the same socket; un-scoped idle status while running is ignored.
+  let opens_pre = r.host.live_control_opens.length()
+  r.say("active cmd")
+  debug_assert(r.host.live_control_opens.length() == opens_pre, "next command reuses pre-start socket")
+  r.host.lc_frame(cid, "{\"type\":\"status\",\"state\":\"idle\",\"step\":0}")
+  r.q.tick()
+  debug_assert(r.q.lc.reducer.running && r.q.lc.running_count() == 1, "un-scoped idle status ignored while command runs")
+  r.host.lc_frame(cid, "{\"type\":\"done\",\"command_id\":\"" + r.q.lc.cmd_id + "\",\"say\":\"Ok\",\"steps\":1}")
+  r.q.tick()
+
+  // Switching workspace before speech pause never sends frame.prefetch on the old connection.
+  let sends_ws = r.host.live_control_sends.length()
+  r.host.cmd(comma_core::CoreCmd::SelectWorkspace("ws-2"))
+  r.speech(true)
+  r.heard([(0, "stale ws draft", false)])
+  r.speech(false)
+  debug_assert(r.host.live_control_sends.length() == sends_ws, "workspace switch before pause blocks frame.prefetch")
+}

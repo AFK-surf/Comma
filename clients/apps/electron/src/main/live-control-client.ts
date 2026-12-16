@@ -1,0 +1,443 @@
+import type { VoiceKeyCreated } from "@comma/core/contract";
+import log from "electron-log/main";
+import { WebSocket } from "ws";
+import type { QuickCuaStep } from "../quick-chat-host/messages";
+import { clockInterval } from "./clock";
+import type { QuickChatCua } from "./quick-chat";
+import type { QuickCuaOptions } from "./quick-cua";
+
+type Field = "type" | "state" | "code" | "command_id" | "say" | "text" | "summary";
+const times = ["observe_ms", "ttft_ms", "model_ms", "act_ms", "elapsed_ms"] as const;
+const counts = ["step", "steps", ...times] as const;
+type ServerFrame = Partial<Record<Field, string>> &
+  Partial<Record<(typeof counts)[number], number | null>> & {
+    session_id?: string;
+    model?: string;
+    coord_space?: string;
+    frame_source?: string;
+    fallback?: boolean;
+    speculated?: boolean;
+    action?: { type: string; name?: string; text?: string };
+    receipt?: { outcome: string; elapsed_ms?: number; reason?: string | null } | null;
+  };
+type Socket = Pick<WebSocket, "on" | "send" | "close" | "readyState">;
+type Options = Pick<
+  QuickCuaOptions,
+  "clock" | "call" | "tell" | "workspace" | "canVoice" | "deviceId"
+> & {
+  fallback?: QuickChatCua;
+  connect?(url: URL, key: string): Socket;
+};
+
+export function liveControlUrl(sessionsUrl: string): URL | null {
+  const url = URL.parse(sessionsUrl);
+  if (!url || url.hash || url.search || url.username || url.password) return null;
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "wss:" && !(local && url.protocol === "ws:")) return null;
+  if (!/^\/v1\/agent-groups\/[^/]+\/voice\/sessions$/.test(url.pathname)) return null;
+  url.pathname = url.pathname.replace(/\/voice\/sessions$/, "/live-control/sessions");
+  return url;
+}
+
+const connect = (url: URL, key: string) =>
+  new WebSocket(url, "comma.cua.v1", {
+    headers: { Authorization: `Bearer ${key}` },
+    maxPayload: 64 * 1024,
+  });
+
+const actions = new Map([
+  ["double_click", "Double-click"],
+  ["right_click", "Right-click"],
+  ["open_url", "Open URL"],
+]);
+for (const label of ["Click", "Drag", "Scroll", "Type", "Key", "Zoom", "Wait"])
+  actions.set(label.toLowerCase(), label);
+const uncertain = "Result unknown. Check the screen before trying again.";
+const unavailable = "Live Control is unavailable on this device.";
+const errors = new Map([
+  ["secure_input", "Paused for secure input."],
+  ["user_takeover", "You took control."],
+  ["lease_lost", "Screen control was lost."],
+  ["screen_locked", "The screen is locked."],
+  ["permission_denied", "Check screen recording and accessibility permissions."],
+  ["capture_failed", "Could not capture the screen."],
+  ["unsupported_action", "Unsupported action."],
+  ["stale_target", "The target window changed."],
+  ["geom_changed", "The screen layout changed."],
+  ["duplicate_action_id", "Duplicate action blocked."],
+  ["invalid_frame", "Invalid Live Control message."],
+  ["bounds", "The target is outside the screen."],
+  ["command_failed", "The command failed."],
+  ["step_failed", "The step failed."],
+  ["max_steps", "Step limit reached."],
+  ["too_many_rejections", "Repeated actions were rejected."],
+]);
+
+const unknownResult = new Set([
+  "outcome_unknown",
+  "transport_error",
+  "command_timeout",
+]);
+const knownCode = (code = "") =>
+  errors.has(code) || unknownResult.has(code) ? code : "other";
+const singleLine = (value: string) => value.trim().replace(/\s+/gu, " ");
+const folded = (value: string) => singleLine(value).toLowerCase();
+
+// One connection per desktop, one command, one startup or idle deadline and one heartbeat.
+export class LiveControlClient implements QuickChatCua {
+  #epoch: number | undefined;
+  #workspace: string | undefined;
+  #generation = 0;
+  #connection:
+    | {
+        device: string;
+        session?: string;
+        socket?: Socket;
+        revoke?: () => void;
+        heartbeat?: () => void;
+        awaitingPong?: boolean;
+        deadline?: () => void;
+      }
+    | undefined;
+  #command: { requestId: string; text: string; sent: boolean } | undefined;
+  #typed = new Set<string>();
+  #steps: QuickCuaStep[] = [];
+  #feedback: string | undefined;
+
+  constructor(private readonly opts: Options) {}
+  workspace() {
+    return this.opts.workspace();
+  }
+  preemptVoiceCall(workspace?: string) {
+    this.opts.fallback?.preemptVoiceCall?.(workspace);
+  }
+  openTask(taskId: string) {
+    return this.opts.fallback?.openTask(taskId);
+  }
+
+  listen(epoch: number, workspace: string | undefined) {
+    if (workspace !== this.#workspace) this.close();
+    this.#workspace = workspace;
+    this.#epoch = epoch;
+    if (!this.#command) this.#steps = [];
+    this.#ensure(workspace);
+    this.#status();
+  }
+
+  #device(workspace?: string) {
+    if (
+      !workspace ||
+      workspace !== this.workspace() ||
+      this.opts.canVoice?.(workspace) === false
+    )
+      return;
+    return this.opts.deviceId(workspace);
+  }
+
+  #ensure(workspace?: string) {
+    if (!workspace || workspace !== this.#workspace) return false;
+    const device = this.#device(workspace);
+    if (!device) return false;
+    if (this.#connection?.device !== device) {
+      if (this.#connection) this.#disconnect();
+      this.#connection = { device };
+      void this.#open(this.#generation, workspace, device);
+    } else if (this.#connection.heartbeat) this.#connection.deadline?.();
+    return true;
+  }
+
+  async #open(generation: number, workspace: string, device_id: string) {
+    const c = this.#connection!;
+    const { clock, call } = this.opts;
+    const current = () => generation === this.#generation;
+    const lost = () => {
+      const message = c.heartbeat ? uncertain : unavailable;
+      if (current()) this.#disconnect(message, "failed", "transport_error");
+    };
+    c.deadline = clock.setTimer(10_000, lost);
+    try {
+      const expiresAt = Math.floor(clock.now() / 1000) + 900;
+      const params = { workspace, name: "Live Control", expiresAt };
+      const created = (await call("voice.createKey", params)) as VoiceKeyCreated;
+      const deletion = { workspace, key: created.key_id };
+      const revoke = () => void call("voice.deleteKey", deletion).catch(() => {});
+      if (!current()) return revoke();
+      c.revoke = revoke;
+      const url = liveControlUrl(created.sessions_url);
+      if (!url) return lost();
+      const socket = (this.opts.connect ?? connect)(url, created.key);
+      c.socket = socket;
+      socket.on("close", lost);
+      socket.on("error", lost);
+      socket.on("open", () => {
+        const model = process.env.COMMA_LIVE_CONTROL_MODEL;
+        const model_override =
+          model === "claude-haiku-5-5" || model === "gpt-6.1-terra" ? model : null;
+        const start = { type: "session.start", device_id, environment: "desktop" };
+        const crop = "active_window";
+        if (current() && !this.#send({ ...start, crop, model_override })) lost();
+      });
+      socket.on("message", (data, binary) => {
+        if (!current()) return;
+        try {
+          if (binary) return lost();
+          this.#receive(JSON.parse(data.toString()));
+        } catch {
+          lost();
+        }
+      });
+    } catch {
+      lost();
+    }
+  }
+
+  warm(workspace?: string, draft?: string) {
+    if (this.#command || this.#epoch === undefined || !this.#ensure(workspace)) return;
+    if (!this.#connection?.heartbeat) return;
+    const trimmed = draft?.trim();
+    const hint =
+      trimmed && Buffer.byteLength(trimmed, "utf8") <= 4096 ? trimmed : undefined;
+    this.#send({ type: "frame.prefetch", draft: hint });
+  }
+
+  submit(requestId: string, text: string, workspace?: string, _app?: string) {
+    if (this.#epoch === undefined || !this.#ensure(workspace))
+      return this.#reject(requestId, unavailable);
+    if (this.#command && !this.#command.sent)
+      this.#reject(this.#command.requestId, "Stopped");
+    this.#typed.clear();
+    this.#feedback = undefined;
+    this.#steps = [];
+    this.#command = { requestId, text, sent: false };
+    const c = this.#connection!;
+    if (c.heartbeat) return this.#flush();
+    c.deadline?.();
+    c.deadline = this.opts.clock.setTimer(10_000, () =>
+      this.#disconnect(unavailable, "failed", "transport_error")
+    );
+  }
+
+  #reject(requestId: string, message: string) {
+    this.opts.tell({ type: "result", requestId, ok: false, message });
+  }
+
+  #send(frame: object) {
+    try {
+      const socket = this.#connection?.socket;
+      if (socket?.readyState !== WebSocket.OPEN) return false;
+      socket.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  #flush() {
+    if (!this.#command) return;
+    const { requestId, text } = this.#command;
+    if (this.#device(this.#workspace) !== this.#connection?.device)
+      return this.#disconnect();
+    const frame = { type: "user.command", command_id: requestId, text };
+    if (!this.#send(frame))
+      return this.#disconnect(unavailable, "failed", "transport_error");
+    this.#command.sent = true;
+    this.opts.tell({ type: "result", requestId, ok: true });
+    this.#status();
+  }
+
+  #log(event: string, m: ServerFrame = {}) {
+    const { model, coord_space, frame_source, fallback, action, receipt } = m;
+    const fields: Record<string, unknown> = { session_id: this.#connection?.session };
+    if (model === "claude-haiku-5-5" || model === "gpt-6.1-terra") fields.model = model;
+    if (coord_space === "pixel" || coord_space === "normalized_1000")
+      fields.coord_space = coord_space;
+    if (frame_source && ["prefetch", "piggyback", "fetch"].includes(frame_source))
+      fields.frame_source = frame_source;
+    if (typeof fallback === "boolean") fields.fallback = fallback;
+    if (typeof m.speculated === "boolean") fields.speculated = m.speculated;
+    for (const key of counts)
+      if (Number.isFinite(m[key]) || m[key] === null) fields[key] = m[key];
+    if (action && (actions.has(action.type) || action.type === "open_app"))
+      fields.action_type = action.type;
+    if (receipt && ["posted", "rejected", "unknown"].includes(receipt.outcome))
+      fields.outcome = receipt.outcome;
+    if (receipt?.reason) fields.reason = knownCode(receipt.reason);
+    if (Number.isFinite(receipt?.elapsed_ms)) fields.mac_act_ms = receipt?.elapsed_ms;
+    if (event === "error") fields.code = knownCode(m.code);
+    try {
+      log.info(`live_control.${event} ${JSON.stringify(fields)}`);
+    } catch {
+      // Logging must not interrupt socket cleanup or key revocation.
+    }
+  }
+
+  #receive(m: ServerFrame) {
+    const c = this.#connection!;
+    if (m.type === "pong") {
+      c.awaitingPong = false;
+      return;
+    }
+    if (m.type === "session.started" && !c.heartbeat) {
+      const id = m.session_id;
+      if (typeof id === "string" && /^(?:[a-f0-9-]{36}|s\d{1,12})$/.test(id))
+        c.session = id;
+      this.#log("started", m);
+      c.deadline?.();
+      c.heartbeat = clockInterval(this.opts.clock, 20_000, () => {
+        if (c.awaitingPong || !this.#send({ type: "ping" }))
+          return this.#disconnect(uncertain, "failed", "transport_error");
+        c.awaitingPong = true;
+      });
+      if (this.#epoch === undefined) this.dismiss();
+      return this.#flush();
+    }
+    const cmd = this.#command;
+    const state = m.state;
+    if (m.type === "error" || (m.type === "status" && state?.startsWith("paused_"))) {
+      const code = m.code ?? state?.slice(7) ?? "";
+      const paused = /^(secure_input|user_takeover|screen_locked|lease_lost)$/;
+      if (unknownResult.has(code)) return this.#disconnect(uncertain, "failed", code);
+      this.#log("error", { code });
+      const message = errors.get(code) ?? "Live Control failed.";
+      if (paused.test(code)) return this.#disconnect(message, "stopped");
+      if (!c.heartbeat) return this.#disconnect(message);
+      if (cmd && (!m.command_id || m.command_id === cmd.requestId))
+        this.#finish(message, "failed");
+      return;
+    }
+    if (m.type === "status" && state === "stopped")
+      return this.#disconnect("Stopped", "stopped");
+    if (m.type === "step" && m.receipt?.outcome === "unknown") {
+      this.#log("step", m);
+      return this.#disconnect(uncertain, "failed", "outcome_unknown");
+    }
+    // A newer command can already have failed while the previous handoff was pending.
+    if (m.type === "handoff" && m.command_id && !cmd && c.heartbeat)
+      return this.#disconnect();
+    // An idle status can belong to startup or the previous command. Only a matching terminal event completes this one.
+    if (!cmd?.sent || (m.command_id !== undefined && m.command_id !== cmd.requestId))
+      return;
+    const safe = (value: unknown, fallback: string) => {
+      if (typeof value !== "string") return fallback;
+      const text = singleLine(value);
+      const lower = text.toLowerCase();
+      const prefix = Array.from(folded(cmd.text)).slice(0, 4).join("");
+      if (!text || /salix_(vk|conn)_/i.test(text) || lower.includes(prefix))
+        return fallback;
+      for (const typed of this.#typed) if (lower.includes(typed)) return fallback;
+      return text.replace(/(?:https?|wss?):\/\/\S+/gi, "[link]");
+    };
+    if (m.type === "step" && m.action) {
+      this.#log("step", m);
+      const { type, name, text } = m.action;
+      if (type === "type" && typeof text === "string" && text.trim())
+        this.#typed.add(folded(text));
+      let label = actions.get(type) ?? "Working";
+      if (type === "open_app") {
+        label =
+          typeof name === "string" && name.trim()
+            ? safe(`Open ${name}`, "Open app")
+            : "Open app";
+      }
+      this.#append(label, "working");
+    }
+    if (m.type === "say") {
+      this.#feedback = safe(m.text, "Working");
+      this.#status();
+    }
+    if (m.command_id !== cmd.requestId) return;
+    if (m.type === "done" || m.type === "handoff") this.#log(m.type, m);
+    if (m.type === "done") this.#finish(safe(m.say, "Done"), "done");
+    if (m.type === "handoff") {
+      this.#finish(`Handed off: ${safe(m.summary, "Task accepted")}`, "done");
+      this.#disconnect();
+    }
+  }
+
+  #withStep(text: string, state: QuickCuaStep["state"]): QuickCuaStep[] {
+    const past = this.#steps
+      .slice(-5)
+      .map((step) =>
+        step.state === "working" ? { ...step, state: "past" as const } : step
+      );
+    return [...past, { text: Array.from(text).slice(0, 160).join(""), state }];
+  }
+
+  #append(text: string, state: QuickCuaStep["state"]) {
+    this.#feedback = undefined;
+    this.#steps = this.#withStep(text, state);
+    this.#status();
+  }
+
+  #status() {
+    const epoch = this.#epoch;
+    if (epoch === undefined) return;
+    const running = this.#command?.sent ? 1 : 0;
+    const steps = this.#feedback
+      ? this.#withStep(this.#feedback, "working")
+      : this.#steps;
+    this.opts.tell({ type: "cuaStatus", epoch, running, steps });
+  }
+
+  #finish(text: string, state: QuickCuaStep["state"]) {
+    this.#command = undefined;
+    this.#typed.clear();
+    this.#append(text, state);
+    if (this.#epoch === undefined) this.dismiss();
+  }
+
+  #disconnect(
+    message = unavailable,
+    state: QuickCuaStep["state"] = "failed",
+    code?: string
+  ) {
+    const c = this.#connection;
+    if (!c) return;
+    if (code) this.#log("error", { code });
+    this.#generation++;
+    this.#connection = undefined;
+    if (this.#command && !this.#command.sent)
+      this.#reject(this.#command.requestId, message);
+    const warn =
+      code !== undefined && unknownResult.has(code) && this.#epoch !== undefined;
+    if (this.#command || !c.heartbeat || warn) this.#finish(message, state);
+    c.deadline?.();
+    c.heartbeat?.();
+    c.socket?.close();
+    c.revoke?.();
+  }
+
+  cancel(workspace: string) {
+    if (workspace !== this.#workspace) return;
+    const cmd = this.#command;
+    if (!cmd) return;
+    if (cmd.sent && !this.#send({ type: "user.cancel" }))
+      return this.#disconnect(uncertain, "failed", "transport_error");
+    if (!cmd.sent) this.#reject(cmd.requestId, "Stopped");
+    this.#finish("Stopped", "stopped");
+  }
+
+  async stop(workspace?: string) {
+    if (workspace && workspace !== this.#workspace) return;
+    this.#send({ type: "session.stop", reason: "user_stop" });
+    this.#disconnect("Stopped", "stopped");
+  }
+
+  dismiss() {
+    this.#epoch = undefined;
+    const c = this.#connection;
+    if (this.#command && !this.#command.sent) return this.#disconnect();
+    if (!this.#command && c?.heartbeat) {
+      c.deadline?.();
+      c.deadline = this.opts.clock.setTimer(15_000, () => this.#disconnect());
+    }
+  }
+
+  close() {
+    this.#epoch = this.#workspace = undefined;
+    this.#disconnect();
+    this.#steps = [];
+  }
+  sessionEnded = this.close;
+  shutDown = this.close;
+}

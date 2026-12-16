@@ -3,7 +3,7 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
 
   import SalixIM.Provider.Util, only: [ensure_connected: 1, int_or: 2, maybe_put: 3, str: 1]
 
-  alias SalixIM.Provider.LarkSuite.Message
+  alias SalixIM.Provider.LarkSuite.{Message, TargetVerification}
 
   def post_reply_card(connect, message_id, card, uuid, reply_in_thread?, region) do
     region.api.post(connect, "/im/v1/messages/#{segment(message_id)}/reply", %{
@@ -253,6 +253,9 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
 
   defp map_send_as_user_error({:error, reason}, region) when is_binary(reason) do
     cond do
+      TargetVerification.ambiguous_write_error?(reason) ->
+        {:error, :delivery_outcome_unknown}
+
       String.contains?(reason, "99991679") ->
         {:error,
          "#{region.product} user account lacks message-sending permission (99991679). " <>
@@ -272,7 +275,13 @@ defmodule SalixIM.Provider.LarkSuite.Messages do
     end
   end
 
-  defp map_send_as_user_error(other, _region), do: other
+  defp map_send_as_user_error({:error, reason}, _region) do
+    if TargetVerification.ambiguous_write_error?(reason) do
+      {:error, :delivery_outcome_unknown}
+    else
+      {:error, reason}
+    end
+  end
 
   defp search_user_messages_body(params) when is_map(params) do
     with {:ok, from_ids} <- optional_string_list(params, "from_ids"),

@@ -1,0 +1,19 @@
+// The document link a message being written holds (task_work.pion `find_doc_link`, doc-snapshots.ts `findDocLink`).
+
+test "doc link: a Feishu or Lark document or wiki link in a message, as written, without a sentence's end" {
+  debug_assert(find_doc_link("see https://acme.feishu.cn/docx/AbC_12-x please") == Some(("https://acme.feishu.cn/docx/AbC_12-x", "feishu")), "a Feishu document")
+  debug_assert(find_doc_link("https://acme.larkoffice.com/wiki/Wk1?from=chat.") == Some(("https://acme.larkoffice.com/wiki/Wk1?from=chat", "feishu")), "larkoffice is Feishu; the full stop is the sentence's")
+  debug_assert(find_doc_link("(https://team.larksuite.com/docx/Lk9)") == Some(("https://team.larksuite.com/docx/Lk9", "lark")), "a Lark document out of its brackets")
+  debug_assert(find_doc_link("文档https://acme.feishu.cn/docx/Tk1看一下") == Some(("https://acme.feishu.cn/docx/Tk1", "feishu")), "Chinese text around it ends it")
+  debug_assert(find_doc_link("https://feishu.cn/docx/Root1!") == Some(("https://feishu.cn/docx/Root1", "feishu")), "the bare host")
+  debug_assert(find_doc_link("https://example.com/docx/Ab1 then https://acme.feishu.cn/wiki/Wk2") == Some(("https://acme.feishu.cn/wiki/Wk2", "feishu")), "the first supported one")
+}
+
+test "doc link: none for another host, path or scheme, or no token" {
+  debug_assert(find_doc_link("https://acme.feishu.cn/sheets/Sh1") is None, "a sheet is no document")
+  debug_assert(find_doc_link("http://acme.feishu.cn/docx/Ab1") is None, "not https")
+  debug_assert(find_doc_link("https://acme.feishu.cn/docx/") is None, "no token")
+  debug_assert(find_doc_link("https://notfeishu.cn/docx/Ab1") is None, "a host that only ends like it")
+  debug_assert(find_doc_link("https://localhost/docx/Ab1") is None, "one label")
+  debug_assert(find_doc_link("") is None, "nothing written")
+}

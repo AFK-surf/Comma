@@ -82,6 +82,40 @@ defmodule BridgeForTeamsWeb.Dashboard.Auth do
 
   def local_return_to(_value), do: nil
 
+  @doc """
+  Extract the organization slug from a dashboard-local `/orgs/:slug/...` return path.
+  """
+  @spec org_slug_from_return_to(term()) :: String.t() | nil
+  def org_slug_from_return_to(return_to) do
+    with local when is_binary(local) <- local_return_to(return_to),
+         %URI{path: path} when is_binary(path) <- URI.parse(local),
+         ["orgs", raw_slug | _rest] <- String.split(path, "/", trim: true),
+         decoded when is_binary(decoded) <- safe_uri_decode(raw_slug),
+         true <- String.valid?(decoded),
+         slug = String.trim(decoded),
+         true <- valid_org_slug?(slug) do
+      slug
+    else
+      _ -> nil
+    end
+  end
+
+  defp valid_org_slug?(slug) do
+    slug not in ["", ".", ".."] and
+      not String.contains?(slug, ["/", "\\", "\0"]) and
+      not Regex.match?(~r/[\x00-\x1F\x7F]/, slug)
+  end
+
+  defp safe_uri_decode(value) do
+    if Regex.match?(~r/%(?![0-9A-Fa-f]{2})/, value) do
+      nil
+    else
+      URI.decode(value)
+    end
+  rescue
+    ArgumentError -> nil
+  end
+
   defp login_path(conn) do
     conn
     |> fetch_query_params()
@@ -91,9 +125,21 @@ defmodule BridgeForTeamsWeb.Dashboard.Auth do
   end
 
   defp build_login_query(params, return_to) do
-    params
-    |> Map.take(["o"])
-    |> maybe_put("return_to", local_return_to(return_to))
+    local = local_return_to(return_to)
+
+    org_slug =
+      case params["o"] do
+        slug when is_binary(slug) ->
+          trimmed = String.trim(slug)
+          if trimmed != "", do: trimmed, else: org_slug_from_return_to(local)
+
+        _ ->
+          org_slug_from_return_to(local)
+      end
+
+    %{}
+    |> maybe_put("o", org_slug)
+    |> maybe_put("return_to", local)
   end
 
   defp build_login_path(query) when map_size(query) == 0, do: "/login"

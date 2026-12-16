@@ -123,7 +123,8 @@ describe("useUsageBillingCategory", () => {
     expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
     expect(screen.getByText("No subscription plans available.")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Monthly" })).not.toBeInTheDocument();
-    expect(screen.getByText("No credit packs available.")).toBeVisible();
+    // Nothing is sold as a pack: no packs card at all.
+    expect(screen.queryByText("No credit packs available.")).not.toBeInTheDocument();
   });
 
   it("shows credits that pay only for sandboxes and storage apart from the balance", async () => {
@@ -327,12 +328,12 @@ describe("useUsageBillingCategory", () => {
     expect(screen.getByRole("heading", { name: "Subscription plans" })).toBeVisible();
     expect(screen.getByText("Comma Value")).toBeInTheDocument();
     expect(
-      screen.getByText("$20.00 / month · 20,000,000 credits every month")
+      screen.getByText("$20.00 / month + tax · 20M credits ($20) every month")
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Annual" }));
     expect(
-      screen.getByText("$200.00 / year · 20,000,000 credits every month")
+      screen.getByText("$200.00 / year + tax · 20M credits ($20) every month")
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Subscribe" })).toBeInTheDocument();
 
@@ -551,7 +552,8 @@ describe("useUsageBillingCategory", () => {
     await waitFor(() => expect(keep).toBeEnabled());
     expect(screen.getAllByText("Comma Max").length).toBeGreaterThan(0);
     expect(screen.getByText("$2,000.00 / year · Active")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Monthly" })).toBeDisabled();
+    // Only its own period is on offer to it: no switch to show.
+    expect(screen.queryByRole("button", { name: "Monthly" })).not.toBeInTheDocument();
     await userEvent.click(keep);
     await userEvent.click(
       within(

@@ -1,8 +1,11 @@
 import type { CallFn } from "@comma/core-client";
 import { readBrowserMediaBlob } from "@comma/core/browser-media";
 import type { ChatAttachment } from "@comma/core/chat";
-import { isGroupImagePreviewPath, isTaskFilePath } from "@comma/core/chat";
-import { readFileBlob } from "../../../../../runtime-files/fileSources";
+import { isGroupImagePreviewPath } from "@comma/core/chat";
+import {
+  groupFileSource,
+  readFileBlob,
+} from "../../../../../runtime-files/fileSources";
 import type { ThreadFileSource } from "../../threadContexts";
 
 /** Reads a previewed image's bytes from the source the attachment arrived through. */
@@ -50,14 +53,7 @@ export async function readAttachmentImage(
     if (attachment.workspacePath && isGroupImagePreviewPath(attachment.workspacePath))
       return readFileBlob(
         call,
-        {
-          source: "group-file",
-          group,
-          path: attachment.workspacePath,
-          ...(isTaskFilePath(attachment.workspacePath)
-            ? { task: sourceContext.conversationId }
-            : {}),
-        },
+        groupFileSource(group, sourceContext.conversationId, attachment.workspacePath),
         signal
       );
   }

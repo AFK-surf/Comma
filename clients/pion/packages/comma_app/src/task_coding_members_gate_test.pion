@@ -27,11 +27,11 @@ fn tcm_asked(fx : Array[comma_app_state::Effect], c : comma_app_state::WorkCmd) 
 }
 
 fn tcm_sandbox(state : String) -> comma_app_state::SandboxView {
-  comma_app_state::SandboxView::{ owner: "acme", name: "web", base: "main", branch: "comma/fix-login", state, reason: "", screen_owner: "", totals: Some((3, 20, 5)), pull: None }
+  comma_app_state::SandboxView::{ owner: "acme", name: "web", base: "main", branch: "comma/fix-login", state, reason: "", screen_owner: "", totals: Some((3, 20, 5)), pull: None, usage: None }
 }
 
 fn tcm_coding(id : String, s : comma_app_state::SandboxView) -> comma_app_state::CodingTask {
-  comma_app_state::CodingTask::{ task: id, sandbox: Some(s), working: false, changes: None, failed: false, scoped: None, scope_failed: "-", scope_gone: "", pull_known: false, pull: None, busy: false, opening: "" }
+  comma_app_state::CodingTask::{ task: id, sandbox: Some(s), working: false, changes: None, failed: false, scoped: None, scope_failed: "-", scope_gone: "", pull_known: false, pull: None, busy: false, opening: "", record: None, record_failed: false, record_earlier: false }
 }
 
 fn tcm_sandbox_run(m : comma_app_state::AppModel, id : String, state : String) -> Unit {

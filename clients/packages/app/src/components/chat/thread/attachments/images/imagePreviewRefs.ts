@@ -1,12 +1,51 @@
-import { inlineMediaKindOf } from "../../../../../runtime-files/inlineMedia";
-import type { ChatAttachment, ChatImagePreviewRef } from "@comma/core/chat";
-import { MAX_ATTACHMENT_BYTES } from "@comma/core/chat";
+import {
+  inlineImageMediaTypeOf,
+  inlineMediaKindOf,
+  isGroupImagePreviewPath,
+  MAX_ATTACHMENT_BYTES,
+  type ChatAttachment,
+  type ChatImagePreviewRef,
+  type InlineImageMediaType,
+} from "@comma/core/chat";
+
+function previewSizeAllowed(attachment: ChatAttachment): boolean {
+  const size = attachment.size ?? attachment.blobRef?.size;
+  return size === undefined || (size > 0 && size <= MAX_ATTACHMENT_BYTES);
+}
+
+/**
+ * Single eligibility gate for remote inline image previews: allowlisted image
+ * type, extension/MIME agreement, and size within `MAX_ATTACHMENT_BYTES`.
+ */
+function eligibleRemoteImage(
+  attachment: ChatAttachment,
+  allowInlineFile: boolean,
+  fallbackFileName?: string
+): { fileName: string; mediaType: InlineImageMediaType } | undefined {
+  if (
+    (attachment.blockType !== "image" &&
+      !(allowInlineFile && inlineMediaKindOf(attachment) === "image")) ||
+    !previewSizeAllowed(attachment)
+  ) {
+    return undefined;
+  }
+  const fileName =
+    attachment.fileName ??
+    attachment.title ??
+    attachment.workspacePath?.split("/").at(-1) ??
+    fallbackFileName;
+  if (!fileName) return undefined;
+  const mediaType = inlineImageMediaTypeOf({
+    fileName,
+    mimeType: attachment.mimeType,
+  });
+  return mediaType ? { fileName, mediaType } : undefined;
+}
 
 export function agentBlobImagePreviewRef(
   attachment: ChatAttachment
 ): ChatImagePreviewRef | undefined {
   if (
-    (attachment.blockType !== "image" && inlineMediaKindOf(attachment) !== "image") ||
     !attachment.agentId ||
     !attachment.blobRef ||
     attachment.blobRef.size <= 0 ||
@@ -14,50 +53,63 @@ export function agentBlobImagePreviewRef(
   ) {
     return undefined;
   }
-  const fileName =
-    attachment.fileName ?? attachment.workspacePath?.split("/").at(-1) ?? "attachment";
-  const mediaType = imagePreviewMediaType(attachment.mimeType, fileName);
-  if (!fileName || !mediaType) return undefined;
+  const eligible = eligibleRemoteImage(attachment, true, "attachment");
+  if (!eligible) return undefined;
   return {
     agentId: attachment.agentId,
     blobRef: attachment.blobRef,
-    fileName,
+    fileName: eligible.fileName,
     kind: "agent-blob",
-    mediaType,
+    mediaType: eligible.mediaType,
   };
 }
 
-/** A message's image by its place in it, when that is all there is to read it by. */
-export function messageImagePreviewRef(
+/**
+ * Resolves a remote inline-image preview target after one canonical eligibility
+ * check. An ineligible attachment returns `undefined` (staying a file card)
+ * rather than falling through to another remote source such as `workspacePath`.
+ */
+export function resolveRemoteImagePreviewRef(
   attachment: ChatAttachment,
-  messageId: string
+  messageId: string,
+  allowInlineFile = false
 ): ChatImagePreviewRef | undefined {
-  if (attachment.blockType !== "image" || attachment.attachmentIndex === undefined)
-    return undefined;
-  const fileName = attachment.fileName ?? attachment.title;
-  if (!fileName || !imagePreviewMediaType(attachment.mimeType, fileName))
-    return undefined;
-  return { fileName, index: attachment.attachmentIndex, kind: "attachment", messageId };
-}
+  const eligible = eligibleRemoteImage(
+    attachment,
+    allowInlineFile,
+    attachment.agentId && attachment.blobRef ? "attachment" : undefined
+  );
+  if (!eligible) return undefined;
 
-function imagePreviewMediaType(
-  value: string | undefined,
-  fileName: string | undefined
-): "image/png" | "image/jpeg" | "image/gif" | "image/webp" | undefined {
-  const normalized = value?.trim().toLowerCase();
-  if (
-    normalized === "image/png" ||
-    normalized === "image/jpeg" ||
-    normalized === "image/gif" ||
-    normalized === "image/webp"
-  ) {
-    return normalized;
+  if (attachment.attachmentIndex !== undefined) {
+    return {
+      fileName: eligible.fileName,
+      index: attachment.attachmentIndex,
+      kind: "attachment",
+      messageId,
+    };
   }
-  const extension = fileName?.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1];
-  if (extension === "png") return "image/png";
-  if (extension === "jpg" || extension === "jpeg") return "image/jpeg";
-  if (extension === "gif") return "image/gif";
-  if (extension === "webp") return "image/webp";
+  if (
+    attachment.agentId &&
+    attachment.blobRef &&
+    attachment.blobRef.size > 0 &&
+    attachment.blobRef.size <= MAX_ATTACHMENT_BYTES
+  ) {
+    return {
+      agentId: attachment.agentId,
+      blobRef: attachment.blobRef,
+      fileName: eligible.fileName,
+      kind: "agent-blob",
+      mediaType: eligible.mediaType,
+    };
+  }
+  if (
+    attachment.blockType === "image" &&
+    attachment.workspacePath &&
+    isGroupImagePreviewPath(attachment.workspacePath)
+  ) {
+    return attachment.workspacePath;
+  }
   return undefined;
 }
 

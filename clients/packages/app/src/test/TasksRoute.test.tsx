@@ -323,7 +323,7 @@ describe("TasksRoute", () => {
       screen.getByRole("button", { name: "Cached running task" })
     ).toBeInTheDocument();
     expect(await screen.findByTestId("tasks-sync-error")).toHaveTextContent(
-      "Comma could not reach the ProductInbox authority."
+      "Can't reach Comma right now. The list refreshes when the connection is back."
     );
     act(() => toast.dismissAll());
   });

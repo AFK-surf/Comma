@@ -76,6 +76,7 @@ pub enum HostCall {
   VoiceCallOpen(Int, Int, String, String, String, Bool)
   VoiceCallSend(Int, String)
   VoiceCallClose(Int, Bool)
+  LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlClose(Int)
   // id, key (hex), relays, route policy (`Effect::MeshOpen`)
   MeshOpen(Int, String, ImmArray[String], String)
   // id, link, station, relays, ips, credential, method, path, headers, body ("" none), timeout, a stream
@@ -90,7 +91,7 @@ pub enum HostCall {
   MeshPace(Int, Int)
   MeshAckRead(Int, Int)
   MeshCancel(Int)
-  MeshReset
+  MeshReset(Int)
   // A socket through Salix (`Effect::MeshCarry`): id, URL, single-use ticket; its close.
   MeshCarry(Int, String, String)
   MeshUncarry(Int)
@@ -138,6 +139,9 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
       HostCall::VoiceCallOpen(id, gen, url, key, first, text_only)
     comma_core::Effect::VoiceCallSend(id, text) => HostCall::VoiceCallSend(id, text)
     comma_core::Effect::VoiceCallClose(id, graceful) => HostCall::VoiceCallClose(id, graceful)
+    comma_core::Effect::LiveControlOpen(id, gen, url, key, first) => HostCall::LiveControlOpen(id, gen, url, key, first)
+    comma_core::Effect::LiveControlSend(id, text) => HostCall::LiveControlSend(id, text)
+    comma_core::Effect::LiveControlClose(id) => HostCall::LiveControlClose(id)
     comma_core::Effect::MeshOpen(id, key, relays, policy) => HostCall::MeshOpen(id, key, relays.to_imm(), policy)
     comma_core::Effect::MeshAsk(id, r, timeout) =>
     HostCall::MeshAsk(id, r.link, r.station, r.relays.to_imm(), r.ips.to_imm(), r.credential, r.method, r.path, r.headers.to_imm(), r.body.unwrap_or(""), timeout, false)
@@ -150,7 +154,7 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::MeshPace(id, window) => HostCall::MeshPace(id, window)
     comma_core::Effect::MeshReadAck(id, n) => HostCall::MeshAckRead(id, n)
     comma_core::Effect::MeshCancel(id) => HostCall::MeshCancel(id)
-    comma_core::Effect::MeshReset => HostCall::MeshReset
+    comma_core::Effect::MeshReset(n) => HostCall::MeshReset(n)
     comma_core::Effect::MeshCarry(id, url, ticket) => HostCall::MeshCarry(id, url, ticket)
     comma_core::Effect::MeshUncarry(id) => HostCall::MeshUncarry(id)
     comma_core::Effect::ReadIdle(id) => HostCall::ReadIdle(id)
@@ -261,6 +265,7 @@ pub enum NetEvent {
   VoiceCallOpened(Int)
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
+  LiveControlOpened(Int); LiveControlFrame(Int, String); LiveControlClosed(Int, Int, String)
   // The mesh's endpoint: id, bound, its id, its key (hex), why not.
   MeshOpened(Int, Bool, String, String, String)
   // A request to a station: id, how it ended (0 answered, 1 refused, 2 failed), status, headers, body, code, words.
@@ -273,6 +278,8 @@ pub enum NetEvent {
   // A socket through Salix: registered or not (id, registered, why: never its URL or ticket), then closed.
   MeshCarried(Int, Bool, String)
   MeshCarryEnded(Int)
+  // How a station link's connection runs now: its link, "direct", "relay" or "salix" ("" once it went), the reset after.
+  MeshVia(String, String, Int)
   // A usage analytics event's end (analytics_send.pion): its generation and status (0 not sent: dropped or failed).
   AnalyticsDone(Int, Int)
   // The system's idle seconds (`HostCall::ReadIdle`): -1 where it cannot be told.
@@ -318,6 +325,9 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::VoiceCallOpened(id) => Some(comma_core::Input::VoiceCallOpened(id))
     NetEvent::VoiceCallMessage(id, text) => Some(comma_core::Input::VoiceCallMessage(id, text))
     NetEvent::VoiceCallClosed(id, code, reason) => Some(comma_core::Input::VoiceCallClosed(id, code, reason))
+    NetEvent::LiveControlOpened(id) => Some(comma_core::Input::LiveControlOpened(id))
+    NetEvent::LiveControlFrame(id, text) => Some(comma_core::Input::LiveControlFrame(id, text))
+    NetEvent::LiveControlClosed(id, code, reason) => Some(comma_core::Input::LiveControlClosed(id, code, reason))
     NetEvent::IdleRead(id, s) => Some(comma_core::Input::IdleRead(id, s))
     NetEvent::LoopbackOpened(id, port, verifier, challenge, state) => Some(comma_core::Input::LoopbackOpened(id, Ok((port, verifier, challenge, state))))
     NetEvent::LoopbackRefused(id, why) => Some(comma_core::Input::LoopbackOpened(id, Err(why)))
@@ -336,6 +346,7 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::MeshWrote(id, n) => Some(comma_core::Input::MeshWrote(id, n))
     NetEvent::MeshCarried(id, ok, why) => Some(comma_core::Input::MeshCarried(id, if ok { Ok(()) } else { Err(why) }))
     NetEvent::MeshCarryEnded(id) => Some(comma_core::Input::MeshCarryEnded(id))
+    NetEvent::MeshVia(link, via, epoch) => Some(comma_core::Input::MeshVia(link, via, epoch))
     NetEvent::DeviceSetupDone(id, why) => Some(comma_core::Input::DeviceSetupDone(id, Err(why)))
     _ => None
   }
@@ -360,6 +371,7 @@ pub struct NetHost {
   mut downloads : String
   // Desktop voice call WebSocket (`comma.voice.v1`, voice_ws.pion).
   voice_ws : VoiceSocketManager
+  live_control_ws : VoiceSocketManager
   // The clients' iroh (mesh_link.pion): where it is ("" none here), and its thread's inbox once it runs.
   mut mesh_lib : String
   mut mesh : Option[Channel[MeshJob]]
@@ -400,6 +412,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     clock: Channel::new(256),
     downloads: "",
     voice_ws: VoiceSocketManager::new(),
+    live_control_ws: VoiceSocketManager::new(),
     mesh_lib: "",
     mesh: None,
     mesh_peers: [].to_imm(),
@@ -546,6 +559,7 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
     self.loop_close(w, id)
   }
   self.voice_ws.close_call(false)
+  self.live_control_ws.close_call(false)
   match self.mesh {
     Some(j) => send_mesh_job(j, MeshJob::Stop)
     None => ()
@@ -629,6 +643,10 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       self.voice_ws.open(w, s, events, id, gen, url, key, first, text_only~)
     HostCall::VoiceCallSend(id, text) => self.voice_ws.send_text(id, text)
     HostCall::VoiceCallClose(_, graceful) => self.voice_ws.close_call(graceful)
+    HostCall::LiveControlOpen(id, gen, url, key, first) =>
+      self.live_control_ws.open(w, s, events, id, gen, url, key, first, text_only=true, subprotocol=comma_protocol::LIVE_CONTROL_SUBPROTOCOL)
+    HostCall::LiveControlSend(id, text) => self.live_control_ws.send_text(id, text)
+    HostCall::LiveControlClose(_) => self.live_control_ws.close_call(true)
     HostCall::MeshOpen(id, key, relays, policy) => send_mesh_job(self.mesh_jobs(s), MeshJob::Open(id, key, relays, policy))
     HostCall::MeshAsk(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream) =>
     send_mesh_job(self.mesh_jobs(s), MeshJob::Ask(id, link, station, relays, ips, cred, method, path, hs, body, timeout, stream))
@@ -659,9 +677,9 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       Some(j) => send_mesh_job(j, MeshJob::Cancel(id))
       None => ()
     }
-    HostCall::MeshReset =>
+    HostCall::MeshReset(n) =>
     match self.mesh {
-      Some(j) => send_mesh_job(j, MeshJob::Reset)
+      Some(j) => send_mesh_job(j, MeshJob::Reset(n))
       None => ()
     }
     HostCall::MeshCarry(id, url, ticket) => send_mesh_job(self.mesh_jobs(s), MeshJob::Carry(id, url, ticket))

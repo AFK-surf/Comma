@@ -51,7 +51,11 @@ defmodule SalixAgent.MiniskillSelectorTest do
       "id" => id,
       "content" => text,
       "source_message_id" => "source-#{id}",
-      "trusted_origin" => %{"provider" => "internal", "source_actor_type" => "user"}
+      "trusted_origin" => %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "conversation_id" => "cnv1_miniskill_test"
+      }
     }
   end
 
@@ -188,7 +192,18 @@ defmodule SalixAgent.MiniskillSelectorTest do
     assert skills != []
 
     recent =
-      List.duplicate(%{"role" => "user", "content" => String.duplicate("y", 8192)}, 6)
+      List.duplicate(
+        %{
+          "role" => "user",
+          "content" => String.duplicate("y", 8192),
+          "trusted_origin" => %{
+            "provider" => "internal",
+            "source_actor_type" => "user",
+            "conversation_id" => "cnv1_miniskill_test"
+          }
+        },
+        6
+      )
 
     worst_case =
       input(1, String.duplicate("x", 8192)) |> Map.put("recent_messages", recent)
@@ -225,5 +240,183 @@ defmodule SalixAgent.MiniskillSelectorTest do
       })
 
     assert [] = InternalSession.query(session, :miniskill_inputs)
+  end
+
+  test "PR7 Pillar 4: audience-scoped recent_messages isolates multi-channel conversations and strips trusted_origin",
+       %{ctx: ctx} do
+    owner_origin = %{
+      "provider" => "comma",
+      "connect_id" => nil,
+      "conversation_id" => "conv_owner",
+      "source_actor_type" => "user"
+    }
+
+    slack_origin = %{
+      "provider" => "slack",
+      "connect_id" => "conn_1",
+      "conversation_id" => "C_eng",
+      "source_actor_type" => "user"
+    }
+
+    session =
+      InternalSession.new(ctx.agent_id, ctx.session_id)
+      |> deliver(%{
+        "id" => 1,
+        "content" => "OWNER_PRIVATE_DM_SECRET",
+        "source_message_id" => "src-owner-1",
+        "trusted_origin" => owner_origin
+      })
+      |> InternalSession.apply_events([
+        %{
+          "type" => "assistant",
+          "message_id" => 2,
+          "role" => "assistant",
+          "content" => "OWNER_PRIVATE_ASSISTANT_REPLY",
+          "created_at" => 2
+        },
+        %{"type" => "miniskills_selected", "selection" => %{"through" => 2, "inputs" => []}}
+      ])
+      |> deliver(%{
+        "id" => 3,
+        "content" => "External Slack question",
+        "source_message_id" => "src-slack-1",
+        "trusted_origin" => slack_origin
+      })
+
+    assert [%{"id" => 3, "recent_messages" => []}] =
+             InternalSession.query(session, :miniskill_inputs)
+
+    # Subsequent Owner Comma DM receives prior Owner Comma DM + its assistant reply,
+    # and does NOT see the external Slack message.
+    session2 =
+      session
+      |> InternalSession.apply_events([
+        %{"type" => "miniskills_selected", "selection" => %{"through" => 3, "inputs" => []}}
+      ])
+      |> deliver(%{
+        "id" => 4,
+        "content" => "Owner follow-up",
+        "source_message_id" => "src-owner-2",
+        "trusted_origin" => owner_origin
+      })
+
+    assert [%{"id" => 4, "recent_messages" => owner_recent}] =
+             InternalSession.query(session2, :miniskill_inputs)
+
+    assert Enum.map(owner_recent, & &1["content"]) == [
+             "OWNER_PRIVATE_DM_SECRET",
+             "OWNER_PRIVATE_ASSISTANT_REPLY"
+           ]
+
+    # Defense-in-depth secondary filter in MiniskillSelector.request/2 strips cross-audience
+    # entries and strips trusted_origin so Decide.validate stays green.
+    skills = [ctx |> skill("build-guard", "Guard") |> Map.put("files", %{})]
+
+    crafted_input = %{
+      "id" => 10,
+      "content" => "Slack follow-up",
+      "source_message_id" => "src-slack-2",
+      "trusted_origin" => slack_origin,
+      "recent_messages" => [
+        %{
+          "role" => "user",
+          "content" => "OWNER_PRIVATE_DM_SECRET",
+          "trusted_origin" => owner_origin
+        },
+        %{
+          "role" => "user",
+          "content" => "Prior Slack message",
+          "trusted_origin" => slack_origin
+        }
+      ]
+    }
+
+    assert {:ok, args, _indexed} = MiniskillSelector.request(crafted_input, skills)
+
+    assert args["state"]["recent_messages"] == [
+             %{"role" => "user", "text" => "Prior Slack message", "text_omitted" => false}
+           ]
+
+    # Empty-string connect_id/conversation_id normalize to nil so "" and missing key match.
+    comma_empty_origin = %{
+      "provider" => "comma",
+      "connect_id" => "",
+      "conversation_id" => "conv_owner",
+      "source_actor_type" => "user"
+    }
+
+    norm_input = %{
+      "id" => 11,
+      "content" => "Owner follow-up",
+      "source_message_id" => "src-owner-norm",
+      "trusted_origin" => comma_empty_origin,
+      "recent_messages" => [
+        %{
+          "role" => "user",
+          "content" => "Prior Owner DM",
+          "trusted_origin" => Map.delete(owner_origin, "connect_id")
+        },
+        %{
+          "role" => "user",
+          "content" => "External Slack noise",
+          "trusted_origin" => slack_origin
+        }
+      ]
+    }
+
+    assert {:ok, norm_args, _} = MiniskillSelector.request(norm_input, skills)
+
+    assert norm_args["state"]["recent_messages"] == [
+             %{"role" => "user", "text" => "Prior Owner DM", "text_omitted" => false}
+           ]
+
+    # Real provider_context shape: Slack C1 vs C2, conn1 vs conn2, missing place_scope fails closed,
+    # and unattributed recent entries (missing trusted_origin) are dropped when input has a map origin.
+    slack_c1_conn1 = %{
+      "provider" => "slack",
+      "source_actor_type" => "user",
+      "provider_context" => %{"connect_id" => "conn_1", "channel_id" => "C1"}
+    }
+
+    slack_c2_conn1 = %{
+      "provider" => "slack",
+      "source_actor_type" => "user",
+      "provider_context" => %{"connect_id" => "conn_1", "channel_id" => "C2"}
+    }
+
+    slack_c1_conn2 = %{
+      "provider" => "slack",
+      "source_actor_type" => "user",
+      "provider_context" => %{"connect_id" => "conn_2", "channel_id" => "C1"}
+    }
+
+    slack_no_place = %{
+      "provider" => "slack",
+      "source_actor_type" => "user",
+      "provider_context" => %{"connect_id" => "conn_1"}
+    }
+
+    pc_input = %{
+      "id" => 12,
+      "content" => "C1 conn1 followup",
+      "source_message_id" => "src-pc-1",
+      "trusted_origin" => slack_c1_conn1,
+      "recent_messages" => [
+        %{"role" => "user", "content" => "C2 leak", "trusted_origin" => slack_c2_conn1},
+        %{"role" => "user", "content" => "conn2 leak", "trusted_origin" => slack_c1_conn2},
+        %{"role" => "assistant", "content" => "unattributed assistant leak"},
+        %{"role" => "user", "content" => "C1 conn1 ok", "trusted_origin" => slack_c1_conn1}
+      ]
+    }
+
+    assert {:ok, pc_args, _} = MiniskillSelector.request(pc_input, skills)
+
+    assert pc_args["state"]["recent_messages"] == [
+             %{"role" => "user", "text" => "C1 conn1 ok", "text_omitted" => false}
+           ]
+
+    no_place_input = %{pc_input | "trusted_origin" => slack_no_place}
+    assert {:ok, np_args, _} = MiniskillSelector.request(no_place_input, skills)
+    assert np_args["state"]["recent_messages"] == []
   end
 end

@@ -8,7 +8,25 @@
     refs: new Map(),
     byEl: new WeakMap(),
     next: 1,
+    lastMutation: performance.now(),
+    mutationObserver: null,
   });
+
+  if (!S.mutationObserver && typeof MutationObserver === "function") {
+    try {
+      const root = document.documentElement || document;
+      if (root) {
+        S.mutationObserver = new MutationObserver(() => {
+          S.lastMutation = performance.now();
+        });
+        S.mutationObserver.observe(root, { childList: true, subtree: true, attributes: true });
+      }
+    } catch (_) {}
+  }
+
+  function domIdleMs() {
+    return Math.max(0, Math.round(performance.now() - (S.lastMutation || 0)));
+  }
 
   const INTERACTIVE = new Set([
     "button", "link", "textbox", "searchbox", "checkbox", "radio", "switch",
@@ -354,6 +372,10 @@
       if (isInteractive) line += " [" + refFor(el) + "]";
       const extra = states(el, role);
       if (extra.length) line += " " + extra.join(" ");
+      if (opts.includeLocators && isInteractive) {
+        const loc = compactLocator(el);
+        if (loc) line += " " + loc;
+      }
       if (!emit(depth, line)) return;
       if (el.localName === "select") {
         const options = Array.from(el.options);
@@ -528,13 +550,54 @@
     return exact.length ? exact : partial;
   }
 
-  // Resolves a target to a ref. target: {ref} | {selector} | {text, exact} | {role, name}.
+  function compactLocator(el) {
+    try {
+      const id = el.id;
+      if (id && /^[A-Za-z_][\w-]*$/.test(id) && el.ownerDocument.querySelectorAll("#" + CSS.escape(id)).length === 1) {
+        return "loc=css:#" + id;
+      }
+      const tid = el.getAttribute("data-testid");
+      if (tid && !tid.includes('"') && el.ownerDocument.querySelectorAll('[data-testid="' + CSS.escape(tid) + '"]').length === 1) {
+        return 'loc=css:[data-testid="' + tid + '"]';
+      }
+      const nameAttr = el.getAttribute("name");
+      if (nameAttr && !nameAttr.includes('"') && ["input", "textarea", "select", "button"].includes(el.localName)) {
+        const sel = el.localName + '[name="' + CSS.escape(nameAttr) + '"]';
+        if (el.ownerDocument.querySelectorAll(sel).length === 1) return "loc=css:" + sel;
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function normalizeRef(raw) {
+    const s = String(raw || "").trim().replace(/^@/, "").replace(/^\[/, "").replace(/\]$/, "");
+    if (/^\d{1,9}$/.test(s)) return "e" + s;
+    return s;
+  }
+
+  function byHref(href) {
+    const wanted = String(href || "").trim();
+    const exact = [];
+    const suffix = [];
+    for (const el of allElements(document)) {
+      if (el.localName !== "a" && el.localName !== "area") continue;
+      if (!visible(el)) continue;
+      const rawAttr = el.getAttribute("href") || "";
+      const full = el.href || "";
+      if (rawAttr === wanted || full === wanted) exact.push(el);
+      else if (wanted && (rawAttr.endsWith(wanted) || full.endsWith(wanted))) suffix.push(el);
+    }
+    return exact.length ? exact : suffix;
+  }
+
+  // Resolves a target to a ref. target: {ref} | {selector} | {text, exact} | {role, name} | {href}.
   function resolve(target, opts) {
     begin(opts);
     if (target.ref) {
-      const el = S.refs.get(target.ref);
+      const ref = normalizeRef(target.ref);
+      const el = S.refs.get(ref);
       if (!el || !el.isConnected) return { error: "stale_element", next: S.next };
-      return { ref: target.ref, next: S.next };
+      return { ref, next: S.next };
     }
     let matches;
     if (target.selector != null) {
@@ -545,8 +608,9 @@
       }
     } else if (target.text != null) matches = byText(target.text, Boolean(target.exact));
     else if (target.role != null) matches = byRole(target.role, target.name);
+    else if (target.href != null) matches = byHref(target.href);
     else return { error: "invalid_input", next: S.next };
-    if (matches.length === 0) return { error: "target_not_found", next: S.next };
+    if (matches.length === 0) return { error: "target_not_found", next: S.next, idleMs: domIdleMs(), readyState: document.readyState };
     if (matches.length > 1) return { error: "ambiguous_target", count: matches.length, candidates: matches.slice(0, 6).map(describe), next: S.next };
     return { ref: refFor(matches[0]), next: S.next };
   }
@@ -885,7 +949,7 @@
 
   Object.assign(S, {
     snapshot, resolve, element, clickPoint, prepareFill, numberFill, selectOption, scrollTo, scrollBy, check, describe,
-    armClick, clickIfMissed, resolveClick, resolveFill, resolveSelect, resolveFocus, resolveScrollTo, extract,
+    armClick, clickIfMissed, resolveClick, resolveFill, resolveSelect, resolveFocus, resolveScrollTo, domIdleMs, extract,
   });
   return true;
 })();

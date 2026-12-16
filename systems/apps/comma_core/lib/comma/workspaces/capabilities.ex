@@ -7,7 +7,7 @@ defmodule Comma.Workspaces.Capabilities do
     "standard" => [:cft_swarm_requests | @guest],
     "guest" => @guest,
     "team" =>
-      ~w(workspace local_computers org_billing org_model_policy org_task_requests team_admin cft_swarm_requests personal_recommendations)a
+      ~w(workspace local_computers org_billing manage_seats org_model_policy org_task_requests team_admin cft_swarm_requests personal_recommendations)a
   }
 
   @capabilities @grants |> Map.values() |> List.flatten() |> Enum.uniq()
@@ -21,6 +21,6 @@ defmodule Comma.Workspaces.Capabilities do
   end
 
   defp denial(:personal_billing), do: :team_workspace_billing_managed_by_org
-  defp denial(:team_admin), do: :not_team_workspace
+  defp denial(capability) when capability in [:team_admin, :manage_seats], do: :not_team_workspace
   defp denial(_capability), do: :forbidden
 end

@@ -495,7 +495,10 @@ const sameConsumedBrowserState = (
   previous.url === next.url &&
   previous.reason === next.reason &&
   previous.reasonCode === next.reasonCode &&
-  previous.agentControl === next.agentControl;
+  previous.agentControl === next.agentControl &&
+  previous.agentControlOverlayActive === next.agentControlOverlayActive &&
+  previous.agentControlReturnRevision === next.agentControlReturnRevision &&
+  previous.agentControlOverlayUnavailable === next.agentControlOverlayUnavailable;
 
 export function ChatSidebarProvider({ children }: { children: ReactNode }) {
   const activeRegistration = useRef<symbol | undefined>(undefined);

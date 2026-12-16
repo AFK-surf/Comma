@@ -215,7 +215,8 @@ fn is_link(h : Hierarchy) -> Bool {
 /// Comma's button in `parent`: `label` its words (read out a button named so), `press` done as it is pressed; of
 /// `hierarchy` and `size`; `leading` / `trailing` icons in its icon slots; `icon_only` a square of its leading icon
 /// (Central's placeholder where none); `dot` the success dot before its words (dotLeading); `disabled` while it cannot
-/// be pressed; `adornment` made after its trailing icon (adornmentTrailing). A caller's own class on it
+/// be pressed; `trailing_made` given its trailing icon once made (a disclosure's turn); `adornment` made after its
+/// trailing icon (adornmentTrailing). A caller's own class on it
 /// (`h-[…] text-xs [&_.comma-icon-slot]:size-3.5`) as `height`, `words` and `icon_side`; `words_shown` drawn in place
 /// of `label`, which it is still read out as (a shorter word over its `aria-label`); `held_ground` its ground while
 /// pressed (a caller's `:active` background). The node.
@@ -227,6 +228,7 @@ pub fn button_node(
   size~ : Size = Size::Md,
   leading? : comma_icons::Icon,
   trailing? : comma_icons::Icon,
+  trailing_made~ : (view::View) -> Unit = fn(_v : view::View) { () },
   icon_only~ : Bool = false,
   dot~ : Bool = false,
   disabled? : () -> Bool,
@@ -441,7 +443,7 @@ pub fn button_node(
           .ink(view::Live::By(words_ink))
         })
         match trailing {
-          Some(i) => { let _ = icon_node(v, i, glyph, words_ink) }
+          Some(i) => trailing_made(icon_node(v, i, glyph, words_ink))
           None => ()
         }
         // (adornmentTrailing: wider than a glyph, after it, e.g. a dialog's shortcut keycap)

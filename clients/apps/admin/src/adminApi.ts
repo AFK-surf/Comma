@@ -217,6 +217,8 @@ export interface IssueWorkspaceCreditsInput extends AdminCommandMetadata {
 
 export interface CreateOauthClientInput extends AdminCommandMetadata {
   confidential: boolean;
+  /** A first-party AFK app: no consent page, reserved names, up to 16 redirect URIs. */
+  firstParty: boolean;
   name: string;
   redirectUris: string[];
 }
@@ -278,7 +280,7 @@ export interface UpdateCmftAccountInput {
 
 type Request<A> = Effect.Effect<A, AdminRequestError>;
 
-export interface AdminApiShape {
+export interface AdminApiShape extends HostedModelsApiShape {
   listCmftProjects(options?: { orgId?: string }): Request<ReadonlyArray<CmftProject>>;
   getCmftProject(projectId: string): Request<CmftProject>;
   setCmftProjectMode(
@@ -469,6 +471,9 @@ export interface AdminApiShape {
   readonly getUserStats: Request<AdminUserStats>;
   readonly listOauthClients: Request<ReadonlyArray<AdminOauthClient>>;
   readonly listPackageVersions: Request<ReadonlyArray<AdminPackageVersion>>;
+  readonly listWorkspaceCreditPackageVersions: Request<
+    ReadonlyArray<AdminPackageVersion>
+  >;
   listRedeemCodes(options?: {
     limit?: number;
   }): Request<ReadonlyArray<AdminRedeemCode>>;
@@ -602,6 +607,14 @@ export const AdminApiLive = Layer.effect(
       schema: Schema.Decoder<A>,
       init: Omit<Endpoint<A>, "excess" | "path" | "schema"> = {}
     ) => request({ ...init, excess: "ignore", path, schema });
+
+    const packageVersions = (purpose?: "workspace_credit") =>
+      Effect.suspend(() =>
+        lenient(
+          `/v1/comma/admin/billing/package-versions${queryString({ surface: "comma", purpose })}`,
+          S.DataPage(S.AdminPackageVersion)
+        ).pipe(Effect.map((value) => value.data))
+      );
 
     const api: AdminApiShape = {
       listCmftProjects: (options = {}) =>
@@ -831,6 +844,7 @@ export const AdminApiLive = Layer.effect(
           body: {
             ...commandBody(input),
             confidential: input.confidential,
+            first_party: input.firstParty,
             name: input.name,
             redirect_uris: input.redirectUris,
           },
@@ -1090,12 +1104,8 @@ export const AdminApiLive = Layer.effect(
           body: { revision, ...commandBody(metadata) },
           method: "POST",
         }),
-      listPackageVersions: Effect.suspend(() =>
-        lenient(
-          "/v1/comma/admin/billing/package-versions?surface=comma",
-          S.DataPage(S.AdminPackageVersion)
-        ).pipe(Effect.map((value) => value.data))
-      ),
+      listPackageVersions: packageVersions(),
+      listWorkspaceCreditPackageVersions: packageVersions("workspace_credit"),
       listRedeemCodes: (options = {}) =>
         lenient(
           `/v1/comma/admin/billing/redeem-codes${queryString({ limit: options.limit })}`,
@@ -1227,6 +1237,7 @@ export const AdminApiLive = Layer.effect(
           },
           method: "PATCH",
         }),
+      ...hostedModelsApi(lenient),
     };
     return api;
   })
@@ -1372,5 +1383,173 @@ function commandBody(metadata: AdminCommandMetadata) {
     confirmation: metadata.confirmation,
     idempotency_key: metadata.idempotencyKey,
     reason: metadata.reason,
+  };
+}
+
+// ── Hosted model policies (CommaWeb.AdminHostedModelEndpoints) ───────────────────────────────────────────────
+
+const HostedModelFamily = Schema.Struct({
+  vendor: Schema.String,
+  family: Schema.String,
+});
+
+const HostedModelPolicySchema = Schema.Union([
+  Schema.Struct({ mode: Schema.Literal("unrestricted") }),
+  Schema.Struct({
+    mode: Schema.Literal("allowlist"),
+    models: Schema.Array(Schema.String),
+    families: Schema.Array(HostedModelFamily),
+    default_model: Schema.String,
+  }),
+]);
+
+const HostedModelRow = Schema.Struct({
+  key: Schema.String,
+  policy: Schema.NullOr(HostedModelPolicySchema),
+  revision: Schema.NullOr(Schema.Finite),
+  updated_at: Schema.optional(Schema.NullOr(Schema.String)),
+  updated_by_command_id: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const HostedModelCatalogEntry = Schema.Struct({
+  id: Schema.String,
+  name: Schema.NullOr(Schema.String),
+  vendor: Schema.NullOr(Schema.String),
+  family: Schema.NullOr(Schema.String),
+  platform_served: Schema.Boolean,
+});
+
+const HostedModelsOverviewSchema = Schema.Struct({
+  policies: Schema.Array(HostedModelRow),
+  preset: HostedModelPolicySchema,
+  catalog: Schema.Array(HostedModelCatalogEntry),
+});
+
+const HostedModelRoute = Schema.Struct({
+  provider: Schema.String,
+  sku: Schema.String,
+  source: Schema.NullOr(Schema.String),
+  priced_components: Schema.Array(Schema.String),
+  missing_components: Schema.Array(Schema.String),
+});
+
+const HostedModelPreviewSchema = Schema.Struct({
+  policy: HostedModelPolicySchema,
+  models: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      name: Schema.NullOr(Schema.String),
+      vendor: Schema.NullOr(Schema.String),
+      family: Schema.NullOr(Schema.String),
+      listed: Schema.Boolean,
+      served: Schema.Boolean,
+      routes: Schema.Array(HostedModelRoute),
+    })
+  ),
+  served: Schema.Array(Schema.String),
+  errors: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+});
+
+const HostedModelsOrganizationSchema = Schema.Struct({
+  org_id: Schema.String,
+  key: Schema.String,
+  override: Schema.NullOr(HostedModelRow),
+  default: HostedModelRow,
+  effective: Schema.Struct({
+    key: Schema.optional(Schema.String),
+    policy: Schema.optional(HostedModelPolicySchema),
+    revision: Schema.optional(Schema.Finite),
+    error: Schema.optional(Schema.String),
+  }),
+});
+
+const HostedModelDeleted = Schema.Struct({
+  key: Schema.String,
+  deleted: Schema.Literal(true),
+});
+
+export type HostedModelPolicy = typeof HostedModelPolicySchema.Type;
+export type HostedModelFamilyRef = typeof HostedModelFamily.Type;
+export type HostedModelPolicyRow = typeof HostedModelRow.Type;
+export type HostedModelsOverview = typeof HostedModelsOverviewSchema.Type;
+export type HostedModelCatalogItem = typeof HostedModelCatalogEntry.Type;
+export type HostedModelPreview = typeof HostedModelPreviewSchema.Type;
+export type HostedModelsOrganization = typeof HostedModelsOrganizationSchema.Type;
+
+/** A write of one policy row, at the revision the operator read (null for a row that does not exist). */
+export interface HostedModelWrite extends AdminCommandMetadata {
+  readonly expectedRevision: number | null;
+  readonly policy: HostedModelPolicy;
+}
+
+export interface HostedModelsApiShape {
+  readonly getHostedModels: Request<HostedModelsOverview>;
+  previewHostedModels(policy: HostedModelPolicy): Request<HostedModelPreview>;
+  updateHostedModels(
+    key: string,
+    input: HostedModelWrite
+  ): Request<HostedModelPolicyRow>;
+  getOrganizationHostedModels(orgId: string): Request<HostedModelsOrganization>;
+  updateOrganizationHostedModels(
+    orgId: string,
+    input: HostedModelWrite
+  ): Request<HostedModelPolicyRow>;
+  deleteOrganizationHostedModels(
+    orgId: string,
+    expectedRevision: number,
+    metadata: AdminCommandMetadata
+  ): Request<{ readonly key: string; readonly deleted: true }>;
+}
+
+type LenientRequest = <A>(
+  path: string,
+  schema: Schema.Decoder<A>,
+  init?: Omit<Endpoint<A>, "excess" | "path" | "schema">
+) => Request<A>;
+
+const hostedModelsOrgPath = (orgId: string) =>
+  `/v1/comma/admin/organizations/${encodeURIComponent(orgId)}/hosted-models`;
+
+function hostedModelsApi(lenient: LenientRequest): HostedModelsApiShape {
+  const org = hostedModelsOrgPath;
+  return {
+    getHostedModels: Effect.suspend(() =>
+      lenient("/v1/comma/admin/billing/hosted-models", HostedModelsOverviewSchema)
+    ),
+    previewHostedModels: (policy) =>
+      lenient(
+        "/v1/comma/admin/billing/hosted-models/preview",
+        HostedModelPreviewSchema,
+        {
+          body: { policy },
+          method: "POST",
+        }
+      ),
+    updateHostedModels: (key, input) =>
+      lenient("/v1/comma/admin/billing/hosted-models", HostedModelRow, {
+        body: {
+          ...commandBody(input),
+          expected_revision: input.expectedRevision,
+          key,
+          policy: input.policy,
+        },
+        method: "PUT",
+      }),
+    getOrganizationHostedModels: (orgId) =>
+      lenient(org(orgId), HostedModelsOrganizationSchema),
+    updateOrganizationHostedModels: (orgId, input) =>
+      lenient(org(orgId), HostedModelRow, {
+        body: {
+          ...commandBody(input),
+          expected_revision: input.expectedRevision,
+          policy: input.policy,
+        },
+        method: "PUT",
+      }),
+    deleteOrganizationHostedModels: (orgId, expectedRevision, metadata) =>
+      lenient(org(orgId), HostedModelDeleted, {
+        body: { ...commandBody(metadata), expected_revision: expectedRevision },
+        method: "DELETE",
+      }),
   };
 }

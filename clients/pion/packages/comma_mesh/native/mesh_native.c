@@ -24,7 +24,8 @@ static BOOL CALLBACK q_init_win(PINIT_ONCE o, PVOID p, PVOID *c) {
   return TRUE;
 }
 static void q_init(void) { InitOnceExecuteOnce(&q_once, q_init_win, NULL, NULL); }
-static void q_enter(void) { EnterCriticalSection(&q_lock); }
+/* Every way in to the lock makes it first (a call before any load or wait: send, cancel, open). */
+static void q_enter(void) { q_init(); EnterCriticalSection(&q_lock); }
 static void q_leave(void) { LeaveCriticalSection(&q_lock); }
 static void q_signal(void) { WakeAllConditionVariable(&q_cond); }
 static void q_wait(int ms) { SleepConditionVariableCS(&q_cond, &q_lock, ms < 0 ? INFINITE : (DWORD)ms); }
@@ -62,7 +63,7 @@ static void q_init_posix(void) {
 #endif
 }
 static void q_init(void) { pthread_once(&q_once, q_init_posix); }
-static void q_enter(void) { pthread_mutex_lock(&q_lock_m); }
+static void q_enter(void) { q_init(); pthread_mutex_lock(&q_lock_m); }
 static void q_leave(void) { pthread_mutex_unlock(&q_lock_m); }
 static void q_signal(void) { pthread_cond_broadcast(&q_cond_c); }
 static void q_wait(int ms) {
@@ -212,10 +213,13 @@ int comma_mesh_open(void) {
   return ok;
 }
 
-/* The running instance, counted as in use until `release`: NULL when there is none or it is closing. */
+/* The tests' stand-in instance (comma_mesh_test_answer): it runs nothing, so nothing is sent or cancelled on it. */
+static int test_instance;
+
+/* The running instance, counted as in use until `release`: NULL when there is none or it is closing (or the tests'). */
 static void *enter(void) {
   q_enter();
-  void *m = closing ? NULL : mesh;
+  void *m = closing || mesh == (void *)&test_instance ? NULL : mesh;
   if (m) inflight += 1;
   q_leave();
   return m;
@@ -291,7 +295,6 @@ void comma_mesh_answer_free(void *a) { free(a); }
 
 /* For the tests of this file's wait (comma_mesh's wake_test.pion), with no library: when no mesh runs, a stand-in
  * instance is made, and `id` is answered on it as the library answers (an empty JSON answer). Never called by the app. */
-static int test_instance;
 void comma_mesh_test_answer(int64_t id) {
   q_init();
   q_enter();

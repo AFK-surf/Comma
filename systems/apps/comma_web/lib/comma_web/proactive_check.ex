@@ -61,11 +61,17 @@ defmodule CommaWeb.ProactiveCheck do
   @provider_snooze_default_s 60 * 60
   @provider_snooze_max_s 6 * 60 * 60
   @max_provider_snoozes 6
-  # Cooldown after a billing-denied cancel (`:insufficient_credits` or denied
-  # billing status) or a provider/model failure cancel/discard so 15-minute
-  # polls and webhooks do not re-enqueue doomed checks 96+ times a day while
-  # still recovering automatically after top-ups or provider recovery.
-  @billing_denied_cooldown_s 2 * 60 * 60
+  # Stepped cooldown after consecutive billing-denied cancels (`:insufficient_credits`
+  # or denied billing status): 2h -> 6h -> 20h. The cap stays strictly below
+  # Comma.Oban's 86_400s Pruner max_age (4h margin) so the latest cancelled job
+  # carrying `meta["billing_streak"]` survives until the next probe.
+  # Provider/model failure cancels or discards keep a flat 2h cooldown.
+  @billing_cooldown_short_s 2 * 60 * 60
+  @billing_cooldown_medium_s 6 * 60 * 60
+  @billing_cooldown_long_s 20 * 60 * 60
+  @billing_cooldown_lookback_s 24 * 60 * 60
+  @billing_cooldown_scan_limit 50
+  @billing_streak_cap 100
   @provider_cancel_cooldown_s 2 * 60 * 60
   # The judgment sees the owner's latest Home matters, so a later notice about
   # the same matter is judged with what happened to the earlier one.
@@ -102,9 +108,11 @@ defmodule CommaWeb.ProactiveCheck do
       "Watched-channel Slack message does not address this member and shows no urgent owner obligation."
   }
 
-  def enqueue(profile_id) when is_binary(profile_id) do
+  def enqueue(profile_id, opts \\ []) when is_binary(profile_id) and is_list(opts) do
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+
     cond do
-      billing_cooldown_active?(profile_id) ->
+      not bypass_billing? and billing_cooldown_active?(profile_id) ->
         {:ok, :billing_cooldown}
 
       provider_cooldown_active?(profile_id) ->
@@ -117,19 +125,182 @@ defmodule CommaWeb.ProactiveCheck do
 
   @doc false
   def billing_cooldown_active?(profile_id, now \\ SystemsClock.utc_now())
-      when is_binary(profile_id) do
-    cutoff = DateTime.add(now, -@billing_denied_cooldown_s, :second)
+      when is_binary(profile_id),
+      do: billing_cooldown_remaining_s(profile_id, now) > 0
 
-    from(j in Oban.Job,
-      where:
-        j.state == "cancelled" and
-          j.cancelled_at >= ^cutoff and
+  @doc false
+  def billing_cooldown_remaining_s(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) and is_struct(now, DateTime) do
+    case billing_cooldown_state(profile_id, now) do
+      %{remaining_s: remaining_s} -> remaining_s
+      :none -> 0
+    end
+  end
+
+  @doc false
+  def billing_cooldown_state(profile_id, now \\ SystemsClock.utc_now())
+      when is_binary(profile_id) and is_struct(now, DateTime) do
+    cutoff = DateTime.add(now, -@billing_cooldown_lookback_s, :second)
+    cutoff_ms = DateTime.to_unix(cutoff, :millisecond)
+
+    rows =
+      from(j in Oban.Job,
+        where:
           j.worker == "CommaWeb.ProactiveCheck" and
-          fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}),
-      select: j.errors
-    )
-    |> Repo.all()
-    |> Enum.any?(&ProactiveSourceError.billing_cancel_errors?/1)
+            fragment("? @> ?", j.args, ^%{"profile_id" => profile_id}) and
+            ((j.state == "cancelled" and not is_nil(j.cancelled_at) and j.cancelled_at >= ^cutoff and
+                fragment("cardinality(?) > 0", j.errors)) or
+               (j.state == "executing" and
+                  fragment(
+                    "(CASE WHEN (?->>'billing_denied_at_ms') ~ '^[0-9]{1,15}$' THEN (?->>'billing_denied_at_ms')::bigint ELSE 0 END) >= ?",
+                    j.meta,
+                    j.meta,
+                    ^cutoff_ms
+                  )) or
+               (j.state == "completed" and not is_nil(j.completed_at) and
+                  j.completed_at >= ^cutoff and
+                  fragment("coalesce(?->>'billing_cooldown_skipped', 'false') != 'true'", j.meta))),
+        order_by: [
+          desc:
+            fragment(
+              "CASE WHEN ? = 'cancelled' THEN ? WHEN ? = 'executing' THEN to_timestamp(((?->>'billing_denied_at_ms')::bigint) / 1000.0) ELSE ? END",
+              j.state,
+              j.cancelled_at,
+              j.state,
+              j.meta,
+              j.completed_at
+            ),
+          desc: j.id
+        ],
+        limit: @billing_cooldown_scan_limit,
+        select: {j.id, j.attempt, j.state, j.cancelled_at, j.errors, j.meta}
+      )
+      |> Repo.all()
+
+    case Enum.reduce_while(rows, nil, fn
+           {_id, _attempt, "completed", _ca, _errors, _meta}, acc ->
+             {:halt, acc}
+
+           {id, attempt, "executing", _ca, _errors, meta}, acc ->
+             case meta_billing_denied_at(meta) do
+               %DateTime{} = denied_at ->
+                 {:cont,
+                  accumulate_billing_cancel(
+                    acc,
+                    id,
+                    attempt,
+                    denied_at,
+                    meta_billing_streak(meta)
+                  )}
+
+               nil ->
+                 {:cont, acc}
+             end
+
+           {id, attempt, "cancelled", cancelled_at, errors, meta}, acc ->
+             if ProactiveSourceError.billing_cancel_errors?(errors) do
+               {:cont,
+                accumulate_billing_cancel(
+                  acc,
+                  id,
+                  attempt,
+                  cancelled_at,
+                  meta_billing_streak(meta)
+                )}
+             else
+               {:cont, acc}
+             end
+         end) do
+      nil ->
+        :none
+
+      {denial_id, latest_at, count, max_meta} ->
+        streak = max(count, max_meta)
+        duration_s = billing_cooldown_duration_s(streak)
+        expires_at = DateTime.add(latest_at, duration_s, :second)
+        remaining_us = DateTime.diff(expires_at, now, :microsecond)
+        remaining_s = if remaining_us > 0, do: div(remaining_us + 999_999, 1_000_000), else: 0
+        %{streak: streak, remaining_s: remaining_s, denial_id: denial_id}
+    end
+  end
+
+  defp accumulate_billing_cancel(nil, id, attempt, at, meta_streak),
+    do: {"#{id}:#{attempt}", at, 1, meta_streak}
+
+  defp accumulate_billing_cancel(
+         {denial_id, latest_at, count, max_meta},
+         _id,
+         _attempt,
+         _at,
+         meta_streak
+       ),
+       do: {denial_id, latest_at, count + 1, max(max_meta, meta_streak)}
+
+  defp meta_billing_denied_at(%{"billing_denied_at_ms" => ms})
+       when is_integer(ms) and ms >= 0 do
+    case DateTime.from_unix(ms, :millisecond) do
+      {:ok, dt} -> dt
+      _ -> nil
+    end
+  end
+
+  defp meta_billing_denied_at(_meta), do: nil
+
+  defp meta_billing_streak(%{"billing_streak" => n}) when is_integer(n) and n > 0, do: n
+  defp meta_billing_streak(_meta), do: 0
+
+  defp billing_cooldown_duration_s(streak) when is_integer(streak) and streak >= 3,
+    do: @billing_cooldown_long_s
+
+  defp billing_cooldown_duration_s(2), do: @billing_cooldown_medium_s
+  defp billing_cooldown_duration_s(_streak), do: @billing_cooldown_short_s
+
+  @doc false
+  def billing_recovered?(workspace) when is_map(workspace),
+    do: tenant_funded_router?(workspace) or platform_billing_recovered?(workspace)
+
+  def billing_recovered?(_workspace), do: false
+
+  defp tenant_funded_router?(workspace) do
+    with agent_id when is_binary(agent_id) and agent_id != "" <- workspace["router_agent_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, model} <- RecommendationRuntime.model(agent_id),
+         {:ok, llm_opts} <- SalixAgent.ModelChoice.resolve_llm(model, tenant_id) do
+      SalixAgent.LLMMetering.tenant_funded_route?(llm_opts)
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  end
+
+  defp platform_billing_recovered?(workspace) do
+    with group_id when is_binary(group_id) and group_id != "" <- workspace["default_group_id"],
+         tenant_id when is_binary(tenant_id) and tenant_id != "" <- workspace["salix_tenant_id"],
+         {:ok, group} <- SalixAgent.GroupContext.get(group_id, tenant_id),
+         %{} = billing <- group["billing_owner"],
+         account_id when is_binary(account_id) and account_id != "" <-
+           billing["billing_account_id"] || billing[:billing_account_id] do
+      match?(
+        {:ok, %{allowed?: true}},
+        SalixAgent.LLMMetering.before_llm_call(%{
+          billing_account_id: account_id,
+          billing_context: billing,
+          entrypoint: "proactive_billing_recheck",
+          actor_type: "system",
+          model_purpose: :billing_probe,
+          provider: "runtime",
+          sku: "llm",
+          estimated_credits: 1,
+          salix_agent_id: workspace["router_agent_id"],
+          session_id: workspace["id"]
+        })
+      )
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
   end
 
   @doc false
@@ -191,14 +362,14 @@ defmodule CommaWeb.ProactiveCheck do
         effective_attempt = effective_attempt(attempt, lock_snoozes)
 
         try do
-          perform_claimed(profile_id, effective_attempt)
+          perform_claimed(job, profile_id, effective_attempt)
         after
           release_profile_execution(job.id, job.attempt, claim_token)
         end
     end
   end
 
-  defp perform_claimed(profile_id, attempt) do
+  defp perform_claimed(job, profile_id, attempt) do
     with %RecommendationProfile{} = profile <- Repo.get(RecommendationProfile, profile_id),
          {:ok, %{"status" => "active"} = user} <- Comma.Accounts.get_user(profile.user_id),
          {:ok, workspace} <-
@@ -218,31 +389,110 @@ defmodule CommaWeb.ProactiveCheck do
         group_id: ctx.group_id
       )
 
-      case consume(workspace, ctx, home, profile) do
-        {:ok, outcome} ->
-          if outcome != :off do
-            schedule_wakeup(profile.id)
-            maybe_enqueue_followup(profile.id, check_prep?: outcome == :routed)
-          end
+      cooling_down? = billing_cooldown_active?(profile.id)
+      recovered? = cooling_down? and billing_recovered?(workspace)
 
-          Logger.info(
-            "proactive_check outcome=#{outcome} locale=#{Comma.Accounts.locale(profile.user_id)}"
-          )
+      if cooling_down? and not recovered? do
+        mark_job_skipped(job, :billing_cooldown)
+      else
+        case consume(workspace, ctx, home, profile) do
+          {:ok, outcome} ->
+            if is_map(job.meta) and
+                 (job.meta["billing_cooldown_skipped"] == true or
+                    not is_nil(job.meta["billing_denied_at_ms"])) do
+              _ =
+                put_job_meta(job, %{
+                  "billing_cooldown_skipped" => false,
+                  "billing_denied_at_ms" => nil
+                })
+            end
 
-          :ok
+            if outcome != :off do
+              schedule_wakeup(
+                profile.id,
+                SystemsClock.system_time(:millisecond),
+                bypass_billing_cooldown: recovered?
+              )
 
-        {:error, :mail_operation_pending} = error ->
-          schedule_wakeup(profile.id)
-          Logger.warning("proactive_check failed reason=:mail_operation_pending")
-          job_error_disposition(:mail_operation_pending, attempt, error)
+              maybe_enqueue_followup(profile.id,
+                check_prep?: outcome == :routed,
+                bypass_billing_cooldown: recovered?
+              )
+            end
 
-        {:error, reason} = error ->
-          Logger.warning("proactive_check failed reason=#{inspect(reason, limit: 3)}")
-          job_error_disposition(reason, attempt, error)
+            Logger.info(
+              "proactive_check outcome=#{outcome} locale=#{Comma.Accounts.locale(profile.user_id)}"
+            )
+
+            :ok
+
+          {:error, :mail_operation_pending} = error ->
+            schedule_wakeup(
+              profile.id,
+              SystemsClock.system_time(:millisecond),
+              bypass_billing_cooldown: recovered?
+            )
+
+            Logger.warning("proactive_check failed reason=:mail_operation_pending")
+            job_error_disposition(:mail_operation_pending, attempt, error)
+
+          {:error, reason} = error ->
+            Logger.warning("proactive_check failed reason=#{inspect(reason, limit: 3)}")
+
+            case job_error_disposition(reason, attempt, error) do
+              {:cancel, cancel_reason} = disposition ->
+                if ProactiveSourceError.billing_denied?(cancel_reason) do
+                  record_billing_cancel_streak(job, profile.id)
+                end
+
+                disposition
+
+              disposition ->
+                disposition
+            end
+        end
       end
     else
       # A removed profile or an owner who left the workspace has nothing to tell.
-      _ -> :ok
+      # Confirm the skipped meta flag on permanent non-runs (and propagate unexpected
+      # errors for retry) so an unexecuted check never writes an unmarked `completed`
+      # row that resets a billing cooldown streak.
+      other when other in [nil, false] ->
+        mark_job_skipped(job, :precheck_ineligible)
+
+      {:ok, %{"status" => _status}} ->
+        mark_job_skipped(job, :precheck_ineligible)
+
+      {:error, reason}
+      when reason in [
+             :forbidden,
+             :not_found,
+             :unauthorized,
+             :workspace_unavailable,
+             :workspace_provisioning_failed
+           ] ->
+        mark_job_skipped(job, :precheck_ineligible)
+
+      {:error, _reason} = error ->
+        error
+
+      _ ->
+        mark_job_skipped(job, :precheck_ineligible)
+    end
+  end
+
+  defp mark_job_skipped(job, reason) do
+    case put_job_meta(job, %{"billing_cooldown_skipped" => true}) do
+      :ok ->
+        if reason == :billing_cooldown do
+          Logger.info("proactive_check skipped reason=billing_cooldown")
+        end
+
+        :ok
+
+      {:error, meta_reason} ->
+        Logger.warning("proactive_check skip_meta_failed reason=#{inspect(meta_reason)}")
+        {:error, meta_reason}
     end
   end
 
@@ -343,7 +593,8 @@ defmodule CommaWeb.ProactiveCheck do
                                 j.meta,
                                 ^%{
                                   "proactive_lock_until_ms" => lock_until_ms,
-                                  "proactive_lock_token" => claim_token
+                                  "proactive_lock_token" => claim_token,
+                                  "billing_denied_at_ms" => nil
                                 }
                               )
                           ]
@@ -397,6 +648,45 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp lock_snooze_count(_meta), do: 0
 
+  defp record_billing_cancel_streak(job, profile_id) do
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    prev_streak =
+      case billing_cooldown_state(profile_id, now) do
+        %{streak: streak} -> streak
+        :none -> 0
+      end
+
+    case put_job_meta(job, %{
+           "billing_streak" => min(prev_streak + 1, @billing_streak_cap),
+           "billing_denied_at_ms" => now_ms
+         }) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("proactive_check billing_streak_meta_failed reason=#{inspect(reason)}")
+        :ok
+    end
+  end
+
+  defp put_job_meta(%Oban.Job{id: job_id, state: "executing", attempt: attempt}, attrs)
+       when is_integer(job_id) and is_integer(attempt) and is_map(attrs) do
+    case from(j in Oban.Job,
+           where: j.id == ^job_id and j.state == "executing" and j.attempt == ^attempt,
+           update: [set: [meta: fragment("coalesce(?, '{}'::jsonb) || ?::jsonb", j.meta, ^attrs)]]
+         )
+         |> Repo.update_all([]) do
+      {1, _} -> :ok
+      _ -> {:error, :meta_update_failed}
+    end
+  rescue
+    _ -> {:error, :meta_update_failed}
+  end
+
+  defp put_job_meta(_job, _attrs), do: :ok
+
   @doc false
   def effective_attempt(attempt, lock_snoozes) do
     base = if is_integer(attempt) and attempt > 0, do: attempt, else: 1
@@ -405,42 +695,53 @@ defmodule CommaWeb.ProactiveCheck do
   end
 
   @doc false
-  def schedule_wakeup(profile_id, now_ms \\ SystemsClock.system_time(:millisecond))
-      when is_binary(profile_id) and is_integer(now_ms) do
-    case MemberSourceItems.next_wakeup_at(profile_id, now_ms) do
-      wakeup_ms when is_integer(wakeup_ms) ->
-        scheduled_ms = max(wakeup_ms + @wakeup_safety_margin_ms, now_ms + @wakeup_min_delay_ms)
-        scheduled_at = DateTime.from_unix!(scheduled_ms, :millisecond)
-        args = %{"profile_id" => profile_id, "wakeup" => true}
+  def schedule_wakeup(
+        profile_id,
+        now_ms \\ SystemsClock.system_time(:millisecond),
+        opts \\ []
+      )
+      when is_binary(profile_id) and is_integer(now_ms) and is_list(opts) do
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+    now = DateTime.from_unix!(now_ms, :millisecond)
 
-        args
-        |> new(
-          scheduled_at: scheduled_at,
-          unique: [
-            period: :infinity,
-            fields: [:worker, :args],
-            states: [:available, :scheduled]
-          ]
-        )
-        |> then(&Oban.insert(Comma.Oban, &1))
+    if not bypass_billing? and billing_cooldown_active?(profile_id, now) do
+      :ok
+    else
+      case MemberSourceItems.next_wakeup_at(profile_id, now_ms) do
+        wakeup_ms when is_integer(wakeup_ms) ->
+          scheduled_ms = max(wakeup_ms + @wakeup_safety_margin_ms, now_ms + @wakeup_min_delay_ms)
+          scheduled_at = DateTime.from_unix!(scheduled_ms, :millisecond)
+          args = %{"profile_id" => profile_id, "wakeup" => true}
 
-        # Only pull an existing scheduled wakeup earlier; never push an earlier
-        # (e.g. contention-snoozed or already-due meeting-prep) wakeup later.
-        from(j in Oban.Job,
-          where:
-            j.queue == "comma_external" and
-              j.worker == "CommaWeb.ProactiveCheck" and
-              j.state == "scheduled" and
-              j.args == ^args and
-              j.scheduled_at > ^scheduled_at,
-          update: [set: [scheduled_at: ^scheduled_at]]
-        )
-        |> Repo.update_all([])
+          args
+          |> new(
+            scheduled_at: scheduled_at,
+            unique: [
+              period: :infinity,
+              fields: [:worker, :args],
+              states: [:available, :scheduled]
+            ]
+          )
+          |> then(&Oban.insert(Comma.Oban, &1))
 
-        :ok
+          # Only pull an existing scheduled wakeup earlier; never push an earlier
+          # (e.g. contention-snoozed or already-due meeting-prep) wakeup later.
+          from(j in Oban.Job,
+            where:
+              j.queue == "comma_external" and
+                j.worker == "CommaWeb.ProactiveCheck" and
+                j.state == "scheduled" and
+                j.args == ^args and
+                j.scheduled_at > ^scheduled_at,
+            update: [set: [scheduled_at: ^scheduled_at]]
+          )
+          |> Repo.update_all([])
 
-      nil ->
-        :ok
+          :ok
+
+        nil ->
+          :ok
+      end
     end
   rescue
     _ -> :ok
@@ -449,8 +750,9 @@ defmodule CommaWeb.ProactiveCheck do
   @doc false
   def maybe_enqueue_followup(profile_id, opts \\ []) when is_binary(profile_id) do
     check_prep? = Keyword.get(opts, :check_prep?, false)
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
 
-    if not billing_cooldown_active?(profile_id) and
+    if (bypass_billing? or not billing_cooldown_active?(profile_id)) and
          not provider_cooldown_active?(profile_id) and
          (MemberSourceItems.ready_followup_pending?(profile_id) or
             (check_prep? and CommaWeb.ProactiveMeetingPrep.due?(profile_id))) do

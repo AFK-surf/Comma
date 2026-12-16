@@ -895,4 +895,454 @@ final class AccessibilityTreeWalkTests: XCTestCase {
         let lastMove = moves.last.map { axScreenPoint(from: Point<AppKitScreenSpace>($0)).cgPoint }
         XCTAssertEqual(DaemonCursor.shared.visibleAXScreenPoint, lastMove)
     }
+
+    func testChromiumActivationReadinessReturnsImmediatelyAndBoundsWait() {
+        var now: CFTimeInterval = 100.0
+        var pumps = 0
+        // 1) Immediately ready -> 0ms, 0 pumps.
+        let immediate = ChromiumAccessibilityActivation.waitForActivationReady(
+            isReady: { true },
+            pumpSlice: { dt in pumps += 1; now += dt },
+            now: { now }
+        )
+        XCTAssertTrue(immediate)
+        XCTAssertEqual(pumps, 0)
+        XCTAssertEqual(now, 100.0, accuracy: 0.0001)
+
+        // 2) Delayed ready (after 2 slices = 50ms) -> returns early well below 0.5s.
+        var checks = 0
+        let delayed = ChromiumAccessibilityActivation.waitForActivationReady(
+            isReady: { checks += 1; return checks >= 3 },
+            pumpSlice: { dt in pumps += 1; now += dt },
+            now: { now }
+        )
+        XCTAssertTrue(delayed)
+        XCTAssertEqual(pumps, 2)
+        XCTAssertEqual(now - 100.0, 0.05, accuracy: 0.001)
+
+        // 3) Never ready -> stops at <= 0.5s cap.
+        let startTimeout = now
+        let timedOut = ChromiumAccessibilityActivation.waitForActivationReady(
+            isReady: { false },
+            pumpSlice: { dt in now += dt },
+            now: { now }
+        )
+        XCTAssertFalse(timedOut)
+        XCTAssertLessThanOrEqual(now - startTimeout, 0.501)
+
+        // 4) Bounded BFS only accepts non-empty AXWebArea (rejects 4-level empty AXWebArea & pure AXToolbar->AXButton).
+        final class FakeAX {
+            let role: String
+            let children: [FakeAX]
+            init(_ role: String, _ children: [FakeAX] = []) { self.role = role; self.children = children }
+        }
+        let emptyDeepWebArea = FakeAX("AXWindow", [FakeAX("AXGroup", [FakeAX("AXGroup", [FakeAX("AXWebArea", [])])])])
+        let toolbarOnly = FakeAX("AXWindow", [FakeAX("AXToolbar", [FakeAX("AXButton", [])])])
+        let populatedDeepWebArea = FakeAX("AXWindow", [FakeAX("AXGroup", [FakeAX("AXGroup", [FakeAX("AXWebArea", [FakeAX("AXGroup", [])])])])])
+        XCTAssertFalse(ChromiumAccessibilityActivation.isWebTreeReady(root: emptyDeepWebArea, role: \.role, children: \.children))
+        XCTAssertFalse(ChromiumAccessibilityActivation.isWebTreeReady(root: toolbarOnly, role: \.role, children: \.children))
+        XCTAssertTrue(ChromiumAccessibilityActivation.isWebTreeReady(root: populatedDeepWebArea, role: \.role, children: \.children))
+
+        // 5) Single-source waitForResolvedWebTreeReady obeys main > focused > first and returns the exact resolved window.
+        struct FakeWindow: Equatable {
+            let id: String
+            let title: String
+            let isMain: Bool
+            let isFocused: Bool
+            let readyAt: CFTimeInterval
+            func root(at t: CFTimeInterval) -> FakeAX {
+                FakeAX("AXWindow", [FakeAX("AXWebArea", t >= readyAt ? [FakeAX("AXButton")] : [])])
+            }
+        }
+        func resolve(_ windows: [FakeWindow], titleSubstring: String?) -> FakeWindow? {
+            let filtered = titleSubstring.map { needle in
+                windows.filter { $0.title.localizedCaseInsensitiveContains(needle) }
+            } ?? windows
+            return filtered.first(where: \.isMain) ?? filtered.first(where: \.isFocused) ?? filtered.first
+        }
+
+        // 5a) Shared title substring: [Report A (ready at 0), Report B (main+focused, ready at 50ms)] -> waits 50ms and returns Report B.
+        var tA: CFTimeInterval = 0
+        let sharedWindows = [
+            FakeWindow(id: "A", title: "Report A", isMain: false, isFocused: false, readyAt: 0),
+            FakeWindow(id: "B", title: "Report B", isMain: true, isFocused: true, readyAt: 0.05),
+        ]
+        let resA = ChromiumAccessibilityActivation.waitForResolvedWebTreeReady(
+            resolveWindow: { resolve(sharedWindows, titleSubstring: "Report") },
+            rootNode: { $0.root(at: tA) }, role: \.role, children: \.children,
+            pumpSlice: { tA += $0 }, now: { tA }
+        )
+        XCTAssertEqual(resA?.id, "B")
+        XCTAssertEqual(tA, 0.05, accuracy: 0.001)
+
+        // 5b) Untitled: focused window A (ready at 0) vs main window B (ready at 50ms) -> main wins, waits 50ms and returns B.
+        var tB: CFTimeInterval = 0
+        let untitledWindows = [
+            FakeWindow(id: "A", title: "Doc A", isMain: false, isFocused: true, readyAt: 0),
+            FakeWindow(id: "B", title: "Doc B", isMain: true, isFocused: false, readyAt: 0.05),
+        ]
+        let resB = ChromiumAccessibilityActivation.waitForResolvedWebTreeReady(
+            resolveWindow: { resolve(untitledWindows, titleSubstring: nil) },
+            rootNode: { $0.root(at: tB) }, role: \.role, children: \.children,
+            pumpSlice: { tB += $0 }, now: { tB }
+        )
+        XCTAssertEqual(resB?.id, "B")
+        XCTAssertEqual(tB, 0.05, accuracy: 0.001)
+
+        // 5c) Unique match already ready -> returns target at 0ms.
+        var tC: CFTimeInterval = 0
+        let readyWindows = [FakeWindow(id: "B", title: "Report B", isMain: true, isFocused: true, readyAt: 0)]
+        let resC = ChromiumAccessibilityActivation.waitForResolvedWebTreeReady(
+            resolveWindow: { resolve(readyWindows, titleSubstring: "Report B") },
+            rootNode: { $0.root(at: tC) }, role: \.role, children: \.children,
+            pumpSlice: { tC += $0 }, now: { tC }
+        )
+        XCTAssertEqual(resC?.id, "B")
+        XCTAssertEqual(tC, 0, accuracy: 0.0001)
+
+        // 5d) Unresolvable window (resolveWindow returns nil) -> never early-returns, waits up to 0.5s cap and returns nil.
+        var tD: CFTimeInterval = 0
+        let resD: FakeWindow? = ChromiumAccessibilityActivation.waitForResolvedWebTreeReady(
+            resolveWindow: { nil },
+            rootNode: { $0.root(at: tD) }, role: \.role, children: \.children,
+            pumpSlice: { tD += $0 }, now: { tD }
+        )
+        XCTAssertNil(resD)
+        XCTAssertEqual(tD, 0.5, accuracy: 0.001)
+    }
+
+    func testPrimeClickChecksInterruptionBeforeMouseMoved() {
+        struct TookOver: Error {}
+        var postedEvents = 0
+        let dispatcher = BackgroundMouseDispatcher(
+            targetPID: 0,
+            windowNumber: 0,
+            windowLayer: 0,
+            windowFrame: CGRect(x: 0, y: 0, width: 400, height: 300),
+            modifierFlags: [],
+            interruption: { TookOver() },
+            eventSink: { _ in postedEvents += 1 },
+            pause: { _ in }
+        )
+        XCTAssertThrowsError(try dispatcher.primeClick(at: CGPoint(x: 50, y: 50)))
+        XCTAssertEqual(postedEvents, 0)
+    }
+
+    func testStateFormatterBudgetCapsLargeTreePreservesIndicesAndSupportsForceFull() throws {
+        let app = NSRunningApplication.current
+        let rootEl = AXUIElementCreateApplication(app.processIdentifier)
+        let winFrame = CGRect(x: 0, y: 0, width: 1200, height: 800)
+
+        var nodes: [RuntimeAXNode] = [
+            RuntimeAXNode(
+                index: 0, depth: 0, element: rootEl, role: kAXWindowRole as String, subrole: "",
+                title: "Spotify", value: nil, help: "", identifier: "", url: nil,
+                enabled: true, selected: nil, expanded: nil, focused: nil,
+                frame: winFrame, actions: [], isValueSettable: false, valueTypeDescription: nil
+            ),
+        ]
+        // Add 1,200 nodes: mix of empty AXGroup noise, offscreen items, in-viewport buttons, and a deep focused search field.
+        for i in 1 ... 1200 {
+            let isFocused = (i == 950)
+            let isAncestor = (i == 949)
+            let isNoise = (!isFocused && !isAncestor && i % 3 == 0)
+            let isOffscreen = (!isFocused && !isAncestor && !isNoise && i % 2 == 0)
+            let role = isFocused ? "AXSearchField" : (isNoise || isAncestor ? "AXGroup" : "AXButton")
+            let title = isNoise ? "" : (isAncestor ? "Search Container" : (isFocused ? "Search Spotify" : "Track Item Button \(i) with a descriptive label"))
+            let frame = isOffscreen ? CGRect(x: 0, y: 2000 + CGFloat(i), width: 200, height: 30) : CGRect(x: 20, y: CGFloat((i % 20) * 30), width: 200, height: 24)
+            let depth = isFocused ? 2 : 1
+            nodes.append(RuntimeAXNode(
+                index: i, depth: depth, element: rootEl, role: role, subrole: "",
+                title: title, value: isFocused ? "jazz" : nil, help: "", identifier: isNoise ? "" : "id-\(i)",
+                url: nil, enabled: true, selected: nil, expanded: nil, focused: isFocused ? true : nil,
+                frame: frame, actions: isNoise ? [] : ["AXPress"], isValueSettable: isFocused, valueTypeDescription: nil
+            ))
+        }
+
+        let snapshot = RuntimeAppSnapshot(
+            app: app, appElement: rootEl, windowElement: rootEl,
+            windowID: 42, windowLayer: 0, windowTitle: "Spotify", windowFrame: winFrame,
+            nodes: nodes, focusedElementIndex: 950, selectedText: "jazz",
+            screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-large"
+        )
+
+        let compact = ComputerUseStateFormatter.format(snapshot: snapshot)
+        let jsonData = try JSONSerialization.data(withJSONObject: ["content": compact])
+        XCTAssertLessThan(jsonData.count, 15_000)
+        XCTAssertTrue(compact.contains("full=true"))
+        XCTAssertTrue(compact.contains("950 search field"))
+        XCTAssertTrue(compact.contains("949 group Search Container"))
+        XCTAssertTrue(compact.contains("The focused UI element is 950 search field."))
+        XCTAssertTrue(compact.contains("Selected text:"))
+
+        // 130k selectedText and 50k focused value are bounded so JSON envelope stays < 15k chars.
+        var hugeNodes = nodes
+        let fn = hugeNodes[950]
+        hugeNodes[950] = RuntimeAXNode(
+            index: fn.index, depth: fn.depth, element: fn.element, role: fn.role, subrole: fn.subrole,
+            title: fn.title, value: String(repeating: "v", count: 50_000), help: fn.help,
+            identifier: fn.identifier, url: fn.url, enabled: fn.enabled, selected: fn.selected,
+            expanded: fn.expanded, focused: fn.focused, frame: fn.frame, actions: fn.actions,
+            isValueSettable: fn.isValueSettable, valueTypeDescription: fn.valueTypeDescription
+        )
+        let hugeSnapshot = RuntimeAppSnapshot(
+            app: app, appElement: rootEl, windowElement: rootEl,
+            windowID: 42, windowLayer: 0, windowTitle: "Spotify", windowFrame: winFrame,
+            nodes: hugeNodes, focusedElementIndex: 950, selectedText: String(repeating: "s", count: 130_000),
+            screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-huge"
+        )
+        let hugeCompact = ComputerUseStateFormatter.format(snapshot: hugeSnapshot)
+        let hugeJson = try JSONSerialization.data(withJSONObject: ["content": hugeCompact])
+        XCTAssertLessThan(hugeJson.count, 15_000)
+        XCTAssertTrue(hugeCompact.contains("950 search field"))
+        XCTAssertTrue(hugeCompact.contains("… [truncated]"))
+
+        // Every emitted element line's index must resolve in snapshot.node(index:).
+        let lineRegex = try NSRegularExpression(pattern: #"^[ \t]*(\d+) (.+)$"#)
+        var verifiedIndices = 0
+        for rawLine in compact.split(separator: "\n") {
+            let line = String(rawLine)
+            guard let match = lineRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+                  let idxRange = Range(match.range(at: 1), in: line),
+                  let idx = Int(line[idxRange])
+            else { continue }
+            let resolved = try snapshot.node(index: idx)
+            XCTAssertEqual(resolved.index, idx)
+            verifiedIndices += 1
+        }
+        XCTAssertGreaterThan(verifiedIndices, 20)
+
+        // forceFull (maxChars: nil) emits the full >1,200-node tree without omission.
+        let full = ComputerUseStateFormatter.format(snapshot: snapshot, maxChars: nil)
+        XCTAssertGreaterThan(full.count, 40_000)
+        XCTAssertFalse(full.contains("pass full=true"))
+
+        // formatDiff also respects the 14k budget when a large number of nodes change.
+        var modifiedNodes = nodes
+        for i in 1 ... 400 {
+            let n = modifiedNodes[i]
+            modifiedNodes[i] = RuntimeAXNode(
+                index: n.index, depth: n.depth, element: n.element, role: n.role, subrole: n.subrole,
+                title: "Updated \(n.title) \(String(repeating: "x", count: 40))", value: n.value, help: n.help,
+                identifier: n.identifier, url: n.url, enabled: n.enabled, selected: n.selected,
+                expanded: n.expanded, focused: n.focused, frame: n.frame, actions: n.actions,
+                isValueSettable: n.isValueSettable, valueTypeDescription: n.valueTypeDescription
+            )
+        }
+        let updated = RuntimeAppSnapshot(
+            app: app, appElement: rootEl, windowElement: rootEl,
+            windowID: 42, windowLayer: 0, windowTitle: "Spotify", windowFrame: winFrame,
+            nodes: modifiedNodes, focusedElementIndex: 950, selectedText: nil,
+            screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-large-2"
+        )
+        let diff = try XCTUnwrap(ComputerUseStateFormatter.formatDiff(previous: snapshot, previousID: "s1", current: updated))
+        let diffJson = try JSONSerialization.data(withJSONObject: ["content": diff])
+        XCTAssertLessThan(diffJson.count, 15_000)
+        XCTAssertTrue(diff.contains("full=true"))
+
+        // When diff lines exist but budget is too tight to keep any, must NOT claim "(no accessibility tree changes)".
+        let tightDiff = try XCTUnwrap(ComputerUseStateFormatter.formatDiff(previous: snapshot, previousID: "s1", current: updated, maxChars: 200))
+        XCTAssertFalse(tightDiff.contains("(no accessibility tree changes)"))
+        XCTAssertTrue(tightDiff.contains("diff lines omitted"))
+
+        // Double-layer JSON encoding ({content: JSON.stringify({result: formatted + help})}) stays < 15,500 chars:
+        // Case A: 736 nodes (Window + 2 AXGroup + 733 "Save" buttons) + 4,800-char default macOS Help.
+        // Case B: 736 nodes (Window + 14 nested AXGroup + 721 "Save" buttons) + 1,450-char physical Help.
+        func doubleJsonLength(_ payload: String) throws -> Int {
+            let inner = try JSONSerialization.data(withJSONObject: ["result": payload])
+            let innerStr = try XCTUnwrap(String(data: inner, encoding: .utf8))
+            let outer = try JSONSerialization.data(withJSONObject: ["content": innerStr])
+            return outer.count
+        }
+        func buildNestedSaveSnapshot(groupDepth: Int) -> RuntimeAppSnapshot {
+            var list: [RuntimeAXNode] = [
+                RuntimeAXNode(
+                    index: 0, depth: 0, element: rootEl, role: kAXWindowRole as String, subrole: "",
+                    title: "App", value: nil, help: "", identifier: "", url: nil,
+                    enabled: true, selected: nil, expanded: nil, focused: nil,
+                    frame: winFrame, actions: [], isValueSettable: false, valueTypeDescription: nil
+                ),
+            ]
+            for d in 1 ... groupDepth {
+                list.append(RuntimeAXNode(
+                    index: d, depth: d, element: rootEl, role: "AXGroup", subrole: "",
+                    title: "", value: nil, help: "", identifier: "", url: nil,
+                    enabled: true, selected: nil, expanded: nil, focused: nil,
+                    frame: winFrame, actions: [], isValueSettable: false, valueTypeDescription: nil
+                ))
+            }
+            for i in (groupDepth + 1) ..< 736 {
+                list.append(RuntimeAXNode(
+                    index: i, depth: groupDepth + 1, element: rootEl, role: "AXButton", subrole: "",
+                    title: "Save", value: nil, help: "", identifier: "", url: nil,
+                    enabled: true, selected: nil, expanded: nil, focused: nil,
+                    frame: CGRect(x: 10, y: 10, width: 80, height: 24), actions: ["AXPress"],
+                    isValueSettable: false, valueTypeDescription: nil
+                ))
+            }
+            return RuntimeAppSnapshot(
+                app: app, appElement: rootEl, windowElement: rootEl,
+                windowID: 42, windowLayer: 0, windowTitle: "App", windowFrame: winFrame,
+                nodes: list, focusedElementIndex: nil, selectedText: nil,
+                screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-nested-\(groupDepth)"
+            )
+        }
+        let caseADump = ComputerUseStateFormatter.format(snapshot: buildNestedSaveSnapshot(groupDepth: 2))
+        XCTAssertLessThan(try doubleJsonLength(caseADump + "\n" + String(repeating: "h", count: 4_800)), 15_500)
+        let caseBDump = ComputerUseStateFormatter.format(snapshot: buildNestedSaveSnapshot(groupDepth: 14))
+        XCTAssertLessThan(try doubleJsonLength(caseBDump + "\n" + String(repeating: "h", count: 1_450)), 15_500)
+
+        // Long-text edit beyond 240-char truncation still emits a ~ diff line instead of "(no accessibility tree changes)".
+        let prefix240 = String(repeating: "a", count: 240)
+        func makeTextSnapshot(value: String) -> RuntimeAppSnapshot {
+            var items: [RuntimeAXNode] = [
+                RuntimeAXNode(
+                    index: 0, depth: 0, element: rootEl, role: kAXWindowRole as String, subrole: "",
+                    title: "Editor", value: nil, help: "", identifier: "", url: nil,
+                    enabled: true, selected: nil, expanded: nil, focused: nil,
+                    frame: winFrame, actions: [], isValueSettable: false, valueTypeDescription: nil
+                ),
+            ]
+            for i in 1 ... 18 {
+                items.append(RuntimeAXNode(
+                    index: i, depth: 1, element: rootEl, role: "AXButton", subrole: "",
+                    title: "Btn \(i)", value: nil, help: "", identifier: "", url: nil,
+                    enabled: true, selected: nil, expanded: nil, focused: nil,
+                    frame: CGRect(x: 10, y: 10, width: 60, height: 20), actions: ["AXPress"],
+                    isValueSettable: false, valueTypeDescription: nil
+                ))
+            }
+            items.append(RuntimeAXNode(
+                index: 19, depth: 1, element: rootEl, role: "AXTextArea", subrole: "",
+                title: "Body", value: value, help: "", identifier: "body", url: nil,
+                enabled: true, selected: nil, expanded: nil, focused: true,
+                frame: winFrame, actions: [], isValueSettable: true, valueTypeDescription: nil
+            ))
+            return RuntimeAppSnapshot(
+                app: app, appElement: rootEl, windowElement: rootEl,
+                windowID: 42, windowLayer: 0, windowTitle: "Editor", windowFrame: winFrame,
+                nodes: items, focusedElementIndex: 19, selectedText: nil,
+                screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-txt-\(value.count)"
+            )
+        }
+        let editDiff = try XCTUnwrap(ComputerUseStateFormatter.formatDiff(
+            previous: makeTextSnapshot(value: prefix240 + "x"),
+            previousID: "s-prev",
+            current: makeTextSnapshot(value: prefix240 + "xy")
+        ))
+        XCTAssertTrue(editDiff.contains("19 unchanged"))
+        XCTAssertTrue(editDiff.contains("~  19 text area"))
+        XCTAssertTrue(editDiff.contains("[edited beyond truncation]"))
+        XCTAssertFalse(editDiff.contains("(no accessibility tree changes)"))
+    }
+
+    func testCompactFormattingStripsChromiumNoiseCapsIndentAndExpandsNoHelpBudget() throws {
+        let app = NSRunningApplication.current
+        let rootEl = AXUIElementCreateApplication(app.processIdentifier)
+        let winFrame = CGRect(x: 0, y: 0, width: 1280, height: 840)
+
+        var nodes: [RuntimeAXNode] = [
+            RuntimeAXNode(
+                index: 0, depth: 0, element: rootEl, role: kAXWindowRole as String, subrole: "",
+                title: "Slack - #general", value: nil, help: "", identifier: "", url: nil,
+                enabled: true, selected: nil, expanded: nil, focused: nil,
+                frame: winFrame, actions: [], isValueSettable: false, valueTypeDescription: nil
+            ),
+        ]
+        // Simulate a 630-node Slack/Chromium DOM at depths 9..14 with Show Menu + Scroll To Visible on every node.
+        for i in 1 ..< 630 {
+            let depth = 9 + (i % 6)
+            let actions = (i == 5)
+                ? ["AXPress", "AXShowMenu", "AXScrollToVisible", "AXConfirm"]
+                : ["AXPress", "AXShowMenu", "AXScrollToVisible"]
+            nodes.append(RuntimeAXNode(
+                index: i, depth: depth, element: rootEl, role: "AXButton", subrole: "",
+                title: "Msg \(i)", value: nil, help: "", identifier: "", url: nil,
+                enabled: true, selected: nil, expanded: nil, focused: nil,
+                frame: CGRect(x: 40, y: CGFloat((i % 25) * 30), width: 320, height: 26),
+                actions: actions, isValueSettable: false, valueTypeDescription: nil
+            ))
+        }
+        let snapshot = RuntimeAppSnapshot(
+            app: app, appElement: rootEl, windowElement: rootEl,
+            windowID: 99, windowLayer: 0, windowTitle: "Slack - #general", windowFrame: winFrame,
+            nodes: nodes, focusedElementIndex: nil, selectedText: nil,
+            screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-slack"
+        )
+        let metadata = ComputerUseSnapshotMetadata(
+            id: "snap-slack-1",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            appName: "Slack",
+            bundleID: "com.tinyspeck.slackmacgap",
+            pid: app.processIdentifier,
+            windowTitle: "Slack - #general",
+            windowID: 99,
+            windowFrame: CGRectCodable(winFrame),
+            screenshotPath: "/tmp/capture-slack-123456.jpg",
+            screenshotSize: CGSizeCodable(CGSize(width: 1280, height: 840)),
+            fingerprint: "fp-slack",
+            nodeSignatures: []
+        )
+
+        func doubleJsonLength(_ payload: String) throws -> Int {
+            let inner = try JSONSerialization.data(withJSONObject: ["result": payload])
+            let innerStr = try XCTUnwrap(String(data: inner, encoding: .utf8))
+            let outer = try JSONSerialization.data(withJSONObject: ["content": innerStr])
+            return outer.count
+        }
+
+        let withHelpOut = ComputerUseCore.formattedState(snapshot: snapshot, metadata: metadata, includeHelp: true).text
+        let noHelpOut = ComputerUseCore.formattedState(snapshot: snapshot, metadata: metadata, includeHelp: false).text
+        let fullOut = ComputerUseCore.formattedState(snapshot: snapshot, metadata: metadata, forceFull: true).text
+
+        // Non-full mode uses <= 8 spaces (no tabs), strips Show Menu / Scroll To Visible, keeps Confirm.
+        XCTAssertFalse(noHelpOut.contains("\t"))
+        XCTAssertFalse(noHelpOut.contains("Show Menu"))
+        XCTAssertFalse(noHelpOut.contains("Scroll To Visible"))
+        XCTAssertTrue(noHelpOut.contains("        5 button Msg 5, Secondary Actions: Confirm"))
+        XCTAssertFalse(noHelpOut.contains("         ")) // never > 8 leading spaces
+
+        // Full mode preserves tabs and raw secondary actions.
+        XCTAssertTrue(fullOut.contains("\t\t\t\t\t\t\t\t\t"))
+        XCTAssertTrue(fullOut.contains("Show Menu, Scroll To Visible"))
+
+        // No-help dynamic budget packs significantly more nodes (>= 350) while double-JSON stays < 15,800 < 16,000.
+        let lineRegex = try NSRegularExpression(pattern: #"^ {0,8}(\d+) button "#)
+        func countButtons(_ text: String) -> Int {
+            text.split(separator: "\n").reduce(0) { n, raw in
+                let line = String(raw)
+                return n + (lineRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil ? 1 : 0)
+            }
+        }
+        let withHelpCount = countButtons(withHelpOut)
+        let noHelpCount = countButtons(noHelpOut)
+        XCTAssertGreaterThan(noHelpCount, withHelpCount)
+        XCTAssertGreaterThanOrEqual(noHelpCount, 350)
+        XCTAssertLessThan(try doubleJsonLength(noHelpOut), 15_800)
+        XCTAssertLessThan(try doubleJsonLength(withHelpOut + "\n" + String(repeating: "h", count: 4_800)), 16_000)
+
+        // Compact diff ignores changes solely in stripped Chromium noise actions (Show Menu / Scroll To Visible).
+        var noiseOnlyNodes = nodes
+        for i in 1 ..< 25 {
+            let n = noiseOnlyNodes[i]
+            noiseOnlyNodes[i] = RuntimeAXNode(
+                index: n.index, depth: n.depth, element: n.element, role: n.role, subrole: n.subrole,
+                title: n.title, value: n.value, help: n.help, identifier: n.identifier, url: n.url,
+                enabled: n.enabled, selected: n.selected, expanded: n.expanded, focused: n.focused,
+                frame: n.frame, actions: i == 5 ? ["AXPress", "AXConfirm"] : ["AXPress"],
+                isValueSettable: n.isValueSettable, valueTypeDescription: n.valueTypeDescription
+            )
+        }
+        let noiseUpdated = RuntimeAppSnapshot(
+            app: app, appElement: rootEl, windowElement: rootEl,
+            windowID: 99, windowLayer: 0, windowTitle: "Slack - #general", windowFrame: winFrame,
+            nodes: noiseOnlyNodes, focusedElementIndex: nil, selectedText: nil,
+            screenshotURL: nil, screenshotSize: nil, fingerprint: "fp-slack-noise"
+        )
+        let noiseDiff = try XCTUnwrap(ComputerUseStateFormatter.formatDiff(
+            previous: snapshot, previousID: "snap-slack-1", current: noiseUpdated
+        ))
+        XCTAssertTrue(noiseDiff.contains("(no accessibility tree changes)"))
+        XCTAssertFalse(noiseDiff.contains("[edited beyond truncation]"))
+    }
 }

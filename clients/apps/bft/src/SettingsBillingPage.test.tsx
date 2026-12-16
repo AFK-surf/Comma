@@ -38,6 +38,7 @@ function billingDemoOverview(): BillingOverview {
     remaining_credits: 642_500_000,
     expiring_credits: 142_500_000,
     prepaid_credits: 500_000_000,
+    topup_available: true,
     payment_method: { has_payment_method: true, brand: "visa", last4: "4242" },
     auto_topup: {
       enabled: false,
@@ -133,6 +134,7 @@ function billingDemoControls(): BillingControls {
 
 const overviewByOrg = new Map<string, BillingOverview>();
 const controlsByOrg = new Map<string, BillingControls>();
+const generalByOrg = new Map<string, unknown>();
 const mockJson = (data: unknown, status = 200) => Response.json(data, { status });
 const ok = (data: unknown) => mockJson({ ok: true, data });
 
@@ -404,6 +406,8 @@ async function mountBilling(
         data: { channels: [{ id: "oc_finance", name: "Finance" }], complete: true },
       });
     }
+    if (url.pathname.endsWith("/settings/general") && generalByOrg.has(org))
+      return ok(generalByOrg.get(org));
     if (!endpoint)
       return Response.json({ ok: true, data: { connects: [], members: [] } });
     return billingMockReply(org, endpoint, method, url.searchParams, body);
@@ -864,5 +868,242 @@ describe("CFT Billing & audit", () => {
     expect(
       fetch.mock.calls.every(([input]) => !String(input).includes("/billing/"))
     ).toBe(true);
+  });
+
+  it("hides Add credits while billing overview is loading", async () => {
+    const never = new Promise<Response>(() => {});
+    const fetch = vi.fn<typeof globalThis.fetch>((input) => {
+      const url = String(input);
+      if (url.includes("/billing/overview")) return never;
+      if (url.includes("/billing/controls"))
+        return Promise.resolve(ok(billingDemoControls()));
+      if (url.includes("/billing/audit"))
+        return Promise.resolve(ok(billingDemoAudit(new URLSearchParams())));
+      return Promise.resolve(ok({ connects: [], members: [] }));
+    });
+    const api = createBftApi({ fetch });
+    render(
+      <ApiContext value={api}>
+        <SettingsBillingPage org="loading-org" swarms={billingDemoSwarms} />
+      </ApiContext>
+    );
+    await flush();
+    expect(screen.queryByRole("button", { name: "Add credits" })).toBeNull();
+  });
+
+  it("shows temporary top-up unavailable notice instead of Team Workspace for managed CFT orgs", async () => {
+    overviewByOrg.set("managed-no-topup", {
+      ...billingDemoOverview(),
+      topup_available: false,
+    });
+    generalByOrg.set("managed-no-topup", {
+      billing: null,
+      billing_policy: {
+        mode: "managed",
+        billing_tier: "managed_cft",
+        can_topup: false,
+      },
+      organization: {
+        name: "Acme Corp",
+        slug: "managed-no-topup",
+        icon: null,
+        default_locale: "en",
+      },
+      locale_options: [],
+      cli: {
+        api_base_url: "https://salix.example.com",
+        install_command: "curl -fsSL https://comma.surf/install.sh | sh",
+        login_command: "bft login",
+        sessions: [],
+      },
+    });
+    await mountBilling("managed-no-topup");
+    expect(screen.getByRole("heading", { name: "Credit top-ups" })).toBeVisible();
+    expect(
+      screen.getByText(
+        "Credit top-ups are currently unavailable for this organization. Any remaining prepaid balance stays usable."
+      )
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("heading", { name: "Team Workspace subscription" })
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Add credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Auto top-up" })).toBeNull();
+  });
+
+  it("distinguishes unlaunched, unavailable, unsubscribed, and pending_target self-serve states", async () => {
+    const subscribedDescription =
+      "This organization uses the self-serve $80 / seat / month subscription. New manual and automatic credit top-ups are disabled; any remaining prepaid balance stays usable.";
+    const scenarios = [
+      {
+        org: "ss-unlaunched",
+        policy: {
+          mode: "unmanaged",
+          billing_tier: "self_serve",
+          billing_unavailable: false,
+          can_manage_seats: false,
+        },
+        text: "Self-serve Team Workspace billing is not enabled for this workspace yet.",
+        expectSubscribedDescription: false,
+      },
+      {
+        org: "ss-unavailable",
+        policy: {
+          mode: "unmanaged",
+          billing_tier: "self_serve",
+          billing_unavailable: true,
+          can_manage_seats: true,
+        },
+        text: "Seat and subscription status is temporarily unavailable.",
+        expectSubscribedDescription: false,
+      },
+      {
+        org: "ss-unsubscribed",
+        policy: {
+          mode: "unmanaged",
+          billing_tier: "self_serve",
+          purchased_seats: 0,
+          occupied_seats: 2,
+          remaining_seats: 0,
+          subscription_status: null,
+          billing_unavailable: false,
+          can_manage_seats: true,
+        },
+        text: "No active Team Workspace subscription yet.",
+        expectSubscribedDescription: false,
+      },
+      {
+        org: "ss-active-zero-seats",
+        policy: {
+          mode: "unmanaged",
+          billing_tier: "self_serve",
+          purchased_seats: 0,
+          occupied_seats: 2,
+          remaining_seats: 0,
+          pending_target: 4,
+          subscription_status: "active",
+          billing_unavailable: false,
+          can_manage_seats: true,
+        },
+        text: "Seat update in progress: targeting 4 seats.",
+        expectSubscribedDescription: false,
+        extraAssertions: () => {
+          expect(
+            screen.queryByText("No active Team Workspace subscription yet.")
+          ).toBeNull();
+          expect(
+            screen.getByText(/2 occupied \/ 0 purchased seats \(0 remaining\)/)
+          ).toBeVisible();
+          expect(screen.getByText("Subscription status: active")).toBeVisible();
+        },
+      },
+      {
+        org: "ss-pending-target",
+        policy: {
+          mode: "unmanaged",
+          billing_tier: "self_serve",
+          purchased_seats: 5,
+          occupied_seats: 3,
+          remaining_seats: 2,
+          pending_target: 8,
+          subscription_status: "active",
+          billing_unavailable: false,
+          can_manage_seats: true,
+        },
+        text: "Seat update in progress: targeting 8 seats.",
+        expectSubscribedDescription: true,
+      },
+    ];
+    for (const s of scenarios) {
+      overviewByOrg.set(s.org, {
+        ...billingDemoOverview(),
+        topup_available: false,
+      });
+      generalByOrg.set(s.org, {
+        billing: null,
+        billing_policy: s.policy,
+        organization: {
+          name: "Acme Corp",
+          slug: s.org,
+          icon: null,
+          default_locale: "en",
+        },
+        locale_options: [],
+        cli: {
+          api_base_url: "https://salix.example.com",
+          install_command: "curl -fsSL https://comma.surf/install.sh | sh",
+          login_command: "bft login",
+          sessions: [],
+        },
+      });
+      await mountBilling(s.org);
+      expect(screen.getByText(s.text)).toBeVisible();
+      if (s.expectSubscribedDescription) {
+        expect(screen.getByText(subscribedDescription)).toBeVisible();
+      } else {
+        expect(screen.queryByText(subscribedDescription)).toBeNull();
+      }
+      s.extraAssertions?.();
+      cleanup();
+    }
+  });
+
+  it("hides Add credits and Auto top-up when topup_available is omitted from overview", async () => {
+    const { topup_available: _, ...overviewWithoutFlag } = billingDemoOverview();
+    overviewByOrg.set("omitted-topup-org", overviewWithoutFlag);
+    await mountBilling("omitted-topup-org");
+    expect(screen.getByText("$642.50")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Auto top-up" })).toBeNull();
+    expect(
+      screen.queryByRole("heading", { name: "Team Workspace subscription" })
+    ).toBeNull();
+  });
+
+  it("hides new top-ups and auto top-up for self-serve Team Workspace while keeping prepaid balance visible", async () => {
+    overviewByOrg.set("self-serve-org", {
+      ...billingDemoOverview(),
+      topup_available: false,
+    });
+    generalByOrg.set("self-serve-org", {
+      billing: null,
+      billing_policy: {
+        mode: "unmanaged",
+        billing_tier: "self_serve",
+        member_count: 3,
+        purchased_seats: 5,
+        occupied_seats: 3,
+        remaining_seats: 2,
+        subscription_status: "active",
+        can_invite: true,
+        can_topup: false,
+        can_manage_seats: true,
+      },
+      organization: {
+        name: "Acme Corp",
+        slug: "self-serve-org",
+        icon: null,
+        default_locale: "en",
+      },
+      locale_options: [],
+      cli: {
+        api_base_url: "https://salix.example.com",
+        install_command: "curl -fsSL https://comma.surf/install.sh | sh",
+        login_command: "bft login",
+        sessions: [],
+      },
+    });
+    await mountBilling("self-serve-org");
+    expect(screen.getByText("$642.50")).toBeVisible();
+    expect(screen.getByText("Includes $142.50 in expiring credits")).toBeVisible();
+    expect(
+      screen.getByRole("heading", { name: "Team Workspace subscription" })
+    ).toBeVisible();
+    expect(
+      screen.getByText(/3 occupied \/ 5 purchased seats \(2 remaining\)/)
+    ).toBeVisible();
+    expect(screen.getByText("Subscription status: active")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Auto top-up" })).toBeNull();
   });
 });

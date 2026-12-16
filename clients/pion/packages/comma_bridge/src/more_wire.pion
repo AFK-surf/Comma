@@ -549,6 +549,10 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::SetMemberCap(id, cap) => team(comma_core::TeamCmd::SetMemberCap(ws, id, cap))
     comma_app_state::MoreCmd::PauseMember(id) => team(comma_core::TeamCmd::UnbindMember(ws, id))
     comma_app_state::MoreCmd::RemoveTeamMember(id) => team(comma_core::TeamCmd::RemoveTeamMember(ws, id))
+    comma_app_state::MoreCmd::BuySeats(n) => team(comma_core::TeamCmd::BuySeats(ws, n))
+    comma_app_state::MoreCmd::ChangeSeats(n) => team(comma_core::TeamCmd::ChangeSeats(ws, n))
+    comma_app_state::MoreCmd::CheckSeatChange => team(comma_core::TeamCmd::CheckSeatChange(ws))
+    comma_app_state::MoreCmd::OpenSeatPortal => team(comma_core::TeamCmd::OpenSeatPortal(ws))
     comma_app_state::MoreCmd::LeaveTeam => {
       let org = if x.team.name != "" { x.team.name } else { ws }
       x.leaving_ws = Some((ws, org))
@@ -925,7 +929,7 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::RetryAttachment(key) => self.retry_attachment(key)
     comma_app_state::MoreCmd::SetDraft(thread, words) => (self.ports.dispatch)(comma_core::CoreCmd::SetComposer(self.draft_key(thread), words))
     // (the model's own: never handed on)
-    comma_app_state::MoreCmd::StageSnippet(_, _, _, _, _) | comma_app_state::MoreCmd::RemoveSnippet(_) | comma_app_state::MoreCmd::StageScreenNote(_) => ()
+    comma_app_state::MoreCmd::StageSnippet(_, _, _, _, _) | comma_app_state::MoreCmd::RemoveSnippet(_) | comma_app_state::MoreCmd::StageScreenNote(_) | comma_app_state::MoreCmd::DropScreenNote(_) => ()
     comma_app_state::MoreCmd::AttachDriveFile(thread, id, name) => {
       x.drive_attach.push((thread, id, name))
       (self.ports.dispatch)(comma_core::CoreCmd::ReadDriveFile(id))
@@ -1333,6 +1337,16 @@ fn Bridge::media_source(self : Bridge, key : String) -> Option[comma_protocol::F
   match comma_app::web_picture_address(key) {
     Some(url) => return Some(comma_protocol::FileSource::WebImage(url))
     None => ()
+  }
+  // Like Slack faces, accept only references returned by this workspace's directory.
+  if key.starts_with("repo-avatar:") {
+    for o in self.ports.core.repo_picker().owners {
+      match o.avatar_ref {
+        Some(r) if r != "" && key == "repo-avatar:" + r => return Some(comma_protocol::FileSource::LinkPreviewAvatar(r))
+        _ => ()
+      }
+    }
+    return None
   }
   // (a Slack person's face in the `@` menu (`slack_avatar_key`): the link-preview avatar the server signed for them,
   // while they are in the workspace's Slack directory)
@@ -2269,6 +2283,17 @@ fn Bridge::team_from_core(self : Bridge) -> Unit {
         },
         seats_occupied: o.occupied_seats.to_int(),
         seats_over: o.over_purchased_seats,
+        seats_manage: o.capabilities.can_manage_seats,
+        seat_status: opt_s(o.seat_subscription_status),
+        seat_cap: match o.seat_cap {
+          Some(n) => Some(n.to_int())
+          None => None
+        },
+        seats_pending: match o.pending_target {
+          Some(n) => Some((n.to_int(), n > o.purchased_seats.unwrap_or(0L), o.pending_operation_key.is_some()))
+          None => None
+        },
+        can_invite: o.capabilities.can_invite.unwrap_or(true),
         console_url: opt_s(o.cft_dashboard_url),
         default_cap: match o.usage_pool {
           Some(pool) => pool.default_member_cap_credits
@@ -2511,12 +2536,22 @@ fn kind_of_mime(mime : String, block : String) -> String {
 }
 
 fn block_size_of(block : json::Json) -> Int64 {
+  // (`attachment.size ?? attachment.blobRef?.size`: a declared `size` decides first, one of 0 or less is -1, an empty
+  // file, never unknown)
+  match block.get_i64("size") {
+    Some(n) => return if n > 0L { n } else { -1L }
+    None => ()
+  }
   match block.get_i64("size_bytes") {
     Some(n) if n > 0L => n
     _ =>
       match block.get_i64("file_size") {
         Some(n) if n > 0L => n
-        _ => block.get_i64("size").unwrap_or(0L)
+        _ =>
+          match comma_protocol::salix_blob_ref(block) {
+            Some((_, _, n)) => if n > 0L { n } else { -1L }
+            None => 0L
+          }
       }
   }
 }
@@ -2538,6 +2573,11 @@ fn chat_files_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ChatFi
           match part {
             comma_protocol::ContentPart::Attachment(ty, block) => {
               let local_file = ty == "local_file"
+              let path = if local_file {
+                block.get_str("local_file_ref").unwrap_or(block.get_str("local_path").unwrap_or(block.get_str("path").unwrap_or("")))
+              } else {
+                block.get_str("workspace_path").unwrap_or(block.get_str("path").unwrap_or(""))
+              }
               let name = if local_file {
                 match block.get_str("display_name") {
                   Some(n) if n != "" => n
@@ -2553,7 +2593,23 @@ fn chat_files_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ChatFi
                   None =>
                     match block.get_str("title") {
                       Some(t) => t
-                      None => block.get_str("name").unwrap_or(ty)
+                      None => match block.get_str("name") {
+                        Some(n) => n
+                        // (imagePreviewRefs.ts `eligibleRemoteImage`: `workspacePath.split("/").at(-1)`, "" after a
+                        // trailing `/`; with no path, `"attachment"` for an agent's blob, else no name: a file card)
+                        None => if path != "" {
+                          let mut leaf = 0
+                          for j in 0..<path.length() {
+                            if path.code_unit_at(j) == 0x2F { leaf = j + 1 }
+                          }
+                          path.slice(leaf, path.length()).to_string()
+                        } else {
+                          match (msg.agent_id, comma_protocol::salix_blob_ref(block)) {
+                            (Some(_), Some(_)) => "attachment"
+                            _ => ""
+                          }
+                        }
+                      }
                     }
                 }
               }
@@ -2561,11 +2617,6 @@ fn chat_files_of_view(v : comma_core::ChatView) -> Array[comma_app_state::ChatFi
                 block.get_str("media_type").unwrap_or(block.get_str("mime_type").unwrap_or(comma_protocol::infer_mime_from_name(name)))
               } else {
                 block.get_str("mime_type").unwrap_or(comma_protocol::infer_mime_from_name(name))
-              }
-              let path = if local_file {
-                block.get_str("local_file_ref").unwrap_or(block.get_str("local_path").unwrap_or(block.get_str("path").unwrap_or("")))
-              } else {
-                block.get_str("workspace_path").unwrap_or(block.get_str("path").unwrap_or(""))
               }
               if path != "" {
                 seen_paths.push(path)
@@ -3814,7 +3865,7 @@ fn Bridge::wire_reads(self : Bridge) -> Unit {
     // (the pictures, read whole; a video plays a part at a time as its player asks (`MoreCmd::ReadMediaSpan`), never
     // read whole first)
     for f in x.files {
-      if f.kind == "image" {
+      if comma_app_state::chat_file_previews_as_image(f) {
         keys.push(comma_app_state::chat_file_key(f))
       }
     }

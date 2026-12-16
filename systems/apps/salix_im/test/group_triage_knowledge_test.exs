@@ -17,6 +17,7 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
           "sender_id" => "u_#{i}",
           "sender_name" => "User #{i}",
           "sent_at_ms" => if(i == 11, do: 1_764_672_000_000, else: nil),
+          "sent_at_verified" => i == 11,
           "text" => "msg #{i}"
         }
       end)
@@ -82,7 +83,8 @@ defmodule SalixIM.GroupTriage.KnowledgeTest do
              %{
                "source_ref" => "telegram://con_tg_1/-1001/11",
                "actor_id" => "telegram:u_11",
-               "message_ts" => "2025-12-02T10:40:00.000Z"
+               "message_ts" => "2025-12-02T10:40:00.000Z",
+               "ts_verified" => true
              }
            ]
 

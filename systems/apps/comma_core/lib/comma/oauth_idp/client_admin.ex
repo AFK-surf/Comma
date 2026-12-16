@@ -37,6 +37,13 @@ defmodule Comma.OauthIdp.ClientAdmin do
   (the single resolution path for authorize and token alike), and
   `enable/1` is the recovery path for a mistaken disable — a fresh
   registration would mint a new client_id and break the integrator.
+
+  A first-party client (`metadata["comma_first_party"]`, set only at
+  create) is an AFK product: it may use a reserved name, register up to
+  16 redirect URIs, and `CommaWeb.OauthIdpConsent` issues its codes
+  without the consent page. The flag rides on the same row that
+  `Comma.OauthIdp.Clients.get_client/1` reads on every request, so it
+  needs no cache and no table change.
   """
 
   import Ecto.Query
@@ -49,6 +56,7 @@ defmodule Comma.OauthIdp.ClientAdmin do
 
   @max_clients 200
   @max_redirect_uris 8
+  @max_first_party_redirect_uris 16
   @max_redirect_uri_bytes 512
   @name_min 3
   @name_max 64
@@ -60,6 +68,7 @@ defmodule Comma.OauthIdp.ClientAdmin do
   @refresh_token_ttl 600
 
   @disabled_key "comma_disabled_at"
+  @first_party_key "comma_first_party"
 
   @type public_client :: %{required(String.t()) => term()}
 
@@ -69,7 +78,7 @@ defmodule Comma.OauthIdp.ClientAdmin do
 
   # The admin-command envelope fields ride along with every command body.
   @envelope_fields ~w(reason idempotency_key confirmation admin_command_id)
-  @create_fields ~w(name redirect_uris confidential)
+  @create_fields ~w(name redirect_uris confidential first_party)
 
   @doc """
   Strict create DTO, validated BEFORE any audit intent is recorded
@@ -78,14 +87,27 @@ defmodule Comma.OauthIdp.ClientAdmin do
   inside the audited transaction.
   """
   @spec parse_create(map()) ::
-          {:ok, %{name: String.t(), redirect_uris: [String.t()], confidential: boolean()}}
+          {:ok,
+           %{
+             name: String.t(),
+             redirect_uris: [String.t()],
+             confidential: boolean(),
+             first_party: boolean()
+           }}
           | {:error, atom()}
   def parse_create(attrs) when is_map(attrs) do
     with :ok <- reject_unknown_fields(attrs, @create_fields),
          {:ok, confidential} <- validate_confidential(attrs["confidential"]),
-         {:ok, name} <- validate_name(attrs["name"]),
-         {:ok, redirect_uris} <- validate_redirect_uris(attrs["redirect_uris"]) do
-      {:ok, %{name: name, redirect_uris: redirect_uris, confidential: confidential}}
+         {:ok, first_party} <- validate_first_party(attrs["first_party"]),
+         {:ok, name} <- validate_name(attrs["name"], first_party),
+         {:ok, redirect_uris} <- validate_redirect_uris(attrs["redirect_uris"], first_party) do
+      {:ok,
+       %{
+         name: name,
+         redirect_uris: redirect_uris,
+         confidential: confidential,
+         first_party: first_party
+       }}
     end
   end
 
@@ -139,11 +161,16 @@ defmodule Comma.OauthIdp.ClientAdmin do
   end
 
   @spec execute_create(%{
-          name: String.t(),
-          redirect_uris: [String.t()],
-          confidential: boolean()
+          required(:name) => String.t(),
+          required(:redirect_uris) => [String.t()],
+          required(:confidential) => boolean(),
+          optional(:first_party) => boolean()
         }) :: {:ok, public_client()} | {:error, atom()}
-  def execute_create(%{name: name, redirect_uris: redirect_uris, confidential: confidential}) do
+  def execute_create(
+        %{name: name, redirect_uris: redirect_uris, confidential: confidential} = command
+      ) do
+    metadata = if command[:first_party] == true, do: %{@first_party_key => true}, else: %{}
+
     with :ok <- enforce_client_limit() do
       case suppress_credential_logs(fn ->
              Admin.create_client(%{
@@ -157,6 +184,7 @@ defmodule Comma.OauthIdp.ClientAdmin do
                id_token_ttl: @id_token_ttl,
                refresh_token_ttl: @refresh_token_ttl,
                id_token_signature_alg: "RS256",
+               metadata: metadata,
                token_endpoint_auth_methods:
                  if(confidential,
                    do: ["client_secret_basic", "client_secret_post"],
@@ -235,21 +263,33 @@ defmodule Comma.OauthIdp.ClientAdmin do
 
   def disabled?(_client), do: false
 
+  @doc """
+  True when the row (an `oauth_clients` record or the `Boruta.Oauth.Client`
+  that `Comma.OauthIdp.Clients.get_client/1` maps from it) is a first-party
+  client. Only the JSON boolean `true` counts.
+  """
+  @spec first_party?(map() | struct()) :: boolean()
+  def first_party?(%{metadata: metadata}) when is_map(metadata) do
+    metadata[@first_party_key] == true
+  end
+
+  def first_party?(_client), do: false
+
   ## Validation (names render on the consent page: untrusted input)
 
-  defp validate_name(name) when is_binary(name) do
+  defp validate_name(name, first_party) when is_binary(name) do
     normalized = name |> String.trim() |> String.replace(~r/\s+/u, " ")
 
     cond do
       String.length(normalized) < @name_min -> {:error, :invalid_oauth_client_name}
       String.length(normalized) > @name_max -> {:error, :invalid_oauth_client_name}
       String.match?(normalized, ~r/[\p{C}]/u) -> {:error, :invalid_oauth_client_name}
-      reserved_name?(normalized) -> {:error, :reserved_oauth_client_name}
+      not first_party and reserved_name?(normalized) -> {:error, :reserved_oauth_client_name}
       true -> {:ok, normalized}
     end
   end
 
-  defp validate_name(_name), do: {:error, :invalid_oauth_client_name}
+  defp validate_name(_name, _first_party), do: {:error, :invalid_oauth_client_name}
 
   # `confidential` is a typed JSON boolean, not a truthy flag (the same
   # contract as the user-system RFC's `restricted`): "true" silently
@@ -258,6 +298,11 @@ defmodule Comma.OauthIdp.ClientAdmin do
   defp validate_confidential(value) when value in [true, false], do: {:ok, value}
   defp validate_confidential(nil), do: {:ok, false}
   defp validate_confidential(_other), do: {:error, :invalid_oauth_client_confidential}
+
+  # Same typed-boolean contract: first-party status skips the consent page.
+  defp validate_first_party(value) when value in [true, false], do: {:ok, value}
+  defp validate_first_party(nil), do: {:ok, false}
+  defp validate_first_party(_other), do: {:error, :invalid_oauth_client_first_party}
 
   defp reject_unknown_fields(attrs, command_fields) do
     allowed = command_fields ++ @envelope_fields
@@ -285,22 +330,28 @@ defmodule Comma.OauthIdp.ClientAdmin do
   end
 
   # Anti-impersonation: a third-party app must not present itself as
-  # Comma on the consent page. Deliberately narrow — "Barbecue Planner"
-  # is fine; being or leading with "Comma", or claiming officialdom, is
-  # not. D1's self-serve follow-up owns the broader policy.
+  # Comma or AFK on the consent page. Deliberately narrow — "Barbecue
+  # Planner" is fine; being or leading with a brand, or claiming
+  # officialdom, is not. First-party clients are exempt: they are the
+  # brands. D1's self-serve follow-up owns the broader policy.
   defp reserved_name?(normalized) do
     folded = String.downcase(normalized)
-
-    folded == "comma" or
-      String.starts_with?(folded, "comma ") or
-      String.contains?(folded, "comma official") or
-      String.contains?(folded, "comma team") or
-      String.contains?(folded, "comma官方") or
-      String.contains?(folded, "comma 官方")
+    Enum.any?(["comma", "afk"], &reserved_brand?(folded, &1))
   end
 
-  defp validate_redirect_uris(uris) when is_list(uris) and uris != [] do
-    if length(uris) > @max_redirect_uris do
+  defp reserved_brand?(folded, brand) do
+    folded == brand or
+      String.starts_with?(folded, brand <> " ") or
+      String.contains?(folded, brand <> " official") or
+      String.contains?(folded, brand <> " team") or
+      String.contains?(folded, brand <> "官方") or
+      String.contains?(folded, brand <> " 官方")
+  end
+
+  defp validate_redirect_uris(uris, first_party) when is_list(uris) and uris != [] do
+    limit = if first_party, do: @max_first_party_redirect_uris, else: @max_redirect_uris
+
+    if length(uris) > limit do
       {:error, :too_many_redirect_uris}
     else
       normalized = Enum.map(uris, &validate_redirect_uri/1)
@@ -312,7 +363,7 @@ defmodule Comma.OauthIdp.ClientAdmin do
     end
   end
 
-  defp validate_redirect_uris(_uris), do: {:error, :invalid_redirect_uri}
+  defp validate_redirect_uris(_uris, _first_party), do: {:error, :invalid_redirect_uri}
 
   defp validate_redirect_uri(uri) when is_binary(uri) do
     parsed = URI.parse(uri)
@@ -377,6 +428,7 @@ defmodule Comma.OauthIdp.ClientAdmin do
       "id" => client.id,
       "name" => client.name,
       "confidential" => client.confidential == true,
+      "first_party" => first_party?(client),
       "redirect_uris" => client.redirect_uris,
       "disabled_at" => (is_map(client.metadata) && client.metadata[@disabled_key]) || nil,
       "created_at" => client.inserted_at && DateTime.to_iso8601(client.inserted_at)

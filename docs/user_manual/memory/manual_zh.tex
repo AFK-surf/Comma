@@ -197,7 +197,7 @@ Slack 工作区索引 & Slack 消息与文件 & 整个 Group & 否，按需检�
 Group & 一个团队或个人的协作空间：Comma 中的工作区，或 Comma for Teams 中的 Agent Swarm。Agent、任务、连接和记忆都属于一个 Group。 \\
 Router & Group 的主 Agent（Comma for Teams 中称为 Router Agent）。它接收请求、分配任务，并拥有 \code{/memory} 记忆文件。每个 Router 只有一个持续存在的标准会话。 \\
 Worker & 执行单个任务的 Agent。普通 Worker 不能读写 Router 的记忆文件，只能从任务指令中获得上下文。 \\
-Session & Agent 的运行上下文。上下文过长时，系统会把较早的内容压缩（compaction）为摘要，原文仍然保存。 \\
+Session & Agent 的运行上下文。上下文过长或缓存过期时，系统通过 0-LLM 上下文交接（Handover）开启新代，由常驻工作记忆与原话桥衔接语义，原始消息永久保存。 \\
 任务（Task） & 交给 Agent 的一项工作。任务的消息记录可以被搜索。 \\
 数据策略 & Comma for Teams 管理员在 \textbf{数据策略} 页面决定谁可以让助手修改记忆。 \\
 \bottomrule
@@ -391,7 +391,7 @@ Agent 自己搭建的工具和流程不写入记忆，而是保存为 Group 技�
 工具 & 行为 \\
 \midrule
 \endhead
-\code{history.search} & 按空格分词，每个词按字面子串匹配，不区分大小写，命中的记录包含全部词（顺序不限，最多 8 个词）。查询长度 2 到 128 个字符。\code{limit} 为 1 到 20（默认 10），从新到旧排列。摘要 400 个字符。用 \code{next_cursor} 翻页。结果只含原始记录。第一页另附最多 3 条\textbf{经历}（episodes）：以往压缩时写下、已被后续压缩替换的摘要，含任一查询词即可，命中词数多的排前。 \\
+\code{history.search} & 按空格分词，每个词按字面子串匹配，不区分大小写，命中的记录包含全部词（顺序不限，最多 8 个词）。查询长度 2 到 128 个字符。\code{limit} 为 1 到 20（默认 10），从新到旧排列。预览片段 400 个字符。用 \code{next_cursor} 翻页。结果只含原始记录。历史兼容说明：仅当早期会话仍留有旧式压缩摘要时，第一页才会另附最多 3 条\textbf{经历}（episodes，含任一查询词即可，命中词数多的排前）；新的 0-LLM 上下文交接不再生成摘要。 \\
 \code{history.list} & 从新到旧列出记录，每条附带 160 个字符的预览。 \\
 \code{history.get} & 按序号（\code{seq}）读取一条旧记录，每页 8,000 个字符，用 \code{next_offset} 继续读取。 \\
 \bottomrule
@@ -480,14 +480,14 @@ Worker 不同：每个任务使用一个全新的 Worker Session，只能看到�
 
 \subsection{跨压缩保留}
 
-模型的上下文窗口有限。Session 变长后，系统会\textbf{压缩}（compaction）较早的内容，而不是丢弃它们或开启新会话。
+模型的上下文窗口有限。Session 变长或缓存过期后，系统不会调用模型生成层层衰减的旧式摘要，而是执行\textbf{0-LLM 上下文交接}（Handover），在保持同一 Session ID 与完整原文日志的前提下开启新一代上下文，并通过三层机制保障跨代语义连续性：
 
 \begin{itemize}
-  \item \textbf{自动压缩：} 当模型报告的提示词长度超过上下文窗口的 90\% 时触发。
-  \item \textbf{摘要链：} 压缩时，模型把较早的内容总结为一段摘要，要求保留关键事实、决定、文件路径、工具结果和继续工作所需的状态，并逐字保留所有尚未得到回答的问题。下一次压缩时，上一次的摘要和之后的新消息一起被重新总结。因此，信息可以跨任意多次压缩延续下去。
-  \item \textbf{新输入不受影响：} 正在处理的这一轮和尚未处理的新消息不参与压缩，保持原样。
-  \item \textbf{原文不删除：} 压缩只改变模型看到的上下文。完整的原始记录永久保存在 Session 日志中。Router 可以用 \code{history.search} 查找、用 \code{history.get} 读取压缩前的原文。
-  \item \textbf{摘要留档：} 每次压缩写下的摘要另存一份为 Session 记录（\code{compaction\_summary}），存之前把看起来像密钥、令牌的值替换为 \code{[redacted]}。下一次压缩替换上下文中的摘要后，旧摘要仍可被 \code{history.search} 作为经历找到。每一份摘要（包括仍在上下文中的那一份）都可用 \code{history.list} 列出、用 \code{history.get} 按序号读取全文。
+  \item \textbf{0-LLM 上下文交接（Handover）：} 交接不调用模型写摘要，只追加一条不可变的 \code{handover} 元数据事件，推进 \code{summary\_sequence} 与 \code{compacted\_through} 水位并写入不含对话正文的轻量前导（Preamble）。自动触发覆盖五类条件：模型报上下文超长（\code{context\_overflow}）、提示词长度超过上下文窗口的 90\%、超过可选软上限 \code{context\_cap}、总 token 达到 50k 以上且发生模型/配置切换（\code{model\_or\_profile\_switch}），或 \code{cold\_cache} 缓存过期后达到冷读触发门槛（兼容旧总量口径与边际成本口径）。
+  \item \textbf{常驻工作记忆（Standing Memory）：} 单所有者的 Personal 与 Team 工作区默认开启。后台异步安全沉淀器在回合结算后提炼长期偏好、纠偏与暂行决定，切代后自动载入新代上下文，并提供管理能力与配置开关，支持查看、编辑、置顶、忘掉或关闭。成员私有记忆受 G1--G4 隔离护栏保护，对管理员与 CXO 不可见，解绑或离职时同步清空；多人协作（CFT Swarm）首期不开启自动私有记忆。
+  \item \textbf{原话桥（Verbatim Bridge）与 fail-open 降级：} 在异步沉淀尚未完成或发生极速切代时，系统按预算原样带入最近的用户原文以尽量减少衔接断层；若常驻工作记忆或原话桥读取超时或暂时不可用，系统会 fail-open 直接降级放行当前请求，不阻塞正常对话。
+  \item \textbf{当前轮与新输入边界：} 尚未被模型读取的新输入会保留在新一代上下文中保持原样；在超长激活中途触发交接时，已被模型读过的较早用户输入可能会移出当前窗口，并在交接前导中以序号引用供按需回读。
+  \item \textbf{完整原文永久留档：} 交接只改变模型当前看到的上下文窗口，所有原始消息永久保存在 Session 日志中，随时可通过 \code{history.list}、\code{history.search} 与 \code{history.get} 回查原文。
 \end{itemize}
 
 \begin{figure}[H]
@@ -498,57 +498,53 @@ Worker 不同：每个任务使用一个全新的 Worker Session，只能看到�
 \tikzset{
   msg/.style={cell, fill=CommaBlue!28},
   cur/.style={cell, fill=CGreen!45},
-  sum/.style={cell, fill=COrange!40},
+  mem/.style={cell, fill=COrange!40},
+  brg/.style={cell, fill=CommaBlue!15},
 }
 % row labels
-\node[font=\sffamily\footnotesize, anchor=east] at (-0.2,{\H/2}) {压缩前};
-\node[font=\sffamily\footnotesize, anchor=east] at (-0.2,{-1.6+\H/2}) {第 1 次压缩后};
-\node[font=\sffamily\footnotesize, anchor=east] at (-0.2,{-3.2+\H/2}) {第 2 次压缩后};
+\node[font=\sffamily\footnotesize, anchor=east] at (-0.2,{\H/2}) {交接前（第 $k$ 代）};
+\node[font=\sffamily\footnotesize, anchor=east] at (-0.2,{-1.7+\H/2}) {交接后（第 $k+1$ 代）};
 % window frames
-\foreach \y in {0,-1.6,-3.2}{ \draw[CommaGray!50, line width=0.5pt] (0,\y) rectangle (\W,\y+\H); }
-% row 1
+\foreach \y in {0,-1.7}{ \draw[CommaGray!50, line width=0.5pt] (0,\y) rectangle (\W,\y+\H); }
+% row 1: old generation
 \foreach \i in {0,...,13}{ \fill[msg] ({0.7*\i},0) rectangle ({0.7*\i+0.7},\H); \draw[white,line width=0.6pt] ({0.7*\i},0) -- ({0.7*\i},\H); }
 \fill[cur] (9.8,0) rectangle (10.5,\H);
-% row 2
-\fill[sum] (0,-1.6) rectangle (1.6,{-1.6+\H}); \node[font=\sffamily\scriptsize] at (0.8,{-1.6+\H/2}) {摘要 1};
-\fill[cur] (1.6,-1.6) rectangle (2.3,{-1.6+\H});
-\foreach \i in {0,...,10}{ \fill[msg] ({2.3+0.7*\i},-1.6) rectangle ({3.0+0.7*\i},{-1.6+\H}); \draw[white,line width=0.6pt] ({2.3+0.7*\i},-1.6) -- ({2.3+0.7*\i},{-1.6+\H}); }
-% row 3
-\fill[sum] (0,-3.2) rectangle (1.8,{-3.2+\H}); \node[font=\sffamily\scriptsize] at (0.9,{-3.2+\H/2}) {摘要 2};
-\fill[cur] (1.8,-3.2) rectangle (2.5,{-3.2+\H});
-\foreach \i in {0,...,3}{ \fill[msg] ({2.5+0.7*\i},-3.2) rectangle ({3.2+0.7*\i},{-3.2+\H}); \draw[white,line width=0.6pt] ({2.5+0.7*\i},-3.2) -- ({2.5+0.7*\i},{-3.2+\H}); }
-\node[font=\sffamily\scriptsize, text=CSlate, anchor=west] at (5.4,{-3.2+\H/2}) {继续对话……};
-% braces + arrows
+% row 2: new generation (0-LLM handover preamble + standing memory + verbatim bridge + fresh input)
+\fill[CSlate!25] (0,-1.7) rectangle (1.7,{-1.7+\H}); \node[font=\sffamily\scriptsize] at (0.85,{-1.7+\H/2}) {交接前导};
+\fill[mem] (1.7,-1.7) rectangle (3.8,{-1.7+\H}); \node[font=\sffamily\scriptsize] at (2.75,{-1.7+\H/2}) {常驻工作记忆};
+\fill[brg] (3.8,-1.7) rectangle (5.3,{-1.7+\H}); \node[font=\sffamily\scriptsize] at (4.55,{-1.7+\H/2}) {原话桥};
+\fill[cur] (5.3,-1.7) rectangle (6.0,{-1.7+\H});
+\foreach \i in {0,...,2}{ \fill[msg] ({6.0+0.7*\i},-1.7) rectangle ({6.7+0.7*\i},{-1.7+\H}); \draw[white,line width=0.6pt] ({6.0+0.7*\i},-1.7) -- ({6.0+0.7*\i},{-1.7+\H}); }
+\node[font=\sffamily\scriptsize, text=CSlate, anchor=west] at (8.2,{-1.7+\H/2}) {继续对话……};
+% handover arrow
 \draw[decorate, decoration={brace, mirror, amplitude=4pt}, CommaGray] (0,-0.08) -- (9.8,-0.08)
   coordinate[midway] (b1);
-\draw[arr, draw=COrange] ($(b1)+(0,-0.15)$) to[out=-90,in=60] node[lbl, right, pos=0.35]{总结} (0.9,{-1.6+\H+0.04});
-\draw[decorate, decoration={brace, mirror, amplitude=4pt}, CommaGray] (0,{-1.6-0.08}) -- (10.0,{-1.6-0.08})
-  coordinate[midway] (b2);
-\draw[arr, draw=COrange] ($(b2)+(0,-0.15)$) to[out=-90,in=60] node[lbl, right, pos=0.35]{摘要 1 + 新消息再总结} (1.0,{-3.2+\H+0.04});
+\draw[arr, draw=COrange] ($(b1)+(0,-0.15)$) to[out=-90,in=70] node[lbl, right, pos=0.45]{0-LLM Handover（推进水位，无模型摘要）} (2.75,{-1.7+\H+0.04});
 % threshold
-\draw[CRed, line width=0.8pt, adv] (9.9,{\H+0.35}) -- (9.9,-3.35);
-\node[font=\sffamily\scriptsize, text=CRed, anchor=south] at (9.9,{\H+0.35}) {90\%：触发压缩};
-\draw[CommaGray, line width=0.8pt] (\W,{\H+0.35}) -- (\W,-3.35);
+\draw[CRed, line width=0.8pt, adv] (9.9,{\H+0.35}) -- (9.9,-1.85);
+\node[font=\sffamily\scriptsize, text=CRed, anchor=south] at (9.9,{\H+0.35}) {90\% / cap / 切换 / 冷读};
+\draw[CommaGray, line width=0.8pt] (\W,{\H+0.35}) -- (\W,-1.85);
 \node[font=\sffamily\scriptsize, text=CommaGray, anchor=south west] at (\W,{\H+0.35}) {窗口上限};
 % log
-\begin{scope}[shift={(0,-4.9)}]
+\begin{scope}[shift={(0,-3.4)}]
   \foreach \i in {0,...,43}{ \fill[CSlate!35] ({0.25*\i},0) rectangle ({0.25*\i+0.22},0.32); }
   \node[font=\sffamily\footnotesize, anchor=east] at (-0.2,0.16) {Session 日志};
-  \node[font=\sffamily\scriptsize, text=CSlate, anchor=north west] at (0,-0.05) {全部原文永久保存，不随压缩删除};
+  \node[font=\sffamily\scriptsize, text=CSlate, anchor=north west] at (0,-0.05) {全部原始消息永久留档，不随交接删除};
 \end{scope}
-\draw[darr, adv, draw=CGreen] (4.0,-3.3) -- node[lbl, right, text=CGreen, font=\ttfamily\scriptsize]{history.search / history.get 读取原文} (4.0,-4.55);
+\draw[darr, adv, draw=CGreen] (4.5,-1.8) -- node[lbl, right, text=CGreen, font=\ttfamily\scriptsize]{history.list / history.search / history.get 回查原文} (4.5,-3.05);
 % legend
-\begin{scope}[shift={(0.2,-6.0)}]
-  \fill[CommaBlue!28] (0,0) rectangle (0.4,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (0.45,0.12) {消息};
-  \fill[CGreen!45] (1.6,0) rectangle (2.0,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (2.05,0.12) {当前一轮与新输入（不压缩）};
-  \fill[COrange!40] (6.0,0) rectangle (6.4,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (6.45,0.12) {摘要（链式延续）};
+\begin{scope}[shift={(0.0,-4.5)}]
+  \fill[CommaBlue!28] (0,0) rectangle (0.38,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (0.43,0.12) {历史消息};
+  \fill[CGreen!45] (1.9,0) rectangle (2.28,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (2.33,0.12) {当前轮与新输入};
+  \fill[COrange!40] (4.7,0) rectangle (5.08,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (5.13,0.12) {常驻工作记忆};
+  \fill[CommaBlue!15] (7.2,0) rectangle (7.58,0.25); \node[font=\sffamily\scriptsize, anchor=west] at (7.63,0.12) {原话桥};
 \end{scope}
 \end{tikzpicture}
-\caption{压缩摘要链。每次压缩都把上一次的摘要和之后的消息一起重新总结，信息因此跨多次压缩延续；原文始终保存在 Session 日志中。}
+\caption{0-LLM 上下文交接与三层连续性保障。交接不调用模型写摘要，而是以轻量前导、常驻工作记忆与原话桥衔接新代，全部原始消息永久保留在 Session 日志中按需回查。}
 \label{fig:compaction}
 \end{figure}
 
-\textbf{手动压缩：} 发送 \code{compact} 命令，可以立即压缩 Router 会话。在 Comma 首页、Slack 和飞书中，命令必须包裹在 \texttt{salix-command} 标签中，例如 \texttt{<salix-command>compact</salix-command>}；只写 \texttt{compact} 会被当作普通消息交给 Router。
+\textbf{手动交接（压缩）：} 发送 \code{compact} 命令，可以立即触发一次 Router 会话交接。在 Comma 首页、Slack 和飞书中，命令必须包裹在 \texttt{salix-command} 标签中，例如 \texttt{<salix-command>compact</salix-command>}；只写 \texttt{compact} 会被当作普通消息交给 Router。
 
 \begin{itemize}
   \item Comma 首页：在输入框的 Agent 命令菜单中选择 \texttt{/compact}（“压缩会话上下文”）。菜单会自动插入带标签的命令。
@@ -559,8 +555,8 @@ Worker 不同：每个任务使用一个全新的 Worker Session，只能看到�
 
 \textbf{查看会话状态：} 用同样的方式发送 \code{status} 命令（Comma 首页和 QQ 为 \texttt{/status}，Slack 和飞书为 \texttt{<salix-command>status</salix-command>}），可以看到当前模型、上下文 token 用量及其占窗口的百分比、消息数（含“compacted through \#N”）和 Session ID。
 
-\begin{note}[摘要与原文]
-摘要由模型生成，较早细节在多次压缩后可能被概括。Router 不确定时，应该用 \code{history.search} 查找原文，而不是凭摘要猜测。对于需要在\textbf{开始新会话后}仍然有效的长期偏好，可以让 Router“记住”，它会写入记忆文件（见第 \ref{sec:learn-memory} 节）。
+\begin{note}[自动记忆、显式记忆与历史回查的分工]
+\textbf{常驻工作记忆}自动沉淀近期偏好、纠偏与暂行决定，并在每次交接后自动载入（读取超时或不可用时 fail-open 降级，不阻塞会话）；\textbf{显式 \code{/memory} 文件}（见第 \ref{sec:learn-memory} 节）适合长期稳定的规则、人物与环境资料，由你明确要求记住并在跨会话时按需读取；当需要核对早期对话的精确细节、原始输出或未沉淀上下文时，Router 使用 \code{history.search} 与 \code{history.get} 直接回查 Session 日志原文。
 \end{note}
 
 \subsection{开始新会话}\label{sec:new-session}
@@ -578,7 +574,7 @@ Worker 不同：每个任务使用一个全新的 Worker Session，只能看到�
 \node[box=CGreen, minimum width=12.2cm, font=\sffamily\footnotesize] (keep) at (4,-2.1)
   {\textbf{保留：} 记忆文件 \quad · \quad 技能与系统指令 \quad · \quad 精简工作区 \quad · \quad Worker 任务 \quad · \quad 计划任务};
 \draw[arr, draw=CGreen] ($(keep.north)+(4,0)$) -- node[lbl, right]{按需读取 / 自动注入} ($(new.south)$);
-\node[lbl, text=CRed, anchor=north] at (old.south) {上下文中的对话与摘要不再可用};
+\node[lbl, text=CRed, anchor=north] at (old.south) {当前上下文窗口中的对话不再可用};
 \end{tikzpicture}
 \caption{开始新会话：旧上下文被丢弃，持久存储继续可用。}
 \label{fig:new-session}
@@ -594,7 +590,7 @@ Worker 不同：每个任务使用一个全新的 Worker Session，只能看到�
 丢失 & 保留 \\
 \midrule
 \endhead
-Router 上下文中的对话和摘要 & 旧 Session 的完整记录（只读） \\
+Router 当前上下文窗口中的对话 & 旧 Session 的完整记录（只读） \\
 旧 Session 中正在进行的工作 & 各渠道中可见的会话消息 \\
 \code{history.*} 对旧 Session 的检索（只检索当前 Session） & 记忆文件、技能和系统指令 \\
  & 精简工作区（开启时，新 Session 收到完整列表） \\
@@ -1057,7 +1053,7 @@ Slack 索引 & Group 中所有 Agent 使用相同范围，包括机器人所在�
 
 \textbf{我让 Agent 记住了一件事，但它下次没有用到。}
 
-先确认是否有人开始过新会话：开始新会话后，旧会话中的内容不再出现在上下文中。较早的内容也可能已被压缩为摘要；可以提示 Router 查找原话，例如“按我上周说的周报格式”。需要长期保留的信息，让 Router 写入记忆文件，并在 \textbf{云盘 › 系统文件} 中确认。如果某件事 Worker 也必须始终知道，考虑使用精简工作区。
+先确认是否有人开始过新会话：开始新会话后，旧会话中的内容不再出现在上下文中。较早的内容也可能已因上下文交接移出当前窗口；可以提示 Router 查找原话，例如“按我上周说的周报格式”。需要长期保留的信息，让 Router 写入记忆文件，并在 \textbf{云盘 › 系统文件} 中确认。如果某件事 Worker 也必须始终知道，考虑使用精简工作区。
 
 \textbf{我想删除 Agent 记住的某条信息。}
 

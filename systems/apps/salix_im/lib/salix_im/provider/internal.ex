@@ -5303,7 +5303,7 @@ defmodule SalixIM.Provider.Internal do
 
   defp task_list_next_action(has_more, true) do
     task_list_next_action(has_more) <>
-      " station_tasks are Tasks a station of the Group hosts, as the station last reported them: read one with im_api.internal.read_conversation and write in it with im_api.internal.send_message, with its task_id as conversation_id. Neither works while that station is offline; say so instead of creating a replacement Task."
+      " station_tasks are Tasks a station of the Group hosts, as the station last reported them: read one with im_api.internal.read_conversation and write in it with im_api.internal.send_message, with its task_id as conversation_id. Neither works while that station is offline; say so instead of creating a replacement Task. Do not pass station: task_ids in conversation_ref blocks (only cnv1_ IDs are valid). still.fail station_tasks do not appear in personal Comma client Tasks lists; when pointing a user to one, share its url if present instead of telling them to find it in Comma Tasks."
   end
 
   defp task_list_next_action(has_more, false), do: task_list_next_action(has_more)
@@ -6136,7 +6136,8 @@ defmodule SalixIM.Provider.Internal do
   # (normal replies and `WorkerTaskFailureReport` alike), so `TaskRequestTask`
   # ignores late outputs from an older activation after a newer delegation landed.
   defp put_task_request_source_seq(attrs, %{"conversation_id" => cid} = conversation) do
-    if SalixIM.Conversations.task_request_task?(conversation) do
+    if SalixIM.Conversations.task_request_task?(conversation) or
+         SalixIM.Conversations.quick_cua_task?(conversation) do
       ctx = SalixIM.Provider.current_tool_context()
 
       origins =

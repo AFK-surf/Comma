@@ -3,14 +3,40 @@ defmodule SalixStore.StatementList do
   Pure normalization, atomic operation application, and rendering for ordered
   statement lists (`add`, `replace`, `remove` with monotonic `s<N>` ids).
 
-  Shared by `SalixStore.CondensedWorkspaces` (16 KiB hard limit with
-  drop-from-end truncation, non-empty batches) and `SalixStore.SessionHandoffs`
-  (8 KiB hard limit with whole-batch rejection, empty batches permitted).
+  Used by `SalixStore.CondensedWorkspaces` (16 KiB hard limit with
+  drop-from-end truncation, non-empty batches) and its Standing Memory
+  partitions. Also provides shared credential redaction (`redact/1`).
   """
 
   @default_hard_limit_bytes 16 * 1024
   @default_max_statement_bytes 2 * 1024
   @default_max_operations 32
+  @redacted "[redacted]"
+
+  @credential_patterns [
+    ~r/-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)/s,
+    ~r/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}/,
+    ~r/\bgh[pousr]_[A-Za-z0-9]{20,}/,
+    ~r/\bgithub_pat_[A-Za-z0-9_]{20,}/,
+    ~r/\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+    ~r/\bglpat-[A-Za-z0-9_-]{16,}/,
+    ~r/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
+    ~r/\b\d{8,10}:[A-Za-z0-9_-]{35}\b/,
+    ~r/\bAIza[0-9A-Za-z_-]{35}\b/,
+    ~r/\b[a-z]{2,8}_sk_[A-Za-z0-9]{16,}/,
+    ~r/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+    ~r/(?i)\bbearer\s+[A-Za-z0-9._~+\/-]{16,}=*/
+  ]
+
+  @named_credential_quoted_patterns [
+    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(")((?:\\.|[^"\r\n])+)"/u,
+    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(')((?:\\.|[^'\r\n])+)'/u,
+    ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(`)((?:\\.|[^`\r\n])+)`/u
+  ]
+
+  @named_credential_unquoted ~r/(?i)\b((?:api[_ -]?(?:key|hash|secret)|secret|token|password|passwd|passphrase|session[_ -]?string|client[_ -]?secret|private[_ -]?key|access[_ -]?key)s?)(["'`]?[ \t*]{0,4}[:=：][ \t]*)(?![\/~"'`])([^\s,;)\]}>"'`]{8,})/u
+
+  @env_var_reference ~r/\A\$\{?[A-Z][A-Z0-9_]+\}?\z/
 
   @doc "The text representation with statement ids: one `- [id] text` line per statement."
   @spec render([map()]) :: String.t()
@@ -27,6 +53,38 @@ defmodule SalixStore.StatementList do
   @doc "Formats one statement as `- [id] text`."
   @spec line(map()) :: String.t()
   def line(%{"id" => id, "text" => text}), do: "- [#{id}] #{text}"
+
+  @doc "Scrubs credential-shaped patterns while preserving hashes, UUIDs, paths, and env-var refs."
+  @spec redact(String.t()) :: String.t()
+  def redact(text) when is_binary(text) do
+    text =
+      Enum.reduce(@named_credential_quoted_patterns, text, fn pattern, acc ->
+        Regex.replace(pattern, acc, fn all, name, sep, quote, value ->
+          if String.starts_with?(value, ["/", "~"]) or Regex.match?(@env_var_reference, value) do
+            all
+          else
+            name <> sep <> quote <> @redacted <> quote
+          end
+        end)
+      end)
+
+    text =
+      Regex.replace(@named_credential_unquoted, text, fn all, name, sep, value ->
+        if Regex.match?(@env_var_reference, value) do
+          all
+        else
+          name <> sep <> @redacted
+        end
+      end)
+
+    Enum.reduce(@credential_patterns, text, fn pattern, acc ->
+      Regex.replace(pattern, acc, @redacted)
+    end)
+  end
+
+  @doc "Returns `true` when `redact/1` detects any credential-shaped pattern in `text`."
+  @spec contains_credential?(String.t()) :: boolean()
+  def contains_credential?(text) when is_binary(text), do: redact(text) != text
 
   @doc """
   Validates and normalizes a batch of statement operations.

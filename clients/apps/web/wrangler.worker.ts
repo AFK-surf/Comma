@@ -27,6 +27,9 @@ const imClaimPath = /^\/im-claim\/[^/]+\/?$/;
 // Only production is for search. Staging and preview hosts stay out of indexes.
 const indexedHost = "app.comma.surf";
 const appLinkHosts = new Set([indexedHost, "app-staging.comma.surf"]);
+const baseCsp = "object-src 'none'; base-uri 'self'";
+const permissionsPolicy =
+  "camera=(self), microphone=(self), geolocation=(self), payment=()";
 
 // The configured Apple signing team and phone bundle own /a/ links. Apple verifies the signed App's association.
 const appAssociation = {
@@ -100,13 +103,44 @@ async function serveMiniAppLink(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const response = await serve(request, url.pathname, env);
-    if (url.hostname === indexedHost) return response;
-    const hidden = new Response(response.body, response);
-    hidden.headers.set("x-robots-tag", "noindex");
-    return hidden;
+    const served = await serve(request, url.pathname, env);
+    const response = new Response(served.body, served);
+    if (url.hostname !== indexedHost) response.headers.set("x-robots-tag", "noindex");
+    applySecurityHeaders(response.headers, url.pathname);
+    return response;
   },
 };
+
+function applySecurityHeaders(headers: Headers, pathname: string): void {
+  setDefault(headers, "x-content-type-options", "nosniff");
+
+  if (pathname === miniAppWebRuntimePath || pathname === htmlPreviewWebRuntimePath) {
+    setDefault(headers, "referrer-policy", "no-referrer");
+    return;
+  }
+
+  setDefault(headers, "referrer-policy", "strict-origin-when-cross-origin");
+  setDefault(headers, "permissions-policy", permissionsPolicy);
+
+  if (pathname === "/task-panel" || pathname === "/task-panel.html") {
+    headers.delete("x-frame-options");
+    headers.set(
+      "content-security-policy",
+      `${baseCsp}; frame-ancestors 'self' https://web.telegram.org https://*.telegram.org`
+    );
+  } else {
+    setDefault(headers, "x-frame-options", "DENY");
+    setDefault(
+      headers,
+      "content-security-policy",
+      `${baseCsp}; frame-ancestors 'none'`
+    );
+  }
+}
+
+function setDefault(headers: Headers, name: string, value: string): void {
+  if (!headers.has(name)) headers.set(name, value);
+}
 
 function serve(request: Request, pathname: string, env: Env): Promise<Response> {
   const android = pathname === "/.well-known/assetlinks.json";

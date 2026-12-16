@@ -161,13 +161,19 @@ test("gree.js reads a command reply whose values are in p and whose val is empty
 
 test("gree.js says why a unit cannot be used", async () => {
   const silent = await device(() => []);
-  assert.match((await run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"] })).error!, /device_not_answering/);
   const noBind = await device(greeUnit({ scan: "gcm", bind: "ecb" }).answer);
-  assert.match((await run(GREE, { host: "127.0.0.1", port: noBind, status: ["Pow"] })).error!, /device_bind_failed/);
   const other = await device(() => [Buffer.from("not json")]);
-  assert.match((await run(GREE, { host: "127.0.0.1", port: other, status: ["Pow"] })).error!, /device_reply_malformed/);
   const refusing = await device(greeUnit({ refuse: 401 }).answer);
-  assert.match((await run(GREE, { host: "127.0.0.1", port: refusing, set: { SetTem: 99 } })).error!, /device_error: .*401/);
+  const [noAnswer, bindFailed, malformed, refused] = await Promise.all([
+    run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"] }),
+    run(GREE, { host: "127.0.0.1", port: noBind, status: ["Pow"] }),
+    run(GREE, { host: "127.0.0.1", port: other, status: ["Pow"] }),
+    run(GREE, { host: "127.0.0.1", port: refusing, set: { SetTem: 99 } }),
+  ]);
+  assert.match(noAnswer.error!, /device_not_answering/);
+  assert.match(bindFailed.error!, /device_bind_failed/);
+  assert.match(malformed.error!, /device_reply_malformed/);
+  assert.match(refused.error!, /device_error: .*401/);
   assert.match((await run(GREE, { host: "127.0.0.1", port: silent, status: ["Pow"], set: { Pow: 1 } })).error!, /bad_args/);
 });
 
@@ -240,13 +246,19 @@ test("miio.js says why a lamp cannot be used", async () => {
   const token = Buffer.from(TOKEN, "hex");
   const wrong = Buffer.alloc(16);
   const silent = await device(() => []);
-  assert.match((await run(MIIO, { host: "127.0.0.1", port: silent, token: TOKEN, method: "get_prop" })).error!, /device_not_answering/);
   const badToken = await device(lamp(() => [miioPacket('{"id":2,"result":[]}\u0000', wrong, Buffer.from("0A1B2C3D", "hex"), 1)]).answer);
-  assert.match((await run(MIIO, { host: "127.0.0.1", port: badToken, token: TOKEN, method: "get_prop", id: 2 })).error!, /bad_token/);
   const refusing = await device(lamp(() => [miioPacket('{"id":3,"error":{"code":-5001,"message":"invalid arg"}}\u0000', token, Buffer.from("0A1B2C3D", "hex"), 1)]).answer);
-  assert.match((await run(MIIO, { host: "127.0.0.1", port: refusing, token: TOKEN, method: "set_bright", params: [500], id: 3 })).error!, /device_error: .*-5001: invalid arg/);
   const mute = await device(lamp(() => []).answer);
-  assert.match((await run(MIIO, { host: "127.0.0.1", port: mute, token: TOKEN, method: "get_prop", id: 4 })).error!, /device_no_reply/);
+  const [noAnswer, wrongKey, refused, noReply] = await Promise.all([
+    run(MIIO, { host: "127.0.0.1", port: silent, token: TOKEN, method: "get_prop" }),
+    run(MIIO, { host: "127.0.0.1", port: badToken, token: TOKEN, method: "get_prop", id: 2 }),
+    run(MIIO, { host: "127.0.0.1", port: refusing, token: TOKEN, method: "set_bright", params: [500], id: 3 }),
+    run(MIIO, { host: "127.0.0.1", port: mute, token: TOKEN, method: "get_prop", id: 4 }),
+  ]);
+  assert.match(noAnswer.error!, /device_not_answering/);
+  assert.match(wrongKey.error!, /bad_token/);
+  assert.match(refused.error!, /device_error: .*-5001: invalid arg/);
+  assert.match(noReply.error!, /device_no_reply/);
   assert.match((await run(MIIO, { host: "127.0.0.1", port: silent, token: "short", method: "get_prop" })).error!, /bad_token/);
 });
 

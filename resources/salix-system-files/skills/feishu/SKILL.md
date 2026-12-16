@@ -1,7 +1,8 @@
 ---
 name: feishu
-description: "飞书 Feishu: groups, members, cloud documents, wiki pages, Base and spreadsheet reads, and Minutes through the Feishu connect; writes to sheets and Base, calendar, tasks, approvals, and mail through the official Lark CLI."
+description: "飞书 Feishu only (do not use for unspecified-platform messaging, DMs, or other platforms such as Slack): groups, members, cloud documents, wiki pages, Base and spreadsheet reads, and Minutes through an active Feishu connect; writes to sheets and Base, calendar, tasks, approvals, and mail through the official Lark CLI."
 activation: per-message
+requires_capability: im_connect:feishu
 ---
 
 Shared procedure: `/.runtime/skills/service-access/SKILL.md`.

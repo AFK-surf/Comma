@@ -541,9 +541,10 @@
     position: relative;
     isolation: isolate;
     display: flex;
+    flex-wrap: wrap;
     min-height: 60px;
     align-items: center;
-    gap: var(--spacing-lg);
+    gap: var(--spacing-md) var(--spacing-lg);
     padding: calc(var(--spacing-md) + var(--spacing-xxs)) var(--spacing-lg);
     box-shadow:
       inset 0 0 0 var(--border-width-0-5) var(--color-border-primary),
@@ -577,6 +578,16 @@
     background: var(--color-bg-tertiary);
   }
 
+  .chat-panel-file-main {
+    position: relative;
+    pointer-events: none;
+    display: flex;
+    flex: 1 1 var(--spacing-11xl);
+    min-width: 0;
+    align-items: center;
+    gap: var(--spacing-lg);
+  }
+
   .chat-panel-file-icon,
   .chat-panel-file-details {
     position: relative;
@@ -587,6 +598,9 @@
     position: relative;
     display: flex;
     flex: none;
+    margin-inline-start: auto;
+    max-width: 100%;
+    min-width: 0;
     justify-content: flex-end;
     align-items: center;
     gap: var(--spacing-sm);
@@ -594,6 +608,8 @@
 
   .chat-panel-file-open-in {
     display: flex;
+    max-width: 100%;
+    min-width: 0;
     flex-direction: column;
     align-items: flex-end;
     gap: var(--spacing-xs);
@@ -615,7 +631,8 @@
   }
 
   .chat-panel-file-action-error {
-    max-width: 160px;
+    max-width: min(100%, var(--spacing-11xl));
+    overflow-wrap: anywhere;
     color: var(--color-text-error-primary);
     font-size: var(--text-xs);
     line-height: var(--text-xs--line-height);
@@ -647,13 +664,22 @@
      that is over the card and not over one of its controls. */
   .chat-panel-preview-card-header {
     display: flex;
+    flex-wrap: wrap;
     min-height: 60px;
     align-items: center;
-    gap: var(--spacing-lg);
+    gap: var(--spacing-md) var(--spacing-lg);
     padding: calc(var(--spacing-md) + var(--spacing-xxs)) var(--spacing-lg);
     transition: background-color var(--button-state-duration) var(--button-state-easing);
     /* The press that opens the card selects none of its words. */
     user-select: none;
+  }
+
+  .chat-panel-preview-card-main {
+    display: flex;
+    flex: 1 1 var(--spacing-11xl);
+    min-width: 0;
+    align-items: center;
+    gap: var(--spacing-lg);
   }
 
   .chat-panel-preview-card:hover:not(:has(.chat-panel-preview-card-actions:hover))
@@ -704,6 +730,9 @@
   .chat-panel-preview-card-actions {
     display: flex;
     flex: none;
+    margin-inline-start: auto;
+    max-width: 100%;
+    min-width: 0;
     align-items: center;
     gap: var(--spacing-sm);
     cursor: default;

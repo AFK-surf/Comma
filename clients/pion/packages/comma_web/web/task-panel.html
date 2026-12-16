@@ -69,6 +69,25 @@ installWebViews(window.__mbhost);
 
 const q = new URLSearchParams(location.search);
 const boot = document.getElementById("boot");
+const showBootError = (err) => {
+  if (window.__bootError) return;
+  const detail = err?.stack || err?.message || err || "Fatal error";
+  const msg = "Error: " + String(err?.message || err || "Fatal error");
+  window.__bootError = String(detail);
+  let el = boot && boot.isConnected ? boot : document.getElementById("boot");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "boot";
+    el.style.cssText = "position:fixed;inset:0;z-index:9999;display:grid;place-items:center;padding:24px;text-align:center;font:14px system-ui;background:var(--b,#141414);color:var(--f,#fff8);pointer-events:auto;";
+    document.body?.append(el);
+  }
+  el.setAttribute("role", "alert");
+  el.textContent = msg;
+};
+window.addEventListener("invar:fatal", (e) => {
+  const detail = e?.detail;
+  showBootError(detail?.error || detail?.reason || "Fatal error");
+});
 const now = () => performance.now();
 const since = (t) => +(now() - t).toFixed(2);
 const dark = q.get("dark");
@@ -104,7 +123,7 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
   }
 }
 
-const perf = (window.__perf = { wasmFetchMs: 0, compileInstantiateMs: 0, fontsMs: 0, firstFrameMs: 0, navToFirstFrameMs: 0, wasmBytes: 0, memoryMB: 0, frameCount: 0, frameTimesMs: [] });
+const perf = (window.__perf = { wasmFetchMs: 0, compileInstantiateMs: 0, fontsMs: 0, firstFrameMs: 0, navToFirstFrameMs: 0, wasmBytes: 0, memoryMB: 0, frameCount: 0, frameTimesMs: [], backend: "", backendInfo: null });
 window.__invarReady = false;
 const rt = (window.__pionRt = createPionRuntime({ print: console.log, println: console.log, eprintln: console.error }));
 const memoryMB = () => +((rt.getMemory()?.buffer.byteLength || 0) / (1 << 20)).toFixed(2);
@@ -113,6 +132,8 @@ const bridge = (window.__hostBridge = attachHostBridge(rt, {
     perf.firstFrameMs = ms;
     perf.navToFirstFrameMs = since(0);
     perf.memoryMB = memoryMB();
+    perf.backend = window.__mbhost?.backendKind?.() || "";
+    perf.backendInfo = window.__mbhost?.backendInfo?.() || null;
     window.__invarReady = true;
     boot?.remove();
   },
@@ -160,11 +181,9 @@ const face = (id, url) =>
   rt.bindExports(inst.exports);
   perf.memoryMB = memoryMB();
   window.__pionInstance = inst;
-  inst.exports.main ? inst.exports.main(0, 0n) : inst.exports._start?.();
-})().catch((e) => {
-  window.__bootError = String(e?.stack || e);
-  if (boot) boot.textContent = "Error: " + (e?.message || e);
-});
+  const entry = inst.exports.main || inst.exports._start;
+  if (entry) bridge.enter(entry, 0, 0n);
+})().catch(showBootError);
 </script>
 </body>
 </html>

@@ -100,7 +100,13 @@ theorem coldWorth_withCost (f : CacheFacts) (tokens c : Nat) :
     coldWorth (f.withCost (some c)) tokens =
       match f.override with
       | some choice => choice
-      | none => f.enabled && (threshold f == 0 || decide (coldFrom ≤ tokens) || decide (threshold f ≤ c)) := rfl
+      | none =>
+        if !f.enabled then false
+        else if threshold f == 0 then true
+        else
+          match marginalWorth f with
+          | some w => w
+          | none => decide (coldFrom ≤ tokens) || decide (threshold f ≤ c) := rfl
 
 theorem coldWorth_cost_monotone {f : CacheFacts} {tokens c₁ c₂ : Nat} (le : c₁ ≤ c₂)
     (h : coldWorth (f.withCost (some c₁)) tokens = true) : coldWorth (f.withCost (some c₂)) tokens = true := by
@@ -109,11 +115,20 @@ theorem coldWorth_cost_monotone {f : CacheFacts} {tokens c₁ c₂ : Nat} (le : 
   | some v => rw [ho] at h; exact h
   | none =>
     rw [ho] at h
-    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at h ⊢
-    obtain ⟨en, (zero | big) | priced⟩ := h
-    · exact ⟨en, Or.inl (Or.inl zero)⟩
-    · exact ⟨en, Or.inl (Or.inr big)⟩
-    · exact ⟨en, Or.inr (Nat.le_trans priced le)⟩
+    by_cases he : f.enabled = true
+    · simp only [he, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h ⊢
+      by_cases hz : (threshold f == 0) = true
+      · simp only [hz, ↓reduceIte]
+      · simp only [hz, Bool.false_eq_true, ↓reduceIte] at h ⊢
+        cases hm : marginalWorth f with
+        | some w => rw [hm] at h; exact h
+        | none =>
+          rw [hm] at h
+          simp only [Bool.or_eq_true, decide_eq_true_eq] at h ⊢
+          rcases h with big | priced
+          · exact Or.inl big
+          · exact Or.inr (Nat.le_trans priced le)
+    · simp [he] at h
 
 theorem expired_withCost (f : CacheFacts) (c : Call) (cost : Option Nat) :
     expired (f.withCost cost) c = expired f c := rfl
@@ -191,5 +206,117 @@ theorem clear_first {s : PolicyState} {f : CacheFacts} (asked : f.manual = some 
 /-- A pending overflow recovery wins over every automatic reason. -/
 theorem overflow_first {s : PolicyState} {f : CacheFacts} (asked : f.manual = none)
     (pending : s.overflow = true) : trigger s f = some .overflow := by simp [trigger, asked, pending]
+
+/-! ### Marginal cost sizing -/
+
+theorem coldWorth_marginal_none {f : CacheFacts} {tokens : Nat}
+    (h : f.evictableTokens = none) :
+    coldWorth f tokens =
+      match f.override with
+      | some choice => choice
+      | none => f.enabled && (threshold f == 0 || decide (coldFrom ≤ tokens) || pricedAbove f) := by
+  unfold coldWorth
+  cases f.override with
+  | some choice => rfl
+  | none =>
+    have hm : marginalWorth f = none := by simp [marginalWorth, h]
+    rw [hm]
+    cases f.enabled <;> cases (threshold f == 0) <;> simp
+
+/-- Under marginal mode with positive threshold and no session override, `cold_cache` requires
+both sufficient evictable tokens and net cost savings reaching the threshold. -/
+theorem cold_marginal_requires_both {f : CacheFacts} {c : Call}
+    {evictable keepCost handoverCost : Nat}
+    (no_ov : f.override = none) (pos : threshold f > 0)
+    (he : f.evictableTokens = some evictable)
+    (hk : f.keepCostMicros = some keepCost)
+    (hh : f.handoverCostMicros = some handoverCost)
+    (h : cold f c = true) :
+    f.marginalMinTokens.getD coldFrom ≤ evictable ∧ threshold f ≤ keepCost - handoverCost := by
+  have hnz : (threshold f == 0) = false := by
+    simp [Nat.ne_of_gt pos]
+  unfold cold coldWorth at h
+  simp only [no_ov, Bool.and_eq_true] at h
+  have hw := h.2
+  by_cases hen : f.enabled = true
+  · simp only [hen, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hnz, marginalWorth, he, hk, hh,
+      Bool.and_eq_true, decide_eq_true_eq] at hw
+    exact hw
+  · simp [hen] at hw
+
+/-- Larger `evictableTokens` never turns marginal `cold_cache` off. -/
+theorem cold_marginal_evictable_monotone {f : CacheFacts} {c : Call} {e₁ e₂ : Nat} (le : e₁ ≤ e₂)
+    (h : cold { f with evictableTokens := some e₁ } c = true) :
+    cold { f with evictableTokens := some e₂ } c = true := by
+  unfold cold coldWorth at h ⊢
+  simp only [Bool.and_eq_true] at h ⊢
+  refine ⟨h.1, ?_⟩
+  have hw := h.2
+  cases ho : f.override with
+  | some v => simpa [ho] using hw
+  | none =>
+    simp only [ho, threshold] at hw ⊢
+    by_cases hen : f.enabled = true
+    · simp only [hen, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hw ⊢
+      by_cases hz : (f.threshold.getD defaultThreshold == 0) = true
+      · simp only [hz, ↓reduceIte]
+      · simp only [hz, Bool.false_eq_true, ↓reduceIte, marginalWorth, threshold] at hw ⊢
+        cases hk : f.keepCostMicros <;> cases hh : f.handoverCostMicros <;> simp only [hk, hh] at hw ⊢
+        · exact hw
+        · exact hw
+        · exact hw
+        · simp only [Bool.and_eq_true, decide_eq_true_eq] at hw ⊢
+          exact ⟨Nat.le_trans hw.1 le, hw.2⟩
+    · simp [hen] at hw
+
+/-- Larger `keepCostMicros` never turns marginal `cold_cache` off. -/
+theorem cold_marginal_keepCost_monotone {f : CacheFacts} {c : Call} {k₁ k₂ : Nat} (le : k₁ ≤ k₂)
+    (h : cold { f with keepCostMicros := some k₁ } c = true) :
+    cold { f with keepCostMicros := some k₂ } c = true := by
+  unfold cold coldWorth at h ⊢
+  simp only [Bool.and_eq_true] at h ⊢
+  refine ⟨h.1, ?_⟩
+  have hw := h.2
+  cases ho : f.override with
+  | some v => simpa [ho] using hw
+  | none =>
+    simp only [ho, threshold] at hw ⊢
+    by_cases hen : f.enabled = true
+    · simp only [hen, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hw ⊢
+      by_cases hz : (f.threshold.getD defaultThreshold == 0) = true
+      · simp only [hz, ↓reduceIte]
+      · simp only [hz, Bool.false_eq_true, ↓reduceIte, marginalWorth, threshold] at hw ⊢
+        cases he : f.evictableTokens <;> cases hh : f.handoverCostMicros <;> simp only [he, hh] at hw ⊢
+        · exact hw
+        · exact hw
+        · exact hw
+        · simp only [Bool.and_eq_true] at hw ⊢
+          exact ⟨hw.1, decide_eq_true (Nat.le_trans (of_decide_eq_true hw.2) (Nat.sub_le_sub_right le _))⟩
+    · simp [hen] at hw
+
+/-- Larger `handoverCostMicros` never makes marginal `cold_cache` more aggressive. -/
+theorem cold_marginal_handoverCost_antitone {f : CacheFacts} {c : Call} {h₁ h₂ : Nat} (le : h₁ ≤ h₂)
+    (h : cold { f with handoverCostMicros := some h₂ } c = true) :
+    cold { f with handoverCostMicros := some h₁ } c = true := by
+  unfold cold coldWorth at h ⊢
+  simp only [Bool.and_eq_true] at h ⊢
+  refine ⟨h.1, ?_⟩
+  have hw := h.2
+  cases ho : f.override with
+  | some v => simpa [ho] using hw
+  | none =>
+    simp only [ho, threshold] at hw ⊢
+    by_cases hen : f.enabled = true
+    · simp only [hen, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hw ⊢
+      by_cases hz : (f.threshold.getD defaultThreshold == 0) = true
+      · simp only [hz, ↓reduceIte]
+      · simp only [hz, Bool.false_eq_true, ↓reduceIte, marginalWorth, threshold] at hw ⊢
+        cases he : f.evictableTokens <;> cases hk : f.keepCostMicros <;> simp only [he, hk] at hw ⊢
+        · exact hw
+        · exact hw
+        · exact hw
+        · simp only [Bool.and_eq_true] at hw ⊢
+          exact ⟨hw.1, decide_eq_true (Nat.le_trans (of_decide_eq_true hw.2) (Nat.sub_le_sub_left le _))⟩
+    · simp [hen] at hw
 
 end VerifiedKernel.Session.HandoverPolicy

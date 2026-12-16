@@ -15,7 +15,7 @@ defmodule SalixIM.Provider.Slack do
 
   alias SalixIM.MentionReplyLatency
   alias SalixIM.MessageRenderer.{Input, Surface}
-  alias SalixIM.Provider.Slack.{API, ConversationIngress, MessageRead}
+  alias SalixIM.Provider.Slack.{API, ConversationIngress, MessageRead, PersonalMessages}
   alias SalixIM.Provider.Slack.QuestionCard, as: SlackQuestionCard
   alias SalixIM.Provider.Slack.MessageRenderer, as: SlackMessageRenderer
   alias SalixStore.SlackRouterThreadParticipations
@@ -252,28 +252,41 @@ defmodule SalixIM.Provider.Slack do
          {:ok, rendered} <- with_question(rendered, question),
          {:ok, token} <- slack_token(tenant, connect),
          method = if(action == :post, do: "chat.postMessage", else: "chat.update"),
+         tool_post_reconcile? =
+           action == :post and
+             block_policy in [:tool_noninteractive, :product_noninteractive] and
+             is_nil(slack_metadata(params["metadata"])),
+         {post_metadata, reconcile_ctx} =
+           build_post_reconcile_metadata(tool_post_reconcile?, params),
          body = %{
            "channel" => channel,
            "thread_ts" => if(action == :post, do: presence(str(params["thread_ts"]))),
            "ts" => if(action == :update, do: message_ts),
            "text" => rendered.text,
            "blocks" => rendered.blocks,
-           "metadata" => slack_metadata(params["metadata"]),
+           "metadata" => post_metadata,
            "unfurl_links" => optional_boolean(params["unfurl_links"]),
            "unfurl_media" => optional_boolean(params["unfurl_media"])
          },
          {:ok, response} <-
-           slack_request(
+           dispatch_slack_write(
              token,
+             channel,
              method,
              body,
              Keyword.put_new(
                request_opts,
                :ambiguous_write?,
-               durable_delivery_metadata?(params["metadata"])
-             )
+               tool_post_reconcile? or durable_delivery_metadata?(params["metadata"])
+             ),
+             reconcile_ctx
            ) do
-      result = {:ok, Map.take(response, ["channel", "ts"])}
+      result =
+        {:ok,
+         response
+         |> Map.take(["channel", "ts", "reconciled"])
+         |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+         |> Map.new()}
 
       if action == :post,
         do: MentionReplyLatency.slack_reply(connect, params["thread_ts"], result)
@@ -508,6 +521,12 @@ defmodule SalixIM.Provider.Slack do
           SalixIM.GroupTriage.SlackDigestSnapshot.snapshot(scope, tenant, connect, params)
 
         _other ->
+          params =
+            if is_map(params) and not Map.has_key?(params, "__tool_call_id") and
+                 is_binary(scope[:tool_call_id]),
+               do: Map.put(params, "__tool_call_id", scope[:tool_call_id]),
+               else: params
+
           call(agent_id, tenant, connect, api, params)
       end
     end)
@@ -594,17 +613,53 @@ defmodule SalixIM.Provider.Slack do
                ),
              {:ok, token} <- slack_token(tenant, connect),
              {:ok, user} <- slack_request(token, "users.info", %{"user" => user_id}),
+             :ok <- ensure_slack_user_active(user, user_id),
              :ok <- dm_recipient_matches(slack_user_summary(user), recipient),
              {:ok, conversation} <-
                slack_request(token, "conversations.open", %{"users" => user_id}),
-             {:ok, channel_id} <- dm_channel_id(conversation),
-             {:ok, resp} <-
-               slack_request(token, "chat.postMessage", %{
-                 "channel" => channel_id,
-                 "text" => rendered.text,
-                 "blocks" => rendered.blocks
-               }) do
-          {:ok, %{"channel" => resp["channel"], "ts" => resp["ts"]}}
+             {:ok, channel_id} <- dm_channel_id(conversation) do
+          op_ref =
+            PersonalMessages.operation_ref(
+              presence(str(params["idempotency_key"])) ||
+                presence(str(params["__tool_call_id"]))
+            )
+
+          before_oldest = PersonalMessages.reconcile_oldest_ts()
+
+          case slack_request(
+                 token,
+                 "chat.postMessage",
+                 %{
+                   "channel" => channel_id,
+                   "text" => rendered.text,
+                   "blocks" => rendered.blocks,
+                   "metadata" => PersonalMessages.delivery_metadata(op_ref)
+                 },
+                 ambiguous_write?: true
+               ) do
+            {:ok, resp} ->
+              {:ok, %{"channel" => resp["channel"], "ts" => resp["ts"]}}
+
+            {:error, {:ambiguous, _reason}} ->
+              case PersonalMessages.find_delivery_message(
+                     token,
+                     channel_id,
+                     nil,
+                     op_ref,
+                     oldest: before_oldest
+                   ) do
+                {:ok, msg} ->
+                  {:ok, %{"channel" => channel_id, "ts" => msg["ts"], "reconciled" => true}}
+
+                _not_found ->
+                  {:error,
+                   "unknown_delivery_outcome_do_not_retry: Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+                     "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user."}
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
         end
       end
 
@@ -1016,9 +1071,8 @@ defmodule SalixIM.Provider.Slack do
            {:ok, token} <- slack_token(tenant, connect),
            {:ok, uploaded_files} <- stage_slack_file_uploads(agent_id, token, files),
            {:ok, resp} <-
-             slack_request(
+             complete_slack_file_upload(
                token,
-               "files.completeUploadExternal",
                Map.merge(
                  %{
                    "files" => Enum.map(uploaded_files, &slack_completed_file/1),
@@ -1047,6 +1101,21 @@ defmodule SalixIM.Provider.Slack do
     )
 
     result
+  end
+
+  defp complete_slack_file_upload(token, body) do
+    case slack_request(token, "files.completeUploadExternal", body, ambiguous_write?: true) do
+      {:ok, resp} ->
+        {:ok, resp}
+
+      {:error, {:ambiguous, _reason}} ->
+        {:error,
+         "unknown_delivery_outcome_do_not_retry: Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+           "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user."}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp render_slack_upload_comment(value) do
@@ -1312,6 +1381,59 @@ defmodule SalixIM.Provider.Slack do
     case str(conversation["id"]) do
       "" -> {:error, "Slack did not return a DM channel"}
       id -> {:ok, id}
+    end
+  end
+
+  defp build_post_reconcile_metadata(true, params) do
+    op_ref =
+      PersonalMessages.operation_ref(
+        presence(str(params["idempotency_key"])) ||
+          presence(str(params["__tool_call_id"]))
+      )
+
+    {PersonalMessages.delivery_metadata(op_ref),
+     %{
+       op_ref: op_ref,
+       thread_ts: presence(str(params["thread_ts"])),
+       oldest: PersonalMessages.reconcile_oldest_ts()
+     }}
+  end
+
+  defp build_post_reconcile_metadata(false, params),
+    do: {slack_metadata(params["metadata"]), nil}
+
+  defp dispatch_slack_write(token, _channel, method, body, request_opts, nil) do
+    slack_request(token, method, body, request_opts)
+  end
+
+  defp dispatch_slack_write(token, channel, method, body, request_opts, %{
+         op_ref: op_ref,
+         thread_ts: thread_ts,
+         oldest: oldest
+       }) do
+    case slack_request(token, method, body, request_opts) do
+      {:ok, resp} ->
+        {:ok, resp}
+
+      {:error, {:ambiguous, _reason}} ->
+        case PersonalMessages.find_delivery_message(
+               token,
+               channel,
+               thread_ts,
+               op_ref,
+               oldest: oldest
+             ) do
+          {:ok, msg} ->
+            {:ok, %{"channel" => channel, "ts" => msg["ts"], "reconciled" => true}}
+
+          _not_found ->
+            {:error,
+             "unknown_delivery_outcome_do_not_retry: Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+               "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user."}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
@@ -1592,12 +1714,35 @@ defmodule SalixIM.Provider.Slack do
     |> put_present("title", profile["title"])
   end
 
+  defp ensure_slack_user_active(%{"deleted" => true}, user_id),
+    do: {:error, "Slack user #{user_id} is deactivated/deleted; nothing was sent."}
+
+  defp ensure_slack_user_active(_user, _user_id), do: :ok
+
   # A DM goes to whoever `user_id` names, so the caller also says whom it
   # means, and a user it does not match is refused before anything is sent.
-  # The match is the one `slack.list_users` uses for its query, without the
-  # id and title, so an id a model guessed is caught however it was written.
+  # When `recipient` contains `"@"` (an email address), require an exact
+  # case-insensitive match against `profile.email` to prevent substring false
+  # positives (e.g. `bob@a.com` matching `superbob@a.com`). Otherwise match
+  # against the user's name/display_name/real_name/email without id/title.
   defp dm_recipient_matches(entry, recipient) do
-    if slack_user_matches_query?(Map.drop(entry, ["id", "title"]), recipient) do
+    raw_lower = recipient |> str() |> String.trim() |> String.downcase()
+    normalized = normalize_slack_user_query(recipient)
+
+    matched? =
+      if Regex.match?(~r/^[^@\s]+@[^@\s]+\.[^@\s]+$/, raw_lower) do
+        case presence(str(entry["email"])) do
+          email when is_binary(email) -> normalize_slack_user_query(email) == normalized
+          _ -> false
+        end
+      else
+        ["name", "display_name", "real_name", "email"]
+        |> Enum.map(&(entry |> Map.get(&1) |> str() |> normalize_slack_user_query()))
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.any?(&(&1 == normalized))
+      end
+
+    if matched? do
       :ok
     else
       names =

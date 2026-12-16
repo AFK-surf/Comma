@@ -1740,7 +1740,11 @@ defmodule SalixAgent.RoundRuntimeTest do
         &(&1[:content_kind] == "model_context")
       )
 
-    assert length(context_messages) == 1
+    assert Enum.sort(Enum.map(context_messages, & &1[:type])) == [
+             "capability_baseline",
+             "time_context"
+           ]
+
     assert Enum.all?(context_messages, &(&1[:role] == "runtime"))
     roles = Enum.map(conversation_messages, & &1[:role])
     assert roles == ["user", "assistant", "tool", "runtime", "assistant"]

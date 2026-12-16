@@ -1,8 +1,11 @@
 import {
+  browserAgentControlConsolePrefix,
   browserInspectionComposerConsolePrefix,
+  defaultCommaClientSettings,
   type BrowserSidebarCloseTabRequest,
   type BrowserSidebarOpenTabRequest,
   type BrowserSidebarState,
+  type CommaClientSettings,
   type SurfaceBounds,
   type SurfaceList,
 } from "@comma/native-bridge";
@@ -1462,6 +1465,813 @@ describe("NativeBrowserSidebarService", () => {
     expect(resumed).toMatchObject({ tabId: "tab-a", title: "Linear" });
     expect("error" in resumed).toBe(false);
     expect(cdp.isAttached()).toBe(true);
+  });
+
+  it("lazily creates, positions, Z-orders, syncs settings, handles actions, and cleans up the floating agent-control overlay", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock, withAgentControlOverlay: true });
+
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a",
+      visible: true,
+    });
+    // Idle tab never allocates an overlay view.
+    expect(harness.agentControlOverlayViews).toHaveLength(0);
+
+    // Agent activates presence -> lazily creates one overlay view, hidden until ready+layout.
+    const viewA = harness.views[0]!;
+    const cdpA = viewA.webContents.debugger;
+    cdpA.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-a",
+    });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+    const overlay = harness.agentControlOverlayViews[0]!;
+    expect(overlay.webContents.loadURL).toHaveBeenCalledWith(
+      "assets://./#/browser-agent-control"
+    );
+    expect(overlay.getVisible()).toBe(false);
+
+    // Overlay reports ready -> Main pushes agentControl (presented: false) + clientSettings; still hidden until layout.
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({ type: "ready" })}`,
+    });
+    expect(overlay.webContents.executeJavaScript).toHaveBeenCalledWith(
+      expect.stringContaining('"agentControl":"agent"')
+    );
+    expect(overlay.webContents.executeJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('"presented":false')
+    );
+    expect(overlay.getVisible()).toBe(false);
+
+    // Overlay reports layout -> centered at bottom of browser bounds, shown, and presented with enter animation.
+    const shownStatePromise = harness.nextState();
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(true);
+    expect(overlay.webContents.executeJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('"presented":true')
+    );
+    expect(overlay.webContents.executeJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('"animate":true')
+    );
+    expect(overlay.getBounds()).toEqual({
+      height: 64,
+      width: 260,
+      x: 400 + (500 - 260) / 2,
+      y: 100 + 600 - 64,
+    });
+    const shownState = await shownStatePromise;
+    expect(shownState.agentControlOverlayActive).toBe(true);
+
+    // Inspection composer hides the floating overlay while open and restores it on close.
+    const composer = await harness.composerCreated;
+    composer.emitStateChange("console-message", {
+      message: `${browserInspectionComposerConsolePrefix}${JSON.stringify({ height: 88, type: "layout" })}`,
+    });
+    answerPageScripts(viewA.webContents, {
+      rects: [{ height: 40, width: 120, x: 40, y: 40 }],
+      selections: [
+        {
+          element: {
+            attributes: {},
+            rect: { height: 40, width: 120, x: 40, y: 40 },
+            selector: "button",
+            tagName: "button",
+          },
+          inspectionId: "inspect-overlay-hide",
+          page: { url: "https://example.com/a" },
+          status: "selected",
+        },
+      ],
+    });
+    const composerFocused = nextFocus(composer.webContents);
+    const inspection = harness.service.inspect({
+      action: "start",
+      sessionId: "host-a",
+    });
+    await composerFocused;
+    expect(overlay.getVisible()).toBe(false);
+    composer.emitStateChange("console-message", {
+      message: `${browserInspectionComposerConsolePrefix}${JSON.stringify({
+        message: "Explain this button",
+        type: "submit",
+      })}`,
+    });
+    await expect(inspection).resolves.toMatchObject({ status: "selected" });
+    // Temporary hide (inspection composer) preserves layoutReady and restores immediately without a new layout round-trip.
+    expect(overlay.getVisible()).toBe(true);
+
+    // Narrow viewport clamps width to browserBounds.width - 8 and pushes maxWidth.
+    await harness.service.update({
+      bounds: { height: 400, width: 220, x: 400, y: 100 },
+      sessionId: "host-a",
+    });
+    expect(overlay.getVisible()).toBe(true);
+    expect(overlay.webContents.executeJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('"maxWidth":212')
+    );
+    expect(overlay.getBounds()).toEqual({
+      height: 64,
+      width: 212,
+      x: 404,
+      y: 100 + 400 - 64,
+    });
+
+    // Tiny viewport (<160w or <96h) hides overlay.
+    await harness.service.update({
+      bounds: { height: 400, width: 150, x: 400, y: 100 },
+      sessionId: "host-a",
+    });
+    expect(overlay.getVisible()).toBe(false);
+
+    // Restore normal bounds -> visible again.
+    await harness.service.update({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+    });
+    expect(overlay.getVisible()).toBe(true);
+
+    // Hiding tab (e.g. modal suppression) hides overlay and clears agentControlOverlayActive.
+    const hiddenState = await harness.service.update({
+      sessionId: "host-a",
+      visible: false,
+    });
+    expect(overlay.getVisible()).toBe(false);
+    expect(hiddenState.agentControlOverlayActive).toBeUndefined();
+
+    // Showing tab restores immediately in the same turn without waiting for a new layout message.
+    const restoredState = await harness.service.update({
+      sessionId: "host-a",
+      visible: true,
+    });
+    expect(overlay.getVisible()).toBe(true);
+    expect(restoredState.agentControlOverlayActive).toBe(true);
+    expect(harness.owner.children.at(-1)).toBe(overlay);
+
+    // Switching to another idle tab hides the overlay without recreating it.
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-b",
+      tabId: "tab-b",
+      url: "https://example.com/b",
+      visible: true,
+    });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+    expect(overlay.getVisible()).toBe(false);
+
+    // Switching back to tab-a raises the overlay above tab-a and waits for fresh layout,
+    // then restores silently (animate: false) since tab-a already presented the pill.
+    await harness.service.update({ sessionId: "host-a", visible: true });
+    expect(overlay.getVisible()).toBe(false);
+    expect(harness.owner.children.at(-1)).toBe(overlay);
+    const tabARestoredState = harness.nextState(
+      (state) => state.agentControlOverlayActive === true
+    );
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    await tabARestoredState;
+    expect(overlay.getVisible()).toBe(true);
+    expect(lastOverlayDetail(overlay)).toMatchObject({
+      agentControl: "agent",
+      animate: false,
+      sessionId: "host-a",
+    });
+
+    // Client settings change propagates to the overlay.
+    const darkSettings: CommaClientSettings = {
+      ...defaultCommaClientSettings,
+      appearance: {
+        ...defaultCommaClientSettings.appearance,
+        theme: "dark",
+      },
+    };
+    harness.emitClientSettings(darkSettings);
+    expect(overlay.webContents.executeJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('"theme":"dark"')
+    );
+
+    // Clicking Take control in the overlay switches to human and focuses page.
+    const takeDetail = lastOverlayDetail(overlay);
+    const takeStatePromise = harness.nextState();
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        action: "take",
+        generation: takeDetail.stateGeneration,
+        sessionId: takeDetail.sessionId,
+        type: "action",
+      })}`,
+    });
+    const takenState = await takeStatePromise;
+    expect(takenState.agentControl).toBe("human");
+    expect(takenState.agentControlOverlayActive).toBe(true);
+    expect(cdpA.isAttached()).toBe(false);
+    expect(viewA.webContents.focus).toHaveBeenCalled();
+
+    // Delayed overlay action for tab-a delivered after switching to human-controlled tab-b
+    // is rejected by sessionId + stateGeneration fencing and mutates neither tab.
+    const humanADetail = lastOverlayDetail(overlay);
+    await harness.service.update({ sessionId: "host-b", visible: true });
+    const viewB = harness.views[1]!;
+    const cdpB = viewB.webContents.debugger;
+    cdpB.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-b" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-b" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-b",
+    });
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-b" });
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        action: "return",
+        generation: humanADetail.stateGeneration,
+        sessionId: "host-a",
+        type: "action",
+      })}`,
+    });
+    const bAfterStale = await harness.service.update({
+      sessionId: "host-b",
+      visible: true,
+    });
+    expect(bAfterStale.agentControl).toBe("human");
+    expect(bAfterStale.agentControlReturnRevision).toBeUndefined();
+    const aAfterStale = await harness.service.update({
+      sessionId: "host-a",
+      visible: true,
+    });
+    expect(aAfterStale.agentControl).toBe("human");
+    expect(aAfterStale.agentControlReturnRevision).toBeUndefined();
+
+    // Clicking Return to agent starts ontological exit animation (view stays visible
+    // briefly while presented:false plays, then hides when overlay emits "exited"),
+    // and increments agentControlReturnRevision once even on duplicate return clicks.
+    const returnDetail = lastOverlayDetail(overlay);
+    const returnStatePromise = harness.nextState(
+      (state) => state.agentControlReturnRevision === 1
+    );
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        action: "return",
+        generation: returnDetail.stateGeneration,
+        sessionId: returnDetail.sessionId,
+        type: "action",
+      })}`,
+    });
+    const returnedState = await returnStatePromise;
+    expect(returnedState.agentControl).toBeUndefined();
+    expect(returnedState.agentControlReturnRevision).toBe(1);
+    expect(returnedState.agentControlOverlayActive).toBeUndefined();
+    // Still visible while exit transition plays with exitGeneration: 1.
+    expect(overlay.getVisible()).toBe(true);
+    expect(overlay.webContents.executeJavaScript).toHaveBeenLastCalledWith(
+      expect.stringContaining('"exitGeneration":1')
+    );
+
+    // Stale generation is ignored; matching generation finishes exit and hides view.
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        generation: 99,
+        type: "exited",
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(true);
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        generation: 1,
+        type: "exited",
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(false);
+
+    const duplicateReturn = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(duplicateReturn.agentControlReturnRevision).toBe(1);
+
+    // Re-activating agent presence after return keeps overlay hidden until fresh layout.
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "2" },
+      tabId: "tab-a",
+    });
+    expect(overlay.getVisible()).toBe(false);
+    const reActivatedState = harness.nextState(
+      (state) => state.agentControlOverlayActive === true
+    );
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    await reActivatedState;
+    expect(overlay.getVisible()).toBe(true);
+
+    // Interrupting an in-flight exit with a new agent command cancels the exit timer
+    // and keeps the overlay visible; a stale exited message is ignored.
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    await harness.service.setAgentControl({ action: "return", sessionId: "host-a" });
+    expect(overlay.getVisible()).toBe(true);
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "3" },
+      tabId: "tab-a",
+    });
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        generation: 2,
+        type: "exited",
+      })}`,
+    });
+    await clock.advanceTo(clock.now() + 300);
+    expect(overlay.getVisible()).toBe(true);
+
+    // Clock fallback (260ms) finishes exit cleanly if the overlay never reports "exited".
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    await harness.service.setAgentControl({ action: "return", sessionId: "host-a" });
+    expect(overlay.getVisible()).toBe(true);
+    await clock.advanceTo(clock.now() + 260);
+    expect(overlay.getVisible()).toBe(false);
+
+    // Hiding the tab (visible: false) during an in-flight exit hides immediately without leaking.
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "4" },
+      tabId: "tab-a",
+    });
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(true);
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    await harness.service.setAgentControl({ action: "return", sessionId: "host-a" });
+    expect(overlay.getVisible()).toBe(true);
+    await harness.service.update({ sessionId: "host-a", visible: false });
+    expect(overlay.getVisible()).toBe(false);
+    await harness.service.update({ sessionId: "host-a", visible: true });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "5" },
+      tabId: "tab-a",
+    });
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(true);
+
+    // Closing and reopening the same sessionId keeps agentControlReturnRevision globally monotonic.
+    const revBeforeClose = (
+      await harness.service.setAgentControl({ action: "take", sessionId: "host-a" })
+    ).agentControlReturnRevision;
+    const revOnReturn = (
+      await harness.service.setAgentControl({ action: "return", sessionId: "host-a" })
+    ).agentControlReturnRevision!;
+    expect(revOnReturn).toBeGreaterThan(revBeforeClose ?? 0);
+    await harness.service.close({ sessionId: "host-a" });
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a-reopened",
+      visible: true,
+    });
+    const reopenedViewA = harness.views.at(-1)!;
+    reopenedViewA.webContents.debugger.sendCommand.mockImplementation(
+      async (method) => {
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "main", loaderId: "doc-reopened" } } };
+        }
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+        if (method === "Page.addScriptToEvaluateOnNewDocument") {
+          return { identifier: "script-reopened" };
+        }
+        return { result: { value: 1 } };
+      }
+    );
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "6" },
+      tabId: "tab-a",
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    const revAfterReopen = (
+      await harness.service.setAgentControl({ action: "return", sessionId: "host-a" })
+    ).agentControlReturnRevision!;
+    expect(revAfterReopen).toBe(revOnReturn + 1);
+    await clock.advanceTo(clock.now() + 260);
+
+    // Re-enter agent presence, then crash overlay -> immediately degrades to inline fallback
+    // without rebuilding in a loop; a fresh control cycle later recovers a healthy overlay.
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "7" },
+      tabId: "tab-a",
+    });
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(true);
+
+    const unavailableStatePromise = harness.nextState(
+      (state) => state.agentControlOverlayUnavailable === true
+    );
+    overlay.emitStateChange("render-process-gone", { reason: "crashed" });
+    expect(overlay.webContents.close).toHaveBeenCalled();
+    const unavailableState = await unavailableStatePromise;
+    expect(unavailableState.agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    // Return control clears unavailable so a brand-new control cycle can use the floating overlay again.
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    await harness.service.setAgentControl({ action: "return", sessionId: "host-a" });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "8" },
+      tabId: "tab-a",
+    });
+    expect(harness.agentControlOverlayViews).toHaveLength(2);
+    const freshOverlay = harness.agentControlOverlayViews[1]!;
+    freshOverlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({ type: "ready" })}`,
+    });
+    freshOverlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    expect(freshOverlay.getVisible()).toBe(true);
+
+    // Disposing the owner window cleans up cleanly.
+    await harness.service.disposeOwner("win_main");
+    expect(freshOverlay.webContents.close).toHaveBeenCalled();
+    await harness.service.dispose();
+    expect(harness.releaseClientSettingsListener).toHaveBeenCalledOnce();
+  });
+
+  it("degrades immediately on ready-then-crash without rebuilding a second overlay view", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock, withAgentControlOverlay: true });
+
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a",
+      visible: true,
+    });
+    const viewA = harness.views[0]!;
+    viewA.webContents.debugger.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-a",
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const unavailablePromise = harness.nextState(
+      (state) => state.agentControlOverlayUnavailable === true
+    );
+    const firstOverlay = harness.agentControlOverlayViews[0]!;
+    firstOverlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({ type: "ready" })}`,
+    });
+    firstOverlay.emitStateChange("render-process-gone", { reason: "crashed" });
+    const unavailableState = await unavailablePromise;
+    expect(unavailableState.agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const returned = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(returned.agentControl).toBeUndefined();
+    expect(returned.agentControlReturnRevision).toBe(1);
+    const duplicate = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(duplicate.agentControlReturnRevision).toBe(1);
+
+    await harness.service.dispose();
+  });
+
+  it("degrades immediately when presented:true executeJavaScript rejects after layout", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock, withAgentControlOverlay: true });
+
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a",
+      visible: true,
+    });
+    const viewA = harness.views[0]!;
+    viewA.webContents.debugger.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-a",
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const overlay = harness.agentControlOverlayViews[0]!;
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({ type: "ready" })}`,
+    });
+    // Next push (presented: true after layout) rejects.
+    overlay.webContents.executeJavaScript.mockRejectedValueOnce(
+      new Error("present push rejected")
+    );
+    const unavailablePromise = harness.nextState(
+      (state) => state.agentControlOverlayUnavailable === true
+    );
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    const unavailableState = await unavailablePromise;
+    expect(unavailableState.agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const returned = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(returned.agentControl).toBeUndefined();
+    expect(returned.agentControlReturnRevision).toBe(1);
+
+    await harness.service.dispose();
+  });
+
+  it("keeps the 3000ms startup watchdog armed across did-start-loading and degrades if ready never arrives", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock, withAgentControlOverlay: true });
+
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a",
+      visible: true,
+    });
+    const viewA = harness.views[0]!;
+    viewA.webContents.debugger.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-a",
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    // Real Chromium emits did-start-loading during loadURL; watchdog must NOT be cancelled.
+    const overlay = harness.agentControlOverlayViews[0]!;
+    overlay.emitStateChange("did-start-loading");
+
+    const unavailablePromise = harness.nextState(
+      (state) => state.agentControlOverlayUnavailable === true
+    );
+    await clock.advanceTo(clock.now() + 3_000);
+    const unavailableState = await unavailablePromise;
+    expect(unavailableState.agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const returned = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(returned.agentControl).toBeUndefined();
+    expect(returned.agentControlReturnRevision).toBe(1);
+
+    await harness.service.dispose();
+  });
+
+  it("ignores stale executeJavaScript settlement across did-start-loading so the 3000ms watchdog still degrades", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock, withAgentControlOverlay: true });
+
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a",
+      visible: true,
+    });
+    const viewA = harness.views[0]!;
+    viewA.webContents.debugger.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-a",
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const overlay = harness.agentControlOverlayViews[0]!;
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({ type: "ready" })}`,
+    });
+
+    const stalePresentPush = deferred<unknown>();
+    overlay.webContents.executeJavaScript.mockReturnValueOnce(stalePresentPush.promise);
+    overlay.emitStateChange("console-message", {
+      message: `${browserAgentControlConsolePrefix}${JSON.stringify({
+        height: 64,
+        type: "layout",
+        width: 260,
+      })}`,
+    });
+    expect(overlay.getVisible()).toBe(true);
+
+    // Reload starts before the previous document's presented:true push settles.
+    overlay.emitStateChange("did-start-loading");
+    expect(overlay.getVisible()).toBe(false);
+
+    // Settling the stale push must NOT clear the new document's 3000ms watchdog.
+    stalePresentPush.resolve(undefined);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const unavailablePromise = harness.nextState(
+      (state) => state.agentControlOverlayUnavailable === true
+    );
+    await clock.advanceTo(clock.now() + 3_000);
+    const unavailableState = await unavailablePromise;
+    expect(unavailableState.agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const returned = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(returned.agentControl).toBeUndefined();
+    expect(returned.agentControlReturnRevision).toBe(1);
+    const duplicate = await harness.service.setAgentControl({
+      action: "return",
+      sessionId: "host-a",
+    });
+    expect(duplicate.agentControlReturnRevision).toBe(1);
+
+    await harness.service.dispose();
+  });
+
+  it("preserves per-tab degraded overlay state across switching to an idle tab and back", async () => {
+    const clock = new ManualMainClock();
+    const harness = await createHarness({ clock, withAgentControlOverlay: true });
+
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-a",
+      tabId: "tab-a",
+      url: "https://example.com/a",
+      visible: true,
+    });
+    await harness.service.open({
+      bounds: { height: 600, width: 500, x: 400, y: 100 },
+      sessionId: "host-b",
+      tabId: "tab-b",
+      url: "https://example.com/b",
+      visible: false,
+    });
+    await harness.service.update({ sessionId: "host-a", visible: true });
+
+    const viewA = harness.views[0]!;
+    viewA.webContents.debugger.sendCommand.mockImplementation(async (method) => {
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main", loaderId: "doc-1" } } };
+      }
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 1 };
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-1" };
+      }
+      return { result: { value: 1 } };
+    });
+    await harness.service.sendClientCdpCommand({
+      method: "Runtime.evaluate",
+      params: { expression: "1" },
+      tabId: "tab-a",
+    });
+    await harness.service.setAgentControl({ action: "take", sessionId: "host-a" });
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    const unavailablePromise = harness.nextState(
+      (state) => state.agentControlOverlayUnavailable === true
+    );
+    harness.agentControlOverlayViews[0]!.emitStateChange("render-process-gone", {
+      reason: "crashed",
+    });
+    expect((await unavailablePromise).agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    // Switch to idle tab B, then back to degraded tab A: A stays degraded with no new view.
+    await harness.service.update({ sessionId: "host-b", visible: true });
+    const backToA = await harness.service.update({
+      sessionId: "host-a",
+      visible: true,
+    });
+    expect(backToA.agentControl).toBe("human");
+    expect(backToA.agentControlOverlayUnavailable).toBe(true);
+    expect(harness.agentControlOverlayViews).toHaveLength(1);
+
+    await harness.service.dispose();
   });
 
   it("degrades safely when the debugger detaches externally and recovers on the next command", async () => {
@@ -3039,6 +3849,7 @@ async function createHarness({
   onClientCloseTabRequested,
   onClientOpenTabRequested,
   onBrowserSidebarStateChanged,
+  withAgentControlOverlay,
 }: {
   clock?: MainClock | undefined;
   dropWebContentsFromViewOnDestroy?: boolean | undefined;
@@ -3052,6 +3863,7 @@ async function createHarness({
   onBrowserSidebarStateChanged?:
     | ((state: BrowserSidebarState) => Promise<void> | void)
     | undefined;
+  withAgentControlOverlay?: boolean | undefined;
 } = {}) {
   const published: SurfaceList[] = [];
   const surfaceWaiters: Waiters<SurfaceList> = new Set();
@@ -3080,6 +3892,7 @@ async function createHarness({
 
   const views: TestBrowserSidebarView[] = [];
   const composerViews: TestBrowserSidebarView[] = [];
+  const agentControlOverlayViews: TestBrowserSidebarView[] = [];
   const composerCreated = Promise.withResolvers<TestBrowserSidebarView>();
   const createView = vi.fn(() => {
     const view = createTestView(loadNavigation, {
@@ -3094,6 +3907,16 @@ async function createHarness({
     composerCreated.resolve(view);
     return view;
   });
+  const createAgentControlOverlayView = vi.fn(() => {
+    const view = createTestView();
+    agentControlOverlayViews.push(view);
+    return view;
+  });
+  let currentClientSettings: CommaClientSettings = defaultCommaClientSettings;
+  let clientSettingsListener: ((settings: CommaClientSettings) => void) | undefined;
+  const releaseClientSettingsListener = vi.fn(() => {
+    clientSettingsListener = undefined;
+  });
   let unregisterOwner: ((windowId: string) => void) | undefined;
   const releaseOwnerListener = vi.fn();
   const service = new NativeBrowserSidebarService({
@@ -3101,6 +3924,17 @@ async function createHarness({
     createView,
     createComposerView,
     composerUrl: "assets://./#/browser-inspection-composer",
+    ...(withAgentControlOverlay
+      ? {
+          createAgentControlOverlayView,
+          agentControlOverlayUrl: "assets://./#/browser-agent-control",
+          getClientSettings: () => currentClientSettings,
+          subscribeClientSettings: (listener) => {
+            clientSettingsListener = listener;
+            return releaseClientSettingsListener;
+          },
+        }
+      : {}),
     getCallerWindowId: () => "win_main",
     onClientCloseTabRequested,
     onClientOpenTabRequested,
@@ -3118,17 +3952,24 @@ async function createHarness({
   });
 
   return {
+    agentControlOverlayViews,
     createView,
     /** The first composer view, once the service has created it. */
     composerCreated: composerCreated.promise,
     composerViews,
+    emitClientSettings: (settings: CommaClientSettings) => {
+      currentClientSettings = settings;
+      clientSettingsListener?.(settings);
+    },
     /** Resolves with the next sidebar state published after the call. */
-    nextState: () => nextMatch(stateWaiters),
+    nextState: (matches?: (state: BrowserSidebarState) => boolean) =>
+      nextMatch(stateWaiters, matches),
     /** Resolves with the next surface list published after the call that `matches`. */
     nextSurfaces: (matches: (list: SurfaceList) => boolean) =>
       nextMatch(surfaceWaiters, matches),
     owner,
     published,
+    releaseClientSettingsListener,
     releaseOwnerListener,
     service,
     sidebarStates,
@@ -3162,6 +4003,19 @@ function nextFocus(webContents: { focus: Mock }) {
   const focused = Promise.withResolvers<void>();
   webContents.focus.mockImplementationOnce(() => focused.resolve());
   return focused.promise;
+}
+
+function lastOverlayDetail(targetOverlay: TestBrowserSidebarView) {
+  const source = String(
+    targetOverlay.webContents.executeJavaScript.mock.calls.at(-1)?.[0] ?? ""
+  );
+  const match = source.match(/detail:\s*(\{[\s\S]*\})\s*\}\)/);
+  return JSON.parse(match![1]!) as {
+    agentControl?: string | null;
+    animate?: boolean;
+    sessionId?: string | null;
+    stateGeneration?: number;
+  };
 }
 
 function iconResponse(type: string, size = 4) {

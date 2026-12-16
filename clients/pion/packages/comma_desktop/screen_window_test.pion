@@ -1,0 +1,114 @@
+// A computer's screen in a desktop window of its own (screenWindows.ts, ScreenWindowHost.tsx) through the shell and a
+// scripted window book: one window per screen, brought forward when asked again; closed by the system, its screen back
+// in its tab; closed with its tab, another workspace or signing out, nothing of it kept.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_protocol"
+import "signals"
+import "ui"
+import "view"
+
+fn sw_shell(b : comma_bridge::Bridge, book : comma_host::WindowBook) -> (Shell, ui::Tester) {
+  let (updates, _u) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_w, _d) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let shells : Array[Shell] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini)
+    sh.attach(desk=DeskHost::new(b, desk_w, "", book))
+    sh.follow(root)
+    shells.push(sh)
+  })
+  t.frame(ms=16.0)
+  (shells[0], t)
+}
+
+fn sw_screen(b : comma_bridge::Bridge, device : String) -> comma_app_state::ScreenTab {
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen(device, "display")))
+  comma_app_state::ScreenTab::{ device, task: "", screen: "display", apps: [] }
+}
+
+fn sw_key(ws : String, s : comma_app_state::ScreenTab) -> String {
+  ws + "|" + comma_app_state::SideTab::Screen(s).id()
+}
+
+test "P-146 desktop: one window per screen, brought forward when asked again; closed by the system, it is let go" {
+  let b = signed_in_bridge()
+  let m = b.model
+  m.ui.workspace_id.set("ws-one")
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let (sh, t) = sw_shell(b, book)
+  let s = sw_screen(b, "dev_1")
+  t.frame(ms=16.0)
+  let key = sw_key("ws-one", s)
+  debug_assert(sh.open_screen_window(key, s, 960.0, 648.0) && opened == ["screen:" + key], "its window opened")
+  debug_assert(sh.open_screen_window(key, s, 960.0, 648.0) && opened.length() == 1 && book.fronted == 1, "asked again: the same window, forward")
+  debug_assert(!sh.open_screen_window("", s, 960.0, 648.0) && opened.length() == 1, "outside a workspace: none")
+  // (closed by the system)
+  book.closed(1)
+  t.frame(ms=16.0)
+  debug_assert(book.find("screen:" + key) is None, "let go")
+  debug_assert(sh.open_screen_window(key, s, 960.0, 648.0) && opened.length() == 2, "opened again as new")
+  t.dispose()
+}
+
+test "P-146 desktop: a screen's window closes with its tab, with another workspace and on signing out" {
+  let b = signed_in_bridge()
+  let m = b.model
+  m.ui.workspace_id.set("ws-one")
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let (sh, t) = sw_shell(b, book)
+  let one = sw_screen(b, "dev_1")
+  let two = sw_screen(b, "dev_2")
+  t.frame(ms=16.0)
+  let _ = sh.open_screen_window(sw_key("ws-one", one), one, 960.0, 648.0)
+  let _ = sh.open_screen_window(sw_key("ws-one", two), two, 960.0, 648.0)
+  t.frame(ms=16.0)
+  debug_assert(book.open_list().length() == 2, "two windows")
+  b.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab(comma_app_state::SideTab::Screen(one).id())))
+  t.frame(ms=16.0)
+  debug_assert(closed == [1] && book.find("screen:" + sw_key("ws-one", two)) is Some(_), "its tab closed: its window with it, the other kept")
+  m.ui.workspace_id.set("ws-two")
+  t.frame(ms=16.0)
+  debug_assert(book.open_list().length() == 0 && closed == [1, 2], "another workspace: none left")
+  m.ui.workspace_id.set("ws-one")
+  let three = sw_screen(b, "dev_3")
+  t.frame(ms=16.0)
+  let _ = sh.open_screen_window(sw_key("ws-one", three), three, 960.0, 648.0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Login))
+  t.frame(ms=16.0)
+  debug_assert(book.open_list().length() == 0 && closed.length() == 3, "signed out: none left")
+  t.dispose()
+}
+
+test "P-146 desktop: a screen's window closes when its conversation's sidebar is let go, past the 32 kept" {
+  let b = signed_in_bridge()
+  let m = b.model
+  m.ui.workspace_id.set("ws-one")
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let book = script_book(opened, closed)
+  let (sh, t) = sw_shell(b, book)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-a")))
+  let s = sw_screen(b, "dev_1")
+  t.frame(ms=16.0)
+  let key = sw_key("ws-one", s)
+  let _ = sh.open_screen_window(key, s, 960.0, 648.0)
+  // (other conversations with a web page each in their sidebars: the tabs shown stay none)
+  for i in 0..<comma_app_state::sidebar_hosts_kept {
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("c-\{i}")))
+    b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("https://example.com/\{i}")))
+    t.frame(ms=16.0)
+    if i < comma_app_state::sidebar_hosts_kept - 2 {
+      debug_assert(book.find("screen:" + key) is Some(_), "still kept after \{i + 1}: its window stays")
+    }
+  }
+  debug_assert(book.find("screen:" + key) is None && closed == [1], "its sidebar let go: its window closed")
+  t.dispose()
+}

@@ -30,6 +30,8 @@ struct MoreLink {
   // The sign-in pages opened while their sign-in is under way (each once).
   opened : Array[String]
   mut conn_ver : Int
+  // The number of the last Stripe page for seats opened (`Core::team_seat_page`): each opens once.
+  mut seat_page_seen : Int
   // The Lost Workspace notice, and the account's workspaces, the one worked in and the one lost as last looked at
   // (the notice is worked out once per change).
   mut lost : comma_app_state::LostWorkspace
@@ -46,7 +48,7 @@ struct MoreLink {
 }
 
 fn MoreLink::new() -> MoreLink {
-  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], progress_seen: [], dictating: "", dictations: 0 }
+  MoreLink::{ opened: [], conn_ver: -1, seat_page_seen: 0, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], progress_seen: [], dictating: "", dictations: 0 }
 }
 
 // Another account (or none): nothing of the one before is kept.
@@ -103,6 +105,15 @@ fn Bridge::more_from_core(self : Bridge) -> Unit {
         }
       None => x.opened.clear()
     }
+  }
+  // (a Stripe page for seats answered: the first seats' checkout or the portal, opened once)
+  match core.team_seat_page() {
+    Some((n, url)) =>
+      if n > x.seat_page_seen {
+        x.seat_page_seen = n
+        (self.ports.open_url)(url)
+      }
+    None => ()
   }
   // (the workspace worked in lost: the notice, until another is chosen)
   let ids = StringBuilder::new()

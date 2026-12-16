@@ -58,6 +58,9 @@ defmodule Comma.Accounts.RuntimeConfigTest do
   IO.puts("TEAM_WORKSPACE_ORGS=" <> inspect(get_in(config, [:comma_core, :team_workspaces_org_ids])))
   """
 
+  @idp_issuers_expression @read_config <>
+                            ~S|; IO.puts("IDP_ADDITIONAL_ISSUERS=" <> Jason.encode!(get_in(config, [:comma_web, :oauth_idp_additional_issuers])))|
+
   @telegram_env [
     {"COMMA_TELEGRAM_ENABLED", "true"},
     {"COMMA_TELEGRAM_BOT_TOKEN", "bot-token"},
@@ -111,6 +114,29 @@ defmodule Comma.Accounts.RuntimeConfigTest do
     on_exit(fn -> File.rm_rf!(dir) end)
 
     %{results: read_runtime_configs(dir, cases(dir))}
+  end
+
+  test "additional IdP issuers are an explicit list of bare origins", %{results: results} do
+    assert {output, 0} = results.idp_additional_env
+
+    assert output =~
+             ~S|IDP_ADDITIONAL_ISSUERS=["https://auth.afk.test","https://auth.example.test"]|
+
+    assert {output, 0} = results.idp_additional_json
+    assert output =~ ~S|IDP_ADDITIONAL_ISSUERS=["https://auth.afk.test"]|
+
+    assert {output, 0} = results.idp_additional_port
+    assert output =~ ~S|IDP_ADDITIONAL_ISSUERS=["https://auth.afk.test:8443"]|
+
+    for name <- [:idp_additional_path, :idp_additional_http, :idp_additional_default_port] do
+      {output, status} = Map.fetch!(results, name)
+      refute status == 0
+      assert output =~ "comma.web.oauth_idp.additional_issuers entries must be bare"
+    end
+
+    {output, status} = results.idp_additional_primary
+    refute status == 0
+    assert output =~ "must not repeat the primary issuer"
   end
 
   test "production and staging trust only their own product and Admin browser origins", %{
@@ -239,6 +265,17 @@ defmodule Comma.Accounts.RuntimeConfigTest do
        extra_env: [{"COMMA_OAUTH_IDP_ENABLED", "true"}, {"COMMA_OAUTH_IDP_ISSUER", issuer}]}
     end
 
+    idp_additional = fn config_path, issuers ->
+      {config_path,
+       comma_environment: "production",
+       expression: @idp_issuers_expression,
+       extra_env: [
+         {"COMMA_OAUTH_IDP_ENABLED", "true"},
+         {"COMMA_OAUTH_IDP_ISSUER", "https://idp.example.com"},
+         {"COMMA_OAUTH_IDP_ADDITIONAL_ISSUERS", issuers}
+       ]}
+    end
+
     fixed = %{
       missing_database: {missing_database, comma_environment: nil},
       production_origins:
@@ -309,6 +346,23 @@ defmodule Comma.Accounts.RuntimeConfigTest do
       idp_userinfo: idp.("production", "https://alice:secret@idp.example.com"),
       idp_https_production: idp.("production", "https://idp.example.com"),
       idp_http_dev: idp.("dev", "http://127.0.0.1:4200"),
+      idp_additional_env:
+        idp_additional.(
+          base,
+          " https://auth.afk.test , https://auth.example.test,https://auth.afk.test "
+        ),
+      idp_additional_json:
+        idp_additional.(
+          write_runtime_config!(dir, %{
+            comma: %{web: %{oauth_idp: %{additional_issuers: ["https://auth.afk.test"]}}}
+          }),
+          nil
+        ),
+      idp_additional_path: idp_additional.(base, "https://auth.afk.test/"),
+      idp_additional_primary: idp_additional.(base, "https://idp.example.com"),
+      idp_additional_http: idp_additional.(base, "http://auth.afk.test"),
+      idp_additional_default_port: idp_additional.(base, "https://auth.afk.test:443"),
+      idp_additional_port: idp_additional.(base, "https://auth.afk.test:8443"),
       telegram_production: telegram.(%{}, "production"),
       telegram_http_origin:
         telegram.(%{"COMMA_TELEGRAM_PUBLIC_BASE_URL" => "http://api.comma.test"}, "production"),

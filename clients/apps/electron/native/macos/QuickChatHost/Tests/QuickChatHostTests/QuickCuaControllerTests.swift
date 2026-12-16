@@ -53,55 +53,93 @@ private final class Clock {
         }
         now = time
     }
+
+    /// Simulates a delayed main-queue timer firing at `time` even when scheduled earlier.
+    func advanceDelayed(to time: TimeInterval) {
+        now = time
+        while let index = due.indices.filter({ due[$0].at <= time }).min(by: { due[$0].at < due[$1].at }) {
+            let item = due.remove(at: index)
+            item.work()
+        }
+    }
 }
 
 @MainActor
 private final class Speech: TranscriptSource {
     var onText: ((String) -> Void)?
+    var onPieces: (([DictationPiece]) -> Void)?
     var onLevel: ((CGFloat) -> Void)?
     var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
-    var text = ""
-    let draft = ""
-    let audio: Data? = nil
-    var stopped = false
-    private var answer: CheckedContinuation<String?, Never>?
-    private var settled: String??
-
-    func start() {}
-    func stop() {
-        stopped = true
-        answer?.resume(returning: nil)
-        answer = nil
+    var text: String {
+        pieces.keys.sorted().compactMap { key in
+            let value = pieces[key]!.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }.joined(separator: " ")
     }
 
+    let draft = ""
+    let audio: Data? = nil
+    var isClipFallbackActive = false
+    var stopped = false
+    private var pieces: [Int: DictationPiece] = [:]
+    private var activeIndex: Int?
+    private var nextPieceIndex = 0
+    private var currentUtterance = 0
+
+    func start() {}
+    func stop() { stopped = true }
     func finish() async -> String { text }
-    func serverWords(waitForSlot: Bool) async -> String? {
-        if stopped { return nil }
-        if let settled { return settled }
-        return await withCheckedContinuation { answer = $0 }
+    func serverWords(waitForSlot: Bool) async -> String? { stopped ? nil : text }
+
+    func sealCurrentUtterance() -> Int? {
+        let id = currentUtterance
+        currentUtterance += 1
+        return id
+    }
+
+    private func emitPieces() {
+        let ordered = pieces.keys.sorted().map { pieces[$0]! }
+        onPieces?(ordered)
+        onText?(text)
+    }
+
+    @discardableResult
+    func partial(_ index: Int, _ words: String, utterance: Int? = nil) -> Int {
+        nextPieceIndex = max(nextPieceIndex, index + 1)
+        activeIndex = index
+        pieces[index] = DictationPiece(index: index, text: words, isFinal: false, slotId: utterance ?? currentUtterance)
+        emitPieces()
+        return index
+    }
+
+    func final(_ index: Int, _ words: String, utterance: Int? = nil) {
+        nextPieceIndex = max(nextPieceIndex, index + 1)
+        let slot = utterance ?? pieces[index]?.slotId ?? currentUtterance
+        pieces[index] = DictationPiece(index: index, text: words, isFinal: true, slotId: slot)
+        if activeIndex == index { activeIndex = nil }
+        emitPieces()
     }
 
     /// The words as shown while they are spoken.
-    func say(_ words: String) {
+    @discardableResult
+    func say(_ words: String) -> Int {
         onSpeech?(.began)
-        write(words)
+        let index = nextPieceIndex
+        return partial(index, words)
     }
 
     /// New words shown, with no speech heard here.
-    func write(_ words: String) {
-        text = words
-        onText?(words)
+    @discardableResult
+    func write(_ words: String) -> Int {
+        let index = activeIndex ?? nextPieceIndex
+        return partial(index, words)
     }
 
-    /// The server's settled words, now or once asked.
+    /// The server's settled words for the active piece (or a new piece if none was partial).
     func settle(_ words: String?) {
-        if let answer {
-            self.answer = nil
-            answer.resume(returning: words)
-        } else {
-            settled = .some(words)
-        }
+        let index = activeIndex ?? nextPieceIndex
+        final(index, words ?? "")
     }
 }
 
@@ -127,6 +165,7 @@ private final class Overlay {
         },
         panel: panel,
         schedule: clock.schedule,
+        now: { [unowned self] in clock.now },
         reduceMotion: { [unowned self] in reduced },
         isProcessAlive: { [unowned self] in !dead.contains($0) },
         watchProcessExit: { [unowned self] pid, exited in
@@ -260,55 +299,102 @@ struct QuickCuaControllerTests {
     @Test func aPauseSendsTheSettledWordsAndTheNextWordsAreHeardAtOnce() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 7)
-        let first = overlay.listening
-        first.say("Open Cal")
-        first.onSpeech?(.paused)
-        // The next words are heard at once, while the first settle.
-        #expect(overlay.sources.count == 2)
-        #expect(overlay.events.isEmpty)
+        let speech = overlay.listening
         overlay.activeApp = "Safari"
-        first.settle("Open Calendar")
+        let first = speech.say("Open Cal")
+        speech.onSpeech?(.paused)
+        // The same persistent source keeps listening without recreating AVAudioEngine or DictationSocket.
+        #expect(overlay.sources.count == 1)
+        #expect(overlay.events == [.cuaWarm(epoch: 7, draft: "Open Cal")])
+        speech.final(first, "Open Calendar")
         await overlay.drain()
-        #expect(overlay.events.count == 1)
-        guard case let .cuaSubmit(_, text, epoch, activeApp) = overlay.events[0] else { Issue.record(); return }
+        #expect(overlay.events.count == 2)
+        guard case let .cuaSubmit(_, text, epoch, activeApp) = overlay.events.last else { Issue.record(); return }
         #expect(text == "Open Calendar")
         #expect(epoch == 7)
         #expect(activeApp == "Safari")
     }
 
+    @Test func aPauseWithFinalWordsSubmitsWithoutWarming() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 7)
+        let speech = overlay.listening
+        speech.onSpeech?(.began)
+        speech.final(0, "Open Calendar")
+        speech.onSpeech?(.paused)
+        #expect(overlay.said == ["Open Calendar"])
+        #expect(overlay.events.count == 1)
+    }
+
+    @Test func threeConsecutivePausesReuseSinglePersistentSource() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        for (index, phrase) in ["Open Safari", "Check Slack", "Close Mail"].enumerated() {
+            speech.onSpeech?(.began)
+            speech.partial(index, phrase)
+            speech.onSpeech?(.paused)
+            speech.final(index, phrase)
+        }
+        await overlay.drain()
+        #expect(overlay.sources.count == 1)
+        #expect(!speech.stopped)
+        #expect(overlay.said == ["Open Safari", "Check Slack", "Close Mail"])
+    }
+
     @Test func segmentsGoInTheOrderSaidWhateverOrderTheySettleIn() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
-        let a = overlay.listening
-        a.onSpeech?(.began)
-        a.onSpeech?(.paused)
-        let b = overlay.listening
-        b.onSpeech?(.began)
-        b.onSpeech?(.paused)
-        b.settle("and add lunch at noon")
+        let speech = overlay.listening
+        speech.onSpeech?(.began)
+        speech.partial(0, "Open Cal")
+        speech.onSpeech?(.paused)
+        // Second sentence begins before first sentence is final: first closes, pieces never mix.
+        speech.onSpeech?(.began)
+        speech.partial(1, "and add lunch")
+        speech.onSpeech?(.paused)
+        speech.final(1, "and add lunch at noon")
         await overlay.drain()
         #expect(overlay.said.isEmpty)
-        a.settle("Open Calendar")
+        speech.final(0, "Open Calendar")
         await overlay.drain()
+        #expect(overlay.sources.count == 1)
         #expect(overlay.said == ["Open Calendar", "and add lunch at noon"])
+    }
+
+    @Test func latePieceArrivingAfterPauseBeforeNextBeganBelongsToThatSegment() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        speech.onSpeech?(.began)
+        speech.onSpeech?(.paused)
+        // No piece existed at pause; partial then final arrive tagged with utterance 0.
+        speech.partial(0, "Open", utterance: 0)
+        #expect(overlay.events == [.cuaWarm(epoch: 1)])
+        speech.final(0, "Open Notes", utterance: 0)
+        await overlay.drain()
+        #expect(overlay.sources.count == 1)
+        #expect(overlay.said == ["Open Notes"])
     }
 
     @Test func aSegmentWithNoWordsGoesNowhereAndTheNextWaitsForItsOwnPause() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
-        let cough = overlay.listening
-        cough.onSpeech?(.began)
-        cough.onSpeech?(.paused)
-        cough.settle("")
+        let speech = overlay.listening
+        speech.onSpeech?(.began)
+        speech.onSpeech?(.paused)
+        speech.final(0, "", utterance: 0)
         await overlay.drain()
-        overlay.listening.say("Open")
+        speech.say("Open")
         await overlay.drain()
-        #expect(overlay.events.isEmpty)
-        await overlay.ask("Open Calendar")
+        #expect(overlay.events == [.cuaWarm(epoch: 1)])
+        speech.onSpeech?(.paused)
+        speech.settle("Open Calendar")
+        await overlay.drain()
         #expect(overlay.said == ["Open Calendar"])
     }
 
-    @Test func liveWordsShownByThePauseGoAfterTheShortLimitAndTheirConnectionCloses() async {
+    @Test func liveWordsShownByThePauseGoAfterTheShortLimitAndSourceStaysOpen() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
         let speech = overlay.listening
@@ -317,32 +403,157 @@ struct QuickCuaControllerTests {
         await overlay.drain()
         overlay.clock.advance(to: QuickCuaController.fastSettleLimit - 0.01)
         await overlay.drain()
-        #expect(overlay.events.isEmpty)
+        #expect(overlay.events == [.cuaWarm(epoch: 1, draft: "Open Calendar")])
         #expect(!speech.stopped)
         overlay.clock.advance(to: QuickCuaController.fastSettleLimit)
         await overlay.drain()
         #expect(overlay.said == ["Open Calendar"])
-        #expect(speech.stopped)
+        #expect(!speech.stopped)
+        #expect(overlay.sources.count == 1)
     }
 
     @Test func theLimitTakesTheLatestWordsShownAndNoneGoesWhenTheyCameToNothing() async {
         let overlay = Overlay()
         overlay.controller.summon(epoch: 1)
-        let corrected = overlay.listening
-        corrected.say("open cal")
-        corrected.onSpeech?(.paused)
+        let speech = overlay.listening
+        let first = speech.say("open cal")
+        speech.onSpeech?(.paused)
         overlay.clock.advance(to: 0.1)
-        corrected.text = "open calendar settings"
+        speech.partial(first, "open calendar settings")
         overlay.clock.advance(to: QuickCuaController.fastSettleLimit)
         await overlay.drain()
         #expect(overlay.said == ["open calendar settings"])
-        let retracted = overlay.listening
-        retracted.say("um")
-        retracted.onSpeech?(.paused)
-        retracted.text = ""
-        overlay.clock.advance(to: 1)
+        let second = speech.say("um")
+        speech.onSpeech?(.paused)
+        speech.partial(second, "")
+        overlay.clock.advance(to: QuickCuaController.fastSettleLimit * 2)
         await overlay.drain()
         #expect(overlay.said == ["open calendar settings"])
+    }
+
+    @Test func productionDictationConfigPreservesMidSentencePauses() {
+        #expect(QuickCuaController.pauseLength == 0.75)
+        var pause = SpeechPause(length: QuickCuaController.pauseLength)
+        var time = 0.0
+        var cuts: [Double] = []
+        let runs: [(Double, Double)] = [(-60, 1), (-30, 0.5), (-60, 0.70), (-30, 0.5), (-60, 1)]
+        for (decibels, seconds) in runs {
+            for _ in 0..<Int((seconds / 0.02).rounded()) {
+                time += 0.02
+                if pause.hear(decibels: decibels, seconds: 0.02) {
+                    cuts.append((time * 100).rounded() / 100)
+                }
+            }
+        }
+        // 0.70 s mid-sentence gap does not cut; 0.75 s quiet ends the utterance.
+        #expect(cuts == [3.46])
+    }
+
+    @Test func outOfOrderPartialBThenFinalADeliversFifoWithOriginalActiveApp() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        overlay.activeApp = "Mail"
+        speech.onSpeech?(.began)
+        speech.onSpeech?(.paused)
+        overlay.activeApp = "Finder"
+        speech.onSpeech?(.began)
+        // B's partial arrives BEFORE A's first piece: utterance IDs keep A@Mail and B@Finder strictly separated.
+        speech.partial(1, "Open Finder", utterance: 1)
+        speech.onSpeech?(.paused)
+        speech.final(1, "Open Finder", utterance: 1)
+        await overlay.drain()
+        #expect(overlay.said.isEmpty)
+        speech.final(0, "Open Notes", utterance: 0)
+        await overlay.drain()
+        let pairs = overlay.events.compactMap { event -> (String, String?)? in
+            if case let .cuaSubmit(_, text, _, app) = event { (text, app) } else { nil }
+        }
+        #expect(pairs.count == 2)
+        #expect(pairs[0].0 == "Open Notes" && pairs[0].1 == "Mail")
+        #expect(pairs[1].0 == "Open Finder" && pairs[1].1 == "Finder")
+    }
+
+    @Test func quietUtteranceEmptyFinalNeverStealsNextUtterancesApp() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        overlay.activeApp = "Mail"
+        speech.onSpeech?(.began)
+        speech.onSpeech?(.paused)
+        // Server cut responds with empty final for quiet utterance 0.
+        speech.final(0, "", utterance: 0)
+        overlay.activeApp = "Finder"
+        speech.onSpeech?(.began)
+        speech.partial(1, "Open Finder", utterance: 1)
+        speech.onSpeech?(.paused)
+        speech.final(1, "Open Finder", utterance: 1)
+        await overlay.drain()
+        let pairs = overlay.events.compactMap { event -> (String, String?)? in
+            if case let .cuaSubmit(_, text, _, app) = event { (text, app) } else { nil }
+        }
+        #expect(pairs.count == 1)
+        #expect(pairs[0].0 == "Open Finder" && pairs[0].1 == "Finder")
+    }
+
+    @Test func expiredEmptySegmentDropsLatePartialAndFinalWithoutResurrectingOrMergingIntoB() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        overlay.activeApp = "Mail"
+        speech.onSpeech?(.began)
+        speech.onSpeech?(.paused)
+        overlay.clock.advance(to: QuickCuaController.settleLimit)
+        #expect(overlay.said.isEmpty)
+        // User switches to Finder; A's late partial + final arrive at 3.6 s and must be dropped completely.
+        overlay.activeApp = "Finder"
+        overlay.clock.advance(to: QuickCuaController.settleLimit + 0.1)
+        speech.partial(0, "Open", utterance: 0)
+        speech.final(0, "Open Mail", utterance: 0)
+        overlay.clock.advance(to: 10.0)
+        await overlay.drain()
+        #expect(overlay.said.isEmpty)
+        // Next utterance B in Finder still delivers cleanly without A's words.
+        speech.onSpeech?(.began)
+        speech.partial(1, "Open Finder", utterance: 1)
+        speech.onSpeech?(.paused)
+        speech.final(1, "Open Finder", utterance: 1)
+        await overlay.drain()
+        #expect(overlay.said == ["Open Finder"])
+    }
+
+    @Test func delayedFastSettleCallbackUsesMonotonicAbsoluteDeadline() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        speech.say("Open")
+        speech.onSpeech?(.paused)
+        speech.isClipFallbackActive = true
+        // Simulate main-queue stall: the 2.0 s timer fires late at 3.0 s.
+        overlay.clock.advanceDelayed(to: 3.0)
+        #expect(overlay.said.isEmpty)
+        // Only 0.5 s remains until the absolute 3.5 s deadline from pause (not 4.5 s).
+        overlay.clock.advance(to: 3.49)
+        #expect(overlay.said.isEmpty)
+        overlay.clock.advance(to: 3.50)
+        await overlay.drain()
+        #expect(overlay.said == ["Open"])
+    }
+
+    @Test func serverFinalArrivingAfter180msWithinFastSettleLimitWinsOverPartial() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let speech = overlay.listening
+        speech.say("算了，打开")
+        speech.onSpeech?(.paused)
+        await overlay.drain()
+        overlay.clock.advance(to: 0.5)
+        await overlay.drain()
+        #expect(overlay.events == [.cuaWarm(epoch: 1, draft: "算了，打开")])
+        #expect(!speech.stopped)
+        speech.settle("算了，打开 Spotify")
+        await overlay.drain()
+        #expect(overlay.said == ["算了，打开 Spotify"])
     }
 
     @Test func speechWithNoLiveWordsYetWaitsTheLongerLimitForThem() async {
@@ -352,10 +563,10 @@ struct QuickCuaControllerTests {
         speech.onSpeech?(.began)
         speech.onSpeech?(.paused)
         overlay.clock.advance(to: 1)
-        speech.text = "Open Mail"
+        speech.partial(0, "Open Mail", utterance: 0)
         overlay.clock.advance(to: QuickCuaController.settleLimit - 0.01)
         await overlay.drain()
-        #expect(overlay.events.isEmpty)
+        #expect(overlay.events == [.cuaWarm(epoch: 1)])
         overlay.clock.advance(to: QuickCuaController.settleLimit)
         await overlay.drain()
         #expect(overlay.said == ["Open Mail"])
@@ -371,7 +582,7 @@ struct QuickCuaControllerTests {
         overlay.clock.advance(to: 1 + QuickCuaController.textPause - 0.1)
         #expect(overlay.sources.count == 1)
         overlay.clock.advance(to: 1 + QuickCuaController.textPause)
-        #expect(overlay.sources.count == 2)
+        #expect(overlay.sources.count == 1)
         speech.settle("Open Calendar")
         await overlay.drain()
         #expect(overlay.said == ["Open Calendar"])
@@ -416,14 +627,20 @@ struct QuickCuaControllerTests {
         #expect(first.stopped)
         #expect(overlay.sources.count == 2)
 
-        // Speech at the limit ends at its pause, which hears the next words on a new source anyway.
+        // Speech at the limit waits for the paused segment to settle before rotating.
         let spoken = Overlay()
         spoken.controller.summon(epoch: 1)
         spoken.clock.advance(to: QuickCuaController.idleRotateLimit - 5)
-        spoken.listening.onSpeech?(.began)
+        let speech = spoken.listening
+        speech.say("Open Mail")
         spoken.clock.advance(to: QuickCuaController.idleRotateLimit + 5)
         #expect(spoken.sources.count == 1)
-        spoken.listening.onSpeech?(.paused)
+        speech.onSpeech?(.paused)
+        // Still settling: do not rotate yet.
+        #expect(spoken.sources.count == 1)
+        speech.settle("Open Mail")
+        #expect(spoken.said == ["Open Mail"])
+        #expect(speech.stopped)
         #expect(spoken.sources.count == 2)
     }
 
@@ -437,13 +654,13 @@ struct QuickCuaControllerTests {
         let shown = Overlay()
         shown.controller.summon(epoch: 1)
         shown.listening.write("Open")
-        // Words shown with no pause heard end a segment after `textPause`: a new connection hears what comes next.
+        // Words shown with no pause heard end a segment after `textPause` on the same source.
         shown.clock.advance(to: QuickCuaController.textPause)
-        #expect(shown.sources.count == 2)
+        #expect(shown.sources.count == 1)
         // Closing ends the wait for a new one.
         shown.controller.close()
         shown.clock.advance(to: 1_000)
-        #expect(shown.sources.count == 2)
+        #expect(shown.sources.count == 1)
     }
 
     // MARK: Stopping
@@ -472,7 +689,7 @@ struct QuickCuaControllerTests {
         overlay.controller.stopPressed()
         // Main stops the run of this listening; the overlay stays, listening anew with nothing of those words.
         #expect(overlay.stops == 1)
-        #expect(overlay.events.last == .cuaStop(epoch: 1))
+        #expect(overlay.events.last == .cuaStop(epoch: 1, keepListening: true))
         #expect(overlay.dismissals == 0)
         #expect(overlay.controller.isOpen)
         #expect(overlay.sources.count == heard + 1)
@@ -584,7 +801,7 @@ struct QuickCuaControllerTests {
         said.onSpeech?(.paused)
         overlay.controller.summon(epoch: 2)
         #expect(overlay.dismissals == 0)
-        #expect(overlay.sources.count == 2)
+        #expect(overlay.sources.count == 1)
         // Words said before go for the listening Main named last.
         said.settle("Open Calendar")
         await overlay.drain()
@@ -606,7 +823,7 @@ struct QuickCuaControllerTests {
         overlay.running(1)
         // Stopped in listening 1; before Main's answer, Main names listening 2 over the open overlay.
         overlay.controller.stopPressed()
-        #expect(overlay.events.last == .cuaStop(epoch: 1))
+        #expect(overlay.events.last == .cuaStop(epoch: 1, keepListening: true))
         overlay.controller.summon(epoch: 2)
         #expect(!overlay.controller.model.stopping)
         overlay.running(1, epoch: 2)
@@ -860,6 +1077,90 @@ struct QuickCuaControllerTests {
         overlay.clock.advance(to: 1)
         #expect(overlay.panel.orderedOut == 0)
         #expect(overlay.controller.isOpen)
+    }
+
+    @Test func segmentReleasesAfterNormalCompletionWithoutRetainCycle() async throws {
+        let clock = Clock()
+        var events: [HostEvent] = []
+        weak var leakedSource: Speech?
+        var createdCount = 0
+        let controller = QuickCuaController(
+            emit: { events.append($0) },
+            makeSource: { _ in
+                let speech = Speech()
+                createdCount += 1
+                if createdCount == 1 { leakedSource = speech }
+                return speech
+            },
+            panel: OffscreenPanel(),
+            schedule: clock.schedule
+        )
+        controller.summon(epoch: 1)
+        do {
+            let first = try #require(leakedSource)
+            first.say("Open Notes")
+            first.onSpeech?(.paused)
+            first.settle("Open Notes")
+        }
+        await Task.yield()
+        await Task.yield()
+        #expect(events.count == 2)
+        #expect(events.first == .cuaWarm(epoch: 1, draft: "Open Notes"))
+        // Closing drops the persistent source with no retain cycle.
+        controller.close()
+        #expect(leakedSource == nil)
+    }
+
+    @Test func frontmostAppIsFrozenAtPauseRatherThanAsyncDelivery() async {
+        let overlay = Overlay()
+        overlay.activeApp = "Slack"
+        overlay.controller.summon(epoch: 1)
+        let first = overlay.sources[0]
+        first.say("Reply to Lin")
+        first.onSpeech?(.paused)
+        // User switches apps before async transcription settles.
+        overlay.activeApp = "Safari"
+        first.settle("Reply to Lin")
+        await Task.yield()
+        await Task.yield()
+        guard case let .cuaSubmit(_, text, _, activeApp) = overlay.events.last else {
+            Issue.record("Expected cuaSubmit")
+            return
+        }
+        #expect(text == "Reply to Lin")
+        #expect(activeApp == "Slack")
+    }
+
+    @Test func fastSettleLimitDoesNotTruncateOfflineClipFallback() async {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        let first = overlay.sources[0]
+        first.say("Open")
+        first.onSpeech?(.paused)
+        // Live socket drops into offline clip fallback before fastSettleLimit fires.
+        first.isClipFallbackActive = true
+        overlay.clock.advance(to: QuickCuaController.fastSettleLimit + 0.3)
+        #expect(overlay.events == [.cuaWarm(epoch: 1, draft: "Open")])
+        first.settle("Open Safari")
+        await Task.yield()
+        await Task.yield()
+        guard case let .cuaSubmit(_, text, _, _) = overlay.events.last else {
+            Issue.record("Expected cuaSubmit after clip fallback settles")
+            return
+        }
+        #expect(text == "Open Safari")
+    }
+
+    @Test func microphoneDeniedShowsDeniedHintClearsSourceAndRetriesImmediately() {
+        let overlay = Overlay()
+        overlay.controller.summon(epoch: 1)
+        #expect(overlay.sources.count == 1)
+        overlay.sources[0].onFailure?(.microphoneDenied)
+        #expect(overlay.pill.text == QuickChatStrings.english.microphoneDenied)
+        // Re-summoning after granting permission immediately creates a new source without waiting 120s.
+        overlay.controller.summon(epoch: 2)
+        #expect(overlay.sources.count == 2)
+        #expect(overlay.pill.text == QuickCuaStrings.english.listening)
     }
 }
 

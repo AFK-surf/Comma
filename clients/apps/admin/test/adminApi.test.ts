@@ -253,6 +253,7 @@ describe("AdminApi", () => {
       billing: { current_credits: 1200 },
     });
     await expect(api.listPackageVersions()).resolves.toHaveLength(1);
+    await expect(api.listWorkspaceCreditPackageVersions()).resolves.toHaveLength(1);
     await expect(api.listRedeemCodes({ limit: 100 })).resolves.toHaveLength(1);
     await expect(
       api.listRedemptions({ limit: 100, redeemCodeId: "code_1" })
@@ -262,6 +263,7 @@ describe("AdminApi", () => {
       "https://salix.example/v1/comma/admin/users/usr_1",
       "https://salix.example/v1/comma/admin/users/usr_1/workspaces",
       "https://salix.example/v1/comma/admin/billing/package-versions?surface=comma",
+      "https://salix.example/v1/comma/admin/billing/package-versions?surface=comma&purpose=workspace_credit",
       "https://salix.example/v1/comma/admin/billing/redeem-codes?limit=100",
       "https://salix.example/v1/comma/admin/billing/redemptions?redeem_code_id=code_1&limit=100",
     ]);
@@ -310,6 +312,7 @@ describe("AdminApi", () => {
       id: "oauth_sync",
       name: "Synchronicity",
       confidential: true,
+      first_party: false,
       redirect_uris: ["https://sync.example.com/auth/callback/oidc"],
       disabled_at: null,
       created_at: "2026-09-03T08:00:00Z",
@@ -331,6 +334,7 @@ describe("AdminApi", () => {
             id: "oauth_created",
             name: body.name,
             confidential: body.confidential,
+            first_party: body.first_party,
             redirect_uris: body.redirect_uris,
             ...(body.confidential ? { client_secret: "created-once" } : {}),
           });
@@ -360,6 +364,7 @@ describe("AdminApi", () => {
       api.createOauthClient({
         ...metadata,
         confidential: true,
+        firstParty: false,
         name: "Synchronicity",
         redirectUris: ["https://sync.example.com/auth/callback/oidc"],
       })
@@ -368,6 +373,7 @@ describe("AdminApi", () => {
       api.createOauthClient({
         ...metadata,
         confidential: false,
+        firstParty: true,
         name: "Native Helper",
         redirectUris: ["myapp://auth/callback"],
       })
@@ -376,6 +382,7 @@ describe("AdminApi", () => {
       id: "oauth_created",
       name: "Native Helper",
       confidential: false,
+      first_party: true,
       redirect_uris: ["myapp://auth/callback"],
     });
     await expect(
@@ -396,6 +403,7 @@ describe("AdminApi", () => {
         body: {
           confirmation: "confirmation",
           confidential: true,
+          first_party: false,
           idempotency_key: "oauth-command:12345678",
           name: "Synchronicity",
           reason: "Approved integration lifecycle change",
@@ -408,6 +416,7 @@ describe("AdminApi", () => {
         body: {
           confirmation: "confirmation",
           confidential: false,
+          first_party: true,
           idempotency_key: "oauth-command:12345678",
           name: "Native Helper",
           reason: "Approved integration lifecycle change",

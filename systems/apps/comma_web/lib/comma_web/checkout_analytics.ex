@@ -24,6 +24,7 @@ defmodule CommaWeb.CheckoutAnalytics do
   within the 24-hour session. They never carry a provider id, amount, email or
   address. Observation never changes the checkout or webhook answer.
   Subscription changes (`billing.change`) are outside this funnel.
+  A checkout created before a plan stopped selling keeps its catalog identity.
 
   `comma_code_redeemed` observes a redeem code the requesting User applied to a
   Workspace, keyed by the redemption, with its `package_code` and `redeem_kind`
@@ -259,10 +260,7 @@ defmodule CommaWeb.CheckoutAnalytics do
     end
   end
 
-  defp catalog_version(plan_key) when is_binary(plan_key),
-    do: Enum.find(PricingV1.catalog().versions, &(&1.provider_lookup_key == plan_key))
-
-  defp catalog_version(_plan_key), do: nil
+  defp catalog_version(plan_key), do: PricingV1.version_for_key(plan_key)
 
   defp catalog_version(package_code, version),
     do:

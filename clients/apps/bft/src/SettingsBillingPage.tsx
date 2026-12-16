@@ -2,6 +2,7 @@ import { Button } from "@comma/ui/components/Button";
 import { Checkbox } from "@comma/ui/components/checkbox";
 import { Dialog } from "@comma/ui/components/dialog";
 import { useEffect, useId, useState } from "react";
+import type { BftBillingPolicy } from "./api";
 import type {
   BillingAutoTopup,
   BillingAutoTopupSaved,
@@ -53,6 +54,8 @@ export function SettingsBillingPage({
     api.billingOverview(org, signal)
   );
   const [topup, setTopup] = useState(false);
+  const topupAvailable =
+    overview.state === "ready" && overview.data.topup_available === true;
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -82,9 +85,11 @@ export function SettingsBillingPage({
       onRetry={retry}
       wide
       actions={
-        <Button onPress={() => setTopup(true)} size="sm">
-          {t.topup}
-        </Button>
+        topupAvailable ? (
+          <Button onPress={() => setTopup(true)} size="sm">
+            {t.topup}
+          </Button>
+        ) : undefined
       }
     >
       {() => (
@@ -101,7 +106,7 @@ export function SettingsBillingPage({
           </BillingResource>
           <SettingsBillingControls org={org} swarms={swarms} />
           <SettingsBillingAudit org={org} swarms={swarms} />
-          {topup ? (
+          {topup && topupAvailable ? (
             <TopupDialog
               org={org}
               // Saving a card here replaces the one automatic top-ups charge.
@@ -138,6 +143,7 @@ function PaymentOverview({
   const [notice, setNotice] = useState<Notice>();
   const headingId = useId();
   const balance = data.remaining_credits;
+  const topupAvailable = data.topup_available === true;
 
   return (
     <>
@@ -157,24 +163,98 @@ function PaymentOverview({
           </p>
         ) : null}
       </section>
-      <AutoTopup
-        balance={balance}
-        card={data.payment_method}
-        config={savedAuto ?? data.auto_topup}
-        history={data.recent_auto_topups}
-        key={dataKey(data.auto_topup)}
-        notice={notice}
-        onEdit={() => setNotice(undefined)}
-        onSave={({ triggered_topup: started, ...settings }) => {
-          setSavedAuto(settings);
-          setNotice(startedNotice(started));
-          // A save below the threshold charged the card: show the new balance and row.
-          if (started) refresh();
-        }}
-        org={org}
-        redirect={redirect}
-      />
+      {topupAvailable ? (
+        <AutoTopup
+          balance={balance}
+          card={data.payment_method}
+          config={savedAuto ?? data.auto_topup}
+          history={data.recent_auto_topups}
+          key={dataKey(data.auto_topup)}
+          notice={notice}
+          onEdit={() => setNotice(undefined)}
+          onSave={({ triggered_topup: started, ...settings }) => {
+            setSavedAuto(settings);
+            setNotice(startedNotice(started));
+            // A save below the threshold charged the card: show the new balance and row.
+            if (started) refresh();
+          }}
+          org={org}
+          redirect={redirect}
+        />
+      ) : data.topup_available === false ? (
+        <TopupUnavailablePolicySection org={org} />
+      ) : null}
     </>
+  );
+}
+
+function TopupUnavailablePolicySection({ org }: { org: string }) {
+  const api = useApi();
+  const [general] = useResource(`settings:general:${org}`, (signal) =>
+    api.settingsGeneral(org, signal)
+  );
+  if (general.state !== "ready") return null;
+  const policy = general.data.billing_policy;
+  if (policy?.billing_tier === "self_serve") {
+    return <SelfServeSubscriptionSummary policy={policy} />;
+  }
+  return (
+    <FormSection
+      description={t.topupUnavailableDescription}
+      id={autoSection}
+      title={t.topupUnavailableTitle}
+    >
+      {null}
+    </FormSection>
+  );
+}
+
+function SelfServeSubscriptionSummary({ policy }: { policy: BftBillingPolicy }) {
+  const hasActiveSubscription =
+    !policy.billing_unavailable &&
+    policy.can_manage_seats !== false &&
+    (policy.subscription_status === "active" ||
+      policy.subscription_status === "trialing");
+  const hasSeats = (policy.purchased_seats ?? 0) > 0;
+
+  return (
+    <FormSection
+      description={
+        hasActiveSubscription && hasSeats ? t.selfServeDescription : undefined
+      }
+      id={autoSection}
+      title={t.selfServeTitle}
+    >
+      {policy.billing_unavailable ? (
+        <p className="bft-form-section-note">{t.selfServeUnavailable}</p>
+      ) : policy.can_manage_seats === false ? (
+        <p className="bft-form-section-note">{t.selfServeUnlaunched}</p>
+      ) : (
+        <>
+          {!hasActiveSubscription && !hasSeats ? (
+            <p className="bft-form-section-note">{t.selfServeUnsubscribed}</p>
+          ) : (
+            <p className="bft-form-section-note">
+              {t.selfServeSeatSummary(
+                policy.occupied_seats ?? 0,
+                policy.purchased_seats ?? 0,
+                policy.remaining_seats
+              )}
+            </p>
+          )}
+          {policy.subscription_status ? (
+            <p className="bft-form-section-note">
+              {t.selfServeSubscriptionStatus(policy.subscription_status)}
+            </p>
+          ) : null}
+          {policy.pending_target != null ? (
+            <p className="bft-form-section-note">
+              {t.selfServePendingTarget(policy.pending_target)}
+            </p>
+          ) : null}
+        </>
+      )}
+    </FormSection>
   );
 }
 

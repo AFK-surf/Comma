@@ -111,6 +111,9 @@ defmodule CommaWeb.OauthIdpEndpoints do
     "/.well-known/openid-configuration" => :discovery,
     "/.well-known/jwks.json" => :jwks,
     "/oauth2/authorize" => :authorize,
+    "/oauth2/login" => :login,
+    "/oauth2/login/google/callback" => :login,
+    "/oauth2/login/apple/callback" => :login,
     "/oauth2/token" => :token,
     "/oauth2/userinfo" => :userinfo
   }
@@ -190,14 +193,19 @@ defmodule CommaWeb.OauthIdpEndpoints do
   # breaking the rotation timing property that tla/oauth_idp_key_rotation/
   # machine-checks. Caching the JWKS means widening that budget first — a
   # change to the contract and the model, not a header tweak here.
+  #
+  # Each allowlisted issuer origin serves its own document
+  # (`CommaWeb.OauthIdpIssuer`), so the response varies by Host: a shared
+  # cache must never answer one issuer's request with another's document.
   @discovery_cache_control "public, max-age=600"
 
   @spec discovery(Plug.Conn.t()) :: Plug.Conn.t()
   def discovery(conn) do
-    issuer = issuer!()
+    issuer = CommaWeb.OauthIdpIssuer.for_conn(conn)
 
     conn
     |> put_resp_header("cache-control", @discovery_cache_control)
+    |> put_resp_header("vary", "Host")
     |> send_json(200, %{
       issuer: issuer,
       authorization_endpoint: issuer <> "/oauth2/authorize",
@@ -242,9 +250,14 @@ defmodule CommaWeb.OauthIdpEndpoints do
 
   ## Token
 
+  # A code is redeemable only at the issuer that issued it
+  # (`Comma.OauthIdp.HashedCodes`): another issuer's code fails with
+  # invalid_grant.
   @spec token(Plug.Conn.t()) :: Plug.Conn.t()
   def token(conn) do
-    Boruta.Oauth.token(conn, __MODULE__)
+    Comma.OauthIdp.with_request_issuer(CommaWeb.OauthIdpIssuer.for_conn(conn), fn ->
+      Boruta.Oauth.token(conn, __MODULE__)
+    end)
   end
 
   @doc false
@@ -254,7 +267,7 @@ defmodule CommaWeb.OauthIdpEndpoints do
         token_type: response.token_type,
         access_token: response.access_token,
         expires_in: response.expires_in,
-        id_token: response.id_token,
+        id_token: issuer_id_token(response, CommaWeb.OauthIdpIssuer.for_conn(conn)),
         scope: scope_or_nil(response)
       }
       |> Enum.reject(fn {_key, value} -> is_nil(value) end)
@@ -268,6 +281,28 @@ defmodule CommaWeb.OauthIdpEndpoints do
     conn
     |> put_resp_header("pragma", "no-cache")
     |> send_json(200, body)
+  end
+
+  # Boruta stamps the primary issuer into every id_token. For an additional
+  # issuer, the token is signed again with the same active key, with only
+  # `iss` changed. The code was already checked to belong to this issuer.
+  defp issuer_id_token(%TokenResponse{id_token: id_token}, _issuer) when not is_binary(id_token),
+    do: nil
+
+  defp issuer_id_token(%TokenResponse{id_token: id_token, token: %{client: client}}, issuer) do
+    if CommaWeb.OauthIdpIssuer.primary?(issuer) do
+      id_token
+    else
+      signer = JOSE.JWK.from_pem(client.private_key)
+
+      {true, %JOSE.JWT{fields: claims}, _jws} =
+        JOSE.JWT.verify_strict(signer, ["RS256"], id_token)
+
+      case Boruta.Oauth.Client.Crypto.id_token_sign(Map.put(claims, "iss", issuer), client) do
+        signed when is_binary(signed) -> signed
+        {:error, reason} -> raise "oauth_idp id_token re-signing failed: #{reason}"
+      end
+    end
   end
 
   # Issuance is counted as one aggregate metric; per-client detail goes
@@ -320,17 +355,6 @@ defmodule CommaWeb.OauthIdpEndpoints do
   defp bearer_error_code(_other), do: "invalid_token"
 
   ## Shared plumbing
-
-  defp issuer! do
-    # Single source of truth: the same issuer Boruta stamps into id_tokens.
-    case Boruta.Config.issuer() do
-      issuer when is_binary(issuer) and issuer != "" and issuer != "boruta" ->
-        issuer
-
-      _missing_or_default ->
-        raise "config :boruta, Boruta.Oauth, issuer: must be set to the public API origin"
-    end
-  end
 
   defp scope_or_nil(%TokenResponse{token: %{scope: scope}}) when is_binary(scope), do: scope
   defp scope_or_nil(_response), do: nil

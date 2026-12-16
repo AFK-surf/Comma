@@ -37,7 +37,6 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
     refute routed["content"] =~ "metadata-spoof"
   end
 
-  # `SalixAgent.TriageWriteGuard` reads it from the sealed origin.
   test "a group triage source keeps whether its batch holds an app's message, either way" do
     group_id = Ids.new_group_id(Ids.new_tenant_id())
     router_id = Ids.new_agent_id(group_id)
@@ -140,5 +139,49 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
 
     assert imsg["content"] =~ "\nmessage_transport=imessage\n"
     refute imsg["content"] =~ "SMS fallback"
+  end
+
+  test "WeChat and Telegram sources include explicit reply tool and parameter guidance" do
+    group_id = Ids.new_group_id(Ids.new_tenant_id())
+    router_id = Ids.new_agent_id(group_id)
+    group = %{"group_id" => group_id, "router_agent_id" => router_id}
+
+    router = %{
+      "agent_id" => router_id,
+      "role" => "router",
+      "router_session_id" => Ids.new_session_id()
+    }
+
+    assert {:ok, wechat} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "在吗",
+               %{
+                 "provider" => "wechat",
+                 "connect_id" => "imc1_wx_1",
+                 "wechat_id" => "wx_user_1"
+               },
+               source_message_id: "im_provider:wechat:imc1_wx_1:msg_1"
+             )
+
+    assert wechat["content"] =~ "im_api.wechat.reply_text"
+    assert wechat["content"] =~ "im_api.wechat.reply_video"
+
+    assert {:ok, telegram} =
+             AgentDeliveryPayload.provider_router_delivery(
+               group,
+               router,
+               "hello",
+               %{
+                 "provider" => "telegram",
+                 "connect_id" => "imc1_tg_1",
+                 "chat_id" => "42",
+                 "message_thread_id" => "7"
+               },
+               source_message_id: "im_provider:telegram:imc1_tg_1:42:1"
+             )
+
+    assert telegram["content"] =~ "im_api.telegram.send_message"
   end
 end

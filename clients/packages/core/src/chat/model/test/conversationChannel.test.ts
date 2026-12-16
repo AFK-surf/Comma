@@ -2764,6 +2764,29 @@ describe("ConversationChannel", () => {
     expect(channel.getSnapshot().pending).toEqual([]);
   });
 
+  it("says a send refused for a hosted model outside the plan cannot go as it is", async () => {
+    const api = createConversationApi();
+    const channel = createChannel(api, { requestIds: ["req_model"] });
+    const send = start(channel.send("hello"));
+    api.rejectSend(
+      0,
+      new CommaApiError(402, "billing_unavailable", {
+        error: "billing_unavailable",
+        reason: "model_not_in_plan",
+      })
+    );
+    await expect(send).rejects.toThrow("billing_unavailable");
+    expect(channel.getSnapshot().pending).toMatchObject([
+      {
+        clientRequestId: "req_model",
+        error:
+          "Your plan doesn't include this hosted model. Choose a model your plan includes, or use your own API key, subscription or station.",
+        failureAction: "model",
+        status: "failed",
+      },
+    ]);
+  });
+
   it("localizes billing send failures without exposing server error codes", async () => {
     const api = createConversationApi();
     const channel = createChannel(api, {

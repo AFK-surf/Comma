@@ -588,21 +588,19 @@ describe("chat task panel", () => {
     expect(focusedImage2).toHaveAttribute("src", "blob:https://comma.local/shot-2.png");
     expect(previewLocalFile).toHaveBeenCalledWith(
       {
-        agentId: "agt_router",
-        blobRef: blobRef1,
         fileName: "shot-1.png",
-        kind: "agent-blob",
-        mediaType: "image/png",
+        index: 1,
+        kind: "attachment",
+        messageId: "msg_q_img",
       },
       expect.any(AbortSignal)
     );
     expect(previewLocalFile).toHaveBeenCalledWith(
       {
-        agentId: "agt_router",
-        blobRef: blobRef2,
         fileName: "shot-2.png",
-        kind: "agent-blob",
-        mediaType: "image/png",
+        index: 2,
+        kind: "attachment",
+        messageId: "msg_q_img",
       },
       expect.any(AbortSignal)
     );

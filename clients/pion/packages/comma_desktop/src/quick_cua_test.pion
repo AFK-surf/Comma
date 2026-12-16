@@ -70,3 +70,12 @@ test "quick cua: Esc is held only once its window is up; a window that never cam
   debug_assert(!cua_window_up(fn() { false }, fn() { held.push(1) }) && held.length() == 0, "no window: no Esc")
   debug_assert(cua_window_up(fn() { true }, fn() { held.push(1) }) && held.length() == 1, "its window: Esc held")
 }
+
+test "B9 missing roots differ from broken entries and volume scripts use fixed operations" {
+  debug_assert(cua_absent_dir(2) && !cua_absent_dir(20) && !cua_absent_dir(13), "roots")
+  debug_assert(cua_absent_entry(2) && cua_absent_entry(20) && !cua_absent_entry(13), "entries")
+  debug_assert(cua_volume_script(.Mute(false)) == "set volume without output muted", "unmute")
+  debug_assert(cua_volume_script(.Set(0)) == "set volume output volume 0", "zero")
+  debug_assert(cua_volume_script(.Set(35)) == "set volume output volume 35 without output muted", "positive")
+  debug_assert(cua_volume_script(.Step(true)).contains("v > 90") && cua_volume_script(.Step(false)).contains("v < 10"), "clamp")
+}

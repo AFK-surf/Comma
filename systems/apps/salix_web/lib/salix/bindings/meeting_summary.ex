@@ -855,7 +855,35 @@ defmodule Salix.Bindings.MeetingSummary do
   # `summary`) when it is configured, else the meeting agent's own model. A
   # temporarily unavailable summary model logs and falls back instead of
   # dropping the meeting notes. Calibration shares this resolver.
+  # Under a restricted hosted model allowance of the meeting agent's Group,
+  # the summary model runs only when the allowance allows it; otherwise the
+  # meeting agent's own model, which the allowance governs
+  # (docs/billing-models.md#hosted-model-allowance).
   defp resolve_llm(agent_id) do
+    if summary_tier_allowed?(agent_id),
+      do: summary_llm(agent_id),
+      else: LLMProxy.resolve_llm(agent_id)
+  end
+
+  defp summary_tier_allowed?(agent_id) do
+    case SalixAgent.HostedModelPolicy.for_agent(agent_id) do
+      {:ok, policy} ->
+        not SalixAgent.HostedModelPolicy.restricted?(policy) or
+          match?({:ok, _}, allowed_tier_model(policy, "summary"))
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  defp allowed_tier_model(policy, tier) do
+    with {:ok, id} <- SalixAgent.HostedModelPolicy.tier_model(tier),
+         true <- SalixAgent.HostedModelPolicy.allows?(policy, id),
+         do: {:ok, id},
+         else: (_ -> :error)
+  end
+
+  defp summary_llm(agent_id) do
     case SalixAgent.PlatformModels.llm("summary") do
       {:ok, llm} ->
         {:ok, llm}

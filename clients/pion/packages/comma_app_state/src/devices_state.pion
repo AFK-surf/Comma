@@ -25,7 +25,8 @@ pub struct DeviceRuntimeRow {
 
 ///|
 /// A computer as Settings › Devices shows it: its id, name, kind (`computer`, `comma` a Comma device, `stillfail` a
-/// still.fail station), whether it is connected, its access, its station ("" none), whether its station serves its
+/// still.fail station), whether it is connected, its access, its station ("" none) and how this device reaches it now
+/// (`link`: "direct", "relay", "salix", "" not connected), whether its station serves its
 /// screen, whether it takes Tasks (`tasks_readiness`), the models its station runs Tasks with, its system (`darwin`,
 /// `linux`, `windows`, …), source, host name, chip, memory (GB, 0 not said) and system version, when it went offline (ms,
 /// 0 not said), and its runtimes.
@@ -37,6 +38,7 @@ pub struct DeviceRow {
   pub connected : Bool
   pub access : String
   pub station_id : String
+  pub link : String
   pub screen_view : Bool
   pub tasks_readiness : String
   pub task_models : Array[(String, Array[String])]

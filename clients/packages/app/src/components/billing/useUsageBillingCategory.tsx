@@ -93,15 +93,19 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     activeSubscription?.package_code === plan.package_code &&
     activeSubscription.package_version === plan.package_version;
   const activePlan = activeSubscription?.plan ?? undefined;
+  // A subscription to a plan no longer sold changes to nothing: the server takes no switch from it
+  // (`plan_not_purchasable`). It keeps its plan, renewal, portal and a scheduled downgrade's undoing.
+  const activeOnSale = !activeSubscription || plans.some((plan) => isActivePlan(plan));
   const availablePeriods = billingPeriods.filter(
     (period) =>
+      activeOnSale &&
       (!activePlan || activePlan.billing_period === period) &&
       plans.some(
         (plan) => plan.mode === "subscription" && plan.billing_period === period
       )
   );
   // A catalog with only one period shows that period, whichever pill was last
-  // chosen; the other pill stays visible but cannot be selected.
+  // chosen, and no switch: there is nothing to switch to.
   const period = availablePeriods.includes(billingPeriod)
     ? billingPeriod
     : (availablePeriods[0] ?? billingPeriod);
@@ -345,9 +349,26 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           }
         : {}),
     },
+    ...(activeSubscription && !activeOnSale && !loading
+      ? [
+          {
+            id: "billing.plan.legacy",
+            title: m.settings_billing_change_plan(),
+            description: m.settings_billing_legacy_plan_note(),
+            wholeDescription: true,
+            keywords: ["plan", "switch", "套餐", "切换"],
+          },
+        ]
+      : []),
     ...errorRow(
       "billing.plan.error",
-      errorFor((key) => key === "load" || key === "portal")
+      // A plan no longer sold has no list of plans: undoing its scheduled downgrade says what went wrong here.
+      errorFor(
+        (key) =>
+          key === "load" ||
+          key === "portal" ||
+          (!activeOnSale && key === activePlan?.plan_key)
+      )
     ),
   ];
 
@@ -412,27 +433,31 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
   const planListRows: SettingsPanelItem[] = [
     ...(availablePeriods.length > 0
       ? [
-          {
-            id: "billing.plans.period",
-            title: zh ? "计费周期" : "Billing period",
-            layout: "stack" as const,
-            control: {
-              type: "custom" as const,
-              content: (
-                <BillingPeriodTabs
-                  available={availablePeriods}
-                  onChange={setBillingPeriod}
-                  period={period}
-                  zh={zh}
-                />
-              ),
-            },
-          },
+          ...(availablePeriods.length > 1
+            ? [
+                {
+                  id: "billing.plans.period",
+                  title: zh ? "计费周期" : "Billing period",
+                  layout: "stack" as const,
+                  control: {
+                    type: "custom" as const,
+                    content: (
+                      <BillingPeriodTabs
+                        available={availablePeriods}
+                        onChange={setBillingPeriod}
+                        period={period}
+                        zh={zh}
+                      />
+                    ),
+                  },
+                },
+              ]
+            : []),
           ...subscriptionPlans.map(
             (plan): SettingsPanelItem => ({
               id: `billing.plans.${plan.plan_key}`,
               title: plan.name,
-              description: subscriptionPlanDetail(plan, locale, number, zh),
+              description: subscriptionPlanDetail(plan, locale, zh),
               keywords: ["subscription", "upgrade", "订阅", "升级"],
               control: isActivePlan(plan)
                 ? {
@@ -498,7 +523,9 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
           : zh
             ? "取消待降档，保持当前套餐。"
             : "Cancel the scheduled downgrade and keep your current plan.";
-    planListRows.push({
+    // In the plan card, which every subscriber keeps: undoing a scheduled downgrade of a plan no longer sold asks
+    // here too, with no list of plans on the page.
+    planRows.push({
       id: "billing.plans.confirm",
       title: changeQuote.plan.name,
       control: {
@@ -602,17 +629,17 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
     ),
   ];
 
+  // When the credits of packs bought before expire: a balance fact, shown whether or not packs are still sold.
+  if (paidPackExpiries.length > 0) {
+    balanceRows.push({
+      id: "billing.packs.paid-expiry",
+      title: zh ? "已购充值包有效至" : "Purchased credits expire",
+      description: paidPackExpiries.join(", "),
+    });
+  }
+
   // Credit packs: one row per pack.
   const packRows: SettingsPanelItem[] = [
-    ...(paidPackExpiries.length > 0
-      ? [
-          {
-            id: "billing.packs.paid-expiry",
-            title: zh ? "已购充值包有效至" : "Purchased credits expire",
-            description: paidPackExpiries.join(", "),
-          },
-        ]
-      : []),
     ...(creditPacks.length > 0
       ? creditPacks.map(
           (plan): SettingsPanelItem => ({
@@ -895,12 +922,21 @@ export function useUsageBillingCategory(enabled: boolean): SettingsCategoryDefin
         title: m.settings_credits_balance(),
         items: balanceRows,
       },
-      {
-        id: "billing.plans",
-        title: zh ? "订阅套餐" : "Subscription plans",
-        items: planListRows,
-      },
-      { id: "billing.packs", title: m.settings_add_credits(), items: packRows },
+      // A subscriber whose plan is no longer sold and has nothing to switch to keeps the plan card above (its plan,
+      // status, portal and cancel) and sees no empty list of plans.
+      ...(availablePeriods.length > 0 || !activeSubscription || loading
+        ? [
+            {
+              id: "billing.plans",
+              title: zh ? "订阅套餐" : "Subscription plans",
+              items: planListRows,
+            },
+          ]
+        : []),
+      // No packs on sale: no packs card at all (an action of a pack card that failed still shows there).
+      ...(creditPacks.length > 0 || loading || errorFor((key) => packKeys.has(key))
+        ? [{ id: "billing.packs", title: m.settings_add_credits(), items: packRows }]
+        : []),
       {
         id: "billing.redeem",
         title: m.settings_redeem_credits(),
@@ -1081,6 +1117,10 @@ function billingErrorMessage(reason: unknown, zh: boolean) {
     active_subscription_not_found: [
       "当前订阅状态尚未同步，请稍后再试。",
       "Your current subscription is still syncing. Try again shortly.",
+    ],
+    plan_not_purchasable: [
+      "该套餐已停售，请选择当前在售的套餐。",
+      "This plan is no longer sold. Choose a current plan.",
     ],
     subscription_change_unavailable: [
       "套餐变更暂时不可用，请稍后重试。",

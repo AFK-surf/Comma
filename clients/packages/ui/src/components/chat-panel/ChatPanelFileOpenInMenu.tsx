@@ -183,7 +183,7 @@ export const fileApplicationsMaxHeight = spacing.sm + menuSelectionRowHeight * 9
 // the app already has for a frame of buttons: a second `:has()` utility of the same shadow is joined with it into
 // one rule that every element of the page is checked against (`transcript-style-budget.spec.ts`).
 const splitFrame =
-  "inline-flex shrink-0 items-stretch overflow-hidden rounded-md border border-button-secondary-border " +
+  "inline-flex min-w-0 max-w-full shrink-0 items-stretch overflow-hidden rounded-md border border-button-secondary-border " +
   "bg-button-secondary-bg text-sm font-medium text-button-secondary-fg shadow-xs " +
   "has-[>button:focus-visible]:shadow-focus-gray-shadow-xs";
 const splitZone =
@@ -214,12 +214,12 @@ export const ChatPanelFileOpenInMenu = ({
         {primary ? (
           <Button
             aria-label={primary.name}
-            className={cx(splitZone, "px-lg")}
+            className={cx(splitZone, "min-w-0 px-lg")}
             // A zone is part of the frame: the press scale would shrink it inside the frame.
             data-no-press-feedback
             onPress={primary.onPress}
           >
-            {primary.label}
+            <span className="truncate">{primary.label}</span>
           </Button>
         ) : null}
         <MenuTrigger isOpen={open} onOpenChange={setOpen}>
@@ -231,25 +231,27 @@ export const ChatPanelFileOpenInMenu = ({
                 {...(operation === "error" ? { "aria-describedby": feedbackId } : {})}
                 className={cx(
                   splitZone,
-                  "border-l border-button-secondary-border px-sm disabled:text-disabled"
+                  "shrink-0 border-l border-button-secondary-border px-sm disabled:text-disabled"
                 )}
                 data-no-press-feedback
                 isDisabled={pending}
               >
-                <ChevronDownSmallIcon aria-hidden className="size-xl" />
+                <ChevronDownSmallIcon aria-hidden className="size-xl shrink-0" />
               </Button>
             </Tooltip>
           ) : (
             <Button
               aria-busy={pending}
               {...(operation === "error" ? { "aria-describedby": feedbackId } : {})}
-              className={cx(secondaryActionTreatment, "px-lg")}
+              className={cx(secondaryActionTreatment, "min-w-0 max-w-full px-lg")}
               isDisabled={pending}
             >
-              {pending
-                ? messages.ui_file_open_in_opening()
-                : messages.ui_file_open_in()}
-              <ChevronDownSmallIcon aria-hidden className="size-xl" />
+              <span className="truncate">
+                {pending
+                  ? messages.ui_file_open_in_opening()
+                  : messages.ui_file_open_in()}
+              </span>
+              <ChevronDownSmallIcon aria-hidden className="size-xl shrink-0" />
             </Button>
           )}
           <MenuPopover

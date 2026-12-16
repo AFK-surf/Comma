@@ -35,6 +35,8 @@ fn rw_s(w : ReplyWait) -> String {
 
 test "reply wait: Home's last message asking the Router, sent elsewhere: awaited, timed out at 150 s with no read" {
   let h = nt_home([nt_msg("a1", 1, "agent", "Hello"), nt_msg("u2", 2, "user", "Report please")])
+  // Answer the initial task-list read so its 30 s timeout does not trigger background list retries during the 150 s wait.
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[],\"has_more\":false}"), "list read")
   debug_assert(rw_wait(h, "r_1") == ReplyWait::Awaited, "awaited: \{rw_s(rw_wait(h, "r_1"))}")
   let sent = h.sent.length()
   h.advance(149999L)

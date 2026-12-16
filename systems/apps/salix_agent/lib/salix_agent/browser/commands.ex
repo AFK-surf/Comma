@@ -128,11 +128,19 @@ defmodule SalixAgent.Browser.Commands do
         receipt(state, tab, session, mark, %{"handled_dialog" => dialog})
 
       "actions" ->
-        batch(state, tab, session, mark, args["steps"], args["diff"] == true)
+        batch(
+          state,
+          tab,
+          session,
+          mark,
+          args["steps"],
+          args["diff"] == true,
+          args["observe"] != false
+        )
 
       op when op in @step_ops ->
         {state, extra} = act(state, tab, session, op, args, deadline(state.timeout), true)
-        receipt(state, tab, session, mark, extra, args["diff"] == true)
+        receipt(state, tab, session, mark, extra, args["diff"] == true, args["observe"] != false)
 
       "input" ->
         Input.dispatch(state, session, args["input"])
@@ -419,7 +427,7 @@ defmodule SalixAgent.Browser.Commands do
     end
   end
 
-  defp batch(state, tab, session, mark, steps, diff?)
+  defp batch(state, tab, session, mark, steps, diff?, observe?)
        when is_list(steps) and steps != [] and length(steps) <= @max_steps do
     deadline = deadline(@batch_ms)
 
@@ -448,10 +456,10 @@ defmodule SalixAgent.Browser.Commands do
 
     extra = Map.put(extra, "steps_completed", ctx.completed)
     extra = if ctx.failure, do: Map.put(extra, "failed_step", ctx.failure), else: extra
-    receipt(state, tab, session, mark, extra, diff?)
+    receipt(state, tab, session, mark, extra, diff?, observe?)
   end
 
-  defp batch(_, _, _, _, _, _), do: fail("invalid_input")
+  defp batch(_, _, _, _, _, _, _), do: fail("invalid_input")
 
   defp run_steps(ctx, steps, depth, parent_index) do
     steps
@@ -734,7 +742,46 @@ defmodule SalixAgent.Browser.Commands do
 
   defp ref_name(ref) do
     ref = ref |> String.trim() |> String.trim_leading("@") |> String.trim("[") |> String.trim("]")
-    if Regex.match?(~r/^e\d{1,9}$/, ref), do: ref, else: fail("stale_element")
+
+    cond do
+      Regex.match?(~r/^\d{1,9}$/, ref) -> "e" <> ref
+      Regex.match?(~r/^e\d{1,9}$/, ref) -> ref
+      true -> fail("stale_element")
+    end
+  end
+
+  defp parse_role_spec(spec) do
+    case Regex.run(~r/^([\w-]+)(?:\[name=(?:"([^"]*)"|'([^']*)'|([^\]]*))\])?$/, spec) do
+      [_, role] ->
+        %{role: role}
+
+      [_, role, name] ->
+        %{role: role, name: name}
+
+      [_, role, "", name] ->
+        %{role: role, name: name}
+
+      [_, role, "", "", name] ->
+        %{role: role, name: String.trim(name)}
+
+      _ ->
+        case Regex.run(~r/^([\w-]+):(.+)$/s, spec) do
+          [_, role, raw_name] ->
+            trimmed = String.trim(raw_name)
+
+            name =
+              case Regex.run(~r/^"(.*)"$|^'(.*)'$/s, trimmed) do
+                [_, exact] -> exact
+                [_, "", exact] -> exact
+                _ -> trimmed
+              end
+
+            %{role: role, name: name}
+
+          _ ->
+            fail("invalid_input")
+        end
+    end
   end
 
   defp parse_target(target) do
@@ -742,8 +789,34 @@ defmodule SalixAgent.Browser.Commands do
     if target == "" or byte_size(target) > 1024, do: fail("invalid_input")
 
     cond do
-      Regex.match?(~r/^@?\[?e\d{1,9}\]?$/, target) ->
+      Regex.match?(~r/^@\d{1,9}$/, target) or Regex.match?(~r/^@?\[?e\d{1,9}\]?$/, target) ->
         %{ref: ref_name(target)}
+
+      String.starts_with?(target, "loc=") ->
+        spec = String.trim(String.replace_prefix(target, "loc=", ""))
+
+        cond do
+          String.starts_with?(spec, "role:") ->
+            parse_role_spec(String.trim(String.replace_prefix(spec, "role:", "")))
+
+          String.starts_with?(spec, "css:") ->
+            %{selector: String.replace_prefix(spec, "css:", "")}
+
+          String.starts_with?(spec, "href:") ->
+            %{href: String.trim(String.replace_prefix(spec, "href:", ""))}
+
+          String.starts_with?(spec, "text:") ->
+            value = String.trim(String.replace_prefix(spec, "text:", ""))
+
+            case Regex.run(~r/^"(.*)"$|^'(.*)'$/s, value) do
+              [_, exact] -> %{text: exact, exact: true}
+              [_, "", exact] -> %{text: exact, exact: true}
+              _ -> %{text: value, exact: false}
+            end
+
+          true ->
+            fail("invalid_input")
+        end
 
       String.starts_with?(target, "text=") ->
         value = String.trim(String.replace_prefix(target, "text=", ""))
@@ -755,16 +828,7 @@ defmodule SalixAgent.Browser.Commands do
         end
 
       String.starts_with?(target, "role=") ->
-        case Regex.run(
-               ~r/^role=([\w-]+)(?:\[name=(?:"([^"]*)"|'([^']*)'|([^\]]*))\])?$/,
-               target
-             ) do
-          [_, role] -> %{role: role}
-          [_, role, name] -> %{role: role, name: name}
-          [_, role, "", name] -> %{role: role, name: name}
-          [_, role, "", "", name] -> %{role: role, name: String.trim(name)}
-          _ -> fail("invalid_input")
-        end
+        parse_role_spec(String.replace_prefix(target, "role=", ""))
 
       String.starts_with?(target, "css=") ->
         %{selector: String.replace_prefix(target, "css=", "")}
@@ -837,9 +901,9 @@ defmodule SalixAgent.Browser.Commands do
     }
   end
 
-  # The receipt of an action: tab, URL, title and a viewport snapshot. A
-  # failed observation never fails the action that already happened.
-  defp receipt(state, tab, session, mark, extra, diff? \\ false) do
+  # The receipt of an action: tab, URL, title and (when observe? is true) a
+  # viewport snapshot. A failed observation never fails the action that already happened.
+  defp receipt(state, tab, session, mark, extra, diff? \\ false, observe? \\ true) do
     state = settle(state, tab, session, mark)
 
     {value, state} =
@@ -850,6 +914,9 @@ defmodule SalixAgent.Browser.Commands do
         # The old document answers no page command until the new one commits.
         navigating?(state, tab, session) ->
           {%{"tab_id" => tab, "loading" => true}, state}
+
+        not observe? ->
+          {%{"tab_id" => tab}, state}
 
         true ->
           try do
@@ -1201,15 +1268,15 @@ defmodule SalixAgent.Browser.Commands do
       fail("browser_operation_failed")
   end
 
-  defp poll_state(deadline, acc, fun) do
+  defp poll_state(deadline, acc, fun, step \\ 0) do
     case fun.(acc) do
       {:halt, result} ->
         result
 
       {:cont, next_acc} ->
         if SystemsClock.monotonic_time(:millisecond) < deadline do
-          SystemsClock.sleep(100)
-          poll_state(deadline, next_acc, fun)
+          SystemsClock.sleep(poll_delay_ms(step))
+          poll_state(deadline, next_acc, fun, step + 1)
         else
           nil
         end
@@ -1217,18 +1284,22 @@ defmodule SalixAgent.Browser.Commands do
   end
 
   # Polls until `fun` returns a truthy value or the deadline passes (then nil).
-  defp poll(deadline, fun) do
+  defp poll(deadline, fun, step \\ 0) do
     if value = fun.() do
       value
     else
       if SystemsClock.monotonic_time(:millisecond) >= deadline do
         nil
       else
-        SystemsClock.sleep(100)
-        poll(deadline, fun)
+        SystemsClock.sleep(poll_delay_ms(step))
+        poll(deadline, fun, step + 1)
       end
     end
   end
+
+  defp poll_delay_ms(0), do: 20
+  defp poll_delay_ms(1), do: 50
+  defp poll_delay_ms(_), do: 100
 
   defp fail(reason), do: throw({:browser_error, reason})
   defp fail(reason, details) when details == %{}, do: throw({:browser_error, reason})

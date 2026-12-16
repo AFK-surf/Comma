@@ -32,6 +32,9 @@ struct ScriptedScreen {
   control : signals::Signal[Bool]
   refused : signals::Signal[String]
   chosen : Array[Bool]
+  shutdowns : Array[(String, (Bool) -> Unit)]
+  presses : Array[String]
+  mut fit : Bool
   mut retries : Int
   stats : signals::Signal[Option[ScreenStats]]
   copied : signals::Signal[(Int, Bool)]
@@ -43,14 +46,18 @@ struct ScriptedScreen {
 }
 
 fn scripted_screen() -> ScriptedScreen {
-  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()) }
+  ScriptedScreen::{ now: signals::signal(ScreenNow::ScreenConnecting), control: signals::signal(false), refused: signals::signal(""), chosen: [], shutdowns: [], presses: [], fit: false, retries: 0, stats: signals::signal(None), copied: signals::signal((0, false)), pic: signals::ref_new(None), shows: signals::ref_new(false), debug: None, facts: signals::signal(screen_facts_none()) }
 }
 
 fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
   ScreenPort::{
     mount: fn(slot : view::View, _device : String, _task : String, _screen : String, _apps : Array[String]) {
       let _ = slot.box(fn(b : view::View) {
-        let _ = b.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
+        if self.fit {
+          let _ = b.fill()
+        } else {
+          let _ = b.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(300.0))).shrink(view::Live::Is(0.0))
+        }
         self.pic.v = Some(b)
       })
       true
@@ -67,6 +74,8 @@ fn ScriptedScreen::port(self : ScriptedScreen) -> ScreenPort {
     stats: fn(_d : String) { self.stats.get() },
     picture: fn(_d : String) { match self.pic.v { Some(n) if self.shows.v => Some((n, 1600, 1000)); _ => None } },
     copied: fn(_d : String) { self.copied.get() },
+    press: fn(_d : String, _s : String, action : String) { self.presses.push(action) },
+    shutdown: fn(_d : String, _s : String, i : String, done : (Bool) -> Unit) { self.shutdowns.push((i, done)) },
     facts: fn(_d : String) { self.facts.get() },
     debug: self.debug,
     look: fn(_s : view::View, _d : String, _x : String, _a : Array[String]) { None },
@@ -571,7 +580,7 @@ test "screen shot: Ask Comma on its notice holds it to mark: put away, nothing s
 
 // (a screen's selection of the computer dev_1's display, "Desktop", at the fixture's clock)
 fn sp_note(key : String, note : String) -> comma_app_state::DraftScreenNote {
-  comma_app_state::DraftScreenNote::{ thread: "c-1", key, note, device: "dev_1", screen: "display", name: "Desktop", at_ms: comma_app_state::fixture_now_ms }
+  comma_app_state::DraftScreenNote::{ thread: "c-1", key, note, device: "dev_1", screen: "display", name: "Desktop", at_ms: comma_app_state::fixture_now_ms, element: None }
 }
 
 test "screen link: what screen_link_of writes parse_screen_link reads back as it was" {
@@ -793,4 +802,113 @@ test "screen notes: still uploading, the message waits for its pictures, named a
     }
     None => abort("queued till the upload is done")
   }
+}
+
+test "screen device: the screen menu marks an agent lease" {
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(true) })
+  let t = screen_rig(sc, "", screen="simulator:A")
+  debug_assert(sd_button(t, msg("remote_screen_devices")), "screen picker")
+  t.tap_by_name(msg("remote_screen_devices"))
+  t.advance(400.0)
+  t.draw()
+  debug_assert(t.find(msg("remote_screen_agent_using")).is_some(), "lease precedes Running")
+  t.dispose()
+  set_screen_view(None)
+}
+
+test "screen device: declared buttons only while controlling, confirm shutdown by instance, wait for success" {
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let row = comma_app_state::ScreenChoice::{ id: "simulator:A", title: "Phone", instance: "one", buttons: ["lock", "volume"], poses: ["closed", "open", "book"], agent: true, closable: true }
+  let _ = m.dispatch(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", row.id)))
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row], pose: "book" })
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen=row.id, m~, h=720.0)
+  debug_assert(!sd_button(t, msg("remote_screen_lock")), "watch")
+  sc.control.set(true)
+  t.run_for(400.0)
+  debug_assert(sd_button(t, msg("remote_screen_lock")) && !sd_button(t, msg("remote_screen_home")), "only declared buttons")
+  t.tap_by_name(msg("remote_screen_volume_down"))
+  t.tap_by_name(msg("remote_screen_half_fold"))
+  t.tap_by_name(msg("remote_screen_unfold"))
+  debug_assert(sc.presses == ["volume_down", "unfold"], "the current pose is not a request")
+  let ask = fn() {
+    t.tap_by_name(msg("remote_screen_devices"))
+    t.run_for(400.0)
+    debug_assert(t.find(msg("remote_screen_agent_using")).is_some(), "listed agent")
+    t.tap_text(msg("remote_screen_shut_down_device", args=[("device", "Phone")]))
+    t.run_for(400.0)
+    debug_assert(t.find(msg("remote_screen_close_device_body")).is_some(), "confirm")
+  }
+  ask()
+  t.tap_text(msg("remote_screen_close_device_cancel"))
+  t.run_for(400.0)
+  debug_assert(sc.shutdowns.length() == 0, "cancel")
+  for ok in [false, true] {
+    ask()
+    t.tap_text(msg("remote_screen_close_device"))
+    t.run_for(400.0)
+    let (instance, done) = sc.shutdowns[sc.shutdowns.length() - 1]
+    debug_assert(instance == "one" && m.sidebar.tabs.get().length() == 1, "waiting")
+    done(ok)
+    if ok {
+      debug_assert(m.sidebar.tabs.get().length() == 0, "closed")
+    } else {
+      debug_assert(sd_said(m) == "remote_screen_close_device_failed" && m.sidebar.tabs.get().length() == 1, "failed")
+    }
+  }
+  t.dispose()
+  set_screen_view(None)
+}
+
+fn sp_phone(id : String) -> comma_app_state::ScreenChoice {
+  comma_app_state::ScreenChoice::{ id, title: "Phone", instance: "one", buttons: ["home", "lock", "volume", "rotate"], poses: ["closed", "book", "open"], agent: false, closable: true }
+}
+
+test "screen device: the fitted video slot excludes every key on narrow and short stages" {
+  for size in [(320.0, 640.0), (480.0, 300.0), (320.0, 300.0)] {
+    let sc = scripted_screen()
+    sc.fit = true
+    sc.control.set(true)
+    sc.now.set(ScreenNow::ScreenLive)
+    let row = sp_phone("simulator:A")
+    sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row] })
+    let t = screen_rig(sc, "", screen=row.id, w=size.0, h=size.1)
+    t.run_for(400.0)
+    let pic = match sc.pic.v { Some(b) => b.rect(); None => abort("picture") }
+    debug_assert(pic.2 > 0.0 && pic.3 > 0.0, "a visible picture")
+    for name in ["home", "lock", "volume_up", "volume_down", "rotate", "fold", "half_fold", "unfold"] {
+      let b = t.get(view::Role::Button, label=msg("remote_screen_" + name)).rect
+      debug_assert((if size.1 > 400.0 { b.0 >= pic.0 + pic.2 } else { b.1 >= pic.1 + pic.3 }) && b.0 >= 0.0 && b.0 + b.2 <= size.0 && b.1 + b.3 <= size.1, "key outside video: " + name)
+    }
+    sc.control.set(false)
+    t.run_for(400.0)
+    let watch = match sc.pic.v { Some(b) => b.rect(); None => abort("picture") }
+    debug_assert(watch.2 > pic.2 || watch.3 > pic.3, "Watch returns the room to the picture")
+    t.dispose()
+    set_screen_view(None)
+  }
+}
+
+test "screen device: the local menu skips app and display and replaces its tab" {
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", local: "dev_1", loaded: true })))
+  let row = sp_phone("simulator:A")
+  let next = comma_app_state::ScreenChoice::{ ..row, id: "android:B", title: "Second", instance: "two" }
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::OpenScreen("dev_1", row.id)))
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), choices: [row, next, sp_phone("app"), sp_phone("display")] })
+  sc.now.set(ScreenNow::ScreenLive)
+  let t = screen_rig(sc, "", screen=row.id, m~)
+  t.tap_by_name(msg("remote_screen_devices"))
+  t.run_for(400.0)
+  debug_assert(t.find(msg("remote_screen_app")).is_none() && t.find(msg("remote_screen_desktop")).is_none(), "no empty app or local display")
+  t.tap_text("Second")
+  t.run_for(400.0)
+  let tabs = m.sidebar.tabs.get()
+  debug_assert(tabs.length() == 1 && tabs[0].id() == "screen:dev_1/android:B", "changed in this tab")
+  t.dispose()
+  set_screen_view(None)
 }

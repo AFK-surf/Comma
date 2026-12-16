@@ -218,3 +218,11 @@ test "bridge settings: Briefing's proactive switch is read while the page shows 
   r.b.sync()
   debug_assert(m.settings_feed.get().proactive == "on" && asked(r, "GET", "/v1/comma/groups/g_demo/proactive") == 2, "read again")
 }
+
+test "Swarm request refusals keep unknown messages and distinguish the whitelist" {
+  debug_assert(swarm_failure("inbound_whitelist_denied", "no") == comma_app::msg("cft_swarm_request_whitelist_denied"), "whitelist")
+  for code in ["forbidden", "not_found"] {
+    debug_assert(swarm_failure(code, "no") == comma_app::msg("cft_swarm_request_forbidden"), "unavailable")
+  }
+  debug_assert(swarm_failure("other", "Busy") == "Busy", "server message")
+}

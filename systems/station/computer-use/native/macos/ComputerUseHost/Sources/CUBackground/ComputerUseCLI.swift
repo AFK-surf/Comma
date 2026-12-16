@@ -54,10 +54,13 @@ public struct ComputerUseOutputOptions: Equatable, Sendable {
     public var screenshot: Bool?
     /// When `true`, emit the full accessibility tree instead of an incremental diff.
     public var full: Bool
+    /// When `false`, the caller will not prepend Help text so compact snapshots can use the wider budget.
+    public var includeHelp: Bool
 
-    public init(screenshot: Bool? = nil, full: Bool = false) {
+    public init(screenshot: Bool? = nil, full: Bool = false, includeHelp: Bool = true) {
         self.screenshot = screenshot
         self.full = full
+        self.includeHelp = includeHelp
     }
 }
 
@@ -186,10 +189,11 @@ public enum ComputerUseCLI {
       list-apps            (no args) — running apps with pid + bundle id.
       get-app-state        app:string (name or bundle id), window_title?:string,
                            screenshot?:bool (default true)
-                           — launches installed apps silently in the background
-                           onto the virtual desktop if needed, captures a
-                           snapshot (accessibility tree + screenshot), returns
-                           a snapshot_id you reference below.
+                           — launches installed apps silently onto the virtual
+                           desktop by default (or brings the target app to the
+                           foreground when started with virtual_desktop: false),
+                           captures a snapshot (accessibility tree + screenshot),
+                           and returns a snapshot_id you reference below.
 
     Element actions (all require snapshot_id from the latest state; accept
     optional screenshot?:bool [default false on rich AX trees, auto true on
@@ -266,7 +270,8 @@ public enum ComputerUseCLI {
         let flags = try parseFlags(arguments: Array(arguments.dropFirst()))
         let options = try ComputerUseOutputOptions(
             screenshot: optionalBool(flags, "--screenshot"),
-            full: optionalBool(flags, "--full") ?? false
+            full: optionalBool(flags, "--full") ?? false,
+            includeHelp: flags["--no-help"] == nil
         )
 
         let command: ComputerUseCLICommand
@@ -617,6 +622,11 @@ public enum ComputerUseCLI {
             let argument = arguments[index]
             guard argument.hasPrefix("--") else {
                 throw ComputerUseCLIError.unexpectedArgument(argument)
+            }
+            if argument == "--no-help" {
+                values[argument] = "true"
+                index += 1
+                continue
             }
             index += 1
 

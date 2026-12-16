@@ -74,6 +74,7 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
 
     defp kind("POST", ["auth", "v3", "tenant_access_token", "internal"]), do: {:token, nil}
     defp kind("GET", ["bot", "v3", "info"]), do: {:bot, nil}
+    defp kind("GET", ["im", "v1", "chats", id]), do: {:get_chat, id}
     defp kind("GET", ["im", "v1", "messages", id]), do: {:get_message, id}
     defp kind("POST", ["im", "v1", "messages", id, "reply"]), do: {:reply, id}
     defp kind("PATCH", ["im", "v1", "messages", id]), do: {:patch_card, id}
@@ -86,6 +87,9 @@ defmodule SalixIM.LarkRuntimeDeliveryTest do
 
     defp answer(:bot, _request, _state),
       do: {200, %{"code" => 0, "bot" => %{"open_id" => "ou_bot", "app_name" => "Bridge"}}}
+
+    defp answer(:get_chat, %{message_id: id}, _state),
+      do: {200, ok(%{"chat_id" => id, "name" => id, "chat_status" => "normal"})}
 
     defp answer(:get_message, %{message_id: id}, state) do
       case state.messages do

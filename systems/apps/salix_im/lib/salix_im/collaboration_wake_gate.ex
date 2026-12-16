@@ -4,10 +4,11 @@ defmodule SalixIM.CollaborationWakeGate do
 
   Unmentioned user messages in an active Collaborative Task commit immediately
   with `metadata.context_only: true` and reach the Worker session as `no_wake`
-  context. This module debounces bursts on `SystemsClock`, defers evaluation
-  while the Worker is already active so its in-flight reply is included in the
-  decision context, enforces bounded per-conversation rate limits and a bounded
-  task pool (`SalixIM.CollaborationWakeGateTasks`), and invokes
+  context. This module debounces bursts on `SystemsClock` (both when the Worker
+  is idle and while it is busy, so mid-task instructions are evaluated and
+  queued without waiting for a long turn to end), enforces bounded
+  per-conversation rate limits and a bounded task pool
+  (`SalixIM.CollaborationWakeGateTasks`), and invokes
   `SalixIM.Ports.CollaborationWakeGate`.
 
   A line that calls the Worker by name without `@` (`addressed_by_name?/1`:
@@ -16,14 +17,6 @@ defmodule SalixIM.CollaborationWakeGate do
   and the request carries `addressed_by_name: true`, which the classifier port
   answers `:wake` without asking a model. It still wakes through the
   `collaboration.wake` event below, never as a host command.
-
-  Messages deferred while the Worker is busy (`dirty_while_busy_seq`) keep a
-  busy-retry timer: it re-reads `worker_busy?/2` with backoff (2 s doubling
-  up to 15 s) and evaluates the batch once the Worker is idle, also after a
-  turn it settled silently (`no_reply: true`). A batch that called the Worker
-  by name stays addressed. The bound is one timer and one Session Activity
-  read per Collaborative Task with a deferred batch, at most every 15 s once
-  backed off; the evaluation and wake limits still apply.
 
   When the classifier returns `:wake` and the actor-side fence still holds, the
   Conversation owner appends one invisible system `app_event` (`collaboration.wake`)
@@ -51,8 +44,6 @@ defmodule SalixIM.CollaborationWakeGate do
   @default_rate_window_ms 300_000
   @default_max_evals_per_window 12
   @default_max_wakes_per_window 6
-  @default_busy_retry_ms 2_000
-  @default_busy_retry_max_ms 15_000
   @max_context_messages 8
   @max_new_messages 8
   @max_text_chars 400
@@ -67,10 +58,11 @@ defmodule SalixIM.CollaborationWakeGate do
                |> String.trim()
 
   defstruct pending_debounce: nil,
-            dirty_while_busy_seq: nil,
-            dirty_addressed: false,
             evaluated_watermark_seq: 0,
+            lifecycle_epoch: 0,
             inflight_token: nil,
+            inflight_worker_busy?: false,
+            inflight_target_seq: nil,
             eval_timestamps: [],
             wake_timestamps: [],
             next_token: 1
@@ -90,8 +82,9 @@ defmodule SalixIM.CollaborationWakeGate do
       not is_nil(SystemsRuntime.get_env(:salix_im, :collaboration_wake_gate_mod))
   end
 
-  @spec new() :: t()
-  def new, do: %__MODULE__{}
+  @spec new(non_neg_integer()) :: t()
+  def new(watermark_seq \\ 0) when is_integer(watermark_seq) and watermark_seq >= 0,
+    do: %__MODULE__{evaluated_watermark_seq: watermark_seq}
 
   @doc "Cancel any pending debounce timer and clear transient gate state."
   @spec reset(t() | nil) :: t() | nil
@@ -102,12 +95,22 @@ defmodule SalixIM.CollaborationWakeGate do
     clear_transient(gate)
   end
 
+  @doc "Invalidate pending and in-flight evaluations when Task status changes."
+  @spec on_status_change(t() | nil) :: t() | nil
+  def on_status_change(nil), do: nil
+
+  def on_status_change(%__MODULE__{} = gate) do
+    gate
+    |> cancel_debounce()
+    |> clear_transient()
+    |> Map.update!(:lifecycle_epoch, &(&1 + 1))
+  end
+
   @doc """
   Advance gate state when a message is durably inserted into a Collaborative Task.
-  Returns `{updated_gate, action}` where `action` is `:noop`.
   """
-  @spec observe_message(t() | nil, map(), map(), boolean(), pid()) :: t()
-  def observe_message(gate, conversation, message, worker_busy?, owner_pid)
+  @spec observe_message(t() | nil, map(), map(), pid()) :: t()
+  def observe_message(gate, conversation, message, owner_pid)
       when is_map(conversation) and is_map(message) do
     gate = gate || new()
     seq = message["seq"]
@@ -120,24 +123,40 @@ defmodule SalixIM.CollaborationWakeGate do
         gate |> cancel_debounce() |> clear_transient()
 
       get_in(message, ["metadata", "event_type"]) == @event_type ->
-        gate
+        gate = cancel_debounce(gate)
+
+        %{
+          gate
+          | pending_debounce: nil,
+            evaluated_watermark_seq: max(gate.evaluated_watermark_seq, seq)
+        }
 
       worker_authored?(conversation, message) ->
-        if is_integer(gate.dirty_while_busy_seq) or is_map(gate.pending_debounce) do
-          # A batch is still waiting: evaluate it with the Worker's new message in context, after
-          # the Worker's turn if it is still busy. A second Worker message in the same turn
-          # re-arms the same batch and never drops it.
-          gate = %{gate | inflight_token: nil}
-
-          if worker_busy?,
-            do: defer_while_busy(gate, seq, owner_pid, false),
-            else: arm_debounce(gate, seq, owner_pid)
-        else
-          %{
+        gate =
+          if not is_nil(gate.inflight_token) and not gate.inflight_worker_busy? do
+            %{
+              gate
+              | inflight_token: nil,
+                inflight_worker_busy?: false,
+                inflight_target_seq: nil,
+                evaluated_watermark_seq:
+                  max(gate.evaluated_watermark_seq, gate.inflight_target_seq || 0)
+            }
+          else
             gate
-            | inflight_token: nil,
-              evaluated_watermark_seq: max(gate.evaluated_watermark_seq, seq)
-          }
+          end
+
+        cond do
+          is_map(gate.pending_debounce) ->
+            # Keep a waiting user batch armed so the Worker's new message is included in its context.
+            arm_debounce(gate, seq, owner_pid)
+
+          not is_nil(gate.inflight_token) ->
+            # Keep a busy-dispatched in-flight evaluation intact across Worker progress replies.
+            gate
+
+          true ->
+            %{gate | evaluated_watermark_seq: max(gate.evaluated_watermark_seq, seq)}
         end
 
       user_authored?(message) and get_in(message, ["metadata", "context_only"]) != true ->
@@ -146,18 +165,14 @@ defmodule SalixIM.CollaborationWakeGate do
         %{
           gate
           | pending_debounce: nil,
-            dirty_while_busy_seq: nil,
-            dirty_addressed: false,
             inflight_token: nil,
+            inflight_worker_busy?: false,
+            inflight_target_seq: nil,
             evaluated_watermark_seq: max(gate.evaluated_watermark_seq, seq)
         }
 
       user_authored?(message) and get_in(message, ["metadata", "context_only"]) == true ->
-        if worker_busy? do
-          defer_while_busy(gate, seq, owner_pid, addressed_by_name?(message))
-        else
-          arm_debounce(gate, seq, owner_pid, addressed_by_name?(message))
-        end
+        arm_debounce(gate, seq, owner_pid, addressed_by_name?(message))
 
       true ->
         gate
@@ -166,8 +181,8 @@ defmodule SalixIM.CollaborationWakeGate do
 
   @doc """
   Handle a fired debounce timer. Returns `{:dispatch, token, target_seq, split_seq, gate}`
-  or `{:skip, gate}`. A batch that finds the Worker busy is deferred and its
-  busy-retry timer is armed to `owner_pid`.
+  or `{:skip, gate}`. Dispatches both when the Worker is idle and while it is
+  busy so mid-task instructions are evaluated and queued promptly.
   """
   @spec on_debounce_fire(t() | nil, pos_integer(), map(), boolean(), pid()) ::
           {:dispatch, pos_integer(), pos_integer(), non_neg_integer(), t()} | {:skip, t() | nil}
@@ -175,13 +190,13 @@ defmodule SalixIM.CollaborationWakeGate do
 
   def on_debounce_fire(nil, _token, _conversation, _worker_busy?, _owner_pid), do: {:skip, nil}
 
-  def on_debounce_fire(%__MODULE__{} = gate, token, conversation, worker_busy?, owner_pid) do
+  def on_debounce_fire(%__MODULE__{} = gate, token, conversation, worker_busy?, _owner_pid) do
     case gate.pending_debounce do
       %{token: ^token, target_seq: target_seq} = pending ->
         addressed? = Map.get(pending, :addressed, false)
         now = monotonic_ms()
-        # The batch leaves the timer here: each branch below keeps, defers or drops it.
-        gate = %{gate | pending_debounce: nil, dirty_while_busy_seq: nil, dirty_addressed: false}
+        # The batch leaves the timer here: each branch below dispatches or drops it.
+        gate = %{gate | pending_debounce: nil}
         recent_evals = prune_window(gate.eval_timestamps, now)
         recent_wakes = prune_window(gate.wake_timestamps, now)
         gate = %{gate | eval_timestamps: recent_evals, wake_timestamps: recent_wakes}
@@ -189,16 +204,6 @@ defmodule SalixIM.CollaborationWakeGate do
         cond do
           conversation["status"] != "active" ->
             {:skip, clear_transient(gate)}
-
-          worker_busy? ->
-            attempt =
-              case pending do
-                %{busy_retry: n} when is_integer(n) -> n + 1
-                _first -> 0
-              end
-
-            gate = merge_deferred(gate, target_seq, addressed?)
-            {:skip, arm_busy_retry(gate, owner_pid, attempt)}
 
           # A line that calls the Worker by name asks no model: it spends no evaluation.
           not addressed? and length(recent_evals) >= max_evals_per_window() ->
@@ -213,6 +218,8 @@ defmodule SalixIM.CollaborationWakeGate do
             gate = %{
               gate
               | inflight_token: eval_token,
+                inflight_worker_busy?: worker_busy? == true,
+                inflight_target_seq: target_seq,
                 eval_timestamps: if(addressed?, do: recent_evals, else: [now | recent_evals]),
                 next_token: eval_token + 1
             }
@@ -244,7 +251,13 @@ defmodule SalixIM.CollaborationWakeGate do
     if gate.inflight_token != token do
       {:noop, gate}
     else
-      gate = %{gate | inflight_token: nil}
+      gate = %{
+        gate
+        | inflight_token: nil,
+          inflight_worker_busy?: false,
+          inflight_target_seq: nil
+      }
+
       target_seq = fence.target_seq
 
       case outcome do
@@ -257,17 +270,26 @@ defmodule SalixIM.CollaborationWakeGate do
             conversation["status"] != "active" ->
               {:noop, gate}
 
-            conversation["updated_at"] != fence.status_version ->
+            Map.get(fence, :lifecycle_epoch, gate.lifecycle_epoch) != gate.lifecycle_epoch ->
               {:noop, gate}
 
             length(recent_wakes) >= max_wakes_per_window() ->
               {:noop, gate}
 
-            superseded_after?(messages, target_seq, conversation) ->
+            superseded_after?(
+              messages,
+              target_seq,
+              conversation,
+              Map.get(fence, :worker_busy?, false)
+            ) ->
               {:noop, gate}
 
             true ->
-              triggered_ids = candidate_message_ids(messages, fence.split_seq, target_seq)
+              triggered_ids =
+                case Map.get(fence, :triggered_ids) do
+                  ids when is_list(ids) and ids != [] -> ids
+                  _ -> candidate_message_ids(messages, fence.split_seq, target_seq)
+                end
 
               if triggered_ids == [] do
                 {:noop, gate}
@@ -294,22 +316,43 @@ defmodule SalixIM.CollaborationWakeGate do
 
   @doc """
   Start an async evaluation under the bounded `SalixIM.CollaborationWakeGateTasks`
-  pool. Never blocks or crashes the owner; drops silently when saturated.
+  pool. Accepts either a pre-built request map or a zero-arity builder function
+  (used when archived history must be hydrated off the actor process). Never
+  blocks or crashes the owner; drops silently when saturated.
   """
-  @spec start_evaluation(pid(), pos_integer(), map(), map(), map()) :: :ok | :saturated
-  def start_evaluation(owner_pid, eval_token, fence, request, identity)
-      when is_map(request) and is_map(identity) do
+  @spec start_evaluation(
+          pid(),
+          pos_integer(),
+          map(),
+          map() | (-> {:ok, map()} | {:ok, map(), [String.t()]} | :empty | {:error, term()}),
+          map()
+        ) :: :ok | :saturated
+  def start_evaluation(owner_pid, eval_token, fence, request_or_fun, identity)
+      when (is_map(request_or_fun) or is_function(request_or_fun, 0)) and is_map(identity) do
     run = fn ->
-      outcome =
+      {resolved_fence, outcome} =
         try do
-          Ports.CollaborationWakeGate.evaluate(request, identity)
+          case resolve_request(request_or_fun) do
+            {:ok, request, triggered_ids} ->
+              {Map.put(fence, :triggered_ids, triggered_ids),
+               Ports.CollaborationWakeGate.evaluate(request, identity)}
+
+            {:ok, request} ->
+              {fence, Ports.CollaborationWakeGate.evaluate(request, identity)}
+
+            :empty ->
+              {fence, {:error, :empty}}
+
+            {:error, reason} ->
+              {fence, {:error, reason}}
+          end
         rescue
-          _exception -> {:error, :gate_exception}
+          _exception -> {fence, {:error, :gate_exception}}
         catch
-          _kind, _reason -> {:error, :gate_exit}
+          _kind, _reason -> {fence, {:error, :gate_exit}}
         end
 
-      Proc.send(owner_pid, {:collaboration_wake_gate_result, eval_token, fence, outcome})
+      Proc.send(owner_pid, {:collaboration_wake_gate_result, eval_token, resolved_fence, outcome})
     end
 
     case SystemsRuntime.TaskSupervisor.start_child(@task_supervisor, run) do
@@ -320,6 +363,9 @@ defmodule SalixIM.CollaborationWakeGate do
   catch
     :exit, _reason -> :saturated
   end
+
+  defp resolve_request(request) when is_map(request), do: {:ok, request}
+  defp resolve_request(fun) when is_function(fun, 0), do: fun.()
 
   @doc "Check whether the Worker session is currently active (`SessionActivity.state == \"active\"`)."
   @spec worker_busy?(String.t() | nil, String.t() | nil) :: boolean()
@@ -386,11 +432,11 @@ defmodule SalixIM.CollaborationWakeGate do
     if new_msgs == [] do
       :empty
     else
+      batch_seqs = MapSet.new(batch, & &1["seq"])
+
       context_msgs =
         visible
-        |> Enum.filter(fn m ->
-          m["seq"] <= split_seq or worker_authored?(conversation, m)
-        end)
+        |> Enum.reject(&MapSet.member?(batch_seqs, &1["seq"]))
         |> Enum.take(-@max_context_messages)
 
       {participants, id_map} = build_participants(conversation, context_msgs ++ new_msgs)
@@ -566,12 +612,8 @@ defmodule SalixIM.CollaborationWakeGate do
 
   defp arm_debounce(gate, target_seq, owner_pid, addressed? \\ false) do
     # A line calling the Worker by name keeps the batch addressed and fires it at once.
-    # A batch deferred while the Worker was busy joins this one, still addressed if it was.
-    addressed? =
-      addressed? or gate.dirty_addressed or match?(%{addressed: true}, gate.pending_debounce)
-
-    target_seq = max(target_seq, gate.dirty_while_busy_seq || 0)
-    gate = %{cancel_debounce(gate) | dirty_while_busy_seq: nil, dirty_addressed: false}
+    addressed? = addressed? or match?(%{addressed: true}, gate.pending_debounce)
+    gate = cancel_debounce(gate)
     now = monotonic_ms()
 
     first_at =
@@ -601,70 +643,13 @@ defmodule SalixIM.CollaborationWakeGate do
     }
   end
 
-  # The Worker is busy: record the batch as deferred and keep one busy-retry timer armed.
-  # A retry already armed keeps its schedule, so a busy room does not postpone it.
-  defp defer_while_busy(gate, seq, owner_pid, addressed?) do
-    case gate.pending_debounce do
-      %{busy_retry: _attempt} = pending ->
-        gate = merge_deferred(gate, seq, addressed? or pending.addressed)
-
-        %{
-          gate
-          | pending_debounce: %{
-              pending
-              | target_seq: gate.dirty_while_busy_seq,
-                addressed: gate.dirty_addressed
-            }
-        }
-
-      pending ->
-        addressed? = addressed? or match?(%{addressed: true}, pending)
-        target_seq = max(seq, pending_target_seq(pending))
-        gate = gate |> cancel_debounce() |> merge_deferred(target_seq, addressed?)
-        arm_busy_retry(%{gate | pending_debounce: nil}, owner_pid, 0)
-    end
-  end
-
-  defp merge_deferred(gate, seq, addressed?) do
-    %{
-      gate
-      | dirty_while_busy_seq: max(gate.dirty_while_busy_seq || 0, seq),
-        dirty_addressed: gate.dirty_addressed or addressed?
-    }
-  end
-
-  defp pending_target_seq(%{target_seq: seq}) when is_integer(seq), do: seq
-  defp pending_target_seq(_pending), do: 0
-
-  defp arm_busy_retry(gate, owner_pid, attempt) do
-    gate = cancel_debounce(gate)
-    token = gate.next_token
-    delay = min(busy_retry_ms() * Integer.pow(2, min(attempt, 10)), busy_retry_max_ms())
-
-    timer_ref =
-      SystemsClock.send_after(owner_pid, {:collaboration_wake_gate_debounce, token}, delay)
-
-    %{
-      gate
-      | pending_debounce: %{
-          token: token,
-          timer_ref: timer_ref,
-          first_at: monotonic_ms(),
-          target_seq: gate.dirty_while_busy_seq,
-          addressed: gate.dirty_addressed,
-          busy_retry: attempt
-        },
-        next_token: token + 1
-    }
-  end
-
   defp clear_transient(gate) do
     %{
       gate
       | pending_debounce: nil,
-        dirty_while_busy_seq: nil,
-        dirty_addressed: false,
-        inflight_token: nil
+        inflight_token: nil,
+        inflight_worker_busy?: false,
+        inflight_target_seq: nil
     }
   end
 
@@ -675,18 +660,20 @@ defmodule SalixIM.CollaborationWakeGate do
 
   defp cancel_debounce(gate), do: gate
 
-  defp superseded_after?(messages, target_seq, conversation) do
+  defp superseded_after?(messages, target_seq, conversation, worker_busy?) do
     Enum.any?(messages, fn m ->
       seq = m["seq"]
 
       is_integer(seq) and seq > target_seq and
-        (worker_authored?(conversation, m) or
+        ((not worker_busy? and worker_authored?(conversation, m)) or
            (user_authored?(m) and get_in(m, ["metadata", "context_only"]) != true) or
            get_in(m, ["metadata", "event_type"]) == @event_type)
     end)
   end
 
-  defp candidate_message_ids(messages, split_seq, target_seq) do
+  @doc false
+  @spec candidate_message_ids([map()], non_neg_integer(), pos_integer()) :: [String.t()]
+  def candidate_message_ids(messages, split_seq, target_seq) do
     messages
     |> Enum.filter(fn m ->
       seq = m["seq"]
@@ -885,22 +872,6 @@ defmodule SalixIM.CollaborationWakeGate do
         :salix_im,
         :collaboration_wake_gate_max_evals_per_window,
         @default_max_evals_per_window
-      )
-
-  defp busy_retry_ms,
-    do:
-      SystemsRuntime.get_env(
-        :salix_im,
-        :collaboration_wake_gate_busy_retry_ms,
-        @default_busy_retry_ms
-      )
-
-  defp busy_retry_max_ms,
-    do:
-      SystemsRuntime.get_env(
-        :salix_im,
-        :collaboration_wake_gate_busy_retry_max_ms,
-        @default_busy_retry_max_ms
       )
 
   defp max_wakes_per_window,

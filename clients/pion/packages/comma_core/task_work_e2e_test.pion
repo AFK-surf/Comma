@@ -6,7 +6,7 @@
 
 import "comma_protocol"
 
-fn tw_host(kind~ : String = "standard", tasks~ : String = "", group~ : String = "g_1") -> FakeHost {
+fn tw_host(kind~ : String = "standard", tasks~ : String = "", group~ : String = "g_1", more~ : String = "") -> FakeHost {
   let h = FakeHost::new(test_host_info())
   h.start()
   h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
@@ -14,7 +14,7 @@ fn tw_host(kind~ : String = "standard", tasks~ : String = "", group~ : String = 
   h.cmd(CoreCmd::VerifyEmailCode("123456"))
   debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
   debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
-  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"kind\":\"" + kind + "\",\"name\":\"Studio\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"kind\":\"" + kind + "\",\"name\":\"Studio\",\"status\":\"ready\"}" + more + "]}"), "workspaces asked")
   debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"kind\":\"" + kind + "\",\"name\":\"Studio\"}}"), "bootstrap asked")
   let one = if tasks != "" { tasks } else { "{\"group_id\":\"" + group + "\",\"id\":\"t1\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"Fix login\",\"updated_at\":1719999990123}" }
   debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[" + one + "],\"has_more\":false}"), "the list read")

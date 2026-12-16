@@ -21,6 +21,8 @@ public final class BackgroundModeRuntime: ModeRuntime {
     private var attachedWindowID: CGWindowID?
     /// A session asked to work on the person's own screens (Quick Control Computer): no glow around its windows.
     private var suppressBorderOverlay = false
+    /// Whether target apps should be brought to the foreground on the physical screen (`virtual_desktop: false`).
+    private var foregroundTargetApps = false
     private var preferencesWatcher: DispatchSourceFileSystemObject?
     private var preferencesWatcherFD: Int32 = -1
     private var screenParametersObserver: NSObjectProtocol?
@@ -53,10 +55,28 @@ public final class BackgroundModeRuntime: ModeRuntime {
         explicitVirtualDesktop != false
     }
 
+    /// Whether target apps should be foregrounded on the physical screen (`virtual_desktop: false`).
+    public nonisolated static func shouldForegroundTargetApp(explicitVirtualDesktop: Bool?) -> Bool {
+        explicitVirtualDesktop == false
+    }
+
+    private var canForegroundTargetApp: Bool {
+        let reg = SessionRegistry.shared
+        return foregroundTargetApps && !reg.heldByRemoteUser && !reg.isPausedByUser
+            && !isDeactivated && !reg.stoppedByUser && !reg.isCancelledDuringActivation(self)
+    }
+
+    private func foregroundGate(since takeoverGeneration: UInt64) -> @MainActor () -> Bool {
+        { [weak self] in
+            (self?.canForegroundTargetApp ?? false) && SessionRegistry.shared.takeoverGeneration == takeoverGeneration
+        }
+    }
+
     public func activate(payload: SessionControl) async throws {
         isDeactivated = false
         let args = payload.background ?? BackgroundStartArgs()
         suppressBorderOverlay = !Self.shouldShowBorderOverlay(explicitVirtualDesktop: args.virtualDesktop)
+        foregroundTargetApps = Self.shouldForegroundTargetApp(explicitVirtualDesktop: args.virtualDesktop)
         if suppressBorderOverlay {
             borderOverlay.detach()
             attachedWindowID = nil
@@ -73,7 +93,15 @@ public final class BackgroundModeRuntime: ModeRuntime {
             DaemonCursor.shared.confinementAppKitBounds = nil
             configureCursorEffects()
             if !args.apps.isEmpty && !remoteHeldAtStart {
-                await virtualDesktop.launchAppsInBackgroundIfNeeded(named: args.apps)
+                if canForegroundTargetApp {
+                    let gate = foregroundGate(since: SessionRegistry.shared.takeoverGeneration)
+                    for app in args.apps {
+                        guard gate() else { break }
+                        await virtualDesktop.activateOrLaunchAppOnPhysicalScreen(named: app, shouldContinue: gate)
+                    }
+                } else {
+                    await virtualDesktop.launchAppsInBackgroundIfNeeded(named: args.apps)
+                }
             }
             return
         }
@@ -126,6 +154,9 @@ public final class BackgroundModeRuntime: ModeRuntime {
                 startPreferencesWatcher()
             }
         } catch {
+            guard SessionRegistry.shared.ensurePhysicalScreenLeaseForActiveSession(for: self) else {
+                throw ComputerUseError.invalidArgument("Physical screen busy with live.control")
+            }
             downgradeToPlainBackground()
             backgroundBorderLogger.warning(
                 "Virtual desktop unavailable, continuing in plain background mode: \(error.localizedDescription, privacy: .public)"
@@ -213,17 +244,13 @@ public final class BackgroundModeRuntime: ModeRuntime {
         }
     }
 
-    /// Enables the `Comma AI` cursor badge and click ripples for the active session
-    /// (elevated & display-clipped on the virtual desktop; target-window-anchored on
-    /// physical screens so unrelated foreground windows still occlude them naturally).
+    /// Enables click ripples for the active session and keeps the cursor unified
+    /// with Quick Control Computer's clean pointer style (no `Comma AI` badge).
     private func configureCursorEffects() {
         Self.syncCursorSuspension()
         DaemonCursor.shared.emitClickRipples = true
-        DaemonCursor.shared.onPoseApplied = { pt in
-            MainActor.assumeIsolated {
-                VirtualDesktopClickRipple.shared.updateCursorBadge(at: pt, label: "Comma AI")
-            }
-        }
+        DaemonCursor.shared.onPoseApplied = nil
+        VirtualDesktopClickRipple.shared.hideCursorBadge()
     }
 
     /// The agent cursor and its effects show only while the user neither paused the agent here nor holds control in
@@ -236,6 +263,7 @@ public final class BackgroundModeRuntime: ModeRuntime {
     /// (not active yet) still gets its cursor hidden or shown.
     public static func applyRemoteUserHold() {
         let registry = SessionRegistry.shared
+        registry.syncIdleTimerForHoldState()
         if let runtime = registry.active as? BackgroundModeRuntime {
             runtime.syncRemoteUserHold(registry.heldByRemoteUser)
         } else {
@@ -294,6 +322,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
         DaemonCursor.shared.tearDown()
         virtualDesktop.stop()
         if !forDeactivation {
+            guard SessionRegistry.shared.ensurePhysicalScreenLeaseForActiveSession(for: self) else {
+                SessionRegistry.shared.deactivateIfActive()
+                return
+            }
             configureCursorEffects()
         }
     }
@@ -407,6 +439,7 @@ public final class BackgroundModeRuntime: ModeRuntime {
         borderOverlay.detach()
         attachedWindowID = nil
         suppressBorderOverlay = false
+        foregroundTargetApps = false
     }
 
     public func recordThinking(_ text: String) {
@@ -529,7 +562,11 @@ public final class BackgroundModeRuntime: ModeRuntime {
                             windowTitle: post.windowTitle,
                             insideVirtualDesktop: insideVirtualDesktop
                         ) {
-                            try ComputerUseAction.recaptureMigratedSnapshot(matching: post)
+                            try ComputerUseAction.recaptureMigratedSnapshot(
+                                matching: post,
+                                forceFull: options.full,
+                                includeHelp: options.includeHelp
+                            )
                         }
                         if let refreshedMeta = output.metadata {
                             post = refreshedMeta
@@ -554,7 +591,12 @@ public final class BackgroundModeRuntime: ModeRuntime {
                     }
                     attachBorder(for: CGWindowID(post.windowID), reason: "post-action")
                     if !SessionRegistry.shared.isPausedByUser {
-                        DaemonCursor.shared.ensureVisibleInWindow(number: post.windowID, layer: 0, frame: post.windowFrame.cgRect)
+                        DaemonCursor.shared.ensureVisibleInWindow(
+                            number: post.windowID,
+                            layer: post.windowLayer ?? 0,
+                            frame: post.windowFrame.cgRect,
+                            flyIn: !suppressBorderOverlay
+                        )
                     }
                 }
                 if #available(macOS 14.0, *) {
@@ -593,6 +635,13 @@ public final class BackgroundModeRuntime: ModeRuntime {
         }
     }
 
+    public nonisolated static func shouldShowCursorBeforeGetAppState(
+        virtualDesktopActive: Bool, isDeactivated: Bool, interrupted: Bool,
+        pausedOrStopped: Bool, wantsScreenshot: Bool, hasScreenRecording: Bool
+    ) -> Bool {
+        !virtualDesktopActive && !isDeactivated && !interrupted && !pausedOrStopped && (!wantsScreenshot || hasScreenRecording)
+    }
+
     private func execute(
         command: ComputerUseCLICommand,
         options: ComputerUseOutputOptions = .init(),
@@ -609,6 +658,12 @@ public final class BackgroundModeRuntime: ModeRuntime {
                     preferredWindowTitle: title,
                     allowLaunch: true
                 )
+            } else if canForegroundTargetApp {
+                await virtualDesktop.activateOrLaunchAppOnPhysicalScreen(
+                    named: app,
+                    preferredWindowTitle: title,
+                    shouldContinue: foregroundGate(since: takeoverGeneration)
+                )
             } else {
                 await virtualDesktop.launchAppInBackgroundIfNeeded(named: app)
             }
@@ -617,6 +672,19 @@ public final class BackgroundModeRuntime: ModeRuntime {
             }
             if SessionRegistry.shared.isPausedByUser {
                 throw ComputerUseError.pausedByUser(SessionRegistry.shared.currentPauseMessage)
+            }
+            if Self.shouldShowCursorBeforeGetAppState(
+                virtualDesktopActive: virtualDesktop.isActive, isDeactivated: isDeactivated,
+                interrupted: interruption() != nil, pausedOrStopped: SessionRegistry.shared.stoppedByUser || SessionRegistry.shared.isPausedByUser,
+                wantsScreenshot: options.screenshot != false, hasScreenRecording: CGPreflightScreenCaptureAccess()
+            ), let preview = ComputerUseCore.resolveTargetWindowPreview(appIdentifier: app, titleSubstring: title),
+               interruption() == nil, !isDeactivated, !SessionRegistry.shared.stoppedByUser, !SessionRegistry.shared.isPausedByUser
+            {
+                VirtualDesktopClickRipple.shared.confinementAppKitBounds = nil
+                DaemonCursor.shared.confinementAppKitBounds = nil
+                DaemonCursor.shared.ensureVisibleInWindow(
+                    number: preview.windowID, layer: preview.windowLayer, frame: preview.windowFrame, flyIn: !suppressBorderOverlay
+                )
             }
             return try ComputerUseAction.getAppState(
                 appIdentifier: app,
@@ -745,13 +813,10 @@ public final class BackgroundModeRuntime: ModeRuntime {
         guard let notchController else { return }
         var target = preSnapshot.map(NotchActivityText.Target.init(metadata:))
         if case let .getAppState(app, _) = command {
-            let runningApps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
-            if let idx = AppIdentifierMatcher.bestMatchIndex(
-                for: app,
-                in: runningApps.map(AppIdentity.init(runningApp:))
-            ),
-               let name = runningApps[idx].localizedName
-            {
+            if let name = AppIdentifierMatcher.runningApplication(
+                matching: app,
+                in: NSWorkspace.shared.runningApplications
+            )?.localizedName {
                 // The agent may name the app by bundle id or English bundle stem; show its display name.
                 target = NotchActivityText.Target(appName: name, elements: [])
             }

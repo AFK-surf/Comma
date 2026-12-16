@@ -117,6 +117,25 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
     end)
   end
 
+  def org_seat_checkout(conn, %{"org" => slug} = params) do
+    org_billing_action(conn, slug, fn org, user ->
+      return_url =
+        dashboard_base_url(conn) <>
+          "/orgs/" <> URI.encode_www_form(org.slug) <> "/settings/billing"
+
+      with {:ok, session} <-
+             BridgeForTeams.TeamWorkspaceSeats.dashboard_checkout(org, user, params, return_url) do
+        {:ok, Map.take(session, ["id", "url"])}
+      end
+    end)
+  end
+
+  def org_seat_change(conn, %{"org" => slug} = params) do
+    org_billing_action(conn, slug, fn org, user ->
+      BridgeForTeams.TeamWorkspaceSeats.dashboard_change(org, user, params)
+    end)
+  end
+
   defp org_billing_action(conn, slug, action, render \\ &send_ok/2) do
     conn = put_resp_header(conn, "cache-control", "no-store")
 
@@ -128,8 +147,46 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
           {:ok, _} = result ->
             result
 
+          {:error, {:team_seat_limit_reached, details}} ->
+            {:error, 402, "team_seat_limit_reached", "Select enough seats for all members.",
+             details}
+
+          {:error, {:team_seat_change_unknown, details}} ->
+            {:error, 503, "team_seat_change_unknown",
+             "Retry the same change to check its status.", details}
+
+          {:error, :insufficient_role} ->
+            :not_found
+
           {:error, reason}
-          when reason in [:invalid_topup_amount, :invalid_auto_topup, :payment_method_required] ->
+          when reason in [
+                 :teams_self_serve_account,
+                 :teams_managed_account,
+                 :team_seat_price_not_configured,
+                 :team_seat_change_pending,
+                 :team_seat_paid_cycle_required,
+                 :team_seat_subscription_required,
+                 :team_seat_proration_mismatch,
+                 :team_seat_change_rejected,
+                 :team_seat_operation_key_conflict,
+                 :team_seat_dispute_pending,
+                 :team_seat_period_changed,
+                 :team_seat_billing_mode_unsupported,
+                 :subscription_already_exists,
+                 :subscription_checkout_pending
+               ] ->
+            {:error, 409, Atom.to_string(reason), "Check the current subscription and try again.",
+             %{}}
+
+          {:error, reason}
+          when reason in [
+                 :invalid_topup_amount,
+                 :invalid_auto_topup,
+                 :payment_method_required,
+                 :invalid_team_seat_quantity,
+                 :invalid_team_seat_operation_key,
+                 :team_seat_change_too_small
+               ] ->
             {:error, 422, Atom.to_string(reason), "Check the billing settings and try again.",
              %{}}
 
@@ -1364,18 +1421,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIController do
   end
 
   # ---- AI colleagues (Operators) ----
-
-  def operator_hire_options(conn, %{"org" => slug}),
-    do:
-      org_action(conn, slug, 200, fn org, user, _role ->
-        DashboardOperators.hire_options(org, user)
-      end)
-
-  def hire_operator(conn, %{"org" => slug} = params),
-    do:
-      org_action(conn, slug, 201, fn org, user, _role ->
-        DashboardOperators.hire(org, user, params)
-      end)
 
   def project_operator(conn, %{"org" => slug, "id" => id}),
     do:

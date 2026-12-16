@@ -139,16 +139,36 @@ defmodule SalixWeb.VoiceRoutes do
     end
   end
 
-  defp subprotocol(conn) do
+  def live_control(conn, group_id) do
+    protocol = "comma.cua.v1"
+
+    with {:ok, key} <- voice_key(conn, group_id),
+         :ok <- subprotocol(conn, protocol),
+         :ok <- not_draining(conn) do
+      args = %{tenant_id: key["tenant_id"], group_id: group_id, key_id: key["key_id"]}
+
+      conn
+      |> put_resp_header("sec-websocket-protocol", protocol)
+      |> WebSockAdapter.upgrade(SalixWeb.LiveControl.Socket, args,
+        compress: false,
+        timeout: 60_000,
+        max_frame_size: 16_384
+      )
+    end
+  rescue
+    WebSockAdapter.UpgradeError -> send_json(conn, 400, %{error: "websocket_upgrade_required"})
+  end
+
+  defp subprotocol(conn, protocol \\ @subprotocol) do
     offered =
       conn
       |> get_req_header("sec-websocket-protocol")
       |> Enum.flat_map(&String.split(&1, ","))
       |> Enum.map(&String.trim/1)
 
-    if @subprotocol in offered,
+    if protocol in offered,
       do: :ok,
-      else: send_json(conn, 400, %{error: "subprotocol_required", subprotocol: @subprotocol})
+      else: send_json(conn, 400, %{error: "subprotocol_required", subprotocol: protocol})
   end
 
   defp not_draining(conn) do

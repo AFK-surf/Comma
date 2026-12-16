@@ -130,10 +130,14 @@ class MediaImageLoader private constructor(
     fun dimensions(source: MediaSource): ImageDimensions? = authorizedHttp.session.value
         ?.takeIf(authorizedHttp::isCurrent)?.let { ratios.get(mediaCacheKey(it, source)) }
 
-    suspend fun remember(image: UploadedImage, session: AuthorizedSession? = authorizedHttp.session.value) {
+    suspend fun remember(
+        image: UploadedImage,
+        session: AuthorizedSession? = authorizedHttp.session.value,
+        groupId: String? = null,
+    ) {
         if (session == null) return
         authorizedHttp.requireCurrent(session)
-        ratios.put(mediaCacheKey(session, MediaSource.UploadedFile(image.path)), image.dimensions)
+        ratios.put(mediaCacheKey(session, MediaSource.UploadedFile(image.path, groupId?.takeIf(String::isNotBlank))), image.dimensions)
         // A logout racing the write must not leave metadata behind after cache cleanup.
         if (!authorizedHttp.isCurrent(session)) ratios.clear()
     }

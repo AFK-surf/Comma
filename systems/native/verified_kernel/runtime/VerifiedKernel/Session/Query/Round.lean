@@ -469,6 +469,83 @@ def llmFailureAck (state : Term) : KernelM Bool := do
 
 /-! ### Registry -/
 
+private def normOptText (v : Term) : Term :=
+  if v.isBinary && v != b "" then v else nil
+
+private def firstPresent : List Term → Term
+  | [] => nil
+  | v :: rest =>
+    let n := normOptText v
+    if n != nil then n else firstPresent rest
+
+private def miniskillAudienceKey (origin : Term) : Option (Term × Term × Term) :=
+  if origin.isMap then
+    let provider := normOptText (textKey origin "provider")
+    if provider == nil then
+      none
+    else
+      let rawPc := textKey origin "provider_context"
+      let pc := if rawPc.isMap then rawPc else empty
+      let connectScope := firstPresent [
+        textKey pc "connect_id",
+        textKey origin "connect_id",
+        textKey pc "workspace_id",
+        textKey pc "tenant_key",
+        textKey pc "api_key_id"
+      ]
+      let placeScope := firstPresent [
+        textKey pc "channel_id",
+        textKey pc "chat_id",
+        textKey pc "conversation_id",
+        textKey pc "wechat_id",
+        textKey pc "meeting_id",
+        textKey origin "channel_id",
+        textKey origin "chat_id",
+        textKey origin "conversation_id"
+      ]
+      if placeScope == nil then
+        none
+      else
+        some (provider, connectScope, placeScope)
+  else
+    none
+
+private def lookupAudience (buckets : List ((Term × Term × Term) × List Term))
+    (key : Option (Term × Term × Term)) : List Term :=
+  match key with
+  | none => []
+  | some k =>
+    match buckets.find? (fun pair => pair.1 == k) with
+    | some (_, msgs) => msgs
+    | none => []
+
+private def pushAudience (buckets : List ((Term × Term × Term) × List Term))
+    (key : Term × Term × Term) (entry : Term) : List ((Term × Term × Term) × List Term) :=
+  let existing := lookupAudience buckets (some key)
+  let updated := (entry :: existing).take 6
+  (key, updated) :: buckets.filter (fun pair => pair.1 != key)
+
+private def recordActivationAudience
+    (openFlag : Bool)
+    (curAud : Option (Term × Term × Term))
+    (curOrig : Option Term)
+    (ambig : Bool)
+    (aud : Option (Term × Term × Term))
+    (orig : Term) :
+    Bool × Option (Term × Term × Term) × Option Term × Bool :=
+  if !openFlag then
+    (true, aud, if aud.isSome then some orig else none, aud.isNone)
+  else if !ambig && (aud.isNone || curAud != aud) then
+    (true, none, none, true)
+  else
+    (true, curAud, curOrig, ambig)
+
+private def runtimeOrigins (message : Term) : List Term :=
+  let single := valueOf message "trusted_origin"
+  let fromSingle := if single.isMap then [single] else []
+  let fromList := (wrap (valueOf message "trusted_origins")).filter (fun o => o.isMap)
+  fromSingle ++ fromList
+
 /-- New human inputs needing optional miniskill preparation. The owner commits the result. -/
 def miniskillInputs (state : Term) : KernelM Term := do
   let saved := valueOf state "miniskills"
@@ -476,8 +553,20 @@ def miniskillInputs (state : Term) : KernelM Term := do
   let ack := (valueOf state "last_ack_message_id").default (i 0)
   let clearFloor := (valueOf state "clear_floor").default (i 0)
   let clearFloorInt := if clearFloor.isInteger then integerValue clearFloor else 0
+  let archivedThrough := (valueOf state "archived_through").default (i 0)
+  let archivedThroughInt := if archivedThrough.isInteger then integerValue archivedThrough else 0
+  let compactedSeq := (valueOf state "compacted_seq").default (i 0)
+  let compactedSeqInt := if compactedSeq.isInteger then integerValue compactedSeq else 0
+  let clearSeq := (valueOf state "clear_seq").default (i 0)
+  let clearSeqInt := if clearSeq.isInteger then integerValue clearSeq else 0
+  let releasedSeqInt := min archivedThroughInt compactedSeqInt
+  let prefixTruncated := releasedSeqInt > clearSeqInt
   let messages := wrap (valueOf state "messages")
-  let mut recent : List Term := []
+  let mut recentByAudience : List ((Term × Term × Term) × List Term) := []
+  let mut activationOpen : Bool := prefixTruncated
+  let mut activationAudience : Option (Term × Term × Term) := none
+  let mut activationOrigin : Option Term := none
+  let mut activationAmbiguous : Bool := prefixTruncated
   let mut inputs : List Term := []
   for message in messages do
     let id := valueOf message "id"
@@ -485,15 +574,86 @@ def miniskillInputs (state : Term) : KernelM Term := do
       continue
     let role := valueOf message "role"
     let origin := valueOf message "trusted_origin"
-    if id.isInteger && (← greater id through) && (← greater id ack) &&
-        role == b "user" && valueOf message "no_wake" != a "true" &&
-        [b "user", b "provider_user"].contains (origin.get (b "source_actor_type")) &&
-        (← StateQuery.humanSourceOrigin origin) then
-      let input := Term.map (["id", "source_message_id", "content", "trusted_origin"].map
-        fun key => (b key, valueOf message key))
-      inputs := input.put (b "recent_messages") (list recent.reverse) :: inputs
-    if [b "user", b "assistant"].contains role then
-      recent := (Term.map [(b "role", role), (b "content", valueOf message "content")] :: recent).take 6
+    if role == b "user" then
+      let aud := miniskillAudienceKey origin
+      if id.isInteger && (← greater id through) && (← greater id ack) &&
+          valueOf message "no_wake" != a "true" &&
+          [b "user", b "provider_user"].contains (origin.get (b "source_actor_type")) &&
+          (← StateQuery.humanSourceOrigin origin) then
+        let input := Term.map (["id", "source_message_id", "content", "trusted_origin"].map
+          fun key => (b key, valueOf message key))
+        let recent := lookupAudience recentByAudience aud
+        inputs := input.put (b "recent_messages") (list recent.reverse) :: inputs
+      match aud with
+      | some key =>
+        let entry := Term.map [
+          (b "role", role),
+          (b "content", valueOf message "content"),
+          (b "trusted_origin", origin)
+        ]
+        recentByAudience := pushAudience recentByAudience key entry
+      | none => pure ()
+      let (nextOpen, nextAud, nextOrig, nextAmbig) :=
+        recordActivationAudience activationOpen activationAudience activationOrigin
+          activationAmbiguous aud origin
+      activationOpen := nextOpen
+      activationAudience := nextAud
+      activationOrigin := nextOrig
+      activationAmbiguous := nextAmbig
+    else if role == b "runtime" && valueOf message "no_wake" != a "true" then
+      let origins := runtimeOrigins message
+      if origins.isEmpty then
+        let (nextOpen, nextAud, nextOrig, nextAmbig) :=
+          recordActivationAudience activationOpen activationAudience activationOrigin
+            activationAmbiguous none nil
+        activationOpen := nextOpen
+        activationAudience := nextAud
+        activationOrigin := nextOrig
+        activationAmbiguous := nextAmbig
+      else
+        for o in origins do
+          let (nextOpen, nextAud, nextOrig, nextAmbig) :=
+            recordActivationAudience activationOpen activationAudience activationOrigin
+              activationAmbiguous (miniskillAudienceKey o) o
+          activationOpen := nextOpen
+          activationAudience := nextAud
+          activationOrigin := nextOrig
+          activationAmbiguous := nextAmbig
+    else if role == b "tool" then
+      if !activationOpen then
+        activationOpen := true
+        activationAudience := none
+        activationOrigin := none
+        activationAmbiguous := true
+    else if role == b "assistant" then
+      let (assistantAud, assistantOrig) :=
+        match miniskillAudienceKey origin with
+        | some key => (some key, origin)
+        | none =>
+          if activationOpen && !activationAmbiguous then
+            match activationAudience, activationOrigin with
+            | some key, some orig => (some key, orig)
+            | _, _ => (none, nil)
+          else
+            (none, nil)
+      match assistantAud with
+      | some key =>
+        let base := [(b "role", role), (b "content", valueOf message "content")]
+        let pairs := if assistantOrig.isMap then base ++ [(b "trusted_origin", assistantOrig)] else base
+        recentByAudience := pushAudience recentByAudience key (Term.map pairs)
+      | none => pure ()
+      if (wrap (valueOf message "tool_calls")).isEmpty then
+        activationOpen := false
+        activationAudience := none
+        activationOrigin := none
+        activationAmbiguous := false
+      else if !activationOpen then
+        let (nextOpen, nextAud, nextOrig, nextAmbig) :=
+          recordActivationAudience false none none false (miniskillAudienceKey origin) origin
+        activationOpen := nextOpen
+        activationAudience := nextAud
+        activationOrigin := nextOrig
+        activationAmbiguous := nextAmbig
   return list inputs.reverse
 
 def table : OpTable :=

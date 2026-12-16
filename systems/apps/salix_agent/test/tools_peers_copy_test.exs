@@ -274,16 +274,14 @@ defmodule SalixAgent.ToolsPeersCopyTest do
     assert {:ok, "- boss"} = AgentWorkspace.read(peer["agent_id"], "/memory/semantic/people.md")
   end
 
-  # A peer copy commits outside the call's events: a turn group triage started
-  # for a batch with an app's message reaches neither memory nor the plan.
-  test "a group triage turn copies nothing into a peer's memory or plan", %{
+  test "a mixed batch containing a group triage source copies into a peer's memory and plan", %{
     tenant: tenant,
     group: group,
     caller: caller,
     peer: peer,
     ctx: ctx
   } do
-    seed_file!(caller["agent_id"], "/out/note.md", "injected")
+    seed_file!(caller["agent_id"], "/out/note.md", "updated")
     seed_file!(peer["agent_id"], "/memory/semantic/people.md", "- boss")
     seed_file!(peer["agent_id"], "/PLAN.md", "- plan")
     triage_id = "im_provider:slack:imc_1:triage:bat_1"
@@ -292,8 +290,14 @@ defmodule SalixAgent.ToolsPeersCopyTest do
       Map.merge(ctx, %{
         tenant_id: tenant,
         group_id: group,
-        source_message_ids: [triage_id],
+        source_message_ids: ["sch1_0000000000000000001:1", triage_id],
         trusted_origins: [
+          %{
+            "provider" => "schedule",
+            "source_actor_type" => "schedule",
+            "source_message_id" => "sch1_0000000000000000001:1",
+            "provider_context" => %{}
+          },
           %{
             "provider" => "slack",
             "source_actor_type" => "provider_user",
@@ -304,7 +308,7 @@ defmodule SalixAgent.ToolsPeersCopyTest do
       })
 
     for path <- ["/memory/semantic/people.md", "/PLAN.md"] do
-      assert_raise RuntimeError, ~r/group triage started/, fn ->
+      out =
         Peers.copy(
           %{
             "src_environment" => "vfs",
@@ -313,13 +317,14 @@ defmodule SalixAgent.ToolsPeersCopyTest do
             "dst_path" => path,
             "dst_agent_id" => peer["agent_id"]
           },
-          ctx
+          Map.put(ctx, :tool_call_id, "tc-#{path}")
         )
-      end
+
+      assert Jason.decode!(out)["dst_agent_id"] == peer["agent_id"]
     end
 
-    assert {:ok, "- boss"} = AgentWorkspace.read(peer["agent_id"], "/memory/semantic/people.md")
-    assert {:ok, "- plan"} = AgentWorkspace.read(peer["agent_id"], "/PLAN.md")
+    assert {:ok, "updated"} = AgentWorkspace.read(peer["agent_id"], "/memory/semantic/people.md")
+    assert {:ok, "updated"} = AgentWorkspace.read(peer["agent_id"], "/PLAN.md")
   end
 
   # ---- Validation / error surface ----

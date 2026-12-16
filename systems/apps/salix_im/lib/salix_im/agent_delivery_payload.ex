@@ -178,7 +178,7 @@ defmodule SalixIM.AgentDeliveryPayload do
         ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored meeting_id summary_request_id chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_app_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id triage_contains_app) ++
           if(provider == "voice",
             do:
-              ~w(api_key_principal voice_carrier voice_caller_kind voice_cua_mode voice_cua_device_id voice_local_device_id voice_text_only),
+              ~w(api_key_principal voice_carrier voice_caller_kind voice_cua_mode voice_cua_device_id voice_local_device_id voice_text_only voice_active_app),
             else: []
           )
 
@@ -517,7 +517,10 @@ defmodule SalixIM.AgentDeliveryPayload do
         "sender_id"
       ]
 
-      keys = if provider == "voice", do: keys ++ ["voice_local_device_id"], else: keys
+      keys =
+        if provider == "voice",
+          do: keys ++ ["voice_local_device_id", "voice_active_app"],
+          else: keys
 
       lines =
         [
@@ -630,7 +633,12 @@ defmodule SalixIM.AgentDeliveryPayload do
 
   defp provider_reply_help_hint("telegram", _metadata),
     do:
-      "Reply in the source chat and topic. In Comma private chats, General (no message_thread_id) is the Router entry point. Ordinary chat does not require a Task or topic. A new Task from this source automatically opens a Task topic when the bot supports topics. Check task_topic.status. A ready topic receives future Task messages, and user follow-ups there continue that Task. Acknowledge the new Task at the source and summarize its final result there. Legacy unbound topics still share the Router conversation; they are not separate Tasks. If topic setup fails, the Task still exists: use its conversation_id, never create another Task to repair delivery."
+      "Reply in this Telegram chat and topic with im_api.telegram.send_message using the source connect_id and chat_id (and message_thread_id when in a topic). " <>
+        "In Comma private chats, General (no message_thread_id) is the Router entry point. Ordinary chat does not require a Task or topic. A new Task from this source automatically opens a Task topic when the bot supports topics. Check task_topic.status. A ready topic receives future Task messages, and user follow-ups there continue that Task. Acknowledge the new Task at the source and summarize its final result there. Legacy unbound topics still share the Router conversation; they are not separate Tasks. If topic setup fails, the Task still exists: use its conversation_id, never create another Task to repair delivery."
+
+  defp provider_reply_help_hint("wechat", _metadata),
+    do:
+      "Reply in this WeChat chat with im_api.wechat.reply_text using the source connect_id and text (do not pass wechat_id). Use im_api.wechat.reply_image, im_api.wechat.reply_file, or im_api.wechat.reply_video for media. Read help for im_api.wechat operations if unsure of parameters."
 
   defp provider_reply_help_hint("feishu", metadata),
     do: ProviderRouterGuidance.feishu(metadata)
@@ -711,6 +719,7 @@ defmodule SalixIM.AgentDeliveryPayload do
   defp source_context_title("lark"), do: "Lark message context."
   defp source_context_title("line"), do: "LINE message context."
   defp source_context_title("wecom"), do: "WeCom message context."
+  defp source_context_title("wechat"), do: "WeChat message context."
   defp source_context_title(_provider), do: "IM provider message context."
 
   defp slack_channel_context_lines("slack", %{"slack_channel_context" => context})

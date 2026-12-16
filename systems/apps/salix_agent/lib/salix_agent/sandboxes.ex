@@ -134,14 +134,25 @@ defmodule SalixAgent.Sandboxes do
   The Router and Worker prompts offer these runtimes for sandbox Tasks
   (`SalixAgent.ToolPolicy`), and placement refuses any other for a new sandbox
   (`SalixIM.TaskPlacement`).
+
+  `opts[:billing_account_id]` names the workspace's billing account
+  (`:unread` when its owner cannot be read: no platform runtime). Under a
+  restricted hosted model allowance the platform's runtime is lent only
+  when the allowance allows the platform `worker` model
+  (`SalixAgent.HostedModelPolicy.station_tier_allowed?/1`): an allowance
+  of models without the Responses protocol lends no Codex.
   """
-  @spec runtimes(String.t(), String.t() | nil) :: {:ok, [String.t()]} | {:error, term()}
-  def runtimes(tenant_id, account_id \\ nil) when is_binary(tenant_id) do
+  @spec runtimes(String.t(), String.t() | nil, keyword()) ::
+          {:ok, [String.t()]} | {:error, term()}
+  def runtimes(tenant_id, account_id \\ nil, opts \\ []) when is_binary(tenant_id) do
     with {:ok, accounts} <- SubscriptionStore.station_accounts(tenant_id, account_id) do
       platform =
         case PlatformModels.station_tier() do
-          {:ok, %{"station_runtime" => runtime}} -> [runtime]
-          {:error, _reason} -> []
+          {:ok, %{"station_runtime" => runtime}} ->
+            if platform_lent?(opts[:billing_account_id]), do: [runtime], else: []
+
+          {:error, _reason} ->
+            []
         end
 
       {:ok,
@@ -151,6 +162,21 @@ defmodule SalixAgent.Sandboxes do
        |> Enum.concat(platform)
        |> Enum.uniq()
        |> Enum.sort()}
+    end
+  end
+
+  @doc """
+  Whether the hosted model allowance of `billing_account_id` lets Salix lend
+  the platform's `worker` model to a station. An allowance that cannot be
+  read lends nothing.
+  """
+  @spec platform_lent?(term()) :: boolean()
+  def platform_lent?(:unread), do: false
+
+  def platform_lent?(billing_account_id) do
+    case SalixAgent.HostedModelPolicy.for_account(billing_account_id) do
+      {:ok, policy} -> SalixAgent.HostedModelPolicy.station_tier_allowed?(policy)
+      {:error, _reason} -> false
     end
   end
 

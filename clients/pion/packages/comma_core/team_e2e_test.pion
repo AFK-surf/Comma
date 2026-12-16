@@ -533,3 +533,92 @@ test "system files: a lease closed twice, then a load asked again before the old
   let _ = sv.serve(h)
   debug_assert(!h.core.system_files().loading && h.core.system_files().failed == "" && sf_paths(h).contains("/memory/index.md"), "retry with old answers in flight")
 }
+
+// (the operation key a seat change's body carries)
+fn seat_key_of(body : String) -> String {
+  let at = body.index_of("\"operation_key\":\"")
+  if at < 0 {
+    return ""
+  }
+  let rest = body.slice(at + 17, body.length()).to_string()
+  let end = rest.index_of("\"")
+  if end < 0 { rest } else { rest.slice(0, end).to_string() }
+}
+
+fn seat_overview(pending_target : Int, pending_key : String) -> String {
+  let pending = if pending_target > 0 { "\"pending_target\":" + pending_target.to_string() + ",\"pending_operation_key\":\"" + pending_key + "\"" } else { "\"pending_target\":null,\"pending_operation_key\":null" }
+  "{\"workspace_id\":\"ws_t\",\"general\":{\"org_id\":\"o1\",\"name\":\"Acme\",\"slug\":\"acme\",\"my_role\":\"owner\",\"member_count\":3,\"seat_limit\":3},\"seats\":{\"purchased_seats\":3,\"occupied_seats\":3,\"over_purchased_seats\":false,\"seat_limit\":3," + pending + "},\"permissions\":{\"capabilities\":{\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":false,\"is_sole_owner\":true,\"can_invite\":false,\"can_manage_seats\":true}},\"security\":{\"sso_enabled\":false},\"usage\":{\"seat_subscription_status\":\"active\"}}"
+}
+
+test "team seats: the first bought through checkout opens its page once; a count tried again sends its key again; only a whole answer settles it" {
+  let h = wx_host()
+  let seats = "/v1/comma/workspaces/ws_t/team-admin/seats"
+  h.cmd(tx(TeamCmd::BuySeats("ws_t", 0L)))
+  debug_assert(h.core.team_change("admin:ws_t:seats-page") == Some(SendState::SendFailed("invalid")) && !h.has_request("POST", seats + "/checkout"), "no seats refused before it is sent")
+  h.cmd(tx(TeamCmd::BuySeats("ws_t", 3L)))
+  debug_assert(wx_body(h, "POST", seats + "/checkout") == "{\"quantity\":3}", "the first seats' checkout")
+  debug_assert(h.respond("POST", seats + "/checkout", 200, "{\"id\":\"cs_1\",\"url\":\"https://checkout.example.com/cs_1\",\"provider\":\"stripe\"}"), "answered")
+  debug_assert(h.core.team_seat_page() == Some((1, "https://checkout.example.com/cs_1")), "the page to open")
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 5L)))
+  let first = wx_body(h, "PATCH", seats)
+  let k = seat_key_of(first)
+  debug_assert(first.starts_with("{\"quantity\":5,\"operation_key\":\"seats_") && k != "", "a count with its key: \{first}")
+  debug_assert(h.respond("PATCH", seats, 503, "{\"error\":\"team_seat_change_unknown\",\"operation_key\":\"" + k + "\"}"), "not known yet")
+  debug_assert(h.core.team_change("admin:ws_t:seats") == Some(SendState::SendFailed("team_seat_change_unknown")), "said")
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 5L)))
+  debug_assert(wx_body(h, "PATCH", seats) == first, "the same count again: the same key")
+  // (an answer for another key, or one missing what it holds, is no settled answer)
+  debug_assert(h.respond("PATCH", seats, 200, "{\"operation_key\":\"other_key_1\",\"quantity\":5,\"pending\":false}"), "a stray answer")
+  debug_assert(h.core.team_change("admin:ws_t:seats") == Some(SendState::SendFailed("bad_response")), "not taken as done")
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 5L)))
+  debug_assert(wx_body(h, "PATCH", seats) == first, "still the same key")
+  debug_assert(h.respond("PATCH", seats, 200, "{\"operation_key\":\"" + k + "\",\"quantity\":3,\"pending\":true}"), "waits for payment")
+  debug_assert(h.core.team_change("admin:ws_t:seats") == Some(SendState::Sent) && h.core.team_change_note("admin:ws_t:seats") == Some("pending"), "noted")
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 5L)))
+  debug_assert(seat_key_of(wx_body(h, "PATCH", seats)) != k, "a settled intent: the same count again is a new one, with a new key")
+}
+
+test "team seats: an unknown change checked under the server's key settles it; a change to another count and back takes new keys" {
+  let h = wx_host()
+  let seats = "/v1/comma/workspaces/ws_t/team-admin/seats"
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 5L)))
+  let k = seat_key_of(wx_body(h, "PATCH", seats))
+  debug_assert(h.respond("PATCH", seats, 503, "{\"error\":\"team_seat_change_unknown\",\"operation_key\":\"" + k + "\"}"), "not known yet")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_t/team-admin/overview", 200, seat_overview(5, k)), "the overview names the change under way")
+  h.cmd(tx(TeamCmd::CheckSeatChange("ws_t")))
+  debug_assert(wx_body(h, "PATCH", seats) == "{\"quantity\":5,\"operation_key\":\"" + k + "\"}", "checked under its own key")
+  debug_assert(h.respond("PATCH", seats, 200, "{\"operation_key\":\"" + k + "\",\"quantity\":5,\"pending\":false}"), "settled")
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 4L)))
+  let k4 = seat_key_of(wx_body(h, "PATCH", seats))
+  debug_assert(k4 != "" && k4 != k, "another count: a new key")
+  debug_assert(h.respond("PATCH", seats, 200, "{\"operation_key\":\"" + k4 + "\",\"quantity\":4,\"pending\":false}"), "done")
+  h.cmd(tx(TeamCmd::ChangeSeats("ws_t", 5L)))
+  let k5 = seat_key_of(wx_body(h, "PATCH", seats))
+  debug_assert(k5 != k && k5 != k4, "back to the first count: never the settled key again (its receipt would answer 5, not apply it)")
+}
+
+test "team seats: the overview's seat limit, the change under way and the subscription's status are read" {
+  let raw = "{\"workspace_id\":\"ws_t\",\"general\":{\"org_id\":\"o1\",\"name\":\"Acme\",\"slug\":\"acme\",\"my_role\":\"owner\",\"member_count\":3,\"seat_limit\":3},\"seats\":{\"purchased_seats\":3,\"occupied_seats\":3,\"over_purchased_seats\":false,\"seat_limit\":3,\"pending_target\":5,\"pending_operation_key\":\"seats_abcdef12\"},\"permissions\":{\"capabilities\":{\"can_update_org\":true,\"can_manage_members\":true,\"can_manage_models\":true,\"can_leave_org\":false,\"is_sole_owner\":true,\"can_invite\":false,\"can_manage_seats\":true}},\"security\":{\"sso_enabled\":false},\"usage\":{\"seat_subscription_status\":\"active\"}}"
+  match json::parse(raw) {
+    Ok(v) =>
+      match comma_protocol::decode_team_overview(v, "$") {
+        Ok(o) => {
+          debug_assert(o.seat_cap == Some(3L) && o.pending_target == Some(5L) && o.pending_operation_key == Some("seats_abcdef12"), "the seats")
+          debug_assert(o.seat_subscription_status == Some("active") && o.capabilities.can_invite == Some(false) && o.capabilities.can_manage_seats, "status and grants")
+        }
+        Err(_) => debug_assert(false, "decoded")
+      }
+    Err(_) => debug_assert(false, "parsed")
+  }
+  debug_assert(comma_protocol::team_seats_body(2L, Some("short")).is_err() && comma_protocol::team_seats_body(2L, Some("seats_abcdef12")).is_ok(), "a key the server would refuse is refused here")
+}
+
+test "team seats: a change under way without its key is checked by reading the organization again, never sent" {
+  let h = wx_host()
+  let overview = "/v1/comma/workspaces/ws_t/team-admin/overview"
+  h.cmd(tx(TeamCmd::OpenTeamAdmin("ws_t", 20, 0, "")))
+  let body = seat_overview(5, "k").replace("\"pending_operation_key\":\"k\"", "\"pending_operation_key\":null")
+  debug_assert(h.respond("GET", overview, 200, body), "the overview names a change with no key")
+  h.cmd(tx(TeamCmd::CheckSeatChange("ws_t")))
+  debug_assert(h.has_request("GET", overview) && !h.has_request("PATCH", "/v1/comma/workspaces/ws_t/team-admin/seats"), "read again; nothing sent")
+}

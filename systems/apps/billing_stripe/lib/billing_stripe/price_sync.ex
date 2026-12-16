@@ -9,10 +9,10 @@ defmodule BillingStripe.PriceSync do
   end
 
   defp do_sync_catalog(catalog, opts) do
-    if Keyword.get(opts, :dry_run, false) do
-      validate_catalog(catalog, opts)
-    else
-      sync_catalog_mutating(catalog, opts)
+    cond do
+      opts[:dry_run] -> validate_catalog(catalog, opts)
+      opts[:require_purchasable] -> {:error, :require_purchasable_requires_dry_run}
+      true -> sync_catalog_mutating(catalog, opts)
     end
   end
 
@@ -42,17 +42,21 @@ defmodule BillingStripe.PriceSync do
   end
 
   defp validate_catalog(catalog, opts) do
-    with {:ok, config} <- config() do
-      versions = catalog[:versions] || catalog["versions"] || []
+    versions = catalog[:versions] || catalog["versions"] || []
+    require_purchasable? = Keyword.get(opts, :require_purchasable, false)
 
-      verify_local_mapping? = Keyword.get(opts, :verify_local_mapping, false)
+    verify_local_mapping? =
+      require_purchasable? || Keyword.get(opts, :verify_local_mapping, false)
 
+    with :ok <- validate_sale_selection(versions, require_purchasable?),
+         {:ok, config} <- validation_config(require_purchasable?) do
       case Enum.reduce_while(versions, {:ok, []}, fn version, {:ok, acc} ->
              lookup_key = required(version, :provider_lookup_key)
 
              case find_existing_price(lookup_key, config) do
                {:ok, price} ->
                  with :ok <- assert_price_matches(price, version, lookup_key),
+                      :ok <- assert_purchasable(price, lookup_key, require_purchasable?),
                       :ok <-
                         maybe_assert_local_mapping_matches(
                           version,
@@ -92,6 +96,25 @@ defmodule BillingStripe.PriceSync do
     end
   end
 
+  defp validate_sale_selection([], true), do: {:error, :purchasable_prices_required}
+  defp validate_sale_selection(_versions, _require_purchasable?), do: :ok
+
+  defp validation_config(require_purchasable?) do
+    case config() do
+      {:error, :stripe_not_configured} when require_purchasable? ->
+        {:error, :purchasable_price_verification_unavailable}
+
+      result ->
+        result
+    end
+  end
+
+  defp assert_purchasable(price, lookup_key, true) do
+    if purchasable?(price), do: :ok, else: {:error, {:provider_price_not_purchasable, lookup_key}}
+  end
+
+  defp assert_purchasable(_price, _lookup_key, false), do: :ok
+
   defp sync_version(version, config, opts) do
     lookup_key = required(version, :provider_lookup_key)
 
@@ -126,10 +149,13 @@ defmodule BillingStripe.PriceSync do
         Map.put(
           metadata,
           "comma_purchasable",
-          value(value(price, :metadata) || %{}, :comma_purchasable) == "true"
+          purchasable?(price)
         ),
       else: metadata
   end
+
+  defp purchasable?(price),
+    do: value(value(price, :metadata), :comma_purchasable) == "true"
 
   defp find_or_create_price(version, lookup_key, config, opts) do
     case find_existing_price(lookup_key, config) do
@@ -199,18 +225,22 @@ defmodule BillingStripe.PriceSync do
     ids = Enum.uniq(Enum.map(products, &value(&1, :id)))
 
     if length(ids) == 1 and
-         Enum.all?(products, fn product ->
-           metadata = value(product, :metadata) || %{}
-
-           value(product, :name) == product_name(version) and
-             value(metadata, :package_code) == required(version, :package_code) and
-             value(metadata, :surface) == required(version, :surface)
-         end) do
+         Enum.all?(products, &product_matches?(&1, version)) do
       {:ok, hd(products)}
     else
       {:error, {:provider_product_drift, required(version, :package_code)}}
     end
   end
+
+  defp product_matches?(product, version) when is_map(product) do
+    metadata = value(product, :metadata)
+
+    value(product, :name) == product_name(version) and
+      value(metadata, :package_code) == required(version, :package_code) and
+      value(metadata, :surface) == required(version, :surface)
+  end
+
+  defp product_matches?(_product, _version), do: false
 
   defp product_params(version, lookup_key) do
     %{
@@ -240,6 +270,8 @@ defmodule BillingStripe.PriceSync do
         grant_credits: to_string(required(version, :grant_credits))
       }
     }
+    |> Map.put(:tax_behavior, value(version, :tax_behavior))
+    |> reject_blank()
     |> maybe_put_recurring(version)
   end
 
@@ -257,6 +289,9 @@ defmodule BillingStripe.PriceSync do
     expected_type = if required(version, :kind) == "one_time", do: "one_time", else: "recurring"
     expected_interval = if expected_type == "recurring", do: required(version, :billing_period)
 
+    expected_tax_behavior = value(version, :tax_behavior)
+    product = value(price, :product)
+
     cond do
       value(price, :lookup_key) != lookup_key ->
         {:error, {:provider_price_drift, lookup_key, :lookup_key}}
@@ -273,12 +308,13 @@ defmodule BillingStripe.PriceSync do
       expected_interval && recurring_interval(price) != expected_interval ->
         {:error, {:provider_price_drift, lookup_key, :interval}}
 
-      not is_map(value(price, :product)) or
-          (value(value(price, :product), :name) != product_name(version) or
-             value(value(value(price, :product), :metadata), :package_code) !=
-               required(version, :package_code) or
-             value(value(value(price, :product), :metadata), :surface) !=
-               required(version, :surface)) ->
+      expected_interval && (value(value(price, :recurring), :interval_count) || 1) != 1 ->
+        {:error, {:provider_price_drift, lookup_key, :interval_count}}
+
+      expected_tax_behavior && value(price, :tax_behavior) != expected_tax_behavior ->
+        {:error, {:provider_price_drift, lookup_key, :tax_behavior}}
+
+      not product_matches?(product, version) ->
         {:error, {:provider_product_drift, required(version, :package_code)}}
 
       true ->
@@ -316,8 +352,7 @@ defmodule BillingStripe.PriceSync do
       {:ok, plan} ->
         if plan.provider_price_id == provider_price_id and
              (required(version, :surface) != "comma" or
-                plan.provider_metadata["comma_purchasable"] ==
-                  (value(value(price, :metadata) || %{}, :comma_purchasable) == "true")) do
+                plan.provider_metadata["comma_purchasable"] == purchasable?(price)) do
           :ok
         else
           {:error, {:provider_price_mapping_conflict, lookup_key}}
@@ -334,13 +369,19 @@ defmodule BillingStripe.PriceSync do
   defp maybe_assert_local_mapping_matches(_version, _price, _lookup_key, _opts, false), do: :ok
 
   defp dry_run_entry(action, version, price) do
+    lookup_key = required(version, :provider_lookup_key)
+
     %{
       action: action,
       amount_minor: required(version, :amount_minor),
       currency: required(version, :currency),
-      provider_lookup_key: required(version, :provider_lookup_key),
+      provider_lookup_key: lookup_key,
       package_code: required(version, :package_code),
-      metadata: %{"stripe_product_id" => price && product_id(price)},
+      metadata:
+        if(price,
+          do: provider_metadata(version, price, lookup_key),
+          else: %{"stripe_product_id" => nil}
+        ),
       provider_price_id: price && value(price, :id)
     }
   end

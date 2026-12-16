@@ -75,7 +75,74 @@ defmodule Comma.OauthIdp.ClientAdminTest do
     end
   end
 
-  describe "typed confidential input" do
+  describe "first-party clients" do
+    setup do
+      Comma.OauthIdpTestKeys.install()
+      :ok
+    end
+
+    test "a first-party client may use a reserved name and up to 16 redirect URIs" do
+      uris = for n <- 1..16, do: "https://monoid.example.com/cb#{n}"
+
+      assert {:ok, client} =
+               ClientAdmin.create(%{
+                 "name" => "AFK",
+                 "redirect_uris" => uris,
+                 "first_party" => true
+               })
+
+      assert client["first_party"] == true
+      assert Repo.get!(ClientRecord, client["id"]).metadata == %{"comma_first_party" => true}
+
+      # The struct authorize and token resolve carries the flag.
+      assert ClientAdmin.first_party?(Comma.OauthIdp.Clients.get_client(client["id"]))
+      assert [%{"first_party" => true}] = ClientAdmin.list()
+
+      assert {:error, :too_many_redirect_uris} =
+               ClientAdmin.create(%{
+                 "name" => "Monoid",
+                 "redirect_uris" => uris ++ ["https://monoid.example.com/cb17"],
+                 "first_party" => true
+               })
+    end
+
+    test "a third-party client keeps reserved names and the 8-URI limit" do
+      for name <- ["Comma", "AFK", "AFK Official", "comma team"] do
+        assert {:error, :reserved_oauth_client_name} =
+                 ClientAdmin.create(%{"name" => name, "redirect_uris" => [@redirect_uri]})
+
+        assert {:error, :reserved_oauth_client_name} =
+                 ClientAdmin.create(%{
+                   "name" => name,
+                   "redirect_uris" => [@redirect_uri],
+                   "first_party" => false
+                 })
+      end
+
+      nine = for n <- 1..9, do: "https://vibe.example.com/cb#{n}"
+
+      assert {:error, :too_many_redirect_uris} =
+               ClientAdmin.create(%{"name" => "Callback Test", "redirect_uris" => nine})
+
+      client = create!()
+      assert client["first_party"] == false
+      refute ClientAdmin.first_party?(Comma.OauthIdp.Clients.get_client(client["id"]))
+    end
+
+    test "first_party is a typed JSON boolean" do
+      for value <- ["true", 1, "yes", %{}] do
+        assert {:error, :invalid_oauth_client_first_party} =
+                 ClientAdmin.parse_create(%{
+                   "name" => "Monoid",
+                   "redirect_uris" => [@redirect_uri],
+                   "first_party" => value
+                 })
+      end
+
+      # Only metadata `true` counts as first-party.
+      refute ClientAdmin.first_party?(%{metadata: %{"comma_first_party" => "true"}})
+      refute ClientAdmin.first_party?(%{metadata: nil})
+    end
   end
 
   describe "credential log safety" do

@@ -480,9 +480,10 @@ defmodule SalixIM.TaskWorkerWatch do
     end
   end
 
-  defp resolve_observed_epoch(%{task_request?: false}, _conversation), do: {:ok, nil}
+  defp resolve_observed_epoch(%{task_request?: false, quick_cua?: false}, _conversation),
+    do: {:ok, nil}
 
-  defp resolve_observed_epoch(%{task_request?: true} = state, conversation) do
+  defp resolve_observed_epoch(state, conversation) do
     conv_result =
       if is_map(conversation),
         do: {:ok, conversation},
@@ -492,6 +493,7 @@ defmodule SalixIM.TaskWorkerWatch do
       {:ok, %{"kind" => "agent_task", "status" => "active"} = conv} ->
         observed_epoch =
           cond do
+            state.quick_cua? -> get_in(conv, ["metadata", "voice_turn_epoch"]) || 0
             TaskRequestTask.tracked?(conv) -> TaskRequestTask.active_pending_epoch(conv) || 0
             (conv["message_tail_seq"] || 0) == 0 -> 0
             true -> nil
@@ -815,33 +817,61 @@ defmodule SalixIM.TaskWorkerWatch do
          conv_tail,
          msg_tail
        ) do
-    if Conversations.task_request_task?(conversation) and TaskRequestTask.tracked?(conversation) do
-      epoch = TaskRequestTask.active_pending_epoch(conversation) || 0
+    qcc_epoch = get_in(conversation, ["metadata", "voice_turn_epoch"])
 
-      case {TaskRequestTask.active_pending_result(conversation),
-            TaskRequestTask.active_interruption(conversation)} do
-        {{result_seq, result_at}, _} ->
-          {{:review, epoch, result_seq, result_at || now()}, conv_tail}
+    cond do
+      ids.quick_cua? and is_integer(qcc_epoch) and observed_epoch != qcc_epoch ->
+        {:none, conv_tail}
 
-        {nil, %{"reason" => reason, "seq" => iseq}} ->
-          {{:notify, epoch, reason, conv_tail, iseq}, conv_tail}
+      ids.quick_cua? and is_integer(qcc_epoch) ->
+        case worker_consumed_status(state, worker, activity, qcc_epoch) do
+          :consumed ->
+            decision =
+              decide(
+                messages,
+                Map.put(ids, :qcc_epoch, qcc_epoch),
+                effective_kind,
+                effective_issue,
+                version
+              )
 
-        {nil, nil} ->
-          decide_tracked_external_stop(
-            state,
-            messages,
-            worker,
-            activity,
-            effective_kind,
-            effective_issue,
-            version,
-            epoch,
-            observed_epoch,
-            conv_tail
-          )
-      end
-    else
-      {decide(messages, ids, effective_kind, effective_issue, version), msg_tail}
+            {decision, msg_tail}
+
+          :not_consumed ->
+            {:none, conv_tail}
+
+          _ ->
+            :retry
+        end
+
+      Conversations.task_request_task?(conversation) and TaskRequestTask.tracked?(conversation) ->
+        epoch = TaskRequestTask.active_pending_epoch(conversation) || 0
+
+        case {TaskRequestTask.active_pending_result(conversation),
+              TaskRequestTask.active_interruption(conversation)} do
+          {{result_seq, result_at}, _} ->
+            {{:review, epoch, result_seq, result_at || now()}, conv_tail}
+
+          {nil, %{"reason" => reason, "seq" => iseq}} ->
+            {{:notify, epoch, reason, conv_tail, iseq}, conv_tail}
+
+          {nil, nil} ->
+            decide_tracked_external_stop(
+              state,
+              messages,
+              worker,
+              activity,
+              effective_kind,
+              effective_issue,
+              version,
+              epoch,
+              observed_epoch,
+              conv_tail
+            )
+        end
+
+      true ->
+        {decide(messages, ids, effective_kind, effective_issue, version), msg_tail}
     end
   end
 
@@ -980,7 +1010,8 @@ defmodule SalixIM.TaskWorkerWatch do
             worker_agent_id: primary.agent_id,
             primary?: true,
             task_request?: state.task_request?,
-            quick_cua?: state.quick_cua?
+            quick_cua?: state.quick_cua?,
+            qcc_epoch: get_in(conversation, ["metadata", "voice_turn_epoch"])
           }
 
           case decide(messages, ids, :stopped, nil, nil) do
@@ -1099,12 +1130,23 @@ defmodule SalixIM.TaskWorkerWatch do
       end
     end
 
+    messages =
+      if epoch = Map.get(ids, :qcc_epoch) do
+        Enum.filter(messages, fn m ->
+          (m["seq"] || 0) >= epoch and
+            (not by_worker?.(m) or SalixIM.QuickCuaTask.current_worker_message?(m, epoch))
+        end)
+      else
+        messages
+      end
+
     # Milestones alone show the Worker at work, not a reply: a Worker that
     # records a step and then fails still owes the Task its result.
     # A Task made from a Task Request takes the Worker's report that it
     # stopped without a result (`SalixAgent.WorkerTaskFailureReport`) for what
     # it says: no result. Other Tasks keep their existing review/Router handling.
-    failure_aware? = Map.get(ids, :task_request?, false) or Map.get(ids, :quick_cua?, false)
+    quick_cua? = Map.get(ids, :quick_cua?, false)
+    failure_aware? = Map.get(ids, :task_request?, false) or quick_cua?
 
     seq = fn m -> if is_integer(m["seq"]), do: m["seq"], else: 0 end
 
@@ -1197,6 +1239,12 @@ defmodule SalixIM.TaskWorkerWatch do
       # Nothing given, nothing published: the Worker owes no result.
       delegations == [] and not Enum.any?(messages, by_worker?) ->
         :none
+
+      # A direct QCC Worker that stopped on a blocking error (e.g. model_unavailable,
+      # quota_exhausted) must fail even if it emitted an earlier progress note and the
+      # failure report failed to persist.
+      quick_cua? and kind == :error and issue in @blocking_failure_issues ->
+        {:notify, epoch, issue}
 
       since.(replied?) ->
         review(messages, epoch, replied?, seq, primary?)

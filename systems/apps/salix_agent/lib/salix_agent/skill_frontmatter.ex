@@ -24,6 +24,7 @@ defmodule SalixAgent.SkillFrontmatter do
     "cft_swarms" => :cft_swarms,
     "team_admin" => :team_admin
   }
+  @valid_capability_prefixes ~w(im_connect plugin mcp tool)
 
   @doc "Validate activation and return catalog metadata for SKILL.md."
   def metadata(content, defaults \\ %{}) do
@@ -106,6 +107,79 @@ defmodule SalixAgent.SkillFrontmatter do
   def parse_builtin_workspace_capability(_),
     do: {:error, "workspace_capability must be one of: local_computers, cft_swarms, team_admin"}
 
+  @doc """
+  Strictly parse and validate `requires_capability` metadata for shipped built-in skills.
+
+  Supports comma-separated strings (with optional `[...]`) or lists of
+  declarative predicates: `im_connect:<provider>`, `plugin:<id>`, `mcp:<name>`,
+  or `tool:<prefix>`. Predicates use OR semantics (any satisfied predicate
+  admits the skill). Empty or `nil` means no capability prerequisite.
+  """
+  @spec parse_builtin_requires_capability(term()) ::
+          {:ok, [String.t()] | nil} | {:error, String.t()}
+  def parse_builtin_requires_capability(nil), do: {:ok, nil}
+  def parse_builtin_requires_capability(""), do: {:ok, nil}
+  def parse_builtin_requires_capability([]), do: {:ok, nil}
+
+  def parse_builtin_requires_capability(predicates) when is_list(predicates) do
+    normalized =
+      predicates
+      |> Enum.map(&normalize_capability_predicate/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+
+    if normalized != [] and Enum.all?(normalized, &valid_capability_predicate?/1) do
+      {:ok, normalized}
+    else
+      {:error,
+       "requires_capability must be a list of im_connect:<provider>, plugin:<id>, mcp:<name>, or tool:<prefix>"}
+    end
+  end
+
+  def parse_builtin_requires_capability(raw) when is_binary(raw) do
+    trimmed =
+      raw
+      |> String.trim()
+      |> String.trim_leading("[")
+      |> String.trim_trailing("]")
+      |> String.trim()
+
+    if trimmed == "" do
+      {:ok, nil}
+    else
+      trimmed
+      |> String.split(",", trim: true)
+      |> parse_builtin_requires_capability()
+    end
+  end
+
+  def parse_builtin_requires_capability(_),
+    do:
+      {:error,
+       "requires_capability must be a list of im_connect:<provider>, plugin:<id>, mcp:<name>, or tool:<prefix>"}
+
+  defp normalize_capability_predicate(predicate) do
+    raw = predicate |> to_string() |> scalar() |> String.downcase()
+
+    case String.split(raw, ":", parts: 2) do
+      [prefix, value] ->
+        "#{String.trim(prefix)}:#{String.trim(value)}"
+
+      _ ->
+        raw
+    end
+  end
+
+  defp valid_capability_predicate?(predicate) when is_binary(predicate) do
+    case String.split(predicate, ":", parts: 2) do
+      [prefix, value] when prefix in @valid_capability_prefixes ->
+        value != "" and not String.contains?(value, [" ", "\t", "\n", "\r"])
+
+      _ ->
+        false
+    end
+  end
+
   def body(content) do
     case Regex.run(~r/\A---\r?\n.*?\r?\n---(?:\r?\n|\z)(.*)\z/s, content) do
       [_, body] -> body
@@ -148,8 +222,25 @@ defmodule SalixAgent.SkillFrontmatter do
                 parse_lines(rest, maybe_put(acc, key, Enum.join(block, joiner)))
 
               value == "" ->
-                {_nested, rest} = take_indented(rest)
-                parse_lines(rest, if(key == "activation", do: Map.put(acc, key, ""), else: acc))
+                {nested, rest} =
+                  if key == "requires_capability",
+                    do: take_indented_or_list(rest),
+                    else: take_indented(rest)
+
+                acc =
+                  cond do
+                    key == "activation" ->
+                      Map.put(acc, key, "")
+
+                    key == "requires_capability" and nested != [] ->
+                      parsed = parse_indented_list(nested)
+                      Map.put(acc, key, parsed)
+
+                    true ->
+                      acc
+                  end
+
+                parse_lines(rest, acc)
 
               true ->
                 parse_lines(rest, maybe_put(acc, key, scalar(value)))
@@ -159,6 +250,18 @@ defmodule SalixAgent.SkillFrontmatter do
             parse_lines(rest, acc)
         end
     end
+  end
+
+  defp take_indented_or_list(lines) do
+    {block, rest} =
+      Enum.split_while(lines, fn line ->
+        trimmed = String.trim(line)
+
+        trimmed == "" or String.starts_with?(line, " ") or
+          String.starts_with?(line, "-")
+      end)
+
+    {block |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == "")), rest}
   end
 
   defp take_indented(lines) do
@@ -178,12 +281,23 @@ defmodule SalixAgent.SkillFrontmatter do
               "prompt_summary",
               "activation",
               "roles",
-              "workspace_capability"
+              "workspace_capability",
+              "requires_capability"
             ] and
               value != "",
        do: Map.put(acc, key, value)
 
   defp maybe_put(acc, _key, _value), do: acc
+
+  defp parse_indented_list(lines) do
+    if Enum.all?(lines, &String.starts_with?(&1, "-")) do
+      Enum.map(lines, fn line ->
+        line |> String.trim_leading("-") |> scalar()
+      end)
+    else
+      Enum.join(lines, "\n")
+    end
+  end
 
   defp scalar(value) do
     value = String.trim(value)

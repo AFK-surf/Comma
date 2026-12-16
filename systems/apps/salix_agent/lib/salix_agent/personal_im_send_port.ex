@@ -30,8 +30,9 @@ defmodule SalixAgent.PersonalIMSendPort do
             ) :: :ok | {:error, term()}
 
   @callback disclosed?(tenant_id :: String.t(), group_id :: String.t()) :: boolean()
+  @callback sole_owner_workspace?(tenant_id :: String.t(), group_id :: String.t()) :: boolean()
 
-  @optional_callbacks [disclosed?: 2]
+  @optional_callbacks [disclosed?: 2, sole_owner_workspace?: 2]
 
   @doc "Returns the configured adapter module, or nil when unconfigured."
   @spec impl() :: module() | nil
@@ -63,6 +64,27 @@ defmodule SalixAgent.PersonalIMSendPort do
           mod.disclosed?(tenant_id, group_id) == true
         else
           false
+        end
+    end
+  end
+
+  @doc """
+  Whether `(tenant_id, group_id)` is a sole-owner Workspace.
+
+  Returns `true`, `false`, or `:unknown` when no adapter is configured or the
+  adapter does not export `sole_owner_workspace?/2`.
+  """
+  @spec sole_owner_workspace?(String.t(), String.t()) :: true | false | :unknown
+  def sole_owner_workspace?(tenant_id, group_id) do
+    case impl() do
+      nil ->
+        :unknown
+
+      mod ->
+        if Code.ensure_loaded?(mod) and function_exported?(mod, :sole_owner_workspace?, 2) do
+          mod.sole_owner_workspace?(tenant_id, group_id) == true
+        else
+          :unknown
         end
     end
   end

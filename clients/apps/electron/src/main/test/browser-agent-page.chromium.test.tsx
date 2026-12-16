@@ -3,12 +3,21 @@ import pageScript from "../modules/browser-sidebar/agent/page.js?raw";
 
 // The page helpers read rendered text, so they run in a real browser engine.
 interface PageHelpers {
+  domIdleMs(): number;
   resolveClick(
     target: Record<string, unknown>,
     opts: { next: number; reset: boolean },
     arm: boolean
-  ): Promise<{ error?: string; next: number; ref?: string; x?: number; y?: number }>;
-  snapshot(options: { scope: string }): { text: string };
+  ): Promise<{
+    error?: string;
+    idleMs?: number;
+    next: number;
+    readyState?: string;
+    ref?: string;
+    x?: number;
+    y?: number;
+  }>;
+  snapshot(options: { scope: string; includeLocators?: boolean }): { text: string };
 }
 
 // The global the page script keeps its helpers and ref table in.
@@ -79,5 +88,34 @@ describe("in-app browser page helpers", () => {
     expect(farPoint.y!).toBeGreaterThanOrEqual(0);
     expect(farPoint.y!).toBeLessThanOrEqual(window.innerHeight);
     window.scrollTo(0, 0);
+  });
+
+  it("supports @ref, href locator, optional compact loc hints, and synchronous missing-target probe with domIdleMs", async () => {
+    document.body.innerHTML = `<a id="pricing-link" href="/pricing">Pricing</a>`;
+    const h = helpers();
+    const snap = h.snapshot({ scope: "full", includeLocators: true });
+    expect(snap.text).toContain('link "Pricing" [e1]');
+    expect(snap.text).toContain("loc=css:#pricing-link");
+
+    const byAt = await h.resolveClick({ ref: "@1" }, { next: 2, reset: false }, false);
+    expect(byAt.ref).toBe("e1");
+
+    const byHref = await h.resolveClick(
+      { href: "/pricing" },
+      { next: byAt.next, reset: false },
+      false
+    );
+    expect(byHref.ref).toBe("e1");
+
+    // Missing element returns synchronously with idleMs and readyState for Main-side retry.
+    const missing = await h.resolveClick(
+      { selector: "#never-exists" },
+      { next: byHref.next, reset: false },
+      false
+    );
+    expect(missing.error).toBe("target_not_found");
+    expect(typeof missing.idleMs).toBe("number");
+    expect(typeof h.domIdleMs()).toBe("number");
+    expect(missing.readyState).toBe("complete");
   });
 });

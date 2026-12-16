@@ -14,7 +14,14 @@ defmodule BillingStripe.SubscriptionChangesTest do
       start: {Agent, :start_link, [fn -> [] end, [name: BillingStripe.TestAPI.Recorder]]}
     })
 
-    {:ok, _} = BillingStripe.sync_prices(Comma.Billing.PricingV1.catalog())
+    {:ok, %{provider_prices: prices}} =
+      BillingStripe.sync_prices(Comma.Billing.PricingV1.catalog())
+
+    for price <- prices do
+      {:ok, _} =
+        BillingCommerce.put_provider_price(put_in(price, [:metadata, "comma_purchasable"], true))
+    end
+
     SystemsRuntime.put_env(:billing_stripe, :stripe_api, __MODULE__.API)
 
     start_supervised!(%{
@@ -31,7 +38,61 @@ defmodule BillingStripe.SubscriptionChangesTest do
     :ok
   end
 
-  test "one downgrade target is replaced, current selection clears it, and higher selection upgrades" do
+  test "the new personal plan rejects fresh changes from all legacy subscription tiers" do
+    personal = "comma_personal_monthly_v1"
+    keys = Comma.Billing.PricingV1.purchasable_keys()
+
+    assert keys == [personal]
+
+    attrs = subscription("month", "comma_value_v1")
+
+    for version <- Comma.Billing.PricingV1.catalog().versions,
+        version.kind == "subscription" and version.provider_lookup_key != personal do
+      set_price(plan(version.provider_lookup_key).provider_price_id)
+      command = %{command(attrs, personal, version.provider_lookup_key) | purchasable_keys: keys}
+
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.preview(command)
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.change(command)
+    end
+
+    set_price(plan(personal).provider_price_id)
+
+    for version <- Comma.Billing.PricingV1.catalog().versions,
+        version.provider_lookup_key != personal do
+      command = %{
+        command(attrs, version.provider_lookup_key, version.provider_lookup_key)
+        | purchasable_keys: keys
+      }
+
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.preview(command)
+      assert {:error, :plan_not_purchasable} = SubscriptionChanges.change(command)
+    end
+
+    assert state().calls == []
+  end
+
+  test "an accepted downgrade recovers after sales stop and its schedule can be released" do
+    attrs = subscription("month", "comma_pro_v1")
+    Agent.update(__MODULE__.State, &Map.put(&1, :fail_schedule_update, true))
+    command = command(attrs, "comma_value_v1", "before_cutover")
+
+    assert {:error, :timeout} = SubscriptionChanges.change(command)
+
+    keys = Comma.Billing.PricingV1.purchasable_keys()
+    accepted = %{command | purchasable_keys: keys}
+    assert {:ok, %{effect: "downgrade"}} = SubscriptionChanges.preview(accepted)
+    assert {:ok, %{effect: "downgrade_scheduled"}} = SubscriptionChanges.change(accepted)
+
+    assert future_price() == plan("comma_value_v1").provider_price_id
+    assert Enum.count(state().calls, &(elem(&1, 0) == :create_schedule)) == 1
+
+    cancel = %{command(attrs, "comma_pro_v1", "keep_current") | purchasable_keys: keys}
+    assert {:ok, %{effect: "keep_current"}} = SubscriptionChanges.preview(cancel)
+    assert {:ok, %{effect: "kept_current"}} = SubscriptionChanges.change(cancel)
+    assert current()["schedule"] == nil
+  end
+
+  test "with both prices on sale, one downgrade target is replaced, current selection clears it, and higher selection upgrades" do
     attrs = subscription("month", "comma_max_v1")
     assert {:ok, %{effect: "downgrade_scheduled"}} = change(attrs, "comma_value_v1")
     assert future_price() == plan("comma_value_v1").provider_price_id
@@ -81,7 +142,8 @@ defmodule BillingStripe.SubscriptionChangesTest do
     Agent.update(__MODULE__.State, &Map.put(&1, :lose_response, true))
     command = command(attrs, "comma_pro_v1", "lost_response")
     assert {:error, :timeout} = SubscriptionChanges.change(command)
-    assert {:ok, %{effect: "upgraded"}} = SubscriptionChanges.change(command)
+    after_cutover = %{command | purchasable_keys: Comma.Billing.PricingV1.purchasable_keys()}
+    assert {:ok, %{effect: "upgraded"}} = SubscriptionChanges.change(after_cutover)
     assert Enum.count(state().calls, &(elem(&1, 0) == :update)) == 1
   end
 
@@ -90,6 +152,14 @@ defmodule BillingStripe.SubscriptionChangesTest do
     Agent.update(__MODULE__.State, &Map.put(&1, :fail_schedule_update, true))
     command = command(attrs, "comma_value_v1", "interrupted_downgrade")
     assert {:error, :timeout} = SubscriptionChanges.change(command)
+    assert current()["schedule"]["metadata"] == %{}
+
+    mistaken_target = %{
+      command
+      | provider_price_id: plan("comma_personal_monthly_v1").provider_price_id
+    }
+
+    assert {:error, :subscription_quote_changed} = SubscriptionChanges.change(mistaken_target)
     assert current()["schedule"]["metadata"] == %{}
 
     assert {:error, :subscription_quote_changed} =
@@ -311,6 +381,9 @@ defmodule BillingStripe.SubscriptionChangesTest do
     do:
       Map.merge(attrs, %{
         provider_price_id: plan(key).provider_price_id,
+        # These generic change tests also cover the pre-cutover sale policy.
+        purchasable_keys:
+          Enum.map(Comma.Billing.PricingV1.catalog().versions, & &1.provider_lookup_key),
         current_price_id: current_price(),
         proration_date: SystemsClock.system_time(:second),
         idempotency_key: request,

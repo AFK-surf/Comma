@@ -409,18 +409,20 @@ export const ChatPanelFile = ({
           type="button"
         />
       ) : null}
-      <span aria-hidden className="chat-panel-file-icon">
-        <FileTypeIcon className="size-3xl" fileName={fileName} mimeType={mimeType} />
-      </span>
-      <div className="chat-panel-file-details">
-        <p className="chat-panel-file-name" title={fileName}>
-          {fileName}
-        </p>
-        <p className="chat-panel-file-meta">
-          {fileSize === undefined
-            ? resolvedType
-            : `${resolvedType} · ${formatMediaFileSize(fileSize)}`}
-        </p>
+      <div className="chat-panel-file-main">
+        <span aria-hidden className="chat-panel-file-icon">
+          <FileTypeIcon className="size-3xl" fileName={fileName} mimeType={mimeType} />
+        </span>
+        <div className="chat-panel-file-details">
+          <p className="chat-panel-file-name" title={fileName}>
+            {fileName}
+          </p>
+          <p className="chat-panel-file-meta">
+            {fileSize === undefined
+              ? resolvedType
+              : `${resolvedType} · ${formatMediaFileSize(fileSize)}`}
+          </p>
+        </div>
       </div>
       {openIn ? (
         <div className="chat-panel-file-actions">

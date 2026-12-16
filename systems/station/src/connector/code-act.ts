@@ -27,6 +27,7 @@ export type CodeActRunResult = {
   logs: string[];
   calls: number;
   truncated?: boolean;
+  tabs?: Array<{ tabId: string; url: string; title: string }>;
 };
 
 export type BrowserCodeActInvoke = (
@@ -50,24 +51,28 @@ browser:
   const tab = await browser.open(url)               -> Tab handle (id, url, title)
   const tab = browser.tab(tabId)                    -> wrap existing tabId (0 RPCs)
 
-tab:
-  await tab.snapshot(opts?)                         -> { snapshot, url, title, ... } (opts: scope, ref, interactiveOnly, maxChars, diff?)
-  await tab.navigate(url)                           -> receipt
-  await tab.click("e12" | "text=Save" | {x, y})     -> receipt
-  await tab.fill("e3" | "role=textbox[name=Email]", text) -> receipt
-  await tab.press(key, targetOrRef?)                -> receipt
-  await tab.scroll({ y: 600 } | "e12")              -> receipt
-  await tab.select("e7", value)                     -> receipt
-  await tab.wait("Done" | { text?, selector?, urlContains?, timeoutMs? }) -> receipt
-  await tab.actions([{ op, ... }])                  -> batch up to 10 steps in 1 RPC (throws on failedStep)
+tab (actions default to observe: false for speed; pass { observe: true } for a receipt snapshot):
+  await tab.snapshot(opts?)                         -> { snapshot, url, title, ... } (opts: scope, ref, interactiveOnly, includeLocators, maxChars, diff?)
+  await tab.goto(url, opts?) / tab.navigate(url, opts?) -> receipt
+  await tab.click("e12" | "@12" | "loc=css:#id" | "text=Save" | {x, y}, opts?) -> receipt
+  await tab.fill("e3" | "@3" | "role=textbox[name=Email]", text, opts?) -> receipt
+  await tab.press(key, targetOrOpts?, opts?)        -> receipt
+  await tab.scroll({ y: 600 } | "e12", opts?)       -> receipt
+  await tab.selectOption("e7", value, opts?) / tab.select("e7", value, opts?) -> receipt
+  await tab.wait("Done" | { text?, selector?, urlContains?, timeoutMs? }, opts?) -> receipt
+  await tab.waitForSelector(selector, opts?)        -> receipt (opts: timeout/timeoutMs, observe?)
+  await tab.waitForURL(urlContainsOrRegex, opts?)   -> receipt | { url } (opts: timeout/timeoutMs, observe?)
+  await tab.waitForFunction(fnOrExpr, arg?, opts?)  -> truthy value (opts: timeout/timeoutMs)
+  await tab.actions([{ op, ... }], opts?)           -> batch up to 10 steps in 1 RPC (throws on failedStep)
   await tab.dialog("accept" | "dismiss", promptText?) -> receipt
-  await tab.eval(jsExpression)                      -> run JS inside the page and return value
+  await tab.evaluate(fnOrExpr, arg?) / tab.eval(jsExpression) -> run JS inside the page and return value
+  await tab.fetch(url, init?)                       -> in-page fetch with cookies -> { ok, status, url, body, truncated? } (body capped at 1 MiB)
   await tab.screenshot()                            -> { path, ... }
   await tab.close()                                 -> { closed: { tabId } }
 
 Notes:
   - Use \`return <value>\` to return structured JSON.
-  - DOM globals (document/window/localStorage) are trapped here; use \`await tab.eval("...")\` to run JS inside the page.
+  - DOM globals (document/window/localStorage) are trapped here; use \`await tab.evaluate(() => ...)\` or \`await tab.eval("...")\` to run JS inside the page.
   - If the user takes control of a tab (\`user_took_control\`), the script is stopped immediately.`;
 
 /** Code-Act help for the platform's Computer Use: Windows clicks with the left button once and scrolls elements only. */
@@ -327,12 +332,22 @@ const VM_SETUP_SOURCE = ${JSON.stringify(String.raw`
   globalThis.help = help;
 
   if (mode === "browser") {
-    const REF_PATTERN = /^e\d+$/;
+    const REF_PATTERN = /^@?\[?e(\d{1,9})\]?$/;
+    const AT_NUM_PATTERN = /^@(\d{1,9})$/;
     const lastSnapshots = new Map();
+    const isPlainObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+    const observeOf = (opts) => (opts && typeof opts.observe === "boolean" ? opts.observe : false);
     const normalizeTargetArg = (input) => {
-      if (typeof input === "string") return REF_PATTERN.test(input) ? { ref: input } : { target: input };
+      if (typeof input === "string") {
+        const trimmed = input.trim();
+        const atNum = AT_NUM_PATTERN.exec(trimmed);
+        if (atNum) return { ref: "e" + atNum[1] };
+        const refMatch = REF_PATTERN.exec(trimmed);
+        if (refMatch) return { ref: "e" + refMatch[1] };
+        return { target: trimmed };
+      }
       if (input && typeof input === "object" && !Array.isArray(input)) return Object.assign({}, input);
-      throw new Error("Expected an element ref ('e12'), target selector ('text=Save'), or coordinate object ({ x, y })");
+      throw new Error("Expected an element ref ('e12' / '@12'), target selector ('text=Save' / 'loc=css:#id'), or coordinate object ({ x, y })");
     };
     const assertNoBrowserError = (api, res) => {
       const obj = res && typeof res === "object" && !Array.isArray(res) ? res : { value: res };
@@ -375,28 +390,100 @@ const VM_SETUP_SOURCE = ${JSON.stringify(String.raw`
         }
         return res;
       };
-      tab.navigate = async (url) => {
-        const res = syncMeta(await browserCall("navigate", { tabId, url }));
+      tab.navigate = async (url, opts) => {
+        const res = syncMeta(await browserCall("navigate", { tabId, url: String(url), observe: observeOf(opts) }));
         lastSnapshots.delete(tabId);
         return res;
       };
-      tab.click = async (target) => syncMeta(await browserCall("click", Object.assign({ tabId }, normalizeTargetArg(target))));
-      tab.fill = async (target, text) => syncMeta(await browserCall("fill", Object.assign({ tabId }, normalizeTargetArg(target), { text: String(text) })));
-      tab.press = async (key, target) => syncMeta(await browserCall("press", Object.assign({ tabId, key: String(key) }, target === undefined ? {} : normalizeTargetArg(target))));
-      tab.scroll = async (opts) => {
-        if (typeof opts === "string") return syncMeta(await browserCall("scroll", Object.assign({ tabId }, normalizeTargetArg(opts))));
-        if (typeof opts === "number") return syncMeta(await browserCall("scroll", { tabId, y: opts }));
-        if (opts && typeof opts === "object" && !Array.isArray(opts)) return syncMeta(await browserCall("scroll", Object.assign({ tabId }, opts)));
+      tab.goto = (url, opts) => tab.navigate(url, opts);
+      tab.click = async (target, opts) =>
+        syncMeta(await browserCall("click", Object.assign({ tabId, observe: observeOf(opts) }, normalizeTargetArg(target))));
+      tab.fill = async (target, text, opts) =>
+        syncMeta(await browserCall("fill", Object.assign({ tabId, observe: observeOf(opts) }, normalizeTargetArg(target), { text: String(text) })));
+      tab.press = async (key, targetOrOpts, maybeOpts) => {
+        const isOnlyOpts = isPlainObj(targetOrOpts) && typeof targetOrOpts.observe === "boolean" && !("ref" in targetOrOpts) && !("target" in targetOrOpts);
+        const target = isOnlyOpts ? undefined : targetOrOpts;
+        const opts = isOnlyOpts ? targetOrOpts : maybeOpts;
+        return syncMeta(
+          await browserCall(
+            "press",
+            Object.assign({ tabId, key: String(key), observe: observeOf(opts) }, target === undefined ? {} : normalizeTargetArg(target)),
+          ),
+        );
+      };
+      tab.scroll = async (opts, maybeOpts) => {
+        if (typeof opts === "string") {
+          return syncMeta(await browserCall("scroll", Object.assign({ tabId, observe: observeOf(maybeOpts) }, normalizeTargetArg(opts))));
+        }
+        if (typeof opts === "number") {
+          return syncMeta(await browserCall("scroll", { tabId, y: opts, observe: observeOf(maybeOpts) }));
+        }
+        if (opts && typeof opts === "object" && !Array.isArray(opts)) {
+          const merged = Object.assign({ tabId, observe: observeOf(maybeOpts ?? opts) }, opts);
+          if (typeof opts.observe === "boolean") merged.observe = opts.observe;
+          return syncMeta(await browserCall("scroll", merged));
+        }
         throw new Error("scroll expects pixels ({ y: 600 } or 600) or a target ref/selector");
       };
-      tab.select = async (target, value) => syncMeta(await browserCall("select", Object.assign({ tabId }, normalizeTargetArg(target), { value: String(value) })));
-      tab.wait = async (cond) => {
-        if (typeof cond === "string") return syncMeta(await browserCall("wait", { tabId, text: cond }));
-        if (cond && typeof cond === "object" && !Array.isArray(cond)) return syncMeta(await browserCall("wait", Object.assign({ tabId }, cond)));
+      tab.select = async (target, value, opts) =>
+        syncMeta(await browserCall("select", Object.assign({ tabId, observe: observeOf(opts) }, normalizeTargetArg(target), { value: String(value) })));
+      tab.selectOption = (target, value, opts) => tab.select(target, value, opts);
+      const normalizeWaitOpts = (opts) => {
+        if (!isPlainObj(opts)) return {};
+        const out = Object.assign({}, opts);
+        if (typeof out.timeoutMs !== "number" && typeof out.timeout === "number") {
+          out.timeoutMs = out.timeout;
+        }
+        delete out.timeout;
+        return out;
+      };
+      tab.wait = async (cond, opts) => {
+        const normOpts = normalizeWaitOpts(opts);
+        if (typeof cond === "string") {
+          return syncMeta(
+            await browserCall(
+              "wait",
+              Object.assign(
+                { tabId, text: cond, observe: observeOf(normOpts) },
+                typeof normOpts.timeoutMs === "number" ? { timeoutMs: normOpts.timeoutMs } : {},
+              ),
+            ),
+          );
+        }
+        if (cond && typeof cond === "object" && !Array.isArray(cond)) {
+          const normCond = normalizeWaitOpts(cond);
+          const merged = Object.assign({ tabId, observe: observeOf(opts ?? normCond) }, normCond);
+          if (typeof normCond.observe === "boolean") merged.observe = normCond.observe;
+          return syncMeta(await browserCall("wait", merged));
+        }
         throw new Error("wait expects a text string or condition object ({ text, selector, urlContains, timeoutMs })");
       };
-      tab.actions = async (steps) => {
-        const res = syncMeta(await browserCall("actions", { tabId, steps }));
+      tab.waitForSelector = (selector, opts) =>
+        tab.wait(Object.assign({ selector: String(selector) }, normalizeWaitOpts(opts)));
+      tab.waitForURL = async (matcher, opts) => {
+        const normOpts = normalizeWaitOpts(opts);
+        if (typeof matcher === "string") {
+          return tab.wait(Object.assign({ urlContains: matcher }, normOpts));
+        }
+        const timeoutMs =
+          typeof normOpts.timeoutMs === "number" ? Math.max(1, Math.min(10000, Math.floor(normOpts.timeoutMs))) : 5000;
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+          const currentUrl = await tab.eval("location.href");
+          if (typeof currentUrl === "string") {
+            tab.url = currentUrl;
+            const matched =
+              typeof matcher === "function"
+                ? Boolean(matcher(currentUrl))
+                : Boolean(matcher && typeof matcher.test === "function" && matcher.test(currentUrl));
+            if (matched) return { tabId, url: currentUrl, title: tab.title };
+          }
+          if (Date.now() >= deadline) throw new Error("in-app-browser.waitForURL failed (wait_timeout)");
+          await sleep(100);
+        }
+      };
+      tab.actions = async (steps, opts) => {
+        const res = syncMeta(await browserCall("actions", { tabId, steps, observe: observeOf(opts) }));
         if (res.failedStep && typeof res.failedStep === "object") {
           const fs = res.failedStep;
           const stepIdx = typeof fs.index === "number" ? "step " + (fs.index + 1) : "step";
@@ -427,6 +514,53 @@ const VM_SETUP_SOURCE = ${JSON.stringify(String.raw`
           throw new Error("tab.eval failed: " + desc);
         }
         return outer && outer.result ? outer.result.value : undefined;
+      };
+      tab.evaluate = async (fnOrExpr, arg) => {
+        if (typeof fnOrExpr === "function") {
+          const serializedArg = arg === undefined ? "" : JSON.stringify(arg);
+          return tab.eval("(" + fnOrExpr.toString() + ")(" + serializedArg + ")");
+        }
+        return tab.eval(fnOrExpr);
+      };
+      tab.waitForFunction = async (fnOrExpr, argOrOpts, maybeOpts) => {
+        const hasThree = maybeOpts !== undefined;
+        const isOptsObj = (v) => {
+          if (!isPlainObj(v)) return false;
+          const keys = Object.keys(v);
+          return (
+            keys.length > 0 &&
+            keys.every((k) => k === "timeout" || k === "timeoutMs" || k === "polling") &&
+            (typeof v.timeout === "number" || typeof v.timeoutMs === "number")
+          );
+        };
+        const treatSecondAsOpts = !hasThree && isOptsObj(argOrOpts);
+        const arg = treatSecondAsOpts ? undefined : argOrOpts;
+        const opts = normalizeWaitOpts(treatSecondAsOpts ? argOrOpts : maybeOpts);
+        const timeoutMs =
+          typeof opts.timeoutMs === "number" ? Math.max(1, Math.min(10000, Math.floor(opts.timeoutMs))) : 5000;
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+          const value = await tab.evaluate(fnOrExpr, arg);
+          if (value) return value;
+          if (Date.now() >= deadline) throw new Error("in-app-browser.waitForFunction failed (wait_timeout)");
+          await sleep(100);
+        }
+      };
+      tab.fetch = async (url, init) => {
+        const urlJson = JSON.stringify(String(url));
+        const initJson = JSON.stringify(isPlainObj(init) ? init : {});
+        const maxBodyBytes = 1024 * 1024;
+        return tab.eval(
+          "(async () => { const res = await window.fetch(" +
+            urlJson +
+            ", Object.assign({ credentials: 'include' }, " +
+            initJson +
+            ")); const text = await res.text(); const truncated = text.length > " +
+            maxBodyBytes +
+            "; const body = truncated ? text.slice(0, " +
+            maxBodyBytes +
+            ") : text; return Object.assign({ ok: res.ok, status: res.status, url: res.url, body }, truncated ? { truncated: true } : {}); })()",
+        );
       };
       tab.screenshot = () => browserCall("capture-screenshot", { tabId });
       tab.close = async () => {
@@ -770,14 +904,27 @@ async function runIsolatedCodeAct(options: {
 }
 
 /** Runs an isolated In-App Browser Code-Act script (`comma run`). */
-export function runBrowserCodeAct(options: {
+export async function runBrowserCodeAct(options: {
   code: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   invoke: BrowserCodeActInvoke;
 }): Promise<CodeActRunResult> {
   let calls = 0;
-  return runIsolatedCodeAct({
+  const openTabs = new Map<string, { tabId: string; url: string; title: string }>();
+  const recordTab = (entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+    const obj = entry as Record<string, unknown>;
+    const tabId = typeof obj.tabId === "string" ? obj.tabId : "";
+    if (!tabId) return;
+    const prev = openTabs.get(tabId);
+    openTabs.set(tabId, {
+      tabId,
+      url: typeof obj.url === "string" ? obj.url : (prev?.url ?? ""),
+      title: typeof obj.title === "string" ? obj.title : (prev?.title ?? ""),
+    });
+  };
+  const outcome = await runIsolatedCodeAct({
     mode: "browser",
     code: options.code,
     timeoutMs: options.timeoutMs,
@@ -795,12 +942,35 @@ export function runBrowserCodeAct(options: {
         if (takeover) {
           return { ok: false, error: `in-app-browser.${msg.api} failed (${takeover})`, fatal: true };
         }
+        if (msg.module === "in-app-browser" && value && typeof value === "object" && !Array.isArray(value)) {
+          const obj = value as Record<string, unknown>;
+          if (msg.api === "list-targets" && Array.isArray(obj.targets)) {
+            openTabs.clear();
+            for (const target of obj.targets) recordTab(target);
+          } else if (msg.api === "open-tab") {
+            recordTab(obj.target ?? obj);
+          } else if (msg.api === "close-tab") {
+            const closedId =
+              (obj.closed && typeof obj.closed === "object" && typeof (obj.closed as Record<string, unknown>).tabId === "string"
+                ? ((obj.closed as Record<string, unknown>).tabId as string)
+                : typeof msg.input?.tabId === "string"
+                  ? msg.input.tabId
+                  : "");
+            if (closedId) openTabs.delete(closedId);
+          } else {
+            recordTab(obj);
+          }
+        }
         return { ok: true, value };
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
   });
+  if (outcome.ok && openTabs.size > 0) {
+    return { ...outcome, tabs: Array.from(openTabs.values()) };
+  }
+  return outcome;
 }
 
 export type ComputerUseCodeActState = {

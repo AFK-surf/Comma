@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { setInteractionModality } from "react-aria/private/interactions/useFocusVisible";
-import { useRef } from "react";
+import { type MouseEvent, useRef } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { HoverCard } from "../../hover-card";
 import { CopyContextMenu } from "../CopyContextMenu";
@@ -28,17 +28,19 @@ const CopyMenuHost = ({
   const { isOpen, pointerOffsets, handleOpenChange, openAtPointer } =
     useTextEditContextMenuState({ isEnabled: true });
 
+  const openMenu = (event: MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    triggerRef.current = event.currentTarget;
+    openAtPointer(event.currentTarget, event.clientX, event.clientY);
+  };
+
   return (
     <>
-      <button
-        onContextMenu={(event) => {
-          event.preventDefault();
-          openAtPointer(event.currentTarget, event.clientX, event.clientY);
-        }}
-        ref={triggerRef}
-        type="button"
-      >
+      <button onContextMenu={openMenu} type="button">
         Text
+      </button>
+      <button onContextMenu={openMenu} type="button">
+        Other text
       </button>
       <button type="button">Outside</button>
       <CopyContextMenu
@@ -269,6 +271,43 @@ describe("CopyContextMenu", () => {
     });
     expect(await screen.findByRole("menu", { name: "Text menu" })).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole("tooltip")).not.toBeInTheDocument());
+  });
+
+  it.each([
+    { button: 2, ctrlKey: false },
+    { button: 0, ctrlKey: true },
+  ])(
+    "keeps Copy usable when retargeting during scroll ($button, ctrl=$ctrlKey)",
+    async ({ button, ctrlKey }) => {
+      const user = userEvent.setup();
+      const onAction = vi.fn();
+      render(<CopyMenuHost onAction={onAction} />);
+      const first = screen.getByRole("button", { name: "Text" });
+      const next = screen.getByRole("button", { name: "Other text" });
+      fireEvent.contextMenu(first);
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+
+      const press = { button, ctrlKey, pointerId: 1 };
+      fireEvent.pointerDown(next, press);
+      fireEvent.contextMenu(next, press);
+      fireEvent.scroll(document.body);
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+      fireEvent.pointerUp(next, press);
+      fireEvent.scroll(document.body);
+      await user.click(screen.getByRole("menuitem", { name: "Copy" }));
+      expect(onAction).toHaveBeenCalledWith("copy");
+    }
+  );
+
+  it("lets ancestor scroll dismiss the menu after pointer cancellation", () => {
+    render(<CopyMenuHost onAction={vi.fn()} />);
+    const text = screen.getByRole("button", { name: "Text" });
+    fireEvent.pointerDown(text, { button: 2, pointerId: 1 });
+    fireEvent.contextMenu(text);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.pointerCancel(text, { pointerId: 1 });
+    fireEvent.scroll(document.body);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
   it("dismisses a context menu after an outside pointer interaction", async () => {

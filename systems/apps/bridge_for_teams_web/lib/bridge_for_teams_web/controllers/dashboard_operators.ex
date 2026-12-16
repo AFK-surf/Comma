@@ -1,33 +1,15 @@
 defmodule BridgeForTeamsWeb.DashboardOperators do
   @moduledoc """
-  AI colleagues (`BridgeForTeams.Operators`) for `DashboardAPIController`:
-  the hire form's options, the one-step hire, an Operator's badge, its
-  changes (charter, lead, mentor, upgrade of an existing Swarm), pause,
-  and corrections of its plan and memory documents.
+  Existing AI colleagues (`BridgeForTeams.Operators`) for `DashboardAPIController`:
+  an Operator's badge, changes (charter, lead, mentor), pause, and corrections
+  of its plan and memory documents.
   Org membership and Swarm visibility are checked by the controller; the
-  hire's create permission and the Swarm `admin` check for changes are read
-  here, live, by `Operators`.
+  Swarm `admin` check for changes is read here, live, by `Operators`.
   """
   use Gettext, backend: BridgeForTeamsWeb.Gettext
 
   alias BridgeForTeams.Operators
   alias BridgeForTeamsWeb.Dashboard.CoreComponents
-
-  def hire_options(org, user), do: {:ok, Operators.hire_options(org, user)}
-
-  def hire(org, user, params) do
-    case Operators.hire(org, user, params) do
-      {:ok, project} ->
-        {:ok,
-         %{
-           "project" => %{"id" => project.id, "name" => project.name, "slug" => project.slug},
-           "href" => "/orgs/#{org.slug}/projects/#{project.id}"
-         }}
-
-      {:error, reason} ->
-        error(reason)
-    end
-  end
 
   def show(org, user, project) do
     case Operators.overview(org, project, user) do

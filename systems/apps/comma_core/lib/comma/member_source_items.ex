@@ -135,7 +135,7 @@ defmodule Comma.MemberSourceItems do
         |> Map.take(admitted)
         |> Map.drop(Map.keys(collected))
 
-      :ok = retain_sources(profile_id, current)
+      :ok = retain_sources(profile_id, current, removed_source_ids: enabled_source_ids -- current)
 
       states =
         from(s in MemberSourceState, where: s.profile_id == ^profile_id)
@@ -285,10 +285,21 @@ defmodule Comma.MemberSourceItems do
   current profile under its lock, so a late read cannot restore a disabled
   source.
   """
-  def retain_sources(profile_id, source_ids) when is_binary(profile_id) and is_list(source_ids) do
-    for schema <- @source_schemas do
-      from(r in schema, where: r.profile_id == ^profile_id and r.source_id not in ^source_ids)
-      |> Repo.delete_all()
+  def retain_sources(profile_id, source_ids, opts \\ [])
+      when is_binary(profile_id) and is_list(source_ids) and is_list(opts) do
+    deleted_any? =
+      Enum.reduce(@source_schemas, false, fn schema, acc ->
+        {count, _} =
+          from(r in schema, where: r.profile_id == ^profile_id and r.source_id not in ^source_ids)
+          |> Repo.delete_all()
+
+        acc or count > 0
+      end)
+
+    removed = Keyword.get(opts, :removed_source_ids)
+
+    if not (is_list(removed) and removed == [] and not deleted_any?) do
+      Comma.ProactiveV2.retain_sources(profile_id, source_ids, deleted_pool_rows: deleted_any?)
     end
 
     :ok
@@ -2423,6 +2434,7 @@ defmodule Comma.MemberSourceItems do
       # Silent PRD drafts the account contributed to leave in the same
       # transaction, under the same profile lock.
       Comma.ProactiveDrafts.purge_source(ids, source_id)
+      Comma.ProactiveV2.purge_source(ids, source_id)
     end)
   end
 
@@ -2441,6 +2453,7 @@ defmodule Comma.MemberSourceItems do
         end
 
         Comma.ProactiveDrafts.purge_profile(profile_id)
+        Comma.ProactiveV2.purge_profile(profile_id)
 
         # A draft judged before this reset can no longer be written
         # (`Comma.ProactiveDrafts.put/3` compares it under this lock).
@@ -2460,6 +2473,7 @@ defmodule Comma.MemberSourceItems do
       end
 
       Comma.ProactiveDrafts.purge_toolkits(ids, toolkits)
+      Comma.ProactiveV2.purge_toolkits(ids, toolkits)
     end)
   end
 

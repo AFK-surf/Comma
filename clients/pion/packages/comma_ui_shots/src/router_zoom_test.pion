@@ -1,0 +1,42 @@
+import "comma_app"
+import "comma_app_state"
+import "pixels"
+import "comma_ui"
+import "film"
+import "host"
+import "view"
+
+fn busy_router(root : view::View) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let a = comma_app_state::ActivityFeed::{ phase: "thinking", status: "running", public: true, summary: "Working", goal: "", target: "", tool: "" }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatLive([
+    comma_app_state::ChatLive::{ thread: "home", status: None, activity: Some(a), older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited },
+  ]))))
+  comma_app::app_frame(root, m, fn(_body : view::View, _f : comma_app::Frame) { () })
+}
+
+// The actual launcher on the otherwise empty route, including its clipping and
+// the host ground visible through the mark. At 2x the 20 DIP mark spans 40 px.
+test "Logo zoom: ink stays inside the busy launcher in both themes" {
+  host::install()
+  for dark in [false, true] {
+    comma_ui::set_dark(Some(dark))
+    for at in [0.0, 500.0, 1000.0, 1500.0, 1700.0, 2000.0] {
+      guard film::picture_bytes(busy_router, w=640.0, h=320.0, scale=2.0, dark~, at~, theme=comma_ui::ui_theme) is Some(png) else { panic("launcher picture") }
+      guard pixels::decode_png(png) is Some((w, h, px)) else { panic("launcher pixels") }
+      // The card gutter, launcher inset and half the button put its centre
+      // 4 + 16 + 22 DIP from each edge. Count only high-contrast ink, not shadow.
+      let mut inside = 0
+      let mut outside = 0
+      for j in 0..<160 {
+        for i in 0..<160 {
+          let red = px[4 * ((h - 160 + j) * w + w - 160 + i)].to_int()
+          if (if dark { red > 160 } else { red < 100 }) {
+            if i >= 56 && i < 96 && j >= 56 && j < 96 { inside += 1 } else { outside += 1 }
+          }
+        }
+      }
+      debug_assert(inside > 300 && outside == 0, "launcher at \{at} ms, dark=\{dark}: \{inside} ink pixels inside, \{outside} outside")
+    }
+  }
+}

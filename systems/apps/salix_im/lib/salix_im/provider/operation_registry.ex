@@ -913,6 +913,8 @@ defmodule SalixIM.Provider.OperationRegistry do
           "Optional. The person to send a private message to, instead of chat_id. Pass one of the two, never both. The person must be in the app's availability range.",
         "user_id_type" =>
           "Optional, with user_id. open_id (default), user_id, union_id or email.",
+        "recipient" =>
+          "Optional expected recipient name or email for pre-send identity verification when targeting a direct user.",
         "text" =>
           "Standard Markdown. May be empty when path is given. An external image becomes a labelled link.",
         "format" => @feishu_message_format,
@@ -942,7 +944,10 @@ defmodule SalixIM.Provider.OperationRegistry do
         "chat_id" =>
           "The Feishu chat ID (oc_...) to forward to. Pass chat_id or user_id, never both.",
         "user_id" => "The person to forward to in private, instead of chat_id.",
-        "user_id_type" => "Optional, with user_id. open_id (default), user_id, union_id or email."
+        "user_id_type" =>
+          "Optional, with user_id. open_id (default), user_id, union_id or email.",
+        "recipient" =>
+          "Optional expected recipient name or email for pre-send identity verification when forwarding to a direct user."
       }
     },
     %{
@@ -956,6 +961,8 @@ defmodule SalixIM.Provider.OperationRegistry do
       "parameters" => %{
         "receive_id" => "Required chat/user/open ID.",
         "receive_id_type" => "Optional; defaults to chat_id.",
+        "recipient" =>
+          "Optional expected recipient name or email for pre-send identity verification when receive_id_type targets a direct user.",
         "text" =>
           "Required standard Markdown. External images become labeled links. Use mentions for resolved Feishu people; <at user_id=\"ID\">name</at> places one of them in the text. An at-tag for an ID not in mentions fails the send.",
         "format" => @feishu_message_format,
@@ -998,6 +1005,8 @@ defmodule SalixIM.Provider.OperationRegistry do
       "parameters" => %{
         "receive_id" => "Required chat/user/open ID.",
         "receive_id_type" => "Optional; defaults to chat_id.",
+        "recipient" =>
+          "Optional expected recipient name or email for pre-send identity verification when receive_id_type targets a direct user.",
         "path" => "Required absolute agent VFS path."
       }
     },
@@ -1010,6 +1019,8 @@ defmodule SalixIM.Provider.OperationRegistry do
       "parameters" => %{
         "receive_id" => "Required chat/user/open ID.",
         "receive_id_type" => "Optional; defaults to chat_id.",
+        "recipient" =>
+          "Optional expected recipient name or email for pre-send identity verification when receive_id_type targets a direct user.",
         "path" => "Required absolute agent VFS path."
       }
     },

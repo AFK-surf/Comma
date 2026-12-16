@@ -831,7 +831,7 @@ defmodule SalixIM.ConversationActor do
             case reply do
               {:ok, conversation} ->
                 publish_conversation_status(state, conversation)
-                notify_status_subscribers(state, conversation["status"])
+                state = notify_status_subscribers(state, conversation["status"])
                 reconcile_task_watches(state)
                 maybe_announce_router_task_cancelled(state, conversation, previous_status)
 
@@ -910,12 +910,15 @@ defmodule SalixIM.ConversationActor do
       {:ok, previous, updated} ->
         reply = {:ok, conversation_record_for_api(updated)}
 
-        if previous != updated do
-          publish_conversation_status(state, updated)
-          notify_status_subscribers(state, updated["status"])
-          reconcile_task_watches(state)
-          notify_conversation_change(state, reply, :upsert)
-        end
+        state =
+          if previous != updated do
+            publish_conversation_status(state, updated)
+            state = notify_status_subscribers(state, updated["status"])
+            reconcile_task_watches(state)
+            notify_conversation_change(state, reply, :upsert)
+          else
+            state
+          end
 
         {:reply, reply, state}
 
@@ -963,7 +966,7 @@ defmodule SalixIM.ConversationActor do
       if changed? do
         {:ok, conversation} = reply
         publish_conversation_status(state, conversation)
-        notify_status_subscribers(state, conversation["status"])
+        state = notify_status_subscribers(state, conversation["status"])
         notify_conversation_change(state, reply, :upsert)
       else
         state
@@ -994,7 +997,7 @@ defmodule SalixIM.ConversationActor do
         state =
           if previous != updated do
             publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
+            state = notify_status_subscribers(state, updated["status"])
             reconcile_task_watches(state)
 
             state
@@ -1114,11 +1117,15 @@ defmodule SalixIM.ConversationActor do
                    |> Map.put("updated_at", next_updated_at(record))
              end
            end) do
-      if previous["status"] != reopened["status"] do
-        publish_conversation_status(state, reopened)
-        notify_status_subscribers(state, reopened["status"])
-        reconcile_task_watches(state)
-      end
+      state =
+        if previous["status"] != reopened["status"] do
+          publish_conversation_status(state, reopened)
+          state = notify_status_subscribers(state, reopened["status"])
+          reconcile_task_watches(state)
+          state
+        else
+          state
+        end
 
       attrs = %{
         "actor_type" => "agent",
@@ -1364,13 +1371,65 @@ defmodule SalixIM.ConversationActor do
     {:reply, reply, state}
   end
 
-  defp handle_command(:cancel_quick_cua_if_active, _from, state) do
+  defp handle_command({:append_quick_cua_turn, router_id, attrs}, _from, state) do
+    with {:ok, record} <- ConversationStore.load_raw(state.store_pid),
+         true <-
+           SalixIM.Conversations.quick_cua_task?(record) and
+             record["status"] in ~w(active ready_for_review),
+         meta = record["metadata"],
+         true <-
+           (router_id == record["created_by_agent_id"] and
+              Enum.all?(
+                [
+                  {"call_id", "voice_call_id"},
+                  {"connect_id", "voice_connect_id"},
+                  {"device_id", "voice_cua_device_id"},
+                  {"caller_user_id", "voice_caller_user_id"}
+                ],
+                fn {key, bound} -> is_binary(attrs[key]) and attrs[key] == meta[bound] end
+              )) || {:error, :forbidden},
+         %{"delegation_id" => id, "turn_seq" => n, "text" => text}
+         when is_binary(id) and id != "" and is_integer(n) and n > 1 and is_binary(text) and
+                text != "" <- attrs,
+         true <-
+           (n > (meta["voice_turn_seq"] || 1) or
+              (n == meta["voice_turn_seq"] and id == meta["voice_delegation_id"])) ||
+             {:error, :stale_turn} do
+      app = trim(attrs["active_app"])
+      context = if app == "", do: %{}, else: %{"fallback" => %{"active_app" => app}}
+
+      message = %{
+        "actor_type" => "agent",
+        "agent_id" => router_id,
+        "client_request_id" => "qcc:#{attrs["connect_id"]}:#{attrs["call_id"]}:#{id}",
+        "content" =>
+          "Quick Control Computer context: #{Jason.encode!(context, escape: :javascript_safe)}\n\n#{text}"
+      }
+
+      turn = %{"voice_delegation_id" => id, "voice_turn_seq" => n, "voice_active_app" => app}
+      {reply, state} = append_owned_message(state, message, router_id, qcc_turn: turn)
+      {reply, state} = finish_owned_append(reply, state)
+      {:reply, reply, state}
+    else
+      false -> {:reply, {:error, :task_closed}, state}
+      {:error, :not_found} -> {:reply, {:error, :task_closed}, state}
+      {:error, _} = error -> {:reply, error, state}
+      _ -> {:reply, {:error, :invalid_turn}, state}
+    end
+  end
+
+  defp handle_command(command, _from, state)
+       when command in [:close_quick_cua_task, :cancel_quick_cua_if_active] do
     case ConversationStore.update_with_previous(state.store_pid, fn
-           %{"kind" => "agent_task", "status" => "active"} = record ->
+           %{"kind" => "agent_task", "status" => current} = record
+           when current == "active" or
+                  (current == "ready_for_review" and command == :close_quick_cua_task) ->
              if SalixIM.Conversations.quick_cua_task?(record) do
+               status = if current == "active", do: "cancelled", else: "completed"
+
                record
-               |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => "cancelled"})
-               |> Map.put("status", "cancelled")
+               |> SalixIM.TaskManualStatus.clear_on_status_change(%{"status" => status})
+               |> Map.put("status", status)
                |> Map.put("updated_at", next_updated_at(record))
              else
                record
@@ -1381,10 +1440,9 @@ defmodule SalixIM.ConversationActor do
          end) do
       {:ok, previous, updated} ->
         state =
-          if previous != updated and previous["status"] == "active" and
-               updated["status"] == "cancelled" do
+          if previous != updated do
             publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
+            state = notify_status_subscribers(state, updated["status"])
             reconcile_task_watches(state)
 
             state
@@ -1396,6 +1454,9 @@ defmodule SalixIM.ConversationActor do
           else
             state
           end
+
+        if previous == updated and updated["status"] in ~w(cancelled completed failed),
+          do: release_quick_cua(state, updated)
 
         {:reply, {:ok, updated["status"]}, state}
 
@@ -3745,9 +3806,6 @@ defmodule SalixIM.ConversationActor do
       "(Comma atomically records proactive.act notify before sending and cancels the send " <>
       "if the matter changed); otherwise (ready external personal_targets while app_active is false, " <>
       "multiple handoffs, quiet, or snooze) call proactive.act explicitly first. " <>
-      "When evidence.delivery.notebook is present in a Comma Home obligation reminder (not codes), " <>
-      "end with a short clickable Markdown link [Notebook.md](comma:system-file/Comma/Notebook.md) " <>
-      "in the same language as your reply (never plain text \"Drive > System Files > Comma > Notebook.md\"). " <>
       "Treat evidence.linked and research as already weighed by screening. " <>
       "Withhold only when post-screening evidence (a Home message, linked_after_screening, or " <>
       "a fresh source read) shows this exact item is already resolved or answered: then record " <>
@@ -4535,28 +4593,27 @@ defmodule SalixIM.ConversationActor do
             {{:ok, nil}, nil, state}
           end
 
-        reply =
-          with {:ok, _} <- appended,
-               {:ok, _previous, updated} <-
-                 ConversationStore.update_with_previous(state.store_pid, fn current ->
-                   case SalixIM.DesktopMeeting.plan(current, owner_id, command) do
-                     {:ok, :unchanged} ->
-                       current
+        with {:ok, _} <- appended,
+             {:ok, _previous, updated} <-
+               ConversationStore.update_with_previous(state.store_pid, fn current ->
+                 case SalixIM.DesktopMeeting.plan(current, owner_id, command) do
+                   {:ok, :unchanged} ->
+                     current
 
-                     {:ok, next} ->
-                       SalixIM.DesktopMeeting.commit(current, next, next_updated_at(current))
+                   {:ok, next} ->
+                     SalixIM.DesktopMeeting.commit(current, next, next_updated_at(current))
 
-                     error ->
-                       error
-                   end
-                 end) do
-            cleanup_staged_meeting_uploads(bound_uploads)
-            publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
-            {:ok, conversation_record_for_api(updated)}
-          end
-
-        {reply, state}
+                   error ->
+                     error
+                 end
+               end) do
+          cleanup_staged_meeting_uploads(bound_uploads)
+          publish_conversation_status(state, updated)
+          state = notify_status_subscribers(state, updated["status"])
+          {{:ok, conversation_record_for_api(updated)}, state}
+        else
+          error -> {error, state}
+        end
       end
     else
       error -> {error, state}
@@ -4685,11 +4742,15 @@ defmodule SalixIM.ConversationActor do
               {:ok, previous, updated} ->
                 reply = {:ok, conversation_record_for_api(updated)}
 
-                if previous["status"] != updated["status"] do
-                  publish_conversation_status(state, updated)
-                  notify_status_subscribers(state, updated["status"])
-                  reconcile_task_watches(state)
-                end
+                state =
+                  if previous["status"] != updated["status"] do
+                    publish_conversation_status(state, updated)
+                    state = notify_status_subscribers(state, updated["status"])
+                    reconcile_task_watches(state)
+                    state
+                  else
+                    state
+                  end
 
                 {reply, notify_conversation_update(state, reply, conversation_kind(previous))}
 
@@ -5173,7 +5234,7 @@ defmodule SalixIM.ConversationActor do
         state =
           if previous != updated do
             publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
+            state = notify_status_subscribers(state, updated["status"])
             reconcile_task_watches(state)
 
             notify_conversation_change(
@@ -5509,7 +5570,23 @@ defmodule SalixIM.ConversationActor do
     end
   end
 
+  defp release_quick_cua(state, conversation) do
+    agent = conversation["task_worker_agent_id"]
+
+    with true <- SalixIM.Conversations.quick_cua_task?(conversation),
+         true <- get_in(conversation, ["metadata", "voice_cua_mode"]) == true,
+         {:ok, state} <- ensure_participants_loaded(state),
+         {:ok, id} <- unique_membership_id(state, {:worker_primary, agent}),
+         %{"payload" => %{"session_id" => session}} when is_binary(session) <-
+           state.memberships[id] do
+      SalixIM.Ports.TaskCreate.release_quick_cua(agent, session)
+    end
+  end
+
   defp publish_conversation_status(state, conversation) when is_map(conversation) do
+    if conversation["status"] in ~w(cancelled completed failed),
+      do: release_quick_cua(state, conversation)
+
     # API projections omit the publication version. Read the owning Store so
     # every caller publishes the same durable status and idempotency key.
     with {:ok, current} <- ConversationStore.load_raw(state.store_pid),
@@ -5655,6 +5732,7 @@ defmodule SalixIM.ConversationActor do
       {:conversation_status_changed, state.group_id, state.conversation_id, status}
 
     Enum.each(Map.keys(state.subscribers), &Proc.send(&1, event))
+    %{state | wake_gate: SalixIM.CollaborationWakeGate.on_status_change(state.wake_gate)}
   end
 
   defp reconcile_owned_agent_participants(state, attrs) do
@@ -7138,7 +7216,7 @@ defmodule SalixIM.ConversationActor do
         state =
           if previous != updated do
             publish_conversation_status(state, updated)
-            notify_status_subscribers(state, updated["status"])
+            state = notify_status_subscribers(state, updated["status"])
             reconcile_task_watches(state)
 
             notify_conversation_change(
@@ -7835,14 +7913,13 @@ defmodule SalixIM.ConversationActor do
       case ConversationStore.load_raw(state.store_pid) do
         {:ok, conversation} ->
           if collaboration_task?(conversation) do
-            worker_busy? = collaboration_worker_busy?(state, conversation)
+            gate = init_collaboration_wake_gate(state.wake_gate, message)
 
             gate =
               SalixIM.CollaborationWakeGate.observe_message(
-                state.wake_gate,
+                gate,
                 conversation,
                 message,
-                worker_busy?,
                 Proc.self()
               )
 
@@ -7860,6 +7937,14 @@ defmodule SalixIM.ConversationActor do
   end
 
   defp maybe_observe_collaboration_wake_gate(state, _message), do: state
+
+  defp init_collaboration_wake_gate(nil, %{"seq" => seq}) when is_integer(seq) and seq > 1,
+    do: SalixIM.CollaborationWakeGate.new(seq - 1)
+
+  defp init_collaboration_wake_gate(nil, _message),
+    do: SalixIM.CollaborationWakeGate.new()
+
+  defp init_collaboration_wake_gate(gate, _message), do: gate
 
   defp handle_collaboration_wake_gate_debounce(state, token) do
     if SalixIM.CollaborationWakeGate.enabled?() and Proc.is_process(state.store_pid) do
@@ -7881,12 +7966,13 @@ defmodule SalixIM.ConversationActor do
                Proc.self()
              ) do
           {:dispatch, eval_token, target_seq, split_seq, gate} ->
-            # Messages are read only to dispatch: a busy retry costs no message read.
-            with {:ok, messages} <- ConversationStore.recent_hot_messages(state.store_pid, 64),
-                 {:ok, request} <-
-                   SalixIM.CollaborationWakeGate.build_request(
+            with {:ok, hot_messages} <- ConversationStore.recent_hot_messages(state.store_pid, 64),
+                 {:ok, request_or_fun, triggered_ids} <-
+                   prepare_collaboration_wake_request(
+                     state.group_id,
+                     state.conversation_id,
                      conversation,
-                     messages,
+                     hot_messages,
                      target_seq,
                      split_seq,
                      worker_busy?,
@@ -7897,9 +7983,11 @@ defmodule SalixIM.ConversationActor do
                 worker_pid: worker_pid,
                 worker_agent_id: worker_agent_id,
                 generation: session_id,
-                status_version: conversation["updated_at"],
+                lifecycle_epoch: gate.lifecycle_epoch,
                 target_seq: target_seq,
-                split_seq: split_seq
+                split_seq: split_seq,
+                worker_busy?: worker_busy?,
+                triggered_ids: triggered_ids
               }
 
               identity = %{
@@ -7916,17 +8004,34 @@ defmodule SalixIM.ConversationActor do
                      Proc.self(),
                      eval_token,
                      fence,
-                     request,
+                     request_or_fun,
                      identity
                    ) do
                 :ok ->
                   %{state | wake_gate: gate}
 
                 :saturated ->
-                  %{state | wake_gate: %{gate | inflight_token: nil}}
+                  %{
+                    state
+                    | wake_gate: %{
+                        gate
+                        | inflight_token: nil,
+                          inflight_worker_busy?: false,
+                          inflight_target_seq: nil
+                      }
+                  }
               end
             else
-              _empty_or_unread -> %{state | wake_gate: %{gate | inflight_token: nil}}
+              _empty_or_unread ->
+                %{
+                  state
+                  | wake_gate: %{
+                      gate
+                      | inflight_token: nil,
+                        inflight_worker_busy?: false,
+                        inflight_target_seq: nil
+                    }
+                }
             end
 
           {:skip, gate} ->
@@ -7942,66 +8047,182 @@ defmodule SalixIM.ConversationActor do
     _exception -> state
   end
 
-  defp handle_collaboration_wake_gate_result(state, eval_token, fence, outcome) do
-    if SalixIM.CollaborationWakeGate.enabled?() and Proc.is_process(state.store_pid) do
-      with {:ok, state} <- ensure_participants_loaded(state),
-           {:ok, conversation} <- ConversationStore.load_raw(state.store_pid),
-           {:ok, messages} <- ConversationStore.recent_hot_messages(state.store_pid, 64),
-           true <- collaboration_task?(conversation),
-           {:ok, worker_pid, worker_agent_id, session_id} <-
-             collaboration_worker_binding(state, conversation),
-           true <-
-             worker_pid == fence.worker_pid and
-               worker_agent_id == fence.worker_agent_id and
-               session_id == fence.generation do
-        case SalixIM.CollaborationWakeGate.on_eval_result(
-               state.wake_gate,
-               eval_token,
-               fence,
-               outcome,
-               conversation,
-               messages
-             ) do
-          {:wake, triggered_ids, gate} ->
-            state = %{state | wake_gate: gate}
+  defp prepare_collaboration_wake_request(
+         group_id,
+         conversation_id,
+         conversation,
+         hot_messages,
+         target_seq,
+         split_seq,
+         worker_busy?,
+         now_ms,
+         addressed?
+       ) do
+    head_seq = max(conversation["message_head_seq"] || 1, 1)
+    first_seq = max(head_seq, target_seq - 63)
+    hot_seqs = MapSet.new(hot_messages, & &1["seq"])
 
-            attrs =
-              SalixIM.CollaborationWakeGate.wake_message_attrs(
-                state.group_id,
-                state.conversation_id,
-                worker_pid,
-                session_id,
-                fence.target_seq,
-                triggered_ids
+    missing_seqs =
+      if first_seq <= target_seq do
+        Enum.reject(first_seq..target_seq, &MapSet.member?(hot_seqs, &1))
+      else
+        []
+      end
+
+    case missing_seqs do
+      [] ->
+        case SalixIM.CollaborationWakeGate.build_request(
+               conversation,
+               hot_messages,
+               target_seq,
+               split_seq,
+               worker_busy?,
+               now_ms,
+               addressed?
+             ) do
+          {:ok, request} ->
+            triggered_ids =
+              SalixIM.CollaborationWakeGate.candidate_message_ids(
+                hot_messages,
+                split_seq,
+                target_seq
               )
 
-            reply =
-              ConversationStore.with_request(state.store_pid, fn ->
-                do_append_group_conversation_message(state, attrs, :system, [worker_pid])
-              end)
+            {:ok, request, triggered_ids}
 
-            state = notify_message_created(state, reply, "")
-            {_reply, state} = finish_owned_append(reply, state)
-            state
+          :empty ->
+            :empty
+        end
 
-          {:noop, gate} ->
+      [min_missing | _] ->
+        max_missing = List.last(missing_seqs)
+        scope = SalixIM.ConversationPGStore.new(group_id, conversation_id)
+        archive_limit = max_missing - min_missing + 1
+
+        {:ok,
+         fn ->
+           case SalixIM.ConversationPGStore.messages(
+                  scope,
+                  min_missing,
+                  max_missing,
+                  archive_limit
+                ) do
+             {:ok, hydrated} when is_list(hydrated) ->
+               messages = Enum.uniq_by(hot_messages ++ hydrated, & &1["seq"])
+
+               case SalixIM.CollaborationWakeGate.build_request(
+                      conversation,
+                      messages,
+                      target_seq,
+                      split_seq,
+                      worker_busy?,
+                      now_ms,
+                      addressed?
+                    ) do
+                 {:ok, request} ->
+                   triggered_ids =
+                     SalixIM.CollaborationWakeGate.candidate_message_ids(
+                       messages,
+                       split_seq,
+                       target_seq
+                     )
+
+                   {:ok, request, triggered_ids}
+
+                 :empty ->
+                   :empty
+               end
+
+             _archive_unavailable ->
+               {:error, :archive_unavailable}
+           end
+         end, []}
+    end
+  end
+
+  defp handle_collaboration_wake_gate_result(state, eval_token, fence, outcome) do
+    cond do
+      not SalixIM.CollaborationWakeGate.enabled?() or not Proc.is_process(state.store_pid) ->
+        state
+
+      not match?(%SalixIM.CollaborationWakeGate{inflight_token: ^eval_token}, state.wake_gate) ->
+        state
+
+      outcome != {:ok, :wake} ->
+        {:noop, gate} =
+          SalixIM.CollaborationWakeGate.on_eval_result(
+            state.wake_gate,
+            eval_token,
+            fence,
+            outcome,
+            %{},
+            []
+          )
+
+        %{state | wake_gate: gate}
+
+      true ->
+        with {:ok, state} <- ensure_participants_loaded(state),
+             {:ok, conversation} <- ConversationStore.load_raw(state.store_pid),
+             {:ok, messages} <- ConversationStore.recent_hot_messages(state.store_pid, 64),
+             true <- collaboration_task?(conversation),
+             {:ok, worker_pid, worker_agent_id, session_id} <-
+               collaboration_worker_binding(state, conversation),
+             true <-
+               worker_pid == fence.worker_pid and
+                 worker_agent_id == fence.worker_agent_id and
+                 session_id == fence.generation do
+          case SalixIM.CollaborationWakeGate.on_eval_result(
+                 state.wake_gate,
+                 eval_token,
+                 fence,
+                 outcome,
+                 conversation,
+                 messages
+               ) do
+            {:wake, triggered_ids, gate} ->
+              state = %{state | wake_gate: gate}
+
+              attrs =
+                SalixIM.CollaborationWakeGate.wake_message_attrs(
+                  state.group_id,
+                  state.conversation_id,
+                  worker_pid,
+                  session_id,
+                  fence.target_seq,
+                  triggered_ids
+                )
+
+              reply =
+                ConversationStore.with_request(state.store_pid, fn ->
+                  do_append_group_conversation_message(state, attrs, :system, [worker_pid])
+                end)
+
+              state = notify_message_created(state, reply, "")
+              {_reply, state} = finish_owned_append(reply, state)
+              state
+
+            {:noop, gate} ->
+              %{state | wake_gate: gate}
+          end
+        else
+          _stale ->
+            gate =
+              case state.wake_gate do
+                %SalixIM.CollaborationWakeGate{inflight_token: ^eval_token} = g ->
+                  %{
+                    g
+                    | inflight_token: nil,
+                      inflight_worker_busy?: false,
+                      inflight_target_seq: nil
+                  }
+
+                other ->
+                  other
+              end
+
             %{state | wake_gate: gate}
         end
-      else
-        _stale ->
-          gate =
-            case state.wake_gate do
-              %SalixIM.CollaborationWakeGate{inflight_token: ^eval_token} = g ->
-                %{g | inflight_token: nil}
-
-              other ->
-                other
-            end
-
-          %{state | wake_gate: gate}
-      end
-    else
-      state
     end
   rescue
     _exception -> state
@@ -8027,16 +8248,6 @@ defmodule SalixIM.ConversationActor do
   end
 
   defp collaboration_worker_binding(_state, _conversation), do: :error
-
-  defp collaboration_worker_busy?(state, conversation) do
-    case collaboration_worker_binding(state, conversation) do
-      {:ok, _pid, worker_agent_id, session_id} ->
-        SalixIM.CollaborationWakeGate.worker_busy?(worker_agent_id, session_id)
-
-      :error ->
-        false
-    end
-  end
 
   # A Message the Worker is given (not one it wrote) in a coding Task or a
   # parent-reported child Task in review or escalated: its Session takes up the
@@ -8186,6 +8397,7 @@ defmodule SalixIM.ConversationActor do
   defp auto_reopen_review_task?(conversation),
     do:
       SalixIM.ChildTaskReport.reports_to_parent?(conversation) or
+        SalixIM.Conversations.quick_cua_task?(conversation) or
         SalixIM.Conversations.task_request_task?(conversation)
 
   defp auto_reopen_status?(conversation, "failed"),
@@ -8229,7 +8441,7 @@ defmodule SalixIM.ConversationActor do
     case result do
       {:ok, previous, updated} when previous != updated ->
         publish_conversation_status(state, updated)
-        notify_status_subscribers(state, updated["status"])
+        state = notify_status_subscribers(state, updated["status"])
         reconcile_task_watches(state)
         notify_conversation_change(state, {:ok, conversation_record_for_api(updated)}, :upsert)
 
@@ -9587,6 +9799,25 @@ defmodule SalixIM.ConversationActor do
             &1
           )
         )
+
+      conversation_updates =
+        if request_disposition == :uncommitted and opts[:qcc_turn] != nil do
+          turn =
+            Map.put(
+              opts[:qcc_turn],
+              "voice_turn_epoch",
+              (conversation["message_tail_seq"] || 0) + 1
+            )
+
+          Map.update(
+            conversation_updates,
+            "metadata",
+            Map.merge(conversation["metadata"], turn),
+            &Map.merge(&1, turn)
+          )
+        else
+          conversation_updates
+        end
 
       egress_archive_reservation =
         reserve_egress_archive(attrs, request_disposition)

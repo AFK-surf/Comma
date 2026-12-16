@@ -41,6 +41,36 @@ defmodule SalixIM.GroupTriage.Telegram do
   ## Intake
 
   @doc """
+  Returns `true` when `message` arrives from a Telegram group or supergroup
+  with an active group triage watch for `connect`.
+  """
+  @spec watched_chat?(map(), map()) :: boolean()
+  def watched_chat?(connect, message) when is_map(connect) and is_map(message) do
+    chat = if is_map(message["chat"]), do: message["chat"], else: %{}
+
+    with true <- connect["provider"] == "telegram",
+         true <- connect["managed_by"] != "comma_product",
+         true <- connect["owner_only"] != true,
+         true <- text(connect["bot_user_id"]) != "",
+         true <- text(chat["type"]) in ["group", "supergroup"],
+         tenant_id when tenant_id != "" <- text(connect["tenant_id"]),
+         connect_id when connect_id != "" <- text(connect["connect_id"]),
+         chat_id when chat_id != "" <- text(chat["id"]),
+         {:ok, _active} <-
+           Store.active_source_for_chat(tenant_id, "telegram", connect_id, chat_id) do
+      true
+    else
+      _not_watched -> false
+    end
+  rescue
+    _exception -> false
+  catch
+    _kind, _reason -> false
+  end
+
+  def watched_chat?(_connect, _message), do: false
+
+  @doc """
   Stores one Telegram group message that did not address the bot when its
   chat is watched. Best effort: always `:ok`.
   """
@@ -64,16 +94,20 @@ defmodule SalixIM.GroupTriage.Telegram do
       thread_id =
         if message["is_topic_message"] == true, do: text(message["message_thread_id"]), else: ""
 
+      {sent_at_ms, sent_at_verified} =
+        if is_integer(message["date"]) and message["date"] > 0 do
+          {message["date"] * 1000, true}
+        else
+          {SystemsClock.system_time(:millisecond), false}
+        end
+
       GroupTriage.store_ambient("telegram", tenant_id, connect_id, chat_id, thread_id, %{
         message_id: message_id,
         sender_id: text(from["id"]),
         sender_name: telegram_name(from),
         text: body,
-        sent_at_ms:
-          if(is_integer(message["date"]) and message["date"] > 0,
-            do: message["date"] * 1000,
-            else: SystemsClock.system_time(:millisecond)
-          ),
+        sent_at_ms: sent_at_ms,
+        sent_at_verified: sent_at_verified,
         reply_to: quoted(message)
       })
     else

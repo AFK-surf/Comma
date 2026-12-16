@@ -1,6 +1,9 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import { ExclamationTriangleIcon } from "@comma/ui/components/icons";
-import { openUsageBillingSettings } from "../../../../billing/outOfCredits";
+import {
+  openFundingSettings,
+  openUsageBillingSettings,
+} from "../../../../billing/outOfCredits";
 import { useIsTeamWorkspace, useWorkspaces } from "../../../../activeWorkspace";
 import type { ChatMessage } from "@comma/core/chat";
 
@@ -34,6 +37,9 @@ export function FailedDeliveryNotice({
   const outOfCredits =
     message.failureAction === "billing" ||
     message.error === messagesApi.chat_insufficient_credits();
+  // A send refused because the plan does not include the hosted model is refused again as it is: no Retry, the way
+  // to another model or the person's own account instead.
+  const modelRefused = message.failureAction === "model";
   return (
     <div
       className="comma-chat-notice-card comma-chat-failed-row"
@@ -60,13 +66,23 @@ export function FailedDeliveryNotice({
                 {team ? messagesApi.chat_view_usage() : messagesApi.chat_add_credits()}
               </button>
             ) : null}
-            <button
-              className="comma-chat-notice-card-action"
-              onClick={() => onRetry(message.clientRequestId!)}
-              type="button"
-            >
-              {messagesApi.common_retry()}
-            </button>
+            {modelRefused ? (
+              <button
+                className="comma-chat-notice-card-action"
+                onClick={() => openFundingSettings("models")}
+                type="button"
+              >
+                {messagesApi.settings_models_title()}
+              </button>
+            ) : (
+              <button
+                className="comma-chat-notice-card-action"
+                onClick={() => onRetry(message.clientRequestId!)}
+                type="button"
+              >
+                {messagesApi.common_retry()}
+              </button>
+            )}
           </div>
           <button
             className="comma-chat-notice-card-action comma-chat-notice-card-action-quiet"

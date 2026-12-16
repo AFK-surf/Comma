@@ -54,8 +54,18 @@ defmodule BillingCoreTest do
   end
 
   defmodule SQLAccountFixture do
+    @unrestricted %{"policy" => %{"mode" => "unrestricted"}, "revision" => 1}
+
     def query(query, params) do
       cond do
+        # The hosted model policy read (`BillingCore.HostedModels.resolve/2`):
+        # every class unrestricted, so the fee check decides.
+        query =~ "FROM billing_hosted_model_policies" ->
+          rows =
+            Map.new(~w(team_workspace cft personal_free), &{"class:" <> &1, @unrestricted})
+
+          %{rows: [[0, "org_fixture", nil, nil, nil, nil, [], rows]], num_rows: 1}
+
         query =~ "INSERT INTO billing_accounts" ->
           %{rows: [[List.first(params)]], num_rows: 1}
 

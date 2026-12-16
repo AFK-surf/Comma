@@ -84,16 +84,20 @@ defmodule SalixVoice.RouterPersona do
       on_identity = Keyword.get(opts, :on_identity, fn _identity -> :ok end)
       on_identity.(identity)
 
-      wait_ms =
-        case opts[:deadline_ms] do
-          deadline when is_integer(deadline) ->
-            max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
+      if Keyword.get(opts, :skip_context, false) do
+        {:ok, identity}
+      else
+        wait_ms =
+          case opts[:deadline_ms] do
+            deadline when is_integer(deadline) ->
+              max(deadline - SystemsClock.monotonic_time(:millisecond), 0)
 
-          _ ->
-            @default_context_ms
-        end
+            _ ->
+              @default_context_ms
+          end
 
-      {:ok, with_context(identity, context(agent, session_id, group_id, wait_ms))}
+        {:ok, with_context(identity, context(agent, session_id, group_id, wait_ms))}
+      end
     end
   rescue
     exception ->

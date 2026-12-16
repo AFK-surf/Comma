@@ -203,6 +203,7 @@ config :salix_im, :directory_sync, false
 # Collaborative Task pre-wake gate timers run only when a test opts in.
 config :salix_im, :collaboration_wake_gate_enabled, false
 config :salix_im, :group_triage_intake_gate, nil
+config :salix_im, :group_triage_fork, nil
 # The meeting projection's drift audit lists the shared S3 fake every 5 minutes
 # beside every test, and a SystemsSim world that hosts the fake fails on a call
 # from outside it. A test starts its own auditor (salix_meet_test.exs).
@@ -419,6 +420,7 @@ config :salix_agent,
   platform_balance_worker: false,
   delivery_telemetry_worker: false,
   prepared_blob_cleanup: false,
+  standing_memory_scheduler: false,
   # The Loops host and reconciler serve the Loops of the tests, so they
   # start; their periodic passes do not run.
   loops_sweep: false

@@ -134,6 +134,19 @@ defmodule Comma.Ports.CftBridge.Erpc do
     do: rpc(:leave_org, [principal, org_ref, opts])
 
   @impl true
+  def checkout_team_seats(principal, org_ref, params, return_url),
+    do:
+      rpc(BridgeForTeams.TeamWorkspaceSeats, :checkout, [principal, org_ref, params, return_url])
+
+  @impl true
+  def change_team_seats(principal, org_ref, params),
+    do: rpc(BridgeForTeams.TeamWorkspaceSeats, :change, [principal, org_ref, params])
+
+  @impl true
+  def team_seat_portal(principal, org_ref, return_url),
+    do: rpc(BridgeForTeams.TeamWorkspaceSeats, :portal, [principal, org_ref, return_url])
+
+  @impl true
   def invite_team_member(principal, org_ref, params, opts),
     do: rpc(:invite_team_member, [principal, org_ref, params, opts])
 

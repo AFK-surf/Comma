@@ -9,6 +9,7 @@ import "view"
 
 #derive(Eq)
 pub struct PointAskUiState {
+  pub bridge_owned : Bool
   pub app_icon : Option[(String,Bytes)]; pub bundle_id : String; pub app_name : String; pub summary : String; pub ox : Double; pub oy : Double
   pub bx : Double; pub by : Double; pub bw : Double; pub bh : Double
   pub drag_preview : Option[(Double, Double, Double, Double)]
@@ -28,6 +29,7 @@ pub struct PointAskUiState {
 }
 
 pub let point_ask_closed_ui : PointAskUiState = PointAskUiState::{
+  bridge_owned: false,
   app_icon: None, bundle_id: "", app_name: "", summary: "", ox: 0.0, oy: 0.0, bx: 0.0, by: 0.0, bw: 0.0, bh: 0.0,
   drag_preview: None, committing_region: false, protected_target: false, window_only: false, input_top: None, region_notice: "",
   question: "", awaiting: false, mixed_pending: false, failed: false, answer: "", answer_id: "", draft_text: "", activity_summary: None, notice: None,
@@ -760,7 +762,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   let start_voice = fn() -> Unit {
     match model {
       Some(m) => {
-        if state.untracked().awaiting || !on_voice_guard() {
+        if state.untracked().bridge_owned || state.untracked().awaiting || !on_voice_guard() {
           return
         }
         voice_error.set("")

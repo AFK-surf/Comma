@@ -55,7 +55,7 @@ internal class ChatImageDraft(
     private val scope: CoroutineScope,
     private val repository: ChatView,
     private val previews: DraftAttachmentPreviews = DraftAttachmentPreviews(),
-    private val remember: suspend (UploadedImage, ViewerImage.Local, AuthorizedSession) -> Unit = { _, _, _ -> },
+    private val remember: suspend (UploadedImage, ViewerImage.Local, AuthorizedSession, String) -> Unit = { _, _, _, _ -> },
 ) : AutoCloseable {
     /** A file picked here that is not the core's yet: being made ready, or refused by that (to try again or remove). */
     private sealed interface Entry {
@@ -103,7 +103,8 @@ internal class ChatImageDraft(
     private fun shownNow(): List<ShownAttachment> = synchronized(lock) {
         val view = repository.state.value
         val rows = if (session != null && repository.isCurrent(view)) view.attachments else emptyList()
-        rows.map { row -> ShownAttachment(picked[row.id]?.attachment ?: session?.let { previews.get(it, row.id) } ?: row.attachment(), row.uploadState()) } +
+        val ownerGroup = view.groupId?.takeIf(String::isNotBlank)
+        rows.map { row -> ShownAttachment(picked[row.id]?.attachment ?: session?.let { previews.get(it, row.id) } ?: row.attachment(ownerGroup), row.uploadState()) } +
             entries.value.values.map { entry ->
                 ShownAttachment(entry.attachment,
                     if (entry is Entry.Preparing) AttachmentUploadState.Pending else AttachmentUploadState.Failed)
@@ -201,7 +202,10 @@ internal class ChatImageDraft(
         val captured = http.session.value ?: return false
         if (!http.isCurrent(captured)) return false
         val view = repository.state.value
-        val conversation = view.conversationId ?: return false
+        val targetScope = view.scope ?: return false
+        val targetGroup = view.groupId?.takeIf(String::isNotBlank) ?: return false
+        val conversation = view.conversationId?.takeIf(String::isNotBlank) ?: return false
+        if (!repository.isCurrent(view)) return false
         val rows = view.attachments.associateBy { it.id }
         val sending = attachments.map { it to rowOf(it.id) }
         if (sending.mapTo(HashSet()) { it.second } != rows.keys) return false
@@ -219,12 +223,16 @@ internal class ChatImageDraft(
         }
         images.forEach { (attachment, image) ->
             http.requireCurrent(captured)
-            remember(image, ViewerImage.Local(attachment.uri, image.mimeType, image.name, image.dimensions), captured)
+            remember(image, ViewerImage.Local(attachment.uri, image.mimeType, image.name, image.dimensions), captured, targetGroup)
         }
         // The core sends the draft's uploaded files with the message.
         val sent = repository.send(text, clientRequestId = requestId, skills = skills, canSend = {
-            http.isCurrent(captured) && repository.state.value.groupId == captured.id.groupId &&
-                repository.state.value.conversationId == conversation
+            val current = repository.state.value
+            http.isCurrent(captured) &&
+                repository.isCurrent(current) &&
+                current.scope === targetScope &&
+                current.groupId == targetGroup &&
+                current.conversationId == conversation
         }) ?: return false
         check(sent == requestId)
         synchronized(lock) { picked.keys.removeAll(rows.keys) }
@@ -248,10 +256,10 @@ private fun DraftAttachment.uploadState(): AttachmentUploadState = when (status)
 }
 
 /** A row of the core's draft not picked on this page: an uploaded image shows the server's copy, any other a card. */
-private fun DraftAttachment.attachment(): ComposerAttachment {
+private fun DraftAttachment.attachment(groupId: String?): ComposerAttachment {
     val uploaded = path?.takeIf {
         status == DraftAttachmentStatus.UPLOADED && isImage && validUploadedImagePath(it) &&
             InlineMediaPolicy.classify(name, null) == InlineMediaKind.IMAGE
-    }?.let { ViewerImage.Remote(MediaImage(MediaSource.UploadedFile(it), name, null)) }
+    }?.let { ViewerImage.Remote(MediaImage(MediaSource.UploadedFile(it, groupId), name, null)) }
     return ComposerAttachment(id, Uri.EMPTY, PickedFile(name, null, size), uploaded)
 }

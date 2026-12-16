@@ -102,6 +102,7 @@ export {
   CommaClientSettingsI18nProvider,
   CommaElectronClientSettingsProvider,
   CommaWebClientSettingsProvider,
+  StaticCommaClientSettingsProvider,
   commaClientSettingsStorageKey,
   readWebCommaClientSettings,
   useCommaClientSettings,
@@ -118,6 +119,7 @@ export {
   useProductInboxSnapshot,
   type ProductInboxRefresh,
 } from "./product-inbox/react";
+export { BrowserAgentControlOverlay } from "./components/chat-sidebar/BrowserAgentControlOverlay";
 export { BrowserInspectionComposer } from "./components/chat-sidebar/BrowserInspectionComposer";
 export { OnboardingWindowApp } from "./components/onboarding/window/OnboardingWindowApp";
 // Re-exported so an Electron renderer can declare, at its entry point, whether

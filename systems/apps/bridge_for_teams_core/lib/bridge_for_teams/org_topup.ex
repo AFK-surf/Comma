@@ -4,7 +4,7 @@ defmodule BridgeForTeams.OrgTopup do
   require Logger
 
   alias BillingCommerce.TeamWorkspacePool
-  alias BillingCore.TeamWorkspacePools
+  alias BillingCore.{TeamsAccess, TeamWorkspacePools}
   alias BillingStripe.Payments
   alias BridgeForTeams.{Observability, OrgAutoTopupWorker, Orgs}
   alias Ecto.Adapters.SQL
@@ -17,7 +17,8 @@ defmodule BridgeForTeams.OrgTopup do
     cents = params["amount_cents"]
     save_card = Map.get(params, "save_card", false)
 
-    with true <- valid_cents?(cents) and is_boolean(save_card),
+    with :ok <- require_topup_available(org),
+         true <- valid_cents?(cents) and is_boolean(save_card),
          {:ok, customer} <- ensure_customer(org) do
       return_url = billing_return_url(org, base_url)
 
@@ -49,7 +50,8 @@ defmodule BridgeForTeams.OrgTopup do
   end
 
   def create_setup_checkout(org, base_url) do
-    with {:ok, customer} <- ensure_customer(org) do
+    with :ok <- require_topup_available(org),
+         {:ok, customer} <- ensure_customer(org) do
       return_url = billing_return_url(org, base_url)
 
       BillingStripe.create_checkout_session(%{
@@ -68,11 +70,20 @@ defmodule BridgeForTeams.OrgTopup do
     end
   end
 
+  defp require_topup_available(org) do
+    case TeamsAccess.self_serve_seat_price_synced?(org.billing_account_id) do
+      {:ok, false} -> :ok
+      {:ok, true} -> {:error, :teams_self_serve_account}
+      error -> error
+    end
+  end
+
   defp billing_return_url(org, base_url),
     do: base_url <> "/orgs/" <> URI.encode(org.slug) <> "/settings/billing"
 
   def create_setup_intent(org) do
-    with {:ok, customer} <- ensure_customer(org),
+    with :ok <- require_topup_available(org),
+         {:ok, customer} <- ensure_customer(org),
          {:ok, %{"client_secret" => secret}} <-
            stripe(:create_setup_intent, [
              %{
@@ -110,6 +121,7 @@ defmodule BridgeForTeams.OrgTopup do
 
     {:ok,
      %{
+       topup_available: require_topup_available(org) == :ok,
        remaining_credits: expiring + prepaid,
        expiring_credits: expiring,
        prepaid_credits: prepaid,
@@ -165,7 +177,8 @@ defmodule BridgeForTeams.OrgTopup do
       amount = Map.get(params, "amount_credits", current.amount_credits)
       cap = Map.get(params, "monthly_cap_credits", current.monthly_cap_credits)
 
-      with :ok <- validate_settings(current, enabled, threshold, amount, cap),
+      with :ok <- if(enabled, do: require_topup_available(org), else: :ok),
+           :ok <- validate_settings(current, enabled, threshold, amount, cap),
            clear_pause = params["enabled"] == true,
            :ok <- store_settings(org.id, enabled, threshold, amount, cap, clear_pause),
            updated = public_settings(settings(org.id)),

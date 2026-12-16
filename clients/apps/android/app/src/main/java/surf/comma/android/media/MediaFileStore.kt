@@ -82,12 +82,10 @@ class MediaFileStore(
     fun download(attachment: MediaAttachment, groupId: String? = null): MediaDownload? = synchronized(lock) {
         refreshSession()
         val base = session ?: return null
-        val resolvedGroup = groupId?.takeIf(String::isNotEmpty) ?: base.id.groupId
-        val current = if (resolvedGroup == base.id.groupId) base
-            else base.copy(id = base.id.copy(groupId = resolvedGroup))
         val source = attachment.source ?: return null
-        val key = mediaCacheKey(current, source)
-        entries.getOrPut(key) { Entry(key, attachment, source, current) }
+        val resolvedGroup = groupId?.takeIf(String::isNotBlank) ?: source.groupId ?: base.id.groupId
+        val key = mediaCacheKey(base, source, resolvedGroup)
+        entries.getOrPut(key) { Entry(key, attachment, source, base, resolvedGroup) }
     }
 
     override fun close() = synchronized(lock) {
@@ -109,8 +107,9 @@ class MediaFileStore(
         val attachment: MediaAttachment,
         source: MediaSource,
         val owner: AuthorizedSession,
+        groupId: String,
     ) : MediaDownload {
-        private val params = JSONObject().put("source", source.fileSource(owner.id.groupId))
+        private val params = JSONObject().put("source", source.fileSource(groupId))
             .put("name", FileKinds.safeFileName(attachment.fileName))
             .apply { source.ref?.let { put("expect", JSONObject().put("size", it.size).put("sha256", it.hash)) } }
         private val shown = MutableStateFlow<MediaDownloadState>(MediaDownloadState.Idle)

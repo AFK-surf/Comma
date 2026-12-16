@@ -27,7 +27,7 @@ fn nt_run_of(runtime : String, account : String, model : String, model_name : St
 }
 
 // (the window's source, installed; `repos` the account's repositories, recently pushed first)
-fn nt_source(repos : Array[NewTaskRepo]) -> NtSource {
+fn nt_source(repos : Array[NewTaskRepo], picker? : RepoBrowsePort) -> NtSource {
   let s = NtSource::{
     repos: signals::signal(nt_repos_of(repos)),
     branches: signals::signal(Some(["main", "dev"])),
@@ -37,6 +37,7 @@ fn nt_source(repos : Array[NewTaskRepo]) -> NtSource {
     more_asked: signals::ref_new(0),
   }
   set_new_task_source(Some(NewTaskSource::{
+    picker,
     repos: fn() { s.repos.get() },
     more_repos: fn() { s.more_asked.v = s.more_asked.v + 1 },
     branches: fn(_o : String, _n : String) { s.branches.get() },
@@ -87,6 +88,7 @@ test "New task places: Code shows the GitHub repository picker, the most recentl
   t.click(view::Role::Button, label="example/repo")
   t.run_for(400.0)
   debug_assert(shows(t, "example/older") && shows(t, "example/r3") && t.query(view::Role::TextField, label=msg("coding_repo_search_placeholder")) is Some(_), "the picker: its search and the repositories in their order: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("coding_repo_organization_all")), "the picker starts in All organizations")
   t.click(view::Role::TextField, label=msg("coding_repo_search_placeholder"))
   t.type_text("R12")
   t.run_for(300.0)
@@ -251,4 +253,98 @@ test "New task places: Your devices lists the account's stations; a computer's r
   debug_assert(m.new_task.get() is None && m.settings.get() == Some(comma_app_state::SettingsTab::Devices), "the window closed, Settings › Devices open")
   set_new_task_source(None)
   t.dispose()
+}
+
+test "repository picker: clear local search, choose organization, debounce, limited and select a remote result" {
+  let calls : Array[String] = []
+  let owner = comma_app_state::RepoOwner::{ login: "acme", kind: "organization", avatar_ref: "" }
+  let state = signals::signal(RepoBrowseView::{ owners: [owner], more: false, loading: false, failed: false, key: ("", "", ""), result: nt_repos_of([]), limited: false })
+  let port = RepoBrowsePort::{
+    read: fn() { state.get() },
+    send: fn(a : comma_app_state::RepoBrowse) {
+      match a {
+        comma_app_state::RepoBrowse::Search(o, k, q) if o != "" => {
+          calls.push(o + "/" + k + "/" + q)
+          let r = NewTaskRepo::{ owner: o, name: if q == "" { "web" } else { "legacy-cli" }, default_branch: "dev" }
+          state.set(RepoBrowseView::{ ..state.untracked(), key: (o, k, q), result: nt_repos_of([r]), limited: q != "" })
+        }
+        comma_app_state::RepoBrowse::Close => calls.push("closed")
+        _ => ()
+      }
+    },
+  }
+  let _ = nt_source(nt_example_repos(0), picker=port)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  nt_open(m, t)
+  nt_choose_code(t)
+  t.click(view::Role::Button, label="example/repo")
+  t.run_for(400.0)
+  t.click(view::Role::TextField, label=msg("coding_repo_search_placeholder"))
+  t.type_text("older")
+  t.run_for(350.0)
+  debug_assert(calls.length() == 0, "All searches locally")
+  t.click(view::Role::Button, label=msg("coding_repo_search_clear"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("coding_repo_organization"))
+  t.run_for(300.0)
+  debug_assert(shows(t, "acme") && shows(t, "example"), "remote and local owners together")
+  t.click(view::Role::MenuItem, label="acme")
+  t.run_for(300.0)
+  debug_assert(calls == ["acme/organization/"] && shows(t, "acme/web"), "empty search immediate")
+  t.click(view::Role::TextField, label=msg("coding_repo_search_in_org", args=[("organization", "acme")]))
+  t.type_text("leg")
+  t.run_for(150.0)
+  t.type_text("acy")
+  t.run_for(200.0)
+  debug_assert(calls.length() == 1 && !shows(t, "acme/web"), "previous list cleared, still waiting")
+  t.run_for(350.0)
+  debug_assert(calls == ["acme/organization/", "acme/organization/legacy"] && shows(t, msg("coding_repo_search_limited")), "one search, limited notice")
+  t.click(view::Role::MenuItem, label="acme/legacy-cli")
+  t.run_for(400.0)
+  debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetRepo("acme", "legacy-cli", "dev")) && calls.length() == 3 && calls[2] == "closed", "selection and default branch survive close")
+  t.dispose()
+  set_new_task_source(None)
+}
+
+test "repository picker: owner footer follows pagination, local owners page and a refusal replaces empty results" {
+  let owner = comma_app_state::RepoOwner::{ login: "acme", kind: "organization", avatar_ref: "" }
+  let state = signals::signal(RepoBrowseView::{ owners: [owner], more: true, loading: false, failed: false, key: ("", "", ""), result: nt_repos_of([]), limited: false })
+  let port = RepoBrowsePort::{
+    read: fn() { state.get() },
+    send: fn(a : comma_app_state::RepoBrowse) {
+      match a {
+        comma_app_state::RepoBrowse::MoreOwners => state.set(RepoBrowseView::{ ..state.untracked(), more: false })
+        comma_app_state::RepoBrowse::Search(o, k, q) if o != "" => {
+          let result = NewTaskRepos::{ ..nt_repos_of([]), refusal: "search_failed", refusal_words: "Unavailable" }
+          state.set(RepoBrowseView::{ ..state.untracked(), key: (o, k, q), result })
+        }
+        _ => ()
+      }
+    },
+  }
+  let src = nt_source(nt_example_repos(0), picker=port)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  let t = page(m)
+  nt_open(m, t)
+  nt_choose_code(t)
+  t.click(view::Role::Button, label="example/repo")
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("coding_repo_organization"))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("common_load_more"))
+  t.run_for(300.0)
+  debug_assert(!shows(t, msg("common_load_more")) && shows(t, "acme"), "footer leaves when the directory ends")
+  t.click(view::Role::MenuItem, label="example")
+  t.run_for(300.0)
+  src.repos.set(nt_repos_of(nt_example_repos(0), more=true))
+  t.run_for(400.0)
+  debug_assert(src.more_asked.v == 1, "local owner still pages without a text query")
+  t.click(view::Role::Button, label=msg("coding_repo_organization"))
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label="acme")
+  t.run_for(400.0)
+  debug_assert(shows(t, "Unavailable") && shows(t, msg("common_retry")) && !shows(t, msg("coding_repo_none")), "only the refusal and retry")
+  t.dispose()
+  set_new_task_source(None)
 }

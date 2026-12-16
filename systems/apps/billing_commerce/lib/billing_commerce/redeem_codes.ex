@@ -5,11 +5,22 @@ defmodule BillingCommerce.RedeemCodes do
   alias BillingCommerce.Projection
   alias BillingCommerce.RedeemCodeCommands
   alias BillingCommerce.RedeemCodeCommands.{Apply, Create, Disable}
+  alias BillingCommerce.SubscriptionCheckout
   alias BillingCommerce.Subscriptions
 
   @spec create_code(map() | Create.t()) ::
           {:ok, map()} | {:already_applied, map()} | {:error, term()}
-  def create_code(%Create{} = command) do
+  def create_code(%Create{} = command), do: create_code(command, &non_catalog_package/1)
+
+  def create_code(attrs) when is_map(attrs) do
+    with {:ok, command} <- RedeemCodeCommands.legacy_create(attrs) do
+      create_code(command)
+    end
+  end
+
+  @doc "Create a code under the product's issuance policy. Committed commands can still replay."
+  def create_code(%Create{} = command, authorize_package)
+      when is_function(authorize_package, 1) do
     repo = repo(command)
     sql = sql(command)
 
@@ -18,15 +29,15 @@ defmodule BillingCommerce.RedeemCodes do
         {:already_applied, existing}
 
       :not_found ->
-        create_new_code(repo, sql, command)
+        create_new_code(repo, sql, command, authorize_package)
     end
   end
 
-  def create_code(attrs) when is_map(attrs) do
-    with {:ok, command} <- RedeemCodeCommands.legacy_create(attrs) do
-      create_code(command)
-    end
-  end
+  # Comma's payment catalog requires a product-supplied sale policy.
+  defp non_catalog_package(%{surface: "comma", usage_policy: %{"stripe_lookup_key" => _}}),
+    do: {:error, :plan_not_purchasable}
+
+  defp non_catalog_package(_version), do: :ok
 
   @spec disable_code(map() | Disable.t()) :: {:ok, map()} | {:error, term()}
   def disable_code(%Disable{} = command) do
@@ -60,7 +71,7 @@ defmodule BillingCommerce.RedeemCodes do
     end
   end
 
-  defp create_new_code(repo, sql, %Create{} = command) do
+  defp create_new_code(repo, sql, %Create{} = command, authorize_package) do
     with {:ok, package_version} <-
            PackageCatalog.get_package_version(%{
              repo: repo,
@@ -69,6 +80,7 @@ defmodule BillingCommerce.RedeemCodes do
              version: command.package_version
            }),
          :ok <- validate_package_surface(package_version, command.surface),
+         :ok <- authorize_package.(package_version),
          {:ok, code_type} <- resolve_package_code_type(package_version, command.code_type),
          {:ok, valid_from} <- resolve_command_datetime(command.valid_from),
          :ok <- validate_create_window(valid_from, command.expires_at),
@@ -177,19 +189,59 @@ defmodule BillingCommerce.RedeemCodes do
   end
 
   @spec apply_code(map() | Apply.t()) :: {:ok, map()} | {:error, term()}
-  def apply_code(%Apply{} = command) do
-    if BillingCore.TeamWorkspacePools.team_managed_account?(command.billing_account_id) do
-      {:error, :team_workspace_billing_forbidden}
-    else
-      do_apply_code(command)
-    end
-  end
+  def apply_code(%Apply{} = command), do: apply_code(command, nil)
 
   def apply_code(attrs) when is_map(attrs) do
     with {:ok, command} <- RedeemCodeCommands.legacy_apply(attrs) do
       apply_code(command)
     end
   end
+
+  @doc "Apply a code with a provider read available for an overdue Checkout reservation."
+  def apply_code(%Apply{} = command, retrieve_checkout) do
+    if BillingCore.TeamWorkspacePools.team_managed_account?(command.billing_account_id) do
+      {:error, :team_workspace_billing_forbidden}
+    else
+      command
+      |> do_apply_code()
+      |> recover_expired_session(command, retrieve_checkout)
+    end
+  end
+
+  defp recover_expired_session(
+         {:error, {:checkout_expiry_unverified, key, id}},
+         command,
+         retrieve
+       )
+       when is_function(retrieve, 1) do
+    # The first redemption transaction has released its locks. A late payment
+    # or a newer Checkout may appear before the next attempt takes them again.
+    case retrieve.(id) do
+      {:ok, %{"id" => ^id, "status" => "expired"}} ->
+        :ok =
+          SubscriptionCheckout.clear_expired_session(
+            repo(command),
+            sql(command),
+            command.billing_account_id,
+            key,
+            id
+          )
+
+        apply_code(command)
+
+      _ ->
+        {:error, :subscription_checkout_pending}
+    end
+  end
+
+  defp recover_expired_session(
+         {:error, {:checkout_expiry_unverified, _, _}},
+         _command,
+         _retrieve
+       ),
+       do: {:error, :subscription_checkout_pending}
+
+  defp recover_expired_session(result, _command, _retrieve), do: result
 
   defp do_apply_code(%Apply{} = command) do
     repo = repo(command)
@@ -210,6 +262,7 @@ defmodule BillingCommerce.RedeemCodes do
                     sql
                   ),
                 :ok <- ensure_account(repo, sql, command),
+                :ok <- check_subscription_redemption(repo, sql, command.billing_account_id, code),
                 {:inserted, redemption} <-
                   insert_redemption(repo, sql, code, command, idempotency_key) do
              apply_redemption(repo, sql, code, redemption, at)
@@ -229,6 +282,16 @@ defmodule BillingCommerce.RedeemCodes do
         {:error, reason}
     end
   end
+
+  defp check_subscription_redemption(repo, sql, account, %{
+         surface: "comma",
+         code_type: "internal_subscription",
+         package_code: package
+       }) do
+    SubscriptionCheckout.check_redeem_subscription(repo, sql, account, package)
+  end
+
+  defp check_subscription_redemption(_repo, _sql, _account, _code), do: :ok
 
   # A redeemed subscription's credits for the current period are issued before the redeem answers, so the
   # balance read right after it shows them. Later periods, and a failed issue here, are left to the scheduler.

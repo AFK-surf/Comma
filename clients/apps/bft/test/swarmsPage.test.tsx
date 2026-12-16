@@ -1,11 +1,10 @@
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createBftApi, settingsGeneralSchema, type BftOrgRole } from "../src/api";
 import { messages } from "../src/messages";
 import { ApiContext } from "../src/resource";
 import { SettingsGeneralPage } from "../src/SettingsGeneralPage";
-import { navigate } from "../src/router";
 import { SwarmsPage } from "../src/SwarmsPage";
 
 afterEach(cleanup);
@@ -524,126 +523,5 @@ describe("the strict governance switch", () => {
     expect(toggle).toBeChecked();
     expect(toggle).toBeDisabled();
     expect(screen.getByText(g.governanceOwnerOnly)).toBeInTheDocument();
-  });
-});
-
-const hireLink = (value: unknown) =>
-  `/orgs/acme/projects#hire=${Buffer.from(JSON.stringify(value)).toString("base64url")}`;
-
-// A link to the same page changes only the fragment.
-const follow = (href: string) =>
-  act(() => {
-    window.history.pushState(null, "", href);
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
-  });
-
-describe("an agent's drafted hire (#hire= link)", () => {
-  const o = messages.operators;
-  const hireOptions = {
-    can_create: true,
-    can_assign_department: false,
-    members: [lin, ada],
-    members_complete: true,
-    departments: [],
-    plugins: [{ plugin_id: "plg1_1", name: "Linear", description: null }],
-    plugins_status: "ok",
-    recommended_plugins: {},
-    handover_sources: [],
-    defaults: { timezone: "UTC", work_beat_cron: "0 9 * * 1-5" },
-  };
-  const drafted = {
-    v: 1,
-    role_template: "customer_support",
-    name: "售后客服同事",
-    charter: "在售后群答疑。\n红线：不承诺退款。",
-  };
-
-  afterEach(() => window.history.replaceState(null, "", "/"));
-
-  const owner: BftOrgRole = "owner";
-
-  function renderLinked(href: string) {
-    window.history.replaceState(null, "", href);
-    const server = serve({
-      "GET /projects": () => ok(page({ can_create: true })),
-      "GET /operators/hire-options": () => ok(hireOptions),
-    });
-    render(
-      <ApiContext value={server.api}>
-        <SwarmsPage org="acme" orgName="Acme Labs" role={owner} viewerId={ada.id} />
-      </ApiContext>
-    );
-    return server;
-  }
-
-  it("opens the hire with the draft once, leads it by the viewer and sends nothing on cancel", async () => {
-    const user = userEvent.setup();
-    const server = renderLinked(hireLink(drafted));
-
-    // The dialog shows the form once the hire options are read.
-    expect(await screen.findByDisplayValue(drafted.name)).toBeInTheDocument();
-    const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByText(o.draftNotice)).toBeInTheDocument();
-    expect(within(dialog).getByText("Ada Park · ada@example.com")).toBeInTheDocument();
-    expect(window.location.hash).toBe("");
-    expect(window.location.pathname).toBe("/orgs/acme/projects");
-
-    await user.click(
-      within(dialog).getByRole("button", { name: messages.common.cancel })
-    );
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(server.keys().filter((key) => !key.startsWith("GET "))).toEqual([]);
-
-    // The usual hire is not an agent's draft.
-    await user.click(screen.getByRole("button", { name: o.hire }));
-    expect(
-      await screen.findByDisplayValue(o.templates.customer_support.name)
-    ).toBeInTheDocument();
-    expect(screen.queryByText(o.draftNotice)).toBeNull();
-  });
-
-  it("opens each new link while the page is open, never over a hire being edited", async () => {
-    const user = userEvent.setup();
-    renderLinked(hireLink(drafted));
-    const other = { ...drafted, name: "夜班客服同事" };
-    const cancel = async () => {
-      await user.click(screen.getByRole("button", { name: messages.common.cancel }));
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    };
-    expect(await screen.findByDisplayValue(drafted.name)).toBeInTheDocument();
-    // A new link while this hire is open: its form stays as it is.
-    await user.type(screen.getByDisplayValue(drafted.name), "二号");
-    follow(hireLink(other));
-    expect(window.location.hash).toBe("");
-    expect(screen.getByDisplayValue(`${drafted.name}二号`)).toBeInTheDocument();
-    expect(screen.queryByDisplayValue(other.name)).toBeNull();
-    await cancel();
-
-    follow(hireLink(other));
-    expect(await screen.findByDisplayValue(other.name)).toBeInTheDocument();
-    expect(window.location.hash).toBe("");
-    await cancel();
-
-    // The same link again, then one followed inside the dashboard.
-    follow(hireLink(other));
-    expect(await screen.findByDisplayValue(other.name)).toBeInTheDocument();
-    await cancel();
-    act(() => navigate(hireLink(drafted)));
-    expect(await screen.findByDisplayValue(drafted.name)).toBeInTheDocument();
-    expect(window.location.hash).toBe("");
-    await cancel();
-
-    // A link that is not usable leaves the address and opens nothing.
-    follow(hireLink({ ...drafted, plugin_ids: ["plg1_1"] }));
-    expect(window.location.hash).toBe("");
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("opens nothing for a draft that sets anything else, and still clears the address", async () => {
-    renderLinked(hireLink({ ...drafted, lead_user_id: lin.id }));
-
-    await screen.findByText("Ops desk");
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(window.location.hash).toBe("");
   });
 });

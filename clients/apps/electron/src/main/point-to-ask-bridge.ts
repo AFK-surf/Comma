@@ -226,6 +226,7 @@ export class PointToAskBridge {
   #server: Server | undefined;
   #token = "";
   #sockets = new Set<Socket>();
+  #readTimers = new Set<() => void>();
   #pendingAborts = new Set<AbortController>();
   #desiredEnabled = false;
   #disposed = false;
@@ -329,9 +330,15 @@ export class PointToAskBridge {
       server.listen(this.#socketPath);
     });
 
-    await chmod(this.#socketPath, 0o600);
+    // Track server immediately after listen succeeds so chmod/pairing failures always close it.
     this.#server = server;
     this.#token = token;
+    try {
+      await chmod(this.#socketPath, 0o600);
+    } catch (error) {
+      await this.#stop();
+      throw error;
+    }
 
     if (this.#disposed || !this.#desiredEnabled) {
       await this.#stop();
@@ -366,6 +373,10 @@ export class PointToAskBridge {
     const server = this.#server;
     this.#server = undefined;
     this.#token = "";
+    for (const cancelRead of this.#readTimers) {
+      cancelRead();
+    }
+    this.#readTimers.clear();
     for (const abort of this.#pendingAborts) {
       abort.abort();
     }
@@ -393,8 +404,17 @@ export class PointToAskBridge {
     let responded = false;
     const requestAbort = new AbortController();
     this.#pendingAborts.add(requestAbort);
+    let cancelReadTimer: (() => void) | undefined;
+    const clearReadTimer = () => {
+      if (!cancelReadTimer) return;
+      const cancel = cancelReadTimer;
+      cancelReadTimer = undefined;
+      this.#readTimers.delete(cancel);
+      cancel();
+    };
 
     const respond = (payload: Record<string, unknown>) => {
+      clearReadTimer();
       responded = true;
       this.#pendingAborts.delete(requestAbort);
       if (socket.destroyed) return;
@@ -405,9 +425,27 @@ export class PointToAskBridge {
       }
     };
 
+    const readTimer = this.#clock.setTimer(this.#requestTimeoutMs, () => {
+      cancelReadTimer = undefined;
+      this.#readTimers.delete(readTimer);
+      if (handled) return;
+      handled = true;
+      requestAbort.abort();
+      this.#pendingAborts.delete(requestAbort);
+      respond({
+        ok: false,
+        error: "timeout",
+        message: "Point to Ask bridge request timed out while reading.",
+      });
+      socket.destroy();
+    });
+    cancelReadTimer = readTimer;
+    this.#readTimers.add(readTimer);
+
     const processLine = (line: string) => {
       if (handled) return;
       handled = true;
+      clearReadTimer();
       let parsed: unknown;
       try {
         parsed = JSON.parse(line);
@@ -461,6 +499,7 @@ export class PointToAskBridge {
           buffer.length + newlineInChunk > POINT_TO_ASK_BRIDGE_MAX_LINE_BYTES
         ) {
           handled = true;
+          clearReadTimer();
           requestAbort.abort();
           this.#pendingAborts.delete(requestAbort);
           socket.destroy();
@@ -476,6 +515,7 @@ export class PointToAskBridge {
     });
 
     socket.on("end", () => {
+      clearReadTimer();
       if (!handled && buffer.length > 0) {
         const line = buffer.toString("utf8").trim();
         if (line) processLine(line);
@@ -483,12 +523,14 @@ export class PointToAskBridge {
     });
 
     socket.on("error", () => {
+      clearReadTimer();
       if (!responded) requestAbort.abort();
       this.#pendingAborts.delete(requestAbort);
       socket.destroy();
     });
 
     socket.on("close", () => {
+      clearReadTimer();
       if (!responded) requestAbort.abort();
       this.#pendingAborts.delete(requestAbort);
       this.#sockets.delete(socket);

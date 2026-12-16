@@ -81,8 +81,8 @@ pub struct CodingChanges {
 ///|
 /// A sandbox Task's place (`commaTaskRunSchema` `place {kind: sandbox}` with the run's `facts`): its repository (""
 /// none: a plain sandbox), the branch it starts from and its own ("" not said), where the sandbox stands and why, who
-/// may see its screen ("" none), and what the server kept of its changes (files, lines added and removed) and of its
-/// pull request: None not said, `Some(None)` it has none.
+/// may see its screen ("" none), and what the server kept of its changes (files, lines added and removed), of its
+/// pull request (None not said, `Some(None)` it has none) and of its token use.
 #derive(Eq)
 pub struct SandboxInfo {
   pub owner : String
@@ -94,6 +94,7 @@ pub struct SandboxInfo {
   pub screen_owner : String
   pub changes : Option[(Int, Int, Int)]
   pub pull : Option[CodingPull]
+  pub usage : Option[CodingUsage]
 }
 
 fn sandbox_text(v : json::Json, key : String) -> String {
@@ -140,6 +141,7 @@ pub fn read_sandbox(run : json::Json) -> Option[SandboxInfo] {
     screen_owner: sandbox_text(place, "screen_owner"),
     changes,
     pull,
+    usage: match decode_coding_usage(facts, "usage", "facts") { Ok(u) => u; Err(_) => None },
   })
 }
 

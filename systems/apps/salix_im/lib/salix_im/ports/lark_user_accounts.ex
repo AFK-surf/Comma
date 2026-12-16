@@ -30,8 +30,9 @@ defmodule SalixIM.Ports.LarkUserAccounts do
   @callback access_token(agent_id :: String.t(), alias :: String.t(), acting()) ::
               {:ok, String.t()} | {:error, term()}
   @callback member_connect?(group_id :: String.t()) :: boolean()
+  @callback member_connect_status(group_id :: String.t()) :: {:ok, boolean()} | {:error, term()}
 
-  @optional_callbacks member_connect?: 1
+  @optional_callbacks member_connect?: 1, member_connect_status: 1
 
   @spec list(String.t(), acting()) :: {:ok, [account()]} | {:error, term()}
   def list(group_id, acting \\ %{}), do: impl().list(group_id, acting)
@@ -50,6 +51,23 @@ defmodule SalixIM.Ports.LarkUserAccounts do
   end
 
   def member_connect?(_group_id), do: false
+
+  @doc "Honest status variant of `member_connect?/1` that surfaces read errors."
+  @spec member_connect_status(String.t()) :: {:ok, boolean()} | {:error, term()}
+  def member_connect_status(group_id) when is_binary(group_id) do
+    mod = impl()
+
+    cond do
+      SystemsRuntime.Proc.ensure_loaded?(mod) and
+          function_exported?(mod, :member_connect_status, 1) ->
+        mod.member_connect_status(group_id)
+
+      true ->
+        {:ok, member_connect?(group_id)}
+    end
+  end
+
+  def member_connect_status(_group_id), do: {:ok, false}
 
   defp impl,
     do: SystemsRuntime.get_env(:salix_im, :lark_user_accounts_mod, __MODULE__.Unconfigured)

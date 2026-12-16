@@ -506,3 +506,87 @@ test("Computer Use Code-Act help names only what the platform's Computer Use can
   assert.equal(outcome.ok, true);
   assert.equal(outcome.result, false);
 });
+
+test("browser Code-Act defaults actions to observe: false, supports ergonomic APIs, @ref/loc targets, and returns open tab summary", async () => {
+  const seen: Array<{ api: string; input: Record<string, unknown> }> = [];
+  let urlCheckCount = 0;
+  let fnCheckCount = 0;
+  const outcome = await runBrowserCodeAct({
+    code: `
+      const tab = await browser.open("https://app.test/start");
+      await tab.goto("https://app.test/form");
+      await tab.fill("@3", "Ada");
+      await tab.selectOption("loc=css:#plan", "pro");
+      await tab.click("loc=role:button:Submit", { observe: true });
+      await tab.waitForSelector(".done", { timeout: 2500 });
+      const urlRes = await tab.waitForURL(/\\/done$/, { timeout: 2500 });
+      const fnRes = await tab.waitForFunction(() => window.__ready, { timeout: 2500 });
+      const evalRes = await tab.evaluate((x) => x * 2, 21);
+      const fetched = await tab.fetch("/api/me");
+      return { urlRes, fnRes, evalRes, fetched };
+    `,
+    invoke: async (_mod, api, input) => {
+      seen.push({ api, input });
+      if (api === "open-tab") {
+        return { target: { tabId: "t-fast", url: input.url, title: "Start" } };
+      }
+      if (api === "navigate") {
+        return { tabId: "t-fast", url: input.url, title: "Form" };
+      }
+      if (api === "send-cdp-command") {
+        const expr = String((input.params as Record<string, unknown>)?.expression ?? "");
+        if (expr === "location.href") {
+          urlCheckCount++;
+          return {
+            result: {
+              result: { value: urlCheckCount >= 2 ? "https://app.test/done" : "https://app.test/form" },
+            },
+          };
+        }
+        if (expr.includes("__ready")) {
+          // Verify options object was NOT serialized as arg into the function call.
+          assert.equal(expr.includes("timeout"), false);
+          fnCheckCount++;
+          return { result: { result: { value: fnCheckCount >= 2 } } };
+        }
+        if (expr.includes("x * 2")) {
+          return { result: { result: { value: 42 } } };
+        }
+        if (expr.includes("window.fetch")) {
+          assert.equal(expr.includes("1048576"), true);
+          return {
+            result: {
+              result: { value: { ok: true, status: 200, url: "https://app.test/api/me", body: '{"ok":true}' } },
+            },
+          };
+        }
+      }
+      return { tabId: "t-fast", url: "https://app.test/done", title: "Done" };
+    },
+  });
+
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(outcome.result, {
+    urlRes: { tabId: "t-fast", url: "https://app.test/done", title: "Done" },
+    fnRes: true,
+    evalRes: 42,
+    fetched: { ok: true, status: 200, url: "https://app.test/api/me", body: '{"ok":true}' },
+  });
+  assert.deepEqual(outcome.tabs, [{ tabId: "t-fast", url: "https://app.test/done", title: "Done" }]);
+
+  const navCall = seen.find((c) => c.api === "navigate");
+  assert.equal(navCall?.input.observe, false);
+  const fillCall = seen.find((c) => c.api === "fill");
+  assert.equal(fillCall?.input.ref, "e3");
+  assert.equal(fillCall?.input.observe, false);
+  const selectCall = seen.find((c) => c.api === "select");
+  assert.equal(selectCall?.input.target, "loc=css:#plan");
+  assert.equal(selectCall?.input.observe, false);
+  const clickCall = seen.find((c) => c.api === "click");
+  assert.equal(clickCall?.input.target, "loc=role:button:Submit");
+  assert.equal(clickCall?.input.observe, true);
+  const waitCall = seen.find((c) => c.api === "wait");
+  assert.equal(waitCall?.input.selector, ".done");
+  assert.equal(waitCall?.input.timeoutMs, 2500);
+  assert.equal(waitCall?.input.observe, false);
+});

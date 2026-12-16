@@ -88,6 +88,23 @@ defmodule CommaWeb.OauthIdpClientAdminTest do
     refute list.resp_body =~ client["client_secret"]
   end
 
+  test "create registers a first-party client and the list shows it" do
+    client = create_client!(%{"name" => "Monoid", "first_party" => true})
+    assert client["first_party"] == true
+
+    [listed] = json!(ops_get("/v1/comma/admin/oauth-clients"))["data"]
+    assert listed["first_party"] == true
+
+    rejected =
+      ops_post("/v1/comma/admin/oauth-clients", %{
+        "name" => "Monoid",
+        "redirect_uris" => [@redirect_uri],
+        "first_party" => "true"
+      })
+
+    assert rejected.status == 400
+  end
+
   defp get_resp_header_value(conn, name) do
     case get_resp_header(conn, name) do
       [value | _rest] -> value

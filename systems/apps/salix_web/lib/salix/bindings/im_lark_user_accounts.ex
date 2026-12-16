@@ -20,4 +20,8 @@ defmodule Salix.Bindings.IMLarkUserAccounts do
 
   @impl true
   def member_connect?(group_id), do: IMUserAccounts.member_connect?("lark", group_id)
+
+  @impl true
+  def member_connect_status(group_id),
+    do: IMUserAccounts.member_connect_status("lark", group_id)
 end

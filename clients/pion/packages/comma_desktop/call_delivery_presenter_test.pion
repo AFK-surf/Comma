@@ -370,3 +370,18 @@ test "call_delivery: poll lock+late-deviceId never backfills local call.file, an
   debug_assert(cd.pending_worker == 0 && presenter.active_card_id() == Some("call:m_mix"), "mixed LocalReady+Downloaded settles pending_worker=0 and presents cards")
   cd.dispose()
 }
+
+test "B8 account switch rejects late deliveries before idle and accepts the next call" {
+  let starts : Array[String] = []
+  let cd = CallDeliveryPresenter::new(FileCardPresenter::new(None, supported=true, sans_io=true), "/tmp/cd-test",
+    on_start_download=Some(fn(_, d, _, _, _) { starts.push(d.voice_call_id) }))
+  cd.on_account_changed("one")
+  cd.on_voice_call(Some("old"))
+  cd.on_account_changed("two")
+  let old = comma_core::CallFileDelivery::{ group_id: "g", conversation_id: "c", message_id: "m", voice_call_id: "old", attachment_index: 0, file_name: "a.pdf", mime_type: "application/pdf", size_bytes: 2L }
+  cd.on_deliveries([old])
+  debug_assert(starts.length() == 0, "old call still downloaded")
+  cd.on_voice_call(Some("new"))
+  cd.on_deliveries([comma_core::CallFileDelivery::{ ..old, voice_call_id: "new" }])
+  debug_assert(starts == ["new"], "new call takes deliveries")
+}

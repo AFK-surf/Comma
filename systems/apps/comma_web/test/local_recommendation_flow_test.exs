@@ -984,6 +984,25 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
       do: {:error, {:billing_unavailable, %{reason: "fee_control_error"}}}
   end
 
+  defmodule AllowedCredits do
+    def before_llm_call(_fact), do: {:ok, %{allowed?: true}}
+  end
+
+  defmodule BumpAttemptAndDeny do
+    import Ecto.Query, only: [from: 2]
+
+    def before_llm_call(_fact) do
+      if job_id = SystemsRuntime.get_env(:comma_web, :bump_attempt_job_id) do
+        Comma.Repo.update_all(
+          from(j in Oban.Job, where: j.id == ^job_id),
+          inc: [attempt: 1]
+        )
+      end
+
+      {:error, {:billing_unavailable, %{reason: "insufficient_credits"}}}
+    end
+  end
+
   setup do
     previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
     SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, RouterDelivery)
@@ -9954,6 +9973,476 @@ defmodule CommaWeb.LocalRecommendationFlowTest do
 
     assert hm_threads["ca-out-pool"] == "resolved"
     assert hm_threads["ca-out-pool-2"] == "open"
+  end
+
+  test "ProactiveCheck stepped billing cooldown backs off 2h/6h/20h, blocks downstream enqueues and ingest, and resumes on verified credit recovery" do
+    f = withdrawal_fixture!()
+    {:ok, profile} = Recommendations.get_runtime_profile(f.workspace["id"], f.user["id"])
+    group = f.workspace["default_group_id"]
+    now = SystemsClock.utc_now()
+
+    baseline_scheduled =
+      Comma.Repo.one!(
+        from(j in Oban.Job,
+          where:
+            j.worker == "CommaWeb.MemberSourceIngest" and j.state == "scheduled" and
+              fragment("?->>'group_id' = ?", j.args, ^group)
+        )
+      )
+
+    previous_meter = SystemsRuntime.get_env(:salix_agent, :llm_metering_mod)
+    on_exit(fn -> restore_env(:salix_agent, :llm_metering_mod, previous_meter) end)
+
+    billing_err = [
+      %{
+        "attempt" => 1,
+        "error" =>
+          "** (Oban.PerformError) CommaWeb.ProactiveCheck failed with {:cancel, :insufficient_credits}"
+      }
+    ]
+
+    # 1) Stepped 2h -> 6h -> 20h cooldown (and meta["billing_streak"] survives earlier job pruning).
+    insert_cancel = fn offset_s, meta ->
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id},
+        state: "cancelled",
+        cancelled_at: DateTime.add(now, offset_s, :second),
+        errors: billing_err,
+        meta: meta
+      }
+      |> Comma.Repo.insert!()
+    end
+
+    # Streak 1 (30m ago): active for 1h30m more, expired at +2h.
+    insert_cancel.(-30 * 60, %{})
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, now) == 90 * 60
+
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(
+             profile.id,
+             DateTime.add(now, 90 * 60, :second)
+           )
+
+    # Streak 2 (two consecutive billing cancels): 6h from latest cancel.
+    insert_cancel.(-10 * 60, %{})
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, now) ==
+             6 * 3_600 - 10 * 60
+
+    # Skipped completed job (pre-scheduled wakeup during cooldown) must NOT reset streak.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile.id, "wakeup" => true},
+      state: "completed",
+      completed_at: DateTime.add(now, -5 * 60, :second),
+      meta: %{"billing_cooldown_skipped" => true}
+    }
+    |> Comma.Repo.insert!()
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, now) ==
+             6 * 3_600 - 10 * 60
+
+    # Streak >= 3 via meta["billing_streak"] alone (simulating pruned older jobs): 20h (< 24h pruner).
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveCheck"))
+
+    insert_cancel.(-3_600, %{"billing_streak" => 3})
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, now) == 19 * 3_600
+
+    # 2) Portrait, glossary, open threads, and schedule_wakeup are suppressed during cooldown
+    #    (unless bypass_billing_cooldown: true).
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker != "CommaWeb.ProactiveCheck"))
+
+    assert {:ok, :billing_cooldown} = CommaWeb.MemberPortrait.enqueue(profile)
+    assert {:ok, :billing_cooldown} = CommaWeb.MemberGlossary.enqueue(f.workspace["id"])
+    assert {:ok, :cooldown} = CommaWeb.OpenThreads.enqueue(profile)
+    assert {:ok, :billing_cooldown} = CommaWeb.ProactiveCheck.enqueue(profile.id)
+
+    due_soon = DateTime.to_unix(DateTime.add(now, 60, :second), :millisecond)
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceItem{
+      id: SystemsRuntime.Proc.uuid(),
+      profile_id: profile.id,
+      source_id: f.account,
+      item_key: "bc-wake-1",
+      toolkit: "slack",
+      url: "https://team.slack.com/archives/D1/p1",
+      app: "Slack",
+      title: "wake",
+      excerpt: "wake",
+      prompt_context: "",
+      relationship: "awaiting_your_reply",
+      facts: %{},
+      provider_ids: %{},
+      fingerprint: "fp-bc-wake",
+      baseline: false,
+      attention: %{"outcome" => "deferred", "due_at" => due_soon},
+      first_seen_at: now,
+      last_seen_at: now,
+      changed_at: now
+    })
+
+    assert :ok =
+             CommaWeb.ProactiveCheck.schedule_wakeup(
+               profile.id,
+               DateTime.to_unix(now, :millisecond)
+             )
+
+    refute Comma.Repo.exists?(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "CommaWeb.ProactiveCheck" and j.state in ["available", "scheduled"]
+             )
+           )
+
+    # 3) Pre-scheduled executing ProactiveCheck skips LLM calls, stamps billing_cooldown_skipped,
+    #    and preserves the cooldown streak (default Noop metering returns :ok, NOT verified recovery).
+    exec_job =
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id, "wakeup" => true},
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+
+    assert :ok = CommaWeb.ProactiveCheck.perform(exec_job)
+    assert Comma.Repo.get!(Oban.Job, exec_job.id).meta["billing_cooldown_skipped"] == true
+    assert DraftLLM.requests() == []
+
+    # 4) Periodic and webhook MemberSourceIngest skip external reads during cooldown and reschedule
+    #    for at least the remaining cooldown.
+    slack = SystemsRuntime.get_env(:comma_web, :member_slack_test)
+
+    SystemsRuntime.put_env(
+      :comma_web,
+      :member_slack_test,
+      Map.put(slack, :direct, [f.approval.("991")])
+    )
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: %{"profile_id" => profile.id, "source_id" => f.account}
+             })
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: %{"group_id" => group, "user_id" => f.user["id"]}
+             })
+
+    assert f.pending.() == []
+
+    scheduled_ingest =
+      Comma.Repo.one!(
+        from(j in Oban.Job,
+          where:
+            j.worker == "CommaWeb.MemberSourceIngest" and j.state == "scheduled" and
+              fragment("?->>'group_id' = ?", j.args, ^group)
+        )
+      )
+
+    # Both `schedule_in` timestamps come from Oban's wall clock (baseline was +15m, skipped is +19h).
+    assert DateTime.diff(scheduled_ingest.scheduled_at, baseline_scheduled.scheduled_at, :second) >=
+             18 * 3_600
+
+    assert scheduled_ingest.meta["billing_cooldown_scheduled"] == true
+
+    # 5) Verified credit recovery ({:ok, %{allowed?: true}}) wakes the far-out ingest job on Home
+    #    entry and resumes ingest + bypasses stale cooldown for downstream ProactiveCheck.
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, AllowedCredits)
+    assert CommaWeb.ProactiveCheck.billing_recovered?(f.workspace)
+    assert :ok = CommaWeb.MemberSourceIngest.enqueue(f.user, %{}, group)
+    woken = Comma.Repo.get!(Oban.Job, scheduled_ingest.id)
+    assert woken.state == "available"
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: %{"group_id" => group, "user_id" => f.user["id"]}
+             })
+
+    assert length(f.pending.()) == 1
+
+    assert Comma.Repo.exists?(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "CommaWeb.ProactiveCheck" and j.state == "available" and
+                   fragment("?->>'profile_id' = ?", j.args, ^profile.id)
+             )
+           )
+
+    # 6) A newer non-skipped completed check resets cooldown to zero.
+    %Oban.Job{
+      queue: "comma_external",
+      worker: "CommaWeb.ProactiveCheck",
+      args: %{"profile_id" => profile.id},
+      state: "completed",
+      completed_at: DateTime.add(now, 10, :second),
+      meta: %{}
+    }
+    |> Comma.Repo.insert!()
+
+    refute CommaWeb.ProactiveCheck.billing_cooldown_active?(
+             profile.id,
+             DateTime.add(now, 20, :second)
+           )
+
+    # 7) After cooldown expires (2h05m after streak 1), a new billing cancel stamps billing_streak = 2.
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveCheck"))
+    insert_cancel.(-(2 * 3_600 + 300), %{"billing_streak" => 1})
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, NoCredits)
+
+    probe_job =
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id},
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+
+    assert {:cancel, :insufficient_credits} = CommaWeb.ProactiveCheck.perform(probe_job)
+    probe_meta = Comma.Repo.get!(Oban.Job, probe_job.id).meta
+    assert probe_meta["billing_streak"] == 2
+    assert is_integer(probe_meta["billing_denied_at_ms"])
+
+    # In the gap between lock release and Oban persisting `cancelled`, peers still see the 6h cooldown.
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(profile.id, now) >= 6 * 3_600 - 5
+
+    # 8) If persisting `billing_cooldown_skipped` updates 0 rows, perform returns an error instead
+    #    of `:ok` so an unmarked `completed` row cannot reset the billing streak.
+    fail_skip_job =
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id, "wakeup" => true},
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+
+    SystemsRuntime.put_env(:comma_web, :bump_attempt_job_id, fail_skip_job.id)
+    on_exit(fn -> SystemsRuntime.delete_env(:comma_web, :bump_attempt_job_id) end)
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, BumpAttemptAndDeny)
+    assert {:error, :meta_update_failed} = CommaWeb.ProactiveCheck.perform(fail_skip_job)
+    SystemsRuntime.delete_env(:comma_web, :bump_attempt_job_id)
+
+    # 9) Empty-error manual cancels strictly newer than the single billing cancel (55 > scan limit
+    #    50) do not evict it from cooldown detection.
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveCheck"))
+    insert_cancel.(-60, %{})
+
+    for idx <- 1..55 do
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id},
+        state: "cancelled",
+        cancelled_at: DateTime.add(now, -idx, :second),
+        errors: [],
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+    end
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_active?(profile.id, now)
+
+    # 10) Unmarked scheduled ingest job (e.g. 60m webhook follower queued before async billing cancel)
+    #     still wakes on Home entry after verified credit recovery.
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.MemberSourceIngest"))
+
+    {:ok, unmarked_ingest} =
+      %{"group_id" => group, "user_id" => f.user["id"]}
+      |> CommaWeb.MemberSourceIngest.new(schedule_in: 3_600, meta: %{})
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    assert unmarked_ingest.state == "scheduled"
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, AllowedCredits)
+    assert :ok = CommaWeb.MemberSourceIngest.enqueue(f.user, %{}, group)
+    assert Comma.Repo.get!(Oban.Job, unmarked_ingest.id).state == "available"
+
+    # 11) When permanent reconnect backoff (24h) exceeds billing cooldown (2h), successor is NOT marked
+    #     billing_cooldown_scheduled and Home entry does not shorten reconnect backoff on recovery.
+    Comma.Repo.delete_all(
+      from(j in Oban.Job,
+        where: j.worker in ["CommaWeb.MemberSourceIngest", "CommaWeb.ProactiveCheck"]
+      )
+    )
+
+    insert_cancel.(-60, %{})
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, NoCredits)
+
+    Comma.Repo.update_all(
+      from(s in Comma.Data.MemberSourceState,
+        where: s.profile_id == ^profile.id and s.source_id == ^f.account
+      ),
+      set: [
+        failure: %{"class" => "reconnect", "message" => "401"},
+        collected_at: DateTime.add(now, -20 * 3_600, :second),
+        attempted_at: DateTime.add(now, -60, :second)
+      ]
+    )
+
+    assert :ok =
+             CommaWeb.MemberSourceIngest.perform(%Oban.Job{
+               args: %{"group_id" => group, "user_id" => f.user["id"]}
+             })
+
+    reconnect_ingest =
+      Comma.Repo.one!(
+        from(j in Oban.Job,
+          where:
+            j.worker == "CommaWeb.MemberSourceIngest" and j.state == "scheduled" and
+              fragment("?->>'group_id' = ?", j.args, ^group)
+        )
+      )
+
+    refute reconnect_ingest.meta["billing_cooldown_scheduled"] == true
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, AllowedCredits)
+    assert :ok = CommaWeb.MemberSourceIngest.enqueue(f.user, %{}, group)
+    assert Comma.Repo.get!(Oban.Job, reconnect_ingest.id).state == "scheduled"
+
+    # 12) A single billing denial triggers at most one early Home-entry wake even when the
+    #     recovered collection finds nothing pending (so no completed ProactiveCheck clears the
+    #     old denial); only a newer denial (or a subsequent skipped cooldown successor) wakes again.
+    Comma.Repo.delete_all(
+      from(j in Oban.Job,
+        where: j.worker in ["CommaWeb.MemberSourceIngest", "CommaWeb.ProactiveCheck"]
+      )
+    )
+
+    Comma.Repo.delete_all(
+      from(i in Comma.Data.MemberSourceItem,
+        where: i.profile_id == ^profile.id and i.item_key == "bc-wake-1"
+      )
+    )
+
+    Comma.Repo.update_all(
+      from(s in Comma.Data.MemberSourceState,
+        where: s.profile_id == ^profile.id and s.source_id == ^f.account
+      ),
+      set: [failure: nil]
+    )
+
+    SystemsRuntime.put_env(:comma_web, :member_slack_test, Map.put(slack, :direct, []))
+    denial_1 = insert_cancel.(-60, %{})
+    denial_1_key = "#{denial_1.id}:#{denial_1.attempt}"
+    SystemsRuntime.put_env(:salix_agent, :llm_metering_mod, AllowedCredits)
+
+    {:ok, deferred_ingest} =
+      %{"group_id" => group, "user_id" => f.user["id"]}
+      |> CommaWeb.MemberSourceIngest.new(
+        schedule_in: 3_600,
+        meta: %{"billing_cooldown_scheduled" => true}
+      )
+      |> then(&Oban.insert(Comma.Oban, &1))
+
+    assert :ok = CommaWeb.MemberSourceIngest.enqueue(f.user, %{}, group)
+    woken_1 = Comma.Repo.get!(Oban.Job, deferred_ingest.id)
+    assert woken_1.state == "available"
+    assert woken_1.meta["billing_recovered_denial_id"] == denial_1_key
+    assert woken_1.meta["billing_cooldown_scheduled"] == false
+
+    assert :ok = CommaWeb.MemberSourceIngest.perform(woken_1)
+
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^woken_1.id),
+      set: [state: "completed", completed_at: now]
+    )
+
+    assert f.pending.() == []
+
+    refute Comma.Repo.exists?(
+             from(j in Oban.Job,
+               where:
+                 j.worker == "CommaWeb.ProactiveCheck" and j.state in ["available", "scheduled"]
+             )
+           )
+
+    successor_1 =
+      Comma.Repo.one!(
+        from(j in Oban.Job,
+          where:
+            j.worker == "CommaWeb.MemberSourceIngest" and j.state == "scheduled" and
+              fragment("?->>'group_id' = ?", j.args, ^group)
+        )
+      )
+
+    assert successor_1.meta["billing_recovered_denial_id"] == denial_1_key
+
+    # Second Home entry for the same denial must NOT pull the scheduled successor forward.
+    assert :ok = CommaWeb.MemberSourceIngest.enqueue(f.user, %{}, group)
+    assert Comma.Repo.get!(Oban.Job, successor_1.id).state == "scheduled"
+
+    # A newer billing denial allows one early wake again.
+    denial_2 = insert_cancel.(-30, %{})
+    denial_2_key = "#{denial_2.id}:#{denial_2.attempt}"
+    assert :ok = CommaWeb.MemberSourceIngest.enqueue(f.user, %{}, group)
+    woken_2 = Comma.Repo.get!(Oban.Job, successor_1.id)
+    assert woken_2.state == "available"
+    assert woken_2.meta["billing_recovered_denial_id"] == denial_2_key
+
+    # 13) Pre-check failures in ProactiveCheck do not clear an active billing cooldown streak:
+    #     transient errors propagate for retry, and permanent ineligible exits confirm
+    #     `billing_cooldown_skipped: true` before returning `:ok`.
+    Comma.Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveCheck"))
+    insert_cancel.(-60, %{"billing_streak" => 2})
+
+    insert_exec = fn ->
+      %Oban.Job{
+        queue: "comma_external",
+        worker: "CommaWeb.ProactiveCheck",
+        args: %{"profile_id" => profile.id, "wakeup" => true},
+        state: "executing",
+        attempt: 1,
+        max_attempts: 3,
+        attempted_at: now,
+        meta: %{}
+      }
+      |> Comma.Repo.insert!()
+    end
+
+    Comma.Repo.update_all(
+      from(w in Comma.Data.Workspace, where: w.id == ^f.workspace["id"]),
+      set: [status: "provisioning"]
+    )
+
+    assert {:error, :workspace_provisioning} = CommaWeb.ProactiveCheck.perform(insert_exec.())
+
+    Comma.Repo.update_all(
+      from(w in Comma.Data.Workspace, where: w.id == ^f.workspace["id"]),
+      set: [status: "suspended"]
+    )
+
+    ineligible_job = insert_exec.()
+    assert :ok = CommaWeb.ProactiveCheck.perform(ineligible_job)
+    assert Comma.Repo.get!(Oban.Job, ineligible_job.id).meta["billing_cooldown_skipped"] == true
+
+    Comma.Repo.update_all(
+      from(j in Oban.Job, where: j.id == ^ineligible_job.id),
+      set: [state: "completed", completed_at: DateTime.add(now, 5, :second)]
+    )
+
+    assert CommaWeb.ProactiveCheck.billing_cooldown_remaining_s(
+             profile.id,
+             DateTime.add(now, 10, :second)
+           ) >= 6 * 3_600 - 120
+
+    Comma.Repo.update_all(
+      from(w in Comma.Data.Workspace, where: w.id == ^f.workspace["id"]),
+      set: [status: "active"]
+    )
   end
 
   defp authorized_preview(workspace, sources, href, source_id) do

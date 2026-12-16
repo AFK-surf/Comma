@@ -1161,9 +1161,9 @@ describe("ChatSidebar", () => {
       });
 
       const takeButton = await screen.findByRole("button", { name: "Take control" });
-      expect(
-        screen.getByRole("toolbar", { name: "Agent controlling" })
-      ).toBeInTheDocument();
+      const agentToolbar = screen.getByRole("toolbar", { name: "Agent controlling" });
+      expect(agentToolbar).toBeInTheDocument();
+      expect(agentToolbar).toHaveAttribute("data-variant", "floating");
       fireEvent.click(takeButton);
 
       await waitFor(() =>
@@ -1177,9 +1177,9 @@ describe("ChatSidebar", () => {
       const returnButton = await screen.findByRole("button", {
         name: "Return to agent",
       });
-      expect(
-        screen.getByRole("toolbar", { name: "You're in control" })
-      ).toBeInTheDocument();
+      const humanToolbar = screen.getByRole("toolbar", { name: "You're in control" });
+      expect(humanToolbar).toBeInTheDocument();
+      expect(humanToolbar).toHaveAttribute("data-variant", "floating");
       fireEvent.click(returnButton);
 
       await waitFor(() =>
@@ -1208,6 +1208,142 @@ describe("ChatSidebar", () => {
     } finally {
       bounds.mockRestore();
       nativeBridge.browserSidebar.setAgentControl.mockClear();
+      nativeBridge.platform = "web";
+    }
+  });
+
+  it("hides the DOM floating toolbar while the native overlay is active and deduplicates agentControlReturnRevision", async () => {
+    resetBrowserSidebarMocks();
+    sendMessage.mockClear();
+    nativeBridge.platform = "electron";
+    let onChanged: ((state: BrowserSidebarState) => void) | undefined;
+    nativeBridge.browserSidebar.onChanged.mockImplementation((listener) => {
+      onChanged = listener;
+      return () => undefined;
+    });
+    const bounds = mockBrowserSidebarBounds();
+
+    try {
+      renderSidebarRouter();
+      fireEvent.click(await screen.findByRole("button", { name: "Open browser" }));
+      await waitFor(() =>
+        expect(nativeBridge.browserSidebar.open).toHaveBeenCalledOnce()
+      );
+      const sessionId =
+        nativeBridge.browserSidebar.open.mock.calls[0]?.[0].sessionId ??
+        "missing-session";
+
+      // While Main's native floating overlay is active, DOM does not render a duplicate toolbar.
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControl: "agent",
+            agentControlOverlayActive: true,
+            url: "https://example.com/docs",
+          })
+        );
+      });
+      expect(
+        screen.queryByRole("toolbar", { name: "Agent controlling" })
+      ).not.toBeInTheDocument();
+
+      // When a full-window overlay suppresses the native surface, DOM floating pill mounts immediately
+      // even before Main confirms agentControlOverlayActive: false.
+      const suppressionClaim = "floating-control-suppression";
+      act(() => claimNativeSurfaceSuppression(suppressionClaim));
+      try {
+        const suppressedToolbar = await screen.findByRole("toolbar", {
+          name: "Agent controlling",
+        });
+        expect(suppressedToolbar).toHaveAttribute("data-variant", "floating");
+      } finally {
+        act(() => releaseNativeSurfaceSuppression(suppressionClaim));
+      }
+      expect(
+        screen.queryByRole("toolbar", { name: "Agent controlling" })
+      ).not.toBeInTheDocument();
+
+      // When native overlay hides (e.g., modal suppression), DOM floating pill takes over.
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControl: "human",
+            agentControlOverlayActive: false,
+            url: "https://example.com/docs",
+          })
+        );
+      });
+      const fallbackToolbar = await screen.findByRole("toolbar", {
+        name: "You're in control",
+      });
+      expect(fallbackToolbar).toHaveAttribute("data-variant", "floating");
+
+      // Native overlay returning control increments agentControlReturnRevision: wakes agent once.
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControlReturnRevision: 1,
+            url: "https://example.com/done?token=secret",
+          })
+        );
+      });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(sendMessage).toHaveBeenCalledWith(
+        expect.stringContaining("https://example.com/done"),
+        { consumeDraft: false }
+      );
+      expect(String(sendMessage.mock.calls[0]?.[0] ?? "")).not.toContain("secret");
+
+      // Replaying the same revision does not wake the agent a second time.
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControlReturnRevision: 1,
+            url: "https://example.com/done",
+          })
+        );
+      });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      // Next monotonic revision (e.g. after same-session reopen) wakes the agent again.
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControlReturnRevision: 2,
+            url: "https://example.com/reopened",
+          })
+        );
+      });
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+
+      // When native overlay is permanently unavailable, render an unobstructed inline toolbar
+      // outside the native viewport so the user can still click Return to agent.
+      nativeBridge.browserSidebar.setAgentControl.mockImplementationOnce(
+        async ({ sessionId: targetSessionId }) =>
+          browserSidebarState(targetSessionId, {
+            agentControlReturnRevision: 3,
+            url: "https://example.com/recovered",
+          })
+      );
+      act(() => {
+        onChanged?.(
+          browserSidebarState(sessionId, {
+            agentControl: "human",
+            agentControlOverlayUnavailable: true,
+            agentControlReturnRevision: 2,
+            url: "https://example.com/recovered",
+          })
+        );
+      });
+      const inlineToolbar = await screen.findByRole("toolbar", {
+        name: "You're in control",
+      });
+      expect(inlineToolbar).toHaveAttribute("data-variant", "inline");
+      expect(inlineToolbar.closest(".comma-chat-sidebar-browser-viewport")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Return to agent" }));
+      await waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(3));
+    } finally {
+      bounds.mockRestore();
       nativeBridge.platform = "web";
     }
   });

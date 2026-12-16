@@ -31,6 +31,23 @@ describe("Quick CUA's local way", () => {
     return { local, runs, dir: root };
   }
 
+  it("accepts one connector before a complete local command", async () => {
+    const { local } = await apps({ Applications: ["Slack.app", "WeChat.app"] });
+    expect(await local.match("然后打开 slack.")).toMatchObject({ name: "Slack" });
+    expect(await local.match("打开微信")).toMatchObject({ name: "WeChat" });
+    expect(await local.match("再帮我，静音")).toHaveProperty("volume");
+    expect(await local.match("And then, open example.org")).toHaveProperty("url");
+    for (const text of [
+      "然后打开 Slack 看消息",
+      "然后打开 Slack 看看 #watercooler",
+      "然后再打开 Slack",
+      "please then mute",
+      "nowmute",
+    ]) {
+      expect(await local.match(text)).toBeNull();
+    }
+  });
+
   it("takes only a request to open one app", () => {
     expect(askedApp("Open Safari")).toEqual(["safari"]);
     expect(askedApp(" switch to Activity Monitor! ")).toEqual([
@@ -170,5 +187,72 @@ describe("Quick CUA's local way", () => {
       },
     });
     expect(await local.match("open Same")).toBeNull();
+  });
+
+  it("supports back to / 切回 and never falls through to URL on ambiguous apps or folder read errors", async () => {
+    const { local, dir } = await apps({
+      A: ["linear.app", "foo.to.app", "Safari.app"],
+      B: ["linear.app", "foo.to.app"],
+      Locked: [],
+    });
+    expect(await local.match("back to Safari")).toMatchObject({ name: "Safari" });
+    expect(await local.match("切回 Safari")).toMatchObject({ name: "Safari" });
+    // Two linear.app or foo.to.app bundles: ambiguous, must return null instead of opening as URL.
+    expect(await local.match("open linear.app")).toBeNull();
+    expect(await local.match("open foo.to")).toBeNull();
+
+    // Unreadable folder (EACCES): must return null instead of opening https://github.com/ as a URL.
+    await chmod(join(dir, "Locked"), 0o000);
+    expect(await local.match("open github.com")).toBeNull();
+    await chmod(join(dir, "Locked"), 0o755);
+
+    // ENOTDIR on a configured dir path is a real read error, not an absent folder.
+    const notADir = join(dir, "not-a-dir");
+    await writeFile(notADir, "file");
+    const brokenDirLocal = localApps({
+      dirs: [notADir],
+      extra: [],
+      run: async () => undefined,
+    });
+    expect(await brokenDirLocal.match("open github.com")).toBeNull();
+  });
+
+  it("handles strict whole-sentence system volume/mute locally via StandardAdditions osascript and rejects app-scoped or compound requests", async () => {
+    const { local, runs } = await apps({ Applications: ["Spotify.app"] });
+
+    for (const [phrase, expectedFragment] of [
+      ["静音", "set volume with output muted"],
+      ["取消静音", "set volume without output muted"],
+      ["mute", "set volume with output muted"],
+      ["unmute", "set volume without output muted"],
+      ["音量调大", "output volume of (get volume settings)"],
+      ["volume down", "output volume of (get volume settings)"],
+      ["最大音量", "set volume output volume 100"],
+      ["最小音量", "set volume output volume 0"],
+      ["音量调到 35%", "set volume output volume 35"],
+      ["set volume to 60%", "set volume output volume 60"],
+    ] as const) {
+      const matched = await local.match(phrase);
+      expect(matched?.volume, phrase).toBeDefined();
+      runs.length = 0;
+      await local.open(matched!);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.[0]).toBe("/usr/bin/osascript");
+      expect(runs[0]?.[1]).toBe("-e");
+      expect(runs[0]?.[2]).toContain(expectedFragment);
+      expect(runs[0]?.[2]).not.toContain("System Events");
+    }
+
+    // App-scoped, out-of-range, question, or compound requests must go to Router.
+    for (const rejected of [
+      "把 Spotify 音量调小",
+      "turn Spotify volume down",
+      "静音然后打开微信",
+      "mute and open Safari",
+      "set volume to 150%",
+      "静音吗？",
+    ]) {
+      expect(await local.match(rejected), rejected).toBeNull();
+    }
   });
 });

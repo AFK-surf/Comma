@@ -33,6 +33,7 @@ import {
 } from "./adminUi";
 import { AuditLogPanel } from "./AuditLogView";
 import { OrganizationSandboxesSection } from "./OrganizationSandboxesSection";
+import { OrganizationHostedModelsSection } from "./HostedModelsView";
 import {
   blockedReasonLabel,
   formatCreditsUsd,
@@ -366,6 +367,7 @@ function OrganizationPage({ model }: { model: OrganizationDetailModel }) {
                   : undefined
               }
             />
+            <OrganizationHostedModelsSection model={model.hostedModels} />
             {activity ? (
               <AuditLogPanel
                 model={activity}

@@ -696,3 +696,20 @@ test "point_ask parity: V2 assistant bubble actions (replace/insert pill, filled
   debug_assert(t.query(view::Role::Button, label=msg("common_copy")).is_some(), "copy button always present on final reply")
   t.dispose()
 }
+
+test "B10 bridge panel rejects microphone even when the host allows it" {
+  let m = comma_app_state::AppModel::new(route=.Home, platform=.MacOS)
+  let state = signals::signal(PointAskUiState::{ ..point_ask_closed_ui, bridge_owned: true })
+  let t = ui::Tester::tree(fn(root) {
+    point_ask_panel_node(root, state, fn(_) { () }, fn() { () }, fn() { () }, model=Some(m))
+  }, w=548.0, h=580.0)
+  t.run_for(80.0)
+  for bridge in [true, false] {
+    state.set(PointAskUiState::{ ..state.untracked(), bridge_owned: bridge })
+    t.run_for(48.0)
+    t.click(view::Role::Button, label=msg("ui_ai_voice_input"))
+    t.run_for(48.0)
+    debug_assert((signals::untracked(fn() { dictation_face(m) }) == 0) == bridge, "only user starts dictation")
+  }
+  t.dispose()
+}

@@ -435,6 +435,43 @@ describe("client CI CLI", () => {
     });
   });
 
+  it("selects Electron checks and Workflow Checks for the native snapshot key", () => {
+    const files = [".github/scripts/e2e-native-key.sh"];
+    for (const pullRequest of [true, false]) {
+      expect(clientCiOutputs(files, { pullRequest })).toEqual({
+        client: false,
+        website: false,
+        workflows: true,
+        computer_use: false,
+        electron: true,
+        synch: false,
+        apple: false,
+        android: false,
+      });
+    }
+    expect(electronBuildChanged(files)).toBe(false);
+  });
+
+  it("runs only Workflow Checks for the Actions cache cleanup", () => {
+    const files = [
+      ".github/workflows/comma-pion-pr-cache-cleanup.yml",
+      ".github/scripts/prune_actions_caches.py",
+      ".github/scripts/test_prune_actions_caches.py",
+    ];
+    for (const pullRequest of [true, false]) {
+      expect(clientCiOutputs(files, { pullRequest })).toEqual({
+        client: false,
+        apple: false,
+        android: false,
+        computer_use: false,
+        electron: false,
+        synch: false,
+        workflows: true,
+        website: false,
+      });
+    }
+  });
+
   it("routes website edits separately from client E2E and builds", () => {
     const files = ["website/src/copy/zh-CN.json"];
     expect(clientCiChanged(files)).toBe(false);

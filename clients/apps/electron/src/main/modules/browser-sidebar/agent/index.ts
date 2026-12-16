@@ -21,6 +21,10 @@ const MAX_SNAPSHOT_CHARS = 40_000;
 const SETTLE_MS = 5_000;
 const NAVIGATE_MS = 15_000;
 const POLL_MS = 100;
+const MISSING_RETRY_MS = 3_000;
+const MISSING_RETRY_POLL_MS = 50;
+const DOM_IDLE_FAST_FAIL_MS = 500;
+const PRESENCE_REFRESH_MS = 10_000;
 // The station gives a client-control call 30 seconds: a batch and the
 // receipt after it (its settle and snapshot) end before that.
 export const BROWSER_AGENT_BATCH_MS = 20_000;
@@ -104,27 +108,54 @@ const browserAgentStepSchema = z.discriminatedUnion("op", [
 export type BrowserAgentStep = z.output<typeof browserAgentStepSchema>;
 
 const tabId = z.string().trim().min(1).max(256);
+const observeField = { observe: z.boolean().optional() };
 
 /** Input schemas of the commands, by client-control API id. */
 export const browserAgentInputSchemas = {
   snapshot: z
     .object({
       tabId,
+      includeLocators: z.boolean().optional(),
       interactiveOnly: z.boolean().optional(),
       maxChars: z.number().int().min(500).max(MAX_SNAPSHOT_CHARS).optional(),
       ref: targetFields.ref,
       scope: z.enum(["viewport", "full", "subtree"]).optional(),
     })
     .strict(),
-  navigate: navigateStep.omit({ op: true }).extend({ tabId }).strict(),
-  click: clickStep.omit({ op: true }).extend({ tabId }).strict(),
-  fill: fillStep.omit({ op: true }).extend({ tabId }).strict(),
-  press: pressStep.omit({ op: true }).extend({ tabId }).strict(),
-  scroll: scrollStep.omit({ op: true }).extend({ tabId }).strict(),
-  select: selectStep.omit({ op: true }).extend({ tabId }).strict(),
-  wait: waitStep.omit({ op: true }).extend({ tabId }).strict(),
+  navigate: navigateStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
+  click: clickStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
+  fill: fillStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
+  press: pressStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
+  scroll: scrollStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
+  select: selectStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
+  wait: waitStep
+    .omit({ op: true })
+    .extend({ tabId, ...observeField })
+    .strict(),
   actions: z
-    .object({ tabId, steps: z.array(browserAgentStepSchema).min(1).max(MAX_STEPS) })
+    .object({
+      tabId,
+      steps: z.array(browserAgentStepSchema).min(1).max(MAX_STEPS),
+      ...observeField,
+    })
     .strict(),
   dialog: z
     .object({
@@ -194,7 +225,8 @@ type Target =
   | { ref: string }
   | { selector: string }
   | { exact: boolean; text: string }
-  | { name?: string | undefined; role: string };
+  | { name?: string | undefined; role: string }
+  | { href: string };
 
 export class BrowserAgentError extends Error {
   constructor(
@@ -229,17 +261,22 @@ export class BrowserAgentSession {
   #unreachable: string | undefined;
   #loads = 0;
   #phase: "idle" | "navigating" | "committed" = "idle";
+  #domReady = false;
+  #stateWaiters = new Set<() => void>();
   /** When the running command must have ended: no command outlives Main's timeout. */
   #commandDeadline = Infinity;
   #stopped = false;
   #focusEmulated = false;
   #worldContextId: number | undefined;
+  #worldEpoch = 0;
   #pageLoaded = false;
   #cursorLoaded = false;
   #cursorBootScriptId: string | undefined;
   #presenceScriptId: string | undefined;
   #presenceScriptKey: string | undefined;
   #presenceActive = false;
+  #presentWorldEpoch = -1;
+  #lastPresentAt = -Infinity;
   #abortedForTakeover = false;
   #abortWaiters = new Set<() => void>();
 
@@ -267,9 +304,9 @@ export class BrowserAgentSession {
     try {
       if (!this.#started) await this.#start();
       // Keep the page lit across the command and across subsequent LLM
-      // thinking pauses; enter surges once per presence window, then stays steady.
-      const mode: BrowserAgentPresenceMode = this.#presenceActive ? "steady" : "enter";
-      await this.#present(BROWSER_AGENT_PRESENCE_IDLE_MS, mode);
+      // thinking pauses; enter surges once per presence window, then refreshes
+      // only on a new document or after PRESENCE_REFRESH_MS.
+      await this.#presentIfNeeded(this.#presenceActive ? "steady" : "enter");
       try {
         const result = await this.#run(op, input);
         if (this.#abortedForTakeover) {
@@ -280,7 +317,7 @@ export class BrowserAgentSession {
         return result;
       } finally {
         if (!this.#stopped && !this.#dialog) {
-          await this.#present(BROWSER_AGENT_PRESENCE_IDLE_MS, "steady");
+          await this.#presentIfNeeded("steady");
         }
       }
     } catch (error) {
@@ -330,6 +367,8 @@ export class BrowserAgentSession {
   async deactivatePresence(): Promise<void> {
     await this.#withPresenceDeadline(async () => {
       this.#presenceActive = false;
+      this.#presentWorldEpoch = -1;
+      this.#lastPresentAt = -Infinity;
       await this.#removePresenceScripts();
       if (!this.#stopped && !this.#dialog && this.#started) {
         await this.#evaluate(
@@ -348,8 +387,11 @@ export class BrowserAgentSession {
   async abortForUserTakeover(): Promise<void> {
     this.#abortedForTakeover = true;
     this.#presenceActive = false;
+    this.#presentWorldEpoch = -1;
+    this.#lastPresentAt = -Infinity;
     for (const wake of this.#abortWaiters) wake();
     this.#abortWaiters.clear();
+    this.#wakeStateWaiters();
     if (!this.#stopped) {
       const ids = [this.#presenceScriptId, this.#cursorBootScriptId].filter(
         (id): id is string => id !== undefined
@@ -445,15 +487,16 @@ export class BrowserAgentSession {
       return this.#receipt(mark, { handledDialog: dialog });
     }
     if (op === "actions") {
-      return this.#batch(mark, (input as BrowserAgentInput["actions"]).steps);
+      const { steps, observe } = input as BrowserAgentInput["actions"];
+      return this.#batch(mark, steps, observe !== false);
     }
-    const { tabId: _tabId, ...step } = input as BrowserAgentInput["click"];
+    const { tabId: _tabId, observe, ...step } = input as BrowserAgentInput["click"];
     const deadline = this.#tab.clock.now() + BROWSER_AGENT_BATCH_MS;
     await this.#act({ op, ...step } as BrowserAgentStep, deadline);
-    return this.#receipt(mark, {});
+    return this.#receipt(mark, {}, observe !== false);
   }
 
-  async #batch(mark: number, steps: BrowserAgentStep[]) {
+  async #batch(mark: number, steps: BrowserAgentStep[], observe = true) {
     const deadline = this.#tab.clock.now() + BROWSER_AGENT_BATCH_MS;
     let completed = 0;
     let failedStep: Record<string, unknown> | undefined;
@@ -474,10 +517,14 @@ export class BrowserAgentSession {
         break;
       }
     }
-    return this.#receipt(mark, {
-      stepsCompleted: completed,
-      ...(failedStep ? { failedStep } : {}),
-    });
+    return this.#receipt(
+      mark,
+      {
+        stepsCompleted: completed,
+        ...(failedStep ? { failedStep } : {}),
+      },
+      observe
+    );
   }
 
   async #act(step: BrowserAgentStep, deadline: number) {
@@ -497,6 +544,8 @@ export class BrowserAgentSession {
         this.#noDialog();
         this.#checkStaleRef(target);
         let resolvedRef: string | undefined;
+        const missingUntil =
+          this.#tab.clock.now() + Math.min(MISSING_RETRY_MS, this.#remaining(deadline));
         const point = await this.#waitUntil(this.#remaining(deadline), async () => {
           const lookup = resolvedRef ? { ref: resolvedRef } : target;
           const result = (await this.#evaluate(
@@ -506,6 +555,10 @@ export class BrowserAgentSession {
           if (typeof result.next === "number") this.#keepRefs(result.next);
           if (typeof result.ref === "string") resolvedRef = result.ref;
           if (result.error === "browser_operation_failed") return undefined;
+          if (this.#shouldRetryMissing(lookup, result, missingUntil)) {
+            await this.#sleepAbortable(MISSING_RETRY_POLL_MS);
+            return undefined;
+          }
           if (typeof result.error === "string") {
             return fail(
               result.error,
@@ -544,7 +597,10 @@ export class BrowserAgentSession {
         this.#noDialog();
         this.#checkStaleRef(target);
         const result = await this.#resolveAction(
-          `__commaAgent.resolveFill(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())}, ${JSON.stringify(step.text)})`
+          target,
+          () =>
+            `__commaAgent.resolveFill(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())}, ${JSON.stringify(step.text)})`,
+          deadline
         );
         const point = pointOf(result.point);
         if (point) await this.#pointAt(point, false);
@@ -561,7 +617,10 @@ export class BrowserAgentSession {
           this.#noDialog();
           this.#checkStaleRef(target);
           const result = await this.#resolveAction(
-            `__commaAgent.resolveFocus(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`
+            target,
+            () =>
+              `__commaAgent.resolveFocus(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`,
+            deadline
           );
           const point = pointOf(result.point);
           if (point) await this.#pointAt(point, false);
@@ -577,7 +636,10 @@ export class BrowserAgentSession {
           this.#noDialog();
           this.#checkStaleRef(target);
           const result = await this.#resolveAction(
-            `__commaAgent.resolveScrollTo(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`
+            target,
+            () =>
+              `__commaAgent.resolveScrollTo(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())})`,
+            deadline
           );
           const point = pointOf(result.point);
           if (point) await this.#pointAt(point, false);
@@ -597,7 +659,10 @@ export class BrowserAgentSession {
         // A dialog opened by the change handler means the option was selected.
         try {
           const result = await this.#resolveAction(
-            `__commaAgent.resolveSelect(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())}, ${JSON.stringify(step.value)})`
+            target,
+            () =>
+              `__commaAgent.resolveSelect(${JSON.stringify(target)}, ${JSON.stringify(this.#refOptions())}, ${JSON.stringify(step.value)})`,
+            deadline
           );
           const point = pointOf(result.point);
           if (point) await this.#pointAt(point, true);
@@ -636,6 +701,7 @@ export class BrowserAgentSession {
     void this.#tab.navigate(parsed.toString()).then((error) => {
       settled = true;
       loadError = error;
+      this.#wakeStateWaiters();
     });
     // The new document is ready once it is parsed, or once the navigation
     // settled (a same-document or failed one makes no new document). A
@@ -647,10 +713,12 @@ export class BrowserAgentSession {
         if (this.#dialog || settled) return true;
         if (this.#document === document || this.#phase === "navigating")
           return undefined;
+        if (this.#domReady) return true;
         return (await this.#evaluate("document.readyState !== 'loading'")) === true
           ? true
           : undefined;
-      }
+      },
+      { wakeOnState: true }
     );
     if (loadError !== undefined)
       fail("browser_operation_failed", { message: loadError });
@@ -705,18 +773,48 @@ export class BrowserAgentSession {
     }
   }
 
-  async #resolveAction(expression: string) {
-    const result = await this.#evaluate(expression);
-    if (!isRecord(result)) return fail("browser_operation_failed");
-    if (typeof result.next === "number") this.#keepRefs(result.next);
-    if (typeof result.error === "string") {
-      // The candidates carry refs the agent may use next.
-      return fail(
-        result.error,
-        result.candidates ? { candidates: result.candidates, count: result.count } : {}
-      );
+  #shouldRetryMissing(
+    target: Target,
+    result: Record<string, unknown>,
+    retryUntil: number
+  ) {
+    if ("ref" in target || result.error !== "target_not_found") return false;
+    if (typeof result.idleMs !== "number") return false;
+    if (this.#tab.clock.now() >= retryUntil) return false;
+    return result.readyState === "loading" || result.idleMs < DOM_IDLE_FAST_FAIL_MS;
+  }
+
+  async #resolveAction(
+    target: Target,
+    buildExpression: () => string,
+    deadline: number
+  ) {
+    const retryUntil =
+      this.#tab.clock.now() + Math.min(MISSING_RETRY_MS, this.#remaining(deadline));
+    for (;;) {
+      if (this.#abortedForTakeover) {
+        return fail("user_took_control", {
+          message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
+        });
+      }
+      const result = await this.#evaluate(buildExpression());
+      if (!isRecord(result)) return fail("browser_operation_failed");
+      if (typeof result.next === "number") this.#keepRefs(result.next);
+      if (this.#shouldRetryMissing(target, result, retryUntil)) {
+        await this.#sleepAbortable(MISSING_RETRY_POLL_MS);
+        continue;
+      }
+      if (typeof result.error === "string") {
+        // The candidates carry refs the agent may use next.
+        return fail(
+          result.error,
+          result.candidates
+            ? { candidates: result.candidates, count: result.count }
+            : {}
+        );
+      }
+      return result;
     }
-    return result;
   }
 
   #refOptions() {
@@ -732,9 +830,9 @@ export class BrowserAgentSession {
     }
   }
 
-  // The receipt of an action: tab, URL, title and a viewport snapshot. A
-  // failed observation never fails the action that already happened.
-  async #receipt(mark: number, extra: Record<string, unknown>) {
+  // The receipt of an action: tab, URL, title and (when observe is true) a
+  // viewport snapshot. A failed observation never fails the action that already happened.
+  async #receipt(mark: number, extra: Record<string, unknown>, observe = true) {
     await this.#settle(mark);
     if (this.#abortedForTakeover) {
       fail("user_took_control", { message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE });
@@ -745,6 +843,8 @@ export class BrowserAgentSession {
     } else if (this.#phase === "navigating") {
       // The old document answers no page command until the new one commits.
       value = { tabId: this.#tab.tabId, loading: true };
+    } else if (!observe) {
+      value = { tabId: this.#tab.tabId };
     } else {
       try {
         value = await this.#observe({
@@ -779,13 +879,19 @@ export class BrowserAgentSession {
   // command would block while a JavaScript dialog is open.
   async #settle(mark: number) {
     try {
-      await this.#waitUntil(SETTLE_MS, async () => {
-        if (this.#dialog || this.#loads === mark || this.#phase === "idle") return true;
-        if (this.#phase === "navigating") return undefined;
-        return (await this.#evaluate("document.readyState !== 'loading'")) === true
-          ? true
-          : undefined;
-      });
+      await this.#waitUntil(
+        SETTLE_MS,
+        async () => {
+          if (this.#dialog || this.#loads === mark || this.#phase === "idle")
+            return true;
+          if (this.#phase === "navigating") return undefined;
+          if (this.#domReady) return true;
+          return (await this.#evaluate("document.readyState !== 'loading'")) === true
+            ? true
+            : undefined;
+        },
+        { wakeOnState: true }
+      );
     } catch (error) {
       if (
         this.#abortedForTakeover ||
@@ -805,6 +911,7 @@ export class BrowserAgentSession {
       interactiveOnly: input.interactiveOnly === true,
       maxChars: input.maxChars ?? SNAPSHOT_CHARS,
       scope,
+      ...(input.includeLocators === true ? { includeLocators: true } : {}),
     };
     if (scope === "subtree") {
       if (this.#tab.refs?.document !== this.#document) fail("stale_element");
@@ -839,6 +946,10 @@ export class BrowserAgentSession {
     return value;
   }
 
+  #wakeStateWaiters() {
+    for (const wake of this.#stateWaiters) wake();
+  }
+
   #event(method: string, params: Record<string, unknown>) {
     switch (method) {
       case "Page.javascriptDialogOpening":
@@ -850,6 +961,7 @@ export class BrowserAgentSession {
             : {}),
         };
         for (const wake of this.#dialogWaiters) wake();
+        this.#wakeStateWaiters();
         return;
       case "Page.javascriptDialogClosed":
         this.#closedDialog = this.#dialog ?? this.#closedDialog;
@@ -860,6 +972,7 @@ export class BrowserAgentSession {
         if (params.frameId === this.#mainFrame) {
           this.#loads += 1;
           this.#phase = "navigating";
+          this.#domReady = false;
         }
         return;
       case "Page.frameNavigated": {
@@ -869,13 +982,24 @@ export class BrowserAgentSession {
           this.#document = String(frame.loaderId);
           this.#unreachable =
             typeof frame.unreachableUrl === "string" ? frame.unreachableUrl : undefined;
+          this.#domReady = false;
           this.#resetWorld();
           if (this.#phase === "navigating") this.#phase = "committed";
+          this.#wakeStateWaiters();
         }
         return;
       }
+      case "Page.domContentEventFired":
+      case "Page.loadEventFired":
+        this.#domReady = true;
+        this.#wakeStateWaiters();
+        return;
       case "Page.frameStoppedLoading":
-        if (params.frameId === this.#mainFrame) this.#phase = "idle";
+        if (params.frameId === this.#mainFrame) {
+          this.#phase = "idle";
+          this.#domReady = true;
+          this.#wakeStateWaiters();
+        }
         return;
     }
   }
@@ -896,6 +1020,7 @@ export class BrowserAgentSession {
 
   #resetWorld() {
     this.#worldContextId = undefined;
+    this.#worldEpoch += 1;
     this.#pageLoaded = false;
     this.#cursorLoaded = false;
   }
@@ -1009,6 +1134,19 @@ export class BrowserAgentSession {
     await this.#cursorCall(move, { needPage: byRef });
   }
 
+  async #presentIfNeeded(mode: BrowserAgentPresenceMode) {
+    if (this.#dialog) return;
+    const now = this.#tab.clock.now();
+    if (
+      this.#presenceActive &&
+      this.#presentWorldEpoch === this.#worldEpoch &&
+      now - this.#lastPresentAt < PRESENCE_REFRESH_MS
+    ) {
+      return;
+    }
+    await this.#present(BROWSER_AGENT_PRESENCE_IDLE_MS, mode);
+  }
+
   async #present(
     holdMs = BROWSER_AGENT_PRESENCE_IDLE_MS,
     mode: BrowserAgentPresenceMode = "steady"
@@ -1020,10 +1158,15 @@ export class BrowserAgentSession {
       `__commaAgentCursor.activate(${holdMs}, ${JSON.stringify(this.#tab.cursor ?? null)}, ${JSON.stringify({ mode })})`,
       { needPage: false }
     );
-    await this.#syncPresenceScript("steady", holdMs);
+    if (this.#presenceScriptId === undefined) {
+      await this.#syncPresenceScript("steady", holdMs);
+    }
+    this.#presentWorldEpoch = this.#worldEpoch;
+    this.#lastPresentAt = this.#tab.clock.now();
   }
 
-  // Runs a cursor.js call and keeps where it left the cursor.
+  // Runs a cursor.js call and keeps where it left the cursor in memory without
+  // churning addScriptToEvaluateOnNewDocument on every pointer move.
   async #cursorCall(call: string, { needPage = false }: { needPage?: boolean } = {}) {
     try {
       const point = await this.#evaluate(call, { needCursor: true, needPage });
@@ -1033,12 +1176,7 @@ export class BrowserAgentSession {
         typeof point.x === "number" &&
         typeof point.y === "number"
       ) {
-        const prev = this.#tab.cursor;
-        const changed = !prev || prev.x !== point.x || prev.y !== point.y;
         this.#tab.cursor = { x: point.x, y: point.y };
-        if (changed && this.#presenceActive) {
-          await this.#syncPresenceScript("steady", BROWSER_AGENT_PRESENCE_IDLE_MS);
-        }
       }
     } catch (error) {
       if (
@@ -1249,9 +1387,11 @@ export class BrowserAgentSession {
   }
 
   // Polls until `check` returns a value or the timeout passes.
+  // When `wakeOnState` is true, navigation/load/dialog CDP events wake the wait immediately.
   async #waitUntil<T>(
     timeout: number,
-    check: () => Promise<T | undefined>
+    check: () => Promise<T | undefined>,
+    { wakeOnState = false }: { wakeOnState?: boolean } = {}
   ): Promise<T> {
     const until = this.#tab.clock.now() + timeout;
     for (;;) {
@@ -1267,22 +1407,34 @@ export class BrowserAgentSession {
           message: BROWSER_AGENT_USER_TOOK_CONTROL_MESSAGE,
         });
       }
-      if (this.#tab.clock.now() >= until) return fail("browser_operation_failed");
-      await this.#sleepAbortable(POLL_MS);
+      const remaining = until - this.#tab.clock.now();
+      if (remaining <= 0) return fail("browser_operation_failed");
+      await this.#sleepAbortable(Math.min(POLL_MS, remaining), wakeOnState);
     }
   }
 
-  async #sleepAbortable(ms: number) {
+  async #sleepAbortable(ms: number, wakeOnState = false) {
     if (this.#abortedForTakeover) return;
     let wakeAbort: (() => void) | undefined;
     const aborted = new Promise<void>((resolve) => {
       wakeAbort = () => resolve();
       this.#abortWaiters.add(wakeAbort);
     });
+    let wakeState: (() => void) | undefined;
+    const racers: Array<Promise<void>> = [clockSleep(this.#tab.clock, ms), aborted];
+    if (wakeOnState) {
+      racers.push(
+        new Promise<void>((resolve) => {
+          wakeState = () => resolve();
+          this.#stateWaiters.add(wakeState);
+        })
+      );
+    }
     try {
-      await Promise.race([clockSleep(this.#tab.clock, ms), aborted]);
+      await Promise.race(racers);
     } finally {
       if (wakeAbort) this.#abortWaiters.delete(wakeAbort);
+      if (wakeState) this.#stateWaiters.delete(wakeState);
     }
   }
 }
@@ -1301,8 +1453,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-// Targets: `ref` or `target` ("e12", "text=Save", "role=button[name=\"Save\"]",
-// "css=.item", or a CSS selector).
+// Targets: `ref` or `target` ("e12", "@12", "text=Save", "role=button[name=\"Save\"]",
+// "css=.item", "loc=role:button:Save", "loc=css:#id", "loc=href:/path", or a CSS selector).
 function targetOf(step: { ref?: string | undefined; target?: string | undefined }) {
   if (step.ref !== undefined) return { ref: refName(step.ref) };
   if (step.target !== undefined) return parseTarget(step.target);
@@ -1311,13 +1463,47 @@ function targetOf(step: { ref?: string | undefined; target?: string | undefined 
 
 function refName(ref: string) {
   const name = ref.trim().replace(/^@/, "").replace(/^\[/, "").replace(/\]$/, "");
+  if (/^\d{1,9}$/.test(name)) return `e${name}`;
   return /^e\d{1,9}$/.test(name) ? name : fail("stale_element");
+}
+
+function parseRoleExpr(spec: string): Target {
+  const bracket = /^([\w-]+)(?:\[name=(?:"([^"]*)"|'([^']*)'|([^\]]*))\])?$/.exec(spec);
+  if (bracket) {
+    const name = bracket[2] ?? bracket[3] ?? bracket[4]?.trim();
+    return name === undefined ? { role: bracket[1]! } : { name, role: bracket[1]! };
+  }
+  const colon = /^([\w-]+):(.+)$/.exec(spec);
+  if (colon) {
+    const rawName = colon[2]!.trim();
+    const quoted = /^"(.*)"$|^'(.*)'$/s.exec(rawName);
+    const name = quoted ? (quoted[1] ?? quoted[2] ?? "") : rawName;
+    return { role: colon[1]!, name };
+  }
+  return fail("invalid_input");
 }
 
 export function parseTarget(raw: string): Target {
   const target = raw.trim();
   if (!target) return fail("invalid_input");
-  if (/^@?\[?e\d{1,9}\]?$/.test(target)) return { ref: refName(target) };
+  if (/^@\d{1,9}$/.test(target) || /^@?\[?e\d{1,9}\]?$/.test(target)) {
+    return { ref: refName(target) };
+  }
+  if (target.startsWith("loc=")) {
+    const spec = target.slice("loc=".length).trim();
+    if (spec.startsWith("role:"))
+      return parseRoleExpr(spec.slice("role:".length).trim());
+    if (spec.startsWith("css:")) return { selector: spec.slice("css:".length) };
+    if (spec.startsWith("href:")) return { href: spec.slice("href:".length).trim() };
+    if (spec.startsWith("text:")) {
+      const value = spec.slice("text:".length).trim();
+      const quoted = /^"(.*)"$|^'(.*)'$/s.exec(value);
+      return quoted
+        ? { exact: true, text: quoted[1] ?? quoted[2] ?? "" }
+        : { exact: false, text: value };
+    }
+    return fail("invalid_input");
+  }
   if (target.startsWith("text=")) {
     const value = target.slice("text=".length).trim();
     const quoted = /^"(.*)"$|^'(.*)'$/s.exec(value);
@@ -1326,12 +1512,7 @@ export function parseTarget(raw: string): Target {
       : { exact: false, text: value };
   }
   if (target.startsWith("role=")) {
-    const match = /^role=([\w-]+)(?:\[name=(?:"([^"]*)"|'([^']*)'|([^\]]*))\])?$/.exec(
-      target
-    );
-    if (!match) return fail("invalid_input");
-    const name = match[2] ?? match[3] ?? match[4]?.trim();
-    return name === undefined ? { role: match[1]! } : { name, role: match[1]! };
+    return parseRoleExpr(target.slice("role=".length));
   }
   if (target.startsWith("css=")) return { selector: target.slice("css=".length) };
   return { selector: target };

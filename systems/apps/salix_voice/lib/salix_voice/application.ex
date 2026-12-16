@@ -16,6 +16,7 @@ defmodule SalixVoice.Application do
       %{id: SalixVoice.PG, start: {:pg, :start_link, [SalixVoice.PG]}},
       {SystemsRuntime.TaskSupervisor, name: SalixVoice.TaskSupervisor},
       SalixVoice.MeteringSpool,
+      SalixVoice.LiveControl.Supervisor,
       {SystemsRuntime.DynamicSupervisor, name: SalixVoice.CallSupervisor, strategy: :one_for_one}
     ]
 

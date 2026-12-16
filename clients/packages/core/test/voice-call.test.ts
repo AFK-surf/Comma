@@ -333,7 +333,12 @@ describe("a desktop call to the Router", () => {
         client: "comma-desktop/1",
       }),
     });
-    t.frame({ type: "session.started", call_id: "vc_1", resumed: true });
+    t.frame({
+      type: "session.started",
+      call_id: "vc_1",
+      resumed: true,
+      audio_format: "pcm16_24k",
+    });
     await t.time.pass(100);
     expect(t.call()).toMatchObject({ phase: "connected", connectedAt });
     // The key lives on with the call.
@@ -759,7 +764,12 @@ describe("a desktop call to the Router", () => {
     const command = t.client.call("voiceCall.sendCommand", { text: "go on" });
     await t.time.pass(500);
     t.socket({ kind: "open" });
-    t.frame({ type: "session.started", call_id: "vc_1", resumed: true });
+    t.frame({
+      type: "session.started",
+      call_id: "vc_1",
+      resumed: true,
+      audio_format: "pcm16_24k",
+    });
     await t.time.pass(100);
     await command;
     const sent = () => t.ops.flatMap((op) => (op.op === "send" ? [op.text] : []));
@@ -780,7 +790,12 @@ describe("a desktop call to the Router", () => {
     t.socket({ kind: "closed", code: 1006, reason: "" });
     await t.time.pass(600);
     t.socket({ kind: "open" });
-    t.frame({ type: "session.started", call_id: "vc_1", resumed: true });
+    t.frame({
+      type: "session.started",
+      call_id: "vc_1",
+      resumed: true,
+      audio_format: "pcm16_24k",
+    });
     await t.time.pass(100);
     expect(sent().at(-1)).toEqual(cancelledFrame("cmd_2", "cnv_2"));
     expect(
@@ -893,6 +908,7 @@ describe("a desktop call to the Router", () => {
       call_id: "vc_1",
       resume_token: "tok_2",
       resumed: true,
+      audio_format: "pcm16_24k",
     });
     t.frame({ type: "call.mode", mode: "voice" });
     await t.time.pass(100);
@@ -1173,6 +1189,194 @@ describe("a desktop call to the Router", () => {
       type: "call.command",
       text: "Blank app",
       client_request_id: "req-app-3",
+    });
+  });
+
+  it("refuses a team workspace text-only start without hanging up an active personal voice call", async () => {
+    const t = setup();
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        { id: "wsp_1", group_id: "grp_1", name: "Personal", kind: "standard" },
+        { id: "wsp_team", group_id: "grp_team", name: "Team", kind: "team" },
+      ],
+    });
+    await t.time.pass(100);
+    const first = t.client.call("voiceCall.start", { workspace: "wsp_1" });
+    await t.time.pass(100);
+    await first;
+    t.socket({ kind: "open" });
+    t.socket({
+      kind: "message",
+      text: JSON.stringify({
+        type: "session.started",
+        call_id: "vc_personal",
+        resume_token: "tok_p",
+      }),
+    });
+    await t.time.pass(100);
+    expect(t.call()).toMatchObject({
+      phase: "connected",
+      workspace: "wsp_1",
+      callId: "vc_personal",
+      textOnly: false,
+    });
+    const opsBefore = t.ops.length;
+
+    const refused = expect(
+      t.client.call("voiceCall.start", { workspace: "wsp_team", initialMode: "cua" })
+    ).rejects.toMatchObject({ code: "forbidden" });
+    await t.time.pass(100);
+    await refused;
+
+    // Personal call stayed connected and no session.end or close was sent.
+    expect(t.call()).toMatchObject({
+      phase: "connected",
+      workspace: "wsp_1",
+      callId: "vc_personal",
+      textOnly: false,
+    });
+    expect(t.ops.slice(opsBefore)).toEqual([]);
+  });
+
+  it("moves a delegation to the tail when it finishes so 8 newer finished delegations do not evict it", async () => {
+    const t = await connected();
+    t.frame({
+      type: "delegation.updated",
+      delegation_id: "del_A",
+      status: "started",
+      client_request_id: "req_A",
+    });
+    for (let i = 1; i <= 8; i++) {
+      t.frame({
+        type: "delegation.updated",
+        delegation_id: `del_${i}`,
+        status: "done",
+        client_request_id: `req_${i}`,
+      });
+    }
+    await t.time.pass(50);
+    expect(t.call()?.delegations.map((d) => d.id)).toEqual([
+      "del_A",
+      "del_1",
+      "del_2",
+      "del_3",
+      "del_4",
+      "del_5",
+      "del_6",
+      "del_7",
+      "del_8",
+    ]);
+
+    // A finishes last: it moves to the tail and stays in the newest 8, evicting del_1 instead of del_A.
+    t.frame({
+      type: "delegation.updated",
+      delegation_id: "del_A",
+      status: "done",
+      client_request_id: "req_A",
+    });
+    await t.time.pass(50);
+    expect(t.call()?.delegations.map((d) => d.id)).toEqual([
+      "del_2",
+      "del_3",
+      "del_4",
+      "del_5",
+      "del_6",
+      "del_7",
+      "del_8",
+      "del_A",
+    ]);
+    expect(t.call()?.delegations.at(-1)).toMatchObject({ id: "del_A", status: "done" });
+  });
+
+  it("rejects call.command when the JSON-escaped frame exceeds 16,384 UTF-8 bytes without closing the socket", async () => {
+    const t = await connected();
+    t.frame({ type: "call.identity", router_call: true });
+    await t.time.pass(10);
+    const opsBefore = t.ops.length;
+
+    // 3,000 NUL chars = 3,000 raw UTF-8 bytes (under 4,096) but 18,000+ bytes after JSON escaping.
+    const rejected = expect(
+      t.client.call("voiceCall.sendCommand", { text: `${"\u0000".repeat(3_000)}a` })
+    ).rejects.toMatchObject({ code: "invalid_params" });
+    await t.time.pass(10);
+    await rejected;
+
+    expect(t.call()?.phase).toBe("connected");
+    expect(t.ops.slice(opsBefore)).toEqual([]);
+
+    const ok = t.client.call("voiceCall.sendCommand", { text: "still works" });
+    await t.time.pass(10);
+    await ok;
+    expect(t.ops.at(-1)).toEqual({
+      op: "send",
+      text: JSON.stringify({ type: "call.command", text: "still works" }),
+    });
+  });
+
+  it("rejects malformed session.started on resume and records error frame reasons while keeping 4408/4410 resumable", async () => {
+    const t = await connected();
+    t.frame({ type: "call.identity", router_call: true });
+    await t.time.pass(10);
+
+    // An error frame followed by a recoverable 4410 close still enters reconnecting.
+    t.frame({ type: "error", code: "slow_reader", message: "reader lagged" });
+    t.socket({ kind: "closed", code: 4410, reason: "slow_reader" });
+    await t.time.pass(100);
+    expect(t.call()?.phase).toBe("reconnecting");
+
+    const waiting = expect(
+      t.client.call("voiceCall.sendCommand", { text: "queued during resume" })
+    ).rejects.toMatchObject({ code: "unavailable" });
+    await t.time.pass(500);
+    t.socket({ kind: "open" });
+    const sentBefore = t.ops.filter((o) => o.op === "send").length;
+    // Wrong audio_format on resume must fail the call without flushing waiting commands.
+    t.frame({
+      type: "session.started",
+      call_id: "vc_1",
+      resumed: true,
+      audio_format: "opus_48k",
+      resume_token: "tok_bad",
+    });
+    await t.time.pass(100);
+    await waiting;
+    expect(t.call()).toMatchObject({
+      phase: "idle",
+      lastEnd: { phase: "connected", reason: "connection_lost" },
+    });
+    expect(t.ops.filter((o) => o.op === "send").length).toBe(sentBefore);
+  });
+
+  it("backfills call.local_device when local_device_id becomes ready after session.started", async () => {
+    const t = await connected();
+    const opsBefore = t.ops.length;
+    await t.client.call("chat.clientDevices", { devices: { wsp_1: "dev_late_1" } });
+    await t.time.pass(10);
+    const after = t.ops.slice(opsBefore).filter((o) => o.op === "send");
+    expect(after).toEqual([
+      {
+        op: "send",
+        text: JSON.stringify({
+          type: "call.local_device",
+          local_device_id: "dev_late_1",
+        }),
+      },
+    ]);
+    // Duplicate update with the same device id does not resend.
+    const sentAfter = t.ops.length;
+    await t.client.call("chat.clientDevices", { devices: { wsp_1: "dev_late_1" } });
+    await t.time.pass(10);
+    expect(t.ops.slice(sentAfter)).toEqual([]);
+  });
+
+  it("preserves closeReason billing_unavailable over an earlier error frame with numeric code", async () => {
+    const t = await connected();
+    t.frame({ type: "error", code: 4502, message: "Not enough credits" });
+    t.socket({ kind: "closed", code: 4503, reason: "billing_unavailable" });
+    await t.time.pass(50);
+    expect(t.call()).toMatchObject({
+      phase: "idle",
+      lastEnd: { phase: "connected", reason: "billing_unavailable" },
     });
   });
 });

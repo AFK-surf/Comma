@@ -58,6 +58,12 @@ defmodule SalixAgent.ContextProviders do
         state -> Map.put(current, "interaction_tools", state)
       end
 
+    current =
+      case known["private_standing_memory"] do
+        nil -> current
+        state -> Map.put(current, "private_standing_memory", state)
+      end
+
     {time_messages, time_state} =
       SalixAgent.TimeContext.prepare(time_context_view(session), known)
 
@@ -99,6 +105,23 @@ defmodule SalixAgent.ContextProviders do
         do: current,
         else: Map.put(current, SalixAgent.ScheduleContext.provider(), schedule_state)
 
+    {capability_baseline_messages, capability_baseline_state} =
+      SalixAgent.CapabilityBaselineContext.prepare(session, session_config, known)
+
+    current =
+      if empty_map?(capability_baseline_state),
+        do: current,
+        else:
+          Map.put(
+            current,
+            SalixAgent.CapabilityBaselineContext.provider(),
+            capability_baseline_state
+          )
+
+    capability_baseline_covers_mcp? =
+      capability_baseline_messages != [] and
+        SalixAgent.CapabilityBaselineContext.covers_mcp?(session_config)
+
     messages =
       cond do
         get_in(known, ["model_context", "version"]) != 1 and
@@ -106,7 +129,13 @@ defmodule SalixAgent.ContextProviders do
           baseline_messages(current, session_config)
 
         true ->
-          delta_messages(known, current, session_config, fresh_session?(session, known))
+          delta_messages(
+            known,
+            current,
+            session_config,
+            fresh_session?(session, known),
+            capability_baseline_covers_mcp?
+          )
       end
 
     messages =
@@ -115,7 +144,8 @@ defmodule SalixAgent.ContextProviders do
         budget_messages ++
         workspace_messages ++
         catalog_messages ++
-        schedule_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
+        schedule_messages ++
+        capability_baseline_messages ++ SalixAgent.UnsettledReplyNotice.prepare(session)
 
     if messages == [] and current == known do
       :none
@@ -163,6 +193,38 @@ defmodule SalixAgent.ContextProviders do
     end
   end
 
+  @doc """
+  Adds the G2-gated Private Standing Memory block (and optional Zero-LLM recent
+  G1 verbatim bridge) to an activation `delta` when every activation origin is
+  a direct owner message in a sole-owner eligible workspace.
+  """
+  def with_standing_memory(delta, session, session_config, origins, agent_id) do
+    known = provider_states(session)
+    provider = SalixAgent.StandingMemoryContext.provider()
+    previous = known[provider] || %{}
+
+    {messages, state} =
+      SalixAgent.StandingMemoryContext.prepare(session, session_config, known, origins, agent_id)
+
+    cond do
+      messages == [] and state == previous ->
+        delta
+
+      messages == [] ->
+        delta = delta || %{messages: []}
+        base = Map.get(delta, :provider_state) || known
+        Map.put(delta, :provider_state, Map.put(base, provider, state))
+
+      true ->
+        delta = delta || %{messages: []}
+        base = Map.get(delta, :provider_state) || known
+
+        delta
+        |> Map.update(:messages, messages, &(&1 ++ messages))
+        |> Map.put(:provider_state, Map.put(base, provider, state))
+    end
+  end
+
   defp digest(term),
     do:
       :crypto.hash(:sha256, Jason.encode!(term))
@@ -174,11 +236,20 @@ defmodule SalixAgent.ContextProviders do
     # whose body may contain obsolete instructions or a legacy projection.
     notices = migration_notice_delta(%{}, current)
 
+    disclosure = value(session_config, :tool_disclosure)
+
+    mcp_hint =
+      if SalixAgent.CapabilityBaselineContext.mcp_discovery_callable_in_disclosure?(disclosure) do
+        "Use current plugin visibility and mcp.list/help for current MCP bindings and operations. Older availability notices are historical."
+      else
+        "Use current plugin visibility for current capabilities. Older availability notices are historical."
+      end
+
     # The tool list is long, so the short notes come first.
     parts = [
       "Current skills are indexed at /.runtime/skills/index.md. Read relevant skills when needed.",
-      "Use current plugin visibility and mcp.list/help for current MCP bindings and operations. Older availability notices are historical.",
-      authoritative_tool_names(value(session_config, :tool_disclosure))
+      mcp_hint,
+      authoritative_tool_names(disclosure)
     ]
 
     notices ++ [runtime_guidance_payload(%{}, current, parts)]
@@ -265,17 +336,19 @@ defmodule SalixAgent.ContextProviders do
 
   def strip_llm_private_metadata(message), do: message
 
-  defp delta_messages(known, current, session_config, fresh?) do
+  defp delta_messages(known, current, session_config, fresh?, capability_baseline_emitted?) do
     # A fresh session's system prompt already describes the current product,
     # so it adopts the current notice version without the earlier notices.
     migration_notice_messages = if fresh?, do: [], else: migration_notice_delta(known, current)
 
+    disclosure = value(session_config, :tool_disclosure)
+
     guidance_parts =
       [
-        tool_disclosure_delta(known, current, value(session_config, :tool_disclosure)),
-        plugin_delta(known, current),
+        tool_disclosure_delta(known, current, disclosure),
+        plugin_delta(known, current, disclosure),
         skill_projection_delta(known, current),
-        mcp_delta(known, current)
+        mcp_delta(known, current, capability_baseline_emitted?, disclosure)
       ]
       |> List.flatten()
       |> Enum.reject(&is_nil/1)
@@ -468,9 +541,16 @@ defmodule SalixAgent.ContextProviders do
   end
 
   defp authoritative_tool_names(%{"tools" => tools} = disclosure) when is_list(tools) do
+    discovery_note =
+      if SalixAgent.CapabilityBaselineContext.mcp_discovery_callable_in_disclosure?(disclosure) do
+        "It excludes on-demand tools. Discover those through help namespaces or mcp.list. "
+      else
+        "It excludes on-demand tools. Discover those through help namespaces. "
+      end
+
     "Tool availability changed. The current Tool Disclosure below replaces the one in the session system-prompt " <>
       "snapshot; a listed tool is callable even if older context says it is missing. " <>
-      "It excludes on-demand tools. Discover those through help namespaces or mcp.list. " <>
+      discovery_note <>
       "A tool listed with one line and no schema: read it with help before its first call.\n\n" <>
       ToolDisclosure.render_entries(ToolDisclosure.listed_tools(disclosure))
   end
@@ -499,7 +579,7 @@ defmodule SalixAgent.ContextProviders do
     end
   end
 
-  defp plugin_delta(known, current) do
+  defp plugin_delta(known, current, disclosure) do
     known_revision = get_in(known, ["plugins", "revision"])
     current_revision = get_in(current, ["plugins", "revision"])
 
@@ -517,68 +597,122 @@ defmodule SalixAgent.ContextProviders do
         [
           format_plugin_delta(
             get_in(known, ["plugins", "enabled_plugin_ids"]),
-            get_in(current, ["plugins", "enabled_plugin_ids"])
+            get_in(current, ["plugins", "enabled_plugin_ids"]),
+            disclosure
           )
         ]
     end
   end
 
-  defp format_plugin_delta(known_enabled, current_enabled)
+  defp format_plugin_delta(known_enabled, current_enabled, disclosure)
        when is_list(known_enabled) and is_list(current_enabled) do
     known_set = MapSet.new(known_enabled)
     current_set = MapSet.new(current_enabled)
 
     added = MapSet.difference(current_set, known_set) |> Enum.sort()
     removed = MapSet.difference(known_set, current_set) |> Enum.sort()
+    surfaces = plugin_affected_surfaces(disclosure)
 
     case {added, removed} do
       {[_ | _], []} ->
         "Enabled plugins changed (enabled: #{Enum.join(added, ", ")}). " <>
-          "If your next step uses their tools, skills, MCP bindings, OAuth credentials, or IM connects, " <>
+          "If your next step uses their #{surfaces}, " <>
           "inspect current plugin visibility as needed."
 
       {[], [_ | _]} ->
         "Enabled plugins changed (disabled: #{Enum.join(removed, ", ")}). " <>
           "If relevant to your next step, inspect current plugin visibility before using " <>
-          "affected tools, skills, MCP bindings, OAuth credentials, or IM connects."
+          "affected #{surfaces}."
 
       {[_ | _], [_ | _]} ->
         "Enabled plugins changed (enabled: #{Enum.join(added, ", ")}; disabled: #{Enum.join(removed, ", ")}). " <>
           "If relevant to your next step, inspect current plugin visibility before using " <>
-          "affected tools, skills, MCP bindings, OAuth credentials, or IM connects."
+          "affected #{surfaces}."
 
       {[], []} ->
         "Plugin projection updated with no change to enabled plugins. " <>
           "If relevant to your next step, inspect current plugin visibility before using " <>
-          "affected tools, skills, MCP bindings, OAuth credentials, or IM connects."
+          "affected #{surfaces}."
     end
   end
 
-  defp format_plugin_delta(_known_enabled, _current_enabled) do
+  defp format_plugin_delta(_known_enabled, _current_enabled, disclosure) do
     "Plugin projection changed. If relevant to your next step, inspect current plugin visibility " <>
-      "before using affected tools, skills, MCP bindings, OAuth credentials, or IM connects."
+      "before using affected #{plugin_affected_surfaces(disclosure)}."
   end
 
-  defp mcp_delta(known, current) do
+  @doc false
+  def plugin_delta_scopes(disclosure) do
+    mcp_allowed? = SalixAgent.CapabilityBaselineContext.mcp_allowed_in_disclosure?(disclosure)
+    im_allowed? = SalixAgent.CapabilityBaselineContext.im_allowed_in_disclosure?(disclosure)
+
+    [:tools, :skills] ++
+      if(mcp_allowed?, do: [:mcp_bindings], else: []) ++
+      [:oauth] ++
+      if(im_allowed?, do: [:im_connects], else: [])
+  end
+
+  defp plugin_affected_surfaces(disclosure) do
+    disclosure
+    |> plugin_delta_scopes()
+    |> Enum.map(&plugin_scope_label/1)
+    |> format_or_list()
+  end
+
+  defp plugin_scope_label(:tools), do: "tools"
+  defp plugin_scope_label(:skills), do: "skills"
+  defp plugin_scope_label(:mcp_bindings), do: "MCP bindings"
+  defp plugin_scope_label(:oauth), do: "OAuth credentials"
+  defp plugin_scope_label(:im_connects), do: "IM connects"
+
+  defp format_or_list([single]), do: single
+  defp format_or_list([a, b]), do: "#{a}, or #{b}"
+
+  defp format_or_list(list) when length(list) > 2 do
+    {init, [last]} = Enum.split(list, -1)
+    Enum.join(init, ", ") <> ", or " <> last
+  end
+
+  defp mcp_delta(known, current, capability_baseline_covers_mcp?, disclosure) do
     known_revision = get_in(known, ["mcp", "revision"])
     current_revision = get_in(current, ["mcp", "revision"])
 
+    mcp_hint =
+      if SalixAgent.CapabilityBaselineContext.mcp_discovery_callable_in_disclosure?(disclosure) do
+        "MCP bindings or discovered MCP capabilities changed. If relevant, use mcp.list and help for MCP tools."
+      else
+        "MCP bindings or discovered MCP capabilities changed. If relevant, use help for MCP tools."
+      end
+
     cond do
-      missing_text?(current_revision) ->
+      capability_baseline_covers_mcp? ->
         []
 
-      missing_text?(known_revision) ->
+      missing_text?(current_revision) ->
         []
 
       known_revision == current_revision ->
         []
 
+      missing_text?(known_revision) ->
+        if has_mcp_capabilities?(current["mcp"]) do
+          [mcp_hint]
+        else
+          []
+        end
+
       true ->
-        [
-          "MCP bindings or discovered MCP capabilities changed. If relevant, use mcp.list and help for MCP tools."
-        ]
+        [mcp_hint]
     end
   end
+
+  defp has_mcp_capabilities?(%{"bindings" => bindings}) when is_list(bindings),
+    do: bindings != []
+
+  defp has_mcp_capabilities?(%{"revision" => revision}),
+    do: not missing_text?(revision)
+
+  defp has_mcp_capabilities?(_state), do: false
 
   defp runtime_guidance_payload(known, current, parts) do
     digest =

@@ -720,3 +720,104 @@ test "point_ask: safe window-only focus crop uploads without fill-back; protecte
   h.shutdown()
   t.dispose()
 }
+
+fn point_pair() -> (ui::Tester, PointAskHost, QuickCuaHost) {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_) { () },comma_app_state::Platform::MacOS,false))
+  app.on_step(fn() { b.sync() }); app.start()
+  b.act(.TypeEmail("lin@example.com")); b.act(.SubmitEmail); b.act(.TypeCode("424242"))
+  let queue : Array[PointCmd] = []
+  let worker : ui::Worker[PointCmd,PointEv] = ui::Worker::inline(fn(cmd,_) { queue.push(cmd) })
+  let controls : Array[QuickCuaHost] = []
+  let hosts : Array[PointAskHost] = []
+  let full = signals::ref_new((0.0,0.0,440.0,360.0))
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    let h = install_point_ask(b,app.host.core,fn(cmd) { app.host.cmd(cmd) },worker,AtomicInt::new(0),comma_app_state::point_to_ask_default)
+    h.locked = fn() { false }; h.revoked = h.locked; h.cursor = fn() { Some((120.0,80.0)) }; h.full = fn() { full.v }
+    let book = script_book([], [])
+    let quick = install_quick_chat(b, book, None)
+    let apps : ui::Worker[CuaAppCmd, CuaAppEv] = ui::Worker::inline(fn(_, _) { () })
+    let c = install_quick_cua(b, book, quick, WakeClock::new(), apps)
+    c.pair_with(h)
+    controls.push(c)
+    hosts.push(h)
+  })
+  t.set_windows_in_process(true); t.frame(ms=16.0)
+  let h = hosts[0]
+  b.act(.Settings(.Do(.SetDesktopFlag("point_to_ask_enabled", true))))
+  debug_assert(app.host.respond("PUT","/v1/comma/me/desktop-flags",200,"{\"ok\":true,\"proactivity_enabled\":false,\"point_to_ask_enabled\":true}"), "opt in")
+  app.settle(); h.sync_from_core()
+  let c = controls[0]
+  c.cua.set_enabled(true)
+  (t, h, c)
+}
+
+test "B9 opening either overlay releases the other and stale selection events cannot change its successor" {
+  let (t, h, c) = point_pair()
+  let begin = fn(mode : Int) {
+    h.enter_selection()
+    debug_assert(h.overlay > 0 && (c.close_at >= 0L || c.wid == 0), "point opened")
+    if mode == 1 {
+      h.accept(PointEv::{ gen: h.latest.load(), picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "",
+        raw: "{\"pid\":12,\"window_id\":34,\"app_name\":\"Charts\",\"summary\":\"Cell\",\"protected\":false,\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}}" })
+      h.read(true)
+    }
+    if mode == 3 { h.select_region((10.0,10.0,50.0,50.0)) }
+    debug_assert(h.picking == (mode != 0) && h.selecting_region == (mode == 3), "entered mode " + mode.to_string())
+  }
+  for mode in [0, 1, 3] {
+    begin(mode)
+    let old = h.latest.load()
+    debug_assert(c.cua.summon() && h.overlay == 0 && h.panel == 0, "QCC cancels selection")
+    begin(mode)
+    debug_assert(c.close_at >= 0L && h.overlay > 0, "point closes QCC")
+    let gen = h.latest.load()
+    let ev = PointEv::{ gen: old, picking: mode != 0, region: mode == 3, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw: "{}" }
+    h.revoked = fn() { true }
+    h.accept(ev)
+    debug_assert(gen > old && h.latest.load() == gen && h.picking == (mode != 0), "late event ignored before any effect")
+    h.revoked = fn() { false }
+    h.cancel()
+    let ended = h.latest.load()
+    h.accept(PointEv::{ ..ev, gen: ended })
+    debug_assert(h.latest.load() == ended && h.overlay == 0, "no picking after cancel")
+  }
+  c.shutdown()
+  h.shutdown()
+  t.dispose()
+}
+
+test "B10 bridge selection coexists with Quick CUA while a user selection excludes it" {
+  let (t, h, c) = point_pair()
+  let open = PointDrive::{ op: "open", x: None, y: 0.0, w: 0.0, h: 0.0, expected: 0, text: "" }
+  debug_assert(c.cua.summon(), "QCC active")
+  h.drive(point_job(open, (h.now_ms)()))
+  debug_assert(h.overlay > 0 && c.close_at < 0L, "bridge must not close QCC")
+  let gen = h.latest.load()
+  debug_assert(c.cua.summon() && h.overlay > 0 && h.latest.load() == gen, "QCC keeps bridge selection")
+  let hover = fn(raw : String) {
+    h.accept(PointEv::{ gen: h.latest.load(), picking: false, region: false, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw })
+  }
+  hover("{}")
+  debug_assert(h.state.untracked().bridge_owned, "empty hover retains bridge")
+  h.select_region((10.0,10.0,50.0,50.0))
+  h.accept(PointEv::{ gen: h.latest.load(), picking: true, region: true, fill_back: false, fill_msg_id: "", icon_bundle_id: "", raw: "{}" })
+  debug_assert(h.state.untracked().bridge_owned, "region abort retains bridge")
+  let pick = fn() {
+    h.read(false)
+    hover("{\"pid\":12,\"window_id\":34,\"protected\":false,\"bounds\":{\"x\":60,\"y\":60,\"w\":160,\"h\":40}}")
+    h.read(true)
+    debug_assert(h.panel > 0, "panel")
+  }
+  pick()
+  debug_assert(h.state.untracked().bridge_owned && !h.can_start_voice(), "bridge cannot dictate")
+  h.enter_selection()
+  debug_assert(c.close_at >= 0L && h.overlay > 0, "user closes QCC")
+  pick()
+  debug_assert(!h.state.untracked().bridge_owned && h.can_start_voice(), "user can dictate")
+  debug_assert(c.cua.summon() && h.overlay == 0, "QCC cancels user selection")
+  c.shutdown()
+  h.shutdown()
+  t.dispose()
+}

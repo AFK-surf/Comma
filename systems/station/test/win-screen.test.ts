@@ -119,14 +119,14 @@ test("Windows' desktop: a comma-desktop-screen process a view, asked for each fr
   // One that cannot capture says why.
   await assert.rejects(desktop.open({ maxWidth: 1, maxHeight: 1, codecs: ["h264"] }), (e: ScreenRefused) => e.status === 503 && /no display to capture/.test(e.message));
   await desktop.close();
-  fake.done();
+  await fake.done();
 });
 
 for (const stopped of ["", "the display went"]) {
   test(`Windows' desktop: a view whose process ends goes on in a new one, from its config, its pointer still heard; one that keeps ending ends (${stopped || "process loss"})`, async (t) => {
     const fake = fakeScreen(stopped);
     const desktop = new WindowsDesktop({ binary: "comma-desktop-screen.exe", start: fake.start });
-    t.after(async () => { await desktop.close(); fake.done(); });
+    t.after(async () => { await desktop.close(); await fake.done(); });
     const view = await desktop.open({ maxWidth: 2, maxHeight: 2, codecs: ["h264"] });
     let pointed = 0;
     view.watchCursor!(() => pointed++);

@@ -4,18 +4,15 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { declarationInputs, writeDeclarations } from "./declarations.mjs";
 
-// Compiling the message catalogs into src/paraglide takes about ten seconds,
-// most of it writing the type declarations. One CI job did it up to five
-// times: on install, before the unit tests or the type check, and in every
-// Vite build. `ensureCompiled` compiles only when src/paraglide does not hold
-// the output of the current inputs, and a CI host keeps each output for its
-// other jobs (`hostCache`).
+// A CI job can ask for the same catalogs on install, before tests and in
+// each Vite build. Compile once and share the output through the host cache.
 
 const packageDirectory = fileURLToPath(new URL("..", import.meta.url));
 const outputDirectory = "src/paraglide";
 const stampName = ".compiled.json";
-/** How many outputs a cache directory keeps (7 MB each). */
+/** How many outputs a cache directory keeps (15 MB each). */
 const cachedOutputs = 40;
 
 /**
@@ -88,6 +85,7 @@ function inputsKey({ directory, lockfile, options }) {
   const messageFiles = files(messagesDir);
   return sha256([
     JSON.stringify(options),
+    ...declarationInputs(directory),
     fs.readFileSync(lockfile),
     ...messageFiles.flatMap((file) => [
       `messages/${file}`,
@@ -245,6 +243,7 @@ const paraglideCompile = async (job) =>
  * @param {string} [given.isServer] The runtime's `isServer` expression; Paraglide's default without one.
  * @param {string} [given.directory] The i18n package.
  * @param {string} [given.cache] A directory that outlives the checkout, shared by the host's jobs; none without one.
+ * @param {boolean} [given.restoreOnly] Return `missing` on a miss so CI can try a second cache before install.
  * @param {(job: { project: string, outdir: string }) => Promise<unknown>} [given.compile] Paraglide's `compile`.
  */
 export async function ensureCompiled({
@@ -252,6 +251,7 @@ export async function ensureCompiled({
   directory = packageDirectory,
   cache,
   compile = paraglideCompile,
+  restoreOnly = false,
 } = {}) {
   const options = {
     strategy: ["globalVariable", "baseLocale"],
@@ -263,14 +263,27 @@ export async function ensureCompiled({
   const output = join(directory, outputDirectory);
   if (holds(output, key)) return "current";
   if (cache && restore(directory, output, cache, key)) return "restored";
+  if (restoreOnly) return "missing";
   // Compiled beside the output, which stays whole for its readers meanwhile.
   const compiled = staging(directory);
   try {
-    await compile({
+    const job = {
       project: join(directory, "project.inlang"),
       outdir: compiled,
       ...options,
-    });
+    };
+    if (fs.existsSync(join(directory, "scripts/declarations.mjs"))) {
+      await compile({ ...job, emitTsDeclarations: false });
+      if (!writeDeclarations(directory, compiled, files(compiled))) {
+        // A compiler upgrade can change the runtime or the export syntax.
+        // Give Paraglide an empty staging directory for its native emitter.
+        fs.rmSync(compiled, { recursive: true });
+        fs.mkdirSync(compiled);
+        await compile(job);
+      }
+    } else {
+      await compile(job);
+    }
     fs.writeFileSync(
       join(compiled, stampName),
       JSON.stringify({ inputs: key, output: digest(compiled) })

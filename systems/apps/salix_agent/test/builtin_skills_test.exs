@@ -214,6 +214,37 @@ defmodule SalixAgent.BuiltinSkillsTest do
     assert {:error, _} = SalixAgent.SkillFrontmatter.parse_builtin_workspace_capability("bogus")
   end
 
+  test "requires_capability frontmatter is parsed on built-in skills while custom skills stay backward compatible",
+       %{root: root} do
+    File.mkdir_p!(Path.join(root, "gated-miniskill"))
+
+    File.write!(
+      Path.join(root, "gated-miniskill/SKILL.md"),
+      "---\nname: gated-miniskill\ndescription: Needs Slack MCP.\nactivation: per-message\nrequires_capability: mcp:slack, tool:im_api.slack.\n---\n\nGated body.\n"
+    )
+
+    SkillProjection.invalidate_cache()
+    SystemsRuntime.PersistentTerm.erase({SalixAgent.BuiltinSkills, :snapshot})
+
+    assert {:ok, snapshot} = SalixAgent.BuiltinSkills.snapshot()
+
+    assert snapshot.skills["gated-miniskill"]["requires_capability"] == [
+             "mcp:slack",
+             "tool:im_api.slack."
+           ]
+
+    custom =
+      "---\nname: Custom Gated\nrequires_capability: arbitrary-custom-value\ndescription: Custom team skill.\n---\n\nBody\n"
+
+    assert {:ok, meta} = SalixAgent.SkillFrontmatter.metadata(custom)
+    assert meta["requires_capability"] == "arbitrary-custom-value"
+
+    assert {:error, _} =
+             SalixAgent.SkillFrontmatter.parse_builtin_requires_capability(
+               meta["requires_capability"]
+             )
+  end
+
   defp persist(ctx, layer, id, origin, body) do
     {:ok, event} =
       SkillStore.prepare_group_create(ctx, %{"skill_id" => id, "name" => id, "content" => body})

@@ -1,0 +1,111 @@
+import "comma_app_state"
+import "signals"
+import "ui"
+import "view"
+
+fn first_settings_dialog(m : comma_app_state::AppModel, t : ui::Tester, d : comma_app_state::SettingsDialog, title : String, initial~ : String = "") -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(d)))
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Dialog, label=title) is Some(_), "first frame: \{title}")
+  if initial != "" {
+    debug_assert(t.get(view::Role::TextField, label=title).value == initial, "prefilled on open: \{title}")
+  }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::NoDialog)))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=title) is None, "closed: \{title}")
+}
+
+test "Settings mount: General leaves the persistent dialog watches for the first System Prompt" (world : World) {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty, instructions: Some("Example instructions"),
+  })))
+  let t = page(m)
+  t.run_for(300.0)
+  let nodes = signals::live_node_count()
+  let links = signals::live_link_count()
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("nav_settings")) is Some(_), "General open")
+  let general = signals::live_node_count()
+  let watches = signals::live_link_count()
+  let prompt = fn() { first_settings_dialog(m, t, comma_app_state::SettingsDialog::SystemPrompt, msg("settings_system_prompt"), initial="Example instructions") }
+  prompt()
+  let made = signals::live_node_count() - general
+  let subscribed = signals::live_link_count() - watches
+  io_println("General delta nodes=\{general - nodes} links=\{watches - links}, first dialog retained nodes=\{made} links=\{subscribed}")
+  // Compare settled General with itself. Each persistent dialog adds watches only on the first open.
+  debug_assert(made >= 20 && subscribed >= 20, "dialog watches deferred: \{made} nodes, \{subscribed} links")
+  prompt()
+  debug_assert(signals::live_node_count() < general + made * 2 && signals::live_link_count() < watches + subscribed * 2, "no second mount")
+}
+
+test "Settings mount: Edit Name over General" {
+  let (m, t, _) = opened(comma_app_state::SettingsTab::General, feed=comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty, profile_name: "Example Name",
+  })
+  first_settings_dialog(m, t, comma_app_state::SettingsDialog::EditName, msg("settings_profile_name"), initial="Example Name")
+}
+
+test "Settings mount: Add Device without Settings" {
+  let direct = comma_app_state::AppModel::new(tasks=[])
+  let shell = page(direct)
+  first_settings_dialog(direct, shell, comma_app_state::SettingsDialog::AddDevice, msg("settings_devices_add"))
+  debug_assert(direct.settings.get() is None, "no Settings page")
+}
+
+fn first_quote(general : Bool) -> Unit {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m)
+  if general {
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+    t.run_for(300.0)
+  }
+  let q = comma_app_state::PlanQuote::{ plan: "max-monthly", effect: "upgrade", amount_minor: 8000L, currency: "usd", period_end_ms: 0L }
+  let load = fn(feed : comma_app_state::SettingsFeed) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(feed)))
+  }
+  load(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, quote: Some(q) })
+  t.frame(ms=16.0)
+  let title = msg("settings_billing_confirm_change")
+  debug_assert(t.query(view::Role::Dialog, label=title) is Some(_), "quote on first frame, General=\{general}")
+  if !general {
+    // Escape starts dismissal while the old quote is still in the feed. Only a new quote may reopen it.
+    t.run_for(300.0)
+    t.key(ui::key_escape)
+    t.run_for(300.0)
+    debug_assert(sent(fx, comma_app_state::SettingsCmd::DropPreview), "Escape drops the preview")
+    fx.clear()
+    load(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, quote: Some(q), busy: ["billing:change:max-monthly"] })
+    t.run_for(300.0)
+    debug_assert(t.query(view::Role::Dialog, label=title) is None, "busy alone does not reopen the old quote")
+    let changed = comma_app_state::PlanQuote::{ ..q, effect: "keep_current" }
+    let next = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, quote: Some(changed) }
+    load(comma_app_state::SettingsFeed::{ ..next, busy: ["billing:change:max-monthly"] })
+    t.run_for(300.0)
+    debug_assert(shows(t, quote_words(changed, false)), "updated preview")
+    let confirm = msg("settings_billing_confirm")
+    let cancel = msg("settings_profile_cancel")
+    debug_assert(t.query(view::Role::Button, label=confirm, disabled=true) is Some(_), "confirm waits")
+    debug_assert(t.query(view::Role::Button, label=cancel, disabled=true) is Some(_), "cancel waits")
+    load(next)
+    t.run_for(300.0)
+    t.click(view::Role::Button, label=confirm)
+    debug_assert(sent(fx, comma_app_state::SettingsCmd::ConfirmChange), "confirm the preview")
+    t.click(view::Role::Button, label=cancel)
+    debug_assert(sent(fx, comma_app_state::SettingsCmd::DropPreview), "drop the preview")
+  }
+  load(comma_app_state::settings_feed_empty)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=title) is None, "quote closed")
+}
+
+test "Settings mount: plan quote over General" {
+  first_quote(true)
+}
+
+test "Settings mount: plan quote without Settings" {
+  first_quote(false)
+}

@@ -190,6 +190,7 @@ pub enum Effect {
   // computer's Connector device, and the cloud model (as `StartCloudTask`).
   StartWorkDeviceTask(String, String, String, String, String)
   // The New task window's Request: its key, the grant it goes through and its words.
+  SendSwarm(String, String, String, String)
   SendTaskRequest(String, String, String)
   // The New task window's place and model chosen, kept for the workspace (`new_task_place_code`, `new_task_model_code`).
   KeepNewTaskChoice(String, String)
@@ -821,7 +822,7 @@ pub struct AppModel {
   reply_target : signals::Signal[Option[ReplyTarget]]
   reply_thread : signals::Signal[Option[ReplyThread]]
   // How many layers each conversation's reply thread may show in (`AppAction::ReplyThreadLayer`).
-  reply_layers : Map[String, Int]
+  reply_layers : signals::Signal[Map[String, Int]]
   recommendations : signals::Signal[RoutinesFeed]
   // The empty Router chat's onboarding tasks and what its thread keeps (router_onboarding.pion).
   onboarding_tasks : signals::Signal[Option[OnboardingTasks]]
@@ -1069,7 +1070,7 @@ pub fn AppModel::new(
     composer_fill: signals::signal((0, "", "")),
     reply_target: signals::signal(None),
     reply_thread: signals::signal(None),
-    reply_layers: Map::new(),
+    reply_layers: signals::signal_ref(Map::new()),
     recommendations: signals::signal(routines_none),
     onboarding_tasks: signals::signal(None),
     router_onboarding: signals::signal(router_onboarding_none),

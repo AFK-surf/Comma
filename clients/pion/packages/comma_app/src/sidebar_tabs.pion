@@ -79,7 +79,7 @@ pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, n
     comma_app_state::SideTab::Task(x) => side_task_panel(p, f, x.task)
     comma_app_state::SideTab::Drive(id) => drive_preview_tab(p, f.model, id, Some(f.layer))
     comma_app_state::SideTab::App(a) => side_app_panel(p, f, a)
-    comma_app_state::SideTab::Screen(s) => side_screen_panel(p, f, s)
+    comma_app_state::SideTab::Screen(s) => side_screen_place(p, f, s)
     comma_app_state::SideTab::Changes(c) => coding_changes_panel(p, f, fn() { match now() { comma_app_state::SideTab::Changes(x) => x; _ => c } })
     comma_app_state::SideTab::Link(l) => {
       let title = fn() { match now() { comma_app_state::SideTab::Link(x) => x.title; _ => l.title } }
@@ -122,9 +122,12 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
     })
     task_run_blocked_card(page, f, id)
     let _ = composer_zone(page, fn(s : String) {
-      follow_foot(ts)
+      follow_send(ts)
       m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::SendTask(id, s)))
-    }, above=fn(v : view::View) { coding_pull_prompt(v, f, id) }, model=m, thread=id)
+    }, above=fn(v : view::View) {
+      coding_pull_prompt(v, f, id)
+      doc_import_prompt(v, f, id)
+    }, model=m, thread=id)
     // (`absolute top-md right-lg gap-xs`, over the conversation)
     let _ = page.box(fn(acts : view::View) -> Unit {
       let _ = acts.over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_md), Some(comma_tokens::space_lg), None)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
@@ -221,6 +224,8 @@ pub struct ScreenPort {
   picture : (String) -> Option[(view::View, Int, Int)]
   copied : (String) -> (Int, Bool)
   // What its station said of it: an agent's lease, a phone, whether it may be driven (`ScreenFacts`).
+  press : (String, String, String) -> Unit
+  shutdown : (String, String, String, (Bool) -> Unit) -> Unit
   facts : (String) -> ScreenFacts
   // How it debugs a device of the computer (screen_debug.pion); None where the host does not.
   debug : Option[ScreenDebugPort]
@@ -256,13 +261,15 @@ pub struct ScreenLook {
 pub struct ScreenFacts {
   pub agent : Option[Bool]
   pub phone : Bool
+  pub choices : Array[comma_app_state::ScreenChoice]
+  pub pose : String
   pub can_control : Bool
 }
 
 ///|
 /// Nothing said: no lease known, no phone, and it may be driven.
 pub fn screen_facts_none() -> ScreenFacts {
-  ScreenFacts::{ agent: None, phone: false, can_control: true }
+  ScreenFacts::{ agent: None, phone: false, can_control: true, choices: [], pose: "" }
 }
 
 let screen_port : signals::Ref[Option[ScreenPort]] = signals::ref_new(None)
@@ -355,7 +362,77 @@ pub fn screen_control_refusal(why : String) -> String {
 let screen_panel_serial : signals::Ref[Int] = signals::ref_new(0)
 let screen_panels_shown : Array[Int] = []
 
-fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab) -> Unit {
+///|
+/// How the desktop shows a screen in a window of its own (screenWindows.ts), by its key (`screen_window_key`):
+/// `show(key, tab, w, h)` opens one of that size or brings the one it has forward, `elsewhere(key)` whether one shows
+/// it now (read again as windows open and close), `back(key)` closes it, the screen going back to its tab. None where
+/// the host opens no windows (the browser, the phone): no Open in window.
+pub struct ScreenWindows {
+  pub show : (String, comma_app_state::ScreenTab, Double, Double) -> Unit
+  pub elsewhere : (String) -> Bool
+  pub back : (String) -> Unit
+}
+
+let screen_windows : signals::Ref[Option[ScreenWindows]] = signals::ref_new(None)
+
+///|
+pub fn set_screen_windows(host : Option[ScreenWindows]) -> Unit {
+  screen_windows.v = host
+}
+
+///|
+/// A screen's window by the workspace and its tab ("" outside a workspace: none).
+pub fn screen_window_key(m : comma_app_state::AppModel, s : comma_app_state::ScreenTab) -> String {
+  let ws = m.ui.workspace_id.get()
+  if ws == "" || ws == "__global__" { "" } else { ws + "|" + comma_app_state::SideTab::Screen(s).id() }
+}
+
+// (screenWindows.ts `LONG_SIDE`: a new window's picture on its long side, a comfortable size)
+let screen_window_long : Double = 960.0
+
+///|
+/// A new screen window's content size (screenWindows.ts `screenWindowSize`): its picture of `ratio` (width over
+/// height; a 16:10 display where it has none yet) `screen_window_long` on its long side, under `toolbar`.
+pub fn screen_window_size(ratio : Double, toolbar : Double) -> (Double, Double) {
+  let shape = if ratio > 0.0 && ratio < 1000000.0 { ratio } else { 16.0 / 10.0 }
+  let w = if shape >= 1.0 { screen_window_long } else { screen_window_long * shape }
+  let h = if shape >= 1.0 { screen_window_long / shape } else { screen_window_long }
+  (w.round(), (h + toolbar).round())
+}
+
+fn open_screen_window(h : ScreenWindows, key : String, s : comma_app_state::ScreenTab) -> Unit {
+  let ratio = match screen_port.v {
+    Some(port) => match (port.picture)(s.device) { Some((_, w, ht)) if w > 0 && ht > 0 => w.to_double() / ht.to_double(); _ => 0.0 }
+    None => 0.0
+  }
+  let (w, ht) = screen_window_size(ratio, comma_tokens::space_5xl)
+  (h.show)(key, s, w, ht)
+}
+
+// (DeviceScreenPanel.tsx: while the screen shows in a window of its own, its tab stays and says so in the screen's
+// place (InWindowNotice): a screen shows in one place at a time)
+fn side_screen_place(p : view::View, f : Frame, s : comma_app_state::ScreenTab) -> Unit {
+  let host = screen_windows.v
+  let key = signals::untracked(fn() { screen_window_key(f.model, s) })
+  p.switch_by(fn() { match host { Some(h) if key != "" => (h.elsewhere)(key); _ => false } }, fn(slot : view::View, away : Bool) -> Unit {
+    let _ = slot.fill()
+    match host {
+      Some(h) if away => { let _ = in_window_slot(slot, fn() { msg("remote_screen_in_window_title") }, fn() { msg("remote_screen_in_window_description") }, fn() { open_screen_window(h, key, s) }, fn() { (h.back)(key) }) }
+      Some(h) if key != "" => side_screen_panel(slot, f, s, out=("PictureInPictureIcon", fn() { msg("remote_screen_open_window") }, fn() { open_screen_window(h, key, s) }))
+      _ => side_screen_panel(slot, f, s)
+    }
+  })
+}
+
+///|
+/// Screen `s` in a desktop window of its own (ScreenWindowHost.tsx): its panel as the sidebar shows it, Move back in
+/// place of Open in window.
+pub fn desktop_screen_page(root : view::View, m : comma_app_state::AppModel, s : comma_app_state::ScreenTab, back : () -> Unit) -> Unit {
+  let layer = own_layer(root, None)
+  side_screen_panel(root, Frame::{ layer, model: m }, s, out=("PanelRightIcon", fn() { msg("window_move_back") }, back), windowed=true)
+}
+
+fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab, out? : (String, () -> String, () -> Unit), windowed~ : Bool = false) -> Unit {
   let m = f.model
   screen_panel_serial.v = screen_panel_serial.v + 1
   let panel = screen_panel_serial.v
@@ -369,7 +446,6 @@ fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab) 
     let simulated = fn() { s.task == "" && screen_simulated(s.screen, facts().phone) }
     let stage = col.box(fn(st : view::View) -> Unit {
       let _ = st.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-      .padding(view::Live::By(fn() { (0.0, 0.0, 0.0, if simulated() { screen_choice_room } else { 0.0 }) }))
     })
     let mounted = match screen_port.v { Some(port) => (port.mount)(stage, s.device, s.task, s.screen, s.apps); None => false }
     mounted_ref.v = mounted
@@ -397,7 +473,7 @@ fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab) 
     let put_away = fn() { held.put(None) }
     let free = fn() { held.get() is None }
     let _ = stage.presses(view::Live::By(free))
-    screen_toolbar(head, f, s, mounted, now, simulated, facts, held)
+    screen_toolbar(head, f, s, mounted, now, simulated, facts, held, out?=out, windowed~)
     let shots = signals::signal(0)
     // (a screenshot as it is taken, a while in the stage's corner: its count, its name and PNG)
     let shot : signals::Signal[(Int, String, Bytes)] = signals::signal((0, "", Bytes::new(0)))
@@ -424,6 +500,9 @@ fn side_screen_panel(p : view::View, f : Frame, s : comma_app_state::ScreenTab) 
           simulated() && (a == Some(true) || (a == Some(false) && !control()) || (a is None && live()))
         }
         screen_stage_choice(stage, chooses, control, fn() { facts().can_control }, fn(on : Bool) { (port.choose)(s.device, on) })
+        if s.task == "" {
+          screen_device_buttons(stage, f, s, port, facts, control, simulated)
+        }
         screen_shutter(stage, shots)
         // (only while it is driven, and only what its station lists: a station from before lists none, and neither
         // does a phone or a computer's screen)
@@ -536,7 +615,7 @@ let screen_bar_button : Double = comma_tokens::space_3xl + comma_tokens::space_x
 // (`.comma-remote-screen-toolbar`: spacing-5xl high, `gap-md px-lg` over a 0.5px border-primary foot; its name over how
 // it stands (`.comma-remote-screen-title`: `text-sm font-medium` on text-xs's line, its line `text-xs text-tertiary`),
 // Watch and Control, but for a Task's sandbox, then the tools (`screen_panel.pion`) at the far end)
-fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mounted : Bool, now : () -> ScreenNow, simulated : () -> Bool, facts : () -> ScreenFacts, held : ScreenHolding) -> Unit {
+fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mounted : Bool, now : () -> ScreenNow, simulated : () -> Bool, facts : () -> ScreenFacts, held : ScreenHolding, out? : (String, () -> String, () -> Unit), windowed~ : Bool = false) -> Unit {
   let port = fn() -> Option[ScreenPort] { if mounted { screen_port.v } else { None } }
   let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
   let line = fn() -> String {
@@ -552,7 +631,7 @@ fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mou
   }
   let _ = h.box(fn(t : view::View) -> Unit {
     let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-    let _ = words_node(t, fn() { screen_title(s) }, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+    let _ = words_node(t, fn() { match screen_choice_for(facts(), s.screen) { Some(row) if row.title != "" => screen_choice_name(row); _ => screen_title(s) } }, role_of(comma_tokens::type_small.size, comma_tokens::type_mini.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
     let _ = words_node(t, line, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
   })
   match port() {
@@ -567,8 +646,13 @@ fn screen_toolbar(h : view::View, f : Frame, s : comma_app_state::ScreenTab, mou
     _ => ()
   }
   match port() {
-    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive }, held)
-    None => ()
+    Some(pt) => screen_tools(h, f, s, pt, fn() { now() == ScreenNow::ScreenLive }, held, out?=out, windowed~)
+    // (no stream here: still Move back, so a window never holds a screen it cannot give back)
+    None =>
+    match out {
+      Some((icon, label, press)) if windowed => { let _ = screen_action(h, f.layer, icon, label, press) }
+      _ => ()
+    }
   }
   let _ = h.box(fn(rule : view::View) -> Unit {
     let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))

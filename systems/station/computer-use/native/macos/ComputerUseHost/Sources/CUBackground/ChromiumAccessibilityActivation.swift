@@ -34,27 +34,85 @@ final class ChromiumAccessibilityActivation: @unchecked Sendable {
     private var activatedPIDs = Set<pid_t>()
     private var observers: [pid_t: AXObserver] = [:]
 
-    func activateIfNeeded(pid: pid_t, root: AXUIElement) {
+    static let maxActivationWait: CFTimeInterval = 0.5
+    static let activationPollSlice: CFTimeInterval = 0.025
+
+    @discardableResult
+    func activateIfNeeded<Window>(
+        pid: pid_t, root: AXUIElement, resolveWindow: () -> Window?, axElement: (Window) -> AXUIElement
+    ) -> Window? {
         lock.lock()
-        if activatedPIDs.contains(pid) {
-            lock.unlock()
-            return
-        }
+        if activatedPIDs.contains(pid) { lock.unlock(); return nil }
         lock.unlock()
-
-        guard assertChromiumAccessibility(root: root) else {
-            return
-        }
-
+        guard assertChromiumAccessibility(root: root) else { return nil }
         lock.lock()
         let inserted = activatedPIDs.insert(pid).inserted
         lock.unlock()
-        guard inserted else {
-            return
-        }
-
+        guard inserted else { return nil }
         registerObserver(pid: pid, root: root)
-        pumpRunLoopForActivation(duration: 0.5)
+        return Self.waitForResolvedWebTreeReady(
+            resolveWindow: resolveWindow, rootNode: axElement,
+            role: { Self.copyAXAttr($0, kAXRoleAttribute) ?? "" },
+            children: { Self.copyAXAttr($0, kAXChildrenAttribute) ?? [] }
+        )
+    }
+
+    @discardableResult
+    static func waitForResolvedWebTreeReady<Window, Node>(
+        maxDuration: CFTimeInterval = maxActivationWait, sliceDuration: CFTimeInterval = activationPollSlice,
+        resolveWindow: () -> Window?, rootNode: (Window) -> Node,
+        role: (Node) -> String, children: (Node) -> [Node],
+        pumpSlice: (CFTimeInterval) -> Void = { _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, $0, false) },
+        now: () -> CFTimeInterval = { CFAbsoluteTimeGetCurrent() }
+    ) -> Window? {
+        var matched: Window?
+        _ = waitForActivationReady(
+            maxDuration: maxDuration, sliceDuration: sliceDuration,
+            isReady: {
+                guard let w = resolveWindow(), isWebTreeReady(root: rootNode(w), role: role, children: children) else { return false }
+                matched = w; return true
+            },
+            pumpSlice: pumpSlice, now: now
+        )
+        return matched
+    }
+
+    @discardableResult
+    static func waitForActivationReady(
+        maxDuration: CFTimeInterval = maxActivationWait, sliceDuration: CFTimeInterval = activationPollSlice,
+        isReady: () -> Bool,
+        pumpSlice: (CFTimeInterval) -> Void = { _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, $0, false) },
+        now: () -> CFTimeInterval = { CFAbsoluteTimeGetCurrent() }
+    ) -> Bool {
+        if isReady() { return true }
+        let deadline = now() + max(0, maxDuration)
+        while now() < deadline {
+            let remaining = deadline - now()
+            guard remaining > 0 else { break }
+            pumpSlice(min(max(sliceDuration, 0.001), remaining))
+            if isReady() { return true }
+        }
+        return isReady()
+    }
+
+    static func isWebTreeReady<Node>(
+        root: Node, maxDepth: Int = 6, maxVisited: Int = 64,
+        role: (Node) -> String, children: (Node) -> [Node]
+    ) -> Bool {
+        var queue: [(Node, Int)] = [(root, 0)], idx = 0
+        while idx < queue.count, idx < maxVisited {
+            let (node, depth) = queue[idx]; idx += 1
+            let kids = children(node)
+            if role(node) == "AXWebArea" { if !kids.isEmpty { return true }; continue }
+            if depth < maxDepth { for kid in kids where queue.count < maxVisited { queue.append((kid, depth + 1)) } }
+        }
+        return false
+    }
+
+    private static func copyAXAttr<T>(_ element: AXUIElement, _ name: String) -> T? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
+        return value as? T
     }
 
     private func assertChromiumAccessibility(root: AXUIElement) -> Bool {
@@ -107,14 +165,6 @@ final class ChromiumAccessibilityActivation: @unchecked Sendable {
             return fn(observer, element, notification, nil)
         }
         return AXObserverAddNotification(observer, element, notification, nil)
-    }
-
-    private func pumpRunLoopForActivation(duration: CFTimeInterval) {
-        let deadline = CFAbsoluteTimeGetCurrent() + duration
-        while CFAbsoluteTimeGetCurrent() < deadline {
-            let remaining = deadline - CFAbsoluteTimeGetCurrent()
-            _ = CFRunLoopRunInMode(CFRunLoopMode.defaultMode, remaining, false)
-        }
     }
 
     private let notifications: [CFString] = [

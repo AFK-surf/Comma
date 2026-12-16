@@ -190,41 +190,73 @@ defmodule SalixAgent.Tools.ImRouter do
 
   @doc false
   def dynamic_disclosure_entries(ctx) do
+    {_status, entries, _connect_providers, _unknown_providers} =
+      dynamic_disclosure_entries_with_status(ctx)
+
+    entries
+  end
+
+  @doc false
+  def dynamic_disclosure_entries_with_status(ctx) do
     mod = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
     agent_id = ctx_agent_id(ctx)
 
     cond do
       is_nil(mod) or agent_id == "" ->
-        []
+        {:unavailable, [], [], []}
 
       SystemsRuntime.Proc.ensure_loaded?(mod) && function_exported?(mod, :discovery_catalog, 2) ->
         case mod.discovery_catalog(agent_id, discovery_context(ctx)) do
-          {:ok, %{connects: connects, manuals: manuals}} ->
-            connects
-            |> Enum.filter(&connect_visible_by_plugin?(ctx, &1))
-            |> Enum.map(&connect_provider/1)
-            |> Enum.uniq()
-            |> Enum.sort()
-            |> Enum.flat_map(&manual_entries(Map.get(manuals, &1), &1, ctx))
+          {:ok, %{connects: connects, manuals: manuals} = catalog} ->
+            connect_providers =
+              connects
+              |> Enum.filter(&connect_visible_by_plugin?(ctx, &1))
+              |> Enum.map(&connect_provider/1)
+              |> Enum.reject(&(&1 == ""))
+              |> Enum.uniq()
+              |> Enum.sort()
+
+            unknown_providers =
+              catalog
+              |> Map.get(:unknown_providers, [])
+              |> List.wrap()
+              |> Enum.map(&to_string/1)
+              |> Enum.reject(&(&1 == ""))
+              |> Enum.filter(&SalixAgent.PluginPolicy.visible_im_provider?(ctx, &1))
+              |> Enum.uniq()
+              |> Enum.sort()
+
+            entries =
+              Enum.flat_map(connect_providers, &manual_entries(Map.get(manuals, &1), &1, ctx))
+
+            status = if Map.get(catalog, :partial?) == true, do: :unavailable, else: :ok
+            {status, entries, connect_providers, unknown_providers}
 
           _ ->
-            []
+            {:unavailable, [], [], []}
         end
 
       true ->
         case discovery_connects(mod, ctx) do
           {:ok, connects} when is_list(connects) ->
-            connects
-            |> Enum.filter(&connect_visible_by_plugin?(ctx, &1))
-            |> Enum.map(&connect_provider/1)
-            |> Enum.reject(&(&1 == ""))
-            |> Kernel.++(group_providers(mod, agent_id, ctx))
-            |> Enum.uniq()
-            |> Enum.sort()
-            |> Enum.flat_map(&dynamic_provider_entries(mod, &1, ctx))
+            connect_providers =
+              connects
+              |> Enum.filter(&connect_visible_by_plugin?(ctx, &1))
+              |> Enum.map(&connect_provider/1)
+              |> Enum.reject(&(&1 == ""))
+              |> Enum.uniq()
+              |> Enum.sort()
+
+            entry_providers =
+              (connect_providers ++ group_providers(mod, agent_id, ctx))
+              |> Enum.uniq()
+              |> Enum.sort()
+
+            entries = Enum.flat_map(entry_providers, &dynamic_provider_entries(mod, &1, ctx))
+            {:ok, entries, connect_providers, []}
 
           _ ->
-            []
+            {:unavailable, [], [], []}
         end
     end
   end
@@ -977,6 +1009,13 @@ defmodule SalixAgent.Tools.ImRouter do
 
         {:error, %{} = failure} ->
           provider_failure(failure)
+
+        {:error, "unknown_delivery_outcome_do_not_retry:" <> _ = reason} ->
+          provider_failure(%{
+            "error_class" => "unknown_delivery_outcome_do_not_retry",
+            "public_summary" => reason,
+            "message" => reason
+          })
 
         {:error, reason} ->
           raise error_message(reason)

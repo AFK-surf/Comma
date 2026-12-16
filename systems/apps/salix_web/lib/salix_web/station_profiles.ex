@@ -197,7 +197,8 @@ defmodule SalixWeb.StationProfiles do
   defp platform(%{owner_user_id: _member}), do: []
 
   defp platform(%{tenant_id: tenant} = connection) do
-    with {:ok, %{"station_runtime" => runtime} = template} <- SalixWeb.StationLLM.tier(),
+    with {:ok, %{"station_runtime" => runtime} = template} <-
+           SalixWeb.StationLLM.tier(connection),
          {:ok, token} <-
            SalixWeb.StationLLM.token(connection) do
       name = template["name"]

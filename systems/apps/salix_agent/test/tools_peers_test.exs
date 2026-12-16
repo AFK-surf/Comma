@@ -258,6 +258,42 @@ defmodule SalixAgent.ToolsPeersTest do
     def computer_use(
           _agent_id,
           %{device_id: "device-laptop", environment_id: "laptop"},
+          %{"thinking" => "fail_timeout"} = payload
+        ) do
+      send(self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => false, "error" => "connector request timed out"}}
+    end
+
+    def computer_use(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
+          %{"thinking" => "fail_busy_other_session"} = payload
+        ) do
+      send(self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => false, "error" => "Computer Use is busy with another session"}}
+    end
+
+    def computer_use(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
+          %{"thinking" => "fail_user_took_control"} = payload
+        ) do
+      send(self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => false, "error" => "user_took_control: paused by user"}}
+    end
+
+    def computer_use(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
+          %{"thinking" => "fail_end"} = payload
+        ) do
+      send(self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => false, "error" => "daemon busy"}}
+    end
+
+    def computer_use(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
           %{"thinking" => "echo payload"} = payload
         ) do
       send(self(), {:computer_use_payload, payload})
@@ -357,6 +393,15 @@ defmodule SalixAgent.ToolsPeersTest do
              "inline_image_base64" => "U0VDUkVUX0JBU0U2NA==",
              "image_base64" => "U0VDUkVUX1JFQURfSU1BR0U="
            }}
+
+    def computer_use(
+          _agent_id,
+          %{device_id: "device-laptop", environment_id: "laptop"},
+          %{"action" => "end", "session_scope" => "direct-screen:" <> _} = payload
+        ) do
+      SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:computer_use_payload, payload})
+      {:ok, %{"ok" => true, "result" => "ended"}}
+    end
 
     def computer_use(_agent_id, %{device_id: "device-laptop", environment_id: "laptop"}, payload),
       do:
@@ -1641,7 +1686,8 @@ defmodule SalixAgent.ToolsPeersTest do
         activation.([worker], nil)
       ]
 
-      for call_ctx <- direct_ctxs, action <- ~w(start get_app_state get-app-state script) do
+      for call_ctx <- direct_ctxs,
+          action <- ~w(start get_app_state get-app-state script mode_help mode-help) do
         assert %{"session_scope" => "direct-screen", "args" => args} =
                  sent.(call_ctx, action, %{"app" => "Slack", "virtual_desktop" => true})
 
@@ -1676,6 +1722,377 @@ defmodule SalixAgent.ToolsPeersTest do
       for origins <- unnamed do
         assert_raise RuntimeError, ~r/answers both a voice call and a chat/, fn ->
           sent.(activation.(origins, nil), "get_app_state", nil)
+        end
+      end
+    end
+
+    test "tracks direct-screen leases with unique scopes, passive actions, error classification, and end confirmation",
+         %{ctx: ctx} do
+      with_fake_dispatch()
+      SalixAgent.DirectScreenComputerUse.create_table()
+
+      target = %{device_id: "device-laptop", environment_id: "laptop"}
+      session_id = "ses1_peers_direct_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      qcc_origin = put_in(app_ws_origin("usr_1"), ["provider_context", "voice_cua_mode"], true)
+
+      qcc_ctx =
+        ctx
+        |> Map.put(:session_id, session_id)
+        |> Map.put(:trusted_origins, [qcc_origin])
+
+      chat_ctx = Map.put(ctx, :session_id, session_id)
+
+      # Ordinary chat calls (no direct-screen scope) are never tracked.
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "start",
+          "thinking" => "echo payload"
+        },
+        chat_ctx
+      )
+
+      assert_received {:computer_use_payload, chat_payload}
+      refute Map.has_key?(chat_payload, "session_scope")
+      refute SalixAgent.DirectScreenComputerUse.session_tracked?(ctx.agent_id, session_id)
+
+      # Passive direct-screen actions (status, read_image, open_permission_flow) do not activate.
+      for passive_action <- ~w(status read_image open_permission_flow) do
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => passive_action,
+            "thinking" => "echo payload"
+          },
+          qcc_ctx
+        )
+
+        assert_received {:computer_use_payload, %{"session_scope" => passive_scope}}
+        assert passive_scope == "direct-screen:#{session_id}"
+        refute SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+      end
+
+      # Failed start (:no_environment) rolls back tracking.
+      assert_raise RuntimeError, ~r/unavailable|computer_use/, fn ->
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "missing-env",
+            "action" => "start"
+          },
+          qcc_ctx
+        )
+      end
+
+      refute SalixAgent.DirectScreenComputerUse.active?(
+               ctx.agent_id,
+               session_id,
+               %{device_id: "device-laptop", environment_id: "missing-env"}
+             )
+
+      # Definite daemon rejection (`busy with another session`) rolls back without keeping a lease.
+      assert_raise RuntimeError, ~r/another session/, fn ->
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "start",
+            "thinking" => "fail_busy_other_session"
+          },
+          qcc_ctx
+        )
+      end
+
+      assert_received {:computer_use_payload, _}
+      refute SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+
+      # Ambiguous connector timeout (`ok: false`) is fail-safe :unknown and keeps lease tracked.
+      assert_raise RuntimeError, ~r/timed out/, fn ->
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "click",
+            "thinking" => "fail_timeout"
+          },
+          qcc_ctx
+        )
+      end
+
+      assert_received {:computer_use_payload, %{"session_scope" => lease_scope}}
+      assert String.starts_with?(lease_scope, "direct-screen:#{session_id}:")
+      assert SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+
+      # Subsequent activating action reuses the exact same lease scope.
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "get_app_state",
+          "thinking" => "echo payload"
+        },
+        qcc_ctx
+      )
+
+      assert_received {:computer_use_payload, %{"session_scope" => ^lease_scope}}
+      assert SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+
+      # Explicit end that fails (ok: false) moves lease to closing_by_target (preserving original scope)
+      # and blocks new activating calls until confirmed closed.
+      assert_raise RuntimeError, ~r/daemon busy/, fn ->
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "end",
+            "thinking" => "fail_end"
+          },
+          qcc_ctx
+        )
+      end
+
+      assert_received {:computer_use_payload,
+                       %{"action" => "end", "session_scope" => ^lease_scope}}
+
+      assert SalixAgent.DirectScreenComputerUse.closing?(ctx.agent_id, session_id, target)
+
+      assert_raise RuntimeError, ~r/still closing/, fn ->
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "get_app_state",
+            "thinking" => "echo payload"
+          },
+          qcc_ctx
+        )
+      end
+
+      # Explicit end retry reuses the exact same original UUID scope and closes cleanly on ok: true.
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "end",
+          "thinking" => "echo payload"
+        },
+        qcc_ctx
+      )
+
+      assert_received {:computer_use_payload,
+                       %{"action" => "end", "session_scope" => ^lease_scope}}
+
+      refute SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+      refute SalixAgent.DirectScreenComputerUse.closing?(ctx.agent_id, session_id, target)
+      refute SalixAgent.DirectScreenComputerUse.session_tracked?(ctx.agent_id, session_id)
+
+      # Reconcile-first: a lease parked in :pending_reconcile is closed with its original UUID scope
+      # before the next activating call seamlessly opens a fresh UUID scope.
+      {:ok, stale_scope, stale_tok} =
+        SalixAgent.DirectScreenComputerUse.begin_call(
+          ctx.agent_id,
+          session_id,
+          target,
+          :activating,
+          actor_pid: nil
+        )
+
+      :ok = SalixAgent.DirectScreenComputerUse.finish_call(stale_tok, :acquired)
+
+      :ok =
+        SalixAgent.DirectScreenComputerUse.release_session(ctx.agent_id, session_id,
+          async: false,
+          retry_backoff_ms: [],
+          dispatch: fn _, _, _ -> {:error, :offline} end
+        )
+
+      assert SalixAgent.DirectScreenComputerUse.pending_reconcile?(
+               ctx.agent_id,
+               session_id,
+               target
+             )
+
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "get_app_state",
+          "thinking" => "echo payload"
+        },
+        qcc_ctx
+      )
+
+      assert_received {:computer_use_payload,
+                       %{"action" => "end", "session_scope" => ^stale_scope}}
+
+      assert_received {:computer_use_payload,
+                       %{"action" => "get_app_state", "session_scope" => fresh_scope}}
+
+      assert fresh_scope != stale_scope
+      assert String.starts_with?(fresh_scope, "direct-screen:#{session_id}:")
+      assert SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+
+      # Cleanup fresh lease.
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "end",
+          "thinking" => "echo payload"
+        },
+        qcc_ctx
+      )
+
+      assert_received {:computer_use_payload,
+                       %{"action" => "end", "session_scope" => ^fresh_scope}}
+
+      # Cross-session reconcile via Peers: retired session A's :pending_reconcile lease on the same
+      # {agent_id, target} is closed with A's original UUID scope before session B opens its own UUID.
+      session_b = "ses1_peers_direct_b_#{SystemsRuntime.Proc.unique_integer([:positive])}"
+      qcc_ctx_b = Map.put(qcc_ctx, :session_id, session_b)
+
+      {:ok, stale_a, tok_a} =
+        SalixAgent.DirectScreenComputerUse.begin_call(
+          ctx.agent_id,
+          session_id,
+          target,
+          :activating,
+          actor_pid: nil
+        )
+
+      :ok = SalixAgent.DirectScreenComputerUse.finish_call(tok_a, :acquired)
+
+      :ok =
+        SalixAgent.DirectScreenComputerUse.release_session(ctx.agent_id, session_id,
+          async: false,
+          retry_backoff_ms: [],
+          dispatch: fn _, _, _ -> {:error, :offline} end
+        )
+
+      assert SalixAgent.DirectScreenComputerUse.pending_reconcile?(
+               ctx.agent_id,
+               session_id,
+               target
+             )
+
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "get_app_state",
+          "thinking" => "echo payload"
+        },
+        qcc_ctx_b
+      )
+
+      assert_received {:computer_use_payload, %{"action" => "end", "session_scope" => ^stale_a}}
+
+      assert_received {:computer_use_payload,
+                       %{"action" => "get_app_state", "session_scope" => fresh_b}}
+
+      assert fresh_b != stale_a
+      assert String.starts_with?(fresh_b, "direct-screen:#{session_b}:")
+
+      refute SalixAgent.DirectScreenComputerUse.pending_reconcile?(
+               ctx.agent_id,
+               session_id,
+               target
+             )
+
+      assert SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_b, target)
+
+      Peers.computer_use(
+        %{
+          "device_id" => "device-laptop",
+          "environment" => "laptop",
+          "action" => "end",
+          "thinking" => "echo payload"
+        },
+        qcc_ctx_b
+      )
+
+      assert_received {:computer_use_payload, %{"action" => "end", "session_scope" => ^fresh_b}}
+
+      refute SalixAgent.DirectScreenComputerUse.closing?(ctx.agent_id, session_b, target)
+
+      # Station target (empty environment_id) with QCC direct-screen skips lease tracking
+      # and returns the explicit station-unsupported error instead of FunctionClauseError.
+      assert_raise RuntimeError, "env.computer_use is not available on stations", fn ->
+        Peers.computer_use(
+          %{"device_id" => "station:st_qcc", "action" => "get_app_state"},
+          qcc_ctx
+        )
+      end
+
+      # R6 P1-1: When DirectScreenComputerUse tracker is unavailable, explicit `end` fails closed
+      # (never sends a fallback non-UUID `end`), records lease_id-bound :pending_release in ETS,
+      # and passive `status` still works; restarting tracker retires the original lease.
+      {:ok, tracked_scope, {tracked_lease_id, _ref} = tracked_tok} =
+        SalixAgent.DirectScreenComputerUse.begin_call(
+          ctx.agent_id,
+          session_id,
+          target,
+          :activating,
+          actor_pid: nil
+        )
+
+      :ok = SalixAgent.DirectScreenComputerUse.finish_call(tracked_tok, :acquired)
+
+      :ok = Supervisor.terminate_child(SalixAgent.Supervisor, SalixAgent.DirectScreenComputerUse)
+
+      try do
+        assert_raise RuntimeError, ~r/tracker unavailable; retry end shortly/, fn ->
+          Peers.computer_use(
+            %{
+              "device_id" => "device-laptop",
+              "environment" => "laptop",
+              "action" => "end",
+              "thinking" => "echo payload"
+            },
+            qcc_ctx
+          )
+        end
+
+        refute_received {:computer_use_payload, %{"action" => "end"}}
+
+        assert [{{:pending_release, ^tracked_lease_id}, nil}] =
+                 SystemsRuntime.ETS.lookup(
+                   SalixAgent.DirectScreenComputerUse,
+                   {:pending_release, tracked_lease_id}
+                 )
+
+        # Passive status still degrades cleanly with fallback scope while tracker is down.
+        Peers.computer_use(
+          %{
+            "device_id" => "device-laptop",
+            "environment" => "laptop",
+            "action" => "status",
+            "thinking" => "echo payload"
+          },
+          qcc_ctx
+        )
+
+        assert_received {:computer_use_payload,
+                         %{"action" => "status", "session_scope" => fallback_status_scope}}
+
+        assert fallback_status_scope == "direct-screen:#{session_id}"
+      after
+        {:ok, _pid} =
+          Supervisor.restart_child(SalixAgent.Supervisor, SalixAgent.DirectScreenComputerUse)
+      end
+
+      # After restart, original lease was parked/retired with its original UUID scope intact.
+      refute SalixAgent.DirectScreenComputerUse.active?(ctx.agent_id, session_id, target)
+
+      if SalixAgent.DirectScreenComputerUse.closing?(ctx.agent_id, session_id, target) do
+        case SalixAgent.DirectScreenComputerUse.begin_call(ctx.agent_id, session_id, target, :end) do
+          {:ok, ^tracked_scope, end_tok} ->
+            :ok = SalixAgent.DirectScreenComputerUse.finish_call(end_tok, :ended)
+
+          _ ->
+            :ok
         end
       end
     end

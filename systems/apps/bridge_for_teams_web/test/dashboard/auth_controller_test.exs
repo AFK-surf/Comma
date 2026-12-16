@@ -1,6 +1,12 @@
 defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
   use BridgeForTeamsWeb.DashboardCase, async: false
 
+  use SystemsClock.Test,
+    scope: [
+      "Elixir.BridgeForTeams",
+      "Elixir.BridgeForTeamsWeb"
+    ]
+
   alias BridgeForTeams.{
     AccountRecovery,
     Accounts,
@@ -14,6 +20,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
 
   alias BridgeForTeams.Auth.{Feishu, Lark, OIDC}
   alias BridgeForTeams.Auth.Sessions
+  alias BridgeForTeams.LoginLinks.Delivery.Fake, as: FakeDelivery
   alias BridgeForTeams.Schema.{OrgMembership, OrgSsoIdentity}
   alias BridgeForTeamsWeb.Dashboard.Auth, as: DashAuth
 
@@ -459,6 +466,143 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthControllerTest do
     login = conn |> get("/login", %{"o" => org.slug}) |> html_response(200)
     assert login =~ "Continue with SSO"
     refute login =~ "Sign in with Lark"
+  end
+
+  test "unauthenticated org path redirect carries org slug and return_to to login", %{conn: conn} do
+    org = org_fixture(name: "Acme Corp")
+    target = "/orgs/#{org.slug}/projects/some-id/connections?section=slack"
+
+    redirect_conn = get(conn, target)
+    location = redirected_to(redirect_conn, 302)
+    uri = URI.parse(location)
+
+    assert uri.path == "/login"
+    assert URI.decode_query(uri.query) == %{"o" => org.slug, "return_to" => target}
+
+    html = redirect_conn |> recycle() |> get(location) |> html_response(200)
+    assert html =~ ~s(action="/auth/start")
+    assert html =~ org.name
+    assert html =~ ~s(type="hidden" name="org_slug" value="#{org.slug}")
+    refute Regex.match?(~r/<input[^>]*type="text"[^>]*name="org_slug"/s, html)
+  end
+
+  test "SSO org deep link keeps email recovery slugless and delivers workspace links", %{
+    conn: conn
+  } do
+    FakeDelivery.set_listener(self())
+    on_exit(fn -> FakeDelivery.set_listener(nil) end)
+
+    org = org_with_sso!()
+    user = user_fixture(email: "sso-recover@example.com")
+    {:ok, _} = Memberships.put_org_member(org.id, user.id, "member")
+    target = "/orgs/#{org.slug}/projects/some-id/connections?section=slack"
+
+    redirect_conn = get(conn, target)
+    location = redirected_to(redirect_conn, 302)
+    login_html = redirect_conn |> recycle() |> get(location) |> html_response(200)
+
+    assert [_, raw_href] = Regex.run(~r/href="(\/auth\/email[^"]*)"/, login_html)
+    email_href = String.replace(raw_href, "&amp;", "&")
+    email_uri = URI.parse(email_href)
+    assert email_uri.path == "/auth/email"
+    assert URI.decode_query(email_uri.query || "") == %{"return_to" => target}
+
+    email_conn = redirect_conn |> recycle() |> get(email_href)
+    email_html = html_response(email_conn, 200)
+    refute email_html =~ ~s(name="org_slug")
+
+    send_conn =
+      email_conn
+      |> recycle()
+      |> post("/auth/email/send", %{"email" => user.email, "return_to" => target})
+
+    assert redirected_to(send_conn, 302) == email_href
+
+    settle_receive({:workspace_links_delivered, %{email: delivered_email, entries: entries}})
+    assert delivered_email == user.email
+    assert Enum.any?(entries, &(&1.org_slug == org.slug and &1.kind == :sso))
+  end
+
+  test "login page infers org from return_to when o is omitted and respects explicit o", %{
+    conn: conn
+  } do
+    org = org_fixture(name: "Path Org")
+    other = org_fixture(name: "Explicit Org")
+    return_to = "/orgs/#{org.slug}/projects"
+
+    inferred = conn |> get("/login", %{"return_to" => return_to}) |> html_response(200)
+    assert inferred =~ org.name
+    assert inferred =~ ~s(type="hidden" name="org_slug" value="#{org.slug}")
+    assert inferred =~ ~s(data-disabled="true")
+
+    explicit =
+      conn
+      |> recycle()
+      |> get("/login", %{"o" => other.slug, "return_to" => return_to})
+      |> html_response(200)
+
+    assert explicit =~ other.name
+    assert explicit =~ ~s(type="hidden" name="org_slug" value="#{other.slug}")
+    refute explicit =~ org.name
+  end
+
+  test "unknown org path falls back to the standard org slug input", %{conn: conn} do
+    redirect_conn = get(conn, "/orgs/no-such-org/projects")
+    location = redirected_to(redirect_conn, 302)
+
+    html = redirect_conn |> recycle() |> get(location) |> html_response(200)
+    assert html =~ ~s(action="/auth/start")
+    assert Regex.match?(~r/<input[^>]*type="text"[^>]*name="org_slug"/s, html)
+    refute html =~ ~s(type="hidden" name="org_slug")
+    assert html =~ ~s(data-disabled="true")
+  end
+
+  test "non-org, invalid UTF-8, and traversal return_to paths do not infer an org slug", %{
+    conn: conn
+  } do
+    for path <- [
+          "/orgs",
+          "/cli/device-login/ABCDEFGH",
+          "https://evil.example.com/orgs/foo",
+          "/orgs/%ZZ/projects",
+          "/orgs/%FF/projects",
+          "/orgs/%2e%2e/projects",
+          "/orgs/foo%2Fbar/projects"
+        ] do
+      assert DashAuth.org_slug_from_return_to(path) == nil
+    end
+
+    invalid_utf8_html =
+      conn |> get("/login", %{"return_to" => "/orgs/%FF/projects"}) |> html_response(200)
+
+    assert Regex.match?(~r/<input[^>]*type="text"[^>]*name="org_slug"/s, invalid_utf8_html)
+    assert invalid_utf8_html =~ ~s(data-disabled="false")
+
+    redirect_conn = conn |> recycle() |> get("/cli/device-login/ABCDEFGH")
+    uri = URI.parse(redirected_to(redirect_conn, 302))
+    assert uri.path == "/login"
+    assert URI.decode_query(uri.query) == %{"return_to" => "/cli/device-login/ABCDEFGH"}
+  end
+
+  test "SSO-less org fallback to email login preserves o and return_to on back link", %{
+    conn: conn
+  } do
+    org = org_fixture()
+    return_to = "/orgs/#{org.slug}/projects"
+
+    fallback_conn =
+      conn
+      |> Phoenix.ConnTest.init_test_session(%{})
+      |> post("/auth/start", %{"org_slug" => org.slug, "return_to" => return_to})
+
+    fallback_location = redirected_to(fallback_conn, 302)
+    fallback_uri = URI.parse(fallback_location)
+    assert fallback_uri.path == "/auth/email"
+    assert URI.decode_query(fallback_uri.query) == %{"o" => org.slug, "return_to" => return_to}
+
+    html = fallback_conn |> recycle() |> get(fallback_location) |> html_response(200)
+    expected_href = "/login?" <> URI.encode_query(%{"o" => org.slug, "return_to" => return_to})
+    assert html =~ ~s(href="#{Plug.HTML.html_escape(expected_href)}")
   end
 
   defp org_with_sso! do

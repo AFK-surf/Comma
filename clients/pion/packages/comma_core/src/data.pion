@@ -38,11 +38,15 @@ fn Core::put_kept(self : Core, what : String, v : json::Json) -> Unit {
 // The lease opened, closed or moved to another session (from `publish`).
 fn Core::on_lease_changed(self : Core, before : Option[comma_protocol::SessionLease], after : Option[comma_protocol::SessionLease]) -> Unit {
   match before {
-    Some(_) => self.close_streams()
+    Some(_) => {
+      self.close_streams()
+      self.interrupt_repo_picker()
+    }
     None => ()
   }
   self.reset_desktop_flags()
   self.feed_lease_changed()
+  self.work_lease_changed()
   match after {
     None => ()
     Some(_) => {
@@ -98,8 +102,10 @@ fn Core::close_streams(self : Core) -> Unit {
     None => ()
   }
   self.tasks.stream_id = None
+  self.tasks.list_req_gen = self.tasks.list_req_gen + 1
   self.tasks.loading = false
   self.tasks.loading_more = false
+  self.cancel_task_list_retry()
   self.close_live_streams()
   self.ver_chats = self.ver_chats + 1
   self.ver_tasks = self.ver_tasks + 1
@@ -131,7 +137,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
   self.tasks.participants.clear()
   self.tasks.bound_workers.clear()
-  self.tasks.error = None
+  self.invalidate_task_list_reads()
   self.tasks.next_cursor = None
   self.tasks.loading_more = false
   self.tasks.facets = comma_protocol::no_task_facets()
@@ -234,13 +240,16 @@ pub fn Core::point_to_ask_enabled(self : Core) -> Bool {
 fn Core::on_workspaces(self : Core, v : json::Json, request~ : Int = 0) -> Unit {
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_workspace) {
     Ok(page) => {
-      self.note_lost(v, page.data)
+      let restored = self.note_lost(v, page.data)
       self.workspaces = page.data
       self.workspaces_error = None
       self.workspaces_answered = self.lease_gen()
       self.apply_desktop_flags(request, v)
       self.put_kept("workspaces", cacheable_workspaces(v))
       self.pick_default_workspace()
+      if restored {
+        self.refresh_tasks()
+      }
       // The account stream can deliver its snapshot before the group of the active workspace is known.
       self.live.locations.version = self.live.locations.version + 1
       self.ver_account = self.ver_account + 1
@@ -372,6 +381,7 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
   }
   self.ver_account = self.ver_account + 1
   if !same {
+    self.work_lease_changed()
     self.requests_workspaces_changed()
     self.ver_settings = self.ver_settings + 1
     match self.live.home.status {
@@ -394,12 +404,14 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     self.clear_session_history(self.chatx.cu_history)
     self.clear_worker_steps()
     self.devices.workspace = ""
+    self.close_repo_picker(true)
     self.devices.devices = []
     self.devices.loading = false
     self.devices.error = None
     self.devices.stillfail_catalog_gen = self.devices.stillfail_catalog_gen + 1
     self.devices.ver = self.devices.ver + 1
     self.tasks.items = []
+    self.invalidate_task_list_reads()
     self.tasks.station_items = []
     self.tasks.station_loading = false
     self.tasks.station_dirty = false
@@ -452,18 +464,33 @@ fn Core::refresh_tasks(self : Core) -> Unit {
     Some(w) => w
     None => return
   }
-  if !self.tasks.loading {
-    let gen = self.lease_gen()
-    match self.api_request("GET", comma_protocol::task_list_path(w.group_id, None), None, Pending::TaskList(gen, ws)) {
-      Some(_) => {
-        self.tasks.loading = true
-        self.ver_tasks = self.ver_tasks + 1
-      }
-      None => ()
-    }
-  }
+  self.fetch_task_list()
   self.refresh_station_tasks()
   self.ensure_tasks_stream(w.group_id)
+}
+
+fn Core::fetch_task_list(self : Core) -> Unit {
+  let ws = match self.current_workspace {
+    Some(ws) => ws
+    None => return
+  }
+  let w = match self.workspace(ws) {
+    Some(w) => w
+    None => return
+  }
+  if self.tasks.loading {
+    return
+  }
+  let gen = self.lease_gen()
+  let req_gen = self.tasks.list_req_gen
+  match self.api_request("GET", comma_protocol::task_list_path(w.group_id, None), None, Pending::TaskList(gen, ws, req_gen)) {
+    Some(_) => {
+      self.cancel_task_list_retry(reset_backoff=false)
+      self.tasks.loading = true
+      self.ver_tasks = self.ver_tasks + 1
+    }
+    None => ()
+  }
 }
 
 fn Core::refresh_station_tasks(self : Core) -> Unit {
@@ -529,11 +556,11 @@ fn Core::on_station_task_list_error(self : Core, ws : String, ws_gen : Int) -> U
   }
 }
 
-fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
-  self.tasks.loading = false
-  if self.current_workspace != Some(ws) {
+fn Core::on_task_list(self : Core, ws : String, req_gen : Int, v : json::Json) -> Unit {
+  if req_gen != self.tasks.list_req_gen || self.current_workspace != Some(ws) {
     return
   }
+  self.tasks.loading = false
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
     Ok(page) => {
       let ids : Array[String] = Array::with_capacity(page.data.length())
@@ -566,6 +593,7 @@ fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
       }
       self.tasks.first_ids = ids
       self.tasks.error = None
+      self.cancel_task_list_retry()
       // (the stream's backoff (`retry`) is the stream's own: a list read answered does not reset it, or the stream's
       // reconnect already timed under it would be dropped as stale)
       self.put_kept("tasks:" + ws, v)
@@ -614,11 +642,77 @@ fn Core::append_task_page(self : Core, page : comma_protocol::Page[comma_protoco
   None
 }
 
-fn Core::on_task_list_error(self : Core, ws : String, e : comma_protocol::ApiError) -> Unit {
+// list-errors.ts: the desktop host's upstream_unavailable means no answer, even when it carries a 502.
+fn list_error_code(e : comma_protocol::ApiError) -> String {
+  if e.code == "network" || e.code == "timeout" || e.code == "upstream_unavailable" {
+    "network_unavailable"
+  } else if e.code == "signed_out" || e.status == Some(401) || e.code == "session_changed" || e.code == "session_product_lease_unavailable" {
+    "session_product_lease_unavailable"
+  } else if e.code.starts_with("bad_response") {
+    "protocol_mismatch"
+  } else if e.code == "storage" {
+    "utility_unavailable"
+  } else {
+    "unknown"
+  }
+}
+
+// Tasks and Inbox distinguish a transport failure from a timeout. Both use the same words in the app.
+fn task_list_error_code(e : comma_protocol::ApiError) -> String {
+  if e.code == "network" || e.code == "timeout" { e.code } else { list_error_code(e) }
+}
+
+fn task_list_retryable(e : comma_protocol::ApiError) -> Bool {
+  match e.status {
+    Some(status) => status >= 500 || status == 429
+    None => list_error_code(e) == "network_unavailable"
+  }
+}
+
+fn Core::invalidate_task_list_reads(self : Core) -> Unit {
+  self.tasks.list_req_gen = self.tasks.list_req_gen + 1
   self.tasks.loading = false
-  if self.current_workspace == Some(ws) {
-    self.tasks.error = Some(e.code)
-    self.ver_tasks = self.ver_tasks + 1
+  self.tasks.error = None
+  self.cancel_task_list_retry()
+}
+
+fn Core::cancel_task_list_retry(self : Core, reset_backoff~ : Bool = true) -> Unit {
+  match self.tasks.list_retry_timer {
+    Some(tid) => self.cancel_timer(tid)
+    None => ()
+  }
+  self.tasks.list_retry_timer = None
+  self.tasks.list_retry_seq = self.tasks.list_retry_seq + 1
+  if reset_backoff {
+    self.tasks.list_retry = 0
+  }
+}
+
+fn Core::schedule_task_list_retry(self : Core, ws : String) -> Unit {
+  self.cancel_task_list_retry(reset_backoff=false)
+  let idx = if self.tasks.list_retry < RECONNECT_MS.length() { self.tasks.list_retry } else { RECONNECT_MS.length() - 1 }
+  self.tasks.list_retry = self.tasks.list_retry + 1
+  let seq = self.tasks.list_retry_seq
+  self.tasks.list_retry_timer = Some(self.set_timer(Timer::TaskListRetry(self.lease_gen(), ws, seq), RECONNECT_MS[idx]))
+}
+
+fn Core::on_task_list_retry(self : Core, gen : Int, ws : String, seq : Int) -> Unit {
+  if gen != self.lease_gen() || self.current_workspace != Some(ws) || seq != self.tasks.list_retry_seq || self.lease().is_none() {
+    return
+  }
+  self.tasks.list_retry_timer = None
+  self.fetch_task_list()
+}
+
+fn Core::on_task_list_error(self : Core, ws : String, req_gen : Int, e : comma_protocol::ApiError) -> Unit {
+  if req_gen != self.tasks.list_req_gen || self.current_workspace != Some(ws) {
+    return
+  }
+  self.tasks.loading = false
+  self.tasks.error = Some(task_list_error_code(e))
+  self.ver_tasks = self.ver_tasks + 1
+  if self.lease().is_some() && task_list_retryable(e) {
+    self.schedule_task_list_retry(ws)
   }
 }
 
@@ -761,7 +855,8 @@ fn Core::on_tasks_reconnect(self : Core, group : String, retry : Int) -> Unit {
   if retry != self.tasks.retry || self.tasks.stream_id.is_some() || self.lease().is_none() {
     return
   }
-  // A reconnect reads the list again: what changed while the stream was down shows.
+  // A reconnect intentionally refreshes the first page immediately (cancelling any queued list-retry timer
+  // without resetting its backoff until the read succeeds) so changes missed while the stream was down show.
   self.tasks.stream_group = ""
   ignore(group)
   self.refresh_tasks()

@@ -1054,5 +1054,71 @@ defmodule SalixAgent.PersonalIMSendTest do
       assert msg =~ ~s(scopes: ["chat:write"])
       refute msg =~ "capabilities:"
     end
+
+    test "P1-2: allowlisted execution binary error returns personal_im_send_failed instead of invalid_arguments",
+         env do
+      FakePort.put_state(%{
+        prepare_result: %{"allowlisted" => true},
+        execute_result: {:error, "channel_not_found"}
+      })
+
+      assert {:tool_failure, _body, "personal_im_send_failed", "user_reportable",
+              "channel_not_found", []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0MISSING",
+                   "text" => "hello"
+                 },
+                 env.ctx
+               )
+    end
+
+    test "P1-3: IMRouter surfaces unknown_delivery_outcome_do_not_retry as structured tool_failure",
+         env do
+      defmodule UnknownOutcomeProvider do
+        def provider_manual("slack"),
+          do: {:ok, %{"apis" => [%{"name" => "slack.send_dm", "safety" => "write"}]}}
+
+        def list_connects(_agent_id, _provider),
+          do:
+            {:ok, [%{"connect_id" => "cn_unk_1", "provider" => "slack", "status" => "connected"}]}
+
+        def call_api(_agent_id, _connect_id, _api, _params, _opts) do
+          {:error,
+           "unknown_delivery_outcome_do_not_retry: Delivery outcome is unknown. Do NOT resend."}
+        end
+
+        def call_api(_agent_id, _connect_id, _api, _params) do
+          {:error,
+           "unknown_delivery_outcome_do_not_retry: Delivery outcome is unknown. Do NOT resend."}
+        end
+      end
+
+      prev_provider = SystemsRuntime.get_env(:salix_agent, :im_provider_mod)
+      SystemsRuntime.put_env(:salix_agent, :im_provider_mod, UnknownOutcomeProvider)
+
+      on_exit(fn ->
+        if prev_provider,
+          do: SystemsRuntime.put_env(:salix_agent, :im_provider_mod, prev_provider),
+          else: SystemsRuntime.delete_env(:salix_agent, :im_provider_mod)
+      end)
+
+      assert {:tool_failure, _diag, "unknown_delivery_outcome_do_not_retry", "user_reportable",
+              summary, []} =
+               SalixAgent.Tools.ImRouter.call_dynamic_operation(
+                 "im_api.slack.send_dm",
+                 %{
+                   "connect_id" => "cn_unk_1",
+                   "user_id" => "U0ALICE",
+                   "recipient" => "alice@acme.test",
+                   "text" => "hello"
+                 },
+                 env.ctx
+               )
+
+      assert summary =~ "unknown_delivery_outcome_do_not_retry"
+    end
   end
 end

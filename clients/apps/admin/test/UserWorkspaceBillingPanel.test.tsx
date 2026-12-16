@@ -343,7 +343,7 @@ describe("UserWorkspaceBillingPanel", () => {
           idempotent: false,
         })
       ),
-      listPackageVersions: Effect.suspend(
+      listWorkspaceCreditPackageVersions: Effect.suspend(
         vi.fn().mockReturnValue(
           ok([
             {

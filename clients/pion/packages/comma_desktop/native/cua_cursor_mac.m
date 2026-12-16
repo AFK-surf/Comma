@@ -293,3 +293,26 @@ void comma_cua_cursor_shutdown(void) {
     panel = nil;
     tip = ring = nil;
 }
+
+// QuickCuaController.currentFrontmostApp, sampled for each submitted utterance.
+static int32_t copyAppName(NSString *bundle, NSString *name, char *out) {
+    if (!out || [bundle hasPrefix:@"surf.comma."]) return 0;
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSUInteger used = 0;
+    for (NSUInteger i = 0; i < trimmed.length;) {
+        NSRange range = [trimmed rangeOfComposedCharacterSequenceAtIndex:i];
+        NSData *part = [[trimmed substringWithRange:range] dataUsingEncoding:NSUTF8StringEncoding];
+        if (!part || used + part.length > 128) break;
+        memcpy(out + used, part.bytes, part.length);
+        used += part.length;
+        i = NSMaxRange(range);
+    }
+    return (int32_t)used;
+}
+
+int32_t comma_cua_active_app(char *out) {
+    @autoreleasepool {
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        return copyAppName(app.bundleIdentifier, app.localizedName, out);
+    }
+}

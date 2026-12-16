@@ -7,6 +7,8 @@
 //           idle-gap markers, click bar to select & scroll.
 // - P2-221: collapsible per-entry debug JSON detail (monospace; per-stage collapsible when merged from multiple records).
 // - P2-346: live SSE stream updates while Worker runs (wired in `comma_core` + `comma_bridge`, closed on tab close).
+// - P-151: a timeline bar's hover card (timeline/SessionTimelineHover.tsx): what it is and how it ended, its tool and
+//          operation, how long it took and its first token, when it began and ended, a model call's metrics.
 
 fn sh_accent(kind : String) -> Int64 {
   let c = comma_ui::colors()
@@ -264,29 +266,32 @@ fn sh_entry_summary_text(entry : comma_app_state::SessionHistoryEntry) -> String
   }
 }
 
-fn sh_model_metrics_row(parent : view::View, mt : comma_app_state::SessionHistoryModelMetrics) -> Unit {
+// (SessionModelMetrics: `detail` (a hover card's) says no TTFT, which the card says above, counts in full, and the cache
+// read and written)
+fn sh_model_metrics_row(parent : view::View, mt : comma_app_state::SessionHistoryModelMetrics, detail~ : Bool = false) -> Unit {
+  let tokens = fn(n : Int64) { if detail { credits_words(n) } else { sh_format_compact_tokens(n) } }
   let _ = parent.box(fn(row : view::View) -> Unit {
     let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
     if mt.model != "" {
       let _ = words_node(row, fn() { mt.model }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
     }
     match mt.ttft_ms {
-      Some(ttft) => {
+      Some(ttft) if !detail => {
         let d = comma_app_state::format_session_duration(ttft)
         let v = if d == "" { "0ms" } else { d }
         let _ = words_node(row, fn() { "TTFT " + v }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
       }
-      None => ()
+      _ => ()
     }
     match mt.input_tokens {
       Some(inp) => {
-        let _ = words_node(row, fn() { msg("session_model_input") + " " + sh_format_compact_tokens(inp) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        let _ = words_node(row, fn() { msg("session_model_input") + " " + tokens(inp) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
       }
       None => ()
     }
     match mt.output_tokens {
       Some(out) => {
-        let _ = words_node(row, fn() { msg("session_model_output") + " " + sh_format_compact_tokens(out) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        let _ = words_node(row, fn() { msg("session_model_output") + " " + tokens(out) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
       }
       None => ()
     }
@@ -296,6 +301,14 @@ fn sh_model_metrics_row(parent : view::View, mt : comma_app_state::SessionHistor
         let _ = words_node(row, fn() { msg("session_model_cache") + " " + pct }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
       }
       _ => ()
+    }
+    for x in [("session_model_cache_read", mt.cache_read_tokens), ("session_model_cache_write", mt.cache_write_tokens)] {
+      match x.1 {
+        Some(n) if detail => {
+          let _ = words_node(row, fn() { msg(x.0) + " " + tokens(n) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
+        }
+        _ => ()
+      }
     }
   })
 }
@@ -482,6 +495,7 @@ fn sh_timeline_overview(
   zoom : signals::Signal[Option[(Double, Double)]],
   range : signals::Signal[Option[(Double, Double)]],
   on_select : (String) -> Unit,
+  inspect : (view::View, comma_app_state::SessionTimelineSpan) -> Unit,
 ) -> Unit {
   let tl_memo = signals::computed(fn(_was : Option[(comma_app_state::SessionTimelineModel, comma_app_state::SessionTimelineAxis)]) {
     let entries = entries_memo()
@@ -737,7 +751,9 @@ fn sh_timeline_overview(
             let tid = sp.target_id
             let is_sel = sel == tid
             let sp_kind = sp.kind
+            let this_span = sp
             let _ = layer.box(fn(bar_v : view::View) -> Unit {
+              inspect(bar_v, this_span)
               let _ = bar_v.over(view::Live::Is(true), edges=(Some(bx), Some(by), None, None))
                 .width(view::Live::Is(Some(bw))).height(view::Live::Is(Some(bh)))
                 .corners(view::Live::Is(Some((comma_tokens::radius_xxs, comma_tokens::radius_xxs, comma_tokens::radius_xxs, comma_tokens::radius_xxs))))
@@ -812,7 +828,9 @@ fn sh_timeline_overview(
 
 ///|
 /// Full Session History panel for one participant (`sidebar.pion` `session_history_panel`).
-pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, tab : comma_app_state::HistoryTab) -> Unit {
+pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, tab : comma_app_state::HistoryTab, layer? : comma_ui::Layer) -> Unit {
+  // (what floats over the panel: the window's layer where one is given, else one of the panel's own, laid over it last)
+  let float = match layer { Some(l) => l; None => comma_ui::Layer::new() }
   let conv = tab.conversation
   let part = tab.participant
   let scroll = view::Scroll::list()
@@ -904,7 +922,17 @@ pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, 
   let _ = parent.box(fn(root : view::View) -> Unit {
     let _ = root.fill().says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("session_history_title")))))
     // 1. Top 3-swim-lane timeline overview (P2-220)
-    sh_timeline_overview(root, fn() { entries_memo.get() }, clock_now_ms, selected, zoom, range, on_select)
+    sh_timeline_overview(root, fn() { entries_memo.get() }, clock_now_ms, selected, zoom, range, on_select, fn(bar : view::View, sp : comma_app_state::SessionTimelineSpan) {
+      // (one card per bar, following its entry, so a live record moves an open card)
+      comma_ui::hover_card_node(float, bar, fn(card : view::View) {
+        card.switch_by(fn() { entry_map.get().get(sp.target_id) }, fn(c : view::View, got : Option[comma_app_state::SessionHistoryEntry]) -> Unit {
+          match got {
+            Some(entry) => sh_inspector_node(c, sh_inspect(sp, entry, sh_destination_text(m, conv, entry)), entry.record.metrics)
+            None => ()
+          }
+        })
+      }, label=sp.id, delay=0.0, close_delay=100.0, width=256.0 + 28.0) // (`.comma-session-inspector` 256 wide in its bubble's `px-[14px] py-[12px]`)
+    })
 
     // 2. Ledger column header: Event | Summary | Timing
     let _ = root.box(fn(hdr : view::View) -> Unit {
@@ -1144,4 +1172,130 @@ pub fn session_history_view(parent : view::View, m : comma_app_state::AppModel, 
       )
     })
   })
+  if layer is None {
+    comma_ui::layer_node(parent, float)
+  }
+}
+
+///|
+/// What a timeline bar's hover card says (SessionTimelineHoverContent): its kind for its mark and its name, how it
+/// ended, its tool and operation, its words, how long it took (`Recorded time` where its end is not recorded, ""
+/// none) and its first token (`TTFT`, "" none), when it began and ended ("" not recorded), whether it is a model call,
+/// and whether to say its end is missing.
+#derive(Eq)
+pub struct SessionInspect {
+  kind : String
+  label : String
+  status : String
+  live : Bool
+  tool : String
+  operation : String
+  summary : String
+  duration_label : String
+  duration : String
+  ttft : String
+  start : String
+  end : String
+  model : Bool
+  missing_end : Bool
+}
+
+// (`compactDuration`: a second or more to the tenth)
+fn sh_compact_duration(ms : Int64) -> String {
+  comma_app_state::format_session_duration(if ms >= 1000L { (ms + 50L) / 100L * 100L } else { ms })
+}
+
+///|
+/// The hover card of span `sp` of `entry`, `operation` its destination and operation as the ledger says them.
+pub fn sh_inspect(sp : comma_app_state::SessionTimelineSpan, entry : comma_app_state::SessionHistoryEntry, operation : String) -> SessionInspect {
+  let ex = entry.record.execution
+  let point = sp.shape == "point"
+  let unknown_end = sp.shape == "open" || (sp.lane == 1 && ex is None) || (point && entry.kind == "running")
+  let live = match ex { Some(e) => e.live; None => false }
+  let completed = match ex { Some(e) => e.completed_at_ms; None => None }
+  let label = if sp.lane == 1 { msg("session_item_model") } else if sp.lane == 2 { msg("session_timeline_tools") } else { sh_entry_label(entry) }
+  let item_label = sh_entry_label(entry)
+  let status = if live { msg("session_item_running") } else if completed is Some(_) { if entry.kind == "error" || entry.kind == "cancelled" { item_label } else { msg("session_item_success") } } else if unknown_end { msg("session_inspector_unfinished") } else { "" }
+  let tool_name = entry.tools.join(" · ")
+  let summary = if entry.summary != "" { entry.summary } else { sh_resolve_summary_code(entry.summary_code) }
+  let first = match ex { Some(e) if e.lane == "model" => e.first_token_at_ms; _ => None }
+  let ttft = match first { Some(ft) => { let d = sh_compact_duration(ft - sp.start_ms.to_int64()); if d == "" { "0ms" } else { d } }; None => "" }
+  SessionInspect::{
+    kind: if sp.lane == 1 { "model" } else { sp.kind },
+    label,
+    status: if status != label { status } else { "" },
+    live,
+    tool: if tool_name != "" { sh_entry_action(entry) } else { "" },
+    operation,
+    summary: if summary != item_label && summary != tool_name && summary != label && summary != entry.operation { summary } else { "" },
+    duration_label: if !live && completed is None { msg("session_inspector_observed") } else { msg("session_inspector_duration") },
+    duration: if point { "" } else if live { sh_compact_duration((sp.end_ms - sp.start_ms).to_int64()) } else { match ex { Some(e) => sh_compact_duration(e.duration_ms); None => "" } },
+    ttft,
+    start: comma_app_state::session_local_time_short(sp.start_ms.to_int64()),
+    end: match completed { Some(c) => comma_app_state::session_local_time_short(c); None => "" },
+    model: sp.lane == 1,
+    missing_end: unknown_end && !live,
+  }
+}
+
+// (`.comma-session-inspector`, in its bubble's `px-[14px] py-[12px]`: `flex-col gap-[8px]`, `text-[12px] leading-[1.5] text-primary`: its heading (its kind's
+// mark `size-[7px] rounded-[2px]` and name `font-semibold`, and how it ended in a pill `px-[6px] py-[2px] rounded-[4px]
+// bg-secondary text-[10px] text-secondary`, a live one in warning), its tool `text-[14px] font-semibold`, operation, words
+// `text-secondary` (3 lines), its numbers in a `bg-secondary rounded-[6px] px-[10px] py-[8px]` grid of two (each its
+// name `text-[11px] text-tertiary` over its value `text-[16px] font-medium`), when `text-[10px]/[16px] font-mono
+// text-tertiary`, a model call's metrics, and a note `text-[11px] text-tertiary`)
+fn sh_inspector_node(card : view::View, x : SessionInspect, metrics : Option[comma_app_state::SessionHistoryModelMetrics]) -> Unit {
+  let body = role_of(12.0, 18.0)
+  let small = role_of(11.0, 16.5)
+  let _ = card.gap(view::Live::Is(8.0)).padding(view::Live::Is((14.0, 12.0, 14.0, 12.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label=x.label))))
+  let _ = card.box(fn(head : view::View) -> Unit {
+    let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+    let _ = head.box(fn(mark : view::View) -> Unit { let _ = mark.width(view::Live::Is(Some(7.0))).height(view::Live::Is(Some(7.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() { sh_accent(x.kind) })) })
+    let _ = words_node(head, fn() { x.label }, body, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_semibold, max_lines=1)
+    let _ = spring_node(head)
+    if x.status != "" {
+      let _ = head.box(fn(pill : view::View) -> Unit {
+        let _ = pill.shrink(view::Live::Is(0.0)).padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() { let c = comma_ui::colors(); if x.live { comma_ui::alpha(c.utility_warning_700, 0.09) } else { c.bg_secondary } }))
+        let _ = words_node(pill, fn() { x.status }, role_of(10.0, 15.0), fn() { let c = comma_ui::colors(); if x.live { c.utility_warning_700 } else { c.text_secondary } })
+      })
+    }
+  })
+  for line in [(x.tool, role_of(14.0, 21.0), comma_tokens::weight_semibold, false, 0), (x.operation, body, comma_tokens::weight_regular, false, 0), (if x.summary != x.operation { x.summary } else { "" }, body, comma_tokens::weight_regular, true, 3)] {
+    if line.0 != "" {
+      let _ = words_node(card, fn() { line.0 }, line.1, fn() { let c = comma_ui::colors(); if line.3 { c.text_secondary } else { c.text_primary } }, weight=line.2, wrap=true, max_lines=line.4)
+    }
+  }
+  if x.duration != "" || x.ttft != "" {
+    let _ = card.box(fn(grid : view::View) -> Unit {
+      let _ = grid.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).padding(view::Live::Is((10.0, 8.0, 10.0, 8.0))).margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).radius(view::Live::Is(6.0)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      let metric = fn(name : String, value : String) {
+        let _ = grid.box(fn(cell : view::View) -> Unit {
+          // (both values on one line where a name wraps: each at its cell's foot)
+          let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0)).lies_along(view::Live::Is(view::Lies::End))
+          let _ = words_node(cell, fn() { name }, small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          let _ = cell.box(fn(v : view::View) -> Unit { let _ = v.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(value), color: comma_ui::colors().text_primary, tabular: Some(true) }] }), look=comma_ui::words_in(role_of(16.0, 24.0), weight=comma_tokens::weight_medium)) })
+        })
+      }
+      if x.duration != "" {
+        metric(x.duration_label, x.duration)
+      }
+      if x.ttft != "" {
+        metric(msg("session_inspector_ttft"), x.ttft)
+      }
+    })
+  }
+  let _ = card.box(fn(time : view::View) -> Unit {
+    let _ = time.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+    let words = if x.end != "" { [x.start, "→", x.end] } else { [x.start] }
+    for w in words {
+      let _ = time.box(fn(t : view::View) -> Unit { let _ = t.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(w), mono: true, color: comma_ui::colors().text_tertiary, tabular: Some(true) }] }), look=comma_ui::words_in(role_of(10.0, 16.0))) })
+    }
+    let _ = time.says(view::Live::Is(Some(view::said(view::Role::Text, label=msg("session_inspector_start") + " " + x.start + (if x.end != "" { " · " + msg("session_inspector_end") + " " + x.end } else { "" })))))
+  })
+  if x.model && metrics is Some(mt) {
+    sh_model_metrics_row(card, mt, detail=true)
+  }
+  if x.missing_end {
+    let _ = words_node(card, fn() { msg("session_inspector_missing_end") }, small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+  }
 }

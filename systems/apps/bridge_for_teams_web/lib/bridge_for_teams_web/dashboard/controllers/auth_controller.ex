@@ -70,15 +70,16 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
     if conn.assigns[:current_user] do
       redirect(conn, to: return_to || "/")
     else
-      org = login_org(params)
+      org_slug = login_org_slug(params, return_to)
+      org = login_org(org_slug)
 
       render(conn, :login,
         error: Phoenix.Flash.get(conn.assigns.flash, :error),
         layout: false,
         org: org,
         lark_sign_in: lark_sign_in?(org),
-        org_slug: params["o"],
-        shortcuts_disabled: login_shortcuts_disabled?(params),
+        org_slug: org_slug,
+        shortcuts_disabled: is_binary(org_slug) and org_slug != "",
         return_to: return_to
       )
     end
@@ -1153,14 +1154,23 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
     end
   end
 
-  defp login_org(%{"o" => slug}) when is_binary(slug) and slug != "" do
+  defp login_org_slug(%{"o" => slug}, return_to) when is_binary(slug) do
+    case String.trim(slug) do
+      "" -> DashAuth.org_slug_from_return_to(return_to)
+      trimmed -> trimmed
+    end
+  end
+
+  defp login_org_slug(_params, return_to), do: DashAuth.org_slug_from_return_to(return_to)
+
+  defp login_org(slug) when is_binary(slug) and slug != "" do
     case Orgs.get_org_by_slug(slug) do
       {:ok, org} -> org
       {:error, :not_found} -> nil
     end
   end
 
-  defp login_org(_params), do: nil
+  defp login_org(_slug), do: nil
 
   # The page of one organization names Lark on its button when that
   # organization signs in with Lark.
@@ -1168,11 +1178,6 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthController do
     do: match?(%{provider: "lark"}, Orgs.get_sso_connection(org_id))
 
   defp lark_sign_in?(_org), do: false
-
-  defp login_shortcuts_disabled?(%{"o" => slug}) when is_binary(slug),
-    do: String.trim(slug) != ""
-
-  defp login_shortcuts_disabled?(_params), do: false
 
   defp finish_login(conn, token, _user, _org_id, return_to) when is_binary(return_to) do
     conn

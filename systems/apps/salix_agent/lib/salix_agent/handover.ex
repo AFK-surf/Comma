@@ -34,6 +34,14 @@ defmodule SalixAgent.Handover do
   `config :salix_agent, :handover` (every key optional):
 
     * `cold_cache` — Group default for cold-cache handover (default `true`).
+    * `cold_marginal_mode` — when `true`, evaluate `cold_cache` using marginal
+      evictable tokens and net cache-write cost savings (`keep_cost -
+      handover_cost >= threshold`) rather than legacy total-token sizing
+      (default `false`, preserving bit-for-bit legacy behavior).
+    * `marginal_min_tokens` — optional minimum evictable tokens required in
+      marginal mode (defaults to `50_000`).
+    * `recovery_overhead_tokens` — estimated tokens of the new generation's
+      handover preamble / recovery overhead (default `1_350`).
     * `cold_threshold_usd` — reread cost threshold (default `1.0`); `0` hands
       over for every expired cache.
     * `context_cap` — `[{min_window, cap}]`: the soft cap for models whose
@@ -47,7 +55,8 @@ defmodule SalixAgent.Handover do
   no cost.
 
   An Agent control record may override the Group default with its own
-  `"handover"` map (`"cold_cache"`, `"cold_threshold_usd"`, `"context_cap"`).
+  `"handover"` map (`"cold_cache"`, `"cold_marginal_mode"`,
+  `"cold_threshold_usd"`, `"context_cap"`).
   A Session may choose for itself (`handover_cold_cache`): `true` or `false`
   wins over every default.
   """
@@ -79,6 +88,7 @@ defmodule SalixAgent.Handover do
   @default_ttl_ms 300_000
   @claude_ttl_ms 3_600_000
   @default_caps [{1_000_000, 300_000}]
+  @default_recovery_overhead_tokens 1_350
 
   @doc """
   Start a new context generation now. `mode` is `:handover` (read back what
@@ -131,29 +141,193 @@ defmodule SalixAgent.Handover do
   """
   @spec facts(session_state() | nil, term(), map()) :: map()
   def facts(session, llm_opts, extra \\ %{}) do
+    {active_facts, _legacy_facts, _marginal_facts, _snapshot, _expired?} =
+      eval_facts(session, llm_opts, extra, false)
+
+    active_facts
+  end
+
+  @doc false
+  # Activation-entry facts evaluation for `InternalSessionActor`: keeps
+  # warm-cache paths on a single-pass observed-call check without live-window
+  # projection or JSON sizing, and on expired caches returns a pending
+  # `session_handover_policy_eval` payload for the actor to emit once at a
+  # real terminal commit point (`:await` or `compact_round`), never during a
+  # discarded `activate_fast` fallback.
+  @spec eval_for_activation(session_state() | nil, term(), map(), map()) ::
+          {map(), map() | nil, map() | nil}
+  def eval_for_activation(session, llm_opts, extra, meta) when is_map(meta) do
+    already_logged? = Map.get(meta, :already_logged?, false) == true
+    need_shadow? = not already_logged? and not is_nil(session)
+
+    {active_facts, legacy_facts, marginal_facts, snapshot, expired?} =
+      eval_facts(session, llm_opts, extra, need_shadow?, Map.get(meta, :system_prompt))
+
+    pending_eval =
+      if need_shadow? and expired? and is_map(snapshot) do
+        legacy_reason = InternalSession.query(session, :handover_reason, legacy_facts)
+        marginal_reason = InternalSession.query(session, :handover_reason, marginal_facts)
+        generation = InternalSession.get(session, :summary_sequence) || 0
+
+        Map.merge(snapshot, %{
+          agent_id: meta[:agent_id],
+          session_id: meta[:session_id],
+          generation: generation,
+          legacy_reason: legacy_reason,
+          marginal_reason: marginal_reason,
+          disagree: legacy_reason != marginal_reason
+        })
+      else
+        nil
+      end
+
+    {active_facts, snapshot, pending_eval}
+  end
+
+  @doc false
+  @spec emit_shadow_eval(map() | nil) :: :ok
+  def emit_shadow_eval(nil), do: :ok
+
+  def emit_shadow_eval(%{} = payload) do
+    CommaLog.log("session_handover_policy_eval", payload)
+    :ok
+  end
+
+  defp eval_facts(session, llm_opts, extra, need_shadow?, fallback_prompt \\ nil) do
     config = config()
     agent = agent_settings(llm_opts)
     window = context_window(llm_opts)
-    tokens = if session, do: InternalSession.observed_prompt_tokens(session), else: 0
     model = llm_opt(llm_opts, :model)
+    model_text = text(model)
     protocol = llm_opt(llm_opts, :protocol)
+    ttl = ttl_ms(config, protocol, model)
+    marginal_mode? = cold_marginal_mode?(config, agent)
+    now_ms = SystemsClock.system_time(:millisecond)
 
-    %{
-      "now_ms" => SystemsClock.system_time(:millisecond),
-      "cache_ttl_ms" => ttl_ms(config, protocol, model),
-      "reread_cost_micros" => reread_cost(text(model), tokens),
-      "cold_threshold_micros" =>
-        usd_micros(Map.get(agent, "cold_threshold_usd", config[:cold_threshold_usd])),
-      "cold_override" => session_override(session),
-      "cold_enabled" => Map.get(agent, "cold_cache", Keyword.get(config, :cold_cache, true)),
-      "context_tokens" => window,
-      "context_cap" => Map.get(agent, "context_cap") || cap_for(config, window),
-      "profile_id" => text(llm_opt(llm_opts, :profile_id)),
-      "model" => text(model),
-      "protocol" => text(protocol)
-    }
-    |> Map.merge(extra)
+    threshold_micros =
+      usd_micros(Map.get(agent, "cold_threshold_usd", config[:cold_threshold_usd]))
+
+    extra_clean =
+      Map.drop(extra, [
+        "static_prefix_tokens",
+        "kept_observed_tokens",
+        "new_evictable_tokens",
+        "new_kept_tokens",
+        "has_boundary"
+      ])
+
+    # Single-pass observed-call check reusing Lean `HandoverPolicy.expired`
+    # without live-window projection or JSON sizing on warm caches.
+    timing_facts = Map.merge(%{"now_ms" => now_ms, "cache_ttl_ms" => ttl}, extra_clean)
+
+    observed_call =
+      if session,
+        do: InternalSession.query(session, :handover_observed_call, timing_facts),
+        else: nil
+
+    observed_tokens = (observed_call && observed_call["tokens"]) || 0
+    expired? = (observed_call && observed_call["expired"]) == true
+    legacy_reread_cost = reread_cost(model_text, observed_tokens)
+
+    legacy_facts =
+      %{
+        "now_ms" => now_ms,
+        "cache_ttl_ms" => ttl,
+        "reread_cost_micros" => legacy_reread_cost,
+        "cold_threshold_micros" => threshold_micros,
+        "cold_override" => session_override(session),
+        "cold_enabled" => Map.get(agent, "cold_cache", Keyword.get(config, :cold_cache, true)),
+        "context_tokens" => window,
+        "context_cap" => Map.get(agent, "context_cap") || cap_for(config, window),
+        "profile_id" => text(llm_opt(llm_opts, :profile_id)),
+        "model" => model_text,
+        "protocol" => text(protocol)
+      }
+      |> Map.merge(extra_clean)
+
+    effective_ttl = legacy_facts["cache_ttl_ms"]
+
+    has_test_override? =
+      Map.has_key?(extra, "kept_observed_tokens") or
+        Map.has_key?(extra, "new_evictable_tokens") or
+        Map.has_key?(extra, "new_kept_tokens") or
+        Map.has_key?(extra, "has_boundary") or
+        Map.has_key?(extra, "static_prefix_tokens")
+
+    compute_marginal? =
+      (expired? or has_test_override?) and (marginal_mode? or need_shadow?)
+
+    if compute_marginal? do
+      prefix_tokens = static_prefix_tokens(session, extra, fallback_prompt)
+
+      {has_boundary, kept_observed, new_evictable, new_kept} =
+        marginal_window(session, extra)
+
+      recovery_tokens = recovery_overhead_tokens(config, agent)
+      min_tokens = marginal_min_tokens(config, agent)
+
+      {evictable_tokens, keep_tokens, handover_tokens} =
+        if has_boundary do
+          {
+            max(0, observed_tokens - prefix_tokens - kept_observed) + new_evictable,
+            observed_tokens + new_evictable + new_kept,
+            prefix_tokens + kept_observed + new_kept + recovery_tokens
+          }
+        else
+          {
+            0,
+            observed_tokens + new_evictable + new_kept,
+            observed_tokens + new_evictable + new_kept + recovery_tokens
+          }
+        end
+
+      keep_cost = cold_write_cost(model_text, effective_ttl, keep_tokens)
+      handover_cost = cold_write_cost(model_text, effective_ttl, handover_tokens)
+      priced? = is_integer(keep_cost) and is_integer(handover_cost)
+      net_savings = if priced?, do: max(0, keep_cost - handover_cost), else: nil
+
+      marginal_additions =
+        %{"evictable_tokens" => evictable_tokens}
+        |> maybe_put_fact("marginal_min_tokens", min_tokens)
+        |> then(fn map ->
+          if priced? do
+            map
+            |> Map.put("keep_cost_micros", keep_cost)
+            |> Map.put("handover_cost_micros", handover_cost)
+          else
+            map
+          end
+        end)
+
+      marginal_facts = Map.merge(legacy_facts, marginal_additions)
+      active_facts = if marginal_mode?, do: marginal_facts, else: legacy_facts
+
+      # Use `_tok` suffix so `CommaLog`'s secret-key redactor (`~r/token/i`) keeps integer counts intact.
+      snapshot = %{
+        cold_marginal_mode: marginal_mode?,
+        has_boundary: has_boundary,
+        observed_tok: observed_tokens,
+        static_prefix_tok: prefix_tokens,
+        kept_observed_tok: kept_observed,
+        new_evictable_tok: new_evictable,
+        new_kept_tok: new_kept,
+        evictable_tok: evictable_tokens,
+        legacy_reread_cost_micros: legacy_reread_cost,
+        keep_cost_micros: keep_cost,
+        handover_cost_micros: handover_cost,
+        net_savings_micros: net_savings,
+        threshold_micros: threshold_micros || 1_000_000,
+        priced: priced?
+      }
+
+      {active_facts, legacy_facts, marginal_facts, snapshot, expired?}
+    else
+      {legacy_facts, legacy_facts, legacy_facts, nil, expired?}
+    end
   end
+
+  defp maybe_put_fact(map, _key, nil), do: map
+  defp maybe_put_fact(map, key, value), do: Map.put(map, key, value)
 
   @doc "The soft context cap for a window, or `nil`."
   @spec context_cap(term()) :: pos_integer() | nil
@@ -190,6 +364,102 @@ defmodule SalixAgent.Handover do
     case InternalSession.get(session, :handover_cold_cache) do
       value when is_boolean(value) -> value
       _ -> nil
+    end
+  end
+
+  defp cold_marginal_mode?(config, agent) do
+    case Map.get(agent, "cold_marginal_mode") do
+      value when is_boolean(value) -> value
+      _ -> Keyword.get(config, :cold_marginal_mode, false) == true
+    end
+  end
+
+  defp static_prefix_tokens(session, extra, fallback_prompt) do
+    case Map.get(extra, "static_prefix_tokens") do
+      n when is_integer(n) and n >= 0 ->
+        n
+
+      _ ->
+        prompt =
+          case session && InternalSession.get(session, :system_prompt) do
+            p when is_binary(p) and byte_size(p) > 0 -> p
+            _ -> fallback_prompt
+          end
+
+        if is_binary(prompt) and byte_size(prompt) > 0,
+          do: div(byte_size(prompt) + 3, 4),
+          else: 0
+    end
+  end
+
+  defp marginal_window(session, extra) do
+    empty = %{
+      "has_boundary" => false,
+      "kept_observed_tokens" => 0,
+      "new_evictable_tokens" => 0,
+      "new_kept_tokens" => 0
+    }
+
+    from_kernel =
+      if is_nil(session) do
+        empty
+      else
+        case InternalSession.query(session, :handover_marginal_window) do
+          %{} = map -> map
+          _ -> empty
+        end
+      end
+
+    has_boundary =
+      case Map.get(extra, "has_boundary") do
+        b when is_boolean(b) -> b
+        _ -> from_kernel["has_boundary"] == true
+      end
+
+    kept_observed =
+      case Map.get(extra, "kept_observed_tokens") do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> from_kernel["kept_observed_tokens"] || 0
+      end
+
+    new_evictable =
+      case Map.get(extra, "new_evictable_tokens") do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> from_kernel["new_evictable_tokens"] || 0
+      end
+
+    new_kept =
+      case Map.get(extra, "new_kept_tokens") do
+        n when is_integer(n) and n >= 0 -> n
+        _ -> from_kernel["new_kept_tokens"] || 0
+      end
+
+    {has_boundary, kept_observed, new_evictable, new_kept}
+  end
+
+  defp recovery_overhead_tokens(config, agent) do
+    case Map.get(agent, "recovery_overhead_tokens") do
+      n when is_integer(n) and n >= 0 ->
+        n
+
+      _ ->
+        case Keyword.get(config, :recovery_overhead_tokens) do
+          n when is_integer(n) and n >= 0 -> n
+          _ -> @default_recovery_overhead_tokens
+        end
+    end
+  end
+
+  defp marginal_min_tokens(config, agent) do
+    case Map.get(agent, "marginal_min_tokens") do
+      n when is_integer(n) and n >= 0 ->
+        n
+
+      _ ->
+        case Keyword.get(config, :marginal_min_tokens) do
+          n when is_integer(n) and n >= 0 -> n
+          _ -> nil
+        end
     end
   end
 
@@ -238,6 +508,37 @@ defmodule SalixAgent.Handover do
 
   defp reread_cost(_model, _tokens), do: nil
 
+  defp cold_write_cost(model, _ttl, 0) when is_binary(model) do
+    if is_integer(reread_cost(model, 1)), do: 0, else: nil
+  end
+
+  defp cold_write_cost(model, ttl, tokens) when is_binary(model) and tokens > 0 do
+    usage =
+      if is_integer(ttl) and ttl >= @claude_ttl_ms do
+        %{
+          "prompt_tokens" => tokens,
+          "completion_tokens" => 0,
+          "cache_read_input_tokens" => 0,
+          "cache_write_input_tokens" => tokens,
+          "cache_write_1h_input_tokens" => tokens
+        }
+      else
+        %{
+          "prompt_tokens" => tokens,
+          "completion_tokens" => 0,
+          "cache_read_input_tokens" => 0,
+          "cache_write_input_tokens" => tokens
+        }
+      end
+
+    case ModelReferencePrices.estimate(model, usage) do
+      usd when is_number(usd) and usd >= 0 -> round(usd * 1_000_000)
+      _ -> reread_cost(model, tokens)
+    end
+  end
+
+  defp cold_write_cost(_model, _ttl, _tokens), do: nil
+
   defp cap_for(config, window) do
     config
     |> Keyword.get(:context_cap, @default_caps)
@@ -271,7 +572,10 @@ defmodule SalixAgent.Handover do
       context: context,
       session: session,
       state: revision_state(context) || session,
-      opts: opts
+      opts: opts,
+      shadow_eval_logged?: Keyword.get(opts, :shadow_eval_logged?, false) == true,
+      last_eval_snapshot: Keyword.get(opts, :last_eval_snapshot),
+      pending_shadow_eval: Keyword.get(opts, :pending_shadow_eval)
     }
   end
 
@@ -285,9 +589,33 @@ defmodule SalixAgent.Handover do
   # `{:result, result}` is the handover's result for its continuation.
   def perform(host, driver, effect) do
     case effect do
-      {:compaction_facts, _mode} ->
+      {:compaction_facts, mode} ->
         llm_opts = resolve_llm_opts(host)
-        {:answer, facts(host.state, llm_opts, keepalive_facts(host.opts)), host, driver}
+
+        need_shadow? =
+          mode == :maybe_compact and not Map.get(host, :shadow_eval_logged?, false) and
+            is_nil(Map.get(host, :pending_shadow_eval))
+
+        {active_facts, legacy_facts, marginal_facts, snapshot, expired?} =
+          eval_facts(
+            host.state,
+            llm_opts,
+            keepalive_facts(host.opts),
+            need_shadow?,
+            Keyword.get(host.opts, :system_prompt)
+          )
+
+        host =
+          host
+          |> Map.put(:last_llm_opts, llm_opts)
+          |> then(fn h ->
+            if is_nil(Map.get(h, :last_eval_snapshot)) and is_map(snapshot),
+              do: Map.put(h, :last_eval_snapshot, snapshot),
+              else: h
+          end)
+          |> maybe_log_shadow_eval(mode, legacy_facts, marginal_facts, snapshot, expired?)
+
+        {:answer, active_facts, host, driver}
 
       {:commit, events, opts, mode} ->
         commit(host, driver, events, opts, mode)
@@ -356,16 +684,67 @@ defmodule SalixAgent.Handover do
     end
   end
 
+  defp maybe_log_shadow_eval(
+         host,
+         mode,
+         legacy_facts,
+         marginal_facts,
+         snapshot,
+         expired?
+       ) do
+    cond do
+      Map.get(host, :shadow_eval_logged?, false) ->
+        host
+
+      is_map(Map.get(host, :pending_shadow_eval)) ->
+        emit_shadow_eval(host.pending_shadow_eval)
+
+        host
+        |> Map.put(:shadow_eval_logged?, true)
+        |> Map.put(:pending_shadow_eval, nil)
+
+      mode == :maybe_compact and expired? and not is_nil(host.state) and is_map(snapshot) and
+          InternalSession.query(host.state, :context_overflow_pending?) != true ->
+        legacy_reason = InternalSession.query(host.state, :handover_reason, legacy_facts)
+        marginal_reason = InternalSession.query(host.state, :handover_reason, marginal_facts)
+        generation = InternalSession.get(host.state, :summary_sequence) || 0
+
+        emit_shadow_eval(
+          Map.merge(snapshot, %{
+            agent_id: host.agent_id,
+            session_id: host.session_id,
+            generation: generation,
+            legacy_reason: legacy_reason,
+            marginal_reason: marginal_reason,
+            disagree: legacy_reason != marginal_reason
+          })
+        )
+
+        Map.put(host, :shadow_eval_logged?, true)
+
+      true ->
+        host
+    end
+  end
+
   defp log_handover(host, events) do
     case Enum.find(events, &(&1["type"] == "handover")) do
       %{"handover" => preamble} ->
-        CommaLog.log("session_handover", %{
+        base = %{
           agent_id: host.agent_id,
           session_id: host.session_id,
           generation: preamble["generation"],
           reason: preamble["reason"],
           mode: preamble["mode"]
-        })
+        }
+
+        payload =
+          case Map.get(host, :last_eval_snapshot) do
+            %{} = cached -> Map.merge(cached, base)
+            _ -> base
+          end
+
+        CommaLog.log("session_handover", payload)
 
       _ ->
         :ok

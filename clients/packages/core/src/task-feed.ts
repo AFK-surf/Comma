@@ -53,6 +53,7 @@ import {
   type TaskWorkspace,
 } from "./contract.ts";
 import { API_LANE, type Ctx, Live } from "./ctx.ts";
+import { listErrorCode } from "./list-errors.ts";
 import { readEvents } from "./sse.ts";
 import type { Tasks } from "./tasks.ts";
 import type { Workspaces } from "./workspaces.ts";
@@ -152,21 +153,6 @@ function feedEntry(raw: RawTaskFeedEntry): TaskFeedEntry {
     files,
     ...(raw.pull_request ? { pullRequest: raw.pull_request } : {}),
   };
-}
-
-function errorCode(error: CoreError): TaskFeedErrorCode {
-  if (error.code === "network" || error.code === "timeout")
-    return "network_unavailable";
-  if (
-    error.code === "signed_out" ||
-    error.status === 401 ||
-    error.code === "session_changed" ||
-    error.code === "session_product_lease_unavailable"
-  )
-    return "session_product_lease_unavailable";
-  if (error.code === "bad_response") return "protocol_mismatch";
-  if (error.code === "storage") return "utility_unavailable";
-  return "unknown";
 }
 
 function feedPagePath(
@@ -692,7 +678,7 @@ export class TaskFeed {
           this.#get(account, path, taskFeedPageSchema)
         );
         if (Result.isFailure(pageResult)) {
-          const code = errorCode(pageResult.failure);
+          const code = listErrorCode(pageResult.failure);
           if (
             i === 0 ||
             code === "session_product_lease_unavailable" ||
@@ -759,7 +745,7 @@ export class TaskFeed {
         Effect.sync(() => {
           if (account.closed) return;
           const state = this.#state(resolvedWorkspaceId, attention);
-          state.error = errorCode(error);
+          state.error = listErrorCode(error);
           this.#invalidate(resolvedWorkspaceId);
           if (!streamed && error.status !== 404) {
             const delay = RETRY_MS[Math.min(state.retry, RETRY_MS.length - 1)]!;
@@ -849,7 +835,7 @@ export class TaskFeed {
       this.#invalidate(workspace.id);
     }).pipe(
       Effect.mapError(
-        (error) => new CoreError(errorCode(error), error.message, error.status)
+        (error) => new CoreError(listErrorCode(error), error.message, error.status)
       ),
       (read) =>
         ctx.scheduler.ask(

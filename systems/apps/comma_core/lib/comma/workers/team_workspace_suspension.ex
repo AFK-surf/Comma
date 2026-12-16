@@ -71,45 +71,64 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
             # The teardown calls L4ES a few times per Group (the Workspace's and
             # each Collaborative Task Group it hosts), each call bounded, so the
             # lock's transaction has no overall timeout.
-            case TeamWorkspaces.with_workspace_lifecycle_lock(
-                   workspace_id,
-                   fn ->
-                     case Repo.get(Workspace, workspace_id) do
-                       %Workspace{kind: "team", status: "suspended", binding_version: current_v} =
-                           locked_ws
-                       when current_v <= binding_version ->
-                         payload = %{
-                           "id" => locked_ws.id,
-                           "salix_tenant_id" => locked_ws.salix_tenant_id,
-                           "default_group_id" => locked_ws.salix_group_id,
-                           "binding_id" => binding_id,
-                           "binding_version" => binding_version,
-                           "skip_connector_revocation" => true
-                         }
+            lock_result =
+              TeamWorkspaces.with_workspace_lifecycle_lock(
+                workspace_id,
+                fn ->
+                  case Repo.get(Workspace, workspace_id) do
+                    %Workspace{kind: "team", status: "suspended", binding_version: current_v} =
+                        locked_ws
+                    when current_v <= binding_version ->
+                      payload = %{
+                        "id" => locked_ws.id,
+                        "salix_tenant_id" => locked_ws.salix_tenant_id,
+                        "default_group_id" => locked_ws.salix_group_id,
+                        "binding_id" => binding_id,
+                        "binding_version" => binding_version,
+                        "skip_connector_revocation" => true
+                      }
 
-                         # The Drive key is revoked whatever the Salix teardown answered;
-                         # the first error is retried.
-                         case suspend_salix_scope(payload) do
-                           {:skip, :reactivated} = skip ->
-                             skip
+                      # The Drive key is revoked whatever the Salix teardown answered;
+                      # the first error is retried.
+                      case suspend_salix_scope(payload) do
+                        {:skip, :reactivated} = skip ->
+                          skip
 
-                           salix ->
-                             case {salix, revoke_drive_key(locked_ws, payload)} do
-                               {:ok, drive} -> drive
-                               {error, _drive} -> error
-                             end
-                         end
+                        salix ->
+                          {:confirmed, locked_ws,
+                           Enum.find(
+                             [salix, revoke_drive_key(locked_ws, payload)],
+                             :ok,
+                             &(&1 != :ok)
+                           )}
+                      end
 
-                       _reactivated_or_deleted ->
-                         {:skip, :reactivated}
-                     end
-                   end,
-                   timeout: :infinity
-                 ) do
-              {:ok, :ok} -> :ok
-              {:ok, {:skip, :reactivated}} -> :ok
-              {:ok, {:error, reason}} -> {:error, reason}
-              {:error, reason} -> {:error, reason}
+                    _reactivated_or_deleted ->
+                      {:skip, :reactivated}
+                  end
+                end,
+                timeout: :infinity
+              )
+
+            case lock_result do
+              {:ok, {:skip, :reactivated}} ->
+                :ok
+
+              {:ok, {:confirmed, locked_ws, tx_result}} ->
+                # Execute SalixStore Standing Memory purge OUTSIDE `Comma.Repo.transaction`
+                # (zero cross-repo nested writes); monotonic `purged_binding_version` +
+                # reactivation guard ensure a late purge for `binding_version` never wipes `v+1`.
+                purge_res = purge_group_standing_memories(locked_ws, binding_version)
+                Enum.find([tx_result, purge_res], :ok, &(&1 != :ok))
+
+              {:ok, :ok} ->
+                :ok
+
+              {:ok, {:error, reason}} ->
+                {:error, reason}
+
+              {:error, reason} ->
+                {:error, reason}
             end
           else
             # Workspace was deleted or reactivated at a newer binding_version: skip IM/VM/Drive teardown.
@@ -188,6 +207,39 @@ defmodule Comma.Workers.TeamWorkspaceSuspension do
   end
 
   defp revoke_group_agent_vmm_registrations(_workspace, _binding_version), do: :ok
+
+  defp purge_group_standing_memories(
+         %Workspace{salix_group_id: group_id, salix_router_agent_id: agent_id},
+         binding_version
+       )
+       when is_binary(group_id) and group_id != "" do
+    opts =
+      []
+      |> then(fn acc ->
+        if is_integer(binding_version),
+          do: Keyword.put(acc, :binding_version, binding_version),
+          else: acc
+      end)
+      |> then(fn acc ->
+        if is_binary(agent_id) and agent_id != "",
+          do: Keyword.put(acc, :agent_ids, [agent_id]),
+          else: acc
+      end)
+
+    store =
+      SystemsRuntime.get_env(
+        :comma_core,
+        :standing_memory_store_mod,
+        SalixStore.CondensedWorkspaces
+      )
+
+    case store.purge_group_standing_memories(group_id, opts) do
+      {:ok, _epoch} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp purge_group_standing_memories(_workspace, _binding_version), do: :ok
 
   defp parse_suspended_at(unix, _fallback) when is_integer(unix), do: unix
 

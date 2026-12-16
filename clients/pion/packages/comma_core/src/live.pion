@@ -96,7 +96,7 @@ enum LiveReq {
   TaskPreview(String, String, Int, Int)
   // (conversation): a Task's status ended by hand, its run switched
   // (the Task, the instance of its conversation the command was asked under: `chat_instance`)
-  TaskStatusSet(String, Int)
+  TaskStatusSet(String, Int, Option[VoiceStop], Int64)
   TaskRunSet(String, Int)
   TaskFilesOf(String)
   // (conversation, the change's number, the labels it had)
@@ -113,9 +113,11 @@ enum LiveReq {
   // (workspace, catalog | profiles | agents)
   TaskModels(String, String)
   // (the Task request's key)
-  TaskRequest(String)
+  SwarmRead(String, String, Bool, Int)
+  TaskRequest(String, Bool)
   // (workspace, page, the read's number)
   CodingRepos(String, Int, Int)
+  RepoBrowse(String, Bool, Int)
   // (workspace, owner/name, the read's number)
   CodingBranches(String, String, Int)
   // (workspace, stations | devices)
@@ -687,6 +689,7 @@ fn Core::forget_live(self : Core) -> Unit {
   self.forget_team()
   self.forget_task_work()
   self.forget_voice_call()
+  self.forget_live_control()
   self.forget_agent_browser()
 }
 
@@ -778,6 +781,7 @@ fn Core::close_live_streams(self : Core) -> Unit {
   self.close_chat_more()
   self.close_team()
   self.forget_voice_call()
+  self.forget_live_control()
 }
 
 // A lease opened: what is shown is read again.
@@ -942,6 +946,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::PanelDismiss(id, rev) => self.panel_dismissed([(id, rev)])
     CoreCmd::PanelDismissMany(entries) => self.panel_dismissed(entries.to_array())
     CoreCmd::UpdateRuntime(key, ws, target, runtime, lang) => self.update_runtime(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, target, runtime, lang)
+    CoreCmd::CloseScreenDevice(key, view, instance) => self.close_screen_device(key, view, instance)
     CoreCmd::OpenScreenView(key, ws, device, screen, headers) => self.open_screen_view(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, headers.to_array())
     CoreCmd::OpenScreenDebug(key, ws, device, screen, action, query) => self.open_screen_debug(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, device, screen, action, query.to_array())
     CoreCmd::DuplexWrite(key, bytes) => self.duplex_write(key, bytes.to_bytes())
@@ -952,11 +957,19 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReadRuntimeUpdate(key, ws, station, runtime, lang) => self.read_runtime_update(key, if ws != "" { ws } else { self.current_workspace.unwrap_or("") }, station, runtime, lang)
     CoreCmd::ListTaskDevices(plugin) => self.list_task_devices(plugin)
     CoreCmd::ReadTaskModels => self.read_task_models()
+    CoreCmd::SendSwarm(key, org, swarm, text) => self.send_task_request(key, swarm, text, org=Some(org))
+    CoreCmd::SwarmDetail(id) => self.read_swarm(id, false)
+    CoreCmd::MoreSwarmSent(cursor) => self.read_swarm(cursor, true)
     CoreCmd::SendTaskRequest(key, grant, text) => self.send_task_request(key, grant, text)
     CoreCmd::KeepNewTaskChoice(ws, place, model) => self.keep_new_task_choice(ws, place, model)
     CoreCmd::KeepNewTaskStillfailRun(ws, dev, provider, model) => self.keep_new_task_stillfail_run(ws, dev, provider, model)
     CoreCmd::ReadCodingRepos => self.read_coding_repos()
     CoreCmd::MoreCodingRepos => self.more_coding_repos()
+    CoreCmd::OpenRepoPicker => self.open_repo_picker()
+    CoreCmd::CloseRepoPicker => self.close_repo_picker(false)
+    CoreCmd::MoreRepoOwners => self.browse_page(true)
+    CoreCmd::SearchRepos(o, k, q) => self.search_repos(o, k, q)
+    CoreCmd::MoreRepoSearch => self.browse_page(false)
     CoreCmd::ReadCodingBranches(owner, name) => self.read_coding_branches(owner, name)
     CoreCmd::ReadTaskMachines => self.read_task_machines()
     CoreCmd::HoldStations(ws, holder, on) => self.hold_stations(ws, holder, on)
@@ -1039,9 +1052,9 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::UpcomingMeetingsRead(ws, group, epoch) => self.on_upcoming_meetings_read(gen, ws, group, epoch, r, timed_out)
     LiveReq::TasksMore(ws, cursor) => {
       // (a next page not read is said so until it is asked again; one read lets go of the failure the last left)
-      if gen == self.lease_gen() {
+      if gen == self.lease_gen() && self.next_page_current(ws, cursor) {
         self.live.tasks_more_failed = !http_taken(r)
-        if !self.live.tasks_more_failed {
+        if !self.live.tasks_more_failed && self.tasks.list_retry_timer.is_none() && !self.tasks.loading {
           self.tasks.error = None
         }
       }
@@ -1061,7 +1074,7 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::PersonalImSave(ws, seq) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_personal_im_saved(ws, seq, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_personal_im_saved(ws, seq, Err(e)) })
     LiveReq::PluginCredentials(ws, plugin, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_started(ws, plugin, number, true, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_started(ws, plugin, number, true, Err(e)) })
     LiveReq::TaskPreview(group, conv, ws_gen, seq) => self.on_task_preview(gen, group, conv, ws_gen, seq, r, timed_out)
-    LiveReq::TaskStatusSet(conv, inst) => self.on_task_status_set(gen, conv, inst, r, timed_out)
+    LiveReq::TaskStatusSet(conv, inst, stop, version) => self.on_task_status_set(gen, conv, inst, r, timed_out, stop, version)
     LiveReq::TaskRunSet(conv, inst) => self.on_task_run_set(gen, conv, inst, r, timed_out)
     LiveReq::TaskFilesOf(conv) => self.on_task_files_of(gen, conv, r, timed_out)
     LiveReq::TaskLabelsSet(conv, serial, before) => self.on_task_labels_set(gen, conv, serial, before, r, timed_out)
@@ -1076,8 +1089,10 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     }
     LiveReq::TaskDevices(ws, catalog_gen) => self.on_task_devices(gen, ws, catalog_gen, r, timed_out)
     LiveReq::TaskModels(ws, which) => self.on_task_models(gen, ws, which, r, timed_out)
-    LiveReq::TaskRequest(key) => self.on_task_request(gen, key, r, timed_out)
+    LiveReq::SwarmRead(ws, value, more, seq) => self.swarm_answer(gen, ws, value, more, seq, r, timed_out)
+    LiveReq::TaskRequest(key, swarm) => self.on_task_request(gen, key, r, timed_out, swarm)
     LiveReq::CodingRepos(ws, page, epoch) => self.on_coding_repos(gen, ws, page, epoch, r, timed_out)
+    LiveReq::RepoBrowse(ws, owners, page) => self.on_browse_page(gen, ws, owners, page, r, timed_out)
     LiveReq::CodingBranches(ws, key, epoch) => self.on_coding_branches(gen, ws, key, epoch, r, timed_out)
     LiveReq::TaskMachines(ws, epoch) => self.on_task_machines(gen, ws, epoch, r, timed_out)
     LiveReq::WorkspaceKeepaliveRead(ws, ka_gen) => self.on_workspace_keepalive_read(gen, ws, ka_gen, r, timed_out)

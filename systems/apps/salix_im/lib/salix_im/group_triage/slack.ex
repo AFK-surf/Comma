@@ -1108,8 +1108,10 @@ defmodule SalixIM.GroupTriage.Slack do
            %{"channel" => batch.chat_id, "thread_ts" => thread, "text" => reply},
            opts
          ) do
-      {:ok, _sent} = ok ->
+      {:ok, sent} = ok ->
+        sent_ts = if is_map(sent), do: text(sent["ts"]), else: ""
         maybe_mark_participating(batch, connect, thread, opts)
+        maybe_record_fork_handback(batch, connect, thread, reply, sent_ts, opts)
         ok
 
       other ->
@@ -1117,28 +1119,78 @@ defmodule SalixIM.GroupTriage.Slack do
     end
   end
 
+  @fork_handback_ttl_ms 7 * 86_400_000
+
+  defp maybe_record_fork_handback(batch, connect, thread, reply, sent_ts, opts) do
+    if Keyword.get(opts, :record_fork_handback, false) == true do
+      now_ms =
+        case Keyword.get(opts, :now) do
+          %DateTime{} = now -> DateTime.to_unix(now, :millisecond)
+          _none -> SystemsClock.system_time(:millisecond)
+        end
+
+      key =
+        SalixStore.Keys.ctl_im_slack_triage_fork_handback(
+          batch.group_id,
+          batch.connect_id,
+          batch.chat_id,
+          thread
+        )
+
+      record = %{
+        "workspace_id" => text(connect["workspace_id"]),
+        "bot_user_id" => text(connect["bot_user_id"]),
+        "reply_text" => reply,
+        "batch_id" => batch.id,
+        "thread_ts" => thread,
+        "sent_ts" => sent_ts,
+        "expires_at_ms" => now_ms + @fork_handback_ttl_ms,
+        "claimed_by_source_id" => nil,
+        "consumed_at_ms" => nil
+      }
+
+      _ = SalixStore.CasRecord.update(key, fn _current -> record end)
+    end
+
+    :ok
+  rescue
+    exception ->
+      Logger.debug(
+        "group_triage_fork_handback_record_failed class=#{inspect(exception.__struct__)}"
+      )
+
+      :ok
+  catch
+    kind, _reason ->
+      Logger.debug("group_triage_fork_handback_record_failed kind=#{inspect(kind)}")
+      :ok
+  end
+
   defp maybe_mark_participating(batch, connect, thread, opts) do
     recorder = Keyword.get(opts, :participation_recorder)
     provider_stubbed? = is_function(Keyword.get(opts, :provider_call), 5)
+    record_handback? = Keyword.get(opts, :record_fork_handback, false) == true
+    workspace_id = text(connect["workspace_id"])
+    bot_user_id = text(connect["bot_user_id"])
 
     cond do
       is_function(recorder, 6) ->
         recorder.(
           batch.group_id,
           batch.connect_id,
-          text(connect["workspace_id"]),
-          text(connect["bot_user_id"]),
+          workspace_id,
+          bot_user_id,
           batch.chat_id,
           thread
         )
 
-      not provider_stubbed? ->
+      (not provider_stubbed? or record_handback?) and workspace_id != "" and bot_user_id != "" ->
         _ =
           SlackRouterThreadParticipations.mark_participating(
             batch.group_id,
             batch.connect_id,
-            text(connect["workspace_id"]),
-            text(connect["bot_user_id"]),
+            workspace_id,
+            bot_user_id,
             batch.chat_id,
             thread
           )

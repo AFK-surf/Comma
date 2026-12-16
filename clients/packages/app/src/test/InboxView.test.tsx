@@ -202,7 +202,7 @@ describe("InboxView", () => {
     const banner = screen.getByTestId("inbox-banner");
     expect(banner).toHaveTextContent("Showing local cache");
     expect(banner).toHaveTextContent(
-      "Comma could not reach the ProductInbox authority."
+      "Can't reach Comma right now. The list refreshes when the connection is back."
     );
     expect(screen.getByTestId("inbox-list")).toBeInTheDocument();
   });

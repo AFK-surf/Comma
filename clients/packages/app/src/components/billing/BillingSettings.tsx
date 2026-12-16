@@ -45,16 +45,27 @@ export function subscriptionPrice(plan: CommaBillingPlan, locale: string, zh: bo
   return `${formatPrice(plan, locale)} / ${billingPeriodLabel(plan.billing_period, zh)}`;
 }
 
+/**
+ * A plan on sale: its price before tax (the plans sold now are priced tax exclusive; Stripe adds the tax at checkout)
+ * and the credits it grants each month, with their worth in US dollars ($1 = 1,000,000 credits).
+ */
 export function subscriptionPlanDetail(
   plan: CommaBillingPlan,
   locale: string,
-  number: Intl.NumberFormat,
   zh: boolean
 ) {
-  const credits = number.format(plan.grant_credits);
+  const credits = new Intl.NumberFormat(locale, { notation: "compact" }).format(
+    plan.grant_credits
+  );
+  const worth = new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "USD",
+    currencyDisplay: "narrowSymbol",
+    maximumFractionDigits: plan.grant_credits % 1_000_000 === 0 ? 0 : 2,
+  }).format(plan.grant_credits / 1_000_000);
   return zh
-    ? `${subscriptionPrice(plan, locale, zh)} · 每月到账 ${credits} credits`
-    : `${subscriptionPrice(plan, locale, zh)} · ${credits} credits every month`;
+    ? `${subscriptionPrice(plan, locale, zh)}（不含税）· 每月到账 ${credits} credits（等值 ${worth}）`
+    : `${subscriptionPrice(plan, locale, zh)} + tax · ${credits} credits (${worth}) every month`;
 }
 
 export function subscriptionActionLabel(

@@ -682,17 +682,19 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::ReplyThreadLayer(thread, up) => {
-      let n = self.reply_layers.get(thread).unwrap_or(0) + (if up { 1 } else { -1 })
+      let layers = self.reply_layers.untracked().copy()
+      let n = layers.get(thread).unwrap_or(0) + (if up { 1 } else { -1 })
       if n > 0 {
-        self.reply_layers.set(thread, n)
+        layers.set(thread, n)
       } else {
-        self.reply_layers.remove(thread)
+        layers.remove(thread)
         // (the last place that showed its thread gone: the thread closes with it, and its pick, as a conversation
         // left lets go of both (ConversationView.tsx's effect on `conversationId`))
         if self.reply_of_thread(thread) {
           self.reply_closed()
         }
       }
+      self.reply_layers.set(layers)
       none
     }
     AppAction::RecommendationsLoaded(f) => {
@@ -2658,7 +2660,7 @@ pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[Strin
       signals::batch(fn() {
         self.reply_target.set(None)
         // (where no layer shows the thread, nothing would say it is still open, nor close it: the reply is one send's)
-        if self.reply_layers.get(thread).unwrap_or(0) == 0 {
+        if self.reply_layers.untracked().get(thread).unwrap_or(0) == 0 {
           self.reply_thread.set(None)
         }
       })
@@ -2667,7 +2669,7 @@ pub fn AppModel::take_reply_to(self : AppModel, thread : String) -> Option[Strin
     _ => ()
   }
   match signals::untracked(fn() { self.reply_thread.get() }) {
-    Some(rt) if rt.thread == thread && self.reply_layers.get(thread).unwrap_or(0) > 0 => {
+    Some(rt) if rt.thread == thread && self.reply_layers.untracked().get(thread).unwrap_or(0) > 0 => {
       let (messages, replies, senders, joins) = signals::untracked(fn() { (self.thread_messages(thread), self.more.chat_replies.get(), self.more.chat_senders.get(), self.more.chat_reply_joins.get()) })
       // (the thread's root as the conversation says it now; the message it was opened from, a committed one, where
       // the thread holds none later)

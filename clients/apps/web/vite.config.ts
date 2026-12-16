@@ -252,6 +252,7 @@ export default defineConfig({
     miniAppRoutes(),
   ],
   build: {
+    reportCompressedSize: false,
     rolldownOptions: {
       tsconfig: resolve("tsconfig.app.json"),
       input: {

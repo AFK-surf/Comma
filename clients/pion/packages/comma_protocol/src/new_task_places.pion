@@ -63,6 +63,7 @@ pub fn decode_coding_repos(v : json::Json, path : String) -> Result[Array[Coding
   for i, r in rows {
     let rp = path + ".repos[" + i.to_string() + "]"
     let _ = obj_of(r, rp)?
+    let _ = nullish_str(r, "pushed_at", rp)?
     out.push(CodingRepo::{
       owner: req_str(r, "owner", rp)?,
       name: req_str(r, "name", rp)?,
@@ -718,4 +719,60 @@ pub fn station_named_of(row : json::Json) -> EnrolledStation {
     home_relay: station_reach_relay(row),
     addrs: station_reach_addrs(row),
   }
+}
+
+///|
+#derive(Eq)
+pub struct CodingOwner {
+  pub login : String
+  pub kind : String
+  pub avatar_url : Option[String]
+  pub avatar_ref : Option[String]
+}
+
+///|
+pub fn coding_owners_path(ws : String, page : Int) -> String {
+  "/v1/comma/workspaces/" + enc(ws) + "/coding/repo-owners?page=" + page.to_string()
+}
+
+///|
+pub fn coding_search_path(ws : String, owner : String, kind : String, query : String, page : Int) -> Option[String] {
+  if ws == "" || utf16_length(ws) > 256 || trim_ws(owner) == "" || utf16_length(owner) > 100 || (kind != "organization" && kind != "user") || utf16_length(query) > 100 || page < 1 {
+    return None
+  }
+  Some("/v1/comma/workspaces/" + enc(ws) + "/coding/repo-search?owner=" + form_enc(owner) + "&kind=" + kind + "&q=" + form_enc(query) + "&page=" + page.to_string())
+}
+
+///|
+pub fn decode_coding_owners(v : json::Json, have : Array[CodingOwner]) -> Result[(Array[CodingOwner], Bool), DecodeError] {
+  let rows = req_array(v, "owners", "$")?
+  if rows.length() > CODING_PAGE + 1 { return Err(DecodeError::new("$.owners", "too many")) }
+  let seen : Map[String, Bool] = Map::new()
+  let out : Array[CodingOwner] = []
+  for o in have {
+    seen.set(ascii_lower(o.login), true)
+    out.push(o)
+  }
+  for i, r in rows {
+    let path = "$.owners[" + i.to_string() + "]"
+    let kind = req_str(r, "kind", path)?
+    if kind != "user" && kind != "organization" { return Err(DecodeError::new(path + ".kind", "invalid owner kind")) }
+    let o = CodingOwner::{
+      login: req_str(r, "login", path)?, kind,
+      avatar_url: nullish_str(r, "avatar_url", path)?,
+      avatar_ref: nullish_str(r, "avatar_ref", path)?,
+    }
+    let k = ascii_lower(o.login)
+    if !seen.contains(k) {
+      seen.set(k, true)
+      out.push(o)
+    }
+  }
+  Ok((out, req_bool(v, "has_more", "$")?))
+}
+
+///|
+pub fn decode_coding_search(v : json::Json) -> Result[(Array[CodingRepo], Bool, Bool), DecodeError] {
+  let rows = decode_coding_repos(v, "$")?
+  Ok((rows, req_bool(v, "has_more", "$")?, req_bool(v, "limited", "$")?))
 }

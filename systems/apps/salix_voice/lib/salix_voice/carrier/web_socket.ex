@@ -196,6 +196,16 @@ defmodule SalixVoice.Carrier.WebSocket do
     end
   end
 
+  defp decode_message("call.local_device", message, state) do
+    case parse_device_id(message, "local_device_id") do
+      {:ok, device_id} when is_binary(device_id) and device_id != "" ->
+        {:ok, [{:call_local_device, device_id}], state}
+
+      _ ->
+        {:ok, [], state}
+    end
+  end
+
   defp decode_message(_type, _message, state), do: {:ok, [], state}
 
   defp bounded_id(value) when is_binary(value) do

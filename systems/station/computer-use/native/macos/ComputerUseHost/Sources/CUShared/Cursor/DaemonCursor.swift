@@ -41,10 +41,17 @@ public final class DaemonCursor {
     private var motion = CursorMotion(at: .zero)
     private var motionAnchor: CursorAnchor?
     private var lastFrameTime: CFTimeInterval = 0
+    private var activeCAGlide = false
+    internal private(set) var debugPanelResizeCount = 0
+    internal var clock: () -> CFTimeInterval = { CACurrentMediaTime() }
     private var dragTrail: CursorDragTrail?
     private lazy var driver = CursorFrameDriver { [weak self] in self?.frame() }
 
     private let planner = ActionOverlayBezierPlanner.default
+
+    /// Ownership token claimed by LiveControl while it drives the shared cursor; cleared whenever
+    /// another cursor path takes over or tears the cursor down.
+    public var ownerToken: UUID?
 
     /// Optional AppKit-space clipping rectangle (e.g. the isolated virtual display).
     /// When set, the cursor panel is clipped strictly inside these bounds so the
@@ -52,9 +59,15 @@ public final class DaemonCursor {
     /// offsetting the inner view so the arrow hotspot remains pixel-exact.
     public var confinementAppKitBounds: CGRect? {
         didSet {
+            if confinementAppKitBounds != nil { ownerToken = nil }
             defer { announcePresence() }
-            guard materialized else { return }
-            updatePanelGeometry(forScreen: poseScreen)
+            guard materialized, confinementAppKitBounds != oldValue else { return }
+            if activeCAGlide {
+                stopCAGlide(at: currentPoseAppKitScreenPoint, canvasTheta: poseCanvasTheta)
+            } else {
+                placedScreen = nil
+                applyPose(screenPoint: poseScreen, canvasTheta: poseCanvasTheta)
+            }
             if !hiddenByConfinement, !hiddenByCaller, let currentAnchor {
                 applyAnchor(currentAnchor, force: true)
             }
@@ -140,6 +153,66 @@ public final class DaemonCursor {
                 y: unclipped.minY - clipped.minY
             )
         )
+    }
+
+    /// AppKit y-up half-open match aligned with AX y-down coordinates (top edge `y == maxY` belongs to the screen).
+    private nonisolated static func screenContains(_ rect: CGRect, point: CGPoint) -> Bool {
+        point.x >= rect.minX && point.x < rect.maxX && point.y > rect.minY && point.y <= rect.maxY
+    }
+
+    private nonisolated static func screenContainsClosed(_ rect: CGRect, point: CGPoint) -> Bool {
+        point.x >= rect.minX && point.x <= rect.maxX && point.y >= rect.minY && point.y <= rect.maxY
+    }
+
+    /// Resolves the static transparent canvas frame covering `screenPoint` (and any glide
+    /// `extraPoints`). Virtual-display sessions stay confined strictly to `confinementAppKitBounds`
+    /// (returning `nil` when outside); physical-screen sessions cover the containing `NSScreen`(s).
+    internal nonisolated static func canvasFrame(
+        for screenPoint: CGPoint,
+        extraPoints: [CGPoint] = [],
+        confinementAppKitBounds: CGRect?,
+        screens: [CGRect],
+        mainScreen: CGRect?,
+        spriteSize: CGSize = CGSize(width: 160, height: 160)
+    ) -> CGRect? {
+        if let bounds = confinementAppKitBounds, !bounds.isEmpty {
+            if extraPoints.isEmpty {
+                guard screenPoint.x >= bounds.minX - 1, screenPoint.x <= bounds.maxX + 1,
+                      screenPoint.y >= bounds.minY - 1, screenPoint.y <= bounds.maxY + 1
+                else { return nil }
+                return bounds
+            }
+            let all = [screenPoint] + extraPoints
+            let xs = all.map(\.x), ys = all.map(\.y)
+            let unclipped = CGRect(
+                x: xs.min()! - spriteSize.width / 2, y: ys.min()! - spriteSize.height / 2,
+                width: (xs.max()! - xs.min()!) + spriteSize.width, height: (ys.max()! - ys.min()!) + spriteSize.height
+            )
+            let clipped = unclipped.intersection(bounds)
+            guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
+            return bounds
+        }
+        let all = [screenPoint] + extraPoints
+        var matched: [CGRect] = []
+        for point in all {
+            let hits = screens.filter { screenContains($0, point: point) }
+            let resolved = hits.isEmpty ? screens.filter { screenContainsClosed($0, point: point) } : hits
+            for rect in resolved where !matched.contains(rect) {
+                matched.append(rect)
+            }
+        }
+        if let first = matched.first {
+            return matched.dropFirst().reduce(first) { $0.union($1) }
+        }
+        if let fallback = mainScreen ?? screens.first {
+            return fallback
+        }
+        let xs = all.map(\.x), ys = all.map(\.y)
+        let padded = CGRect(
+            x: xs.min()! - spriteSize.width / 2, y: ys.min()! - spriteSize.height / 2,
+            width: (xs.max()! - xs.min()!) + spriteSize.width, height: (ys.max()! - ys.min()!) + spriteSize.height
+        )
+        return CGRect(x: 0, y: 0, width: 1440, height: 900).union(padded)
     }
 
     private init() {
@@ -261,6 +334,9 @@ public final class DaemonCursor {
         try onDragDown()
         // The picture plays on the frame driver beside the events: the cursor glides on to the start from wherever
         // it is, presses, strokes and lets go, instead of jumping to the start.
+        if activeCAGlide {
+            stopCAGlide(at: currentPoseAppKitScreenPoint, canvasTheta: poseCanvasTheta)
+        }
         syncMotionToPose()
         motionAnchor = target
         handle(motion.drag(from: startScreenPoint, to: endScreenPoint))
@@ -322,6 +398,7 @@ public final class DaemonCursor {
     public var emitClickRipples: Bool = false
 
     public func parkOnVirtualDesktop(displayID: CGDirectDisplayID, bounds: CGRect) {
+        ownerToken = nil
         let centerAX = Point<AXScreenSpace>(x: bounds.midX, y: bounds.midY)
         let centerAppKit = appKitScreenPoint(from: centerAX).cgPoint
         let entering = !materialized
@@ -337,33 +414,87 @@ public final class DaemonCursor {
         }
     }
 
-    public func ensureVisibleInWindow(number: Int, layer: Int, frame: CGRect) {
-        guard !materialized else {
-            // Hidden by a pause or takeover that has since ended: show it again instead of staying hidden.
-            if hiddenByCaller { showPanel() }
-            return
-        }
-        _ = ActionOverlayRuntime.prepareAppKit()
-        let centerAppKit = appKitScreenPoint(from: Point<AXScreenSpace>(x: frame.midX, y: frame.midY)).cgPoint
+    public func ensureVisibleInWindow(number: Int, layer: Int, frame: CGRect, flyIn: Bool = true) {
+        ownerToken = nil
         let target = CursorAnchor.window(number: number, layer: layer)
-        ensureMaterialized(target: target, fallbackWindowFrame: frame, skipBootstrapHold: true)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(centerAppKit) })?.frame
-            ?? NSScreen.main?.frame
-            ?? CGRect(origin: .zero, size: CGSize(width: 1, height: 1))
+        let centerAppKit = appKitScreenPoint(from: Point<AXScreenSpace>(x: frame.midX, y: frame.midY)).cgPoint
+        let screen: CGRect
+        if confinementAppKitBounds == nil, !flyIn,
+           let mouseScreen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.frame
+        {
+            screen = mouseScreen
+        } else {
+            screen = NSScreen.screens.first(where: { $0.frame.contains(centerAppKit) })?.frame
+                ?? NSScreen.main?.frame
+                ?? CGRect(origin: .zero, size: CGSize(width: 1, height: 1))
+        }
         let landing = Self.firstLanding(
             windowCenter: centerAppKit, screen: screen, confinementAppKitBounds: confinementAppKitBounds
         )
-        enter(at: landing, target: target, screen: screen)
+        guard !materialized else {
+            // Re-anchor both static and in-flight glide anchors so switching apps never
+            // leaves the cursor buried behind the newly foregrounded window or snapped back
+            // on the next 120 Hz frame; also unhide if hidden by a prior pause.
+            let previousAnchor = currentAnchor
+            motionAnchor = target
+            currentAnchor = target
+            let needsRelocate = hiddenByConfinement
+                || (confinementAppKitBounds == nil
+                    && !NSScreen.screens.isEmpty
+                    && !NSScreen.screens.contains(where: { $0.frame.contains(poseScreen) }))
+            if needsRelocate {
+                place(at: landing)
+            }
+            if hiddenByCaller {
+                showPanel()
+            } else {
+                applyAnchor(target, force: true)
+            }
+            if !needsRelocate, confinementAppKitBounds == nil, !suspended, !hiddenByCaller,
+               !motion.isMoving, let previousAnchor, previousAnchor != target
+            {
+                glide(to: centerAppKit, target: target)
+            }
+            return
+        }
+        _ = ActionOverlayRuntime.prepareAppKit()
+        if flyIn {
+            ensureMaterialized(target: target, fallbackWindowFrame: frame, skipBootstrapHold: true)
+            enter(at: landing, target: target, screen: screen)
+        } else {
+            ensureMaterialized(
+                target: target,
+                fallbackWindowFrame: frame,
+                initialScreenPoint: landing,
+                skipBootstrapHold: true
+            )
+            motion.place(at: landing)
+            if !suspended, let panel {
+                let scale = max(panel.backingScaleFactor, 1)
+                placedScreen = CGPoint(
+                    x: (landing.x * scale).rounded() / scale,
+                    y: (landing.y * scale).rounded() / scale
+                )
+            }
+            if confinementAppKitBounds == nil, !suspended, !hiddenByCaller,
+               hypot(centerAppKit.x - landing.x, centerAppKit.y - landing.y) > 4
+            {
+                glide(to: centerAppKit, target: target)
+            }
+        }
     }
 
     /// Where the cursor first lands, in AppKit points: on the person's own screens (no confinement) the middle of
-    /// the screen, where Quick Control Computer's pointer stands, before it glides on to its first action; on an
+    /// the screen (rounded to match `QuickCuaPointer`), before it glides on to its first action; on an
     /// isolated virtual display the target window's middle.
     public nonisolated static func firstLanding(
         windowCenter: CGPoint, screen: CGRect, confinementAppKitBounds: CGRect?
     ) -> CGPoint {
         guard confinementAppKitBounds == nil else { return windowCenter }
-        return CGPoint(x: screen.midX, y: screen.midY)
+        return CGPoint(
+            x: screen.minX + (screen.width / 2).rounded(),
+            y: screen.minY + (screen.height / 2).rounded()
+        )
     }
 
     /// The cursor's first appearance: it glides in from just past the screen edge nearest its landing point, without
@@ -408,10 +539,13 @@ public final class DaemonCursor {
 
     public func tearDown() {
         // Off the screens first, and said so, before anything else changes.
+        ownerToken = nil
         hiddenByCaller = true
         panel?.orderOut(nil)
         announcePresence()
         arrivalEffect = nil
+        activeCAGlide = false
+        view?.stopGlideAnimation(canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
         endDragPicture()
         driver.stop()
         motion = CursorMotion(at: .zero)
@@ -430,6 +564,7 @@ public final class DaemonCursor {
         appliedOrdering = nil
         materialized = false
         placedScreen = nil
+        debugPanelResizeCount = 0
         hiddenByConfinement = false
         hiddenByCaller = false
         hasAnimatedApproachOnce = false
@@ -446,7 +581,7 @@ public final class DaemonCursor {
     /// intervention time so the pink marker gets anchored where the
     /// agent sprite actually is, including mid-animation.
     public var currentPoseAppKitScreenPoint: CGPoint {
-        poseScreen
+        activeCAGlide ? liveGlideState().position : poseScreen
     }
 
     /// Current cursor hotspot in top-left-origin CG/AX screen coordinates while visible, else `nil`.
@@ -455,7 +590,7 @@ public final class DaemonCursor {
         guard materialized, !suspended, !hiddenByCaller, !hiddenByConfinement, !SessionRegistry.shared.isPausedByUser else {
             return nil
         }
-        return axScreenPoint(from: Point<AppKitScreenSpace>(poseScreen)).cgPoint
+        return axScreenPoint(from: Point<AppKitScreenSpace>(currentPoseAppKitScreenPoint)).cgPoint
     }
 
     /// Ask any in-flight `runApproachThen…` call to bail out on its
@@ -465,6 +600,11 @@ public final class DaemonCursor {
     /// responsible for posting the matching up event before rethrowing.
     public func requestStopAnimation() {
         stopRequested = true
+        if activeCAGlide || motion.isMoving {
+            let live = currentPoseAppKitScreenPoint
+            arrivalEffect = nil
+            place(at: live)
+        }
     }
 
     /// Fired every time the sprite's pose changes — both during bezier
@@ -510,6 +650,8 @@ public final class DaemonCursor {
     public func hidePanel() {
         arrivalEffect = nil
         let resting = motion.isMoving ? motion.restingPoint : nil
+        activeCAGlide = false
+        view?.stopGlideAnimation(canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
         endDragPicture()
         driver.stop()
         hiddenByCaller = true
@@ -519,6 +661,7 @@ public final class DaemonCursor {
         }
         appliedOrdering = nil
         panel?.orderOut(nil)
+        VirtualDesktopClickRipple.shared.hideCursorBadge()
         announcePresence()
     }
 
@@ -547,57 +690,120 @@ public final class DaemonCursor {
         driver.isRunning
     }
 
+    internal var debugCurrentAnchor: CursorAnchor? {
+        currentAnchor
+    }
+
+    internal var debugHasActiveCAAnimation: Bool { activeCAGlide && (view?.hasActiveGlideAnimation ?? false) }
+
+    internal var debugPanelFrame: CGRect? { panel?.frame }
+
+    internal var debugGlidePositionAnimation: CAKeyframeAnimation? { view?.glidePositionAnimation }
+
+    internal var debugTipLocalPosition: CGPoint? { view?.tipPosition }
+
+    internal func stepMotionFrameForTesting() {
+        frame()
+    }
+
     /// Starts the glide to `targetScreen`, or turns the one under way toward it at the speed it is going.
     private func glide(to targetScreen: CGPoint, target anchor: CursorAnchor) {
-        syncMotionToPose()
-        motionAnchor = anchor
-        // A drag picture still under way is finished first: its press and release are shown, not dropped.
+        let now = clock()
+        if activeCAGlide, lastFrameTime > 0 {
+            _ = motion.step(to: now, by: max(0, now - lastFrameTime))
+            poseScreen = motion.glide.position; poseCanvasTheta = CursorGlide.heading(for: motion.glide.velocity)
+        }
+        syncMotionToPose(); motionAnchor = anchor
         handle(motion.glide(to: targetScreen))
         if motion.isMoving {
-            startDriver()
+            lastFrameTime = now; applyAnchor(anchor, force: false)
+            submitCAGlide(beginTime: CACurrentMediaTime()); startDriver()
         } else {
+            stopCAGlide(at: targetScreen, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
             playArrivalEffect()
         }
     }
 
-    /// Puts the cursor at `point` at rest.
     private func place(at point: CGPoint) {
-        driver.stop()
-        motion.place(at: point)
-        applyPose(screenPoint: point, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
+        driver.stop(); motion.place(at: point)
+        stopCAGlide(at: point, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
     }
 
-    /// A pose set outside the motion (the blocking approach) is where the next glide starts.
     private func syncMotionToPose() {
-        if !motion.isMoving, motion.glide.position != poseScreen {
-            motion.place(at: poseScreen)
+        if !motion.isMoving, motion.glide.position != poseScreen { motion.place(at: poseScreen) }
+    }
+
+    private func liveGlideState(at now: CFTimeInterval? = nil) -> CursorGlide {
+        var copy = motion.glide
+        if !motion.isDragging, !copy.isAtRest, lastFrameTime > 0 { copy.advance(by: max(0, (now ?? clock()) - lastFrameTime)) }
+        return copy
+    }
+
+    private func submitCAGlide(beginTime: CFTimeInterval) {
+        guard materialized, !suspended, !hiddenByCaller, let panel, let containerView, let view else { return }
+        var sim = motion.glide
+        let step: TimeInterval = 1.0 / 120.0
+        let rot: (CGVector) -> CGFloat = { -(CursorGlide.heading(for: $0) + ActionOverlayApproachConstants.cursorBaseRotation) }
+        var points = [sim.position], rotations = [rot(sim.velocity)], times: [TimeInterval] = [0], elapsed: TimeInterval = 0
+        while !sim.isAtRest, elapsed < 0.6 {
+            sim.advance(by: step); elapsed += step
+            points.append(sim.position); rotations.append(rot(sim.velocity)); times.append(elapsed)
         }
+        if points.last != sim.target { elapsed += step; points.append(sim.target); rotations.append(0); times.append(elapsed) }
+        guard elapsed > 0, points.count >= 2 else {
+            return stopCAGlide(at: sim.target, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading)
+        }
+        guard let frame = canvasFrame(for: points[0], extraPoints: Array(points.dropFirst())) else {
+            if !hiddenByConfinement { hiddenByConfinement = true; appliedOrdering = nil; panel.orderOut(nil); announcePresence() }
+            return
+        }
+        if hiddenByConfinement { hiddenByConfinement = false; announcePresence() }
+        ensureCanvasFrame(frame, panel: panel, containerView: containerView, view: view)
+        view.animateGlide(
+            positions: points.map { CGPoint(x: $0.x - frame.minX, y: $0.y - frame.minY) },
+            rotations: rotations, keyTimes: times.map { NSNumber(value: $0 / elapsed) },
+            duration: elapsed, beginTime: beginTime
+        )
+        activeCAGlide = true
+        if let currentAnchor { applyAnchor(currentAnchor, force: false) }
+        CATransaction.flush()
+    }
+
+    private func stopCAGlide(at screenPoint: CGPoint, canvasTheta: CGFloat) {
+        if activeCAGlide {
+            activeCAGlide = false
+            let local = panel.map { CGPoint(x: screenPoint.x - $0.frame.minX, y: screenPoint.y - $0.frame.minY) }
+            view?.stopGlideAnimation(at: local, canvasTheta: canvasTheta)
+            placedScreen = nil
+        }
+        applyPose(screenPoint: screenPoint, canvasTheta: canvasTheta)
     }
 
     private func startDriver() {
-        // Never frames for a cursor that is hidden, paused, or not there.
         guard materialized, !suspended, !hiddenByCaller, !driver.isRunning else { return }
-        lastFrameTime = CACurrentMediaTime()
+        lastFrameTime = clock()
         driver.start(on: panel)
     }
 
     /// One frame: steps the motion by the time since the last, moves the panel, and plays what happened.
     private func frame() {
-        guard materialized, !hiddenByCaller else {
-            driver.stop()
-            return
-        }
-        let now = CACurrentMediaTime()
-        let dt = min(max(now - lastFrameTime, 0), 0.05)
+        guard materialized, !hiddenByCaller else { driver.stop(); return }
+        let now = clock()
+        let dt = max(now - lastFrameTime, 0)
         lastFrameTime = now
         let events = motion.step(to: now, by: dt)
-        if let motionAnchor {
-            applyAnchor(motionAnchor)
+        if let motionAnchor { applyAnchor(motionAnchor) }
+        let heading = CursorGlide.heading(for: motion.glide.velocity)
+        if activeCAGlide {
+            poseScreen = motion.glide.position; poseCanvasTheta = heading
+            if !hiddenByCaller { onPoseApplied?(poseScreen) }
+        } else {
+            applyPose(screenPoint: motion.glide.position, canvasTheta: heading)
         }
-        applyPose(screenPoint: motion.glide.position, canvasTheta: CursorGlide.heading(for: motion.glide.velocity))
         handle(events)
         if !motion.isMoving {
             driver.stop()
+            if activeCAGlide { stopCAGlide(at: motion.glide.position, canvasTheta: ActionOverlayApproachConstants.cursorDockHeading) }
         }
     }
 
@@ -674,6 +880,7 @@ public final class DaemonCursor {
     private func ensureMaterialized(
         target: CursorAnchor,
         fallbackWindowFrame: CGRect,
+        initialScreenPoint overrideInitialScreenPoint: CGPoint? = nil,
         skipBootstrapHold: Bool = false
     ) {
         if materialized {
@@ -681,36 +888,39 @@ public final class DaemonCursor {
             return
         }
 
-        let initialScreenPoint: CGPoint = switch target {
-        case .window:
-            actionOverlayBottomLeftScreenPoint(
-                forWindowFrame: fallbackWindowFrame
-            )
-        case let .display(screenID):
-            actionOverlayBottomLeftScreenPoint(forScreenID: screenID)
+        let initialScreenPoint: CGPoint
+        if let overrideInitialScreenPoint {
+            initialScreenPoint = overrideInitialScreenPoint
+        } else {
+            initialScreenPoint = switch target {
+            case .window:
+                actionOverlayBottomLeftScreenPoint(
+                    forWindowFrame: fallbackWindowFrame
+                )
+            case let .display(screenID):
+                actionOverlayBottomLeftScreenPoint(forScreenID: screenID)
+            }
         }
         poseScreen = initialScreenPoint
         poseCanvasTheta = ActionOverlayApproachConstants.cursorDockHeading
 
-        let placement = Self.panelPlacement(
-            forScreen: initialScreenPoint,
-            size: size,
-            in: confinementAppKitBounds
-        )
-        let initialPanelFrame = placement?.panelFrame
+        let canvas = canvasFrame(for: initialScreenPoint)
+        let initialPanelFrame = canvas
+            ?? confinementAppKitBounds
             ?? CGRect(origin: panelOrigin(forScreen: initialScreenPoint), size: size)
-        let initialViewOrigin = placement?.viewOrigin ?? .zero
+        let localBounds = CGRect(origin: .zero, size: initialPanelFrame.size)
 
-        let container = NSView(frame: CGRect(origin: .zero, size: initialPanelFrame.size))
+        let container = NSView(frame: localBounds)
         container.wantsLayer = true
         container.layer?.masksToBounds = true
         container.layer?.isOpaque = false
         container.layer?.backgroundColor = NSColor.clear.cgColor
 
-        let newView = ActionOverlayCursorView(
-            frame: CGRect(origin: initialViewOrigin, size: size)
+        let newView = ActionOverlayCursorView(frame: localBounds)
+        newView.setTipPosition(
+            CGPoint(x: initialScreenPoint.x - initialPanelFrame.minX, y: initialScreenPoint.y - initialPanelFrame.minY),
+            canvasTheta: poseCanvasTheta
         )
-        newView.canvasTheta = poseCanvasTheta
         container.addSubview(newView)
 
         let newPanel = ActionOverlayPanel(
@@ -732,9 +942,9 @@ public final class DaemonCursor {
         panel = newPanel
         containerView = container
         view = newView
-        hiddenByConfinement = (placement == nil)
+        hiddenByConfinement = (canvas == nil)
         announcePresence()
-        if !hiddenByConfinement, !hiddenByCaller {
+        if !suspended, !hiddenByConfinement, !hiddenByCaller {
             applyAnchor(target, force: true)
         } else {
             currentAnchor = target
@@ -782,33 +992,44 @@ public final class DaemonCursor {
         }
     }
 
-    private func updatePanelGeometry(forScreen screenPoint: CGPoint) {
-        guard let panel, let containerView, let view else { return }
-        guard let placement = Self.panelPlacement(
-            forScreen: screenPoint,
-            size: size,
-            in: confinementAppKitBounds
-        ) else {
+    private func canvasFrame(for screenPoint: CGPoint, extraPoints: [CGPoint] = []) -> CGRect? {
+        Self.canvasFrame(
+            for: screenPoint,
+            extraPoints: extraPoints,
+            confinementAppKitBounds: confinementAppKitBounds,
+            screens: NSScreen.screens.map(\.frame),
+            mainScreen: NSScreen.main?.frame,
+            spriteSize: size
+        )
+    }
+
+    private func ensureCanvasFrame(
+        _ targetCanvas: CGRect,
+        panel: ActionOverlayPanel,
+        containerView: NSView,
+        view: ActionOverlayCursorView
+    ) {
+        guard panel.frame != targetCanvas else { return }
+        panel.setFrame(targetCanvas, display: true)
+        let localBounds = CGRect(origin: .zero, size: targetCanvas.size)
+        if containerView.frame != localBounds { containerView.frame = localBounds }
+        if view.frame != localBounds { view.frame = localBounds }
+        panel.displayIfNeeded()
+        debugPanelResizeCount += 1
+    }
+
+    private func updatePanelGeometry(forScreen screenPoint: CGPoint) -> CGRect? {
+        guard let panel, let containerView, let view else { return nil }
+        guard let targetCanvas = canvasFrame(for: screenPoint) else {
             if !hiddenByConfinement {
                 hiddenByConfinement = true
                 appliedOrdering = nil
                 panel.orderOut(nil)
                 announcePresence()
             }
-            return
+            return nil
         }
-        // Only what changed: a glide moves the window's origin and nothing else.
-        if panel.frame != placement.panelFrame {
-            panel.setFrame(placement.panelFrame, display: false)
-        }
-        let containerFrame = CGRect(origin: .zero, size: placement.panelFrame.size)
-        if containerView.frame != containerFrame {
-            containerView.frame = containerFrame
-        }
-        let viewFrame = CGRect(origin: placement.viewOrigin, size: size)
-        if view.frame != viewFrame {
-            view.frame = viewFrame
-        }
+        ensureCanvasFrame(targetCanvas, panel: panel, containerView: containerView, view: view)
         if hiddenByConfinement {
             hiddenByConfinement = false
             announcePresence()
@@ -820,22 +1041,27 @@ public final class DaemonCursor {
                 }
             }
         }
+        return targetCanvas
     }
 
     private func applyPose(screenPoint: CGPoint, canvasTheta: CGFloat) {
         guard let panel, let view else { return }
         poseScreen = screenPoint
         poseCanvasTheta = canvasTheta
-        // The window moves in whole device pixels; a frame that lands on the same pixel moves nothing.
         let scale = max(panel.backingScaleFactor, 1)
         let snapped = CGPoint(x: (screenPoint.x * scale).rounded() / scale, y: (screenPoint.y * scale).rounded() / scale)
         let moved = snapped != placedScreen
         placedScreen = snapped
         if moved {
-            updatePanelGeometry(forScreen: snapped)
+            if let canvas = updatePanelGeometry(forScreen: snapped) {
+                view.setTipPosition(
+                    CGPoint(x: snapped.x - canvas.minX, y: snapped.y - canvas.minY),
+                    canvasTheta: canvasTheta
+                )
+            }
+        } else {
+            view.canvasTheta = canvasTheta
         }
-        // Turning is a layer transform: no redraw.
-        view.canvasTheta = canvasTheta
         if moved, !hiddenByCaller {
             onPoseApplied?(snapped)
         }

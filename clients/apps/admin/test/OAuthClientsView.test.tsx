@@ -16,6 +16,7 @@ const sync: AdminOauthClient = {
   id: "oauth_sync",
   name: "Synchronicity",
   confidential: true,
+  first_party: false,
   redirect_uris: ["https://sync.example.com/auth/callback/oidc"],
   disabled_at: null,
   created_at: "2026-09-01T10:00:00Z",
@@ -74,6 +75,7 @@ it("creates a confidential client and keeps its drawer locked until the secret a
   expect(create).toHaveBeenCalledWith({
     confidential: true,
     confirmation: "create-oauth-client:Support Portal",
+    firstParty: false,
     idempotencyKey: expect.stringMatching(/^create-oauth-client:/),
     name: "Support Portal",
     reason: "Register portal",
@@ -150,4 +152,68 @@ it("rotates a client secret and returns to the client once it is cleared", async
 
   expect(screen.getByRole("dialog", { name: "Manage OAuth client" })).toBeVisible();
   expect(screen.queryByText("oauth-rotated-secret")).toBeNull();
+});
+
+it("registers a first-party app with more redirect URIs and labels it in the catalog", async () => {
+  const redirectUris = Array.from(
+    { length: 12 },
+    (_, index) => `https://monoid.example.com/auth/callback/${index}`
+  );
+  const created: AdminOauthClientCreation = {
+    ...sync,
+    confidential: false,
+    first_party: true,
+    id: "oauth_monoid",
+    name: "Monoid",
+    redirect_uris: redirectUris,
+  };
+  const create = vi.fn(() => ok(created));
+  await mountOAuthClients({
+    createOauthClient: create,
+    listOauthClients: Effect.suspend(vi.fn(() => ok([sync]))),
+  });
+  const user = userEvent.setup({ delay: null });
+
+  await user.click(screen.getByRole("button", { name: "New client" }));
+  await settle();
+  const drawer = screen.getByRole("dialog", { name: "New OAuth client" });
+  await user.click(within(drawer).getByRole("textbox", { name: "Client name" }));
+  await user.paste("Monoid");
+  await user.click(within(drawer).getByRole("textbox", { name: /^Redirect URIs/ }));
+  await user.paste(redirectUris.join("\n"));
+  await user.selectOptions(
+    within(drawer).getByRole("combobox", { name: /^Client type/ }),
+    "public"
+  );
+  const reviewButton = within(drawer).getByRole("button", { name: "Review command" });
+  // Twelve redirect URIs exceed the third-party limit of eight.
+  expect(reviewButton).toBeDisabled();
+  expect(within(drawer).getByText(/1–8 HTTPS URIs/)).toBeVisible();
+  await user.click(
+    within(drawer).getByRole("checkbox", { name: "First-party AFK app" })
+  );
+  await settle();
+  expect(reviewButton).toBeEnabled();
+  expect(within(drawer).getByText(/1–16 HTTPS URIs/)).toBeVisible();
+  expect(within(drawer).queryByText(/1–8 HTTPS URIs/)).toBeNull();
+  await user.click(reviewButton);
+  await settle();
+  await review(user, "Create this OAuth client?", "Register Monoid");
+  await settle();
+
+  expect(create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      confidential: false,
+      firstParty: true,
+      name: "Monoid",
+      redirectUris,
+    })
+  );
+  await user.click(screen.getByRole("button", { name: "Done" }));
+  await settle();
+  const table = screen.getByRole("table", { name: "OAuth clients" });
+  const row = within(table).getByRole("rowheader", { name: /^Monoid, oauth_monoid/ });
+  expect(within(row).getByText("First-party")).toBeVisible();
+  const syncRow = within(table).getByRole("rowheader", { name: /^Synchronicity/ });
+  expect(within(syncRow).queryByText("First-party")).toBeNull();
 });

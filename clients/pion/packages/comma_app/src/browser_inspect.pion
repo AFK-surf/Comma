@@ -1,0 +1,253 @@
+// BrowserInspectionComposer docks below the native web view so the host cannot cover it.
+// A submitted element joins the thread's screen notes. With no screenshot it gets its own removable tile.
+
+import "comma_app_state"
+import "comma_tokens"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// An element the page gave (`BrowserSidebarInspectResult`, status "selected"): the pick's id, the page's title and
+/// address, the element's selector, tag, allowed attributes (name, value), its box in the page's CSS pixels (left, top,
+/// width, height), its visible text and sanitized HTML, and its picture (None: none of it on screen).
+#derive(Eq)
+pub struct BrowserPick {
+  pub inspection_id : String
+  pub title : String
+  pub url : String
+  pub selector : String
+  pub tag : String
+  pub attributes : Array[(String, String)]
+  pub rect : (Double, Double, Double, Double)
+  pub text : String
+  pub html : String
+  pub png : Option[Bytes]
+}
+
+///|
+/// How a pick ended: an element, the person leaving it on the page (Escape, its time up), or the page unable to (why).
+pub enum BrowserPicked {
+  Picked(BrowserPick)
+  PickCancelled
+  PickUnavailable(String)
+}
+
+///|
+/// The host's element picker: `start(tab, told)` has tab `tab`'s page pick one element, `told` once how it ended (a
+/// start before it ended ends it, unsaid); `cancel(tab)` ends it, its outline gone, nothing told.
+pub struct BrowserInspectPort {
+  start : (Int, (BrowserPicked) -> Unit) -> Unit
+  cancel : (Int) -> Unit
+}
+
+let browser_inspect_port : signals::Ref[Option[BrowserInspectPort]] = signals::ref_new(None)
+
+///|
+/// How the host picks elements on its pages; None: it cannot (no Select element).
+pub fn set_browser_inspect(port : Option[BrowserInspectPort]) -> Unit {
+  browser_inspect_port.v = port
+}
+
+///|
+/// The longest side a pick's picture goes at (`BROWSER_INSPECTION_SCREENSHOT_MAX_EDGE`).
+pub let pick_picture_most : Int = 1568
+
+///|
+/// The element at `rect` (CSS pixels) cut from `png`, a frame of a page `viewport_w` CSS pixels wide, as a PNG: what
+/// of it is on screen, at most `pick_picture_most` on its longer side; None where none of it is.
+pub fn browser_pick_crop(png : Bytes, viewport_w : Double, rect : (Double, Double, Double, Double)) -> Option[Bytes] {
+  if png.length() == 0 || viewport_w <= 0.0 {
+    return None
+  }
+  let (w, h, px) = match pixels::decode_png(png) { Some(d) => d; None => return None }
+  let k = w.to_double() / viewport_w
+  let (x, y, rw, rh) = rect
+  let l = (x * k).floor().to_int()
+  let t = (y * k).floor().to_int()
+  let r = ((x + rw) * k).ceil().to_int()
+  let b = ((y + rh) * k).ceil().to_int()
+  let l1 = if l < 0 { 0 } else { l }
+  let t1 = if t < 0 { 0 } else { t }
+  let r1 = if r > w { w } else { r }
+  let b1 = if b > h { h } else { b }
+  if r1 - l1 < 1 || b1 - t1 < 1 {
+    return None
+  }
+  let (cw, ch, out) = match screen_crop(w, h, px, l1, t1, r1 - l1, b1 - t1, straight=true) { Some(c) => c; None => return None }
+  let longer = if cw > ch { cw } else { ch }
+  let step = (longer + pick_picture_most - 1) / pick_picture_most
+  if step <= 1 {
+    return Some(pixels::png(cw, ch, out))
+  }
+  // (each pixel the mean of a `step` × `step` square of it)
+  let sw = cw / step
+  let sh = ch / step
+  if sw == 0 || sh == 0 { return None }
+  let small = FixedArray::make(sw * sh * 4, b'\x00')
+  for sy in 0..<sh {
+    for sx in 0..<sw {
+      for c in 0..<4 {
+        let mut sum = 0
+        for dy in 0..<step {
+          for dx in 0..<step {
+            sum = sum + out[((sy * step + dy) * cw + sx * step + dx) * 4 + c].to_int()
+          }
+        }
+        small[(sy * sw + sx) * 4 + c] = (sum / (step * step)).to_byte()
+      }
+    }
+  }
+  Some(pixels::png(sw, sh, small))
+}
+
+let pick_serial : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// An element picked, and what the person wrote about it, staged in the composer of `thread`
+/// (`browserElementSelection`, `useStageDraftSelection`): its picture as a file of the message (`picture key`), or a
+/// tile of its own where it has none. Where the message has no room for another file, or the host does not take it,
+/// it is said and nothing is staged. Whether it was.
+pub fn browser_send_to_chat(m : comma_app_state::AppModel, thread : String, pick : BrowserPick, note : String) -> Bool {
+  pick_serial.v = pick_serial.v + 1
+  let key = match pick.png {
+    Some(png) => {
+      let staged = signals::untracked(fn() { m.pasted_for(thread).items.length() + m.attachments_for(thread).length() })
+      if staged >= comma_app_state::ATTACHMENTS_MAX {
+        m.say("", said="chat_selections_full", tone=comma_app_state::NoticeTone::NoticeWarning, key="comma-browser-inspect-full")
+        return false
+      }
+      let key = "element-shot-" + pick_serial.v.to_string()
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::Attach(thread, [(key, "inspected-element.png", png)], true))))
+      if m.more.attachments_bridged {
+        let mut found = false
+        for d in signals::untracked(fn() { m.pasted_for(thread).items }) {
+          if d.key == key { found = true }
+        }
+        if !found { return false }
+      }
+      key
+    }
+    None => comma_app_state::element_key_prefix + pick_serial.v.to_string()
+  }
+  let element = comma_app_state::DraftElement::{ inspection_id: pick.inspection_id, title: pick.title, url: pick.url, selector: pick.selector, tag: pick.tag, attributes: pick.attributes, rect: pick.rect, text: pick.text, html: pick.html, pictured: pick.png is Some(_) }
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ thread, key, note: note.trim(" \t\r\n").to_string(), device: "", screen: "", name: "", at_ms: 0L, element: Some(element) }))))
+  true
+}
+
+fn browser_inspect_thread(host : String) -> Option[String] {
+  let (thread, opens) = comma_app_state::screen_chat_thread(host)
+  if opens { None } else { Some(thread) }
+}
+
+struct BrowserInspection {
+  tab : Int
+  on : signals::Signal[Bool]
+  picked : signals::Signal[Option[BrowserPick]]
+  // (one more each start: what an earlier one tells late reaches nothing)
+  serial : signals::Ref[Int]
+}
+
+fn BrowserInspection::new(tab : Int) -> BrowserInspection {
+  BrowserInspection::{ tab, on: signals::signal(false), picked: signals::signal(None), serial: signals::ref_new(0) }
+}
+
+fn BrowserInspection::pick(self : BrowserInspection, m : comma_app_state::AppModel) -> Unit {
+  let port = match browser_inspect_port.v { Some(p) => p; None => return }
+  self.serial.v = self.serial.v + 1
+  let serial = self.serial.v
+  comma_ui::cause(fn() {
+    self.on.set(true)
+    self.picked.set(None)
+  })
+  (port.start)(self.tab, fn(r : BrowserPicked) {
+    if serial != self.serial.v || !signals::untracked(fn() { self.on.get() }) {
+      return
+    }
+    match r {
+      BrowserPicked::Picked(p) => comma_ui::cause(fn() { self.picked.set(Some(p)) })
+      BrowserPicked::PickCancelled => self.stop(told=true)
+      BrowserPicked::PickUnavailable(why) => {
+        self.stop(told=true)
+        m.say(why, tone=comma_app_state::NoticeTone::NoticeFailed, key="comma-browser-inspect-unavailable")
+      }
+    }
+  })
+}
+
+fn BrowserInspection::stop(self : BrowserInspection, told~ : Bool = false) -> Unit {
+  if !signals::untracked(fn() { self.on.get() }) {
+    return
+  }
+  self.serial.v = self.serial.v + 1
+  comma_ui::cause(fn() {
+    self.on.set(false)
+    self.picked.set(None)
+  })
+  if !told {
+    match browser_inspect_port.v {
+      Some(p) => (p.cancel)(self.tab)
+      None => ()
+    }
+  }
+}
+
+fn browser_inspection(page : view::View, m : comma_app_state::AppModel, at : Int, cur_url : () -> String, loading : () -> Bool) -> BrowserInspection {
+  let insp = BrowserInspection::new(at)
+  let _ = page.owns(fn() { insp.stop() })
+  page.reacts(cur_url, fn(_u : String) { insp.stop() }, at_start=false)
+  page.reacts(loading, fn(l : Bool) { if l { insp.stop() } }, at_start=false)
+  page.reacts(fn() { (m.ui.workspace_id.get(), m.sidebar.host.get()) }, fn(_k : (String, String)) { insp.stop() }, at_start=false)
+  insp
+}
+
+fn browser_inspect_button(bar : view::View, m : comma_app_state::AppModel, insp : BrowserInspection, disabled : () -> Bool) -> Unit {
+  bar.show(fn() { browser_inspect_port.v is Some(_) && browser_inspect_thread(m.sidebar.host.get()) is Some(_) }, at_once=true, fn(slot : view::View) -> Unit {
+    let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+    let label = fn() { if insp.on.get() { "Cancel element selection" } else { "Select element" } }
+    let _ = browser_tool_button(slot, fn() { ic("SquareCursorIcon") }, label, fn() {
+      if signals::untracked(fn() { insp.on.get() }) { insp.stop() } else { insp.pick(m) }
+    }, disabled~, pressed=fn() { insp.on.get() })
+    match chat_layer() {
+      Some(layer) => comma_ui::tooltip_node(layer, slot, label, side=view::Side::Bottom, disabled~)
+      None => ()
+    }
+  })
+}
+
+fn browser_inspect_dock(page : view::View, m : comma_app_state::AppModel, insp : BrowserInspection) -> Unit {
+  page.show(fn() { insp.picked.get() is Some(_) }, fn(dock : view::View) -> Unit {
+    let pick = match signals::untracked(fn() { insp.picked.get() }) { Some(p) => p; None => return }
+    // (`p-md gap-xs`, main-panel-bg, the toolbar's 0.5px border-primary rule over it)
+    let _ = dock.shrink(view::Live::Is(0.0)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    .ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg })).says(view::Live::Is(Some(view::said(view::Role::Group, label="Ask about this element"))))
+    let _ = dock.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+    // (the element: `<tag>` text-xs font-medium text-secondary, its selector text-tertiary, one line)
+    let _ = dock.box(fn(about : view::View) -> Unit {
+      let _ = about.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+      let _ = words_node(about, fn() { "<" + pick.tag + ">" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+      let _ = words_node(about, fn() { pick.selector }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=1)
+    })
+    let field = ui::Field::new()
+    let again = fn() { insp.pick(m) }
+    // (Escape in the dock, as its close, lets this element go and picks again (`{ type: "cancel" }` → `reselect`); the
+    // toolbar's button or Escape on the page end the picking)
+    comma_ui::escape_closes(dock, fn() { true }, again)
+    // (staged: the page picks on; not taken (no room for its picture, the host refusing it), the element and the words
+    // stay for another try)
+    let ask = fn(note : String) {
+      match browser_inspect_thread(signals::untracked(fn() { m.sidebar.host.get() })) {
+        Some(thread) => if browser_send_to_chat(m, thread, pick, note) { again() }
+        None => ()
+      }
+    }
+    let _ = compact_composer(dock, field, ask, placeholder="Ask about this element\u{2026}", keeps_draft=false, sends_empty=true, voice=false, clears_on_send=false, lead=fn(lead : view::View, layer : () -> Option[comma_ui::Layer]) {
+      // (`size-[30px] rounded-full bg-quaternary`, fg-senary under the pointer, ai-input-panel-icon-primary)
+      let _ = round_button(lead, ic("CrossLargeIcon"), fn() { msg("common_close") }, again, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~)
+    })
+    field.focus()
+  })
+}

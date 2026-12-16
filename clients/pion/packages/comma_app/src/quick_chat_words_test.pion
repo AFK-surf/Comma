@@ -344,8 +344,8 @@ test "quick chat on macOS: bare words over the screen and two round buttons, as 
   let (close, send) = if round[0].x < round[1].x { (round[0], round[1]) } else { (round[1], round[0]) }
   debug_assert(close.x == 204.0 - 6.0 - 32.0 && send.x == 204.0 + 6.0 && close.y == send.y, "12 apart about the middle: \{close.x}, \{send.x}")
   debug_assert(close.y + 16.0 == 240.0 - QC_WORDS_BELOW + 28.0, "their middle 28 under the words' bottom: \{close.y}")
-  // (close dark and translucent, send nearly white and dimmed while there is nothing to send)
-  debug_assert((close.ground >> 8) == 0L && (send.ground >> 8) == 0xFFFFFFL, "close dark, send white: \{close.ground}, \{send.ground}")
+  debug_assert((close.ground & 0xFFL) == 255L && (send.ground & 0xFFL) == 255L && close.alpha == 1.0 && send.alpha == 1.0, "opaque even while disabled over a bright Dock")
+  debug_assert((close.ground >> 8) < (send.ground >> 8) && (send.ground >> 8) < 0xFFFFFFL, "close dark, send dimmed")
   // Send is dim and does nothing while there is nothing to send.
   t.click(view::Role::Button, label=msg("quick_chat_send"))
   t.enter()
@@ -961,4 +961,44 @@ test "quick chat words: editing field is centred with halo, and hit rects match 
   }
 
   t.dispose()
+}
+
+test "quick chat split windows keep all nonediting ink in FX and the key panel interactive" {
+  set_locale(comma_i18n::Locale::En)
+  let m = qcm_test_model()
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  let sid = m.quick_chat.state.untracked().session_id
+  qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive))
+  let scroll = signals::signal(0.0)
+  let rects : signals::Ref[Array[(Double,Double,Double,Double)]] = signals::ref_new([])
+  let panel = ui::Tester::tree(fn(root : view::View) {
+    quick_chat_panel_node(root, m, auto_focus=true, left_elsewhere=fn() { true }, scroll=Some(scroll), on_hit_rects=fn(rs) { rects.v = rs })
+  }, w=408.0, h=240.0, theme=comma_ui::ui_theme, platform=0)
+  let hint = msg("quick_chat_listening")
+  panel.run_for(200.0)
+  debug_assert(qcw_drawn(panel, hint) is None, "only FX shows the hint")
+  panel.key(ui::key_escape)
+  panel.run_for(50.0)
+  debug_assert(qcw_drawn(panel, hint) is None, "no panel ink on Esc")
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcLeaving(false), "Esc dismisses")
+  qcw_act(m, comma_app_state::QuickChatAct::Open)
+  qcw_act(m, comma_app_state::QuickChatAct::SetMicStatus(m.quick_chat.state.untracked().session_id, comma_app_state::QuickChatMicStatus::QcMicLive))
+  panel.run_for(100.0)
+  debug_assert(qcw_drawn(panel, hint) is None, "summoned mid-fade")
+  debug_assert(rects.v == [(166.0, 200.0, 76.0, 32.0)], "only the buttons take clicks while listening without words")
+  panel.tap(204.0, 142.0)
+  panel.run_for(50.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcListening, "the empty hint passes clicks through")
+  let mut long = ""
+  for _i in 0..<12 { long = long + "The quick brown fox jumps over the lazy dog. " }
+  qcw_act(m, comma_app_state::QuickChatAct::TranscriptUpdated(m.quick_chat.state.untracked().session_id, long))
+  panel.run_for(200.0)
+  panel.wheel(204.0, 140.0, -20.0)
+  panel.run_for(50.0)
+  debug_assert(scroll.untracked() > 0.0, "the panel scrolls the FX transcript")
+  debug_assert(rects.v.length() == 2, "transcribed words have a key rectangle")
+  panel.tap(204.0, 140.0)
+  panel.run_for(50.0)
+  debug_assert(qcm_phase(m) == comma_app_state::QuickChatOverlayPhase::QcEditing, "a click on the transcript edits")
+  panel.dispose()
 }

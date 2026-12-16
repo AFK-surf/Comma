@@ -2,6 +2,7 @@
 // - a coding Task's changes, pull request, terminal and screen (core coding.ts, coding-pull-requests.ts): the branch's
 //   whole changes kept for every surface of the Task (CodingSession.tsx `rememberedChanges`) beside the ones of the
 //   commit a Changes tab shows; its pull request as the last read or request learned it, one change of it at a time;
+//   its execution history page by page (CodingSession.tsx `CodingRecordSections`, `rememberedRecords`);
 // - a Task together's folder with the snapshots in it, imported, refreshed, removed, and a sandbox's change to one
 //   reviewed and opened as a pull request (task-files.ts, repo-snapshots.ts, doc-imports.ts);
 // - the Tasks together the account joined (collaborations.ts): their conversation is read and written through the
@@ -14,7 +15,8 @@
 // Bounds: one read in flight per Task and scope, folder, link and workspace's memberships; the changes and pull requests
 // of the latest 16 Tasks, the folders of the latest 4, 64 links; a watched pull request's status read every 30 s while
 // it settles and not once it has; a folder reads the metadata of at most 20 snapshots of each kind, a document's again
-// only where its file's size changed or this client wrote it; the latest 32 ends told.
+// only where its file's size changed or this client wrote it; the latest 32 ends told; a Task's history keeps only its
+// latest read's answer and reads one earlier page at a time.
 
 import "comma_protocol"
 import "comma_workspace"
@@ -28,6 +30,9 @@ pub enum TaskWorkCmd {
   ReadTask(String)
   // Its branch's changes: the whole ("" ), what is not committed (`uncommitted`), or one commit's (its sha).
   ReadChanges(String, String)
+  // Its execution history (`coding.history`): its latest page read again, or the page before the earliest read.
+  ReadHistory(String)
+  ReadEarlierHistory(String)
   // Its pull request's status followed while a surface shows it.
   WatchPull(String, Bool)
   // Made of the branch (a draft), edited (its title "" left, its description None left; marked ready), merged (the one
@@ -62,6 +67,8 @@ enum WorkReq {
   Task(String)
   // (task, scope, ticket)
   Changes(String, String, Int)
+  // (task, ticket, the entry the page ends before: -1 the latest)
+  History(String, Int, Int)
   Pull(String, Int)
   PullOpen(String, Bool)
   // (task, marked ready)
@@ -108,7 +115,8 @@ pub struct WorkDone {
 /// A coding Task's work as its surfaces show it: the branch's whole changes as last read (None never), whether the last
 /// read of them failed, one under way; the changes of the scope last read beside it, the scope whose read failed ("-"
 /// none) and the one gone from the branch ("" none); its pull request (`pull_known` once any read answered), and
-/// whether a request about it is on its way.
+/// whether a request about it is on its way; its execution history as last read (a page the sandbox could not answer
+/// keeps the last it did), whether its last read failed, and whether an earlier page is being read.
 #derive(Eq)
 pub struct CodingWork {
   pub changes : Option[comma_protocol::CodingChanges]
@@ -121,11 +129,14 @@ pub struct CodingWork {
   pub busy : Bool
   // (the Task's terminal or screen asked for)
   pub opening : String
+  pub history : Option[comma_protocol::CodingHistory]
+  pub history_failed : Bool
+  pub history_earlier : Bool
 }
 
 ///|
 /// No work read.
-pub let coding_work_none : CodingWork = CodingWork::{ changes: None, failed: false, scoped: None, scope_failed: "-", scope_gone: "", pull_known: false, pull: None, busy: false, opening: "" }
+pub let coding_work_none : CodingWork = CodingWork::{ changes: None, failed: false, scoped: None, scope_failed: "-", scope_gone: "", pull_known: false, pull: None, busy: false, opening: "", history: None, history_failed: false, history_earlier: false }
 
 ///|
 /// A Task together's folder: whether it was read, the last read failed, its files with the snapshots taken out, the
@@ -185,6 +196,16 @@ struct FolderState {
   mut busy : Array[String]
 }
 
+// (a Task's history reads: the latest's ticket and its lease's generation (a read under an old lease ended), the earlier
+// page's (0 none) with the entry it ends before)
+struct HistoryRead {
+  mut latest : Int
+  mut latest_gen : Int
+  mut earlier : Int
+  mut earlier_gen : Int
+  mut cursor : Int
+}
+
 struct PullTrack {
   mut ticket : Int
   mut watched : Bool
@@ -200,6 +221,8 @@ struct TaskWorkState {
   tracks : Map[String, PullTrack]
   // The changes reads on their way (`task\u{0}scope`).
   reads : Map[String, Bool]
+  // Each Task's history reads: only the one an answer belongs to may write the page or end the earlier page's read.
+  history_reads : Map[String, HistoryRead]
   tasks_reading : Map[String, Bool]
   // Each Task's revision (`updated_at`) as its conversation was last read (`GET …/conversations/:task`): what an open
   // Task shows (useMarkLoadedTaskReviewSeen.ts `renderedUpdatedAt`).
@@ -235,6 +258,7 @@ fn new_task_work() -> TaskWorkState {
     coding_kept: [],
     tracks: Map::new(),
     reads: Map::new(),
+    history_reads: Map::new(),
     tasks_reading: Map::new(),
     read_revs: Map::new(),
     reread_after: Map::new(),
@@ -280,9 +304,12 @@ fn Core::bump_work(self : Core) -> Unit {
 fn Core::forget_task_work(self : Core) -> Unit {
   let ver = self.work.ver
   let serial = self.work.serial
+  // (tickets keep counting: an answer to a read made for the account or workspace before never matches a new one's)
+  let tickets = self.work.tickets
   self.work = new_task_work()
   self.work.ver = ver + 1
   self.work.serial = serial
+  self.work.tickets = tickets
 }
 
 // (another account or workspace: nothing of the one before is kept)
@@ -321,9 +348,26 @@ fn kept_keys(keys : Array[String], key : String, most : Int, drop : (String) -> 
 // --- What it knows -------------------------------------------------------------------------------------------------
 
 ///|
-/// Task `task`'s coding work as known (`coding_work_none` where nothing was read).
+/// Task `task`'s coding work as known (`coding_work_none` where nothing was read, or it was read in a workspace chosen
+/// before this one). Whether an earlier page is being read is said by its read alone: asked under this lease and not
+/// answered.
 pub fn Core::coding_work(self : Core, task : String) -> CodingWork {
-  self.work.coding.get(task).unwrap_or(coding_work_none)
+  if self.work.workspace != self.current_workspace.unwrap_or("") {
+    return coding_work_none
+  }
+  let w = self.work.coding.get(task).unwrap_or(coding_work_none)
+  let earlier = match self.work.history_reads.get(task) {
+    Some(r) => r.earlier != 0 && r.earlier_gen == self.lease_gen()
+    None => false
+  }
+  if w.history_earlier == earlier { w } else { CodingWork::{ ..w, history_earlier: earlier } }
+}
+
+// (the lease or the workspace changed: what reads under the one before showed is shown again; a workspace's work is
+// let go now, not at its next command)
+fn Core::work_lease_changed(self : Core) -> Unit {
+  self.work_follow()
+  self.bump_work()
 }
 
 ///|
@@ -494,6 +538,7 @@ fn Core::put_coding(self : Core, task : String, f : (CodingWork) -> CodingWork) 
   let next = f(before)
   self.work.coding_kept = kept_keys(self.work.coding_kept, task, WORK_TASKS_KEPT, fn(k) {
     self.work.coding.remove(k)
+    self.work.history_reads.remove(k)
   })
   if next != before || !self.work.coding.contains(task) {
     self.work.coding.set(task, next)
@@ -508,6 +553,17 @@ fn Core::pull_track(self : Core, task : String) -> PullTrack {
       let t = PullTrack::{ ticket: 0, watched: false, reading: false, polling: false }
       self.work.tracks.set(task, t)
       t
+    }
+  }
+}
+
+fn Core::history_read(self : Core, task : String) -> HistoryRead {
+  match self.work.history_reads.get(task) {
+    Some(r) => r
+    None => {
+      let r = HistoryRead::{ latest: 0, latest_gen: -1, earlier: 0, earlier_gen: -1, cursor: -1 }
+      self.work.history_reads.set(task, r)
+      r
     }
   }
 }
@@ -803,6 +859,36 @@ fn Core::on_task_work_cmd(self : Core, cmd : TaskWorkCmd) -> Unit {
       }
       self.put_coding(task, fn(w) { CodingWork::{ ..w, scope_gone: "" } })
     }
+    TaskWorkCmd::ReadHistory(task) => {
+      let ticket = self.work_ticket()
+      if self.work_request("GET", comma_protocol::coding_history_path(ws, task, -1), None, WorkReq::History(task, ticket, -1), timeout=comma_protocol::SNAPSHOT_TIMEOUT_MS) {
+        // (the page an earlier one would join is read again: that earlier read is let go)
+        let r = self.history_read(task)
+        r.latest = ticket
+        r.latest_gen = self.lease_gen()
+        r.earlier = 0
+        self.bump_work()
+      }
+    }
+    TaskWorkCmd::ReadEarlierHistory(task) => {
+      // (one at a time, from the earliest page read, never while the latest is read again; a read under a lease gone
+      // is over)
+      let w = self.coding_work(task)
+      let gen = self.lease_gen()
+      match (w.history, self.work.history_reads.get(task)) {
+        (Some(h), Some(r)) =>
+          if h.start > 0 && (r.latest == 0 || r.latest_gen != gen) && (r.earlier == 0 || r.earlier_gen != gen) {
+            let ticket = self.work_ticket()
+            if self.work_request("GET", comma_protocol::coding_history_path(ws, task, h.start), None, WorkReq::History(task, ticket, h.start), timeout=comma_protocol::SNAPSHOT_TIMEOUT_MS) {
+              r.earlier = ticket
+              r.earlier_gen = gen
+              r.cursor = h.start
+              self.bump_work()
+            }
+          }
+        _ => ()
+      }
+    }
     TaskWorkCmd::WatchPull(task, on) => {
       self.pull_track(task).watched = on
       if on {
@@ -962,6 +1048,53 @@ fn Core::on_work_http(self : Core, gen : Int, req : WorkReq, r : HttpResult, tim
               self.put_coding(task, fn(w) { CodingWork::{ ..w, scoped: Some((of, c)), scope_failed: "-", scope_gone: if there { "" } else { of } } })
             }
           }
+          Err(_) => fail(bad)
+        }
+      }, fail)
+    }
+    WorkReq::History(task, ticket, before) => {
+      // (only the read it belongs to: a Task let go, another workspace's (chosen since, though not yet followed) or an
+      // older read's answer touches nothing)
+      if self.work.workspace != self.current_workspace.unwrap_or("") {
+        return
+      }
+      let r = match self.work.history_reads.get(task) {
+        Some(r) if (if before >= 0 { r.earlier } else { r.latest }) == ticket => r
+        _ => return
+      }
+      if before >= 0 {
+        r.earlier = 0
+        self.bump_work()
+      } else {
+        r.latest = 0
+      }
+      if !self.work.coding.contains(task) && before >= 0 {
+        return
+      }
+      let fail = fn(_e : comma_protocol::ApiError) { self.put_coding(task, fn(w) { CodingWork::{ ..w, history_failed: true } }) }
+      done(fn(v : json::Json) {
+        match comma_protocol::decode_coding_history(v, "$") {
+          Ok(page) =>
+            self.put_coding(task, fn(w) {
+              let history = match w.history {
+                // (an earlier page joins before what was read only where it ends at it; one the sandbox did not answer
+                // keeps the page, to be asked again)
+                Some(now) if before >= 0 =>
+                  if page.available && now.start == r.cursor && page.end == r.cursor && page.start < r.cursor {
+                    let items = page.items.copy()
+                    for x in now.items {
+                      items.push(x)
+                    }
+                    Some(comma_protocol::CodingHistory::{ ..now, start: page.start, items })
+                  } else {
+                    Some(now)
+                  }
+                // (a sandbox that is not running answers nothing: what it answered last stands in)
+                Some(now) if !page.available && now.available => Some(now)
+                _ => if before >= 0 { None } else { Some(page) }
+              }
+              CodingWork::{ ..w, history, history_failed: false }
+            })
           Err(_) => fail(bad)
         }
       }, fail)

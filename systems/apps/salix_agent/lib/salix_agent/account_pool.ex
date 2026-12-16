@@ -1684,7 +1684,8 @@ defmodule SalixAgent.AccountPool do
         catalog_attempts(tenant, base, model, Map.delete(config, "platform"))
 
       %{"billing" => billing, "allow_paid" => allow_paid} ->
-        with {:ok, platform} <- platform_attempts(base, model, billing, config["platform_admit"]),
+        with {:ok, platform} <-
+               platform_attempts(base, model, billing, config["platform_admit"]),
              {:ok, keys} <- tenant_paid_keys(tenant, %{"allow_paid" => allow_paid}) do
           tenant_funding = %{"scope" => "tenant", "billing" => billing}
 
@@ -1766,6 +1767,43 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
+  @doc """
+  The outbound routes of the enabled platform API keys that serve `model`,
+  in serving order: `%{"key_id", "source", "protocol", "provider", "sku"}`.
+  `provider` and `sku` are the billing key that metering prices a call by
+  (`BillingCore.LLMMetering`): the key's provider, or the provider its
+  endpoint names, and the request id the key is asked for. Reads at most
+  the bounded page of usable keys.
+  """
+  @spec platform_routes(String.t()) :: {:ok, [map()]} | {:error, term()}
+  def platform_routes(model) when is_binary(model) do
+    with {:ok, keys} <- Store.usable_api_keys(@platform) do
+      {:ok,
+       for record <- keys, {:ok, request, protocol} <- [key_route(record, model)] do
+         sku =
+           request
+           |> SalixAgent.LLMProvider.canonical_model()
+           |> String.trim()
+           |> String.downcase()
+
+         provider =
+           SalixAgent.LLMProvider.provider(%{
+             "provider" => if(record["source"] != "custom", do: record["source"]),
+             "base_url" => get_in(record, ["endpoints", protocol]),
+             "model" => request
+           })
+
+         %{
+           "key_id" => record["id"],
+           "source" => record["source"],
+           "protocol" => protocol,
+           "provider" => provider || "unknown",
+           "sku" => sku
+         }
+       end}
+    end
+  end
+
   @doc "The catalog entries served by at least one enabled platform API key."
   def platform_catalog_models(models) do
     with {:ok, keys} <- Store.usable_api_keys(@platform) do
@@ -1778,12 +1816,16 @@ defmodule SalixAgent.AccountPool do
 
   # Every enabled platform key that serves the model, in serving order
   # (higher `priority` first, then by id), so a failure before output moves
-  # to the next. In `deduct`
-  # billing a gate asks the caller's fee check (`platform_admit`) first; a
-  # refusal skips them all. A `deduct` dispatch without a fee check never
-  # spends a platform key: only the Tenant's own Profiles stay candidates.
+  # to the next. A gate asks the caller's check (`platform_admit`,
+  # `SalixAgent.LLMMetering.platform_admit_fun/1`) first: the fee check in
+  # `deduct` billing, the hosted model allowance in `record` billing
+  # (docs/billing-models.md#hosted-model-allowance). A refusal skips the
+  # platform keys and keeps the Tenant's own Profiles. A dispatch without
+  # the check never spends a platform key in either billing: only the
+  # Tenant's own Profiles stay candidates.
   # The member sees only `"source" => "platform"`, never a platform Profile.
-  defp platform_attempts(_base, _model, "deduct", admit) when not is_function(admit, 0) do
+  defp platform_attempts(_base, _model, _billing, admit)
+       when not (is_function(admit, 0) or is_function(admit, 1)) do
     Log.emit("platform_admit_missing", outcome: "error", error_code: "platform_admit_missing")
     {:ok, []}
   end
@@ -1798,9 +1840,11 @@ defmodule SalixAgent.AccountPool do
            fn -> open_platform_key(base, record, request, protocol) end}
         end
 
+      check = if is_function(admit, 1), do: fn -> admit.(billing) end, else: admit
+
       gate =
-        if billing == "deduct" and attempts != [],
-          do: [{:platform_gate, %{"source" => "platform"}, admit}],
+        if attempts != [],
+          do: [{:platform_gate, %{"source" => "platform"}, check}],
           else: []
 
       {:ok, gate ++ attempts}

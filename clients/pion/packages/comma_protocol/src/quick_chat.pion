@@ -40,9 +40,13 @@ pub fn decode_dictation_ticket(v : json::Json, path : String) -> Result[Dictatio
 
 ///|
 /// The full WebSocket URL for live dictation (`<url>?ticket=<encoded-ticket>`).
-pub fn dictation_socket_url(t : DictationTicket) -> String {
+pub fn dictation_socket_url(t : DictationTicket, utterances~ : Bool = false) -> String {
   let sep = if t.url.contains("?") { "&" } else { "?" }
-  t.url + sep + "ticket=" + enc(t.ticket)
+  t.url + sep + "ticket=" + enc(t.ticket) + (if utterances { "&utterances=1" } else { "" })
+}
+
+pub fn dictation_cut(u : Int) -> String {
+  "{\"type\":\"cut\",\"utterance\":" + u.to_string() + "}"
 }
 
 ///|
@@ -185,8 +189,9 @@ pub fn m4a_of_pcm16(pcm : Bytes, rate : Int, channels : Int) -> Option[Bytes] {
 /// What `CommaWeb.DictationSocket` sends over the WebSocket (`DictationEvent.swift`).
 #derive(Eq)
 pub enum DictationSocketEvent {
-  Partial(Int, String)
-  Final(Int, String)
+  Partial(Int, String, Option[Int])
+  Final(Int, String, Option[Int])
+  UtteranceDone(Int)
   Done
   Unavailable
 }
@@ -205,6 +210,14 @@ pub fn parse_dictation_event(message : String) -> Option[DictationSocketEvent] {
   if kind == "done" {
     return Some(DictationSocketEvent::Done)
   }
+  let u = match v.get("utterance") {
+    Some(json::Json::Int(n)) if n >= 0L && n <= 2147483647L => Some(n.to_int())
+    None | Some(json::Json::Null) => None
+    _ => return None
+  }
+  if kind == "utterance_done" {
+    return match u { Some(id) => Some(DictationSocketEvent::UtteranceDone(id)); None => None }
+  }
   let seg = match v.get("segment") {
     Some(json::Json::Int(n)) => n.to_int()
     Some(json::Json::Float(d)) => d.to_int()
@@ -215,9 +228,9 @@ pub fn parse_dictation_event(message : String) -> Option[DictationSocketEvent] {
     _ => return None
   }
   if kind == "partial" {
-    Some(DictationSocketEvent::Partial(seg, text))
+    Some(DictationSocketEvent::Partial(seg, text, u))
   } else if kind == "final" {
-    Some(DictationSocketEvent::Final(seg, text))
+    Some(DictationSocketEvent::Final(seg, text, u))
   } else {
     None
   }

@@ -421,7 +421,8 @@ defmodule Comma.Notifications do
   end
 
   defp deliver_task(target, user, session, task_id) do
-    with {:ok, task} <- Conversations.preview(user, session, target.group_id, task_id),
+    with {:ok, task} <-
+           Conversations.preview(user, session, target.group_id, task_id, exclude_quick_cua: true),
          version when is_integer(version) and version > 0 <- task["updated_at"] do
       cond do
         get_in(target.recent_states, [task_id, "status"]) == task["status"] ->

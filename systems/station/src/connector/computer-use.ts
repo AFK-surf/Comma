@@ -174,6 +174,13 @@ export function makeComputerUse(
   const connectorSessionId = randomBytes(12).toString("base64url");
   const ownedSessions = new Set<string>();
   const helpOwed = new Set<string>();
+  const sessionPhysical = new Map<string, boolean>();
+  const forgetSession = (id: string) => {
+    ownedSessions.delete(id);
+    helpOwed.delete(id);
+    sessionPhysical.delete(id);
+    desktopControl?.endAgent(id);
+  };
   const env = Object.fromEntries(Object.entries(cfg.env).filter((e): e is [string, string] => e[1] !== undefined));
   const token = lease.authToken;
   const sessionKeyFor = (sessionId?: string) => (sessionId ?? "").trim() || connectorSessionId;
@@ -337,6 +344,7 @@ export function makeComputerUse(
       if (!available()) return yield* Effect.fail(new Error(`computer_use helper app was not found at ${cfg.computerUseHelperApp}`));
       if (yield* socketReady) return;
       daemonSyncedHeld = false;
+      sessionPhysical.clear();
       yield* Effect.try({ try: () => prepareSocketPath(cfg.computerUseSocketPath), catch: (error) => error as Error });
       rmSync(cfg.computerUseSocketPath, { force: true });
       const { command, args } = yield* helperCommand(token());
@@ -372,6 +380,7 @@ export function makeComputerUse(
     const toRelease = [...ownedSessions];
     ownedSessions.clear();
     helpOwed.clear();
+    sessionPhysical.clear();
     for (const sessionId of toRelease) desktopControl?.endAgent(sessionId);
     if (windows || !darwin || !cfg.computerUseSocketPath.trim() || toRelease.length === 0) return;
     if (!(yield* socketReady)) return;
@@ -623,7 +632,7 @@ export function makeComputerUse(
           if (helpOwed.has(sessionKey)) scriptAutoStarted = true;
           if (scriptAutoStarted) helpOwed.delete(sessionKey);
           const autoStartExtra = scriptAutoStarted
-            ? { auto_started: true, help: windows ? computerUseBackgroundHelp("windows") : computerUseHelp("background") }
+            ? { auto_started: true, help: windows ? computerUseBackgroundHelp("windows") : computerUseHelp("background", sessionPhysical.get(sessionKey) === true) }
             : {};
           if (state.lastImageResult && typeof state.lastImageResult.image_path === "string") {
             return { ...state.lastImageResult, ok: true, text: summary, ...autoStartExtra };
@@ -648,10 +657,10 @@ export function makeComputerUse(
       const isHoldProtected = normalized !== "start" && !HOLD_ALLOWED_ACTIONS.has(normalized);
       if (isHoldProtected && desktopControl?.held()) return userTookControl();
       const sessionKey = sessionKeyFor(text(params.session_id));
-      const applyAutoStart = (result: Result, key: string, os: "macos" | "windows", autoStarted: boolean): Result => {
-        if (result.ok === true && (autoStarted || helpOwed.has(key))) {
+      const applyAutoStart = (result: Result, key: string, os: "macos" | "windows", autoStarted: boolean, allowHelp = true): Result => {
+        if (result.ok === true && allowHelp && (autoStarted || helpOwed.has(key))) {
           helpOwed.delete(key);
-          return { ...result, auto_started: true, help: os === "windows" ? computerUseBackgroundHelp("windows") : computerUseHelp("background") };
+          return { ...result, auto_started: true, help: os === "windows" ? computerUseBackgroundHelp("windows") : computerUseHelp("background", sessionPhysical.get(key) === true) };
         }
         if (!result.ok && autoStarted) {
           return {
@@ -690,16 +699,12 @@ export function makeComputerUse(
             helpOwed.delete(sessionKey);
             desktopControl?.touchAgent(sessionKey);
           } else if (normalized === "end" || normalized === "stop") {
-            ownedSessions.delete(sessionKey);
-            helpOwed.delete(sessionKey);
-            desktopControl?.endAgent(sessionKey);
+            forgetSession(sessionKey);
           } else if (ownedSessions.has(sessionKey)) {
             desktopControl?.touchAgent(sessionKey);
           }
         } else if (typeof result.error === "string" && SESSION_GONE_PATTERN.test(result.error)) {
-          ownedSessions.delete(sessionKey);
-          helpOwed.delete(sessionKey);
-          desktopControl?.endAgent(sessionKey);
+          forgetSession(sessionKey);
         }
         if (normalized === "start" && result.ok) {
           const heldNow = desktopControl?.held() === true;
@@ -719,14 +724,17 @@ export function makeComputerUse(
       let request: DaemonRequest;
       if (normalized === "mode_help") {
         try {
-          const mode = computerUseMode((params.args ?? {}) as Record<string, unknown>);
-          return { ok: true, mode, help: computerUseHelp(mode) };
+          const rawArgs = (params.args ?? {}) as Record<string, unknown>;
+          const mode = computerUseMode(rawArgs);
+          const physicalScreen = optionalBool(rawArgs, "virtual_desktop") === false;
+          return { ok: true, mode, help: computerUseHelp(mode, physicalScreen) };
         } catch (error) {
           return failure((error as Error).message);
         }
       }
+      let requestAllowedHelp = helpOwed.has(sessionKey);
       try {
-        request = buildDaemonRequest(normalized, params, connectorSessionId);
+        request = buildDaemonRequest(normalized, params, connectorSessionId, !requestAllowedHelp);
       } catch (error) {
         return failure((error as Error).message);
       }
@@ -748,27 +756,25 @@ export function makeComputerUse(
         !response.ok &&
         NO_ACTIVE_SESSION_PATTERN.test((text(response.error) || text(response.message)).trim())
       ) {
-        if (request.session_id) {
-          ownedSessions.delete(request.session_id);
-          helpOwed.delete(request.session_id);
-          desktopControl?.endAgent(request.session_id);
-        }
+        if (request.session_id) forgetSession(request.session_id);
         if (!desktopControl?.held()) {
           const rawArgs = params.args && typeof params.args === "object" && !Array.isArray(params.args) ? (params.args as Record<string, unknown>) : {};
           const appName = text(rawArgs.app).trim();
           const title = text(rawArgs.title).trim();
-          const startArgs: Record<string, unknown> = {
-            mode: "background",
-            ...(appName ? { apps: [appName] } : {}),
-            ...(title ? { title } : {}),
-            ...(rawArgs.virtual_desktop !== undefined ? { virtual_desktop: rawArgs.virtual_desktop } : {}),
-          };
           let startReq: DaemonRequest;
           try {
+            const physicalAutoStart = optionalBool(rawArgs, "virtual_desktop") === false;
+            const startArgs: Record<string, unknown> = {
+              mode: "background",
+              ...(!physicalAutoStart && appName ? { apps: [appName] } : {}),
+              ...(title ? { title } : {}),
+              ...(rawArgs.virtual_desktop !== undefined ? { virtual_desktop: rawArgs.virtual_desktop } : {}),
+            };
             startReq = buildDaemonRequest("start", { ...params, args: startArgs }, connectorSessionId);
           } catch (error) {
             return failure((error as Error).message);
           }
+          const autoStartPhysical = (startReq.action?.start as Record<string, unknown> | undefined)?.virtual_desktop === false;
           const heldBeforeStart = desktopControl?.held() === true;
           if (heldBeforeStart || daemonSyncedHeld !== heldBeforeStart) yield* syncDaemonRemoteHold();
           const started = yield* Effect.exit(send("start", startReq));
@@ -779,10 +785,13 @@ export function makeComputerUse(
           if (startReq.session_id) {
             ownedSessions.add(startReq.session_id);
             helpOwed.add(startReq.session_id);
+            sessionPhysical.set(startReq.session_id, autoStartPhysical);
             desktopControl?.touchAgent(startReq.session_id);
           }
           if (desktopControl?.held()) return userTookControl();
-          const retried = yield* Effect.exit(send("get_app_state", request));
+          requestAllowedHelp = true;
+          const retryRequest = buildDaemonRequest("get_app_state", params, connectorSessionId, false);
+          const retried = yield* Effect.exit(send("get_app_state", retryRequest));
           if (retried._tag === "Failure") return applyAutoStart(failure(errorText(retried.cause)), macSessionKey, "macos", true);
           ({ response, raw, notices } = retried.value);
           autoStarted = true;
@@ -793,20 +802,18 @@ export function makeComputerUse(
         if (normalized === "start") {
           ownedSessions.add(request.session_id);
           helpOwed.delete(request.session_id);
+          sessionPhysical.set(request.session_id, (request.action?.start as Record<string, unknown> | undefined)?.virtual_desktop === false);
           desktopControl?.touchAgent(request.session_id);
         } else if (normalized === "end" || normalized === "stop") {
-          ownedSessions.delete(request.session_id);
-          helpOwed.delete(request.session_id);
-          desktopControl?.endAgent(request.session_id);
+          forgetSession(request.session_id);
         } else if (ownedSessions.has(request.session_id)) {
           desktopControl?.touchAgent(request.session_id);
         }
       } else if (!response.ok && request.session_id && SESSION_GONE_PATTERN.test(text(response.error) || text(response.message))) {
-        ownedSessions.delete(request.session_id);
-        helpOwed.delete(request.session_id);
-        desktopControl?.endAgent(request.session_id);
+        forgetSession(request.session_id);
       }
-      const withAutoStart = (result: Result): Result => applyAutoStart(result, macSessionKey, "macos", autoStarted);
+      const sentNoHelp = !requestAllowedHelp && (request.action?.[normalized] as Record<string, unknown> | undefined)?.no_help === true;
+      const withAutoStart = (result: Result): Result => applyAutoStart(result, macSessionKey, "macos", autoStarted, !sentNoHelp);
       if (response.ok && response.imageData && response.imageData.length > 0) {
         const stored = yield* Effect.exit(storeImage(response));
         // Background snapshots carry the window's accessibility tree beside its screenshot; the agent needs both from
@@ -881,10 +888,11 @@ function connectorResponse(action: string, request: DaemonRequest, response: Dae
     return result;
   }
   const message = [...notices, ...((response.message ?? "").trim() ? [response.message!] : [])].join("\n\n");
-  const mode = text((request.action?.start as Record<string, unknown> | undefined)?.mode);
+  const startAction = request.action?.start as Record<string, unknown> | undefined;
+  const mode = text(startAction?.mode);
   const result: Result =
     action === "start"
-      ? { ok: true, message: message || "session started", mode, help: computerUseHelp(mode), text: render(response, raw) }
+      ? { ok: true, message: message || "session started", mode, help: computerUseHelp(mode, startAction?.virtual_desktop === false), text: render(response, raw) }
       : { ok: true, text: render(response, raw) || message };
   if (permissions) result.permissions = permissions;
   return result;
@@ -1190,13 +1198,14 @@ function validateBatchStep(raw: unknown, stepNumber: number): Record<string, unk
 
 /** The background-mode actions, which act on a snapshot from get_app_state. click, scroll and drag exist in both modes;
  * a snapshot_id selects the background form. Null for a foreground action. */
-function backgroundPayload(action: string, args: Record<string, unknown>): Record<string, unknown> | null {
+function backgroundPayload(action: string, args: Record<string, unknown>, noHelp = false): Record<string, unknown> | null {
   const snapshotId = text(args.snapshot_id).trim();
   const screenshot = optionalBool(args, "screenshot");
   const full = optionalBool(args, "full");
   const outputFlags: Record<string, unknown> = {
     ...(screenshot === undefined ? {} : { screenshot }),
     ...(full === undefined ? {} : { full }),
+    ...(noHelp ? { no_help: true } : {}),
   };
   if (action === "get_app_state") {
     const title = text(args.window_title).trim();
@@ -1254,7 +1263,7 @@ function backgroundPayload(action: string, args: Record<string, unknown>): Recor
   return payload;
 }
 
-function buildDaemonRequest(action: string, params: Record<string, unknown>, defaultSessionId?: string): DaemonRequest {
+function buildDaemonRequest(action: string, params: Record<string, unknown>, defaultSessionId?: string, noHelp = false): DaemonRequest {
   const args = params.args && typeof params.args === "object" && !Array.isArray(params.args) ? (params.args as Record<string, unknown>) : {};
   const request: DaemonRequest = {};
   const sessionId = text(params.session_id).trim() || (defaultSessionId ?? "").trim();
@@ -1275,7 +1284,7 @@ function buildDaemonRequest(action: string, params: Record<string, unknown>, def
     const modifier = text(args.modifier).trim();
     return modifier ? { ...payload, modifier } : payload;
   };
-  const background = backgroundPayload(action, args);
+  const background = backgroundPayload(action, args, noHelp);
   if (background) {
     if (sessionId) request.session_id = sessionId;
     act(action, background);
@@ -1376,17 +1385,34 @@ function buildDaemonRequest(action: string, params: Record<string, unknown>, def
   return request;
 }
 
-export function computerUseHelp(mode: string): string {
-  return computerUseBackgroundHelp();
+export function computerUseHelp(mode: string, physicalScreen = false): string {
+  return computerUseBackgroundHelp("macos", physicalScreen);
 }
 
-export function computerUseBackgroundHelp(os: "macos" | "windows" = "macos"): string {
+export function computerUseBackgroundHelp(os: "macos" | "windows" = "macos", physicalScreen = false): string {
+  if (os === "macos" && physicalScreen) {
+    return `ComputerUse — Physical-screen mode (virtual_desktop: false)
+Drives one macOS app window via its accessibility tree.
+get_app_state(args.app) will launch and bring the target app to the foreground automatically; always target the app the user asked for.
+Rules:
+- Every get_app_state/action returns a fresh snapshot_id and bounded state (<app_state> or <app_state_diff>; pass args.full=true for full tree, args.screenshot=true for visuals).
+- Reuse snapshot_id directly without re-calling get_app_state. Prefer element_index over x/y (use x/y screenshot pixels only when missing from the tree).
+- On a stale-state error, call get_app_state and retry with the new snapshot_id.
+- Prefer action="actions" (steps: [{op, ...}], up to 20 steps settled once) or action="script" (async JS with \`cua\`, \`log\`, \`sleep\`) to batch multi-step flows.
+- On \`user_took_control\`, stop calling Computer Use immediately, tell the user you paused, and wait until they return control before calling get_app_state.
+Actions (args.snapshot_id): get_app_state {app, window_title?, screenshot?, full?}, list_apps, click {element_index | x,y, button?, clicks?, modifiers?}, hover,
+type_text {text, element_index?}, set_value {element_index, value}, press_key {key},
+scroll {element_index | x,y, direction, pages?}, perform_secondary_action {element_index, action}, drag {from_x,from_y,to_x,to_y}, point_to_ask, end/stop.
+Global shortcut (no snapshot_id, no snapshot returned): press_global_key {key} — sends a modified chord to the whole system / frontmost app (quit/lock/logout refused).
+`;
+  }
   const launchRule =
     os === "windows"
       ? 'Never activate or bring an already-running app to the foreground. Only when list_apps does not show the app, launch it via env.exec "Start-Process <App>".'
       : 'Pass target app names in start (args.apps) or get_app_state (args.app): on macOS, Computer Use launches installed apps silently in the background without stealing focus (and, when the session uses the isolated virtual desktop, moves their windows onto it). NEVER bring an app to the foreground or steal focus (never run `open -a <App>` or AppleScript `activate`). Only if get_app_state cannot find an app outside standard Applications folders, launch it in the background with env.exec "open -g -a <App>" (always include `-g`), then call get_app_state.';
   const shortcut = os === "windows" ? '"ctrl+a"' : '"cmd+a"';
   const mac = os === "macos";
+  const treeDesc = mac ? "bounded accessibility tree (pass args.full=true for full tree)" : "full accessibility tree";
   return `ComputerUse background mode
 
 Background mode drives one app window through its accessibility tree. The user keeps their screen, pointer and keyboard; other apps are never touched. Pass action-specific inputs under args, and a short top-level thinking string with each action.
@@ -1394,7 +1420,7 @@ Background mode drives one app window through its accessibility tree. The user k
 Rules:
 - Work on one app at a time: the app named in get_app_state. Name the app the task is about; never act on whatever window happens to be in front.
 - ${launchRule}
-- Every get_app_state and every action returns a fresh snapshot_id and the window's updated state (compact <app_state_diff> after actions, or full <app_state> on get_app_state / major view changes / args.full=true). Use the returned snapshot_id directly without calling get_app_state again.
+- Every get_app_state and every action returns a fresh snapshot_id and updated state (compact <app_state_diff> after actions, or budgeted <app_state>; pass args.full=true for full tree).
 - Screenshots are captured on get_app_state, coordinate actions, and sparse trees automatically; element actions skip screenshots by default for speed — pass args.screenshot=true whenever you need to inspect visuals.
 - Prefer action="actions" to batch sequential steps (up to 20 steps settled once at the end), or action="script" for loops/conditionals/multi-step extraction in one tool turn.
 - Check that the state is the target app and window before acting. If it is not, call get_app_state for the target app again instead of acting.
@@ -1412,7 +1438,7 @@ Session:
 
 Inspection:
 - list_apps: running apps with their bundle ids
-- get_app_state: args.app (name or bundle id), args.window_title?, args.screenshot? (default true) -> snapshot_id, full accessibility tree, screenshot
+- get_app_state: args.app (name or bundle id), args.window_title?, args.screenshot? (default true) -> snapshot_id, ${treeDesc}, screenshot
 
 Actions (each takes args.snapshot_id from the latest state; optional args.screenshot?: boolean, args.full?: boolean; returns the settled new state):
 - actions: args.steps = [{op, ...}, ...] (1..20 sequential steps settled once at the end; ops: click, ${mac ? "hover, " : ""}type_text, set_value, press_key, scroll, perform_secondary_action, drag, wait {ms})

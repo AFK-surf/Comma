@@ -27,6 +27,7 @@ test "mobile_env_choices: Cloud computer and Write code always present (includin
 
 test "mobile Write code selects and submits real repository; TargetComputer waits for its station's runs, unreachable says so" {
   comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    picker: None,
     repos: fn() { comma_app::NewTaskRepos::{ list: Some([comma_app::NewTaskRepo::{ owner: "example", name: "project", default_branch: "main" }]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" } },
     more_repos: fn() { () },
     branches: fn(_o : String, _n : String) { Some(["main"]) },
@@ -76,6 +77,7 @@ test "mobile Write code selects and submits real repository; TargetComputer wait
 test "mobile UI: selecting Claude updates sandbox run source and unavailable computer exposes disabled Create button" {
   let chosen = ["codex"]
   comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    picker: None,
     repos: fn() { comma_app::NewTaskRepos::{ list: Some([comma_app::NewTaskRepo::{ owner: "a", name: "b", default_branch: "main" }]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" } },
     more_repos: fn() { () },
     branches: fn(_o : String, _n : String) { Some(["main"]) },
@@ -110,6 +112,7 @@ test "mobile UI: selecting Claude updates sandbox run source and unavailable com
 test "mobile Write code distinguishes same-model accounts and selects non-default Base branch" {
   let chosen = [""]
   comma_app::set_new_task_source(Some(comma_app::NewTaskSource::{
+    picker: None,
     repos: fn() { comma_app::NewTaskRepos::{ list: Some([comma_app::NewTaskRepo::{ owner: "a", name: "b", default_branch: "main" }]), more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" } },
     more_repos: fn() { () },
     branches: fn(_o : String, _n : String) { Some(["main", "dev"]) },

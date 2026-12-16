@@ -1,0 +1,143 @@
+// The line over a Team Task together's composer while its message holds a Feishu or Lark document link
+// (DocImportPrompt.tsx, ConversationView.tsx `useDraftDocLink`): when it shows, its close, another link, and Import
+// through the import dialog with the link in it.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+fn dip_page(team : Bool) -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m, w=1920.0)
+  t.run_for(400.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "t-q4", status: "ready", files: [], team, repos: [], docs: [], changes: [], busy: [] }])))))
+  t.run_for(300.0)
+  (m, fx, t)
+}
+
+fn dip_shown(t : ui::Tester) -> Bool {
+  t.query(view::Role::Button, label=msg("doc_import_prompt_dismiss")) is Some(_)
+}
+
+fn dip_draft(m : comma_app_state::AppModel, t : ui::Tester, words : String) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("t-q4", words))))
+  t.run_for(300.0)
+}
+
+test "P-154: a Feishu link typed in a Team Task together's message brings the import line; closed, it stays away until another link" {
+  let (m, _fx, t) = dip_page(true)
+  debug_assert(!dip_shown(t), "nothing while the message holds no link")
+  t.click(view::Role::TextField, label=msg("chat_composer_placeholder"))
+  t.type_text("see https://acme.feishu.cn/docx/Ab1.")
+  t.run_for(300.0)
+  debug_assert(dip_shown(t) && shows(t, msg("doc_import_prompt_feishu")) && shows(t, "https://acme.feishu.cn/docx/Ab1"), "the line, its link without the full stop: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, "https://acme.feishu.cn/docx/Ab1."), "the sentence's full stop is not the link's")
+  t.click(view::Role::Button, label=msg("doc_import_prompt_dismiss"))
+  t.run_for(300.0)
+  debug_assert(!dip_shown(t), "closed")
+  t.type_text(" thanks")
+  t.run_for(300.0)
+  debug_assert(!dip_shown(t), "the same link, typed on around: still closed")
+  dip_draft(m, t, "and https://team.larksuite.com/wiki/Lk9")
+  debug_assert(dip_shown(t) && shows(t, msg("doc_import_prompt_lark")), "another link, Lark's: the line again")
+  dip_draft(m, t, "")
+  debug_assert(!dip_shown(t), "no link, no line")
+  t.dispose()
+}
+
+test "P-154: Import opens the import dialog with the link in it; imported, the line goes and the message stays" {
+  let (m, fx, t) = dip_page(true)
+  let url = "https://acme.feishu.cn/docx/Ab1"
+  dip_draft(m, t, "read " + url + " first")
+  debug_assert(dip_shown(t), "the line")
+  t.click(view::Role::Button, label=msg("doc_import_action"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("doc_import_title")), "the dialog: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("doc_import_confirm"))
+  t.run_for(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ImportDoc("t-q4", url, false)))), "the link in it, imported as it stands")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{ op: "doc_import", task: "t-q4", key: "", ok: true, code: "", status: 200, says: [("link", url)], words: "" })))))
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("doc_import_title")) && !dip_shown(t), "the dialog closed, the line gone")
+  debug_assert(m.draft_for("t-q4") == "read " + url + " first", "the message as it was")
+  t.dispose()
+}
+
+test "P-154: no import line in a Task that is not a Team Workspace's Task together" {
+  let (m, _fx, t) = dip_page(false)
+  dip_draft(m, t, "https://acme.feishu.cn/docx/Ab1")
+  debug_assert(!dip_shown(t), "no line: \{joined(drawn_words(t))}")
+  t.dispose()
+}
+
+fn dip_field_to(t : ui::Tester, from : String, to : String) -> Unit {
+  t.click(view::Role::TextField, label=msg("doc_import_link_label"))
+  // (wherever the press put the caret: every character before it and after it)
+  for _i in 0..<from.length() {
+    t.key(ui::key_code_backspace)
+    t.key(ui::key_code_delete)
+  }
+  t.type_text(to)
+  t.run_for(200.0)
+}
+
+test "P-154: the link changed in the dialog is the one imported; once in, the line closes for the link it showed; cancelled, it stays" {
+  let (m, fx, t) = dip_page(true)
+  let a = "https://acme.feishu.cn/docx/Ab1"
+  let b = "https://acme.feishu.cn/wiki/Wk2"
+  dip_draft(m, t, "read " + a)
+  t.click(view::Role::Button, label=msg("doc_import_action"))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("doc_import_cancel"))
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("doc_import_title")) && dip_shown(t), "cancelled: the line stays")
+  t.click(view::Role::Button, label=msg("doc_import_action"))
+  t.run_for(400.0)
+  dip_field_to(t, a, b)
+  t.click(view::Role::Button, label=msg("doc_import_confirm"))
+  t.run_for(300.0)
+  let sent : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ImportDoc(_, u, _))) => sent.push(u)
+      _ => ()
+    }
+  }
+  debug_assert(sent == [b], "the link as changed sent: \{sent.join(" | ")} \{joined(drawn_words(t))}")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Ended(comma_app_state::WorkEnd::{ op: "doc_import", task: "t-q4", key: "", ok: true, code: "", status: 200, says: [("link", b)], words: "" })))))
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("doc_import_title")) && !dip_shown(t), "in: the dialog closed and the line for the link it showed with it")
+  t.dispose()
+}
+
+test "P-154: imports closed under the dialog (no longer a Team Task together, archived) close it and send nothing" {
+  let (m, fx, t) = dip_page(true)
+  dip_draft(m, t, "https://acme.feishu.cn/docx/Ab1")
+  t.click(view::Role::Button, label=msg("doc_import_action"))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("doc_import_title")), "the dialog")
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "t-q4", status: "ready", files: [], team: false, repos: [], docs: [], changes: [], busy: [] }])))))
+  t.run_for(500.0)
+  debug_assert(!shows(t, msg("doc_import_title")) && !dip_shown(t), "closed with the line")
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(comma_app_state::WorkCmd::ImportDoc(_, _, _))) => abort("nothing imported")
+      _ => ()
+    }
+  }
+  t.dispose()
+  let (m2, _fx2, t2) = dip_page(true)
+  dip_draft(m2, t2, "https://acme.feishu.cn/docx/Ab1")
+  debug_assert(dip_shown(t2), "the line")
+  m2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{ id: "t-q4", status: "archived", labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], activity_earlier: "", live_milestone: "", files: [], files_status: "" })))))
+  t2.run_for(400.0)
+  debug_assert(!dip_shown(t2), "archived: no line")
+  t2.dispose()
+  let m3 = comma_app_state::AppModel::new(tasks=[])
+  m3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Work(comma_app_state::WorkFeed::Folders([comma_app_state::TaskFilesView::{ task: "t-q4", status: "ready", files: [], team: true, repos: [], docs: [], changes: [], busy: [] }])))))
+  debug_assert(!signals::untracked(fn() { doc_imports_open(m3, "t-q4") }), "a Task not known here: no imports")
+}

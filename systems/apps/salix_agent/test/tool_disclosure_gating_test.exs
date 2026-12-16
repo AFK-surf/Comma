@@ -32,6 +32,61 @@ defmodule SalixAgent.ToolDisclosureGatingTest do
     :ok
   end
 
+  test "only a direct Task Worker gets the compact catalog and disabled tools stay unavailable" do
+    origin = %{
+      "provider" => "internal",
+      "conversation_id" => "cnv1_task",
+      "conversation_kind" => "agent_task",
+      "quick_cua_direct" => true,
+      "voice_cua_mode" => true
+    }
+
+    catalog = fn role, origins, disabled ->
+      ToolDisclosure.materialize_static(role, :internal, %{
+        trusted_origins: origins,
+        disabled_tools: disabled
+      })
+    end
+
+    regular = catalog.("worker", [], [])
+    router = catalog.("router", [], [])
+    assert catalog.("router", [origin], []) == router
+    assert catalog.("worker", [Map.delete(origin, "quick_cua_direct")], []) == regular
+    assert catalog.("worker", [origin, %{"provider" => "internal"}], []) == regular
+
+    direct = catalog.("worker", [origin], [])
+    assert ToolDisclosure.callable?(%{tool_disclosure: direct}, "env.exec")
+    denied = catalog.("worker", [origin], ["env.exec"])
+    refute ToolDisclosure.callable?(%{tool_disclosure: denied}, "env.exec")
+    refute ToolDisclosure.prompt_section(denied) =~ "env.exec"
+    assert ToolDisclosure.prompt_section(denied) =~ "env.computer_use"
+    assert is_nil(ToolDisclosure.prompt_section(Map.put(direct, "tools", [])))
+  end
+
+  test "direct calls expose parameters without copying live provider data into the prompt" do
+    params = %{
+      "env.computer_use" => ~w(device_id action thinking args environment),
+      "im_api.internal.send_message" => ~w(connect_id conversation_id content),
+      "im_api.voice.present_file" => ~w(connect_id device_id path label),
+      "tool_call.get_result" => ~w(result_ref tool_call_id offset limit)
+    }
+
+    tools =
+      for name <- Map.keys(params) do
+        %{"name" => name, "callable" => true, "summary" => "device_live_42"}
+      end
+
+    prompt = ToolDisclosure.prompt_section(%{"quick_cua" => true, "tools" => tools})
+    refute prompt =~ "device_live_42"
+    assert prompt =~ ~r/Params.*no help/
+
+    for {name, keys} <- params do
+      line = Enum.find(String.split(prompt, "\n"), &String.starts_with?(&1, "- #{name}: Params:"))
+      assert line
+      for key <- keys, do: assert(line =~ key)
+    end
+  end
+
   test "a capability the tenant has not configured is refused at dispatch" do
     SystemsRuntime.put_env(:salix_agent, :media_resolver, MediaStubResolver)
     SystemsRuntime.put_env(:salix_agent, :gating_media_stub, {:ok, %{}})

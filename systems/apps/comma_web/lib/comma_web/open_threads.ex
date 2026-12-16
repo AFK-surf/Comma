@@ -83,9 +83,12 @@ defmodule CommaWeb.OpenThreads do
   and those that cancelled for permanent provider or Slack source errors cool
   down for 24 hours.
   """
-  def enqueue(%RecommendationProfile{id: profile_id}) when is_binary(profile_id) do
+  def enqueue(%RecommendationProfile{id: profile_id}, opts \\ [])
+      when is_binary(profile_id) and is_list(opts) do
+    bypass_billing? = Keyword.get(opts, :bypass_billing_cooldown, false) == true
+
     cond do
-      ProactiveCheck.billing_cooldown_active?(profile_id) or
+      (not bypass_billing? and ProactiveCheck.billing_cooldown_active?(profile_id)) or
           cancel_cooldown_active?(profile_id) ->
         {:ok, :cooldown}
 

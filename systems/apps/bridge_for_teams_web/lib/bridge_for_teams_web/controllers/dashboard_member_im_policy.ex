@@ -88,7 +88,8 @@ defmodule BridgeForTeamsWeb.DashboardMemberImPolicy do
     %{
       "require_directory_email_match" => policy.require_directory_email_match,
       "personal_im_attribution_suffix" => policy.personal_im_attribution_suffix,
-      "disabled_personal_im_capabilities" => policy.disabled_personal_im_capabilities
+      "disabled_personal_im_capabilities" => policy.disabled_personal_im_capabilities,
+      "standing_memory_enabled" => policy.standing_memory_enabled
     }
   end
 

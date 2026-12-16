@@ -351,6 +351,19 @@ export function taskFileTask(value: string): string | undefined {
   return TASK_UPLOAD_PATH.exec(value)?.[1];
 }
 
+/**
+ * Canonical owning Task for a `/task/...` path: the task id embedded in a
+ * `/task/<task>/uploads/<id>-<name>` path always wins over caller context, while
+ * an ordinary `/task/...` workspace path falls back to `fallbackTaskId`.
+ */
+export function taskFileOwner(
+  value: string,
+  fallbackTaskId?: string
+): string | undefined {
+  if (!isTaskFilePath(value)) return undefined;
+  return taskFileTask(value) ?? fallbackTaskId;
+}
+
 export function isGroupImagePreviewPath(value: string) {
   if (isTaskFilePath(value)) return /\.(?:png|jpe?g|gif|webp)$/i.test(value);
   return /^\/uploads\/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]+\.(?:png|jpe?g|gif|webp)$/i.test(

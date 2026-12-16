@@ -6,6 +6,7 @@ import {
   parseChord,
   type BrowserAgentPoint,
   type BrowserAgentRefs,
+  parseTarget,
 } from "../modules/browser-sidebar/agent";
 import { ManualMainClock } from "../test-clock";
 
@@ -512,10 +513,9 @@ describe("in-app browser agent session", () => {
       error: "stale_element",
       tabId: "tab-a",
     });
-    // Only the page's "agent at work" edge was drawn: no element was looked up.
+    // Only the page's "agent at work" edge was drawn once on entry: no element was looked up.
     expect(page.helperCalls()).toEqual([
       `__commaAgentCursor.activate(${BROWSER_AGENT_PRESENCE_IDLE_MS}, null, {"mode":"enter"})`,
-      `__commaAgentCursor.activate(${BROWSER_AGENT_PRESENCE_IDLE_MS}, null, {"mode":"steady"})`,
     ]);
 
     // A snapshot of the new document issues refs after the old ones.
@@ -595,7 +595,7 @@ describe("in-app browser agent session", () => {
     expect(destroyedSelectCalls).toBe(1);
   });
 
-  it("arms top-frame new-document cursor presence once, updates steady script on cursor move, and removes scripts on deactivate", async () => {
+  it("arms top-frame new-document cursor presence once without churning scripts on cursor move, and removes scripts on deactivate", async () => {
     const clock = new ManualMainClock();
     let nextScriptId = 1;
     const page = new FakePage({
@@ -633,12 +633,15 @@ describe("in-app browser agent session", () => {
       },
     });
     const { tab } = session(page);
-    const agent = new BrowserAgentSession({ ...tab, clock });
+    const agentTab = { ...tab, clock };
+    const agent = new BrowserAgentSession(agentTab);
 
     await agent.command("click", { tabId: "tab-a", x: 40, y: 20 });
 
     const added = page.calls("Page.addScriptToEvaluateOnNewDocument");
-    expect(added.length).toBeGreaterThanOrEqual(2);
+    // Exactly 2 scripts: cursor boot script + steady presence script (no churn on moveTo).
+    expect(added).toHaveLength(2);
+    expect(page.calls("Page.removeScriptToEvaluateOnNewDocument")).toHaveLength(0);
     // Boot script installs cursor.js in the top frame of the isolated world once.
     const bootScripts = added.filter((entry) =>
       String(entry.params.source).includes("comma-agent-cursor")
@@ -646,22 +649,14 @@ describe("in-app browser agent session", () => {
     expect(bootScripts).toHaveLength(1);
     expect(bootScripts[0]!.params.worldName).toBe("comma-agent");
     expect(String(bootScripts[0]!.params.source)).toContain("window === window.top");
-
-    // Latest activation script carries steady mode and the moved cursor point.
-    const latestScript = added.at(-1)!;
-    expect(latestScript.params.worldName).toBe("comma-agent");
-    expect(String(latestScript.params.source)).toContain('"mode":"steady"');
-    expect(String(latestScript.params.source)).toContain('{"x":40,"y":20}');
+    expect(agentTab.cursor).toEqual({ x: 40, y: 20 });
 
     // Persistent session must survive past one command timeout and reuse boot/presence scripts.
     await clock.advanceTo(clock.now() + BROWSER_AGENT_COMMAND_TIMEOUT_MS + 5_000);
-    const addedBeforeSecond = added.length;
     await expect(agent.command("snapshot", { tabId: "tab-a" })).resolves.toMatchObject({
       snapshot: '- button "Save" [e1]',
     });
-    expect(page.calls("Page.addScriptToEvaluateOnNewDocument")).toHaveLength(
-      addedBeforeSecond
-    );
+    expect(page.calls("Page.addScriptToEvaluateOnNewDocument")).toHaveLength(2);
 
     await agent.deactivatePresence();
 
@@ -669,7 +664,7 @@ describe("in-app browser agent session", () => {
       .calls("Page.removeScriptToEvaluateOnNewDocument")
       .map((entry) => entry.params.identifier);
     expect(removedIds).toContain("script-1");
-    expect(removedIds).toContain(`script-${nextScriptId - 1}`);
+    expect(removedIds).toContain("script-2");
     expect(
       page.helperCalls().some((call) => call?.includes("__commaAgentCursor.deactivate"))
     ).toBe(true);
@@ -827,5 +822,174 @@ describe("in-app browser agent session", () => {
       error: "user_took_control",
       tabId: "tab-a",
     });
+  });
+
+  it("skips snapshot observation when observe: false and cuts redundant CDP calls across a 5-step form", async () => {
+    const page = new FakePage({
+      helpers: {
+        resolveFill: { ref: "e1", next: 2, point: { x: 20, y: 30 } },
+        resolveSelect: { ref: "e2", next: 3, point: { x: 20, y: 60 } },
+        resolveClick: { ref: "e3", next: 4, x: 40, y: 90 },
+      },
+      answers: {
+        "Page.addScriptToEvaluateOnNewDocument": () => ({ identifier: "s-1" }),
+      },
+    });
+    const { session: agent } = session(page, { document: "doc-1", next: 4 });
+
+    const r1 = await agent.command("fill", {
+      tabId: "tab-a",
+      ref: "e1",
+      text: "Ada",
+      observe: false,
+    });
+    const r2 = await agent.command("fill", {
+      tabId: "tab-a",
+      ref: "e1",
+      text: "ada@example.test",
+      observe: false,
+    });
+    const r3 = await agent.command("fill", {
+      tabId: "tab-a",
+      ref: "e1",
+      text: "123",
+      observe: false,
+    });
+    const r4 = await agent.command("select", {
+      tabId: "tab-a",
+      ref: "e2",
+      value: "pro",
+      observe: false,
+    });
+    const r5 = await agent.command("click", {
+      tabId: "tab-a",
+      ref: "e3",
+      observe: false,
+    });
+
+    expect(r1).toEqual({ tabId: "tab-a", title: "Shop", url: "https://shop.test/" });
+    expect(r2).not.toHaveProperty("snapshot");
+    expect(r3).not.toHaveProperty("snapshot");
+    expect(r4).not.toHaveProperty("snapshot");
+    expect(r5).not.toHaveProperty("snapshot");
+    expect(
+      page.helperCalls().filter((c) => c?.includes("__commaAgent.snapshot("))
+    ).toHaveLength(0);
+    expect(
+      page.helperCalls().filter((c) => c?.includes("__commaAgentCursor.activate("))
+    ).toHaveLength(1);
+    expect(page.calls("Page.removeScriptToEvaluateOnNewDocument")).toHaveLength(0);
+    expect(page.sent.length).toBeLessThanOrEqual(25);
+  });
+
+  it("wakes #settle immediately on Page.domContentEventFired without waiting for a 100ms poll", async () => {
+    const clock = new ManualMainClock();
+    const startedAt = clock.now();
+    let releaseSent!: () => void;
+    const reachedSettle = new Promise<void>((resolve) => {
+      releaseSent = resolve;
+    });
+    const page = new FakePage({
+      answers: {
+        "Input.dispatchMouseEvent": (params) => {
+          if (params.type === "mouseReleased") {
+            page.emit("Page.frameStartedLoading", { frameId: "main" });
+            releaseSent();
+          }
+          return {};
+        },
+      },
+    });
+    const { tab } = session(page);
+    const agent = new BrowserAgentSession({ ...tab, clock });
+    const pending = agent.command("click", {
+      tabId: "tab-a",
+      x: 40,
+      y: 20,
+      observe: false,
+    });
+    await reachedSettle;
+    // Flush microtasks so #receipt enters #settle's #sleepAbortable.
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    page.emit("Page.frameNavigated", {
+      frame: { id: "main", loaderId: "doc-2", url: "https://shop.test/done" },
+    });
+    page.emit("Page.domContentEventFired", {});
+    // Clock never advanced: event-driven wakeup resolves immediately at startedAt.
+    await expect(pending).resolves.toEqual({
+      tabId: "tab-a",
+      title: "Shop",
+      url: "https://shop.test/",
+    });
+    expect(clock.now()).toBe(startedAt);
+  });
+
+  it("aborts Main-side missing-target retries immediately on abortForUserTakeover without mutating the page", async () => {
+    const clock = new ManualMainClock();
+    let resolveAttempts = 0;
+    let pageState = { value: "initial", focused: false, scrollY: 0 };
+    let enteredRetry!: () => void;
+    const retryStarted = new Promise<void>((resolve) => {
+      enteredRetry = resolve;
+    });
+    const page = new FakePage({
+      answers: {
+        "Runtime.evaluate": (params) => {
+          const call = String(params.expression).split("\n").at(-1)!;
+          if (call.includes("__commaAgent.resolveFill(")) {
+            resolveAttempts += 1;
+            if (resolveAttempts === 1) {
+              enteredRetry();
+              return {
+                result: {
+                  value: {
+                    error: "target_not_found",
+                    next: 2,
+                    idleMs: 20,
+                    readyState: "complete",
+                  },
+                },
+              };
+            }
+            // Should never reach a second attempt after takeover.
+            pageState = { value: "mutated", focused: true, scrollY: 120 };
+            return { result: { value: { ref: "e1", next: 2 } } };
+          }
+          return { result: { value: true } };
+        },
+      },
+    });
+    const { tab } = session(page);
+    const agent = new BrowserAgentSession({ ...tab, clock });
+    const pendingFill = agent.command("fill", {
+      tabId: "tab-a",
+      target: "#late-input",
+      text: "should-not-type",
+      observe: false,
+    });
+    await retryStarted;
+    await agent.abortForUserTakeover();
+    await expect(pendingFill).resolves.toMatchObject({
+      error: "user_took_control",
+      tabId: "tab-a",
+    });
+    expect(resolveAttempts).toBe(1);
+    expect(pageState).toEqual({ value: "initial", focused: false, scrollY: 0 });
+    expect(page.calls("Input.insertText")).toEqual([]);
+  });
+
+  it("parses @12 and loc=role/css/href targets alongside existing target syntax", () => {
+    expect(parseTarget("@12")).toEqual({ ref: "e12" });
+    expect(parseTarget("@e12")).toEqual({ ref: "e12" });
+    expect(parseTarget("loc=role:button:Save")).toEqual({
+      role: "button",
+      name: "Save",
+    });
+    expect(parseTarget('loc=role:button[name="Sign in"]')).toEqual({
+      role: "button",
+      name: "Sign in",
+    });
+    expect(parseTarget("loc=css:#submit-btn")).toEqual({ selector: "#submit-btn" });
+    expect(parseTarget("loc=href:/pricing")).toEqual({ href: "/pricing" });
   });
 });

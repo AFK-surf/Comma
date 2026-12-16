@@ -6,6 +6,7 @@ import { Toggle } from "@comma/ui/components/toggle";
 import { useContext, useEffect, useId, useRef, useState } from "react";
 import {
   BftApiError,
+  type BftBillingPolicy,
   type BftCli,
   type BftM2squareCountry,
   type BftM2squareRenewal,
@@ -125,7 +126,7 @@ export function SettingsGeneralPage({
           quoteExpired={paymentQuoteExpired || fallbackQuoteExpired}
         />
       ) : showUnmanagedBilling ? (
-        <UnmanagedTeamsBilling memberCount={data.billing_policy?.member_count} />
+        <UnmanagedTeamsBilling policy={data.billing_policy} />
       ) : null}
       <SwarmGovernanceSection canChange={role === "owner"} org={org} />
       <MemberImPolicySection
@@ -636,7 +637,64 @@ const renewalChannels = [
 
 const contactSalesUrl = "https://comma.surf/enterprise#contact";
 
-function UnmanagedTeamsBilling({ memberCount }: { memberCount: number | undefined }) {
+function UnmanagedTeamsBilling({ policy }: { policy: BftBillingPolicy | undefined }) {
+  if (policy?.billing_tier === "self_serve") {
+    const hasActiveSubscription =
+      !policy.billing_unavailable &&
+      policy.can_manage_seats !== false &&
+      (policy.subscription_status === "active" ||
+        policy.subscription_status === "trialing");
+    const hasSeats = (policy.purchased_seats ?? 0) > 0;
+
+    return (
+      <FormSection
+        description={
+          hasActiveSubscription && hasSeats ? t.billingSelfServeNote : undefined
+        }
+        id="teams-billing"
+        title={t.billingSelfServeTitle}
+      >
+        <div className="bft-billing-status">
+          {policy.billing_unavailable ? (
+            <p>{t.billingSelfServeUnavailable}</p>
+          ) : policy.can_manage_seats === false ? (
+            <>
+              <p>{t.billingSelfServeUnlaunched}</p>
+              {policy.member_count !== undefined ? (
+                <p>{t.billingMemberCount(policy.member_count)}</p>
+              ) : null}
+            </>
+          ) : (
+            <>
+              {!hasActiveSubscription && !hasSeats ? (
+                <>
+                  <p>{t.billingSelfServeUnsubscribed}</p>
+                  {policy.member_count !== undefined ? (
+                    <p>{t.billingMemberCount(policy.member_count)}</p>
+                  ) : null}
+                </>
+              ) : (
+                <p>
+                  {t.billingSelfServeSeats(
+                    policy.occupied_seats ?? 0,
+                    policy.purchased_seats ?? 0,
+                    policy.remaining_seats
+                  )}
+                </p>
+              )}
+              {policy.subscription_status ? (
+                <p>{t.billingSelfServeStatus(policy.subscription_status)}</p>
+              ) : null}
+              {policy.pending_target != null ? (
+                <p>{t.billingSelfServePendingTarget(policy.pending_target)}</p>
+              ) : null}
+            </>
+          )}
+        </div>
+      </FormSection>
+    );
+  }
+  const memberCount = policy?.member_count;
   return (
     <FormSection
       description={t.billingDescription}

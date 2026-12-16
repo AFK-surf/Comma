@@ -32,6 +32,15 @@ defmodule SalixIM.Provider.Feishu.MarkdownRequestTest do
             users = for "bob@example.com" <- body["emails"], do: %{"user_id" => "ou_bob"}
             %{"user_list" => users}
 
+          conn.request_path =~ "/contact/v3/users/" ->
+            %{
+              "user" => %{
+                "open_id" => List.last(conn.path_info),
+                "name" => "Destination",
+                "status" => %{"is_activated" => true}
+              }
+            }
+
           conn.method == "GET" ->
             %{
               "items" => [

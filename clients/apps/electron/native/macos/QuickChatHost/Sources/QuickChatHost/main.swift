@@ -54,11 +54,13 @@ let controller = QuickChatController(
 // Quick Control Computer (QuickCuaController): its own overlay, with the same live dictation. The person's pointer
 // stays theirs and shows throughout.
 let cua = QuickCuaController(emit: write, makeSource: { draft in
-    // Quick CUA cuts at a shorter pause and keeps the live provider's words.
+    // Quick CUA waits 0.75 s of quiet so mid-sentence pauses do not clip words, explicitly cuts each utterance on the
+    // server (`utterances=1`), and keeps Salix's second-pass transcription (`fast: false`).
     // It stays open in silence: silence never goes to the clip transcriber, which may write words for it.
     LiveDictation(
         draft: draft, ticket: tickets.ticket, transcribe: transcripts.transcribe,
-        pauseLength: 0.30, fast: true, requireSpeechForClips: true
+        pauseLength: QuickCuaController.pauseLength, fast: false,
+        requireSpeechForClips: true
     )
 })
 // The computer-use daemon's own pointer on the person's screens, by daemon process: Comma's steps aside meanwhile. The
@@ -121,12 +123,12 @@ if previewText != nil {
             guard let data = line.data(using: .utf8) else { continue }
             do {
                 let command = try JSONDecoder().decode(HostCommand.self, from: data)
-                Task { @MainActor in handle(command) }
+                DispatchQueue.main.async { MainActor.assumeIsolated { handle(command) } }
             } catch {
                 FileHandle.standardError.write(Data("QuickChatHost ignored a command: \(error)\n".utf8))
             }
         }
-        Task { @MainActor in NSApplication.shared.terminate(nil) }
+        DispatchQueue.main.async { MainActor.assumeIsolated { NSApplication.shared.terminate(nil) } }
     }
 }
 

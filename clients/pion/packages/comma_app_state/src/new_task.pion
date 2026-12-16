@@ -359,6 +359,10 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
       return none
     }
     self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+    match self.chosen_swarm(d.recipient) {
+      Some((org, id, _)) => return [Effect::SendSwarm(d.key, org.id, id, words)]
+      None => ()
+    }
     return [Effect::SendTaskRequest(d.key, d.recipient, words)]
   }
   if d.collaborator_id != "" {
@@ -728,10 +732,28 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
   }
 }
 
+// Resolve remembered choices only against the current offered targets. A removed Swarm must
+// never become a personal grant or be sent to another workspace.
+pub fn swarm_key(org : String, id : String) -> String {
+  "swarm:" + org + ":" + id
+}
+
+pub fn AppModel::chosen_swarm(self : AppModel, key : String) -> Option[(SwarmOrg, String, String)] {
+  if key.starts_with("swarm:") {
+    for org in self.settings_feed.get().swarm_targets {
+      for s in org.swarms {
+        if key == swarm_key(org.id, s.0) { return Some((org, s.0, s.1)) }
+      }
+    }
+  }
+  None
+}
+
 ///|
 /// Whether the request target `grant` takes no request now (its daily or waiting limit reached): the window's Send
 /// waits until another is chosen (NewStationTaskDialog.tsx `canSend`).
 pub fn AppModel::target_full(self : AppModel, grant : String) -> Bool {
+  if grant.starts_with("swarm:") { return self.chosen_swarm(grant) is None }
   for t in self.settings_feed.get().targets {
     if t.grant == grant {
       return t.full
@@ -956,4 +978,24 @@ fn AppModel::card_task_made(self : AppModel, key : String, conv : String, x : (S
   }
   out.push(Effect::Ask(AskFx::CompleteTaskCreate(id, key, kind, parts)))
   out
+}
+
+///|
+/// A login known only from a repository has no kind. Until the owner directory
+/// confirms it, the picker can filter locally but cannot ask GitHub on its behalf.
+#derive(Eq)
+pub struct RepoOwner {
+  pub login : String
+  pub kind : String
+  pub avatar_ref : String
+}
+
+///|
+#derive(Eq)
+pub enum RepoBrowse {
+  Open
+  Close
+  MoreOwners
+  Search(String, String, String)
+  MoreResults
 }

@@ -2,6 +2,7 @@ defmodule Salix.Bindings.AgentManagement do
   @moduledoc false
   @behaviour SalixAgent.AgentManagement.Ports
   alias Salix.Control.Groups
+  alias SalixAgent.HostedModelPolicy
 
   def project_id(scope) do
     with {:ok, group} <- Groups.get(scope.group_id, scope.tenant_id) do
@@ -84,14 +85,20 @@ defmodule Salix.Bindings.AgentManagement do
   defp session_choice(_scope, choice), do: {:ok, choice}
 
   # A BridgeForTeams Router lists only the models the org lets it choose,
-  # checked as `org_choice/2` checks them. Other groups list every model.
+  # checked as `org_choice/2` checks them, and only the platform-served
+  # models its hosted model allowance allows. Other groups list every model.
   def model_filter(scope) do
     with {:ok, group} <- Groups.get(scope.group_id, scope.tenant_id) do
       case group["billing_owner"] do
         %{"surface" => "bridge", "project_id" => id} when is_binary(id) ->
-          if SystemsRuntime.Proc.ensure_loaded?(@bft_models),
-            do: @bft_models.router_model_filter(id, profile_id: scope[:model_profile_id]),
-            else: {:error, :model_selection_unsupported}
+          with true <-
+                 SystemsRuntime.Proc.ensure_loaded?(@bft_models) ||
+                   {:error, :model_selection_unsupported},
+               {:ok, filter} <-
+                 @bft_models.router_model_filter(id, profile_id: scope[:model_profile_id]) do
+            {:ok,
+             HostedModelPolicy.model_filter_result(HostedModelPolicy.for_group(group), filter)}
+          end
 
         %{"surface" => "bridge"} ->
           {:error, :target_not_found}
@@ -122,4 +129,38 @@ defmodule Salix.Bindings.AgentManagement do
 
   # A Task that names no Worker runs on the Group's Task agent.
   def task_worker(scope), do: SalixAgent.TaskAgent.ensure(scope)
+
+  # A BridgeForTeams swarm runs platform credentials only on the models its
+  # organization's hosted model allowance allows
+  # (docs/billing-models.md#hosted-model-allowance): the override
+  # `account:ba_teams_<org_id>`, else its class. Without an override a CFT
+  # organization's class is unrestricted, so nothing changes. The org's own
+  # Profiles are not limited. An allowance that cannot be read stops an
+  # execution and leaves a displayed choice as it is. Other groups run their
+  # choice.
+  def govern_model(scope, choice, context) do
+    case Groups.get(scope.group_id, scope.tenant_id) do
+      {:ok, %{"billing_owner" => %{"surface" => "bridge"}} = group} ->
+        case HostedModelPolicy.govern_with(
+               fn -> HostedModelPolicy.for_group(group) end,
+               choice,
+               role: context[:role]
+             ) do
+          {:error, _reason} = error ->
+            if context[:purpose] == :selection, do: {:ok, choice}, else: error
+
+          governed ->
+            governed
+        end
+
+      {:ok, _group} ->
+        {:ok, choice}
+
+      {:error, :not_found} ->
+        {:ok, choice}
+
+      {:error, _reason} = error ->
+        if context[:purpose] == :selection, do: {:ok, choice}, else: error
+    end
+  end
 end

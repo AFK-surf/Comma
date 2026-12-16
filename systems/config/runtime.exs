@@ -693,6 +693,8 @@ comma_im_guest_entry_origins =
       raise "comma.web.im_guest_entry_origins must be a list, got: #{inspect(value)}"
   end
 
+config :salix_web, allowed_origins: comma_allowed_origins
+
 config :comma_web,
   allowed_origins: comma_allowed_origins,
   web_cookie_origin: comma_web_cookie_origin,
@@ -959,9 +961,105 @@ if comma_oauth_idp_enabled? do
     raise "comma.web.oauth_idp.issuer must be a bare #{Enum.join(allowed_issuer_schemes, "/")} origin without credentials, got: #{inspect(comma_oauth_idp_issuer)}"
   end
 
+  # Additional issuers: an explicit allowlist of other origins the IdP
+  # answers as (docs/identity-security.md, "Issuers"). Each one passes the
+  # primary issuer's bare-origin check. A request whose origin is not in the
+  # list is answered as the primary issuer.
+  comma_oauth_idp_additional_issuers =
+    case System.get_env("COMMA_OAUTH_IDP_ADDITIONAL_ISSUERS") do
+      value when is_binary(value) ->
+        value |> String.split(",") |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+
+      nil ->
+        case SalixStore.ConfigJson.get(salix_config, ~w(comma web oauth_idp additional_issuers)) do
+          nil ->
+            []
+
+          values when is_list(values) ->
+            if Enum.all?(values, &is_binary/1),
+              do: values,
+              else: raise("comma.web.oauth_idp.additional_issuers must be an array of strings")
+
+          other ->
+            raise "comma.web.oauth_idp.additional_issuers must be an array of strings, got: #{inspect(other)}"
+        end
+    end
+
+  bare_issuer? = fn issuer ->
+    uri = URI.parse(issuer)
+
+    uri.scheme in allowed_issuer_schemes and is_binary(uri.host) and uri.host != "" and
+      uri.host == String.downcase(uri.host) and is_nil(uri.userinfo) and
+      uri.path in [nil, ""] and is_nil(uri.query) and is_nil(uri.fragment) and
+      not String.ends_with?(issuer, "/") and
+      not String.ends_with?(issuer, ":#{URI.default_port(uri.scheme)}")
+  end
+
+  comma_oauth_idp_additional_issuers =
+    comma_oauth_idp_additional_issuers
+    |> Enum.uniq()
+    |> Enum.map(fn issuer ->
+      cond do
+        not bare_issuer?.(issuer) ->
+          raise "comma.web.oauth_idp.additional_issuers entries must be bare lower-case #{Enum.join(allowed_issuer_schemes, "/")} origins without credentials, got: #{inspect(issuer)}"
+
+        issuer == comma_oauth_idp_issuer ->
+          raise "comma.web.oauth_idp.additional_issuers must not repeat the primary issuer"
+
+        true ->
+          issuer
+      end
+    end)
+
   config :comma_web, :oauth_idp_enabled, true
+  config :comma_web, :oauth_idp_additional_issuers, comma_oauth_idp_additional_issuers
   config :boruta, Boruta.Oauth, issuer: comma_oauth_idp_issuer
 end
+
+# Hosted IdP login (CommaWeb.OauthIdpLogin): the issuer origin serves its own
+# login page instead of sending logged-out users to web_cookie_origin/login.
+# Off by default. The brand defaults to "AFK" with hosted login, else "Comma".
+comma_oauth_idp_hosted_login? =
+  case System.get_env("COMMA_OAUTH_IDP_HOSTED_LOGIN") do
+    value when value in ["true", "false"] ->
+      value == "true"
+
+    nil ->
+      case SalixStore.ConfigJson.get(salix_config, ~w(comma web oauth_idp hosted_login)) do
+        value when is_boolean(value) ->
+          value
+
+        nil ->
+          false
+
+        other ->
+          raise "comma.web.oauth_idp.hosted_login must be a boolean, got: #{inspect(other)}"
+      end
+
+    other ->
+      raise "COMMA_OAUTH_IDP_HOSTED_LOGIN must be true or false, got: #{inspect(other)}"
+  end
+
+# An additional issuer always hosts its login page and defaults to "AFK".
+comma_oauth_idp_explicit_brand_name =
+  System.get_env("COMMA_OAUTH_IDP_BRAND_NAME") ||
+    SalixStore.ConfigJson.string(salix_config, ~w(comma web oauth_idp brand_name))
+
+comma_oauth_idp_brand_name =
+  comma_oauth_idp_explicit_brand_name ||
+    if(comma_oauth_idp_hosted_login?, do: "AFK", else: "Comma")
+
+unless is_binary(comma_oauth_idp_brand_name) and
+         String.length(String.trim(comma_oauth_idp_brand_name)) in 1..32 do
+  raise "comma.web.oauth_idp.brand_name must be 1 to 32 characters"
+end
+
+config :comma_web, :oauth_idp_hosted_login, comma_oauth_idp_hosted_login?
+config :comma_web, :oauth_idp_brand_name, String.trim(comma_oauth_idp_brand_name)
+
+config :comma_web,
+       :oauth_idp_additional_brand_name,
+       String.trim(comma_oauth_idp_explicit_brand_name || "AFK")
 
 bridge_public_base_url =
   SalixStore.ConfigJson.string(salix_config, ~w(bridge_for_teams dashboard public_base_url)) ||
@@ -1138,7 +1236,22 @@ config :comma_core,
   proactive_demo_user_ids:
     SalixStore.ConfigJson.get(salix_config, ~w(comma proactive_demo_user_ids))
     |> List.wrap()
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+    |> Enum.filter(&(is_binary(&1) and &1 != "")),
+  # Server-only personal Proactive V2 shadow flags (never exposed to clients).
+  proactive_v2_mode:
+    SalixStore.ConfigJson.string(salix_config, ~w(comma proactive_v2_mode)) || "off",
+  proactive_v2_user_ids:
+    SalixStore.ConfigJson.get(salix_config, ~w(comma proactive_v2_user_ids))
+    |> List.wrap()
+    |> Enum.filter(&(is_binary(&1) and &1 != "")),
+  proactive_v2_notes_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_v2_notes_enabled)) == true,
+  proactive_v2_dream_enabled:
+    SalixStore.ConfigJson.boolean(salix_config, ~w(comma proactive_v2_dream_enabled)) != false,
+  proactive_v2_dream_interval_hours:
+    SalixStore.ConfigJson.integer(salix_config, ~w(comma proactive_v2_dream_interval_hours)) || 24,
+  proactive_v2_dream_min_dirty:
+    SalixStore.ConfigJson.integer(salix_config, ~w(comma proactive_v2_dream_min_dirty)) || 1
 
 # Serving Comma nodes export to the configured PostHog project automatically.
 # Release jobs do not send product observations.
@@ -1182,6 +1295,33 @@ comma_apple_client_id =
 
 if is_binary(comma_apple_client_id) and comma_apple_client_id != "" do
   config :comma_core, :apple_auth, client_id: comma_apple_client_id
+end
+
+# Sign in with Apple for the web (hosted IdP login): the Services ID and the
+# team key that signs its client secret. All four, or none.
+comma_apple_web =
+  for {key, env} <- [
+        web_client_id: "COMMA_APPLE_WEB_CLIENT_ID",
+        team_id: "COMMA_APPLE_TEAM_ID",
+        key_id: "COMMA_APPLE_KEY_ID",
+        private_key: "COMMA_APPLE_PRIVATE_KEY"
+      ],
+      value =
+        System.get_env(env) ||
+          SalixStore.ConfigJson.string(salix_config, ["comma", "apple_auth", Atom.to_string(key)]),
+      is_binary(value) and value != "" do
+    {key, value}
+  end
+
+case length(comma_apple_web) do
+  0 ->
+    :ok
+
+  4 ->
+    config :comma_core, :apple_auth, comma_apple_web
+
+  _ ->
+    raise "comma.apple_auth web_client_id, team_id, key_id and private_key must be set together"
 end
 
 comma_google_web_client_id =
@@ -1232,6 +1372,15 @@ comma_google_electron_client_secret =
 
 if is_binary(comma_google_electron_client_secret) and comma_google_electron_client_secret != "" do
   config :comma_core, :google_auth, electron_client_secret: comma_google_electron_client_secret
+end
+
+# Server-side code exchange for the web client (hosted IdP login).
+comma_google_web_client_secret =
+  SalixStore.ConfigJson.string(salix_config, ~w(comma google_auth web_client_secret)) ||
+    System.get_env("COMMA_GOOGLE_WEB_CLIENT_SECRET")
+
+if is_binary(comma_google_web_client_secret) and comma_google_web_client_secret != "" do
+  config :comma_core, :google_auth, web_client_secret: comma_google_web_client_secret
 end
 
 signup_cap =
@@ -1619,7 +1768,10 @@ if is_binary(billing_database_url) do
         50_000_000_000
 
   config :salix_agent,
-    llm_metering_mod: BillingCore.LLMMetering
+    llm_metering_mod: BillingCore.LLMMetering,
+    # The hosted model allowance the runtime chooses models under
+    # (docs/billing-models.md#hosted-model-allowance).
+    hosted_model_policy_mod: Comma.Billing.HostedModels
 
   config :salix_web, vm_metering_mod: BillingCore.ResourceMetering
   config :salix_voice, metering_mod: BillingCore.VoiceMetering
@@ -1629,6 +1781,8 @@ if is_binary(billing_database_url) do
     repo: BillingCore.Repo,
     secret_key: SalixStore.ConfigJson.string(salix_config, ~w(billing stripe secret_key)),
     webhook_secret: SalixStore.ConfigJson.string(salix_config, ~w(billing stripe webhook_secret)),
+    automatic_tax:
+      SalixStore.ConfigJson.boolean(salix_config, ~w(billing stripe automatic_tax)) == true,
     portal_configuration_id:
       SalixStore.ConfigJson.string(salix_config, ~w(billing stripe portal_configuration_id))
 

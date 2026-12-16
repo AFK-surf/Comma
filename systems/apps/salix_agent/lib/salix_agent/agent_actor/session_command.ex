@@ -71,7 +71,7 @@ defmodule SalixAgent.AgentActor.SessionCommand do
 
     archived(ctx, "fs.write_file", args, fn ->
       # Checked on the path before any bytes are stored.
-      SalixAgent.TriageWriteGuard.authorize_events!(
+      SalixAgent.Tools.Memory.authorize_events!(
         [%{"type" => "vfs_write", "path" => path}],
         ctx
       )

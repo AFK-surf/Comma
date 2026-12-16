@@ -349,6 +349,12 @@ function MessageContent({
   const previewImage = useCallback(
     async (ref: ChatImagePreviewRef, signal?: AbortSignal) => {
       const attachment = message.attachments.find((candidate) => {
+        if (typeof ref !== "string" && ref.kind === "attachment") {
+          return (
+            ref.messageId === message.messageId &&
+            candidate.attachmentIndex === ref.index
+          );
+        }
         const candidateRef = agentBlobImagePreviewRef(candidate);
         return (
           candidateRef && imagePreviewRefKey(candidateRef) === imagePreviewRefKey(ref)

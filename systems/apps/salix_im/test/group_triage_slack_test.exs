@@ -1883,5 +1883,894 @@ defmodule SalixIM.GroupTriageSlackTest do
       assert_received {:operator_gate_called, _}
       refute_received {:evaluated, _, _}
     end
+
+    test "CMFT :router silences thread with working still.fail session unless asked for progress",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      root = ts(40)
+
+      working = %{
+        thread: "T0RD/#{@channel}/#{root}@station-b",
+        status: "in_progress",
+        attention: nil,
+        labels: []
+      }
+
+      handoff = fn _group, _content, _metadata, _source_id, _opts ->
+        SystemsRuntime.Proc.send(owner, :router_handed_off)
+        {:ok, :queued}
+      end
+
+      spy_gate = fn _request, _identity ->
+        SystemsRuntime.Proc.send(owner, :gate_called)
+        :investigate
+      end
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(41), %{"thread_ts" => root, "text" => "I think it is the cache"})
+        )
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 intake_gate: spy_gate,
+                 station_tasks: fn _group -> [working] end
+               )
+
+      refute_received :router_handed_off
+      refute_received :gate_called
+      assert [[^root, _ids, "applied", "already_handled", nil]] = batches()
+
+      :ok =
+        GroupTriage.Slack.observe_slack(
+          connect,
+          event(ts(42), %{"thread_ts" => root, "text" => "any update on this?"})
+        )
+
+      SlackApi.route("conversations.replies", fn _ -> {:ok, []} end)
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 intake_gate: spy_gate,
+                 station_tasks: fn _group -> [working] end
+               )
+
+      assert_received :gate_called
+      assert_received :router_handed_off
+    end
+
+    test "CMFT :router rate limits bot-only batches once threshold is reached", %{
+      connect: connect
+    } do
+      owner = SystemsRuntime.Proc.self()
+
+      handoff = fn _group, _content, _metadata, _source_id, _opts ->
+        SystemsRuntime.Proc.send(owner, :router_handed_off)
+        {:ok, :queued}
+      end
+
+      for i <- 0..1 do
+        b_ts = ts(50 + i)
+
+        b_ev =
+          event(b_ts, %{
+            "user" => "U0GHBOT",
+            "bot_id" => "B0GH",
+            "bot_profile" => %{"name" => "SupportMail"},
+            "text" => "alert #{i}"
+          })
+
+        :ok = GroupTriage.Slack.observe_slack(connect, b_ev)
+
+        assert [{_id, "applied"}] =
+                 run(
+                   voice_port: RouterVoice,
+                   router_handoff: handoff,
+                   operator_bot_wake_limit: 2,
+                   station_tasks: fn _group -> [] end
+                 )
+
+        assert_received :router_handed_off
+      end
+
+      limited_ev =
+        event(ts(52), %{
+          "user" => "U0GHBOT",
+          "bot_id" => "B0GH",
+          "bot_profile" => %{"name" => "SupportMail"},
+          "text" => "alert 2 (rate limited)"
+        })
+
+      :ok = GroupTriage.Slack.observe_slack(connect, limited_ev)
+
+      assert [{limited_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 router_handoff: handoff,
+                 operator_bot_wake_limit: 2,
+                 station_tasks: fn _group -> [] end
+               )
+
+      refute_received :router_handed_off
+
+      assert [["applied", "silence", "bot_rate_limited", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [limited_id]
+               ).rows
+    end
+  end
+
+  defmodule FakeForkDelivery do
+    @moduledoc false
+    use Agent
+
+    def start_link(_ \\ []), do: Agent.start_link(fn -> [] end, name: __MODULE__)
+
+    def deliveries, do: Agent.get(__MODULE__, &Enum.reverse(&1))
+
+    def notify_conversation(_agent, _source), do: :ok
+
+    def conversation_progress(_, _, participant),
+      do: SalixStore.CasRecord.get("test/conversation-delivery/#{participant}")
+
+    def deliver(agent_id, payload, opts) do
+      if Process.whereis(__MODULE__) do
+        Agent.update(__MODULE__, &[{agent_id, payload, opts} | &1])
+      end
+
+      {:ok, :created}
+    end
+  end
+
+  defmodule PausedCmftVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :paused}
+    def swarm_paused?(_group_id), do: {:ok, true}
+  end
+
+  defmodule ActiveOperatorCmftVoice do
+    @moduledoc false
+    def triage_voice(_group_id), do: {:ok, :operator}
+    def swarm_paused?(_group_id), do: {:ok, false}
+  end
+
+  defmodule FlippingPauseCmftVoice do
+    @moduledoc false
+    use Agent
+
+    def start_link(states), do: Agent.start_link(fn -> states end, name: __MODULE__)
+
+    def triage_voice(_group_id), do: {:ok, :operator}
+
+    def swarm_paused?(_group_id) do
+      Agent.get_and_update(__MODULE__, fn
+        [head | tail] -> {{:ok, head}, tail}
+        [] -> {{:ok, false}, []}
+      end)
+    end
+  end
+
+  describe "cloud :operator in-memory read-only fork and Slack handback" do
+    setup %{group: group, connect: connect} do
+      on_exit(fn ->
+        Repo.query!(
+          "DELETE FROM slack_group_triage_batches WHERE group_id = $1 AND connect_id = $2",
+          [group, connect["connect_id"]]
+        )
+      end)
+
+      :ok
+    end
+
+    test "permanent missing Group/Router billing fails terminally without invoking fork, while transient billing_unavailable respects retry window",
+         %{connect: connect} do
+      owner = SystemsRuntime.Proc.self()
+      msg_ts = ts(59)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+
+      fork = fn _request, _identity, _opts ->
+        SystemsRuntime.Proc.send(owner, :fork_called_unexpectedly)
+        {:ok, %{"kind" => "reply", "text" => "should not run"}}
+      end
+
+      # Unregistered router agent in setup -> :not_found -> terminal "failed", 0 fork calls.
+      assert [{id, "failed"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork
+               )
+
+      refute_received :fork_called_unexpectedly
+      assert SlackApi.calls("chat.postMessage") == []
+
+      assert [["failed", "evaluation_failed"]] ==
+               Repo.query!(
+                 "SELECT state, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+
+      # Transient :billing_unavailable retries within the 120s window and settles
+      # terminally as "failed" once past the retry window (never retries forever).
+      transient_ts = ts(58)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(transient_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(transient_ts)]} end)
+
+      transient_fork = fn _request, _identity, _opts -> {:error, :billing_unavailable} end
+
+      assert [{retry_id, "retry"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: transient_fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}]
+               )
+
+      assert [{^retry_id, "failed"}] =
+               run(
+                 now: DateTime.add(SystemsClock.utc_now(), 190, :second),
+                 voice_port: OperatorVoice,
+                 fork_evaluator: transient_fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}]
+               )
+
+      assert [["failed", "evaluation_failed"]] ==
+               Repo.query!(
+                 "SELECT state, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [retry_id]
+               ).rows
+    end
+
+    test "silent fork batch posts nothing, wakes no Router, and writes no handback record", %{
+      connect: connect,
+      group: group
+    } do
+      owner = SystemsRuntime.Proc.self()
+      msg_ts = ts(60)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+
+      handoff = fn _group, _content, _metadata, _source_id, _opts ->
+        SystemsRuntime.Proc.send(owner, :router_handed_off)
+        {:ok, :queued}
+      end
+
+      fork = fn request, _identity, _opts ->
+        SystemsRuntime.Proc.send(owner, {:fork_called, request})
+        {:ok, %{"kind" => "silence", "reason_code" => "no_useful_addition"}}
+      end
+
+      assert [{id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 router_handoff: handoff
+               )
+
+      assert_received {:fork_called,
+                       %{
+                         "internal_chat?" => true,
+                         "mode" => "operator_fork",
+                         "connect_id" => connect_id
+                       }}
+
+      assert connect_id == connect["connect_id"]
+      refute_received :router_handed_off
+      assert SlackApi.calls("chat.postMessage") == []
+
+      assert [["applied", "silence", "no_useful_addition", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+
+      handback_key =
+        Keys.ctl_im_slack_triage_fork_handback(group, connect["connect_id"], @channel, msg_ts)
+
+      assert {:error, :not_found} = CasRecord.get(handback_key)
+    end
+
+    test "reply fork batch enforces atomic handback claim and consume lifecycle",
+         %{connect: connect, group: group, tenant: tenant} do
+      start_supervised!(FakeForkDelivery)
+      msg_ts = ts(61)
+      sent_ts = ts(62)
+      reply_text = "Exit 137 is OOM; bump staging memory limit to 4Gi."
+
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+      SlackApi.route("conversations.replies", fn _ -> {:ok, [listed(msg_ts)]} end)
+      SlackApi.route("chat.postMessage", fn _ -> {:ok, %{"ts" => sent_ts}} end)
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == true
+        assert request["connect_id"] == connect["connect_id"]
+        {:ok, %{"kind" => "reply", "text" => reply_text}}
+      end
+
+      assert [{batch_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}]
+               )
+
+      assert [%{"channel" => @channel, "thread_ts" => ^msg_ts, "text" => ^reply_text}] =
+               SlackApi.calls("chat.postMessage")
+
+      assert [["applied", "reply", "operator_fork_reply", ^reply_text]] =
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, reply_text FROM slack_group_triage_batches WHERE id = $1",
+                 [batch_id]
+               ).rows
+
+      assert SalixStore.SlackRouterThreadParticipations.participating?(
+               group,
+               connect["connect_id"],
+               connect["workspace_id"],
+               connect["bot_user_id"],
+               @channel,
+               msg_ts
+             )
+
+      handback_key =
+        Keys.ctl_im_slack_triage_fork_handback(group, connect["connect_id"], @channel, msg_ts)
+
+      assert {:ok,
+              %{
+                "reply_text" => ^reply_text,
+                "batch_id" => ^batch_id,
+                "thread_ts" => ^msg_ts,
+                "sent_ts" => ^sent_ts,
+                "workspace_id" => "T0RD",
+                "bot_user_id" => "U0BOT",
+                "claimed_by_source_id" => nil,
+                "consumed_at_ms" => nil
+              }} = CasRecord.get(handback_key)
+
+      secret = "fork-handback-secret"
+      valid_router = SalixStore.Ids.new_agent_id(group)
+      router_conv_id = SalixStore.Ids.new_conversation_id()
+      signed_connect = Map.put(connect, "signing_secret", secret)
+
+      {:ok, _updated_group} =
+        CasRecord.update(Keys.ctl_group(group), fn g ->
+          g
+          |> Map.put("router_agent_id", valid_router)
+          |> Map.put("router_conversation_id", router_conv_id)
+        end)
+
+      {:ok, _updated} =
+        CasRecord.update(Keys.ctl_im_connect(group, connect["connect_id"]), fn _ ->
+          signed_connect
+        end)
+
+      {:ok, _agent} =
+        SalixStore.AgentPGStore.create(valid_router, to_string(node()), SalixAgent.State, %{
+          "agent_id" => valid_router,
+          "tenant_id" => tenant,
+          "group_id" => group,
+          "role" => "router",
+          "router_session_id" => SalixStore.Ids.new_session_id(),
+          "heartbeat_schedule_id" => "sch1_hb_fork_handback",
+          "status" => "active"
+        })
+
+      previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+      previous_voice = SystemsRuntime.get_env(:salix_im, :cmft_voice_mod)
+      SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, FakeForkDelivery)
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, ActiveOperatorCmftVoice)
+
+      on_exit(fn ->
+        if is_nil(previous_delivery),
+          do: SystemsRuntime.delete_env(:salix_im, :agent_delivery_mod),
+          else: SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, previous_delivery)
+
+        if is_nil(previous_voice),
+          do: SystemsRuntime.delete_env(:salix_im, :cmft_voice_mod),
+          else: SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, previous_voice)
+
+        _ = SalixStore.S3.delete(handback_key)
+      end)
+
+      sign = fn raw_body ->
+        req_ts = Integer.to_string(SystemsClock.system_time(:second))
+
+        sig =
+          "v0=" <>
+            (:crypto.mac(:hmac, :sha256, secret, "v0:#{req_ts}:#{raw_body}")
+             |> Base.encode16(case: :lower))
+
+        [{"x-slack-request-timestamp", req_ts}, {"x-slack-signature", sig}]
+      end
+
+      send_event = fn event_id, event_attrs ->
+        envelope = %{
+          "type" => "event_callback",
+          "event_id" => event_id,
+          "team_id" => connect["workspace_id"],
+          "api_app_id" => connect["app_id"],
+          "event" =>
+            Map.merge(
+              %{
+                "type" => "message",
+                "channel" => @channel,
+                "channel_type" => "channel",
+                "user" => "U0LIN",
+                "user_profile" => %{"display_name" => "Lin", "real_name" => "Lin"},
+                "thread_ts" => msg_ts
+              },
+              event_attrs
+            )
+        }
+
+        raw = Jason.encode!(envelope)
+        SalixIM.ProviderHTTP.handle_slack_event(signed_connect, envelope, sign.(raw), raw)
+      end
+
+      find_delivery = fn source_id ->
+        Enum.find(FakeForkDelivery.deliveries(), fn {agent_id, _payload, opts} ->
+          agent_id == valid_router and opts[:source_message_id] == source_id
+        end)
+      end
+
+      # (a) App/bot-authored thread reply must NOT claim or consume the human handback.
+      _ =
+        send_event.("Ev_app_reply", %{
+          "bot_id" => "B0OTHER",
+          "text" => "Automated comment",
+          "ts" => ts(63)
+        })
+
+      assert {:ok, %{"claimed_by_source_id" => nil, "consumed_at_ms" => nil}} =
+               CasRecord.get(handback_key)
+
+      # (b) Old event replay with ts <= sent_ts must NOT claim or consume the handback.
+      assert {:ok, _} =
+               send_event.("Ev_old_replay", %{
+                 "text" => "Older message replayed",
+                 "ts" => sent_ts
+               })
+
+      assert {:ok, %{"claimed_by_source_id" => nil, "consumed_at_ms" => nil}} =
+               CasRecord.get(handback_key)
+
+      # (c) Paused operator group must NOT claim or consume the handback.
+      {:ok, _} = CasRecord.update(Keys.ctl_group(group), &Map.put(&1, "operator", true))
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, PausedCmftVoice)
+
+      assert {:error, :ignored} =
+               send_event.("Ev_paused_human", %{
+                 "text" => "Are you there while paused?",
+                 "ts" => ts(64)
+               })
+
+      assert {:ok, %{"claimed_by_source_id" => nil, "consumed_at_ms" => nil}} =
+               CasRecord.get(handback_key)
+
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, ActiveOperatorCmftVoice)
+      {:ok, _} = CasRecord.update(Keys.ctl_group(group), &Map.delete(&1, "operator"))
+
+      # (d) Enqueue failure retains claimed_by_source_id without consuming, and same
+      # source_message_id retry recovers and delivers the handback once.
+      {:ok, _} =
+        CasRecord.update(Keys.ctl_group(group), &Map.put(&1, "router_conversation_id", "bad_id"))
+
+      assert {:error, :invalid_router_conversation_id} =
+               send_event.("Ev_fork_followup_retry", %{
+                 "text" => "Got it, should we bump prod too?",
+                 "ts" => ts(65)
+               })
+
+      retry_source_id = "im_provider:slack:#{connect["connect_id"]}:Ev_fork_followup_retry"
+
+      assert {:ok, %{"claimed_by_source_id" => ^retry_source_id, "consumed_at_ms" => nil}} =
+               CasRecord.get(handback_key)
+
+      {:ok, _} =
+        CasRecord.update(
+          Keys.ctl_group(group),
+          &Map.put(&1, "router_conversation_id", router_conv_id)
+        )
+
+      _ =
+        SalixStore.S3.delete(
+          Keys.ctl_im_slack_event_receipt(connect["connect_id"], "Ev_fork_followup_retry")
+        )
+
+      assert {:ok, _} =
+               send_event.("Ev_fork_followup_retry", %{
+                 "text" => "Got it, should we bump prod too?",
+                 "ts" => ts(65)
+               })
+
+      {:ok, %{"participants" => participants}} =
+        SalixIM.Conversations.list_group_conversation_participants(group, router_conv_id)
+
+      router_participant = Enum.find(participants, &(&1["agent_id"] == valid_router))
+      assert is_map(router_participant)
+
+      source = %{
+        group_id: group,
+        conversation_id: router_conv_id,
+        participant_id: router_participant["participant_id"]
+      }
+
+      assert :ok =
+               SalixIM.TestSupport.ConversationDelivery.notify(
+                 FakeForkDelivery,
+                 valid_router,
+                 source
+               )
+
+      {^valid_router, payload_1, _} = find_delivery.(retry_source_id)
+
+      expected_handback_source_id =
+        "im_provider:slack:#{connect["connect_id"]}:triage_fork_handback:#{batch_id}"
+
+      assert Enum.any?(Map.get(payload_1, :pre_deliveries, []), fn d ->
+               d.source_message_id == expected_handback_source_id and
+                 d.role == "user" and
+                 d.content =~ reply_text
+             end)
+
+      assert {:ok, %{"consumed_at_ms" => consumed_ms}} = CasRecord.get(handback_key)
+      assert is_integer(consumed_ms)
+
+      # (e) Second human follow-up does NOT re-inject the consumed handback.
+      assert {:ok, _} =
+               send_event.("Ev_fork_followup_2", %{
+                 "text" => "And what about canary?",
+                 "ts" => ts(66)
+               })
+
+      assert :ok =
+               SalixIM.TestSupport.ConversationDelivery.notify(
+                 FakeForkDelivery,
+                 valid_router,
+                 source
+               )
+
+      {^valid_router, payload_2, _} =
+        find_delivery.("im_provider:slack:#{connect["connect_id"]}:Ev_fork_followup_2")
+
+      refute Enum.any?(Map.get(payload_2, :pre_deliveries, []), fn d ->
+               String.contains?(d.source_message_id, "triage_fork_handback")
+             end)
+
+      # (f) Expired handback record is ignored.
+      {:ok, _} =
+        CasRecord.update(handback_key, fn _ ->
+          %{
+            "workspace_id" => "T0RD",
+            "bot_user_id" => "U0BOT",
+            "reply_text" => "Stale expired reply",
+            "batch_id" => "sgb_expired",
+            "thread_ts" => msg_ts,
+            "sent_ts" => sent_ts,
+            "expires_at_ms" => SystemsClock.system_time(:millisecond) - 1_000,
+            "claimed_by_source_id" => nil,
+            "consumed_at_ms" => nil
+          }
+        end)
+
+      assert {:ok, _} =
+               send_event.("Ev_after_expiry", %{
+                 "text" => "Followup after expiry",
+                 "ts" => ts(67)
+               })
+
+      assert :ok =
+               SalixIM.TestSupport.ConversationDelivery.notify(
+                 FakeForkDelivery,
+                 valid_router,
+                 source
+               )
+
+      {^valid_router, payload_exp, _} =
+        find_delivery.("im_provider:slack:#{connect["connect_id"]}:Ev_after_expiry")
+
+      refute Enum.any?(Map.get(payload_exp, :pre_deliveries, []), fn d ->
+               String.contains?(d.source_message_id, "triage_fork_handback")
+             end)
+
+      # (g) @mention follow-up on a newer batch handback succeeds and consumes only that batch.
+      newer_batch = "sgb_newer_2"
+      newer_reply = "Newer fork reply for second question."
+
+      {:ok, _} =
+        CasRecord.update(handback_key, fn _ ->
+          %{
+            "workspace_id" => "T0RD",
+            "bot_user_id" => "U0BOT",
+            "reply_text" => newer_reply,
+            "batch_id" => newer_batch,
+            "thread_ts" => msg_ts,
+            "sent_ts" => ts(67),
+            "expires_at_ms" => SystemsClock.system_time(:millisecond) + 60_000,
+            "claimed_by_source_id" => nil,
+            "consumed_at_ms" => nil
+          }
+        end)
+
+      assert {:ok, _} =
+               send_event.("Ev_mention_followup", %{
+                 "type" => "app_mention",
+                 "text" => "<@U0BOT> can you double check?",
+                 "ts" => ts(68)
+               })
+
+      assert :ok =
+               SalixIM.TestSupport.ConversationDelivery.notify(
+                 FakeForkDelivery,
+                 valid_router,
+                 source
+               )
+
+      {^valid_router, payload_mention, _} =
+        find_delivery.("im_provider:slack:#{connect["connect_id"]}:Ev_mention_followup")
+
+      assert Enum.any?(Map.get(payload_mention, :pre_deliveries, []), fn d ->
+               d.source_message_id ==
+                 "im_provider:slack:#{connect["connect_id"]}:triage_fork_handback:#{newer_batch}" and
+                 d.content =~ newer_reply
+             end)
+
+      # (h) Missing sent_ts / workspace_id / bot_user_id on a handback record is rejected (fail closed).
+      for {label, patch, ev_id, ev_ts} <- [
+            {"missing_sent_ts", %{"sent_ts" => ""}, "Ev_missing_sent_ts", ts(69)},
+            {"missing_workspace", %{"workspace_id" => ""}, "Ev_missing_ws", ts(70)},
+            {"missing_bot_user", %{"bot_user_id" => ""}, "Ev_missing_bot", ts(71)}
+          ] do
+        {:ok, _} =
+          CasRecord.update(handback_key, fn _ ->
+            Map.merge(
+              %{
+                "workspace_id" => "T0RD",
+                "bot_user_id" => "U0BOT",
+                "reply_text" => "Incomplete record #{label}",
+                "batch_id" => "sgb_incomplete_#{label}",
+                "thread_ts" => msg_ts,
+                "sent_ts" => ts(68),
+                "expires_at_ms" => SystemsClock.system_time(:millisecond) + 60_000,
+                "claimed_by_source_id" => nil,
+                "consumed_at_ms" => nil
+              },
+              patch
+            )
+          end)
+
+        assert {:ok, _} =
+                 send_event.(ev_id, %{
+                   "text" => "Followup against #{label}",
+                   "ts" => ev_ts
+                 })
+
+        assert :ok =
+                 SalixIM.TestSupport.ConversationDelivery.notify(
+                   FakeForkDelivery,
+                   valid_router,
+                   source
+                 )
+
+        {^valid_router, payload_incomplete, _} =
+          find_delivery.("im_provider:slack:#{connect["connect_id"]}:#{ev_id}")
+
+        refute Enum.any?(Map.get(payload_incomplete, :pre_deliveries, []), fn d ->
+                 String.contains?(d.source_message_id, "triage_fork_handback")
+               end)
+
+        assert {:ok, %{"claimed_by_source_id" => nil, "consumed_at_ms" => nil}} =
+                 CasRecord.get(handback_key)
+      end
+
+      # (i) Deterministic refusal after claim (e.g. swarm paused between claim and
+      # enqueue) releases claimed_by_source_id so the next human follow-up B succeeds.
+      release_batch = "sgb_release_on_refusal"
+      release_reply = "Handback released after pause refusal."
+
+      {:ok, _} =
+        CasRecord.update(handback_key, fn _ ->
+          %{
+            "workspace_id" => "T0RD",
+            "bot_user_id" => "U0BOT",
+            "reply_text" => release_reply,
+            "batch_id" => release_batch,
+            "thread_ts" => msg_ts,
+            "sent_ts" => ts(71),
+            "expires_at_ms" => SystemsClock.system_time(:millisecond) + 60_000,
+            "claimed_by_source_id" => nil,
+            "consumed_at_ms" => nil
+          }
+        end)
+
+      start_supervised!({FlippingPauseCmftVoice, [false, true]})
+      {:ok, _} = CasRecord.update(Keys.ctl_group(group), &Map.put(&1, "operator", true))
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, FlippingPauseCmftVoice)
+
+      assert {:error, :ignored} =
+               send_event.("Ev_refused_after_claim", %{
+                 "text" => "Message A paused right at enqueue",
+                 "ts" => ts(72)
+               })
+
+      assert {:ok,
+              %{
+                "batch_id" => ^release_batch,
+                "claimed_by_source_id" => nil,
+                "consumed_at_ms" => nil
+              }} = CasRecord.get(handback_key)
+
+      SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, ActiveOperatorCmftVoice)
+      {:ok, _} = CasRecord.update(Keys.ctl_group(group), &Map.delete(&1, "operator"))
+
+      assert {:ok, _} =
+               send_event.("Ev_followup_after_release", %{
+                 "text" => "Message B after unpause",
+                 "ts" => ts(73)
+               })
+
+      assert :ok =
+               SalixIM.TestSupport.ConversationDelivery.notify(
+                 FakeForkDelivery,
+                 valid_router,
+                 source
+               )
+
+      {^valid_router, payload_b, _} =
+        find_delivery.("im_provider:slack:#{connect["connect_id"]}:Ev_followup_after_release")
+
+      assert Enum.any?(Map.get(payload_b, :pre_deliveries, []), fn d ->
+               d.source_message_id ==
+                 "im_provider:slack:#{connect["connect_id"]}:triage_fork_handback:#{release_batch}" and
+                 d.content =~ release_reply
+             end)
+
+      # (j) Overwriting with a newer batch record preserves it cleanly.
+      third_batch = "sgb_newer_3"
+
+      {:ok, _} =
+        CasRecord.update(handback_key, fn _ ->
+          %{
+            "workspace_id" => "T0RD",
+            "bot_user_id" => "U0BOT",
+            "reply_text" => "Third batch reply",
+            "batch_id" => third_batch,
+            "thread_ts" => msg_ts,
+            "sent_ts" => ts(73),
+            "expires_at_ms" => SystemsClock.system_time(:millisecond) + 60_000,
+            "claimed_by_source_id" => nil,
+            "consumed_at_ms" => nil
+          }
+        end)
+
+      assert {:ok, %{"batch_id" => ^third_batch, "consumed_at_ms" => nil}} =
+               CasRecord.get(handback_key)
+    end
+
+    test "TOCTOU external member joining during fork evaluation settles stale/audience_changed with zero posts",
+         %{connect: connect} do
+      msg_ts = ts(75)
+      :ok = GroupTriage.Slack.observe_slack(connect, event(msg_ts))
+      SlackApi.route("conversations.history", fn _ -> {:ok, [listed(msg_ts)]} end)
+      SlackApi.route("conversations.replies", fn _ -> {:ok, [listed(msg_ts)]} end)
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == true
+        # An external member joins while the fork is thinking.
+        shared()
+        {:ok, %{"kind" => "reply", "text" => "Internal memory answer"}}
+      end
+
+      assert [{id, "stale"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}]
+               )
+
+      assert SlackApi.calls("chat.postMessage") == []
+
+      assert [["stale", "reply", "audience_changed", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+    end
+
+    test "bot-only operator_fork_reply counts toward count_recent_operator_bot_wakes rate limit",
+         %{connect: connect, group: group} do
+      owner = SystemsRuntime.Proc.self()
+
+      on_exit(fn ->
+        for i <- 0..1 do
+          b_ts = ts(80 + i)
+
+          _ =
+            SalixStore.S3.delete(
+              Keys.ctl_im_slack_triage_fork_handback(group, connect["connect_id"], @channel, b_ts)
+            )
+
+          Repo.query!(
+            "DELETE FROM slack_router_thread_participations WHERE group_id = $1 AND connect_id = $2 AND channel_id = $3 AND thread_ts = $4",
+            [group, connect["connect_id"], @channel, b_ts]
+          )
+        end
+      end)
+
+      SlackApi.route("bots.info", fn _ ->
+        {:ok, %{"id" => "B0GH", "app_id" => "A0GH", "deleted" => false}}
+      end)
+
+      SlackApi.route("chat.postMessage", fn _ -> {:ok, %{"ts" => ts(99)}} end)
+
+      fork = fn _request, _identity, _opts ->
+        SystemsRuntime.Proc.send(owner, :fork_called)
+        {:ok, %{"kind" => "reply", "text" => "Ack alert"}}
+      end
+
+      for i <- 0..1 do
+        b_ts = ts(80 + i)
+
+        b_ev =
+          event(b_ts, %{
+            "user" => "U0GHBOT",
+            "bot_id" => "B0GH",
+            "bot_profile" => %{"name" => "SupportMail"},
+            "text" => "alert #{i}"
+          })
+
+        :ok = GroupTriage.Slack.observe_slack(connect, b_ev)
+
+        SlackApi.route("conversations.history", fn _ ->
+          {:ok,
+           [listed(b_ts, %{"user" => "U0GHBOT", "bot_id" => "B0GH", "text" => "alert #{i}"})]}
+        end)
+
+        assert [{_id, "applied"}] =
+                 run(
+                   voice_port: OperatorVoice,
+                   fork_evaluator: fork,
+                   fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                   operator_bot_wake_limit: 2
+                 )
+
+        assert_received :fork_called
+      end
+
+      limited_ts = ts(82)
+
+      limited_ev =
+        event(limited_ts, %{
+          "user" => "U0GHBOT",
+          "bot_id" => "B0GH",
+          "bot_profile" => %{"name" => "SupportMail"},
+          "text" => "alert 2 (rate limited)"
+        })
+
+      :ok = GroupTriage.Slack.observe_slack(connect, limited_ev)
+
+      assert [{limited_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 operator_bot_wake_limit: 2
+               )
+
+      refute_received :fork_called
+
+      assert [["applied", "silence", "bot_rate_limited", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM slack_group_triage_batches WHERE id = $1",
+                 [limited_id]
+               ).rows
+    end
   end
 end

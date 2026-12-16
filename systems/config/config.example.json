@@ -302,6 +302,7 @@
       "secret_key": "replace-with-stripe-secret-key",
       "webhook_secret": "replace-with-stripe-webhook-secret",
       "portal_configuration_id": "",
+      "automatic_tax": false,
       "force_http1": false
     },
     "apple": {

@@ -9,18 +9,6 @@ import {
 } from "./groupCoverageApi";
 import { z } from "zod";
 import { messages } from "./messages";
-import {
-  hireOptionsSchema,
-  hireReplySchema,
-  operatorDocReplySchema,
-  operatorReplySchema,
-  pauseReplySchema,
-  type HireOptions,
-  type OperatorBadgeData,
-  type OperatorChange,
-  type OperatorDoc,
-  type OperatorDocName,
-} from "./operatorModel";
 import { usageSchema, usageSearch, type Usage, type UsageQuery } from "./usageApi";
 import {
   autoTopupSaveSchema,
@@ -145,8 +133,6 @@ export const projectOverviewSchema = z.object({
     // Least privilege when the server adds a role this client does not know.
     role: z.enum(["admin", "user"]).catch("user"),
     kind: z.string().optional().default("standard"),
-    // Set when the Swarm is an AI colleague (`operator`).
-    operator_role_template: z.string().nullish().catch(null),
   }),
   usage: z.object({
     conversation_count: z.number().int(),
@@ -473,7 +459,18 @@ export const teamsBillingSchema = z.object({
 
 export const billingPolicySchema = z.object({
   mode: z.enum(["managed", "unmanaged"]),
+  billing_tier: z.string().optional(),
   member_count: z.number().optional(),
+  purchased_seats: z.number().optional(),
+  occupied_seats: z.number().optional(),
+  remaining_seats: z.number().optional(),
+  pending_target: z.number().nullable().optional(),
+  pending_operation_key: nullableText.optional(),
+  subscription_status: nullableText.optional(),
+  billing_unavailable: z.boolean().optional(),
+  can_invite: z.boolean().optional(),
+  can_topup: z.boolean().optional(),
+  can_manage_seats: z.boolean().optional(),
 });
 
 export const settingsGeneralSchema = z.object({
@@ -1969,15 +1966,7 @@ export const connectPeopleSchema = z.object({
 
 export const swarmConnectionsSchema = z.object({
   group_coverage: connectionCoverageSchema.nullish().catch(null),
-  /**
-   * `operator`: the Swarm is an AI coworker; `operator_paused`: its work is
-   * paused; `operator_greeted`: its Day 1 has started (it stays started).
-   */
-  project: swarmPageProjectSchema.extend({
-    operator: z.boolean().catch(false),
-    operator_paused: z.boolean().catch(false),
-    operator_greeted: z.boolean().catch(false),
-  }),
+  project: swarmPageProjectSchema,
   /** Owner or admin of the organization: may open its settings. */
   org_admin: z.boolean().catch(false),
   messaging: z.object({
@@ -2964,6 +2953,7 @@ export type BftRunnersPage = z.infer<typeof runnersPageSchema>;
 export type BftRunnerOnboarding = z.infer<typeof runnerOnboardingSchema>;
 export type BftInstallCommand = z.infer<typeof installCommandSchema>;
 export type BftCli = z.infer<typeof cliSchema>;
+export type BftBillingPolicy = z.infer<typeof billingPolicySchema>;
 export type BftSettingsGeneral = z.infer<typeof settingsGeneralSchema>;
 export type BftM2squareCountry = z.infer<typeof m2squareCountrySchema>;
 export type BftM2squareRenewal = {
@@ -3487,40 +3477,6 @@ export interface BftApi {
     project: string,
     signal?: AbortSignal
   ): Promise<BftProjectOverview>;
-  /** What the hire form offers: leads, departments, plugins and defaults. */
-  operatorHireOptions(org: string, signal?: AbortSignal): Promise<HireOptions>;
-  /** Hires an AI colleague: one Swarm, set up and onboarding at once. */
-  hireOperator(
-    org: string,
-    body: Record<string, unknown>
-  ): Promise<{ project: { id: string; name: string }; href: string }>;
-  /** One AI colleague's badge. */
-  operator(
-    org: string,
-    project: string,
-    signal?: AbortSignal
-  ): Promise<OperatorBadgeData>;
-  updateOperator(
-    org: string,
-    project: string,
-    change: OperatorChange
-  ): Promise<OperatorBadgeData>;
-  pauseOperator(
-    org: string,
-    project: string,
-    paused: boolean
-  ): Promise<{ paused: boolean }>;
-  /**
-   * Replaces one of its documents with `content`, made from the version
-   * `baseRevision` names (null: it did not exist); refused when it changed.
-   */
-  updateOperatorDoc(
-    org: string,
-    project: string,
-    doc: OperatorDocName,
-    content: string,
-    baseRevision: string | null
-  ): Promise<OperatorDoc>;
   /** One page of Agent Swarms matching `query`; `cursor` continues a page. */
   swarms(
     org: string,
@@ -4857,32 +4813,6 @@ export function createBftApi(options: BftApiOptions = {}): BftApi {
       send("POST", `${orgPath(org)}/onboarding/remind-admins`, onboardingSchema),
     projectOverview: (org, project, signal) =>
       getJson(swarmPath(org, project, "/overview"), projectOverviewSchema, signal),
-    operatorHireOptions: (org, signal) =>
-      getJson(`${orgPath(org)}/operators/hire-options`, hireOptionsSchema, signal),
-    hireOperator: (org, body) =>
-      send("POST", `${orgPath(org)}/operators/hire`, hireReplySchema, body),
-    operator: (org, project, signal) =>
-      getJson(swarmPath(org, project, "/operator"), operatorReplySchema, signal).then(
-        (reply) => reply.operator
-      ),
-    updateOperator: (org, project, change) =>
-      send(
-        "PATCH",
-        swarmPath(org, project, "/operator"),
-        operatorReplySchema,
-        change
-      ).then((reply) => reply.operator),
-    pauseOperator: (org, project, paused) =>
-      send("POST", swarmPath(org, project, "/operator/pause"), pauseReplySchema, {
-        paused,
-      }),
-    updateOperatorDoc: (org, project, doc, content, baseRevision) =>
-      send(
-        "PUT",
-        swarmPath(org, project, `/operator/docs/${encodeURIComponent(doc)}`),
-        operatorDocReplySchema,
-        { content, base_revision: baseRevision }
-      ).then((reply) => reply.doc),
     swarms: (org, query, cursor, signal) => {
       const params = new URLSearchParams();
       if (query.trim()) params.set("query", query.trim());

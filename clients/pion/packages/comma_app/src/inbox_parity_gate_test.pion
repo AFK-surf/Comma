@@ -438,3 +438,27 @@ test "Inbox P2-325: Delete all says how many it deleted" {
   debug_assert(m.inbox_shown().length() == 0, "all gone")
   t.dispose()
 }
+
+test "Inbox: an unreachable sync and an unreachable next page both say why" {
+  for code in ["upstream_unavailable", "network_unavailable"] {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Inbox), tasks=[])
+    let t = page(m)
+    t.run_for(200.0)
+    ib_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: code, more_failed: false }))
+    t.run_for(500.0)
+    match m.ui.notice.get() {
+      Some(n) => debug_assert(n.detail == msg("product_inbox_network_unavailable") && shows(t, msg("inbox_sync_failed")), "unreachable sync for \{code}")
+      None => debug_assert(false, "missing sync notice")
+    }
+    ib_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::tasks_load_none))
+    t.run_for(1000.0)
+    debug_assert(!shows(t, msg("inbox_sync_failed")), "sync notice cleared")
+    ib_feed(m, [ib_row("p1", "Page one row", comma_app_state::TaskState::Done, 60000L)], [], has_more=true, more_error=code)
+    t.run_for(600.0)
+    match m.ui.notice.get() {
+      Some(n) => debug_assert(n.title == msg("product_inbox_network_unavailable") && t.query(view::Role::Button, label=msg("common_retry")) is Some(_), "unreachable next page for \{code}")
+      None => debug_assert(false, "missing next page notice")
+    }
+    t.dispose()
+  }
+}

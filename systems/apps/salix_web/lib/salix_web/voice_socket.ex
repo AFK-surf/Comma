@@ -181,6 +181,11 @@ defmodule SalixWeb.VoiceSocket do
     {:ok, state}
   end
 
+  defp event({:call_local_device, device_id}, %{phase: :live} = state) do
+    send(state.call, {:voice_carrier, :call_local_device, device_id, self()})
+    {:ok, state}
+  end
+
   defp event({:hangup, reason}, %{phase: :live} = state) do
     send(state.call, {:voice_carrier, :hangup, reason, self()})
     SystemsClock.send_after(self(), :ending_timeout, state.timers.ending_ms)

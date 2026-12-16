@@ -29,6 +29,13 @@ defmodule Salix.Control.OAuthBindings do
     |> Store.list_records()
   end
 
+  @doc false
+  def list_records_with_status(group_id) do
+    group_id
+    |> Keys.ctl_oauth_group_bindings_prefix()
+    |> Store.list_records_with_status()
+  end
+
   def get(group_id, binding_id),
     do: Store.get_record(Keys.ctl_oauth_group_binding(group_id, binding_id))
 

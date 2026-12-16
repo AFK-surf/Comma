@@ -8,6 +8,7 @@ defmodule SalixIM.GroupTriageTelegramTest do
   """
 
   use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle
 
   alias SalixIM.GroupTriage
   alias SalixIM.GroupTriage.Worker
@@ -717,5 +718,187 @@ defmodule SalixIM.GroupTriageTelegramTest do
                 "reaction" => [%{"type" => "custom_emoji", "custom_emoji_id" => "999000111222"}]
               }}
            ] = BotApi.requests()
+  end
+
+  defmodule DeliverySpy do
+    @moduledoc false
+    @behaviour SalixIM.Ports.AgentDelivery
+
+    @impl true
+    def notify_conversation(agent, source),
+      do: SalixIM.TestSupport.ConversationDelivery.notify(__MODULE__, agent, source)
+
+    def deliver(agent_id, payload, opts \\ []) do
+      if pid = SystemsRuntime.get_env(:salix_im, :tg_triage_delivery_spy_pid) do
+        SystemsRuntime.Proc.send(pid, {:router_delivery, agent_id, payload, opts})
+      end
+
+      {:ok, :queued}
+    end
+  end
+
+  test "watched Telegram group skips context_only Router enqueue while unwatched group and bound Task topic preserve existing routing",
+       %{connect: connect, tenant: tenant, group: group} do
+    previous_delivery = SystemsRuntime.get_env(:salix_im, :agent_delivery_mod)
+    SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, DeliverySpy)
+    SystemsRuntime.put_env(:salix_im, :tg_triage_delivery_spy_pid, SystemsRuntime.Proc.self())
+
+    on_exit(fn ->
+      if previous_delivery,
+        do: SystemsRuntime.put_env(:salix_im, :agent_delivery_mod, previous_delivery),
+        else: SystemsRuntime.delete_env(:salix_im, :agent_delivery_mod)
+
+      SystemsRuntime.delete_env(:salix_im, :tg_triage_delivery_spy_pid)
+
+      Repo.query!(
+        "DELETE FROM lark_suite_triage_batches WHERE tenant_id = $1",
+        [tenant]
+      )
+    end)
+
+    router_agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "name" => "Router",
+        "role" => "router"
+      })
+
+    worker_agent =
+      SalixAgent.TestSupport.create_control_agent_in_group!(tenant, group, %{
+        "name" => "Worker",
+        "role" => "worker"
+      })
+
+    router_agent_id = router_agent["agent_id"]
+
+    {:ok, _} =
+      CasRecord.update(Keys.ctl_group(group), fn current ->
+        current
+        |> Map.put("router_agent_id", router_agent_id)
+        |> Map.put("router_conversation_id", SalixStore.Ids.new_conversation_id())
+      end)
+
+    {:ok, _} =
+      CasRecord.update(Keys.ctl_im_connect(group, connect["connect_id"]), fn current ->
+        Map.put(current, "allowed_chat_ids", [@chat, "-1002"])
+      end)
+
+    connect = Map.put(connect, "allowed_chat_ids", [@chat, "-1002"])
+
+    assert GroupTriage.Telegram.watched_chat?(connect, message(100))
+    refute GroupTriage.Telegram.watched_chat?(connect, message(101, chat: -1002))
+
+    # 1. Watched Telegram group unmentioned message -> GroupTriage only, zero Router context_only.
+    watched_update = %{
+      "update_id" => 9101,
+      "message" => message(100, text: "群里讨论下明天的发版窗口")
+    }
+
+    assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, watched_update)
+
+    assert %{rows: [[@chat, ["100"]]]} =
+             Repo.query!(
+               "SELECT chat_id, message_ids FROM lark_suite_triage_batches WHERE tenant_id = $1 AND provider = 'telegram'",
+               [tenant]
+             )
+
+    refute_received {:router_delivery, ^router_agent_id, _, _}
+
+    # 2. Unwatched Telegram group unmentioned message -> still enqueued as context_only to Router.
+    unwatched_update = %{
+      "update_id" => 9102,
+      "message" => message(101, chat: -1002, text: "未监听群的普通消息")
+    }
+
+    assert {:ok, :queued} = SalixIM.ProviderHTTP.handle_telegram_update(connect, unwatched_update)
+
+    settle_receive({:router_delivery, ^router_agent_id, payload, opts})
+    assert opts[:no_wake] == true
+    assert payload.content =~ "未监听群的普通消息"
+    assert payload.content =~ "context only"
+
+    # 3. Bound Telegram Task topic unmentioned message -> routes into the bound Task, not intercepted.
+    managed_connect = %{
+      "provider" => "telegram",
+      "tenant_id" => tenant,
+      "group_id" => group,
+      "connect_id" => "con_tg_managed_#{SystemsRuntime.Proc.unique_integer([:positive])}",
+      "managed_by" => "comma_product",
+      "managed_peer_id" => "42001",
+      "bot_token" => "123:managed",
+      "bot_user_id" => "901",
+      "bot_username" => "managed_bot",
+      "status" => "connected",
+      "created_at" => 1,
+      "updated_at" => 1
+    }
+
+    {:ok, _} =
+      CasRecord.create(Keys.ctl_im_connect(group, managed_connect["connect_id"]), managed_connect)
+
+    task_id = SalixStore.Ids.new_conversation_id()
+
+    assert {:ok, _} =
+             SalixIM.TaskConversationInput.create_with_id(
+               group,
+               task_id,
+               router_agent_id,
+               worker_agent["agent_id"],
+               %{
+                 "title" => "Bound Topic Task",
+                 "content" => "Initial task work",
+                 "schedule" => %{"schedule_id" => nil, "command" => "Initial task work"},
+                 "initial_message_attrs" => %{
+                   "kind" => "message",
+                   "actor_type" => "agent",
+                   "agent_id" => router_agent_id,
+                   "content" => "Initial task work"
+                 }
+               }
+             )
+
+    topic_id = "777"
+
+    {:ok, _route} =
+      CasRecord.create(
+        Keys.ctl_im_telegram_topic_route(
+          managed_connect["bot_user_id"],
+          managed_connect["managed_peer_id"],
+          topic_id
+        ),
+        %{
+          "conversation_id" => task_id,
+          "group_id" => group,
+          "connect_id" => managed_connect["connect_id"],
+          "chat_id" => managed_connect["managed_peer_id"],
+          "message_thread_id" => topic_id
+        }
+      )
+
+    topic_update = %{
+      "update_id" => 9103,
+      "message" => %{
+        "message_id" => 102,
+        "date" => 1_795_080_100,
+        "text" => "Continue the bound task",
+        "is_topic_message" => true,
+        "message_thread_id" => 777,
+        "chat" => %{"id" => 42_001, "type" => "private"},
+        "from" => %{"id" => 42_001, "is_bot" => false, "first_name" => "Lin"}
+      }
+    }
+
+    assert {:ok, :queued} =
+             SalixIM.ProviderHTTP.handle_telegram_update(managed_connect, topic_update)
+
+    refute_received {:router_delivery, ^router_agent_id, _, _}
+
+    assert {:ok, task_messages} =
+             SalixIM.Conversations.list_group_conversation_messages(group, task_id, limit: 32)
+
+    assert Enum.map_join(
+             task_messages,
+             "\n",
+             &SalixIM.ConversationMessage.text_content(&1["content"])
+           ) =~ "Continue the bound task"
   end
 end

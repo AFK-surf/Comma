@@ -1,16 +1,18 @@
 import { defaultCommaClientSettings } from "@comma/native-bridge";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+import { writeFile } from "node:fs/promises";
 import {
   createE2eSessionProjection,
   startSessionProjectionStub,
 } from "../../../e2e/helpers/session-fixture";
 import { startE2eTestServer } from "./test-server";
 
+const telegramSdk = "https://telegram.org/js/telegram-web-app.js?63";
 const target = "group_id=grp_panel&conversation_id=cnv_panel";
 const previewPath = "/v1/comma/groups/grp_panel/conversations/cnv_panel/preview";
 
 test.beforeEach(async ({ page }) => {
-  await page.route("https://telegram.org/js/telegram-web-app.js?63", (route) =>
+  await page.route(telegramSdk, (route) =>
     route.fulfill({ status: 200, contentType: "application/javascript", body: "" })
   );
 });
@@ -92,7 +94,9 @@ test("the chat-hosted Task panel reads and refreshes one Task without starting c
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth)
     ).toBeLessThanOrEqual(390);
-    await page.screenshot({ path: "/tmp/comma-task-panel-mobile.png" });
+    await page.screenshot({
+      path: test.info().outputPath("comma-task-panel-mobile.png"),
+    });
 
     status = "ready_for_review";
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -103,7 +107,9 @@ test("the chat-hosted Task panel reads and refreshes one Task without starting c
       0
     );
     await page.setViewportSize({ width: 920, height: 740 });
-    await page.screenshot({ path: "/tmp/comma-task-panel-wide.png" });
+    await page.screenshot({
+      path: test.info().outputPath("comma-task-panel-wide.png"),
+    });
 
     forbidden = true;
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -368,7 +374,9 @@ test("an ended Telegram panel session asks to reopen before offering Comma sign-
     ).toBeVisible();
     await expect(page.getByRole("textbox", { name: /email/i })).toHaveCount(0);
     await page.setViewportSize({ width: 390, height: 740 });
-    await page.screenshot({ path: "/tmp/comma-task-panel-reopen.png" });
+    await page.screenshot({
+      path: test.info().outputPath("comma-task-panel-reopen.png"),
+    });
     await page.getByRole("button", { name: "Close panel" }).click();
     expect(
       await page.evaluate(
@@ -434,7 +442,7 @@ test("a focused tab keeps its Task while Telegram renews the session in another 
         value: { WebApp: { initData: "signed-launch", ready: () => {} } },
       });
     }, stub.baseUrl);
-    await context.route("https://telegram.org/js/telegram-web-app.js?63", (route) =>
+    await context.route(telegramSdk, (route) =>
       route.fulfill({ status: 200, contentType: "application/javascript", body: "" })
     );
     await context.route(
@@ -755,7 +763,9 @@ test("the Telegram Task list opens a bounded, read-only report of the same Task"
     await expect(page.getByRole("button", { name: "Private router chat" })).toHaveCount(
       0
     );
-    await page.screenshot({ path: "/tmp/comma-task-panel-list-mobile.png" });
+    await page.screenshot({
+      path: test.info().outputPath("comma-task-panel-list-mobile.png"),
+    });
     await page.getByRole("button", { name: "Needs Review" }).click();
     await expect(page.getByRole("button", { name: "Telegram launch" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Slack report" })).toHaveCount(0);
@@ -800,54 +810,85 @@ test("the Telegram Task list opens a bounded, read-only report of the same Task"
   }
 });
 
+async function withPendingRequest(
+  page: Page,
+  pattern: string,
+  check: () => Promise<void>
+) {
+  const release = Promise.withResolvers<void>();
+  await page.route(pattern, async (route) => {
+    await release.promise;
+    await route.abort();
+  });
+  try {
+    await check();
+  } finally {
+    release.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+}
+
 test("Task panel shows progress while the Telegram SDK is loading", async ({
   page,
-}) => {
-  await page.route("https://telegram.org/js/telegram-web-app.js?63", () => {});
-  await page.goto("/task-panel.html?" + target + "&source=telegram", {
-    waitUntil: "domcontentloaded",
+}, testInfo) => {
+  await withPendingRequest(page, telegramSdk, async () => {
+    await page.goto("/task-panel.html?" + target + "&source=telegram", {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.getByRole("status")).toContainText("Opening Task panel");
+    // Playwright waits for document.fonts.ready until the SDK times out.
+    // Capture the loading state while the request is still pending.
+    const session = await page.context().newCDPSession(page);
+    try {
+      const { data } = await session.send("Page.captureScreenshot");
+      await writeFile(
+        testInfo.outputPath("comma-task-panel-startup.png"),
+        data,
+        "base64"
+      );
+    } finally {
+      await session.detach();
+    }
   });
-  await expect(page.getByRole("status")).toContainText("Opening Task panel");
-  await page.screenshot({ path: "/tmp/comma-task-panel-startup.png" });
 });
 
 test("Task panel shows progress before its JavaScript downloads", async ({ page }) => {
-  await page.route("**/assets/*.js", () => {});
-  const sdkRequest = page.waitForRequest(
-    "https://telegram.org/js/telegram-web-app.js?63"
-  );
-  await page.goto(`/task-panel.html?${target}&source=telegram`, {
-    waitUntil: "commit",
+  await withPendingRequest(page, "**/assets/*.js", async () => {
+    const sdkRequest = page.waitForRequest(telegramSdk);
+    await page.goto(`/task-panel.html?${target}&source=telegram`, {
+      waitUntil: "commit",
+    });
+    await expect(page.getByRole("status")).toContainText("Opening Task panel");
+    await sdkRequest;
   });
-  await expect(page.getByRole("status")).toContainText("Opening Task panel");
-  await sdkRequest;
 });
 
 test("Task startup paints before the full stylesheet arrives", async ({ page }) => {
-  await page.route("**/*.css", () => {});
-  await page.goto(`/task-panel.html?${target}&source=telegram`, {
-    waitUntil: "commit",
-  });
-  const fcpCount = await page.evaluate(
-    () =>
-      new Promise<number>((resolve) => {
-        const existing = performance.getEntriesByName("first-contentful-paint");
-        if (existing.length > 0) {
-          resolve(existing.length);
-          return;
-        }
-        const observer = new PerformanceObserver((list) => {
-          const entries = list.getEntriesByName("first-contentful-paint");
-          if (entries.length > 0) {
-            observer.disconnect();
-            resolve(entries.length);
+  await withPendingRequest(page, "**/*.css", async () => {
+    await page.goto(`/task-panel.html?${target}&source=telegram`, {
+      waitUntil: "commit",
+    });
+    const fcpCount = await page.evaluate(
+      () =>
+        new Promise<number>((resolve) => {
+          const existing = performance.getEntriesByName("first-contentful-paint");
+          if (existing.length > 0) {
+            resolve(existing.length);
+            return;
           }
-        });
-        observer.observe({ type: "paint", buffered: true });
-      })
-  );
-  expect(fcpCount).toBeGreaterThan(0);
-  await expect(page.getByRole("status")).toContainText("Opening Task panel");
+          const observer = new PerformanceObserver((list) => {
+            const entries = list.getEntriesByName("first-contentful-paint");
+            if (entries.length > 0) {
+              observer.disconnect();
+              resolve(entries.length);
+            }
+          });
+          observer.observe({ type: "paint", buffered: true });
+        })
+    );
+    expect(fcpCount).toBeGreaterThan(0);
+    await expect(page.getByRole("status")).toContainText("Opening Task panel");
+  });
 });
 
 test("Task panel offers reload when its view cannot download", async ({ page }) => {

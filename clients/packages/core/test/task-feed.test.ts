@@ -656,6 +656,29 @@ describe("taskFeed topic and calls", () => {
     expect(await callPromise).toBeNull();
   });
 
+  it("says the server could not be reached when the desktop host got no answer, and reads again", async () => {
+    const t = setup();
+    let failing = true;
+    t.api.on("GET", feedA, () =>
+      failing
+        ? json(502, { error: "upstream_unavailable" })
+        : json(200, { entries: [], has_more: false, next_cursor: null })
+    );
+
+    const feed = t.watch({ topic: "taskFeed", workspace: "", attention: "all" });
+    t.core.observeSession(signedIn());
+    await t.time.pass(200);
+    expect(feed.get()).toMatchObject({
+      source: "error",
+      errorCode: "network_unavailable",
+    });
+
+    failing = false;
+    await t.time.pass(1_000, 100);
+    expect(feed.get()).toMatchObject({ source: "live", loaded: true });
+    expect(feed.get().errorCode).toBeUndefined();
+  });
+
   it("surfaces error state immediately and stops retrying when default workspace task-feed returns 404", async () => {
     const t = setup();
     t.api.on("GET", feedA, () => json(404, { error: "not_found" }));

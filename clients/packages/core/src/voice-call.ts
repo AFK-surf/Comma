@@ -78,6 +78,8 @@ const MAX_DELEGATIONS = 8;
 const MAX_TEXT = 256;
 /** A request's text, in UTF-8 bytes (`call.command`). */
 const MAX_COMMAND_BYTES = 4_096;
+/** Serialized `call.command` JSON frame limit in UTF-8 bytes (matches Salix's 16 KB frame cap). */
+const MAX_COMMAND_FRAME_BYTES = 16_384;
 /** A Task id the Router names, in UTF-8 bytes. */
 const MAX_TASK_ID_BYTES = 256;
 /** Cancelled delegations of the call Salix has not yet said ended, oldest dropped first. */
@@ -197,8 +199,14 @@ export class VoiceCall {
   #resumeToken: string | null = null;
   /** Each call's number: work of a call that ended does nothing to the next. */
   #generation = 0;
+  /** Monotonic counter for pending `#start` admission checks; incremented by newer starts or hang-ups. */
+  #startSeq = 0;
   /** The end reason sent on a `session.ended` frame before the socket closes. */
   #lastReason: string | null = null;
+  /** The error code/message recorded from an `error` frame before the socket closes. */
+  #lastError: string | null = null;
+  /** The `local_device_id` already sent on the current socket, to backfill once ready on cold boot. */
+  #sentLocalDeviceId: string | null = null;
   /** Monotonic counter for unexpected call endings reported in `lastEnd`. */
   #endSeq = 0;
   /** Since the socket dropped: when the call is given up, and how many reopens were tried. */
@@ -401,40 +409,69 @@ export class VoiceCall {
     this.#hangUp();
   }
 
+  /** Reports `local_device_id` if the call is already connected and the local connector just became ready. */
+  localDeviceChanged(): void {
+    this.#syncLocalDeviceId();
+  }
+
   #start(
     workspace: string,
     mode: Mode | null
   ): Effect.Effect<{ generation: number }, CoreError> {
     const textOnly = mode !== null;
-    if (this.#value.phase !== "idle") {
-      if (this.#value.textOnly === textOnly)
-        return Effect.fail(new CoreError("busy", "A call is already in progress."));
-      // Opposite-kind call (voice <-> text-only Quick CUA): silently hang up the old one first.
-      this.#hangUp();
-    }
-    const generation = ++this.#generation;
-    this.#lastReason = null;
-    this.#transcriptSeq = 0;
-    this.#interim = "";
-    this.#askedMode = mode;
-    this.#set({
-      ...idle(true),
-      phase: "calling",
-      generation,
-      workspace,
-      textOnly,
-      muted: textOnly,
-    });
+    if (this.#value.phase !== "idle" && this.#value.textOnly === textOnly)
+      return Effect.fail(new CoreError("busy", "A call is already in progress."));
+    const startSeq = ++this.#startSeq;
+    const startAccount = this.#ctx.session.accountKey();
     const ctx = this.#ctx;
     const expiresAt = DateTime.formatIso(
       DateTime.makeUnsafe(ctx.now() + KEY_LIFETIME_MS)
     );
+    let generation: number | null = null;
     return ctx.session.account().pipe(
       Effect.tap((account) => this.#callable(account, workspace)),
       Effect.flatMap((account) =>
-        ctx.api.request(account, "POST", keysPath(workspace), voiceKeyCreatedSchema, {
-          name: "Desktop call",
-          expires_at: expiresAt,
+        Effect.suspend(() => {
+          if (
+            startSeq !== this.#startSeq ||
+            this.#ctx.session.accountKey() !== startAccount
+          )
+            return Effect.fail(
+              new CoreError("cancelled", "Call start was superseded.")
+            );
+          if (this.#value.phase !== "idle") {
+            if (this.#value.textOnly === textOnly)
+              return Effect.fail(
+                new CoreError("busy", "A call is already in progress.")
+              );
+            // Opposite-kind call (voice <-> text-only Quick CUA): hang up atomically after admission passes.
+            this.#hangUp(false);
+          }
+          generation = ++this.#generation;
+          this.#lastReason = null;
+          this.#lastError = null;
+          this.#sentLocalDeviceId = null;
+          this.#transcriptSeq = 0;
+          this.#interim = "";
+          this.#askedMode = mode;
+          this.#set({
+            ...idle(true),
+            phase: "calling",
+            generation,
+            workspace,
+            textOnly,
+            muted: textOnly,
+          });
+          return ctx.api.request(
+            account,
+            "POST",
+            keysPath(workspace),
+            voiceKeyCreatedSchema,
+            {
+              name: "Desktop call",
+              expires_at: expiresAt,
+            }
+          );
         })
       ),
       Effect.flatMap((created) =>
@@ -451,10 +488,10 @@ export class VoiceCall {
       ),
       Effect.tapError(() =>
         Effect.sync(() => {
-          if (generation === this.#generation) this.#reset(null);
+          if (generation !== null && generation === this.#generation) this.#reset(null);
         })
       ),
-      Effect.as({ generation })
+      Effect.map(() => ({ generation: generation! }))
     );
   }
 
@@ -507,6 +544,8 @@ export class VoiceCall {
       ...(id ? { client_request_id: id } : {}),
       ...(activeApp ? { active_app: activeApp } : {}),
     });
+    if (new TextEncoder().encode(frame).length > MAX_COMMAND_FRAME_BYTES)
+      return Effect.fail(CoreError.invalid("command frame is at most 16,384 bytes"));
     if (phase === "connected" && routerCall === true) {
       this.#send(frame);
       return Effect.succeed(null);
@@ -574,11 +613,20 @@ export class VoiceCall {
     return typeof id === "string" && DEVICE_ID.test(id) ? { local_device_id: id } : {};
   }
 
+  #syncLocalDeviceId(): void {
+    if (this.#value.phase !== "connected") return;
+    const id = this.#localDeviceIdAttr().local_device_id ?? null;
+    if (!id || id === this.#sentLocalDeviceId) return;
+    this.#sentLocalDeviceId = id;
+    this.#send(JSON.stringify({ type: "call.local_device", local_device_id: id }));
+  }
+
   #on(event: VoiceCallSocketEvent): void {
     if (this.#value.phase === "idle") return;
     switch (event.kind) {
       case "open": {
         const dev = this.#localDeviceIdAttr();
+        this.#sentLocalDeviceId = dev.local_device_id ?? null;
         this.#ports.command({
           op: "send",
           text:
@@ -617,30 +665,54 @@ export class VoiceCall {
     switch (message.type) {
       case "session.started": {
         const token = str(message.resume_token, 4_096);
-        if (token) this.#resumeToken = token;
-        const callId = str(message.call_id) ?? value.callId;
+        const callId = str(message.call_id);
         const identity = identityOf(message);
         if (value.phase === "calling") {
+          if (token) this.#resumeToken = token;
+          this.#lastError = null;
           this.#set({
             ...value,
             ...identity,
-            callId,
+            callId: callId ?? value.callId,
             phase: "connected",
             connectedAt: this.#ctx.now(),
           });
           this.#startMetrics();
+          this.#syncLocalDeviceId();
           this.#sendAskedMode();
           this.#sendCancelled();
           this.#flush();
         } else if (value.phase === "reconnecting") {
+          if (
+            message.resumed !== true ||
+            value.callId === null ||
+            callId !== value.callId ||
+            message.audio_format !== "pcm16_24k"
+          ) {
+            this.#giveUp();
+            return;
+          }
+          if (token) this.#resumeToken = token;
+          this.#lastError = null;
           this.#stopResume();
           this.#set({ ...value, ...identity, callId, phase: "connected" });
           this.#startMetrics();
+          this.#syncLocalDeviceId();
           this.#sendAskedMode();
           // Places freed while the socket was down are freed before a waiting request takes one.
           this.#sendCancelled();
           this.#flush();
         }
+        return;
+      }
+      case "error": {
+        const code =
+          str(message.code) ??
+          (typeof message.code === "number" && Number.isFinite(message.code)
+            ? String(message.code)
+            : null);
+        const errMsg = str(message.message);
+        this.#lastError = code ?? errMsg ?? "error";
         return;
       }
       case "call.mode": {
@@ -695,7 +767,7 @@ export class VoiceCall {
   #closed(code: number, closeReason: string): void {
     const phase = this.#value.phase;
     if (phase === "idle") return;
-    const reason = this.#lastReason ?? (closeReason || null);
+    const reason = this.#lastReason ?? (closeReason || null) ?? this.#lastError;
     if (
       (phase === "connected" || phase === "reconnecting") &&
       this.#lastReason === null &&
@@ -762,7 +834,8 @@ export class VoiceCall {
   }
 
   /** The person hung up: the socket closes (Salix ends the call), or the key being made is given up. */
-  #hangUp(): void {
+  #hangUp(invalidateStart = true): void {
+    if (invalidateStart) this.#startSeq++;
     if (this.#value.phase === "idle") {
       if (this.#value.lastEnd !== null && this.#value.lastEnd !== undefined)
         this.#set(idle(true, null));
@@ -778,6 +851,8 @@ export class VoiceCall {
 
   #finish(lastEnd: VoiceCallValue["lastEnd"]): void {
     this.#lastReason = null;
+    this.#lastError = null;
+    this.#sentLocalDeviceId = null;
     this.#stopResume();
     this.#stopMetrics();
     this.#stats = null;
@@ -893,7 +968,16 @@ export class VoiceCall {
       )
         return;
       const delegations = list.slice();
-      delegations[index] = merged;
+      if (
+        current.status !== "done" &&
+        current.status !== "failed" &&
+        (merged.status === "done" || merged.status === "failed")
+      ) {
+        delegations.splice(index, 1);
+        delegations.push(merged);
+      } else {
+        delegations[index] = merged;
+      }
       this.#set({ ...this.#value, delegations: boundDelegations(delegations) });
       return;
     }

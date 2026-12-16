@@ -24,6 +24,11 @@ import {
 import { openUrlInExternalBrowser } from "./chat/thread/inline/linkActions";
 import { nativePlatformClipboard } from "../nativePlatformActions";
 
+export function canStartPointToAskDictation(view: PointToAskView | null): boolean {
+  if (!view || view.mode !== "panel" || view.bridgeOwned) return false;
+  return !["sending", "streaming", "mixed_pending"].includes(view.status);
+}
+
 export function PointToAskWindow() {
   const m = useCommaMessages();
   const [view, setView] = useState<PointToAskView | null>(null);
@@ -36,8 +41,6 @@ export function PointToAskWindow() {
   const bridge = getNativeBridge().pointToAsk;
   const selection = view?.selection ?? 0;
   const mode = view?.mode;
-  const disabled =
-    view != null && ["sending", "streaming", "mixed_pending"].includes(view.status);
   const act = (command: PointToAskAction) => bridge.act({ selection, command });
   const errText = (k: DictationErrorKind) =>
     ({
@@ -50,7 +53,7 @@ export function PointToAskWindow() {
     })[k]();
   const dictationDeps = {
     beforeStart: () => {
-      if (mode !== "panel" || disabled) return false;
+      if (!canStartPointToAskDictation(view)) return false;
       setVoiceError(undefined);
       if (typeof navigator?.mediaDevices?.getUserMedia === "function") return true;
       setVoiceError(errText("unavailable"));

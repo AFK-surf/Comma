@@ -84,7 +84,9 @@ defmodule SalixAgent.BuiltinSkills do
          {:ok, metadata} <- SkillFrontmatter.metadata(body, %{"name" => id}),
          {:ok, roles} <- SkillFrontmatter.parse_builtin_roles(metadata["roles"]),
          {:ok, workspace_capability} <-
-           SkillFrontmatter.parse_builtin_workspace_capability(metadata["workspace_capability"]) do
+           SkillFrontmatter.parse_builtin_workspace_capability(metadata["workspace_capability"]),
+         {:ok, requires_capability} <-
+           SkillFrontmatter.parse_builtin_requires_capability(metadata["requires_capability"]) do
       {:ok,
        %{
          "skill_id" => id,
@@ -94,6 +96,7 @@ defmodule SalixAgent.BuiltinSkills do
          "activation" => metadata["activation"],
          "roles" => roles,
          "workspace_capability" => workspace_capability,
+         "requires_capability" => requires_capability,
          "origin" => "builtin",
          "editable" => false,
          "version" => 1,

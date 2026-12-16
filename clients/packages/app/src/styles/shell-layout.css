@@ -268,6 +268,64 @@ body[data-comma-window-role="browser-inspection-composer"] #root {
   background: transparent;
 }
 
+html[data-comma-window-role="browser-agent-control"],
+html[data-comma-window-role="browser-agent-control"] body,
+body[data-comma-window-role="browser-agent-control"] #root {
+  min-width: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+.comma-browser-agent-control-surface {
+  display: inline-flex;
+  width: max-content;
+  padding: 8px 16px 16px;
+  background: transparent;
+}
+
+.comma-browser-agent-control-motion {
+  display: inline-flex;
+  max-width: 100%;
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+  transform-origin: bottom center;
+  transition:
+    opacity var(--motion-duration-toast-enter) var(--motion-easing-smooth-out),
+    translate var(--motion-duration-toast-enter) var(--motion-easing-smooth-out),
+    scale var(--motion-duration-toast-enter) var(--motion-easing-smooth-out);
+}
+
+.comma-browser-agent-control-motion[data-shown="false"] {
+  opacity: 0;
+  translate: 0 var(--spacing-lg);
+  scale: var(--motion-scale-picture-in-picture);
+  pointer-events: none;
+  transition:
+    opacity var(--motion-duration-hover-card-exit)
+      var(--motion-easing-surface-smooth-out),
+    translate var(--motion-duration-hover-card-exit)
+      var(--motion-easing-surface-smooth-out),
+    scale var(--motion-duration-hover-card-exit) var(--motion-easing-surface-smooth-out);
+}
+
+.comma-browser-agent-control-motion[data-animate="false"] {
+  transition: none;
+}
+
+:root[data-comma-reduced-motion="true"]
+  .comma-browser-agent-control-motion[data-shown="false"] {
+  translate: none;
+  scale: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comma-browser-agent-control-motion[data-shown="false"] {
+    translate: none;
+    scale: 1;
+  }
+}
+
 .comma-chat-sidebar-browser-unavailable {
   display: flex;
   min-height: 0;

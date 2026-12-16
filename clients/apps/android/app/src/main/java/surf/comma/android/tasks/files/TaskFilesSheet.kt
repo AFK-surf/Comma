@@ -187,7 +187,7 @@ internal class TaskFilesSheet(
     }
 
     private fun attachment(file: TaskFile) = MediaAttachment(file.name, file.mediaType, file.size,
-        MediaSource.MessageAttachment(file.conversation, file.message, file.index, null))
+        MediaSource.MessageAttachment(file.conversation, file.message, file.index, null, model.groupId.takeIf(String::isNotBlank)))
 
     private suspend fun download(file: TaskFile): File? {
         val download = MediaGraph.get(activity).files.download(attachment(file), model.groupId) ?: return null

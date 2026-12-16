@@ -23,29 +23,69 @@ defmodule Comma.GoogleAuth do
   def complete(attrs) when is_map(attrs) do
     with {:ok, platform} <- google_completion_platform(attrs),
          {:ok, attempt} <- GoogleLoginAttempts.consume(attrs, platform),
-         {:ok, raw_claims} <- verified_claims(attempt, attrs),
-         {:ok, claims} <- GoogleClaims.from_verified(raw_claims),
-         {:ok, outcome} <-
-           resolve_claims(claims, not Registration.required?(attempt["platform"], attrs)) do
-      case outcome do
-        :registration_required ->
-          Registration.start(
-            "google",
-            registration_claims(claims),
-            claims.email,
-            attempt["platform"],
-            attrs
-          )
-
-        _ ->
-          finish(outcome, claims, attrs)
-      end
+         {:ok, raw_claims} <- verified_claims(attempt, attrs) do
+      complete_verified(raw_claims, attempt["platform"], attrs)
     else
       {:error, _reason} = error -> error
     end
   end
 
   def complete(_attrs), do: {:error, :invalid_google_credential}
+
+  @doc """
+  Completes the hosted IdP login page's server-side Google redirect
+  (`CommaWeb.OauthIdpLogin`). The caller owns the one-time state, nonce,
+  and PKCE verifier; this exchanges the code with the web client's secret
+  and then resolves the account exactly as `complete/1` does: an existing
+  email links at once only when Google is its authority
+  (`Comma.Auth.GoogleEmailAuthority`), otherwise after the mailbox OTP.
+  """
+  @spec complete_hosted(map()) :: {:ok, map()} | {:error, term()} | {:challenge, term(), map()}
+  def complete_hosted(attrs) when is_map(attrs) do
+    with {:ok, client_id, client_secret} <- hosted_client(),
+         code when is_binary(code) and code != "" <- trim(value(attrs, "authorization_code")),
+         true <- bounded?(code, @max_authorization_code_bytes),
+         {:ok, raw_claims} <-
+           adapter().exchange_authorization_code(code,
+             client_id: client_id,
+             client_secret: client_secret,
+             nonce: trim(value(attrs, "nonce")),
+             pkce_verifier: trim(value(attrs, "code_verifier")),
+             platform: "web",
+             redirect_uri: trim(value(attrs, "redirect_uri"))
+           ) do
+      complete_verified(raw_claims, "web", attrs)
+    else
+      {:error, _reason} = error -> error
+      _invalid -> {:error, :invalid_google_credential}
+    end
+  end
+
+  @doc "The web client id and secret for `complete_hosted/1`, when both are configured."
+  @spec hosted_client() :: {:ok, String.t(), String.t()} | {:error, :google_not_configured}
+  def hosted_client do
+    with id when is_binary(id) and id != "" <- trim(google_config()[:web_client_id]),
+         secret when is_binary(secret) and secret != "" <-
+           trim(google_config()[:web_client_secret]) do
+      {:ok, id, secret}
+    else
+      _missing -> {:error, :google_not_configured}
+    end
+  end
+
+  defp complete_verified(raw_claims, platform, attrs) do
+    with {:ok, claims} <- GoogleClaims.from_verified(raw_claims),
+         {:ok, outcome} <-
+           resolve_claims(claims, not Registration.required?(platform, attrs)) do
+      case outcome do
+        :registration_required ->
+          Registration.start("google", registration_claims(claims), claims.email, platform, attrs)
+
+        _ ->
+          finish(outcome, claims, attrs)
+      end
+    end
+  end
 
   defp verified_claims(%{"platform" => platform} = attempt, attrs)
        when platform in ["web", "ios"] do
@@ -216,25 +256,34 @@ defmodule Comma.GoogleAuth do
 
       nil ->
         if claims.email_verified == true do
-          if not allow_create do
-            :registration_required
-          else
-            case Repository.ensure_user_by_email(
-                   email,
-                   %{name: claims.name, email_verified: true},
-                   repo: Repo
-                 ) do
-              {:ok, user, creation} ->
-                user = user_for_update!(user.id)
-                {:signed_in, link_identity_locked!(user, claims), creation}
-
-              {:error, reason} ->
-                Repo.rollback(reason)
-            end
+          cond do
+            not signup_allowed?() -> Repo.rollback(:signup_disabled)
+            not allow_create -> :registration_required
+            true -> create_user_locked!(claims)
           end
         else
           Repo.rollback(:invalid_google_identity)
         end
+    end
+  end
+
+  # The same switch as email login (`AuthChallenges`): with
+  # `auto_create_users: false` a provider login creates no account.
+  defp signup_allowed?,
+    do: get_in(SystemsRuntime.get_env(:comma_core, :auth, []), [:auto_create_users]) != false
+
+  defp create_user_locked!(claims) do
+    case Repository.ensure_user_by_email(
+           claims.email,
+           %{name: claims.name, email_verified: true},
+           repo: Repo
+         ) do
+      {:ok, user, creation} ->
+        user = user_for_update!(user.id)
+        {:signed_in, link_identity_locked!(user, claims), creation}
+
+      {:error, reason} ->
+        Repo.rollback(reason)
     end
   end
 

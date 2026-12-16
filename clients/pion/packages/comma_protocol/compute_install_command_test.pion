@@ -1,0 +1,40 @@
+// A Linux server's install command (compute-node-operations.ts `computeNode.installCommand`): its path, and its answer
+// read as `z.object({ command: z.string(), expires_at: z.string().datetime() })` reads it.
+
+test "compute install command: path, a UTC datetime read to epoch seconds, anything else (a day its month lacks, second 60) refused" {
+  debug_assert(compute_install_commands_path("ws 1") == "/v1/comma/workspaces/ws%201/compute-nodes/agent-vmm/install-commands", "path")
+  let read = fn(s : String) { decode_compute_install_command(cj(s), "$") }
+  match read("{\"command\":\"curl -fsSL https://comma.surf/l | sh\",\"expires_at\":\"2026-12-16T16:30:00Z\"}") {
+    Ok(v) => debug_assert(v.command == "curl -fsSL https://comma.surf/l | sh" && v.expires_at == 1797438600L, "decoded: " + v.expires_at.to_string())
+    Err(_) => debug_assert(false, "expected a command")
+  }
+  match read("{\"command\":\"x\",\"expires_at\":\"2026-12-16T16:30:00.123456Z\"}") {
+    Ok(v) => debug_assert(v.expires_at == 1797438600L, "fractions")
+    Err(_) => debug_assert(false, "fractions are a datetime")
+  }
+  for good in [("2000-02-29T00:00:00Z", 951782400L), ("2024-02-29T23:59:59Z", 1709251199L), ("2026-04-30T00:00:00Z", 1777507200L)] {
+    match read("{\"command\":\"x\",\"expires_at\":\"" + good.0 + "\"}") {
+      Ok(v) => debug_assert(v.expires_at == good.1, good.0 + ": " + v.expires_at.to_string())
+      Err(_) => debug_assert(false, "a real date: " + good.0)
+    }
+  }
+  for bad in [
+    "{\"expires_at\":\"2026-12-16T16:30:00Z\"}",
+    "{\"command\":1,\"expires_at\":\"2026-12-16T16:30:00Z\"}",
+    "{\"command\":\"x\"}",
+    "{\"command\":\"x\",\"expires_at\":1797438600}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-12-16T16:30:00+08:00\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-12-16 16:30:00Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-12-16T16:30:00\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-12-16T16:30:00.Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-13-16T16:30:00Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2025-02-29T00:00:00Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"1900-02-29T00:00:00Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-04-31T00:00:00Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-12-16T12:34:60Z\"}",
+    "{\"command\":\"x\",\"expires_at\":\"2026-12-00T12:34:00Z\"}",
+    "[]",
+  ] {
+    debug_assert(read(bad) is Err(_), "refused: " + bad)
+  }
+}

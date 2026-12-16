@@ -139,7 +139,8 @@ defmodule SalixAgent.Titles do
   def generate(agent_id, source, billing_context, opts \\ []) do
     {entrypoint, identity} = Keyword.pop(opts, :entrypoint, "title_generation")
 
-    with {:ok, llm_opts} <- resolve_opts(agent_id) do
+    with {:ok, llm_opts} <- resolve_opts(agent_id),
+         {:ok, billing_context} <- title_billing_context(agent_id, billing_context, llm_opts) do
       request_title(
         truncate_chars(source, @max_source_chars),
         metering_opts(llm_opts, billing_context, entrypoint),
@@ -147,6 +148,67 @@ defmodule SalixAgent.Titles do
       )
     end
   end
+
+  # The call is system work billed to the session's owner, as Standing
+  # Memory extraction is (docs/billing-models.md#hosted-model-allowance): the
+  # account comes from the session's billing context, set by the server, or
+  # else from the Group's billing owner. A platform call without one is never
+  # sent: an empty account would skip the hosted model check and the fee
+  # check. A call on the Tenant's own credentials needs no account. The
+  # context keeps one `billing_account_id`, the first non-blank of its string
+  # and atom keys, so a blank key never hides a valid one.
+  defp title_billing_context(agent_id, billing_context, llm_opts) do
+    context = with_account(billing_context || %{})
+
+    cond do
+      billing_account?(context) ->
+        {:ok, context}
+
+      owner = group_billing_owner(agent_id) ->
+        {:ok, Map.merge(context, with_account(owner))}
+
+      SalixAgent.LLMMetering.tenant_funded_route?(llm_opts) ->
+        {:ok, context}
+
+      true ->
+        {:error, :billing_owner_missing}
+    end
+  end
+
+  defp with_account(%{} = context) do
+    account =
+      Enum.find([context["billing_account_id"], context[:billing_account_id]], fn id ->
+        is_binary(id) and String.trim(id) != ""
+      end)
+
+    context = Map.delete(context, :billing_account_id)
+
+    if account,
+      do: Map.put(context, "billing_account_id", String.trim(account)),
+      else: Map.delete(context, "billing_account_id")
+  end
+
+  defp with_account(_context), do: %{}
+
+  defp group_billing_owner(agent_id) do
+    group_id = SalixStore.Ids.group_id_from_agent!(agent_id)
+    tenant_id = SalixStore.Ids.tenant_id_from_group!(group_id)
+
+    case SalixAgent.GroupContext.get(group_id, tenant_id) do
+      {:ok, %{"billing_owner" => %{} = owner}} ->
+        if billing_account?(with_account(owner)), do: owner
+
+      _ ->
+        nil
+    end
+  rescue
+    _ -> nil
+  catch
+    :exit, _ -> nil
+  end
+
+  defp billing_account?(%{"billing_account_id" => id}) when is_binary(id), do: id != ""
+  defp billing_account?(_context), do: false
 
   # ---- model resolution (template analyze model, willow-divergence) ----
 

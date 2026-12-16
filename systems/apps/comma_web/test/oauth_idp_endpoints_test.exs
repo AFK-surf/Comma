@@ -111,6 +111,12 @@ defmodule CommaWeb.OauthIdpEndpointsTest do
     |> call()
   end
 
+  defp post_token_at(base, params) do
+    conn(:post, base <> "/oauth2/token", URI.encode_query(params))
+    |> put_req_header("content-type", "application/x-www-form-urlencoded")
+    |> call()
+  end
+
   defp exchange_code(user, client) do
     {verifier, challenge} = pkce_pair()
     code = issue_code(user, client, challenge)
@@ -162,6 +168,147 @@ defmodule CommaWeb.OauthIdpEndpointsTest do
       assert body["code_challenge_methods_supported"] == ["S256"]
       assert body["subject_types_supported"] == ["public"]
       assert body["scopes_supported"] == ["openid", "email", "profile"]
+    end
+  end
+
+  describe "additional issuers" do
+    @afk "https://auth.afk.test"
+
+    setup %{user: user} do
+      previous = SystemsRuntime.get_env(:comma_web, :oauth_idp_additional_issuers)
+      SystemsRuntime.put_env(:comma_web, :oauth_idp_additional_issuers, [@afk])
+      on_exit(fn -> restore_env(:comma_web, :oauth_idp_additional_issuers, previous) end)
+
+      {:ok, first_party} =
+        Admin.create_client(%{
+          name: "Monoid",
+          redirect_uris: [@redirect_uri],
+          supported_grant_types: ["authorization_code"],
+          access_token_ttl: 600,
+          authorization_code_ttl: 60,
+          id_token_ttl: 600,
+          id_token_signature_alg: "RS256",
+          pkce: true,
+          metadata: %{"comma_first_party" => true}
+        })
+
+      {:ok, session} = Comma.Accounts.create_session(user["id"])
+      %{first_party: first_party, session_token: session["token"]}
+    end
+
+    test "discovery answers as the request's allowlisted issuer and varies by Host" do
+      primary = call(conn(:get, "/.well-known/openid-configuration"))
+      assert json!(primary)["issuer"] == "https://comma.test"
+      assert get_resp_header(primary, "vary") == ["Host"]
+
+      forwarded =
+        conn(:get, "http://auth.afk.test/.well-known/openid-configuration")
+        |> put_req_header("x-forwarded-proto", "https")
+
+      for request <- [
+            conn(:get, "https://auth.afk.test/.well-known/openid-configuration"),
+            conn(:get, "https://AUTH.afk.test/.well-known/openid-configuration"),
+            forwarded
+          ] do
+        response = call(request)
+        body = json!(response)
+        assert body["issuer"] == @afk
+        assert body["authorization_endpoint"] == @afk <> "/oauth2/authorize"
+        assert body["token_endpoint"] == @afk <> "/oauth2/token"
+        assert body["userinfo_endpoint"] == @afk <> "/oauth2/userinfo"
+        assert body["jwks_uri"] == @afk <> "/.well-known/jwks.json"
+        assert get_resp_header(response, "vary") == ["Host"]
+        assert get_resp_header(response, "cache-control") == ["public, max-age=600"]
+      end
+
+      # An origin outside the allowlist is never reflected.
+      for url <- [
+            "https://evil.example.com/.well-known/openid-configuration",
+            "http://auth.afk.test/.well-known/openid-configuration"
+          ] do
+        assert json!(call(conn(:get, url)))["issuer"] == "https://comma.test"
+      end
+    end
+
+    test "a code is redeemable only at the issuer that issued it, and is burned elsewhere",
+         %{user: user, client: client} do
+      {verifier, challenge} = pkce_pair()
+
+      code =
+        Comma.OauthIdp.with_request_issuer(@afk, fn -> issue_code(user, client, challenge) end)
+
+      params = %{
+        "grant_type" => "authorization_code",
+        "client_id" => client.id,
+        "code" => code,
+        "redirect_uri" => @redirect_uri,
+        "code_verifier" => verifier
+      }
+
+      mixed_up = post_token(params)
+      assert mixed_up.status == 400
+      assert json!(mixed_up)["error"] == "invalid_grant"
+      assert post_token_at(@afk, params).status == 400
+
+      # A primary-issuer code is refused at the additional issuer.
+      {verifier, challenge} = pkce_pair()
+      code = issue_code(user, client, challenge)
+      params = %{params | "code" => code, "code_verifier" => verifier}
+      assert json!(post_token_at(@afk, params))["error"] == "invalid_grant"
+      assert post_token(params).status == 400
+    end
+
+    test "concurrent flows at both issuers each get id_tokens for their own issuer",
+         %{first_party: client, session_token: session_token, user: user} do
+      %{"keys" => [jwk_map]} = json!(call(conn(:get, "/.well-known/jwks.json")))
+      jwk = JOSE.JWK.from_map(jwk_map)
+
+      flow = fn base ->
+        {verifier, challenge} = pkce_pair()
+
+        authorized =
+          conn(:get, base <> "/oauth2/authorize", %{
+            "response_type" => "code",
+            "client_id" => client.id,
+            "redirect_uri" => @redirect_uri,
+            "scope" => "openid email profile",
+            "state" => "state-1",
+            "nonce" => "nonce-" <> base,
+            "code_challenge" => challenge,
+            "code_challenge_method" => "S256"
+          })
+          |> put_req_header("cookie", "#{CommaWeb.SessionCookie.cookie_name()}=#{session_token}")
+          |> call()
+
+        [location] = get_resp_header(authorized, "location")
+        %{"code" => code} = URI.decode_query(URI.parse(location).query)
+
+        response =
+          post_token_at(base, %{
+            "grant_type" => "authorization_code",
+            "client_id" => client.id,
+            "code" => code,
+            "redirect_uri" => @redirect_uri,
+            "code_verifier" => verifier
+          })
+
+        {base, response.status, json!(response)["id_token"]}
+      end
+
+      tasks =
+        [@afk, "https://comma.test", @afk, "https://comma.test", @afk, "https://comma.test"]
+        |> Enum.map(fn base -> SystemsRuntime.Task.async(fn -> flow.(base) end) end)
+
+      results = SystemsRuntime.Task.await_many(tasks, :infinity)
+
+      for {base, status, id_token} <- results do
+        assert status == 200
+        assert {true, jwt, _jws} = JOSE.JWT.verify_strict(jwk, ["RS256"], id_token)
+        assert jwt.fields["iss"] == base
+        assert jwt.fields["nonce"] == "nonce-" <> base
+        assert jwt.fields["sub"] == user["id"]
+        assert jwt.fields["aud"] == client.id
+      end
     end
   end
 

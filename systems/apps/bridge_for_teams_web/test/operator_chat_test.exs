@@ -213,11 +213,15 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
       plain = Repo.get!(Project, plain.id)
 
       with_erpc(fn ->
-        {:ok, upgraded} =
-          Operators.update_operator(org, plain, owner, %{
-            "role_template" => "custom",
-            "charter" => "Watch the ops desk."
+        upgraded =
+          plain
+          |> Ecto.Changeset.change()
+          |> Project.put_operator(%{
+            "operator_role_template" => "custom",
+            "operator_charter" => "Watch the ops desk.",
+            "operator_lead_user_id" => owner.id
           })
+          |> Repo.update!()
 
         SystemsRuntime.put_env(:bridge_for_teams_core, :salix_client, UnavailableGroupMark)
 
@@ -262,11 +266,15 @@ defmodule BridgeForTeamsWeb.OperatorChatTest do
       plain = Repo.get!(Project, plain.id)
 
       with_erpc(fn ->
-        {:ok, upgraded} =
-          Operators.update_operator(org, plain, owner, %{
-            "role_template" => "custom",
-            "charter" => "Watch the ops desk."
+        upgraded =
+          plain
+          |> Ecto.Changeset.change()
+          |> Project.put_operator(%{
+            "operator_role_template" => "custom",
+            "operator_charter" => "Watch the ops desk.",
+            "operator_lead_user_id" => owner.id
           })
+          |> Repo.update!()
 
         # No row ran: the Group is not marked yet.
         {:ok, group} = Salix.Control.Groups.get(upgraded.salix_group_id)

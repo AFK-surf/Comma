@@ -21,6 +21,8 @@ import {
   COMPUTER_USE_SOCKET_DIRECTORY_NAME,
   COMPUTER_USE_SOCKET_PATH_MAX_BYTES,
   COMPUTER_USE_USER_TOOK_CONTROL_CODE,
+  computerUseBackgroundHelp,
+  computerUseHelp,
   computerUseHelperOpenArgs,
   computerUseSocketIdentity,
   computerUseSocketPathForRuntime,
@@ -128,7 +130,7 @@ for (const [action, args, payload] of [
     const daemon = await fakeDaemon('{"kind":"final","response":{"ok":true,"text":"state"}}');
     const c = computerUseConnector(daemon.path);
     assert.equal((await run(c.computerUse({ action, args }))).ok, true);
-    assert.deepEqual((await daemon.request).action[action], payload);
+    assert.deepEqual((await daemon.request).action[action], { ...payload, no_help: true });
   });
 }
 
@@ -553,6 +555,7 @@ test("TestComputerUseBatchActionsAndOutputFlagsForwardToDaemon", macOnly, async 
     snapshot_id: "s1",
     screenshot: true,
     full: false,
+    no_help: true,
     steps: [
       { op: "click", element_index: 4 },
       { op: "type_text", text: "hello", element_index: 5 },
@@ -657,8 +660,8 @@ test("TestComputerUseScriptExecutesMultiStepFlowOverDaemon", macOnly, async () =
     assert.deepEqual(parsed.result, { finalSnap: "s2" });
     assert.equal(parsed.last_snapshot_id, "s2");
     assert.equal(seen.length, 2);
-    assert.deepEqual(seen[0].action.get_app_state, { app: "Notes" });
-    assert.deepEqual(seen[1].action.click, { snapshot_id: "s1", element_index: 1 });
+    assert.deepEqual(seen[0].action.get_app_state, { app: "Notes", no_help: true });
+    assert.deepEqual(seen[1].action.click, { snapshot_id: "s1", element_index: 1, no_help: true });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });
@@ -700,8 +703,11 @@ test("TestComputerUseScriptKeepsPhysicalScreenOnAutoStart", macOnly, async () =>
       }),
     );
     assert.equal(result.ok, true);
+    assert.equal(result.auto_started, true);
+    assert.match(String(result.help), /Physical-screen mode \(virtual_desktop: false\)/);
+    assert.doesNotMatch(String(result.help), /NEVER bring an app to the foreground/);
     const start = seen.find((req) => req.action?.start)?.action.start;
-    assert.deepEqual(start, { apps: ["Slack"], mode: "background", virtual_desktop: false });
+    assert.deepEqual(start, { apps: [], mode: "background", virtual_desktop: false });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });
@@ -1042,12 +1048,14 @@ test("TestComputerUseGetAppStateAutoStartsOnNoActiveSessionAndUsesHotPathAfterwa
     assert.equal(cold.ok, true);
     assert.equal(cold.auto_started, true);
     assert.match(String(cold.help), /get_app_state/);
+    assert.match(String(cold.help), /Physical-screen mode \(virtual_desktop: false\)/);
+    assert.doesNotMatch(String(cold.help), /NEVER bring an app to the foreground/);
     assert.match(String(cold.image_path), /^capture-[0-9a-f]+\.jpg$/);
     assert.equal(cold.image_content_type, "image/jpeg");
     assert.equal(helpers.agent, "agent");
     assert.equal(seen.length, 3);
     assert.ok("get_app_state" in seen[0]!.action);
-    assert.deepEqual(seen[1]!.action.start, { apps: ["Notes"], mode: "background", title: "Review", virtual_desktop: false });
+    assert.deepEqual(seen[1]!.action.start, { apps: [], mode: "background", title: "Review", virtual_desktop: false });
     assert.ok("get_app_state" in seen[2]!.action);
 
     // Hot path: active session sends only one get_app_state and zero start requests.
@@ -1057,6 +1065,18 @@ test("TestComputerUseGetAppStateAutoStartsOnNoActiveSessionAndUsesHotPathAfterwa
     assert.equal(hot.help, undefined);
     assert.equal(seen.length, 4);
     assert.ok("get_app_state" in seen[3]!.action);
+
+    // Invalid virtual_desktop during cold auto-start returns { ok: false, error } instead of throwing.
+    sessionActive = false;
+    const bad = await run(
+      cu.call({
+        action: "get_app_state",
+        args: { app: "Notes", virtual_desktop: "bad" },
+        session_id: "sess-bad-vd",
+      }),
+    );
+    assert.equal(bad.ok, false);
+    assert.match(String(bad.error), /virtual_desktop/);
   } finally {
     await run(cu.shutdown);
     helpers.dispose();
@@ -1494,6 +1514,7 @@ test("TestComputerUseScriptFailureAndHoldPreserveAutoStartNoteAndOwedHelp", macO
   const socketPath = testSocketPath("script-fail-hold");
   let sessionActive = false;
   let holdOnClick = false;
+  const getAppStateNoHelpFlags: Array<boolean | undefined> = [];
   const helpers = new ScreenHelpers();
   const holdState: { release: ((immediate?: boolean) => void) | null } = { release: null };
   const server: Server = createServer((conn) => {
@@ -1521,6 +1542,9 @@ test("TestComputerUseScriptFailureAndHoldPreserveAutoStartNoteAndOwedHelp", macO
       if (parsed.action?.get_app_state && !sessionActive) {
         conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
         return;
+      }
+      if (parsed.action?.get_app_state) {
+        getAppStateNoHelpFlags.push(parsed.action.get_app_state.no_help);
       }
       if (parsed.action?.click && holdOnClick) {
         holdOnClick = false;
@@ -1561,9 +1585,18 @@ test("TestComputerUseScriptFailureAndHoldPreserveAutoStartNoteAndOwedHelp", macO
     assert.equal(afterFail.ok, true);
     assert.equal(afterFail.auto_started, true);
     assert.match(String(afterFail.help), /get_app_state/);
+    // Auto-start retry inside script AND recovery get_app_state while helpOwed is true MUST omit no_help.
+    assert.deepEqual(getAppStateNoHelpFlags, [undefined, undefined]);
+
+    // Subsequent get_app_state after help is delivered passes no_help: true for the wider budget.
+    const steady = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-sf" }));
+    assert.equal(steady.ok, true);
+    assert.equal(steady.help, undefined);
+    assert.deepEqual(getAppStateNoHelpFlags, [undefined, undefined, true]);
 
     // Reset session for mid-script takeover check.
     assert.equal((await run(cu.call({ action: "end", session_id: "sess-sf" }))).ok, true);
+    getAppStateNoHelpFlags.length = 0;
 
     // 2) Script auto-starts then user takes control mid-script: returns user_took_control and preserves helpOwed.
     holdOnClick = true;
@@ -1583,10 +1616,110 @@ test("TestComputerUseScriptFailureAndHoldPreserveAutoStartNoteAndOwedHelp", macO
     assert.equal(afterRelease.ok, true);
     assert.equal(afterRelease.auto_started, true);
     assert.match(String(afterRelease.help), /get_app_state/);
+    assert.deepEqual(getAppStateNoHelpFlags, [undefined, undefined]);
   } finally {
     holdState.release?.(true);
     await run(cu.shutdown);
     helpers.dispose();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseConcurrentNoHelpRequestPreservesLateOwedHelp", macOnly, async () => {
+  const socketPath = testSocketPath("concurrent-no-help");
+  let sessionActive = false;
+  let clickInFlightResolve!: () => void;
+  const clickInFlight = new Promise<void>((r) => (clickInFlightResolve = r));
+  let releaseClick!: () => void;
+  const clickGate = new Promise<void>((r) => (releaseClick = r));
+  let concurrentGetArrivedResolve!: () => void;
+  const concurrentGetArrived = new Promise<void>((r) => (concurrentGetArrivedResolve = r));
+  let releaseConcurrentGet!: () => void;
+  const concurrentGetGate = new Promise<void>((r) => (releaseConcurrentGet = r));
+  const noHelpFlags: Array<boolean | undefined> = [];
+  let heldConcurrent = false;
+  const server: Server = createServer((conn) => {
+    conn.on("error", () => {});
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, newline));
+      if (parsed.control === "hello" || parsed.control === "user-hold") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      if (parsed.action?.start) {
+        sessionActive = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "session started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state && !sessionActive) {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session; run `start` first" } })}\n`);
+        return;
+      }
+      if (parsed.action?.click) {
+        clickInFlightResolve();
+        void clickGate.then(() => {
+          conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s2)\n<app_state>ok</app_state>" } })}\n`);
+        });
+        return;
+      }
+      if (parsed.action?.get_app_state) {
+        noHelpFlags.push(parsed.action.get_app_state.no_help);
+        if (parsed.action.get_app_state.no_help === true && !heldConcurrent) {
+          heldConcurrent = true;
+          concurrentGetArrivedResolve();
+          void concurrentGetGate.then(() => {
+            conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s3)\n<app_state>wide</app_state>" } })}\n`);
+          });
+          return;
+        }
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>ok</app_state>" } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const helperApp = join(tempDir(), "Comma Computer Use.app");
+  mkdirSync(helperApp, { recursive: true });
+  const cu = makeComputerUse(
+    { computerUseHelperApp: helperApp, computerUseSocketPath: socketPath, computerUseRuntimePath: tempDir(), env: { HOME: tempDir() } },
+    () => {},
+  );
+  try {
+    const scriptPromise = run(
+      cu.call({
+        action: "script",
+        session_id: "sess-race",
+        args: { code: `await cua.getAppState("Notes"); await cua.click(1); throw new Error("boom");` },
+      }),
+    );
+    await clickInFlight;
+    // Concurrent get_app_state starts while helpOwed is false, so it sends no_help: true (13,000 budget).
+    const concurrentPromise = run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-race" }));
+    await concurrentGetArrived;
+    // Let the script throw and re-add helpOwed while the concurrent no_help request is still in flight.
+    releaseClick();
+    const failedScript = await scriptPromise;
+    assert.equal(failedScript.ok, false);
+    assert.equal(failedScript.auto_started, true);
+    // Complete the in-flight no_help request: it MUST NOT attach Help or consume helpOwed.
+    releaseConcurrentGet();
+    const concurrentRes = await concurrentPromise;
+    assert.equal(concurrentRes.ok, true);
+    assert.equal(concurrentRes.help, undefined);
+    // The next request sees helpOwed still set, omits no_help, and receives Help safely.
+    const nextRes = await run(cu.call({ action: "get_app_state", args: { app: "Notes" }, session_id: "sess-race" }));
+    assert.equal(nextRes.ok, true);
+    assert.equal(nextRes.auto_started, true);
+    assert.match(String(nextRes.help), /get_app_state/);
+    assert.deepEqual(noHelpFlags, [undefined, true, undefined]);
+  } finally {
+    releaseClick();
+    releaseConcurrentGet();
+    await run(cu.shutdown);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });
   }
@@ -1769,7 +1902,7 @@ test("TestComputerUseBackgroundMousePrimitivesClickHoverScrollAndBatch", macOnly
     const c = computerUseConnector(daemon.path);
     const res = await run(c.computerUse({ action, args }));
     assert.equal(res.ok, true, `${action} failed: ${String(res.error ?? "")}`);
-    assert.deepEqual((await daemon.request).action[action], expected);
+    assert.deepEqual((await daemon.request).action[action], { ...expected, no_help: true });
   }
 
   // Invalid button, clicks, modifier, or missing snapshot_id on hover fail before hitting daemon.
@@ -1911,6 +2044,136 @@ test("TestComputerUseScriptSendsNoActionWithAWrongMouseOption", macOnly, async (
     }
     // Nothing reached the daemon.
     assert.equal(connections, 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUsePhysicalScreenHelpReflectsForegroundRule", () => {
+  const physical = computerUseBackgroundHelp("macos", true);
+  const background = computerUseBackgroundHelp("macos", false);
+  const windowsHelp = computerUseBackgroundHelp("windows", true);
+  assert.match(physical, /Physical-screen mode \(virtual_desktop: false\)/);
+  assert.match(physical, /bring the target app to the foreground/);
+  assert.doesNotMatch(physical, /NEVER bring an app to the foreground/);
+  assert.ok(physical.length <= 1650, `expected compact physical help <= 1650 chars, got ${physical.length}`);
+  assert.ok(physical.length < background.length / 2);
+  for (const required of [
+    "get_app_state",
+    'action="actions"',
+    'action="script"',
+    "element_index",
+    "stale",
+    "user_took_control",
+    "no snapshot_id, no snapshot returned",
+  ]) {
+    assert.ok(physical.includes(required), `compact physical help missing ${required}`);
+  }
+  assert.match(background, /NEVER bring an app to the foreground/);
+  assert.equal(computerUseHelp("background", true), physical);
+  assert.equal(computerUseHelp("background", false), background);
+  assert.match(windowsHelp, /Never activate or bring an already-running app to the foreground/);
+});
+
+test("TestComputerUseStartWithVirtualDesktopFalseReturnsPhysicalScreenHelp", macOnly, async () => {
+  const socketPath = testSocketPath("start-physical-help");
+  const server = createServer((conn) => {
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const nl = buffer.indexOf("\n");
+      if (nl < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, nl));
+      const response =
+        parsed.control === "hello"
+          ? { ok: true, message: COMPUTER_USE_HELLO_MESSAGE }
+          : { ok: true, message: "started" };
+      conn.end(`${JSON.stringify({ kind: "final", response })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const c = computerUseConnector(socketPath);
+  try {
+    const physicalStart = await run(c.computerUse({ action: "start", args: { apps: ["Arc"], virtual_desktop: false } }));
+    assert.equal(physicalStart.ok, true);
+    assert.match(String(physicalStart.help), /Physical-screen mode \(virtual_desktop: false\)/);
+    assert.doesNotMatch(String(physicalStart.help), /NEVER bring an app to the foreground/);
+
+    const defaultStart = await run(c.computerUse({ action: "start", args: { apps: ["Arc"] } }));
+    assert.equal(defaultStart.ok, true);
+    assert.match(String(defaultStart.help), /NEVER bring an app to the foreground/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(socketPath, { force: true });
+  }
+});
+
+test("TestComputerUseOwedHelpPreservesStartedPhysicalModeAcrossScriptRetry", macOnly, async () => {
+  const socketPath = testSocketPath("owed-help-cross-mode");
+  let active = false;
+  let stateCalls = 0;
+  const server = createServer((conn) => {
+    let buffer = "";
+    conn.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      const nl = buffer.indexOf("\n");
+      if (nl < 0) return;
+      const parsed = JSON.parse(buffer.slice(0, nl));
+      if (parsed.control === "hello") {
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: COMPUTER_USE_HELLO_MESSAGE } })}\n`);
+        return;
+      }
+      if (parsed.action?.start) {
+        active = true;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true, message: "started" } })}\n`);
+        return;
+      }
+      if (parsed.action?.end) {
+        active = false;
+        stateCalls = 0;
+        conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+        return;
+      }
+      if (parsed.action?.get_app_state) {
+        if (!active) {
+          conn.end(`${JSON.stringify({ kind: "final", response: { ok: false, error: "no active session" } })}\n`);
+          return;
+        }
+        stateCalls++;
+        const response =
+          stateCalls === 1
+            ? { ok: false, error: "windowNotFound" }
+            : { ok: true, text: "Computer Use state (ComputerUseNext Snapshot: s1)\n<app_state>\n0 window\n</app_state>" };
+        conn.end(`${JSON.stringify({ kind: "final", response })}\n`);
+        return;
+      }
+      conn.end(`${JSON.stringify({ kind: "final", response: { ok: true } })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+  const c = computerUseConnector(socketPath);
+  try {
+    // Forward: physical auto-start fails first read -> retry via script without virtual_desktop still returns physical help.
+    const failedPhysical = await run(c.computerUse({ action: "get_app_state", args: { app: "Arc", virtual_desktop: false }, session_id: "s-phys" }));
+    assert.equal(failedPhysical.ok, false);
+    assert.equal(failedPhysical.auto_started, true);
+    const scriptPhysical = await run(c.computerUse({ action: "script", args: { code: `await cua.getAppState("Arc"); return 1;` }, session_id: "s-phys" }));
+    assert.equal(scriptPhysical.ok, true);
+    assert.equal(scriptPhysical.auto_started, true);
+    assert.match(String(scriptPhysical.help), /Physical-screen mode \(virtual_desktop: false\)/);
+    assert.doesNotMatch(String(scriptPhysical.help), /NEVER bring an app to the foreground/);
+    await run(c.computerUse({ action: "end", session_id: "s-phys" }));
+
+    // Reverse: background auto-start fails first read -> retry via script with virtual_desktop: false still returns background help.
+    const failedBg = await run(c.computerUse({ action: "get_app_state", args: { app: "Arc" }, session_id: "s-bg" }));
+    assert.equal(failedBg.ok, false);
+    assert.equal(failedBg.auto_started, true);
+    const scriptBg = await run(c.computerUse({ action: "script", args: { code: `await cua.getAppState("Arc"); return 1;`, virtual_desktop: false }, session_id: "s-bg" }));
+    assert.equal(scriptBg.ok, true);
+    assert.equal(scriptBg.auto_started, true);
+    assert.match(String(scriptBg.help), /NEVER bring an app to the foreground/);
+    assert.doesNotMatch(String(scriptBg.help), /Physical-screen mode \(virtual_desktop: false\)/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(socketPath, { force: true });

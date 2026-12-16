@@ -29,6 +29,7 @@ pub let VOICE_MAX_TEXT : Int = 1000
 pub let VOICE_MAX_TOKEN : Int = 4096
 
 // A request's text (`call.command`), in UTF-8 bytes; requests held until the call is a Router call.
+pub let VOICE_MAX_COMMAND_FRAME_BYTES : Int = 16384
 pub let VOICE_MAX_COMMAND_BYTES : Int = 4096
 
 pub let VOICE_MAX_WAITING_COMMANDS : Int = 8
@@ -119,6 +120,10 @@ pub fn encode_voice_start(audio_format : String, client : String, local_device_i
   encode(jobj(pairs))
 }
 
+pub fn encode_voice_local_device(id : String) -> String {
+  encode(jobj([("type", jstr("call.local_device")), ("local_device_id", jstr(id))]))
+}
+
 pub fn encode_voice_resume(resume_token : String, audio_format : String, client : String, local_device_id~ : String = "") -> String {
   let pairs = [("type", jstr("session.resume")), ("resume_token", jstr(resume_token)), ("audio_format", jstr(audio_format)), ("client", jstr(client))]
   if voice_id_ok(local_device_id, 128) { pairs.push(("local_device_id", jstr(local_device_id))) }
@@ -156,8 +161,9 @@ pub fn encode_voice_task_cancelled(delegation_id : String, task_id : String) -> 
 
 ///|
 /// `call.command {text, device_id?, client_request_id?}`: a typed request for the Router, with no speech.
-pub fn encode_voice_command(text : String, device_id : Option[String], request_id : Option[String]) -> String {
+pub fn encode_voice_command(text : String, device_id : Option[String], request_id : Option[String], active_app~ : Option[String] = None) -> String {
   let pairs = [("type", jstr("call.command")), ("text", jstr(text))]
+  if active_app is Some(name) { pairs.push(("active_app", jstr(name))) }
   match device_id {
     Some(d) => pairs.push(("device_id", jstr(d)))
     None => ()
@@ -202,8 +208,9 @@ pub struct VoiceFile {
 
 #derive(Eq)
 pub enum VoiceServerFrame {
-  // resume_token, agent_name, router_call, resumed, call_id
-  SessionStarted(Option[String], Option[String], Option[Bool], Bool, Option[String])
+  // resume_token, agent_name, router_call, resumed, call_id, audio_format
+  SessionStarted(Option[String], Option[String], Option[Bool], Bool, Option[String], Option[String])
+  Error(String)
   // agent_name, router_call
   CallIdentity(Option[String], Option[Bool])
   CallState(String)
@@ -285,11 +292,10 @@ fn voice_path_has_ctl(s : String) -> Bool {
   false
 }
 
-fn opt_non_empty(v : json::Json, key : String, max_chars : Int) -> Option[String] {
-  match v.get_str(key) {
-    Some(s) => if s.length() > 0 { Some(voice_bound_str(s, max_chars)) } else { None }
-    None => None
-  }
+fn opt_non_empty(v : json::Json, key : String, max_chars : Int, trim~ : Bool = false) -> Option[String] {
+  let raw = v.get_str(key).unwrap_or("")
+  let s = if trim { js_trim(raw) } else { raw }
+  if s == "" { None } else { Some(voice_bound_str(s, max_chars)) }
 }
 
 ///|
@@ -313,8 +319,22 @@ pub fn decode_voice_server_frame(text : String) -> Option[VoiceServerFrame] {
       let agent_name = opt_non_empty(v, "agent_name", VOICE_MAX_STRING)
       let router_call = v.get_bool("router_call")
       let resumed = v.get_bool("resumed").unwrap_or(false)
-      let call_id = opt_non_empty(v, "call_id", VOICE_MAX_STRING)
-      Some(VoiceServerFrame::SessionStarted(token, agent_name, router_call, resumed, call_id))
+      let call_id = match v.get_str("call_id") {
+        Some(id) if id != "" && voice_bound_str(id, VOICE_MAX_STRING) == id => Some(id)
+        _ => None
+      }
+      Some(VoiceServerFrame::SessionStarted(token, agent_name, router_call, resumed, call_id, v.get_str("audio_format")))
+    }
+    "error" => {
+      let reason = match v.get("code") {
+        Some(json::Json::Int(n)) => n.to_string()
+        Some(json::Json::Float(n)) if n.is_finite() => n.to_string()
+        _ => match opt_non_empty(v, "code", VOICE_MAX_STRING, trim=true) {
+          Some(code) => code
+          None => opt_non_empty(v, "message", VOICE_MAX_STRING, trim=true).unwrap_or("error")
+        }
+      }
+      Some(VoiceServerFrame::Error(reason))
     }
     "call.identity" => {
       let agent_name = opt_non_empty(v, "agent_name", VOICE_MAX_STRING)
@@ -590,7 +610,7 @@ test "voice_call protocol codecs and caption_text" {
   )
   vc_eq(
     decode_voice_server_frame("{\"type\":\"session.started\",\"resume_token\":\"rt_1\",\"agent_name\":\"Comma\",\"router_call\":true,\"resumed\":true,\"call_id\":\"vc_1\"}"),
-    Some(VoiceServerFrame::SessionStarted(Some("rt_1"), Some("Comma"), Some(true), true, Some("vc_1"))),
+    Some(VoiceServerFrame::SessionStarted(Some("rt_1"), Some("Comma"), Some(true), true, Some("vc_1"), None)),
   )
   vc_eq(
     decode_voice_server_frame("{\"type\":\"transcript\",\"role\":\"agent\",\"text\":\"hi\"}"),
@@ -641,4 +661,22 @@ test "voice_call protocol codecs and caption_text" {
   vc_eq(caption_text("稍等... 好的!"), "稍等……好的！")
   vc_eq(caption_text("金额 1,000 和 20.5 元, 10:30 见."), "金额 1,000 和 20.5 元，10:30 见。")
   vc_eq(caption_text("访问 comma.surf 吧."), "访问 comma.surf 吧。")
+}
+
+test "B9 voice errors prefer code over message" {
+  for pair in [
+    ("{\"type\":\"error\"}", "error"),
+    ("{\"type\":\"error\",\"code\":\"bad\",\"message\":\"other\"}", "bad"),
+    ("{\"type\":\"error\",\"code\":1.5}", "1.5"),
+    ("{\"type\":\"error\",\"code\":false,\"message\":\"fallback\"}", "fallback"),
+  ] {
+    vc_eq(decode_voice_server_frame(pair.0), Some(VoiceServerFrame::Error(pair.1)))
+  }
+}
+
+test "B9 R2 voice error code and fallback message are trimmed and bounded" {
+  let mut code = ""
+  for _ in 0..<VOICE_MAX_STRING { code = code + "错" }
+  vc_eq(decode_voice_server_frame("{\"type\":\"error\",\"code\":\"  " + code + "x \"}"), Some(VoiceServerFrame::Error(code)))
+  vc_eq(decode_voice_server_frame("{\"type\":\"error\",\"code\":\"   \",\"message\":\"  retry  \"}"), Some(VoiceServerFrame::Error("retry")))
 }

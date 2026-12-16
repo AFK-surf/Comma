@@ -1,6 +1,7 @@
-// Add device's Comma device (add_device.pion), as AddDevice.test.tsx holds it: offered only where Bluetooth setup is
-// supported; the wizard starts as it opens and cancels as it closes; pairing's copy; a failure said with Try again;
-// pairing help and Connect; Join enabled only for a chosen network with its password, the typed name sent first.
+// Add device's More options (add_device.pion), as AddDevice.test.tsx and LinuxComputeCommand hold it: the Linux
+// server's Get command wherever a workspace shows, the Comma device only where Bluetooth setup is supported; the wizard
+// starts as it opens and cancels as it closes; pairing's copy; a failure said with Try again; pairing help and Connect;
+// Join enabled only for a chosen network with its password, the typed name sent first.
 
 import "comma_app_state"
 import "comma_i18n"
@@ -28,24 +29,74 @@ let setup_wifi : comma_app_state::DeviceSetupFeed = comma_app_state::DeviceSetup
   networks: Some([comma_app_state::SetupNetworkRow::{ ssid: "Home", secure: true }, comma_app_state::SetupNetworkRow::{ ssid: "Guest Wi-Fi", secure: false }]),
 }
 
-test "Add device: offers the Comma device only where Bluetooth setup is supported; Set up opens the wizard" {
+// (Add device open over a workspace's Devices, Bluetooth setup supported or not, its More options unfolded)
+fn add_device_opened(supported : Bool, ws~ : String = "ws_1") -> (comma_app_state::AppModel, ui::Tester, Array[comma_app_state::Effect]) {
+  set_locale(comma_i18n::Locale::En)
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: ws })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, supported })))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
+  t.run_for(600.0)
+  if shows(t, msg("settings_devices_more_options")) {
+    t.tap_text(msg("settings_devices_more_options"))
+    t.run_for(300.0)
+  }
+  (m, t, fx)
+}
+
+fn linux_feed(m : comma_app_state::AppModel, f : comma_app_state::SettingsFeed, t : ui::Tester) -> Unit {
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f)))
+  t.run_for(300.0)
+}
+
+test "Add device: More options wherever a workspace shows: the Linux server always, the Comma device only with Bluetooth setup" {
   for supported in [false, true] {
-    set_locale(comma_i18n::Locale::En)
-    let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
-    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DeviceSetupLoaded(comma_app_state::DeviceSetupFeed::{ ..comma_app_state::device_setup_empty, supported })))
-    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddDevice)))
-    t.run_for(600.0)
-    debug_assert(shows(t, msg("settings_devices_more_options")) == supported, "More options only where supported")
+    let (m, t, fx) = add_device_opened(supported)
+    debug_assert(shows(t, msg("settings_devices_option_linux_title")) && shows(t, msg("settings_devices_option_linux_hint")), "the Linux server's row")
+    debug_assert(t.query(view::Role::Button, label=msg("settings_devices_option_get_command")) is Some(_), "its Get command")
+    debug_assert(shows(t, msg("settings_devices_option_comma_title")) == supported, "the Comma device's row only where supported")
     if supported {
-      t.tap_text(msg("settings_devices_more_options"))
-      t.run_for(300.0)
-      debug_assert(shows(t, msg("settings_devices_option_comma_title")), "the Comma device's row")
       t.click(view::Role::Button, label=msg("devices_add_comma"))
       t.run_for(600.0)
       debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::SetUpCommaDevice && setup_sent(fx, "start"), "the wizard opens and starts")
     }
     t.dispose()
   }
+  let (_, t, _) = add_device_opened(true, ws="")
+  debug_assert(!shows(t, msg("settings_devices_more_options")), "no workspace shown: no More options")
+  t.dispose()
+}
+
+test "Add device: the Linux server's Get command: held while asked, a failure said and asked again, then its command" {
+  let (m, t, fx) = add_device_opened(false)
+  let get = comma_app_state::SettingsCmd::GetLinuxCommand
+  t.click(view::Role::Button, label=msg("settings_devices_option_get_command"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, get), "asked")
+  fx.clear()
+  linux_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, busy: ["devices:linux"] }, t)
+  debug_assert(shows(t, msg("common_loading")) && t.query(view::Role::Button, label=msg("settings_devices_option_get_command")) is None, "Loading in its place")
+  t.click(view::Role::Button, label=msg("common_loading"))
+  t.run_for(200.0)
+  debug_assert(!sent(fx, get), "held while asked")
+  linux_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, linux_command_failed: true }, t)
+  debug_assert(t.query(view::Role::Alert, label=msg("settings_devices_install_failed")) is Some(_), "the failure said as an alert")
+  t.click(view::Role::Button, label=msg("settings_devices_option_get_command"))
+  t.run_for(200.0)
+  debug_assert(sent(fx, get), "asked again")
+  let cmd = "curl -fsSL https://comma.surf/l | sh -s -- tok"
+  linux_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, linux_command: Some(comma_app_state::DeviceEnrollmentView::{ command: cmd, expires_at: 1797438600L }) }, t)
+  debug_assert(shows(t, cmd) && shows(t, msg("settings_devices_linux_description")), "its command and what to do with it")
+  debug_assert(shows_part(t, msg("settings_devices_install_expires", args=[("time", time_hm_of(1797438600000L))])), "when it ends")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_devices_option_get_command")) is None, "no Get command")
+  debug_assert(t.query(view::Role::Alert, label=msg("settings_devices_install_failed")) is None, "no failure")
+  t.click(view::Role::Button, label=msg("common_copy"))
+  t.run_for(200.0)
+  debug_assert(shows(t, msg("common_copied")), "copied")
+  t.click(view::Role::Button, label=msg("common_close"))
+  t.run_for(600.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::ClearEnrollment), "closing lets it go")
+  t.dispose()
 }
 
 test "Add device: pairing copy; Cancel cancels through the core and closes" {
@@ -214,5 +265,37 @@ test "Add device: a long list scrolls in a short window, its footer on screen; t
   t.click(view::Role::Button, label=msg("devices_add_wifi_join"))
   t.run_for(100.0)
   debug_assert(setup_sent(fx, "join", a="Net 20"), "the last one joined")
+  t.dispose()
+}
+
+test "Add device: More options says whether it is unfolded; of its two commands only the last copied says Copied" {
+  let (m, t, _) = add_device_opened(false)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_devices_more_options"), expanded=true) is Some(_), "unfolded, said")
+  let cmd = "curl -fsSL https://comma.surf/l | sh -s -- tok"
+  let enrolled = "curl -fsSL https://comma.surf/install.sh | sh -s -- st_1"
+  ui::clipboard_set("")
+  linux_feed(m, comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, enrollment: Some(comma_app_state::DeviceEnrollmentView::{ command: enrolled, expires_at: 1797438600L }), linux_command: Some(comma_app_state::DeviceEnrollmentView::{ command: cmd, expires_at: 1797438600L }) }, t)
+  let copies = fn() {
+    let mut n = 0
+    for w in drawn_words(t) {
+      if w == msg("common_copied") { n += 1 }
+    }
+    n
+  }
+  // (the n-th Copy, top down: the computer's, then the Linux server's)
+  let copy = fn(n : Int) {
+    let (x, y, w, h) = t.all(view::Role::Button, label=msg("common_copy"))[n].rect
+    t.tap(x + w / 2.0, y + h / 2.0)
+  }
+  debug_assert(copies() == 0 && t.all(view::Role::Button, label=msg("common_copy")).length() == 2, "two commands, neither copied")
+  copy(0)
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == enrolled && copies() == 1, "the computer's copied: " + t.clipboard())
+  copy(0)
+  t.run_for(200.0)
+  debug_assert(t.clipboard() == cmd && copies() == 1, "then the Linux server's: it alone says Copied")
+  t.click(view::Role::Button, label=msg("settings_devices_more_options"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Button, label=msg("settings_devices_more_options"), expanded=false) is Some(_), "folded, said")
   t.dispose()
 }

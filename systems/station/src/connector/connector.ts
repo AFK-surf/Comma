@@ -11,6 +11,7 @@ import { Cause, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Queue, S
 import { type ConnectorClock, liveClock, testClock } from "./clock.ts";
 import { type ArchiveState, archiveStateDir, makeDurableArchive, signedStorageUrl } from "./durable-archive.ts";
 import { type ComputerUseDaemons, type DaemonResponse, makeComputerUse } from "./computer-use.ts";
+import { makeLiveControl } from "./live-control.ts";
 import type { DesktopScreenControl, ScreenHelpers } from "../screens/helper.ts";
 import { screenLinksOf } from "../screens/links.ts";
 import { windowsScreenBinary } from "../screens/win-desktop.ts";
@@ -112,6 +113,7 @@ export function requestTimeoutMs(msg: Message, generalMs = Duration.toMillis(REQ
   const method = msg.method ?? "";
   if (method === "runtime_probe" || method.startsWith("runtime_auth_")) return 30_000;
   if (method === "meeting_artifact_read") return meetingArtifactRequestTimeoutMs(msg.params, generalMs);
+  if (method === "live_control" && msg.params?.op === "act") return Math.max(generalMs, 8000 + REQUEST_EXECUTION_SLOP_MS);
   if (method === "read_ref") return 60_000;
   let seconds = 0;
   if (method === "exec") seconds = intParam(msg.params, "timeout", 0);
@@ -441,6 +443,13 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
         }
       : undefined;
   const computerUse = makeComputerUse(cfg, (effect) => void fork(effect), station.computerUseDaemons, desktopControl);
+  const liveControl = makeLiveControl({
+    socketPath: cfg.computerUseSocketPath,
+    macOS: platform.hasComputerUse,
+    ensureDaemon: computerUse.ensureDaemon,
+    authToken: computerUse.authToken,
+    desktopControl,
+  });
   // The mesh's views of the screen, on the helper; a device's only.
   const detachScreens = cfg.deviceMode && platform.hasComputerUse ? station.screens?.attach({ ensure: () => Effect.runPromise(provide(computerUse.ensureDaemon)), authToken: computerUse.authToken, socketPath: cfg.computerUseSocketPath }) : undefined;
   const meeting = makeMeeting({ meetUrl: cfg.meetUrl, callbackHost: cfg.meetCallbackHost, callbackPort: cfg.meetCallbackPort, transport, nowMs: clock.nowMs, run: (effect) => Effect.runPromiseExit(provide(effect)) });
@@ -565,6 +574,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     lan_script: (_s, _id, p) => lanScript(p),
     lan_tcp_dial: (s, id, p) => lanTcpDial(s, id, p),
     computer_use: (_s, _id, p) => computerUse.call(p),
+    live_control: (session, _id, p) => session.closed ? Effect.fail(new Error("connection closed")) : liveControl.call(p),
     // A device's own Android devices, for its agents (a device connection only).
     android: (_s, _id, p) => {
       const android = cfg.deviceMode ? station.android : undefined;
@@ -749,7 +759,8 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     provide,
     requestTimeout: (msg) => Duration.millis(requestTimeoutMs(msg, Duration.toMillis(cfg.requestExecutionTimeout))),
     requestReply,
-    recoverable: recoverableRequest,
+    // Deduplicate action RPCs by request ID. Frames and leases belong only to this connection.
+    recoverable: (msg) => (msg.method !== "live_control" || msg.params?.op === "act") && recoverableRequest(msg),
     deadlineApplies: requestDeadlineApplies,
     bindRequestOperation: (session, msg) => bindRequestOperationFor(session, msg, requestFingerprint(msg)),
     completeRequestOperation: (id, method, reply, beforeWrite) => completeRequestOperation(id, method, reply, beforeWrite),
@@ -771,7 +782,13 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
 
   const claimConnection = (send: (frame: Message, session: Session) => Effect.Effect<void, unknown>, options: SessionOptions = {}): Session => {
     let session!: Session;
-    session = new Session(host, (frame) => send(frame, session), options);
+    session = new Session(host, (frame) => send(frame, session), {
+      ...options,
+      onClose(reason) {
+        if (activeConnection === session) liveControl.closeAll();
+        options.onClose?.(reason);
+      },
+    });
     const previous = activeConnection;
     if (previous) previous.close(new Error("connection replaced"));
     activeConnection = session;
@@ -783,7 +800,9 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
   };
 
   const releaseConnection = (session: Session) => {
-    if (activeConnection === session) activeConnection = null;
+    if (activeConnection !== session) return;
+    liveControl.closeAll();
+    activeConnection = null;
   };
 
   function setIdentity(session: Session | null, next: Partial<ConnectionIdentity> | string, deviceId?: string, connectorId?: string, ownerUserId?: string, generation?: number): boolean {
@@ -891,6 +910,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
         scope: SCOPE_LOCAL_FILE_READ,
         persistent_processes: false,
         computer_use_tool: false,
+        live_control_tool: false,
         host_access_required: false,
         execution_boundary: "local-file-read-only",
         runtime_probe: false,
@@ -908,10 +928,12 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       }
       return { type: "metadata", capabilities, skills: [], system_info: deviceSystemInfo(), connector_health: connectorHealth() };
     }
+    const computerUseAvailable = extensions.computerUseAvailable();
     const capabilities: Record<string, unknown> = {
       scope,
       persistent_processes: true,
-      computer_use_tool: extensions.computerUseAvailable(),
+      computer_use_tool: computerUseAvailable,
+      live_control_tool: platform.hasComputerUse && computerUseAvailable,
       // A desktop's own emulators and the phones its owner chose (`device` mode: Salix names the device, no profile).
       android_device_tool: cfg.deviceMode && station.android !== undefined,
       ...(cfg.deviceMode && station.android !== undefined ? { android: { protocol_version: 3, mode: "device" } } : {}),
@@ -1027,6 +1049,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
       if (scope === wanted) return;
       if (wanted === SCOPE_LOCAL_FILE_READ) {
         scope = SCOPE_LOCAL_FILE_READ;
+        liveControl.closeAll();
         activeConnection?.abortPendingWritesForScope("write_stream cancelled: station scope restricted");
         activeConnection?.finishTunnels("station scope restricted", true);
         // Wait for an admitted process start to finish (it then sees the scope and refuses), then stop what runs.
@@ -1616,7 +1639,10 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
     deviceAccess: (params: Record<string, unknown>) => provide(deviceAccess(params)),
     clientMcp: (params: Record<string, unknown>) => provide(clientMcp(params)),
     computerUse: (params: Record<string, unknown>) => provide(computerUse.call(params)),
-    shutdownComputerUseDaemon: provide(Effect.sync(() => detachScreens?.()).pipe(Effect.andThen(computerUse.shutdown))),
+    shutdownComputerUseDaemon: provide(Effect.sync(() => {
+      liveControl.closeAll();
+      detachScreens?.();
+    }).pipe(Effect.andThen(computerUse.shutdown))),
     computerUseHelperCommand: (token: string) => provide(computerUse.helperCommand(token)),
     storeComputerUseImage: (response: DaemonResponse) => provide(computerUse.storeImage(response)),
     readComputerUseImage: (name: string) => provide(computerUse.readImage(name)),
@@ -1643,6 +1669,7 @@ export function makeConnector(input: Partial<ConnectorConfig> = {}, services?: L
         Effect.gen(function* () {
           // Ended on purpose (signed out, the setting turned off): nothing outlives it, as it does a blip to Salix.
           meshStep(meshEnded(meshTurn));
+          liveControl.closeAll();
           stopTaskModels();
           stopAccess();
           yield* processes.killAll();

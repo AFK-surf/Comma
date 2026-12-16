@@ -25,6 +25,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
     paused
     cmft_router
     operator_wake
+    operator_fork_reply
     operator
     source_disabled
     target_changed
@@ -37,6 +38,7 @@ defmodule SalixIM.GroupTriage.Telemetry do
     cmft_voice_unavailable
     router_handoff_unavailable
     evaluation_failed
+    billing_unavailable
     group_unavailable
     connect_unavailable
     none

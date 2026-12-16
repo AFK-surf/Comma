@@ -1,0 +1,144 @@
+import "comma_app_state"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// Read the rendered turn, including a cycle_spin composed after layout. Only the
+// loading glyph moves in each of these isolated surfaces.
+fn loading_turn(t : ui::Tester) -> Double {
+  let mut angle = 0.0
+  for row in t.drawn_instances() {
+    if row[11] > 0.0 && row[32].abs() > angle { angle = row[32].abs() }
+  }
+  angle
+}
+
+fn check_loading_motion(build : (view::View) -> Unit) -> Unit {
+  for reduced in [false, true] {
+    ui::set_reduced_motion(Some(reduced))
+    let t = ui::Tester::tree(build, w=720.0, h=480.0, scale=2.0, time=0.0, theme=comma_ui::ui_theme, platform=0)
+    t.frame_at(0.0)
+    let start = loading_turn(t)
+    t.frame_at(250.0)
+    let turn = loading_turn(t)
+    t.dispose()
+    ui::set_reduced_motion(None)
+    debug_assert(start < 0.01 && (turn - (if reduced { 0.0 } else { 1.570796327 })).abs() < 0.01, "quarter turn unless motion reduced: \{start} -> \{turn}, reduced=\{reduced}")
+  }
+}
+
+test "Loading motion: task history" {
+  check_loading_motion(fn(root : view::View) { let _ = thread_loading(root) })
+}
+
+test "Loading motion: Chat Sidebar reads an attachment" {
+  check_loading_motion(fn(root : view::View) {
+    let m = comma_app_state::AppModel::new()
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
+      comma_app_state::ChatFile::{ message: "a1", index: -1, name: "plan.pdf", mime: "application/pdf", kind: "file", path: "/uploads/plan.pdf", size: 4096L, local: false, hosted: false },
+    ]))))
+    preview_tab_panel(root, m, "file:/uploads/plan.pdf", layer)
+  })
+}
+
+test "Loading motion: People starts a task together" {
+  check_loading_motion(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    together_pane(root, Frame::{ layer, model: pp_model() }, comma_app_state::TogetherDraft::{
+      with: [], emails: ["lin@example.com"], key: "draft", stage: comma_app_state::TogetherStage::TogetherStarting, inviting: false,
+    })
+  })
+}
+
+fn check_zoom(fab : Bool) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None))
+  cas_live(m, [comma_app_state::ChatLive::{ thread: "home", status: Some(cas_status("home", "active")), activity: None, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::NotAwaited }])
+  let t = ui::Tester::tree(fn(root : view::View) {
+    if fab {
+      let layer = comma_ui::Layer::new()
+      comma_ui::layer_node(root, layer)
+      floating_router(Frame::{ layer, model: m })
+    } else {
+      let _ = comma_logo_animation_node(root, 20.0, fn() { 0xFF0000FFL })
+    }
+  }, w=180.0, h=160.0, scale=2.0, time=0.0, theme=comma_ui::ui_theme, platform=0)
+  for ms in [0.0, 500.0, 1000.0, 1500.0, 1700.0, 2000.0] {
+    t.frame_at(ms)
+    let (x, y, w, h) = t.get(view::Role::Image, label="Animated Comma logo").rect
+    debug_assert(w == 20.0 && h == 20.0, "20 by 20 mark")
+    let mut ink = 0
+    for j in 0..<40 {
+      for i in 0..<40 {
+        if t.shape_cover(x + 0.25 + i.to_double() / 2.0, y + 0.25 + j.to_double() / 2.0) > 0.5 { ink += 1 }
+      }
+    }
+    debug_assert(ink > 300, "ink inside the mark at \{ms} ms: \{ink} pixels")
+  }
+  t.dispose()
+}
+
+test "Logo zoom: busy floating Router" {
+  check_zoom(true)
+}
+
+test "Logo zoom: standalone mark" {
+  check_zoom(false)
+}
+
+test "Logo zoom: pause holds the displayed frame and stops the clock" {
+  let paused = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_logo_animation_node(root, 20.0, fn() { 0xFF0000FFL }, paused=fn() { paused.get() })
+  }, w=64.0, h=64.0, scale=2.0, time=0.0, theme=comma_ui::ui_theme, platform=0)
+  t.frame_at(0.0)
+  let rest = t.frame_hash()
+  debug_assert(!t.wanted_after().is_finite(), "no frames at rest")
+  t.frame_at(500.0)
+  paused.set(false)
+  t.frame_at(500.0)
+  debug_assert(t.frame_hash() == rest, "resume at the displayed phase")
+  t.frame_at(1300.0)
+  paused.set(true)
+  t.frame_at(1300.0)
+  let held = t.frame_hash()
+  t.frame_at(2300.0)
+  debug_assert(held != rest && held == t.frame_hash() && !t.wanted_after().is_finite(), "hold mid-zoom without waking")
+  ui::set_reduced_motion(Some(true))
+  t.frame_at(2400.0)
+  let quiet = t.frame_hash()
+  t.dispose()
+  ui::set_reduced_motion(None)
+  debug_assert(quiet == rest, "motion reduced returns to the initial mark")
+}
+
+// ⌘N's dialog over six running tasks: its scrim takes the spinners back from the compositor, and the app draws them
+// at 60 Hz (not 15 Hz, their 2400 ms turn's own step) until the scrim goes and hands them back.
+test "Loading motion: spinners under a dialog's scrim keep 60 Hz" {
+  let over = signals::signal(false)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    for i in 0..<6 {
+      root.box(fn(cell) {
+        cell.over(true, edges=(Some(12.0 + i.to_double() * 28.0), Some(20.0), None, None))
+        let _ = status_glyph_node(cell, comma_app_state::TaskState::InProgress, 14.0, spins=true)
+      })
+    }
+    root.show(fn() { over.get() }, fn(sheet) { sheet.box(fn(s) { s.over(true).ground(0x0000001AL) }) })
+  }, w=180.0, h=60.0, time=0.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_spin_layers_able(true)
+  t.frame_at(16.0)
+  debug_assert(t.spin_layers().length() == 6 && t.frames_paced() == 0.0, "handed: layers=\{t.spin_layers().length()} Hz=\{t.frames_paced()}")
+  over.set(true)
+  t.frame_at(32.0)
+  for i in 1..<21 {
+    t.frame_at(32.0 + i.to_double() * 1000.0 / 60.0)
+    debug_assert(t.spin_layers().is_empty() && t.frames_paced() == 60.0, "F\{i}: layers=\{t.spin_layers().length()} Hz=\{t.frames_paced()}")
+  }
+  over.set(false)
+  t.frame_at(384.0)
+  debug_assert(t.spin_layers().length() == 6 && t.frames_paced() == 0.0, "handed back: layers=\{t.spin_layers().length()} Hz=\{t.frames_paced()}")
+  t.dispose()
+}

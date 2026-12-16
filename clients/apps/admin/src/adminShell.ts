@@ -31,6 +31,7 @@ import {
   type FreeRouterModelsModel,
 } from "./FreeRouterModelsModel";
 import { makeGuestModeModel, type GuestModeModel } from "./GuestModeModel";
+import { makeHostedModelsModel, type HostedModelsModel } from "./HostedModelsModel";
 import { makeOverviewModel, type OverviewModel } from "./OverviewModel";
 import { makeSearchModel, type SearchModel } from "./adminSearch";
 import { makeOAuthClientsModel, type OAuthClientsModel } from "./OAuthClientsModel";
@@ -44,6 +45,7 @@ export type SectionView =
   | { readonly model: ComputeNodesModel; readonly section: "compute" }
   | { readonly model: FreeRouterModelsModel; readonly section: "free-models" }
   | { readonly model: GuestModeModel; readonly section: "guest" }
+  | { readonly model: HostedModelsModel; readonly section: "hosted-models" }
   | { readonly model: OAuthClientsModel; readonly section: "oauth" }
   | { readonly model: OrganizationsModel; readonly section: "organizations" }
   | { readonly model: OverviewModel; readonly section: "overview" }
@@ -98,6 +100,8 @@ const makeView = (
       return Effect.map(makeFreeRouterModelsModel, (model) => ({ model, section }));
     case "guest":
       return Effect.map(makeGuestModeModel, (model) => ({ model, section }));
+    case "hosted-models":
+      return Effect.map(makeHostedModelsModel, (model) => ({ model, section }));
     case "oauth":
       return Effect.map(makeOAuthClientsModel, (model) => ({ model, section }));
     case "organizations":

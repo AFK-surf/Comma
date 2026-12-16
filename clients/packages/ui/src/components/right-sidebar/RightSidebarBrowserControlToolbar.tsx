@@ -13,16 +13,17 @@ export type RightSidebarAgentControlToolbarProps = Omit<
   disabled?: boolean | undefined;
   onReturnControl?: (() => void) | undefined;
   onTakeControl?: (() => void) | undefined;
+  variant?: "inline" | "floating" | undefined;
 };
 
 export type RightSidebarBrowserControlToolbarProps =
   RightSidebarAgentControlToolbarProps;
 
 /**
- * Slim control strip below the browser address bar or remote-screen toolbar
- * while an agent is operating on the active surface or the user has explicitly
- * taken control. Keeps the primary toolbar uncluttered at every sidebar width
- * and disappears completely when idle.
+ * Control strip for browser or remote-screen surfaces while an agent is
+ * operating or the user has explicitly taken control. Supports a full-width
+ * inline strip (`"inline"`, default) and a compact bottom-floating pill
+ * (`"floating"`). Disappears completely when idle.
  */
 export const RightSidebarAgentControlToolbar = ({
   agentControl,
@@ -30,10 +31,12 @@ export const RightSidebarAgentControlToolbar = ({
   disabled = false,
   onReturnControl,
   onTakeControl,
+  variant = "inline",
   ...divProps
 }: RightSidebarAgentControlToolbarProps) => {
   const messages = useCommaMessages();
   const isAgent = agentControl === "agent";
+  const isFloating = variant === "floating";
   const statusLabel = isAgent
     ? messages.chat_browser_status_agent()
     : messages.chat_browser_status_human();
@@ -57,11 +60,15 @@ export const RightSidebarAgentControlToolbar = ({
       {...divProps}
       aria-label={divProps["aria-label"] ?? statusLabel}
       className={cx(
-        "comma-right-sidebar-browser-control-toolbar flex h-10 shrink-0 items-center justify-between gap-md bg-secondary px-lg shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)]",
+        "comma-right-sidebar-browser-control-toolbar",
+        isFloating
+          ? "inline-flex h-10 w-fit max-w-full shrink-0 items-center gap-lg rounded-full bg-popup-primary pl-xl pr-sm shadow-[0_0_0_var(--border-width-0-5)_var(--color-border-primary),var(--shadow-lg)]"
+          : "flex h-10 shrink-0 items-center justify-between gap-md bg-secondary px-lg shadow-[inset_0_-0.5px_0_0_var(--color-border-primary)]",
         className
       )}
       data-agent-control={agentControl}
       data-slot="right-sidebar-browser-control-toolbar"
+      data-variant={variant}
       role="toolbar"
     >
       <div className="flex min-w-0 items-center gap-sm text-xs font-medium text-secondary">
@@ -80,7 +87,11 @@ export const RightSidebarAgentControlToolbar = ({
 
       {action ? (
         <Button
-          className="h-7 shrink-0 rounded-sm px-md text-xs"
+          className={
+            isFloating
+              ? "h-7 shrink-0 rounded-full px-lg text-xs"
+              : "h-7 shrink-0 rounded-sm px-md text-xs"
+          }
           hierarchy={action.hierarchy}
           isDisabled={disabled}
           onPress={action.onPress}

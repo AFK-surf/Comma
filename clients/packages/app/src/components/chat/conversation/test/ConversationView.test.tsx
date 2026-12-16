@@ -1118,6 +1118,34 @@ describe("ConversationView", () => {
     }
   });
 
+  it("offers Model & API instead of Retry when the plan does not include the hosted model", async () => {
+    const previousHash = window.location.hash;
+    const actions = createActions();
+    const pending = {
+      ...pendingSend("req_model", "hello", "failed"),
+      failureAction: "model" as const,
+      error:
+        "Your plan doesn't include this hosted model. Choose a model your plan includes, or use your own API key, subscription or station.",
+    };
+    try {
+      renderConversation(
+        <ConversationViewWithDraft
+          actions={actions}
+          state={state({ messages: [pendingMessage(pending)], pending: [pending] })}
+        />
+      );
+      const failed = await screen.findByTestId("chat-failed-row");
+      expect(within(failed).queryByRole("button", { name: "Retry" })).toBeNull();
+      fireEvent.click(within(failed).getByRole("button", { name: "Model & API" }));
+      expect(window.location.hash).toBe("#/settings?category=models");
+      fireEvent.click(within(failed).getByRole("button", { name: "Discard" }));
+      expect(actions.discard).toHaveBeenCalledWith("req_model");
+      expect(actions.retry).not.toHaveBeenCalled();
+    } finally {
+      window.location.hash = previousHash;
+    }
+  });
+
   it("withdraws a funding stop's toast once the participant runs again", async () => {
     const actions = createActions();
     const control: {

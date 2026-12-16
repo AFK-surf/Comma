@@ -1884,12 +1884,17 @@ defmodule SalixIM.ProviderHTTP do
   defp deliver_telegram_message(connect, update, message, metadata, event_id) do
     case enqueue_telegram_message(
            connect,
+           update,
+           message,
            telegram_message_content(connect, update, message),
            metadata,
            "im_provider:telegram:#{connect["connect_id"]}:#{event_id}",
            trusted_source_text: telegram_message_text(message),
            attachments: SalixIM.TelegramFiles.attachments(connect, message)
          ) do
+      {:ok, :triaged} ->
+        {:ok, :queued}
+
       {:ok, :queued} ->
         maybe_triage_telegram(connect, update, message)
         {:ok, :queued}
@@ -1922,10 +1927,11 @@ defmodule SalixIM.ProviderHTTP do
   defp telegram_service_message?(message),
     do: Enum.any?(@telegram_service_message_keys, &Map.has_key?(message, &1))
 
-  # A group message that did not address the bot reached the Router as
-  # context only; a watched chat also gives it to group triage
-  # (`SalixIM.GroupTriage`), which may answer it.
-  # Only a new message: an edit is not a new question.
+  # Watched groups route unmentioned group messages straight to group triage
+  # (`SalixIM.GroupTriage`) inside `enqueue_telegram_message/7` instead of
+  # enqueueing them as `context_only` to the Router; unwatched groups still
+  # reach the Router as `context_only`, and this fallback remains a no-op for
+  # them. Only a new message: an edit is not a new question.
   defp maybe_triage_telegram(connect, update, message) do
     if is_map(update["message"]) and not telegram_addressed_to_bot?(connect, message),
       do: SalixIM.GroupTriage.Telegram.observe_telegram(connect, message)
@@ -1933,17 +1939,25 @@ defmodule SalixIM.ProviderHTTP do
     :ok
   end
 
-  defp enqueue_telegram_message(connect, content, metadata, source_id, opts) do
+  defp enqueue_telegram_message(connect, update, message, content, metadata, source_id, opts) do
     with :ok <- SalixIM.OperatorAudience.admit_connect_inbound(connect, metadata, source_id) do
       case SalixIM.TelegramTaskTopics.append(connect, content, metadata, source_id, opts) do
         :unbound ->
-          ProviderConnects.enqueue_group_router_im_provider_message(
-            connect["group_id"],
-            content,
-            metadata,
-            source_id,
-            opts
-          )
+          if metadata["router_activation_mode"] == "context_only" and
+               SalixIM.GroupTriage.Telegram.watched_chat?(connect, message) do
+            if is_map(update["message"]),
+              do: SalixIM.GroupTriage.Telegram.observe_telegram(connect, message)
+
+            {:ok, :triaged}
+          else
+            ProviderConnects.enqueue_group_router_im_provider_message(
+              connect["group_id"],
+              content,
+              metadata,
+              source_id,
+              opts
+            )
+          end
 
         result ->
           result
@@ -4438,6 +4452,9 @@ defmodule SalixIM.ProviderHTTP do
 
   defp deliver_slack_provider_message_to_router(connect, router_agent, message) do
     with :ok <- restore_slack_human_mention(connect, message) do
+      {message, handback_claim} =
+        maybe_claim_slack_triage_fork_handback(connect, router_agent, message)
+
       ProviderConnects.enqueue_group_router_im_provider_message(
         connect["group_id"],
         message.router_content,
@@ -4462,15 +4479,223 @@ defmodule SalixIM.ProviderHTTP do
         # the caller emit `slack.message.delivered` for a message that was never
         # staged for the Router session.
         {:ok, :command} ->
+          release_slack_triage_fork_handback(handback_claim)
           :command
 
         {:ok, :queued} ->
+          consume_slack_triage_fork_handback(handback_claim)
           record_slack_router_status_window(connect, router_agent, message)
           :ok
+
+        {:error, {:ignored, _reason}} = refused ->
+          release_slack_triage_fork_handback(handback_claim)
+          refused
+
+        {:error, reason} = refused
+        when reason in [:not_found, :router_not_configured, :invalid, :bad_request] ->
+          release_slack_triage_fork_handback(handback_claim)
+          refused
 
         other ->
           other
       end
+    end
+  end
+
+  defp maybe_claim_slack_triage_fork_handback(
+         connect,
+         %{"role" => "router"},
+         %{thread_reply: true} = message
+       ) do
+    group_id = trim(connect["group_id"])
+    connect_id = trim(connect["connect_id"])
+    channel_id = trim(message.channel_id)
+    thread_ts = trim(message.thread_ts)
+
+    eligible? =
+      group_id != "" and connect_id != "" and channel_id != "" and thread_ts != "" and
+        message.metadata["app_authored"] != true and
+        SalixIM.ControlCommand.parse(message.command_text) == :none and
+        not slack_operator_group_paused_or_unreadable?(group_id) and
+        slack_router_thread_participating?(connect, message)
+
+    if eligible? do
+      key =
+        SalixStore.Keys.ctl_im_slack_triage_fork_handback(
+          group_id,
+          connect_id,
+          channel_id,
+          thread_ts
+        )
+
+      now_ms = SystemsClock.system_time(:millisecond)
+      source_id = trim(message.source_message_id)
+      workspace_id = trim(connect["workspace_id"])
+      bot_user_id = trim(connect["bot_user_id"])
+      message_ts = trim(message.message_ts)
+
+      case SalixStore.CasRecord.update(
+             key,
+             fn
+               nil ->
+                 {:error, :not_found}
+
+               %{} = current ->
+                 reply_text = trim(current["reply_text"])
+                 batch_id = trim(current["batch_id"])
+                 expires_at_ms = current["expires_at_ms"]
+                 consumed_at_ms = current["consumed_at_ms"]
+                 claimed_by = current["claimed_by_source_id"]
+                 rec_ws = trim(current["workspace_id"])
+                 rec_bot = trim(current["bot_user_id"])
+                 sent_ts = trim(current["sent_ts"])
+
+                 valid? =
+                   reply_text != "" and batch_id != "" and
+                     is_nil(consumed_at_ms) and
+                     claimed_by in [nil, source_id] and
+                     is_integer(expires_at_ms) and expires_at_ms > now_ms and
+                     rec_ws != "" and rec_ws == workspace_id and
+                     rec_bot != "" and rec_bot == bot_user_id and
+                     sent_ts != "" and slack_ts_after?(message_ts, sent_ts)
+
+                 cond do
+                   not valid? ->
+                     {:error, :not_claimable}
+
+                   claimed_by == source_id ->
+                     {:unchanged, current}
+
+                   true ->
+                     Map.put(current, "claimed_by_source_id", source_id)
+                 end
+             end,
+             create: false
+           ) do
+        {:ok, %{"reply_text" => reply_text, "batch_id" => batch_id}} ->
+          pre_delivery = %{
+            source_message_id: "im_provider:slack:#{connect_id}:triage_fork_handback:#{batch_id}",
+            role: "user",
+            content: "你此前通过只读旁听分身在本线程已发出的回复：\n" <> String.trim(reply_text)
+          }
+
+          updated = %{message | pre_deliveries: message.pre_deliveries ++ [pre_delivery]}
+          {updated, %{key: key, batch_id: batch_id, source_message_id: source_id}}
+
+        _not_claimed ->
+          {message, nil}
+      end
+    else
+      {message, nil}
+    end
+  rescue
+    _exception -> {message, nil}
+  catch
+    _kind, _reason -> {message, nil}
+  end
+
+  defp maybe_claim_slack_triage_fork_handback(_connect, _agent, message), do: {message, nil}
+
+  defp consume_slack_triage_fork_handback(%{
+         key: key,
+         batch_id: batch_id,
+         source_message_id: source_id
+       }) do
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    _ =
+      SalixStore.CasRecord.update(
+        key,
+        fn
+          %{"batch_id" => ^batch_id, "claimed_by_source_id" => ^source_id} = current ->
+            Map.put(current, "consumed_at_ms", now_ms)
+
+          %{} = current ->
+            {:unchanged, current}
+
+          nil ->
+            {:error, :not_found}
+        end,
+        create: false
+      )
+
+    :ok
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
+  end
+
+  defp consume_slack_triage_fork_handback(_none), do: :ok
+
+  defp release_slack_triage_fork_handback(%{
+         key: key,
+         batch_id: batch_id,
+         source_message_id: source_id
+       }) do
+    _ =
+      SalixStore.CasRecord.update(
+        key,
+        fn
+          %{
+            "batch_id" => ^batch_id,
+            "claimed_by_source_id" => ^source_id,
+            "consumed_at_ms" => nil
+          } = current ->
+            Map.put(current, "claimed_by_source_id", nil)
+
+          %{} = current ->
+            {:unchanged, current}
+
+          nil ->
+            {:error, :not_found}
+        end,
+        create: false
+      )
+
+    :ok
+  rescue
+    _exception -> :ok
+  catch
+    _kind, _reason -> :ok
+  end
+
+  defp release_slack_triage_fork_handback(_none), do: :ok
+
+  defp slack_operator_group_paused_or_unreadable?(group_id) do
+    case SalixIM.GroupDirectory.get_group(group_id) do
+      {:ok, %{"operator" => true}} ->
+        case SalixIM.Ports.CmftVoice.swarm_paused?(group_id) do
+          {:ok, false} -> false
+          _paused_or_error -> true
+        end
+
+      {:ok, _group} ->
+        false
+
+      _error ->
+        true
+    end
+  end
+
+  defp slack_ts_after?(msg_ts, sent_ts) when is_binary(msg_ts) and is_binary(sent_ts) do
+    with {:ok, msg_pair} <- parse_slack_ts(msg_ts),
+         {:ok, sent_pair} <- parse_slack_ts(sent_ts) do
+      msg_pair > sent_pair
+    else
+      _ -> false
+    end
+  end
+
+  defp slack_ts_after?(_msg_ts, _sent_ts), do: false
+
+  defp parse_slack_ts(ts) when is_binary(ts) do
+    case Regex.run(~r/\A([0-9]{1,12})\.([0-9]{1,6})\z/, String.trim(ts)) do
+      [_full, secs, micros] ->
+        {:ok, {String.to_integer(secs), String.to_integer(String.pad_trailing(micros, 6, "0"))}}
+
+      _ ->
+        :error
     end
   end
 
@@ -4803,10 +5028,12 @@ defmodule SalixIM.ProviderHTTP do
 
   # A bot with privacy mode off, or a group admin, receives every group
   # message. Only a private chat, an @mention, a command, or a reply to the bot
-  # wakes the Router; other group traffic (an automated broadcast every few
-  # minutes) is kept as context without a round of its own, so it never queues
-  # ahead of the people the Router serves. A command for another bot
-  # (`/command@other_bot`) does not wake this one.
+  # wakes the Router; for unwatched groups, other group traffic (an automated
+  # broadcast every few minutes) is kept as context without a round of its own,
+  # so it never queues ahead of the people the Router serves, while watched
+  # groups route it directly to GroupTriage instead of enqueueing `context_only`
+  # to the Router. A command for another bot (`/command@other_bot`) does not
+  # wake this one.
   defp telegram_addressed_to_bot?(connect, message) do
     chat = message["chat"] || %{}
     text = first_nonblank([message["text"], message["caption"]])

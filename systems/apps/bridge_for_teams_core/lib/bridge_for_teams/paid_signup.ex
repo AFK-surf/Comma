@@ -368,9 +368,15 @@ defmodule BridgeForTeams.PaidSignup do
 
   @doc false
   def prepare(event) do
-    case BridgeForTeams.OrgTopup.prepare(event) do
-      :unhandled -> BillingStripe.Events.prepare_org_topup_rights(event)
-      result -> result
+    case BridgeForTeams.TeamWorkspaceSeats.prepare(event) do
+      :unhandled ->
+        case BridgeForTeams.OrgTopup.prepare(event) do
+          :unhandled -> BillingStripe.Events.prepare_org_topup_rights(event)
+          result -> result
+        end
+
+      result ->
+        result
     end
   end
 

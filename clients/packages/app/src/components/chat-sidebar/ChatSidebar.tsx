@@ -1497,11 +1497,27 @@ function BrowserSidebarPanel({
   const panelRequestGenerationRef = useRef(0);
   const inspectionGenerationRef = useRef(0);
   const controlPendingRef = useRef(false);
+  const onAgentControlReturnedRef = useRef(onAgentControlReturned);
+  onAgentControlReturnedRef.current = onAgentControlReturned;
+  const pageUrlRef = useRef(page.url);
+  pageUrlRef.current = page.url;
+  const nativeStateRef = useRef(nativeState);
+  nativeStateRef.current = nativeState;
+  const lastHandledReturnRevisionRef = useRef(
+    nativeState?.sessionId === sessionId
+      ? (nativeState.agentControlReturnRevision ?? 0)
+      : 0
+  );
 
   useLayoutEffect(() => {
     const generation = panelGenerationRef.current + 1;
     panelGenerationRef.current = generation;
     panelMountedRef.current = true;
+    const currentNativeState = nativeStateRef.current;
+    lastHandledReturnRevisionRef.current =
+      currentNativeState?.sessionId === sessionId
+        ? (currentNativeState.agentControlReturnRevision ?? 0)
+        : 0;
     return () => {
       if (panelGenerationRef.current === generation) {
         panelMountedRef.current = false;
@@ -1514,6 +1530,24 @@ function BrowserSidebarPanel({
     (generation: number) =>
       panelMountedRef.current && panelGenerationRef.current === generation,
     []
+  );
+
+  const notifyAgentControlReturnIfNeeded = useCallback(
+    (state: BrowserSidebarState) => {
+      const revision = state.agentControlReturnRevision;
+      if (
+        typeof revision !== "number" ||
+        revision <= lastHandledReturnRevisionRef.current
+      ) {
+        return;
+      }
+      lastHandledReturnRevisionRef.current = revision;
+      onAgentControlReturnedRef.current?.({
+        tabId: page.id,
+        url: state.url ?? pageUrlRef.current,
+      });
+    },
+    [page.id]
   );
 
   const publishBrowserState = useCallback(
@@ -1531,8 +1565,9 @@ function BrowserSidebarPanel({
       } else {
         setUnavailableReason(undefined);
       }
+      notifyAgentControlReturnIfNeeded(state);
     },
-    [onNativeStateChanged]
+    [notifyAgentControlReturnIfNeeded, onNativeStateChanged]
   );
   useEffect(() => {
     if (nativeState?.sessionId !== sessionId) return;
@@ -1542,7 +1577,8 @@ function BrowserSidebarPanel({
     } else {
       setUnavailableReason(undefined);
     }
-  }, [nativeState, sessionId]);
+    notifyAgentControlReturnIfNeeded(nativeState);
+  }, [nativeState, notifyAgentControlReturnIfNeeded, sessionId]);
   useEffect(() => {
     if (!editingAddress && browserState.url) {
       setAddress(browserState.url);
@@ -1680,6 +1716,7 @@ function BrowserSidebarPanel({
       publishBrowserState(state);
       if (
         action === "return" &&
+        state.agentControlReturnRevision === undefined &&
         state.available &&
         state.active &&
         !state.agentControl
@@ -1761,20 +1798,6 @@ function BrowserSidebarPanel({
           }}
         />
       )}
-      {page.kind !== "terminal" &&
-      bridge.platform === "electron" &&
-      browserState.agentControl ? (
-        <RightSidebarBrowserControlToolbar
-          agentControl={browserState.agentControl}
-          disabled={!browserState.active}
-          onReturnControl={() => {
-            void setAgentControl("return");
-          }}
-          onTakeControl={() => {
-            void setAgentControl("take");
-          }}
-        />
-      ) : null}
       {visible && browserState.active && browserState.passkey ? (
         <BrowserPasskeyDialog
           onDismiss={() => {
@@ -1800,22 +1823,64 @@ function BrowserSidebarPanel({
           }}
         />
       ) : null}
-      {bridge.platform === "electron" && !unavailableReason ? (
-        <NativeBrowserViewport
-          closeBeforeOpenSessionIds={page.closeBeforeOpenSessionIds}
-          nativeCapacityBlockedAtEpoch={nativeCapacityBlockedAtEpoch}
-          nativeState={browserState}
-          nativeCapacityEpoch={nativeCapacityEpoch}
-          onStateChanged={publishBrowserState}
-          onStateSettled={onNativeStateChanged}
-          onUnavailable={setUnavailableReason}
-          sessionId={sessionId}
-          tabId={page.id}
-          suppressed={suppressed}
-          navigationRevision={page.navigationRevision}
-          url={page.url}
-          visible={visible}
+      {page.kind !== "terminal" &&
+      bridge.platform === "electron" &&
+      browserState.agentControl &&
+      browserState.agentControlOverlayUnavailable &&
+      !suppressed ? (
+        <RightSidebarBrowserControlToolbar
+          agentControl={browserState.agentControl}
+          disabled={!browserState.active}
+          onReturnControl={() => {
+            void setAgentControl("return");
+          }}
+          onTakeControl={() => {
+            void setAgentControl("take");
+          }}
+          variant="inline"
         />
+      ) : null}
+      {bridge.platform === "electron" && !unavailableReason ? (
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <NativeBrowserViewport
+            closeBeforeOpenSessionIds={page.closeBeforeOpenSessionIds}
+            nativeCapacityBlockedAtEpoch={nativeCapacityBlockedAtEpoch}
+            nativeState={browserState}
+            nativeCapacityEpoch={nativeCapacityEpoch}
+            onStateChanged={publishBrowserState}
+            onStateSettled={onNativeStateChanged}
+            onUnavailable={setUnavailableReason}
+            sessionId={sessionId}
+            tabId={page.id}
+            suppressed={suppressed}
+            navigationRevision={page.navigationRevision}
+            url={page.url}
+            visible={visible}
+          />
+          {page.kind !== "terminal" ? (
+            <FloatingBrowserAgentControlBar
+              agentControl={
+                (!browserState.agentControlOverlayActive &&
+                  !browserState.agentControlOverlayUnavailable) ||
+                suppressed
+                  ? browserState.agentControl
+                  : undefined
+              }
+              disabled={!browserState.active}
+              instant={
+                suppressed ||
+                Boolean(browserState.agentControlOverlayActive) ||
+                Boolean(browserState.agentControlOverlayUnavailable)
+              }
+              onReturnControl={() => {
+                void setAgentControl("return");
+              }}
+              onTakeControl={() => {
+                void setAgentControl("take");
+              }}
+            />
+          ) : null}
+        </div>
       ) : (
         <BrowserUnavailable
           canOpenExternal={bridge.platform !== "electron"}
@@ -1824,6 +1889,104 @@ function BrowserSidebarPanel({
         />
       )}
     </section>
+  );
+}
+
+function FloatingBrowserAgentControlBar({
+  agentControl,
+  disabled,
+  instant,
+  onReturnControl,
+  onTakeControl,
+}: {
+  agentControl?: BrowserSidebarState["agentControl"] | undefined;
+  disabled: boolean;
+  instant: boolean;
+  onReturnControl: () => void;
+  onTakeControl: () => void;
+}) {
+  const [renderedControl, setRenderedControl] = useState<
+    BrowserSidebarState["agentControl"] | undefined
+  >(agentControl);
+  const [shown, setShown] = useState(Boolean(agentControl && instant));
+  const [animate, setAnimate] = useState(!instant);
+  const motionRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    if (agentControl) {
+      setRenderedControl(agentControl);
+      if (instant) {
+        setAnimate(false);
+        setShown(true);
+        return;
+      }
+      setAnimate(true);
+      return uiClock.frame(() => {
+        setShown(true);
+      });
+    }
+    if (!renderedControl) return;
+    if (instant) {
+      setAnimate(false);
+      setShown(false);
+      setRenderedControl(undefined);
+      return;
+    }
+    setAnimate(true);
+    setShown(false);
+  }, [agentControl, instant, renderedControl]);
+
+  useEffect(() => {
+    if (agentControl || !renderedControl || instant) return;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cancelFallback();
+      motion?.removeEventListener("transitionend", onTransitionDone);
+      motion?.removeEventListener("transitioncancel", onTransitionDone);
+      setRenderedControl(undefined);
+    };
+    const onTransitionDone = (event: TransitionEvent) => {
+      if (event.target === motion && event.propertyName === "opacity") {
+        finish();
+      }
+    };
+    const motion = motionRef.current;
+    motion?.addEventListener("transitionend", onTransitionDone);
+    motion?.addEventListener("transitioncancel", onTransitionDone);
+    const cancelFallback = uiClock.after(200, finish);
+    return () => {
+      settled = true;
+      cancelFallback();
+      motion?.removeEventListener("transitionend", onTransitionDone);
+      motion?.removeEventListener("transitioncancel", onTransitionDone);
+    };
+  }, [agentControl, instant, renderedControl]);
+
+  if (!renderedControl) return null;
+  const exiting = !agentControl;
+
+  return (
+    <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center px-lg">
+      <div
+        aria-hidden={exiting || undefined}
+        className="comma-browser-agent-control-motion"
+        data-animate={animate ? "true" : "false"}
+        data-shown={shown ? "true" : "false"}
+        inert={exiting || undefined}
+        ref={motionRef}
+      >
+        <RightSidebarBrowserControlToolbar
+          agentControl={renderedControl}
+          className="pointer-events-auto"
+          disabled={disabled || exiting}
+          onReturnControl={onReturnControl}
+          onTakeControl={onTakeControl}
+          variant="floating"
+        />
+      </div>
+    </div>
   );
 }
 

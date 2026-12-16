@@ -73,7 +73,8 @@ defmodule Comma.PersonalIM do
            %{
              require_directory_email_match: boolean(),
              personal_im_attribution_suffix: boolean(),
-             disabled_personal_im_capabilities: [String.t()]
+             disabled_personal_im_capabilities: [String.t()],
+             standing_memory_enabled: boolean()
            }}
           | {:error, :org_policy_unavailable}
   def fetch_org_policy("team", org_id) when is_binary(org_id) and org_id != "" do
@@ -84,7 +85,8 @@ defmodule Comma.PersonalIM do
            require_directory_email_match: policy[:require_directory_email_match] == true,
            personal_im_attribution_suffix: policy[:personal_im_attribution_suffix] == true,
            disabled_personal_im_capabilities:
-             policy |> Map.get(:disabled_personal_im_capabilities, []) |> List.wrap()
+             policy |> Map.get(:disabled_personal_im_capabilities, []) |> List.wrap(),
+           standing_memory_enabled: Map.get(policy, :standing_memory_enabled, true) != false
          }}
 
       {:error, _reason} ->
@@ -97,7 +99,8 @@ defmodule Comma.PersonalIM do
      %{
        require_directory_email_match: false,
        personal_im_attribution_suffix: false,
-       disabled_personal_im_capabilities: []
+       disabled_personal_im_capabilities: [],
+       standing_memory_enabled: true
      }}
   end
 

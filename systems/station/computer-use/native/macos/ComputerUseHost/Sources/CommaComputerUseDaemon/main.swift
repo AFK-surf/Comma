@@ -430,6 +430,9 @@ private func backgroundArgv(for action: CommaComputerUseAction) throws -> [Strin
         if let full = action.bool("full") {
             argv += ["--full", full ? "true" : "false"]
         }
+        if action.bool("no_help") == true {
+            argv.append("--no-help")
+        }
     }
     func appendTarget(_ argv: inout [String]) throws {
         if action.optionalString("element_index") != nil {

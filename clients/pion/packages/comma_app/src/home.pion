@@ -2614,7 +2614,7 @@ fn home_chat_column(col : view::View, f : Frame, chat : Array[comma_app_state::M
   // (`includeWorkspaceReviewTasks`); `running_bar` reads them reactively so `.comma-chat-dock-popover` stays open across
   // live updates)
   let _ = composer_zone(col, fn(s : String) {
-    follow_foot(ts)
+    follow_send(ts)
     m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RouterInteract))
     m.act(comma_app_state::AppAction::SendTo("home", s))
   }, above=fn(a : view::View) {

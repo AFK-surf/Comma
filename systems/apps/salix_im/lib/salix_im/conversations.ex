@@ -44,7 +44,7 @@ defmodule SalixIM.Conversations do
     "_list_index_previous_updated_at",
     "dynamic_title"
   ]
-  @parent_reported_filter_max_batches 8
+  @visibility_filter_max_batches 8
 
   @spec list_group_conversations(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def list_group_conversations(group_id, opts \\ []) do
@@ -59,6 +59,8 @@ defmodule SalixIM.Conversations do
              opts[:exclude_parent_reported_children],
              "exclude_parent_reported_children"
            ),
+         {:ok, exclude_quick_cua?} <-
+           strict_boolean_opt(opts[:exclude_quick_cua], "exclude_quick_cua"),
          {:ok, data, has_more, next_cursor} <-
            list_group_conversation_page(
              group_id,
@@ -68,7 +70,8 @@ defmodule SalixIM.Conversations do
              opts[:active_since],
              archive,
              statuses,
-             exclude_parent_reported?
+             exclude_parent_reported?,
+             exclude_quick_cua?
            ) do
       {:ok,
        %{"data" => Enum.map(data, &project_conversation/1), "has_more" => has_more}
@@ -76,9 +79,8 @@ defmodule SalixIM.Conversations do
     end
   end
 
-  # A group triage investigation's Task is its Worker's alone
-  # (`SalixIM.GroupTriageTask`), and a child Task that reports to its parent
-  # is left out on request: the page reads further until it is full.
+  # Group triage Tasks stay private. Apply optional filters before pagination
+  # so hidden Tasks do not use up the requested page size.
   defp list_group_conversation_page(
          group_id,
          cursor,
@@ -87,12 +89,14 @@ defmodule SalixIM.Conversations do
          active_since,
          archive,
          statuses,
-         exclude_parent_reported?
+         exclude_parent_reported?,
+         exclude_quick_cua?
        ) do
-    hidden? =
-      if exclude_parent_reported?,
-        do: &(group_triage_task?(&1) or SalixIM.ChildTaskReport.reports_to_parent?(&1)),
-        else: &group_triage_task?/1
+    hidden? = fn task ->
+      group_triage_task?(task) or
+        (exclude_parent_reported? and SalixIM.ChildTaskReport.reports_to_parent?(task)) or
+        (exclude_quick_cua? and quick_cua_task?(task))
+    end
 
     list_visible_conversation_batches(
       group_id,
@@ -104,7 +108,7 @@ defmodule SalixIM.Conversations do
       statuses,
       hidden?,
       [],
-      @parent_reported_filter_max_batches
+      @visibility_filter_max_batches
     )
   end
 
@@ -495,8 +499,9 @@ defmodule SalixIM.Conversations do
   Whether `conversation` is a Quick Control Computer direct Worker Task
   (`SalixIM.QuickCuaTask`): created straight from a text-only QCC call without
   waking the Router, with its result and progress pushed directly back to the
-  live `CallActor`. Remains visible in the workspace so clicking a step bubble
-  opens the Task.
+  live `CallActor`. Inbox and notification lists set `exclude_quick_cua: true`
+  to hide these Tasks. A step bubble can still open one by ID through `get`
+  or `task_summaries`.
   """
   def quick_cua_task?(%{
         "kind" => "agent_task",

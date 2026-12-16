@@ -55,7 +55,7 @@ func TestHelmExclusiveDrainE2E(t *testing.T) {
 	t.Cleanup(func() { _ = releaseFinalizers(context.Background()) })
 	p := KubectlPlatform{Kubectl: kubectl, Helm: helm, HelmValues: values,
 		Spec: EnvironmentSpec{Environment: "e2e", Namespace: namespace}}
-	state := NewState("e2e", "drain", "registry.k8s.io/pause:3.10", 1, time.Unix(1, 0))
+	state := NewState("e2e", "drain", recoveryCommaImage, 1, time.Unix(1, 0))
 	state.RequiredMode, state.Phase = ModeExclusive, PhaseQuiescing
 	if _, err := (KubectlStore{Runner: kubectl, Namespace: namespace}).Create(ctx, state); err != nil {
 		t.Fatal(err)

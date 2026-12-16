@@ -333,10 +333,8 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
       doc = %{"content" => "# Plan", "base_revision" => nil}
 
       for {method, path, body} <- [
-            {"POST", "#{base}/operators/hire", hire},
             {"PATCH", "#{swarm}/operator", change},
             {"PUT", "#{swarm}/operator/docs/memory", doc},
-            {"POST", "/orgs/#{org.slug}/%6Fperators/hire", hire},
             {"PATCH", "#{swarm}/%6Fperator", change},
             {"PUT", "#{swarm}/operator/%64ocs/memory", doc}
           ] do
@@ -353,12 +351,6 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
 
       assert [_only] = Repo.get_by(BridgeForTeams.Schema.Project, org_id: org.id) |> List.wrap()
 
-      assert %{"members" => [_ | _]} =
-               ok!(token, "cft_api_call", %{
-                 "method" => "GET",
-                 "path" => "#{base}/operators/hire-options"
-               })
-
       for {method, path, body} <- [
             {"GET", "#{swarm}/operator", nil},
             {"POST", "#{swarm}/operator/pause", %{"paused" => true}}
@@ -371,16 +363,20 @@ defmodule BridgeForTeamsWeb.MCPServerTest do
                "#{method} #{path}"
       end
 
-      # On an AI colleague they answer.
-      {:ok, _} = BridgeForTeams.Operators.update_operator(org, project, user, change)
+      # On an existing AI colleague they answer.
+      {:ok, existing} = BridgeForTeams.Operators.hire(org, user, hire)
+      existing_swarm = "#{base}/projects/#{existing.id}"
 
       assert %{"operator" => %{"operator" => %{"role_template" => "custom"}}} =
-               ok!(token, "cft_api_call", %{"method" => "GET", "path" => "#{swarm}/operator"})
+               ok!(token, "cft_api_call", %{
+                 "method" => "GET",
+                 "path" => "#{existing_swarm}/operator"
+               })
 
       assert %{"paused" => false} =
                ok!(token, "cft_api_call", %{
                  "method" => "POST",
-                 "path" => "#{swarm}/operator/pause",
+                 "path" => "#{existing_swarm}/operator/pause",
                  "body" => %{"paused" => false}
                })
     end

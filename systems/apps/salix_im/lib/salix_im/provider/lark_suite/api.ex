@@ -375,6 +375,9 @@ defmodule SalixIM.Provider.LarkSuite.API do
           {:error, "#{region.product} tenant_access_token response missing token"}
         end
 
+      {:error, reason} ->
+        {:error, "#{region.product} tenant_access_token request failed: #{reason}"}
+
       other ->
         other
     end

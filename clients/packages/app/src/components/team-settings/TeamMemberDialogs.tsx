@@ -28,23 +28,26 @@ import {
 function useWrite(m: Messages) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
+  const [code, setCode] = useState<string>();
   const run = async (
     write: () => Promise<unknown>,
     done: (answer: unknown) => void
   ) => {
     setPending(true);
     setError(undefined);
+    setCode(undefined);
     try {
       const answer = await write();
       if (pendingSync(answer)) toast.info(m.team_settings_member_pending_sync());
       done(answer);
     } catch (failure) {
+      setCode(codeOf(failure));
       setError(memberWriteError(m, codeOf(failure)));
     } finally {
       setPending(false);
     }
   };
-  return { pending, error, setError, run };
+  return { pending, error, code, setError, run };
 }
 
 function ErrorLine({ error }: { error: string | undefined }) {
@@ -96,11 +99,14 @@ export function TeamInviteDialog({
   orgName,
   defaultCap,
   onClose,
+  onAddSeats,
 }: {
   ctx: TeamSettingsContext;
   orgName: string;
   defaultCap: number | null;
   onClose: () => void;
+  /** Opens the seat dialog in place of this one, when the org sells its seats and the viewer may buy them. */
+  onAddSeats?: () => void;
 }) {
   const { m, locale } = ctx;
   const call = useCall();
@@ -260,6 +266,16 @@ export function TeamInviteDialog({
           </CollapseContent>
         </Collapse>
         <ErrorLine error={write.error} />
+        {write.code === "team_seat_limit_reached" && onAddSeats ? (
+          <Button
+            className="w-fit"
+            hierarchy="link-color"
+            onPress={onAddSeats}
+            size="sm"
+          >
+            {m.team_settings_seats_add()}
+          </Button>
+        ) : null}
       </div>
     </Dialog>
   );

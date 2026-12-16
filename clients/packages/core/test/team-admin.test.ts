@@ -374,6 +374,102 @@ describe("team workspace admin", () => {
     ]);
   });
 
+  it("sends a seat change with its operation key, reads the org again, and keeps the key on an unknown outcome", async () => {
+    const t = setup();
+    t.api.on("GET", `${ADMIN}/overview`, () => json(200, overview("owner")));
+    let answer = json(503, {
+      error: "team_seat_change_unknown",
+      operation_key: "seat_add_0001",
+    });
+    t.api.on("PATCH", `${ADMIN}/seats`, () => answer);
+    t.watch<TeamAdminValue>({ topic: "teamAdmin", workspace: "ws_team" });
+    await t.time.pass(100);
+    const reads = t.api.seen("GET", `${ADMIN}/overview`).length;
+    const unknown = t.client
+      .call("teamAdmin.changeSeats", {
+        workspace: "ws_team",
+        quantity: 5,
+        operationKey: "seat_add_0001",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    await t.time.pass(100);
+    expect(await unknown).toMatchObject({
+      code: "team_seat_change_unknown",
+      status: 503,
+      detail: { operation_key: "seat_add_0001" },
+    });
+    answer = json(200, { operation_key: "seat_add_0001", quantity: 3, pending: true });
+    const retried = t.client.call("teamAdmin.changeSeats", {
+      workspace: "ws_team",
+      quantity: 5,
+      operationKey: "seat_add_0001",
+    });
+    await t.time.pass(100);
+    expect(await retried).toEqual({
+      operation_key: "seat_add_0001",
+      quantity: 3,
+      pending: true,
+    });
+    expect(t.api.seen("PATCH", `${ADMIN}/seats`).map((r) => r.body)).toEqual([
+      { quantity: 5, operation_key: "seat_add_0001" },
+      { quantity: 5, operation_key: "seat_add_0001" },
+    ]);
+    expect(t.api.seen("GET", `${ADMIN}/overview`).length).toBe(reads + 2);
+    // A key the server would refuse is refused before it is sent.
+    const invalid = t.client
+      .call("teamAdmin.changeSeats", {
+        workspace: "ws_team",
+        quantity: 5,
+        operationKey: "short",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    await t.time.pass(100);
+    expect(await invalid).toMatchObject({ code: "invalid_params" });
+    expect(t.api.seen("PATCH", `${ADMIN}/seats`)).toHaveLength(2);
+  });
+
+  it("opens the first seats' checkout and answers a quantity under the members with the seat limit", async () => {
+    const t = setup();
+    t.api.on("GET", `${ADMIN}/overview`, () => json(200, overview("owner")));
+    t.api.on("POST", `${ADMIN}/seats/checkout`, (request) =>
+      (request.body as { quantity: number }).quantity < 3
+        ? json(402, {
+            error: "team_seat_limit_reached",
+            seat_limit: 2,
+            occupied_seats: 3,
+          })
+        : json(200, {
+            id: "cs_1",
+            url: "https://checkout.example.com/cs_1",
+            status: "open",
+          })
+    );
+    const refused = t.client
+      .call("teamAdmin.seatCheckout", { workspace: "ws_team", quantity: 2 })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    await t.time.pass(100);
+    expect(await refused).toMatchObject({
+      code: "team_seat_limit_reached",
+      status: 402,
+      detail: { seat_limit: 2, occupied_seats: 3 },
+    });
+    const opened = t.client.call("teamAdmin.seatCheckout", {
+      workspace: "ws_team",
+      quantity: 3,
+    });
+    await t.time.pass(100);
+    expect(await opened).toEqual({ url: "https://checkout.example.com/cs_1" });
+  });
+
   it("keeps the last overview while the server cannot be reached", async () => {
     const t = setup();
     let up = true;

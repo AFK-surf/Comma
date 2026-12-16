@@ -109,3 +109,75 @@ test "team members: Edit monthly limit takes only an amount, sends it in credits
   debug_assert(shows(t, msg("team_settings_email_invalid")) && !asked_more(fx, comma_app_state::MoreCmd::Invite("kai", "member")), "no address: said so, nothing sent: \{joined(drawn_words(t))}")
   t.dispose()
 }
+
+fn tmg_seats(m : comma_app_state::AppModel, paid : Int, cap : Int, occupied : Int, pending~ : Option[(Int, Bool, Bool)] = None, notes~ : Array[(String, String)] = []) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Team(comma_app_state::TeamFeed::{
+    ..comma_app_state::team_none,
+    workspace: "ws-team",
+    name: "Acme Studio",
+    slug: "acme",
+    role: "owner",
+    can_manage: true,
+    members: [comma_app_state::TeamMemberRow::{ ..comma_app_state::team_member_none, id: "u1", name: "Lin", email: "lin@example.com", role: "owner", is_self: true, binding_status: "active" }],
+    page_view: "admin",
+    page_total: 1,
+    page_limit: comma_app_state::team_member_page_size,
+    seats_manage: true,
+    seat_status: "active",
+    seats_purchased: Some(paid),
+    seat_cap: Some(cap),
+    seats_occupied: occupied,
+    seats_pending: pending,
+    can_invite: occupied < cap,
+    write_notes: notes,
+  }))))
+}
+
+// React: TeamSeatDialog.tsx, TeamSettingsMembersTab.tsx `seatSection` (paid 3 this period, decreased to 1)
+test "team seats: a change starts from the seats in effect; up to the seats paid charges nothing today, above them only the rest" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_seats(m, 3, 1, 1)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("team_settings_member_seats_fact", args=[("used", "1"), ("total", "1")])), "the seats in effect: \{joined(drawn_words(t))}")
+  t.click(view::Role::Button, label=msg("team_settings_seats_add"))
+  t.run_for(350.0)
+  let field = msg("team_settings_seats_quantity")
+  debug_assert(t.get(view::Role::TextField, label=field).value == "2", "one more than the seats in effect")
+  let restore = fn(n : String) { msg("team_settings_seats_restore_summary", args=[("total", n)]) + " " + msg("team_settings_seats_decrease_note", args=[("count", if n == "$160" { "2" } else { "3" })]) }
+  debug_assert(shows(t, restore("$160")), "back to 2: nothing today: \{joined(drawn_words(t))}")
+  t.act(view::Role::TextField, view::Action::SetText("3"), label=field)
+  t.run_for(100.0)
+  debug_assert(shows(t, restore("$240")), "back to 3: nothing today")
+  t.act(view::Role::TextField, view::Action::SetText("4"), label=field)
+  t.run_for(100.0)
+  debug_assert(shows(t, msg("team_settings_seats_increase_summary_unknown", args=[("count", "1"), ("total", "$320")]) + " " + msg("team_settings_seats_increase_note")), "to 4: only the one above the seats paid")
+  t.click(view::Role::Button, label=msg("team_settings_seats_change"))
+  t.run_for(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::ChangeSeats(4L)), "sent")
+  t.dispose()
+}
+
+test "team seats: a change under way takes no other; any of them is checked under its own key" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_seats(m, 3, 1, 1, pending=Some((1, false, true)))
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("team_settings_seats_pending_decrease", args=[("count", "1")])) && shows(t, msg("team_settings_seats_pending_change_detail")), "a decrease not confirmed yet: \{joined(drawn_words(t))}")
+  let before = fx.length()
+  t.click(view::Role::Button, label=msg("team_settings_seats_add"))
+  t.run_for(350.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("team_settings_seats_change")).is_none() && fx.length() == before, "Add seats waits for it")
+  t.click(view::Role::Button, label=msg("team_settings_seats_pending_check"))
+  t.run_for(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CheckSeatChange), "checked under its own key")
+  t.dispose()
+}
+
+test "team seats: a change under way without its key is checked too (the organization read again)" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::TeamMembers, feed=comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })
+  tmg_seats(m, 3, 3, 2, pending=Some((5, true, false)))
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("team_settings_seats_pending_check"))
+  t.run_for(200.0)
+  debug_assert(asked_more(fx, comma_app_state::MoreCmd::CheckSeatChange), "asked: the core reads the organization again where the change has no key")
+  t.dispose()
+}

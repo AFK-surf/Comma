@@ -1,0 +1,108 @@
+// End-to-end runs of a coding Task's execution history through `FakeHost`: its latest page and an earlier one with
+// the requests coding.ts makes, the entries made into items, an answer to a read made before the latest dropped (another
+// read, another workspace, signed out), one earlier page at a time, a failed read said and tried again, and a sandbox
+// that cannot be read keeping the page it answered last. No network, no sleep.
+
+import "comma_protocol"
+
+let CH_PAGE : String = "{\"available\":true,\"start\":2,\"total\":7,\"entries\":[" +
+  "{\"at\":\"2024-07-03T10:00:00Z\",\"kind\":\"user\",\"text\":\"<note>\\n<message via=\\\"comma\\\" from=\\\"Lin\\\">Fix the login</message>\"}," +
+  "{\"at\":\"2024-07-03T10:00:01Z\",\"kind\":\"thinking\",\"text\":\"Read the handler first\"}," +
+  "{\"at\":\"2024-07-03T10:00:02Z\",\"kind\":\"tool_call\",\"tool\":\"exec_command\",\"callId\":\"c1\",\"text\":\"{\\\"cmd\\\":\\\"bash -lc 'pnpm test'\\\"}\"}," +
+  "{\"at\":\"2024-07-03T10:00:04.500Z\",\"kind\":\"tool_result\",\"callId\":\"c1\",\"ok\":false,\"text\":\"1 failed\"}," +
+  "{\"at\":\"2024-07-03T10:00:05Z\",\"kind\":\"tool_call\",\"tool\":\"Edit\",\"text\":\"{\\\"file_path\\\":\\\"src/login.ts\\\",\\\"old_string\\\":\\\"a\\\\nb\\\",\\\"new_string\\\":\\\"a\\\\nc\\\"}\"}," +
+  "{\"at\":\"2024-07-03T10:00:06Z\",\"kind\":\"assistant\",\"text\":\"Fixed.\"}]," +
+  "\"usage\":{\"modelCalls\":4,\"inputTokens\":12000,\"cachedTokens\":9000,\"outputTokens\":800,\"model\":\"gpt\",\"partial\":true}}"
+
+let CH_EARLIER : String = "{\"available\":true,\"start\":0,\"total\":7,\"entries\":[{\"at\":null,\"kind\":\"user\",\"text\":\"Set up the repo\"},{\"at\":null,\"kind\":\"tool_call\",\"tool\":\"Read\",\"text\":\"{\\\"path\\\":\\\"README.md\\\",\\\"offset\\\":10,\\\"limit\\\":20}\"}],\"usage\":null}"
+
+fn ch_sent(h : FakeHost, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.path == path {
+      n += 1
+    }
+  }
+  n
+}
+
+fn ch_history(h : FakeHost) -> comma_protocol::CodingHistory {
+  h.core.coding_work("t1").history.unwrap_or(comma_protocol::CodingHistory::{ available: false, start: -1, end: -1, total: 0, items: [], usage: None })
+}
+
+test "coding history e2e: the latest page as coding.ts reads it, made into items; an earlier page read once at a time and joined before it" {
+  let h = tw_host()
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(tw_sent(h, "GET", TW_S + "/history").0 == TW_S + "/history", "the latest page")
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "answered")
+  let x = ch_history(h)
+  debug_assert(x.available && x.start == 2 && x.total == 7 && x.items.length() == 3, "its items: \{x.items.length()}")
+  debug_assert(x.items[0].kind == "received" && x.items[0].text == "Fix the login" && x.items[0].id == "h2" && x.items[0].at_ms == 1720000800000L, "what was asked, without the station's tags: \{x.items[0].text}")
+  let g = x.items[1]
+  debug_assert(g.kind == "group" && g.steps.length() == 3 && g.failures == 1 && g.pending == 1, "thinking and two calls, one failed, one running")
+  debug_assert(g.steps[0].thinking && g.steps[0].text == "Read the handler first", "its thinking")
+  let run = g.steps[1]
+  debug_assert(run.body_kind == "command" && run.body == "'pnpm test'" && run.hint == "'pnpm test'" && run.result == Some("1 failed") && run.failed && run.duration_ms == 2500L, "a command, its shell taken off, paired by its call id: \{run.body} \{run.duration_ms}")
+  let edit = g.steps[2]
+  debug_assert(edit.body_kind == "edit" && edit.path == "src/login.ts" && edit.body == " a\n-b\n+c" && edit.pending && edit.result is None, "an edit as a diff, still running: \{edit.body}")
+  debug_assert(x.items[2].kind == "text" && x.items[2].text == "Fixed.", "what the agent wrote")
+  debug_assert(x.usage == Some(comma_protocol::CodingUsage::{ calls: 4L, input: 12000L, cached: 9000L, output: 800L, partial: true, slots: 0 }), "what its model calls used")
+
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=2") == 1 && h.core.coding_work("t1").history_earlier, "one earlier page at a time")
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "answered")
+  let y = ch_history(h)
+  debug_assert(y.start == 0 && y.items.length() == 5 && y.items[0].id == "h0" && y.items[2].id == "h2" && !h.core.coding_work("t1").history_earlier, "joined before what was read")
+  debug_assert(y.items[1].steps[0].body_kind == "read" && y.items[1].steps[0].lines == "10–30" && y.usage is Some(_), "a read with its lines; the usage read with the latest stays")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(ch_sent(h, TW_S + "/history?before=0") == 0, "nothing before the first entry")
+}
+
+test "coding history e2e: a failed read says so and is tried again; a sandbox that cannot be read keeps what it answered last" {
+  let h = tw_host()
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "answered")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 502, "{\"error\":\"sandbox_unavailable\"}"), "answered")
+  let w = h.core.coding_work("t1")
+  debug_assert(w.history_failed && !w.history_earlier && ch_history(h).start == 2, "the failure said, the page kept")
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "tried again")
+  debug_assert(!h.core.coding_work("t1").history_failed && ch_history(h).start == 0, "read")
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history", 200, "{\"available\":false,\"start\":0,\"total\":0,\"entries\":[]}"), "answered")
+  debug_assert(ch_history(h).available && ch_history(h).items.length() == 5, "what the sandbox answered last stands in")
+}
+
+test "coding history e2e: an answer to a read made before the latest is dropped: another read, an earlier page of the page replaced, signed out" {
+  let h = tw_host()
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_EARLIER), "the first answered last read's before")
+  debug_assert(h.core.coding_work("t1").history is None, "an older read's answer dropped")
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "the latest answered")
+  debug_assert(ch_history(h).start == 2, "the latest's answer kept")
+  // (an earlier page asked, then the latest read again: the page it joined is gone)
+  tw(h, TaskWorkCmd::ReadEarlierHistory("t1"))
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history?before=2", 200, CH_EARLIER), "answered")
+  debug_assert(ch_history(h).start == 2 && !h.core.coding_work("t1").history_earlier, "the earlier page of a page replaced dropped, its read over")
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_PAGE), "answered")
+  // (signed out: nothing lands)
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("GET", TW_S + "/history", 200, CH_PAGE)
+  debug_assert(h.core.coding_work("t1").history is None, "nothing kept once signed out")
+}
+
+test "coding history e2e: a read made in another workspace never lands in the one chosen after it, though both are its first" {
+  let h = tw_host(more=",{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"kind\":\"standard\",\"name\":\"Two\",\"status\":\"ready\"}")
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  tw(h, TaskWorkCmd::ReadHistory("t1"))
+  debug_assert(h.respond("GET", TW_S + "/history", 200, CH_EARLIER), "the first workspace's read answered")
+  debug_assert(h.core.coding_work("t1").history is None, "dropped in the other workspace")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_2/coding/sessions/t1/history", 200, CH_PAGE), "the second's answered")
+  debug_assert(ch_history(h).start == 2, "the second's kept")
+}

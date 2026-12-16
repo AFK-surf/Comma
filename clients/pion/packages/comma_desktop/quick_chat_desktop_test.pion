@@ -13,6 +13,23 @@ import "hostapi"
 import "signals"
 import "ui"
 
+fn qc_assert_capture(spec : String, mac : Bool) -> Unit {
+  debug_assert(spec.contains("\"excludeFromOwnCapture\":true") == mac, "only macOS excludes from Comma's capture alone")
+  debug_assert(spec.contains("\"excludeFromCapture\":true") == !mac, "other hosts keep system capture exclusion")
+}
+
+test "quick chat desktop: both windows use the host's capture policy on open" {
+  for platform in [comma_app_state::Platform::Windows, comma_app_state::Platform::MacOS] {
+    let g = qc_gate(true, true, fx_needs_gpu=false, platform~)
+    g.q.open()
+    debug_assert(g.specs.length() == 2, "effect and panel opened")
+    for spec in g.specs {
+      qc_assert_capture(spec, platform == comma_app_state::Platform::MacOS)
+    }
+    g.q.close_now()
+  }
+}
+
 test "quick chat desktop: overlay specs set excludeFromCapture, ignoresMouseEvents, and non-activating MBPanel" {
   let fx = quick_chat_fx_spec((0.0, 0.0, 1920.0, 1080.0))
   debug_assert(fx.contains("\"what\":\"quick-chat-fx:main\""), "fx what")
@@ -21,7 +38,7 @@ test "quick chat desktop: overlay specs set excludeFromCapture, ignoresMouseEven
   debug_assert(fx.contains("\"clear\":true"), "fx transparent")
   debug_assert(fx.contains("\"noActivate\":true"), "fx non-activating")
   debug_assert(fx.contains("\"ignoresMouseEvents\":true"), "fx click-through")
-  debug_assert(fx.contains("\"excludeFromCapture\":true"), "fx excluded from capture")
+  qc_assert_capture(fx, false)
   debug_assert(fx.contains("\"level\":\"status\""), "fx status level")
 
   let panel = quick_chat_panel_spec((0.0, 24.0, 1920.0, 1056.0))
@@ -30,7 +47,9 @@ test "quick chat desktop: overlay specs set excludeFromCapture, ignoresMouseEven
   debug_assert(panel.contains("\"clear\":true"), "panel clear")
   debug_assert(panel.contains("\"noActivate\":true"), "panel opens non-activating before window_focus_no_activate")
   debug_assert(panel.contains("\"ignoresMouseEvents\":false"), "panel takes clicks")
-  debug_assert(panel.contains("\"excludeFromCapture\":true"), "panel excluded from capture")
+  qc_assert_capture(panel, false)
+  qc_assert_capture(quick_chat_fx_spec((0.0, 0.0, 1920.0, 1080.0), mac=true), true)
+  qc_assert_capture(quick_chat_panel_spec((0.0, 24.0, 1920.0, 1056.0), mac=true), true)
 }
 
 test "quick chat desktop: dual-window display capture, exit cleanup, external close, and quickChatEnabled off leave zero leaks" {
@@ -270,7 +289,7 @@ test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 
   let sid62 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen62 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid62, gen62))
-  dict.handle_ev(QcDictEv::LiveFinal(sid62, gen62, 0, "do not"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid62, gen62, 0, "do not", None))
   dict.handle_ev(QcDictEv::ModeClips(sid62, gen62))
   // Handoff emits all 5 clips synchronously at t=60s, then user submits at t=62s emitting clip 6!
   for seq in 1..<6 {
@@ -293,7 +312,7 @@ test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 
   let sid49 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen49 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid49, gen49))
-  dict.handle_ev(QcDictEv::LiveFinal(sid49, gen49, 0, "one two three four five"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid49, gen49, 0, "one two three four five", None))
   dict.handle_ev(QcDictEv::ModeClips(sid49, gen49))
   for seq in 1..<5 {
     dict.handle_ev(QcDictEv::ClipReady(sid49, gen49, seq, qc_bytes_to_imm(m4a), false))
@@ -368,8 +387,8 @@ test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 
   let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen1 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
-  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "do not"))
-  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 1, "release"))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "do not", None))
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 1, "release", None))
   debug_assert(dict.compose_text() == "do not release", "live renders strict ascending seg_id order")
   dict.handle_ev(QcDictEv::ModeClips(sid1, gen1))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
@@ -386,7 +405,7 @@ test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 
   let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen2 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid2, gen2))
-  dict.handle_ev(QcDictEv::LiveFinal(sid2, gen2, 0, "不要发布"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid2, gen2, 0, "不要发布", None))
   dict.handle_ev(QcDictEv::ModeClips(sid2, gen2))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   dict.handle_ev(QcDictEv::ClipReady(sid2, gen2, 1, qc_bytes_to_imm(m4a), true))
@@ -406,7 +425,7 @@ test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 
   let sid4 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen4 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid4, gen4))
-  dict.handle_ev(QcDictEv::LiveFinal(sid4, gen4, 0, ""))
+  dict.handle_ev(QcDictEv::LiveFinal(sid4, gen4, 0, "", None))
   dict.handle_ev(QcDictEv::ModeClips(sid4, gen4))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   dict.handle_ev(QcDictEv::ClipReady(sid4, gen4, 1, qc_bytes_to_imm(m4a), true))
@@ -553,6 +572,27 @@ fn qc_clip_rig() -> (comma_bridge::DemoApp, comma_bridge::Bridge, QuickChatDicta
   (app, b, dict)
 }
 
+test "quick cua: live dictation ticket URL omits fast=1 for accurate second-pass transcription" {
+  let (app, b, dict) = qc_clip_rig()
+  let sid = quick_cua_sid_base + 1
+  dict.start(sid)
+  debug_assert(
+    app.host.respond("POST", "/v1/comma/me/dictation/tickets", 200, "{\"url\":\"wss://api.example.com/dictation\",\"ticket\":\"tk-qcc\",\"expires_at\":1900000000}"),
+    "ticket answered",
+  )
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let urls : Array[String] = []
+  let _ = dict.active_ticket_q.unwrap_or(ui::EventQueue::new()).drain_raw(fn(sig) {
+    match sig {
+      QcTicketSignal::LiveUrl(u) => urls.push(u)
+      _ => ()
+    }
+  })
+  debug_assert(urls.length() == 1 && urls[0].ends_with("&utterances=1") && !urls[0].contains("fast=1"), "QCC live URL omits fast=1: " + urls.join(" | "))
+  dict.shutdown()
+}
+
 test "quick cua: a failed clip immediately tells its listener that the piece is final and empty" {
   let (app, b, dict) = qc_clip_rig()
   let sid = quick_cua_sid_base + 1
@@ -588,12 +628,12 @@ test "quick chat desktop: dictation controller handles live partial/final and se
   let gen = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid, gen))
   debug_assert(dict.pieces(sid).is_empty(), "no final words in an empty session")
-  dict.handle_ev(QcDictEv::LivePartial(sid, gen, 1, "latency"))
-  dict.handle_ev(QcDictEv::LivePartial(sid, gen, 0, "um Hello team check"))
+  dict.handle_ev(QcDictEv::LivePartial(sid, gen, 1, "latency", None))
+  dict.handle_ev(QcDictEv::LivePartial(sid, gen, 0, "um Hello team check", None))
   let seg_txt = signals::untracked(fn() { b.model.quick_chat.state.get().text })
   debug_assert(seg_txt == "Hello team check latency", "out-of-order segments sorted ascending: '\{seg_txt}'")
-  dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "um Hello team check"))
-  dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 1, "latency now"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "um Hello team check", None))
+  dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 1, "latency now", None))
   debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "Hello team check latency now", "in-place segment update composed cleanly")
 
   // Mid-stream drop -> ModeClips clears transient live segments so clips exclusively own `[0..total_pcm_bytes]`
@@ -724,7 +764,7 @@ test "quick chat desktop P1-2, P1-5, P1-6, P1-8, P2-5: Enter prepare->final->sen
   let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen1 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
-  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Ship release"))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Ship release", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   let st_sending = signals::untracked(fn() { b.model.quick_chat.state.get() })
   debug_assert(st_sending.phase == comma_app_state::QuickChatOverlayPhase::QcSending, "voice Submit enters QcSending instead of dropping tail words")
@@ -733,7 +773,7 @@ test "quick chat desktop P1-2, P1-5, P1-6, P1-8, P2-5: Enter prepare->final->sen
   // No POST /messages yet while waiting for delayed live final + done.
   debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "message waits for delayed live final before wire send")
   // Delayed live final arrives with trailing words, then LiveDone settles the submission.
-  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Ship release v2 tonight"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Ship release v2 tonight", None))
   dict.handle_ev(QcDictEv::LiveDone(sid1, gen1))
   match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
     Some(req) => {
@@ -752,7 +792,7 @@ test "quick chat desktop P1-2, P1-5, P1-6, P1-8, P2-5: Enter prepare->final->sen
   q.open()
   let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen2 = dict.active_gen
-  dict.handle_ev(QcDictEv::LivePartial(sid2, gen2, 0, "Draft before blur"))
+  dict.handle_ev(QcDictEv::LivePartial(sid2, gen2, 0, "Draft before blur", None))
   q.handle_panel_blur()
   // (no effect window here: the words fade from the panel, which goes by its time)
   debug_assert(dict.active_sid == 0 && q.leave_due >= 0L && q.poll_leave(q.leave_due) && q.panel_wid == 0, "blur stopped mic and closed panel")
@@ -1003,13 +1043,13 @@ test "quick chat desktop R3 P1-4 & P2-1: 12s endLimit delivers 5s final, MicDeni
   let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen1 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
-  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Deploy staging"))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Deploy staging", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   // Pin finish clock at t=1000ms and advance to t=6000ms (5s elapsed > old 4s cutoff, < 12s endLimit).
   dict.finish_for_send(sid1, now_ms=1000.0)
   dict.poll_deadline(6000.0)
   debug_assert(dict.finishing_sid == sid1 && app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "5s elapsed still waits for real final under 12s endLimit")
-  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Deploy staging with zero tail loss"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Deploy staging with zero tail loss", None))
   dict.handle_ev(QcDictEv::LiveDone(sid1, gen1))
   debug_assert(!dict.last_finish_timed_out, "settled by real final, not timeout")
   match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
@@ -1049,19 +1089,19 @@ test "quick chat desktop R3 P1-4 & P2-1: 12s endLimit delivers 5s final, MicDeni
   q.open()
   let sid_g = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let g_first = dict.active_gen
-  dict.handle_ev(QcDictEv::LiveFinal(sid_g, g_first, 0, "Round one"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid_g, g_first, 0, "Round one", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic)) // stop mic
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic)) // restart mic (same sid!)
   let g_second = dict.active_gen
   debug_assert(g_second > g_first && signals::untracked(fn() { b.model.quick_chat.state.get().session_id }) == sid_g, "capture_gen incremented within same sid")
   // Stale events from g_first MUST be ignored!
-  dict.handle_ev(QcDictEv::LivePartial(sid_g, g_first, 1, "STALE_GHOST_WORDS"))
+  dict.handle_ev(QcDictEv::LivePartial(sid_g, g_first, 1, "STALE_GHOST_WORDS", None))
   dict.handle_ev(QcDictEv::MicDenied(sid_g, g_first))
   debug_assert(dict.active_gen == g_second && !signals::untracked(fn() { b.model.quick_chat.state.get().text }).contains("STALE_GHOST_WORDS"), "stale gen1 events ignored cleanly")
 
   // P2 #1b: Mid-stream drop with uncommitted trailing partial + out-of-order final clip arriving BEFORE earlier clip!
-  dict.handle_ev(QcDictEv::LiveFinal(sid_g, g_second, 0, "Committed prefix"))
-  dict.handle_ev(QcDictEv::LivePartial(sid_g, g_second, 1, "uncommitted partial"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid_g, g_second, 0, "Committed prefix", None))
+  dict.handle_ev(QcDictEv::LivePartial(sid_g, g_second, 1, "uncommitted partial", None))
   dict.handle_ev(QcDictEv::ModeClips(sid_g, g_second))
   let pcm = Bytes::new(800)
   let m4a = match comma_protocol::m4a_of_pcm16(pcm, 16000, 1) {
@@ -1185,7 +1225,7 @@ test "quick chat desktop R8 P1-1, P1-2 & P2-3: stale gen callback never decremen
   let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen1 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
-  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "please"))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "please", None))
   dict.handle_ev(QcDictEv::ModeClips(sid1, gen1))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   dict.handle_ev(QcDictEv::ClipReady(sid1, gen1, 1, qc_bytes_to_imm(m4a), true))
@@ -1222,7 +1262,7 @@ test "quick chat desktop R8 P1-1, P1-2 & P2-3: stale gen callback never decremen
   let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen_d = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid2, gen_d))
-  dict.handle_ev(QcDictEv::LivePartial(sid2, gen_d, 0, "release"))
+  dict.handle_ev(QcDictEv::LivePartial(sid2, gen_d, 0, "release", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   dict.handle_ev(QcDictEv::LiveDropped(sid2, gen_d))
   debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "R8 P1-2: LiveDropped MUST NOT send partial 'release' before mic handoff")
@@ -1239,7 +1279,7 @@ test "quick chat desktop R8 P1-1, P1-2 & P2-3: stale gen callback never decremen
   let sid2b = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen_db = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid2b, gen_db))
-  dict.handle_ev(QcDictEv::LivePartial(sid2b, gen_db, 0, "partial only"))
+  dict.handle_ev(QcDictEv::LivePartial(sid2b, gen_db, 0, "partial only", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
   dict.handle_ev(QcDictEv::LiveDropped(sid2b, gen_db))
   dict.handle_ev(QcDictEv::Stopped(sid2b, gen_db))
@@ -1257,7 +1297,7 @@ test "quick chat desktop R8 P1-1, P1-2 & P2-3: stale gen callback never decremen
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("note")))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
   let gen3 = dict.active_gen
-  dict.handle_ev(QcDictEv::LiveFinal(sid3, gen3, 0, "do not release"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid3, gen3, 0, "do not release", None))
   let before = signals::untracked(fn() { b.model.quick_chat.state.get().text })
   debug_assert(before == "note do not release", "visible text before fallback: '\{before}'")
   dict.handle_ev(QcDictEv::ModeClips(sid3, gen3))
@@ -1818,6 +1858,7 @@ struct QcGate {
   // (the host's answer to the panel's next ask for the keyboard)
   answer : signals::Ref[Bool]
   closed : Array[Int]
+  specs : Array[String]
 }
 
 fn qc_gate(open_ok : Bool, keyboard : Bool, book_ok~ : Bool = true, supports_fx~ : Bool = true, fx_needs_gpu~ : Bool = true, focus~ : Bool = true, platform~ : comma_app_state::Platform = comma_app_state::Platform::Windows) -> QcGate {
@@ -1862,10 +1903,12 @@ fn qc_gate(open_ok : Bool, keyboard : Bool, book_ok~ : Bool = true, supports_fx~
   let held = signals::ref_new(keyboard)
   let answer = signals::ref_new(focus)
   let closed : Array[Int] = []
+  let specs : Array[String] = []
   let mut next = 300
   q.set_ports(QuickChatOverlayPorts::{
     // (a window that opens or, `open_ok` false, none: the overlay's window could not be made)
-    open: fn(_spec : String) {
+    open: fn(spec : String) {
+      specs.push(spec)
       if !open_ok {
         return 0
       }
@@ -1889,7 +1932,7 @@ fn qc_gate(open_ok : Bool, keyboard : Bool, book_ok~ : Bool = true, supports_fx~
     supports_fx,
     fx_needs_gpu,
   })
-  QcGate::{ b, q, dict, keyboard: held, answer, closed }
+  QcGate::{ b, q, dict, keyboard: held, answer, closed, specs }
 }
 
 fn qc_phase(g : QcGate) -> comma_app_state::QuickChatOverlayPhase {
@@ -2518,14 +2561,14 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   let gen1 = dict.active_gen
   let ctl1 = cur_ctl()
   dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
-  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Deploy staging"))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Deploy staging", None))
   // User enters edit mode and appends suffix
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Deploy staging asap")))
   debug_assert(ctl1.load() == 2, "entering edit uses finish ctl=2 (not abort 3), got \{ctl1.load()}")
   debug_assert(dict.edit_finishing && dict.finishing_sid == sid1 && dict.editor_words == "Deploy staging", "edit-finishing armed with opened prefix")
   debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().edit_finishing }), "model tracks edit_finishing=true")
   // Tail arrives while editing -> merged before user's suffix
-  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Deploy staging build 42"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Deploy staging build 42", None))
   debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "Deploy staging build 42 asap", "tail merged into edited text: \{signals::untracked(fn() { b.model.quick_chat.state.get().text })}")
   dict.handle_ev(QcDictEv::LiveDone(sid1, gen1))
   debug_assert(!dict.edit_finishing && !signals::untracked(fn() { b.model.quick_chat.state.get().edit_finishing }), "settled cleanly in edit mode")
@@ -2538,7 +2581,7 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen2 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid2, gen2))
-  dict.handle_ev(QcDictEv::LivePartial(sid2, gen2, 0, "Check prod"))
+  dict.handle_ev(QcDictEv::LivePartial(sid2, gen2, 0, "Check prod", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Check prod today")))
   // User presses Send BEFORE tail settles
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
@@ -2546,7 +2589,7 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   debug_assert(dict.edit_finishing && dict.edit_send_when_settled, "edit_send_when_settled armed")
   debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "nothing posted before tail settles")
   // Final tail arrives + LiveDone -> sends merged_tail + user_suffix
-  dict.handle_ev(QcDictEv::LiveFinal(sid2, gen2, 0, "Check prod metrics"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid2, gen2, 0, "Check prod metrics", None))
   dict.handle_ev(QcDictEv::LiveDone(sid2, gen2))
   match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
     Some(req) => {
@@ -2565,7 +2608,7 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   let sid3 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
   let gen3 = dict.active_gen
   dict.handle_ev(QcDictEv::ModeLive(sid3, gen3))
-  dict.handle_ev(QcDictEv::LivePartial(sid3, gen3, 0, "Ship patch"))
+  dict.handle_ev(QcDictEv::LivePartial(sid3, gen3, 0, "Ship patch", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Ship patch now")))
   dict.finish_deadline_ms = 5000.0
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
@@ -2589,7 +2632,7 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   let gen4 = dict.active_gen
   let ctl4 = cur_ctl()
   dict.handle_ev(QcDictEv::ModeLive(sid4, gen4))
-  dict.handle_ev(QcDictEv::LivePartial(sid4, gen4, 0, "First part"))
+  dict.handle_ev(QcDictEv::LivePartial(sid4, gen4, 0, "First part", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("First part edited")))
   debug_assert(dict.edit_finishing && ctl4.load() == 2, "edit-finishing active before resume")
   // Resume listening
@@ -2598,7 +2641,7 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   debug_assert(!dict.edit_finishing && dict.active_gen > gen4, "fresh capture_gen started on resume")
   debug_assert(dict.typed_prefix == "First part edited", "resume preserves current editor text as typed_prefix: \{dict.typed_prefix}")
   // Stale event from old gen4 is ignored
-  dict.handle_ev(QcDictEv::LiveFinal(sid4, gen4, 0, "STALE GEN4 TAIL"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid4, gen4, 0, "STALE GEN4 TAIL", None))
   debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "First part edited", "stale gen4 tail ignored after resume")
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
@@ -2609,11 +2652,11 @@ test "quick chat: edit-finishing preserves dictation tail, defers send until set
   let gen5 = dict.active_gen
   let ctl5 = cur_ctl()
   dict.handle_ev(QcDictEv::ModeLive(sid5, gen5))
-  dict.handle_ev(QcDictEv::LivePartial(sid5, gen5, 0, "Cancel me"))
+  dict.handle_ev(QcDictEv::LivePartial(sid5, gen5, 0, "Cancel me", None))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Cancel me please")))
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
   debug_assert(ctl5.load() == 3 && !dict.edit_finishing && dict.finishing_sid == 0, "Close aborts edit-finishing immediately")
-  dict.handle_ev(QcDictEv::LiveFinal(sid5, gen5, 0, "Cancel me zombie tail"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid5, gen5, 0, "Cancel me zombie tail", None))
   dict.handle_ev(QcDictEv::LiveDone(sid5, gen5))
   debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "zero phantom send after Close")
   b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
@@ -3210,26 +3253,34 @@ test "quick chat desktop: each window lets every click through before it closes,
   q.shutdown()
 }
 
-test "quick cua mic: the socket gets one utterance, later audio its own clips while the first final is still pending" {
-  for live in [true, false] {
+test "Quick CUA carries two cuts through admission, drops only unsettled audio to clips" {
+  for scenario in ["live", "waiting", "clips", "done", "retired", "legacy", "drop"] {
     let g = qc_gate(true, true)
     let d = g.dict
     let sid = quick_cua_sid_base + 1
     d.start(sid)
     let gen = d.active_gen
-    if live {
-      d.active_ws_connected.unwrap_or(AtomicInt::new(0)).store(1)
-    } else {
-      d.active_ticket_q.unwrap_or(ui::EventQueue::new()).emit(QcTicketSignal::UseClips)
-    }
+    let connected = d.active_ws_connected.unwrap_or(AtomicInt::new(0))
+    let tq = d.active_ticket_q.unwrap_or(ui::EventQueue::new())
+    if scenario == "clips" { tq.emit(QcTicketSignal::UseClips) }
+    if scenario != "waiting" { connected.store(1) }
     let run = qc_worker_of(d)
     let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
     let io = qc_fake_io(m)
-    // 20 ms buffers, two 400 ms utterances, 800 ms of room tone after each.
     let events = run(QcMicIo::{ ..io, read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
       let i = m.reads
-      m.reads = i + 1
+      m.reads += 1
       if i >= 130 { return -1 }
+      if i == 75 { connected.store(1) }
+      if i == 85 {
+        if scenario == "retired" { d.retire_slot(0) }
+        if scenario == "done" { tq.emit(QcTicketSignal::Socket(QcDictEv::LiveUtteranceDone(sid, gen, 0))) }
+        if scenario == "legacy" {
+          tq.emit(QcTicketSignal::Socket(QcDictEv::LiveFinal(sid, gen, 0, "old", None)))
+        } else if scenario == "drop" || scenario == "retired" || scenario == "done" {
+          tq.emit(QcTicketSignal::Socket(QcDictEv::LiveDropped(sid, gen)))
+        }
+      }
       let v = if (i >= 10 && i < 30) || (i >= 70 && i < 90) { 32 } else { 1 }
       for j in 0..<320 {
         ptr_write_u8(buf, (j * 2).to_int64(), 0)
@@ -3237,38 +3288,242 @@ test "quick cua mic: the socket gets one utterance, later audio its own clips wh
       }
       320
     } })
-    let mut ends = 0
+    let cuts : Array[(Int, Int)] = []
     let mut bytes = 0
     let _ = d.active_ws_out_q.unwrap_or(ui::EventQueue::new()).drain_raw(fn(x) {
       match x {
-        QcWsOut::Chunk(b) => { debug_assert(ends == 0, "no audio after end"); bytes += b.length() }
-        QcWsOut::Finish => ends += 1
+        QcWsOut::Chunk(b) => bytes += b.length()
+        QcWsOut::Cut(u) => cuts.push((u, bytes))
+        QcWsOut::Finish => debug_assert(false, "no end on pause")
         _ => ()
       }
     })
+    let clips : Array[(Int, Bool)] = []
     let mut pauses = 0
-    let mut clips = 0
     for e in events {
       match e {
-        QcDictEv::ClipReady(_, _, _, _, _) => clips += 1
-        QcDictEv::Speech(_, _, false) => {
-          pauses += 1
-          debug_assert(clips + (if live { 1 } else { 0 }) == pauses, "sealed before the pause")
-        }
+        QcDictEv::CuaClip(_, _, u, _, pre, _) => clips.push((u, pre))
+        QcDictEv::Speech(_, _, false, u) => { debug_assert(u == pauses, "capture slot"); pauses += 1 }
         _ => ()
       }
     }
     debug_assert(pauses == 2 && m.closes == 1, "two pauses and one close")
-    debug_assert(if live { ends == 1 && bytes == (10 + 20 + 15) * 640 } else { ends == 0 && bytes == 0 }, "only the first utterance: " + bytes.to_string())
-    if live {
-      let k = gen * 100000
-      debug_assert(d.pieces(sid) == [(k, "", false)], "reserved before any words arrived")
-      d.handle_ev(QcDictEv::LivePartial(sid, gen, 0, "open mail"))
-      debug_assert(d.pieces(sid) == [(k, "open mail", false)], "draft")
-      d.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "open maps"))
-      d.handle_ev(QcDictEv::LiveDone(sid, gen))
-      debug_assert(d.pieces(sid) == [(k, "open maps", true)], "corrected, same recording")
+    if scenario == "live" || scenario == "waiting" {
+      debug_assert(cuts == [(0, 68 * 640), (1, 128 * 640)] && clips.is_empty(), "tails before each cut")
+    } else if scenario == "clips" {
+      debug_assert(cuts.is_empty() && clips == [(0, false), (1, false)], "offline")
+    } else if scenario == "done" || scenario == "retired" {
+      debug_assert(clips == [(1, true), (1, false)], "skip settled or retired")
+    } else {
+      debug_assert(clips == [(0, true), (1, true), (1, false)], "sealed, active, then remaining")
     }
     d.shutdown()
   }
+}
+
+test "Quick CUA isolates tagged finals and restores a failed prefix before the remaining words" {
+  let (app, b, d) = qc_clip_rig()
+  let sid = quick_cua_sid_base + 1
+  d.start(sid)
+  let gen = d.active_gen
+  let done : Array[Int] = []
+  d.on_done = fn(_, u) { done.push(u) }
+  d.handle_ev(QcDictEv::LiveFinal(sid, gen, 1, "files", Some(0)))
+  d.handle_ev(QcDictEv::LivePartial(sid, gen, 2, "next", Some(1)))
+  d.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "find", Some(0)))
+  debug_assert(d.pieces(sid) == [(0, "find files", false), (1, "next", false)] && done.is_empty(), "group by slot")
+  d.handle_ev(QcDictEv::LiveUtteranceDone(sid, gen, 0))
+  d.retire_slot(0)
+  d.handle_ev(QcDictEv::LivePartial(sid, gen, 3, "late", Some(0)))
+  debug_assert(d.pieces(sid) == [(1, "next", false)] && done == [0], "no resurrection")
+  d.handle_ev(QcDictEv::ModeClips(sid, gen))
+  let raw = qc_bytes_to_imm(comma_protocol::m4a_of_pcm16(Bytes::new(800), 16000, 1).unwrap_or(Bytes::new(0)))
+  for i in 1..<4 { d.handle_ev(QcDictEv::CuaClip(sid, gen, 1, i, i < 3, raw)) }
+  d.handle_ev(QcDictEv::ClipsSealed(sid, gen, 1))
+  for word in ["partial", "", "page"] {
+    let ok = word != ""
+    let body = if ok { "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + word + "\",\"duration_seconds\":1,\"chunks\":[]}}\n\n" } else { "{\"error\":\"boom\"}" }
+    debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", if ok { 200 } else { 500 }, body), "answer")
+    let _ = app.signals.apply(app.host.core)
+    b.sync()
+  }
+  debug_assert(done == [0, 1] && d.pieces(sid) == [(1, "next page", true)], "prefix restored once")
+  d.shutdown()
+}
+
+test "B18 R2 a tail clip without a prefix clip keeps the live prefix" {
+  let g = qc_gate(true, true)
+  let slot = g.dict.slot(1)
+  slot.live.set(0, "next")
+  slot.clips.push((1, false))
+  slot.results.set(1, Some("page"))
+  debug_assert(slot.words() == "next page", "live prefix with tail")
+  g.dict.shutdown()
+}
+
+test "B18 R2 an empty standalone clip completes once even when encoding failed synchronously" {
+  let g = qc_gate(true, true)
+  let d = g.dict
+  let sid = quick_cua_sid_base + 1
+  d.start(sid)
+  let done : Array[Int] = []
+  d.on_done = fn(_, u) { done.push(u) }
+  d.handle_ev(QcDictEv::ClipReady(sid, d.active_gen, 1, ImmArray::new(), false))
+  debug_assert(done == [d.active_gen * 100000 + 1] && d.pending_clip_count() == 0, "empty clip settled")
+  d.shutdown()
+}
+
+// Old: a microphone lost while listening (its route changed to no input, the permission withdrawn) ended the worker
+// with Stopped only, so the panel kept saying it listened to nothing. New: it says why, as an open that failed does,
+// after the device is let go and the socket dropped.
+test "quick chat mic: a microphone lost while listening says why, closes it and drops the socket" {
+  for code in [-1, -2, -3] {
+    let g = qc_gate(true, true)
+    g.q.open()
+    let sid = g.dict.active_sid
+    let wsq = g.dict.active_ws_out_q.unwrap_or(ui::EventQueue::new())
+    let intr = g.dict.active_intr
+    let run = qc_worker_of(g.dict)
+    let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
+    let evs = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, _b : Ptr, _f : Int, _ms : Int) {
+      m.reads += 1
+      if m.reads > 3 { code } else { 0 }
+    } })
+    let order : Array[String] = []
+    for e in evs {
+      match e {
+        QcDictEv::MicReleased(_, _) => order.push("released")
+        QcDictEv::MicDenied(_, _) => order.push("denied")
+        QcDictEv::MicUnavailable(_, _) => order.push("unavailable")
+        QcDictEv::Stopped(_, _) => order.push("stopped")
+        _ => ()
+      }
+    }
+    let why = if code == -2 { "denied" } else { "unavailable" }
+    debug_assert(order == ["released", why, "stopped"], "\{code}: let go, said why, then stopped (\{order.length()} events)")
+    debug_assert(m.opens == 1 && m.closes == 1, "\{code}: the device closed once")
+    let mut aborted = false
+    let _ = wsq.drain_raw(fn(x) { if x is QcWsOut::Abort { aborted = true } })
+    let interrupted = match intr {
+      Some(x) => x.fired()
+      None => false
+    }
+    debug_assert(aborted && interrupted, "\{code}: the socket dropped and its wait interrupted")
+    for e in evs {
+      g.dict.handle_ev(e)
+    }
+    let st = signals::untracked(fn() { g.b.model.quick_chat.state.get() })
+    let want = if code == -2 { comma_app_state::QuickChatMicStatus::QcMicDenied } else { comma_app_state::QuickChatMicStatus::QcMicUnavailable }
+    debug_assert(st.session_id == sid && st.mic_status == want && st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing, "\{code}: the panel says so and keeps the words")
+    debug_assert(g.dict.active_sid == 0 && g.dict.active_ws_out_q is None, "\{code}: nothing of the dictation left")
+    g.dict.shutdown()
+  }
+}
+
+// A person's cancel or send, asked by the time the worker lets the device go (during the failing read or the close),
+// wins over the device's failure: no failure is said, and a send still finishes with what was heard.
+test "quick chat mic: a cancel or send asked as the microphone fails ends as asked, not as a failure" {
+  for way in [(3, "read"), (3, "close"), (2, "read"), (2, "close")] {
+    let g = qc_gate(true, true)
+    g.q.open()
+    let ctl = g.dict.active_ctl.unwrap_or(AtomicInt::new(0))
+    let run = qc_worker_of(g.dict)
+    let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
+    let io = qc_fake_io(m)
+    let evs = run(QcMicIo::{
+      ..io,
+      read: fn(_h : Int, _b : Ptr, _f : Int, _ms : Int) {
+        m.reads += 1
+        if m.reads > 3 {
+          if way.1 == "read" { ctl.store(way.0) }
+          -1
+        } else {
+          0
+        }
+      },
+      close: fn(h : Int) {
+        if way.1 == "close" { ctl.store(way.0) }
+        (io.close)(h)
+      },
+    })
+    let mut failures = 0
+    let mut finished = false
+    for e in evs {
+      match e {
+        QcDictEv::MicDenied(_, _) | QcDictEv::MicUnavailable(_, _) => failures += 1
+        QcDictEv::LiveDone(_, _) => finished = true
+        _ => ()
+      }
+    }
+    let label = (if way.0 == 3 { "cancel" } else { "send" }) + " during the " + way.1
+    debug_assert(failures == 0 && m.closes == 1 && (evs[evs.length() - 1] is QcDictEv::Stopped(_, _)), label + ": no failure said, closed, stopped")
+    debug_assert(finished == (way.0 == 2), label + ": a send finishes with what was heard, a cancel only stops")
+    g.dict.shutdown()
+  }
+}
+
+// A route change (AirPods taken out, a USB microphone plugged in) reads nothing for a while, then the new device's
+// samples on the same handle: Quick Control Computer keeps its one socket and its pause state across it. The same
+// speech with and without the change gives the same utterance, cut at the same byte, with the same bytes sent.
+fn qc_cua_route_run(gap : Bool) -> (Array[String], Array[String], Int, Int, Int) {
+  let g = qc_gate(true, true)
+  let d = g.dict
+  let sid = quick_cua_sid_base + 1
+  d.start(sid)
+  let ctl = d.active_ctl.unwrap_or(AtomicInt::new(0))
+  d.active_ws_connected.unwrap_or(AtomicInt::new(0)).store(1)
+  let run = qc_worker_of(d)
+  let m = QcFakeMic::{ opens: 0, closes: 0, reads: 0, on_read: fn() { () } }
+  let mut sample_reads = 0
+  let mut i = 0
+  let events = run(QcMicIo::{ ..qc_fake_io(m), read: fn(_h : Int, buf : Ptr, _f : Int, _ms : Int) {
+    m.reads += 1
+    // (speech for 50 buffers, the route changing after its 20th: 15 reads with nothing)
+    if gap && m.reads > 30 && m.reads <= 45 { return 0 }
+    if i >= 105 {
+      ctl.store(3)
+      return 0
+    }
+    let v = if i >= 10 && i < 60 { 32 } else { 1 }
+    i += 1
+    for j in 0..<320 {
+      ptr_write_u8(buf, (j * 2).to_int64(), 0)
+      ptr_write_u8(buf, (j * 2 + 1).to_int64(), v)
+    }
+    sample_reads += 1
+    320
+  } })
+  let ws : Array[String] = []
+  let mut bytes = 0
+  let _ = d.active_ws_out_q.unwrap_or(ui::EventQueue::new()).drain_raw(fn(x) {
+    match x {
+      QcWsOut::Chunk(b) => bytes += b.length()
+      QcWsOut::Cut(u) => ws.push("cut \{u} at \{bytes}")
+      QcWsOut::Abort => ws.push("abort")
+      QcWsOut::Finish => ws.push("finish")
+      _ => ()
+    }
+  })
+  let speech : Array[String] = []
+  for e in events {
+    match e {
+      QcDictEv::Speech(_, _, began, u) => speech.push((if began { "began " } else { "paused " }) + u.to_string())
+      QcDictEv::ModeClips(_, _) | QcDictEv::CuaClip(_, _, _, _, _, _) | QcDictEv::MicUnavailable(_, _) | QcDictEv::MicDenied(_, _) => speech.push("other")
+      _ => ()
+    }
+  }
+  let opened = m.opens * 10 + m.closes
+  d.shutdown()
+  (speech, ws, bytes, sample_reads, opened)
+}
+
+test "Quick CUA: a route change mid-speech keeps the socket and the pause state" {
+  let (speech, ws, bytes, reads, opened) = qc_cua_route_run(true)
+  let (speech0, ws0, bytes0, reads0, _) = qc_cua_route_run(false)
+  debug_assert(opened == 11, "one microphone opened and closed throughout")
+  debug_assert(speech == ["began 0", "paused 0"], "one utterance across the change, nothing else: \{speech.length()} events")
+  debug_assert(ws.length() == 2 && ws[0].starts_with("cut 0 at ") && ws[1] == "abort", "one socket, cut once, dropped only at the end: \{ws.length()} messages")
+  debug_assert(reads == 105 && reads0 == 105, "the same 105 buffers of sound either way")
+  debug_assert(speech == speech0 && ws == ws0 && bytes == bytes0, "the same cut at the same byte and \{bytes} bytes sent either way (without the change \{bytes0})")
+  debug_assert(bytes <= 105 * 640 && bytes > 0, "only the sound read was sent")
 }

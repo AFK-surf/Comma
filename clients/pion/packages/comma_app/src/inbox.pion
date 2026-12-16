@@ -1332,7 +1332,7 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
       })
     })
     let _ = composer_zone(page, fn(s : String) {
-      follow_foot(ts)
+      follow_send(ts)
       m.act(comma_app_state::AppAction::SendTo(id, s))
     }, model=m, thread=id)
     // (the drop's overlay over the whole conversation while files are held over it)

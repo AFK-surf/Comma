@@ -480,15 +480,15 @@ defmodule CommaWeb.AgentRequestEndpoints do
           {:ok, sent} ->
             trusted_added? =
               if trust_target? and send_spec["target_label_verified"] == true do
-                _ =
-                  Comma.PersonalIM.add_trusted_target(workspace.id, %{
-                    "provider" => send_spec["provider"],
-                    "target_type" => send_spec["target_type"],
-                    "target_id" => send_spec["target_id"],
-                    "label" => send_spec["target_label"] || ""
-                  })
-
-                true
+                case Comma.PersonalIM.add_trusted_target(workspace.id, %{
+                       "provider" => send_spec["provider"],
+                       "target_type" => send_spec["target_type"],
+                       "target_id" => send_spec["target_id"],
+                       "label" => send_spec["target_label"] || ""
+                     }) do
+                  {:ok, _} -> true
+                  _ -> false
+                end
               else
                 false
               end
@@ -526,13 +526,40 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
           {:exception, code} ->
             response_payload = %{"status" => "failed", "error" => code}
+            provider_label = provider_display_name(send_spec["provider"])
 
             result =
               CapabilityRequests.personal_im_send_failed_result(
                 code,
-                "Delivery outcome is unknown due to an internal error; do NOT automatically retry sending this message.",
+                "Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+                  "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user.",
                 %{"status" => "failed", "error" => code},
-                "Message delivery outcome is unknown; please check Feishu/Lark before retrying."
+                "Message delivery outcome is unknown; please check #{provider_label} before retrying."
+              )
+
+            case CapabilityRequests.finish_personal_im_send(
+                   group_id,
+                   request_id,
+                   response_payload,
+                   result,
+                   tenant_id
+                 ) do
+              {:ok, finished} -> json(conn, 200, project(finished))
+              err -> error(conn, err)
+            end
+
+          {:error, :delivery_outcome_unknown} ->
+            code = "unknown_delivery_outcome_do_not_retry"
+            response_payload = %{"status" => "failed", "error" => code}
+            provider_label = provider_display_name(send_spec["provider"])
+
+            result =
+              CapabilityRequests.personal_im_send_failed_result(
+                code,
+                "Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+                  "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user.",
+                %{"status" => "failed", "error" => code},
+                "Message delivery outcome is unknown; please check #{provider_label} before retrying."
               )
 
             case CapabilityRequests.finish_personal_im_send(
@@ -633,6 +660,12 @@ defmodule CommaWeb.AgentRequestEndpoints do
   defp safe_personal_im_error(:not_sole_owner),
     do: "Only the sole Workspace owner can send personal IM messages."
 
+  defp safe_personal_im_error(:workspace_inactive),
+    do: "This Workspace is not active; personal IM sending was blocked."
+
+  defp safe_personal_im_error(:workspace_binding_changed),
+    do: "Workspace membership or binding changed after approval was requested; send was blocked."
+
   defp safe_personal_im_error(:privacy_group_forbidden),
     do: "Personal IM sending is not allowed in privacy Groups."
 
@@ -651,6 +684,20 @@ defmodule CommaWeb.AgentRequestEndpoints do
   defp safe_personal_im_error(:sender_account_changed),
     do: "Connected personal IM account changed; resend was blocked."
 
+  defp safe_personal_im_error(:target_not_found),
+    do: "Target user or conversation was not found; nothing was sent."
+
+  defp safe_personal_im_error(:target_inactive),
+    do:
+      "Target user is deactivated/resigned or conversation is archived/dissolved; nothing was sent."
+
+  defp safe_personal_im_error({:target_recipient_mismatch, %{expected: exp, actual: act}}),
+    do:
+      "Target identity (#{act}) does not match expected recipient #{inspect(exp)}; nothing was sent."
+
+  defp safe_personal_im_error(:target_verification_unavailable),
+    do: "Could not verify the target recipient; refusing to send without verification."
+
   defp safe_personal_im_error({:missing_scope, _provider, _scopes}),
     do: "Missing send permission; reauthorize your account first."
 
@@ -666,6 +713,11 @@ defmodule CommaWeb.AgentRequestEndpoints do
 
   defp safe_personal_im_error(reason) when is_atom(reason), do: Atom.to_string(reason)
   defp safe_personal_im_error(_reason), do: "personal_im_send_failed"
+
+  defp provider_display_name("slack"), do: "Slack"
+  defp provider_display_name("feishu"), do: "Feishu"
+  defp provider_display_name("lark"), do: "Lark"
+  defp provider_display_name(_), do: "Feishu, Lark, or Slack"
 
   defp verify_client_digest(false, nil, _expected), do: :ok
   defp verify_client_digest(false, "", _expected), do: :ok

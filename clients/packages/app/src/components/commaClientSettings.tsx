@@ -223,6 +223,25 @@ export function CommaElectronClientSettingsProvider({
   );
 }
 
+export function StaticCommaClientSettingsProvider({
+  children,
+  settings,
+}: {
+  children: ReactNode;
+  settings: CommaClientSettings;
+}) {
+  const update = useCallback(async () => undefined, []);
+  const value = useMemo(() => ({ settings, update }), [settings, update]);
+
+  return (
+    <CommaClientSettingsContext.Provider value={value}>
+      <CommaClientSettingsPendingContext.Provider value={false}>
+        {children}
+      </CommaClientSettingsPendingContext.Provider>
+    </CommaClientSettingsContext.Provider>
+  );
+}
+
 export function CommaClientSettingsI18nProvider({ children }: { children: ReactNode }) {
   const { settings, update } = useCommaClientSettings();
   return (

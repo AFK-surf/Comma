@@ -1,5 +1,6 @@
 // Settings › Team Workspace: the org of a Team Workspace as its members see it (`team-admin/overview`, `members`) and
-// the writes an owner or admin makes from Comma (org profile, model policy, members), plus leaving the org.
+// the writes an owner or admin makes from Comma (org profile, model policy, members, self-serve seats), plus leaving the
+// org.
 //
 // The server shapes every answer by the viewer's live CFT role; the core keeps what it read and never derives a role
 // or capability itself. Writes answer the server's error code (`CoreError.code`) for the UI to word.
@@ -20,6 +21,8 @@ import type {
   TeamAdminOverview,
   TeamAdminValue,
   TeamOrgRole,
+  TeamSeatChange,
+  TeamSeatSession,
   TeamSlugAvailability,
   TeamWorkspaceLeft,
 } from "./contract.ts";
@@ -80,6 +83,9 @@ const overviewSchema = lazySchema(() =>
           occupied_seats: z.number().int(),
           remaining_seats: z.number().int().nullable(),
           over_purchased_seats: z.boolean(),
+          seat_limit: z.number().int().nullable().optional(),
+          pending_target: z.number().int().nullable().optional(),
+          pending_operation_key: z.string().nullable().optional(),
           active_bindings_count: z.number().int(),
           pending_bindings_count: z.number().int(),
         })
@@ -91,6 +97,9 @@ const overviewSchema = lazySchema(() =>
             .object({
               can_update_org: z.boolean(),
               can_manage_members: z.boolean(),
+              can_invite: z.boolean().optional(),
+              can_manage_seats: z.boolean().optional(),
+              can_topup: z.boolean().optional(),
               can_manage_models: z.boolean(),
               can_leave_org: z.boolean(),
               is_sole_owner: z.boolean(),
@@ -122,7 +131,9 @@ const overviewSchema = lazySchema(() =>
       usage: z
         .object({
           billing_tier: tier,
-          upgrade_placeholder: z.boolean(),
+          upgrade_placeholder: z.boolean().optional(),
+          seat_subscription_status: z.string().nullable().optional(),
+          can_topup: z.boolean().optional(),
           payer_label_kind: z.string(),
           available: z.boolean(),
           pool: z
@@ -314,6 +325,18 @@ const leftSchema = lazySchema(() =>
 
 const memberWriteSchema = lazySchema(() => z.record(z.string(), z.unknown()));
 
+const seatSessionSchema = lazySchema(() => z.object({ url: z.string() }).strip());
+
+const seatChangeSchema = lazySchema(() =>
+  z
+    .object({
+      operation_key: z.string(),
+      quantity: z.number().int(),
+      pending: z.boolean(),
+    })
+    .strip()
+);
+
 // ---- params ----
 
 function text(raw: unknown, name: string, max = 256): string {
@@ -336,6 +359,22 @@ function orgRole(raw: unknown, name: string): TeamOrgRole {
   const parsed = role.safeParse((raw as Record<string, unknown> | null)?.[name]);
   if (!parsed.success) throw CoreError.invalid(`${name} is owner, admin or member`);
   return parsed.data;
+}
+
+/** A seat count the server takes (`1..2^31-1`). */
+function seatQuantity(raw: unknown): number {
+  const v = (raw as Record<string, unknown> | null)?.quantity;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1 || v > 2_147_483_647)
+    throw CoreError.invalid("quantity is a whole number of seats, at least 1");
+  return v;
+}
+
+/** One seat change intent's key, as the server takes it: 8–100 of `A-Za-z0-9_-`. */
+function operationKey(raw: unknown): string {
+  const v = (raw as Record<string, unknown> | null)?.operationKey;
+  if (typeof v !== "string" || !/^[A-Za-z0-9_-]{8,100}$/.test(v))
+    throw CoreError.invalid("operationKey is 8 to 100 letters, digits, _ or -");
+  return v;
 }
 
 function nonNegativeInt(raw: unknown, name: string): number {
@@ -619,6 +658,45 @@ export class TeamAdmin {
             undefined,
             workspace
           ).pipe(Effect.map((answer): TeamAdminMemberWrite => answer));
+        },
+      },
+      // Seats: each write is one request, then the org is read again (the seat limit, a change under way).
+      "teamAdmin.seatCheckout": {
+        doing: true,
+        run: (p) => {
+          const workspace = text(p, "workspace");
+          return write(
+            "POST",
+            `${adminPath(workspace)}/seats/checkout`,
+            seatSessionSchema,
+            { quantity: seatQuantity(p) },
+            workspace
+          ).pipe(Effect.map((session): TeamSeatSession => ({ url: session.url })));
+        },
+      },
+      "teamAdmin.changeSeats": {
+        doing: true,
+        run: (p) => {
+          const workspace = text(p, "workspace");
+          return write(
+            "PATCH",
+            `${adminPath(workspace)}/seats`,
+            seatChangeSchema,
+            { quantity: seatQuantity(p), operation_key: operationKey(p) },
+            workspace
+          ).pipe(Effect.map((change): TeamSeatChange => change));
+        },
+      },
+      "teamAdmin.seatPortal": {
+        doing: true,
+        run: (p) => {
+          const workspace = text(p, "workspace");
+          return this.#request(
+            "POST",
+            `${adminPath(workspace)}/seats/portal`,
+            seatSessionSchema,
+            {}
+          ).pipe(Effect.map((session): TeamSeatSession => ({ url: session.url })));
         },
       },
     });

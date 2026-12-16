@@ -141,8 +141,7 @@
 
 1. **存储演进（`salix_store/condensed_workspaces.ex` + `statement_list.ex`）**：
    - 原位扩展 `condensed_workspaces` 表（expand migration，零新实体表）：
-     - 新增 `scope_kind`（`"group"` | `"agent"`，默认 `"group"` 兼容现有行）、`scope_id`（`group_id` 或 `agent_id`），主键/唯一键迁移为 `(tenant_id, group_id, scope_kind, scope_id)`；
-     - 新增同表列 `policy_epoch`（单调整数，受 Team `binding_version`、撤销与“忘记”推进）及 `cursors` JSONB（`%{session_id => %{"scanned_through_seq" => integer(), "clear_floor" => integer()}}`）。
+     - 为保证零停机滚动升级兼容（旧版节点依赖 `[:group_id]` 主键与 `tenant_erasure` 单列删除），保持 `[:group_id]` 主键与每 Group 单行不变，在同行新增 `policy_epoch`（单调整数，受 Team `binding_version`、撤销与“忘记”推进）及 `standing_memories` JSONB（按 `agent_id` 逻辑分区存储私有语句与 `cursors`，并独立存放工作区开关与速率/清理元数据；与 `DOMAIN_CONCEPTS.md` 完全一致）。
    - 语句结构（沿用 `StatementList` 原子操作与凭据脱敏）：
      ```elixir
      %{

@@ -553,12 +553,12 @@ fn pull_dialogs(owner : view::View, layer : comma_ui::Layer, m : comma_app_state
   d
 }
 
-// (what a surface of the Task's work reads, and when: as it comes to show (`again` counts what else shows it again), as
-// its Agent ends a turn, as the sandbox comes up or goes, as another scope is chosen)
-fn reads_changes(v : view::View, m : comma_app_state::AppModel, task : String, of~ : () -> String = fn() { "" }, again~ : () -> Int = fn() { 0 }) -> Unit {
+// (what a surface of the Task's work reads (its changes, or its `record`), and when: as it comes to show (`again` counts
+// what else shows it again), as its Agent ends a turn, as the sandbox comes up or goes, as another scope is chosen)
+fn reads_changes(v : view::View, m : comma_app_state::AppModel, task : String, of~ : () -> String = fn() { "" }, again~ : () -> Int = fn() { 0 }, record~ : Bool = false) -> Unit {
   let working = fn() { match m.coding_task(task) { Some(c) => c.working; None => false } }
   let place = fn() { match m.coding_task(task) { Some(c) => match c.sandbox { Some(s) => s.state; None => "" }; None => "" } }
-  let read = fn() { ask_work(m, comma_app_state::WorkCmd::ReadChanges(task, signals::untracked(of))) }
+  let read = fn() { ask_work(m, if record { comma_app_state::WorkCmd::ReadRecord(task) } else { comma_app_state::WorkCmd::ReadChanges(task, signals::untracked(of)) }) }
   let was = signals::ref_new(signals::untracked(fn() { (working(), place(), of(), again()) }))
   let _ = v.at_moment(0.0, read)
   v.reacts(fn() { (working(), place(), of(), again()) }, fn(now : (Bool, String, String, Int)) {
@@ -1330,6 +1330,292 @@ pub fn coding_pull_prompt(parent : view::View, f : Frame, id : String) -> Unit {
           }
           m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(pull_prompt_pref, sb.to_string()))))
         })
+      })
+    })
+  })
+}
+
+// --- In the Task's details: its execution record --------------------------------------------------------------------
+
+// (a count as `Intl.NumberFormat(locale, {notation: "compact"})` writes it: 1.2K, 12K, 1.2M; in Chinese by 万 and 亿
+// (1000万 below 1亿). Below 100 of a unit two digits show, else whole units; one rounded up to the next unit is said in it)
+fn compact_count(n : Int64, zh : Bool) -> String {
+  let units : Array[(Int64, String)] = if zh { [(1000000000000L, "万亿"), (100000000L, "亿"), (10000L, "万")] } else { [(1000000000000L, "T"), (1000000000L, "B"), (1000000L, "M"), (1000L, "K")] }
+  let mut shown = n.to_string()
+  for i, u in units {
+    if n < u.0 {
+      continue
+    }
+    let up = i > 0 && (n + u.0 / 2L) / u.0 >= units[i - 1].0 / u.0
+    let (size, unit) = if up { units[i - 1] } else { u }
+    let value = (n * 10L + size / 2L) / size
+    shown = if value >= 100L { ((n + size / 2L) / size).to_string() } else if value % 10L == 0L { (value / 10L).to_string() } else { (value / 10L).to_string() + "." + (value % 10L).to_string() }
+    shown = shown + unit
+    break
+  }
+  shown
+}
+
+// (`Intl.NumberFormat(locale, {style: "unit", unit: "second", unitDisplay: "narrow", maximumFractionDigits: 1})`)
+fn seconds_words(ms : Int64, zh : Bool) -> String {
+  let tenths = (ms + 50L) / 100L
+  (if tenths % 10L == 0L { (tenths / 10L).to_string() } else { (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() }) + (if zh { "秒" } else { "s" })
+}
+
+// (`firstLine`: a thinking's first line with words)
+fn first_words(text : String) -> String {
+  for line in text.split("\n") {
+    let l = line.to_string().trim(" \t\r").to_string()
+    if l != "" {
+      return l
+    }
+  }
+  ""
+}
+
+// (what the session's model calls used: the server's until the record is read, and while the sandbox cannot be read; a
+// Task's sessions added up by the server stand where the record counts only one of them)
+fn record_usage(c : comma_app_state::CodingTask) -> Option[comma_app_state::CodingUsageView] {
+  let kept = match c.sandbox { Some(s) => s.usage; None => None }
+  let slots = fn(u : Option[comma_app_state::CodingUsageView]) { match u { Some(x) => x.slots; None => 0 } }
+  match c.record {
+    Some(r) if slots(kept) > 1 && slots(r.usage) <= 1 => kept
+    Some(r) => if r.available || r.usage is Some(_) { r.usage } else { kept }
+    None => kept
+  }
+}
+
+// (UsageBlock (`.comma-task-coding-usage`, `gap-sm`): the tokens and calls over a bar of the cached, fresh and written
+// tokens, `h-xs gap-xxs rounded-full`, each part `min-w-xs` in its colour, and its legend, `gap-xxs`, each part's swatch
+// (`size-md rounded-xxs`), name, count (`text-tertiary`) and share (`w-5xl text-primary font-medium`, at the end))
+fn usage_block(parent : view::View, u : comma_app_state::CodingUsageView) -> Unit {
+  let zh = locale() == comma_i18n::Locale::ZhCn
+  let total = u.input + u.output
+  let fresh = if u.input - u.cached > 0L { u.input - u.cached } else { 0L }
+  let parts = [("coding_usage_cached", u.cached, fn() { comma_ui::colors().utility_blue_300 }), ("coding_usage_input", fresh, fn() { comma_ui::colors().utility_gray_300 }), ("coding_usage_output", u.output, fn() { comma_ui::colors().utility_success_300 })]
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.gap(view::Live::Is(comma_tokens::space_sm)).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("coding_history")))))
+    let _ = b.box(fn(line : view::View) -> Unit {
+      let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+      let _ = words_node(line, fn() { msg("coding_history_usage", args=[("tokens", compact_count(total, zh)), ("calls", compact_count(u.calls, zh))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+      if u.partial {
+        let _ = spring_node(line)
+        let _ = words_node(line, fn() { msg("coding_usage_partial") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+      }
+    })
+    if total <= 0L {
+      return
+    }
+    let _ = b.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).height(view::Live::Is(Some(comma_tokens::space_xs))).gap(view::Live::Is(comma_tokens::space_xxs)).radius(view::Live::Is(comma_tokens::radius_full)).clips(view::Live::Is(true)).points(view::Live::Is(false))
+      for part in parts {
+        if part.1 > 0L {
+          let _ = bar.box(fn(s : view::View) -> Unit { let _ = s.grow(view::Live::Is(part.1.to_double())).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(part.2)) })
+        }
+      }
+    })
+    let _ = b.box(fn(legend : view::View) -> Unit {
+      let _ = legend.gap(view::Live::Is(comma_tokens::space_xxs))
+      for part in parts {
+        let _ = legend.box(fn(li : view::View) -> Unit {
+          let _ = li.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+          let _ = li.box(fn(sw : view::View) -> Unit { let _ = sw.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_md))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_xxs)).ground(view::Live::By(part.2)) })
+          let _ = words_node(li, fn() { msg(part.0) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary })
+          let _ = spring_node(li)
+          let _ = li.box(fn(n : view::View) -> Unit { let _ = n.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(compact_count(part.1, zh)), color: comma_ui::colors().text_tertiary, tabular: Some(true) }] }), look=comma_ui::words_in(comma_tokens::type_mini)) })
+          let _ = li.box(fn(pc : view::View) -> Unit {
+            let pct = ((part.1 * 100L + total / 2L) / total).to_string() + "%"
+            let _ = pc.width(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(pct), color: comma_ui::colors().text_primary, tabular: Some(true) }] }), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium))
+          })
+        })
+      }
+    })
+  })
+}
+
+// (a detail's label (`.comma-task-coding-detail-label`): `px-lg py-sm text-xs text-tertiary`, a rule over it after a
+// block; a file's in mono)
+fn detail_label(d : view::View, words : String, ruled : Bool, mono~ : Bool = false) -> Unit {
+  if ruled {
+    let _ = d.box(fn(rule : view::View) -> Unit {
+      let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_default))).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+    })
+  }
+  let _ = d.box(fn(l : view::View) -> Unit {
+    let _ = l.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_lg, if ruled { comma_tokens::space_xxs } else { comma_tokens::space_sm })))
+    let _ = l.words_runs(view::Live::Is([text::Run::{ ..text::plain(words), mono }]), look=comma_ui::words_in(comma_tokens::type_mini, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+  })
+}
+
+// (StepRow's detail (`.comma-task-coding-detail`: `ms-[xl+md] mt-xs mb-sm rounded-md border border-secondary
+// bg-secondary`): a thinking's words (`.comma-task-coding-thinking`: `px-lg py-md text-xs text-tertiary`, wrapped), else
+// what the call did (StepBody) and what came out under Output)
+fn step_detail(parent : view::View, s : comma_app_state::CodingStepView) -> Unit {
+  let _ = parent.box(fn(d : view::View) -> Unit {
+    let _ = d.min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_md, comma_tokens::space_xs, 0.0, comma_tokens::space_sm))).radius(view::Live::Is(comma_tokens::radius_md)).clips(view::Live::Is(true))
+    comma_ui::face(d, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) })
+    if s.thinking {
+      let _ = d.box(fn(t : view::View) -> Unit {
+        let _ = t.padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md)))
+        let _ = words_node(t, fn() { s.text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+      })
+      return
+    }
+    let code = fn(lang : String, words : String) { let _ = code_block_node(d, lang, words, header=false, corner=0.0, collapsible=false) }
+    let diff = fn(words : String) {
+      let rows = comma_app_state::diff_rows(words)
+      let _ = d.box(fn(x : view::View) -> Unit { diff_lines(x, rows, 0, rows.length(), false, true) })
+    }
+    match s.body_kind {
+      "command" => code("bash", s.body)
+      "edit" => {
+        detail_label(d, s.path, false, mono=true)
+        diff(s.body)
+      }
+      "patch" => diff(s.body)
+      "read" => detail_label(d, s.path + (if s.lines != "" { " (" + s.lines + ")" } else { "" }), false, mono=true)
+      _ => {
+        let lead = s.body.trim(" \t\n\r").to_string()
+        code(if lead.starts_with("{") || lead.starts_with("[") { "json" } else if s.tool == "exec" { "js" } else { "text" }, s.body)
+      }
+    }
+    if s.result is Some(out) {
+      detail_label(d, msg("coding_history_output"), true)
+      code("text", out)
+    }
+  })
+}
+
+// (StepRow: its glyph (thinking dashed, running the loader, failed a cross in error, done a quiet check), its tool
+// (`text-primary`), what it worked on (mono `text-tertiary`, one line) and how it ended (`text-quaternary`, a failure
+// `text-error-primary`); pressed, its detail shows or hides)
+fn step_row(parent : view::View, s : comma_app_state::CodingStepView, open : Bool, toggle : () -> Unit) -> Unit {
+  let zh = locale() == comma_i18n::Locale::ZhCn
+  let title = if s.thinking { msg("coding_history_thinking") } else { s.tool }
+  let hint = if s.thinking { first_words(s.text) } else { s.hint }
+  let meta = if s.thinking { "" } else if s.pending { msg("coding_history_running") } else if s.failed { msg("coding_history_step_failed") } else if s.duration_ms >= 0L { seconds_words(s.duration_ms, zh) } else { "" }
+  let glyph = if s.thinking { "CircleDashedIcon" } else if s.pending { "LoaderIcon" } else if s.failed { "CircleXIcon" } else { "CircleCheckFilledIcon" }
+  activity_row(parent, ic(glyph), fn(t : view::View) {
+    let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_xs)).min_width(view::Live::Is(Some(0.0)))
+    let _ = words_node(t, fn() { title }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, max_lines=1)
+    if hint != "" {
+      let _ = t.box(fn(h : view::View) -> Unit {
+        let _ = h.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = h.words_runs(view::Live::Is([text::Run::{ ..text::plain(hint), mono: true }]), look=comma_ui::words_in(comma_tokens::type_mini, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+    }
+    if meta != "" {
+      let _ = t.box(fn(w : view::View) -> Unit {
+        let _ = w.shrink(view::Live::Is(0.0)).words_runs(view::Live::By(fn() { [text::Run::{ ..activity_time_run(meta), color: if s.failed { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_quaternary } }] }), look=comma_ui::words_in(comma_tokens::type_mini))
+      })
+    }
+  }, press=toggle, label=joined_by_dots([title, hint, meta]), failed=s.failed && !s.thinking)
+  if open {
+    step_detail(parent, s)
+  }
+}
+
+///|
+/// A coding Task's execution record in its details (CodingRecordSections): Execution, what its model calls used; then
+/// its changes; then its Activity, each request with the steps taken after it, a step opening what it did and what came
+/// out, more than 8 steps keeping their first 2 and last 3, and earlier pages read on request while the sandbox runs.
+/// Read as it comes to show, as its Agent ends a turn and as its sandbox comes up or goes; while the sandbox cannot be
+/// read, both say so. A Task with no repository shows what the server kept of its token use, then `otherwise`.
+pub fn coding_record_sections(p : view::View, f : Frame, id : String, otherwise : (view::View) -> Unit) -> Unit {
+  let m = f.model
+  let sandbox = fn() { match m.coding_task(id) { Some(c) => c.sandbox; None => None } }
+  let coded = fn() { match sandbox() { Some(s) => s.repo() != ""; None => false } }
+  p.show(fn() { !coded() }, at_once=true, fn(v : view::View) -> Unit {
+    v.show(fn() { match sandbox() { Some(s) => s.usage is Some(_); None => false } }, at_once=true, fn(u : view::View) -> Unit {
+      panel_section(u, fn() { msg("coding_history") }, fn(sec : view::View) {
+        sec.switch_by(fn() { (match sandbox() { Some(s) => s.usage; None => None }, locale()) }, fn(b : view::View, k : (Option[comma_app_state::CodingUsageView], comma_i18n::Locale)) -> Unit {
+          if k.0 is Some(x) {
+            usage_block(b, x)
+          }
+        })
+      })
+    })
+    otherwise(v)
+  })
+  p.show(coded, at_once=true, fn(v : view::View) -> Unit {
+    let record = fn() { match m.coding_task(id) { Some(c) => (c.record, c.record_failed, c.record_earlier); None => (None, false, false) } }
+    let place = fn() { match sandbox() { Some(s) => s.state; None => "" } }
+    reads_changes(v, m, id, record=true)
+    panel_section(v, fn() { msg("coding_history") }, fn(sec : view::View) {
+      sec.switch_by(fn() { (match m.coding_task(id) { Some(c) => record_usage(c); None => None }, record().0 is Some(_), match record().0 { Some(r) => r.available; None => false }, record().1, locale()) }, fn(b : view::View, k : (Option[comma_app_state::CodingUsageView], Bool, Bool, Bool, comma_i18n::Locale)) -> Unit {
+        let (usage, read_once, available, failed, _) = k
+        let _ = b.gap(view::Live::Is(comma_tokens::space_md))
+        if usage is Some(u) {
+          usage_block(b, u)
+        }
+        if failed {
+          panel_note(b, fn() { msg("coding_history_failed") }, warns=true)
+        }
+        if read_once && usage is None {
+          let _ = words_node(b, fn() { if available { msg("coding_usage_none") } else { msg("coding_record_unavailable") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+        }
+      })
+    })
+    coding_changes_section(v, f, id)
+    let open_steps : signals::Signal[Array[String]] = signals::signal([])
+    let all_steps : signals::Signal[Array[String]] = signals::signal([])
+    panel_section(v, fn() { msg("task_panel_activity") }, fn(sec : view::View) {
+      sec.switch_by(fn() { (record(), place() == "ready", open_steps.get(), all_steps.get(), m.clock.get() / 60000L, locale()) }, fn(list : view::View, k : ((Option[comma_app_state::CodingRecordView], Bool, Bool), Bool, Array[String], Array[String], Int64, comma_i18n::Locale)) -> Unit {
+        let (got, ready, opened, every, _, loc) = k
+        let (rec, _, earlier) = got
+        let r = match rec { Some(r) => r; None => return }
+        if r.requests.length() == 0 {
+          let _ = words_node(list, fn() { if r.available { msg("coding_activity_none") } else { msg("coding_record_unavailable") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
+          return
+        }
+        let zh = loc == comma_i18n::Locale::ZhCn
+        let now = signals::untracked(fn() { m.clock.get() })
+        // (earlier steps are read from the sandbox: none while it is not running)
+        if r.start > 0 && ready {
+          let _ = list.box(fn(li : view::View) -> Unit {
+            activity_hairline(li)
+            activity_row(li, ic(if earlier { "LoaderIcon" } else { "MoreHorizontalIcon" }), fn(t : view::View) {
+              let _ = words_node(t, fn() { msg("coding_history_earlier") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }, press=fn() { if !earlier { ask_work(m, comma_app_state::WorkCmd::ReadEarlierRecord(id)) } }, label=msg("coding_history_earlier"))
+          })
+        }
+        let toggle = fn(xs : signals::Signal[Array[String]], key : String) { comma_ui::cause(fn() { xs.set(toggled(signals::untracked(fn() { xs.get() }), key)) }) }
+        for i, q in r.requests {
+          let _ = list.box(fn(li : view::View) -> Unit {
+            if i < r.requests.length() - 1 {
+              activity_hairline(li)
+            }
+            match q.text {
+              Some(words) => {
+                let time = if q.at_ms > 0L { comma_app_state::task_time_label(q.at_ms, zh, !comma_app_state::same_local_day(q.at_ms, now)) } else { "" }
+                activity_row(li, ic("ChatBubbleIcon"), fn(t : view::View) { activity_request_words(t, words, time) })
+              }
+              None => ()
+            }
+            let _ = li.box(fn(ol : view::View) -> Unit {
+              let _ = ol.padding(view::Live::Is((comma_tokens::space_xl + comma_tokens::space_md, 0.0, 0.0, 0.0)))
+              let n = q.steps.length()
+              let hidden = if every.contains(q.key) { 0 } else { activity_fold(n, 8, 2, 3) }
+              for j, s in q.steps {
+                if hidden > 0 && j >= 2 && j < n - 3 {
+                  if j == 2 {
+                    let _ = ol.box(fn(fli : view::View) -> Unit {
+                      activity_hairline(fli)
+                      activity_fold_row(fli, msg("coding_history_more", args=[("count", counted(hidden))]), fn() { all_steps.set(toggled(signals::untracked(fn() { all_steps.get() }), q.key)) })
+                    })
+                  }
+                  continue
+                }
+                let _ = ol.box(fn(sli : view::View) -> Unit {
+                  if j < n - 1 {
+                    activity_hairline(sli)
+                  }
+                  step_row(sli, s, opened.contains(s.id), fn() { toggle(open_steps, s.id) })
+                })
+              }
+            })
+          })
+        }
       })
     })
   })

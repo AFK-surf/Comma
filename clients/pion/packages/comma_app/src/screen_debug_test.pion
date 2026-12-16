@@ -298,7 +298,7 @@ test "screen agent: a station from before keeps both on the stage once live; a l
 test "screen agent: a person's Android phone keeps Watch and Control in the toolbar; Control not allowed is disabled" {
   let sc = scripted_screen()
   sc.now.set(ScreenNow::ScreenLive)
-  sc.facts.set(ScreenFacts::{ agent: Some(false), phone: true, can_control: false })
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(false), phone: true, can_control: false })
   let t = screen_rig(sc, "", screen="android:R5CT")
   t.run_for(400.0)
   let control = t.get(view::Role::Button, label=msg("remote_screen_control"))
@@ -314,7 +314,7 @@ test "screen agent: a lease's end does not take a simulator that may not be driv
   sc.now.set(ScreenNow::ScreenLive)
   let t = screen_rig(sc, "", screen="simulator:A1")
   t.run_for(100.0)
-  sc.facts.set(ScreenFacts::{ agent: Some(false), phone: false, can_control: false })
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(false), phone: false, can_control: false })
   t.run_for(400.0)
   debug_assert(sc.chosen.length() == 0 && !sc.control.get(), "no instance to drive: left on Watch")
   t.dispose()

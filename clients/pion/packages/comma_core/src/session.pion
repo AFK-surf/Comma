@@ -986,6 +986,7 @@ fn Core::sign_out(self : Core) -> Unit {
     Some(l) => Some(l.session_id)
     None => None
   }
+  self.close_live_control_for_signout()
   self.retire_attempt()
   self.active_ref = None
   self.guest_handoff_in_flight = false
@@ -1444,6 +1445,7 @@ fn Core::add_account(self : Core) -> Unit {
     self.account_said("add_failed", "")
     return
   }
+  self.close_live_control_for_signout()
   let epoch = self.next_epoch()
   self.vault_change(VaultChange::Keep, VaultPending::KeepChange(epoch))
 }
@@ -1454,6 +1456,7 @@ fn Core::switch_account(self : Core, user_id : String) -> Unit {
   match self.kept_of(user_id) {
     Some(k) =>
       if ok_phase {
+        self.close_live_control_for_signout()
         self.retire_attempt()
         self.vault_change(VaultChange::Activate(k.ref_), VaultPending::ActivateChange(self.epoch, k.email))
       } else {

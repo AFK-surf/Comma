@@ -2,9 +2,15 @@ defmodule SalixIM.QuickCuaTask do
   @moduledoc """
   Single-hop Quick Control Computer Worker Task (`SalixIM.Conversations.quick_cua_task?/1`).
 
-  A text-only QCC call with a target `device_id` and authenticated `caller_user_id`
-  dispatches a Worker Task directly via `SalixIM.TaskPlacement.create_task_conversation/4`,
-  skipping the Router on both ingress and settlement:
+  An authenticated text-only call creates one direct Task for its target device.
+  The call queues commands during creation. Each follow-up supersedes the previous
+  delegation and uses the same Worker session. A follow-up to a Task in
+  `ready_for_review` reopens it as `active`. A device change or a closed Task
+  starts a new Task. When the call ends, a Task in review becomes `completed`
+  and an active Task becomes `cancelled`.
+
+  The Worker reply's source message sequence identifies the command it answered.
+  The call checks the delegation ID and `turn_seq` on progress and settlement.
 
     * The Task runs inside Salix with `voice_cua_mode: true` and `computer_use: true`,
       defaulting to `gpt-6.1-terra` (`low`) when organization policy and platform keys
@@ -35,6 +41,7 @@ defmodule SalixIM.QuickCuaTask do
   @settled ~w(ready_for_review completed failed cancelled archived)
   @with_result ~w(ready_for_review completed)
   @recoverable_stalls ~w(cannot_start vm_not_ready)
+  @max_title_app_graphemes 24
   @max_title_graphemes 60
   @max_summary_graphemes 160
 
@@ -63,7 +70,7 @@ defmodule SalixIM.QuickCuaTask do
          {:ok, text} <- required_string(attrs["text"]),
          {:ok, caller_user_id} <- required_string(attrs["caller_user_id"]) do
       active_app = optional_string(attrs["active_app"])
-      title = build_title(text)
+      title = build_title(text, active_app)
       content = build_content(text, device_id, active_app)
       client_request_id = "qcc:#{connect_id}:#{call_id}:#{delegation_id}"
 
@@ -77,6 +84,7 @@ defmodule SalixIM.QuickCuaTask do
           "voice_call_id" => call_id,
           "voice_connect_id" => connect_id,
           "voice_delegation_id" => delegation_id,
+          "voice_turn_seq" => 1,
           "voice_caller_user_id" => caller_user_id
         }
         |> put_present("voice_active_app", active_app)
@@ -133,6 +141,18 @@ defmodule SalixIM.QuickCuaTask do
   end
 
   def dispatch(_group_id, _router_agent_id, _attrs), do: {:fallback, :invalid_quick_cua_task}
+
+  defdelegate append_turn(group_id, task_id, router_id, attrs),
+    to: ConversationServer,
+    as: :append_quick_cua_turn
+
+  def close(group_id, task_id) do
+    ConversationServer.close_quick_cua_task(group_id, task_id)
+  rescue
+    _ -> :ok
+  catch
+    :exit, _ -> :ok
+  end
 
   @doc """
   Atomically cancels a direct QCC Task only if it is still `"active"`.
@@ -196,11 +216,26 @@ defmodule SalixIM.QuickCuaTask do
     :exit, _ -> nil
   end
 
+  @doc false
+  def current_worker_message?(_message, nil), do: true
+
+  def current_worker_message?(message, epoch) do
+    case TaskRequestTask.source_seq(message) do
+      n when is_integer(n) -> n >= epoch
+      _ -> false
+    end
+  end
+
   defp build_progress_event(conversation, message)
        when is_map(conversation) and is_map(message) do
     with true <- Conversations.quick_cua_task?(conversation),
          "active" <- conversation["status"],
          true <- worker_message?(message, conversation["task_worker_agent_id"]),
+         true <-
+           current_worker_message?(
+             message,
+             get_in(conversation, ["metadata", "voice_turn_epoch"])
+           ),
          summary when is_binary(summary) and summary != "" <- summarize_message(message) do
       build_event(conversation, :note, summary)
     else
@@ -316,6 +351,126 @@ defmodule SalixIM.QuickCuaTask do
   defp definite_pre_create_refusal?({:agent, _}), do: true
   defp definite_pre_create_refusal?(_other), do: false
 
+  # ---- Direct QCC Worker voice.present_file authorization ----
+
+  @doc """
+  Authorizes an active direct QCC Worker to call `voice.present_file` strictly for its own
+  bound `call_id`, `connect_id`, and `device_id` (server-fact fail-closed).
+  """
+  @spec authorize_present_file(map(), map(), String.t() | nil, map()) ::
+          {:ok,
+           %{
+             call_id: String.t(),
+             connect_id: String.t(),
+             device_id: String.t(),
+             caller_user_id: String.t()
+           }}
+          | :error
+  def authorize_present_file(
+        %{agent: %{"role" => "worker"}, group_id: group_id, agent_id: agent_id},
+        tool_context,
+        connect_id,
+        params
+      )
+      when is_binary(group_id) and group_id != "" and is_binary(agent_id) and agent_id != "" and
+             is_map(tool_context) and is_map(params) do
+    authorize_present_file_worker(group_id, agent_id, tool_context, connect_id, params)
+  end
+
+  def authorize_present_file(_scope, _tool_context, _connect_id, _params), do: :error
+
+  @doc false
+  def authorize_present_file_for_agent(group_id, agent_id, tool_context, connect_id, params)
+      when is_binary(group_id) and group_id != "" and is_binary(agent_id) and agent_id != "" and
+             is_map(tool_context) and is_map(params) do
+    case GroupDirectory.get_agent(agent_id) do
+      {:ok, %{"role" => "worker", "group_id" => ^group_id}} ->
+        authorize_present_file_worker(group_id, agent_id, tool_context, connect_id, params)
+
+      _ ->
+        :error
+    end
+  end
+
+  def authorize_present_file_for_agent(_group_id, _agent_id, _ctx, _connect_id, _params),
+    do: :error
+
+  @doc """
+  Returns the scoped `voice.present_file` discovery grant for an active direct QCC Worker
+  Task, or `[]` for all other agents/Tasks. Used by `SalixIM.Provider` so `im_router`
+  exposes ONLY `voice.present_file` and the bound `voice` connect to the active QCC Worker.
+  """
+  @spec discovery_requests(map(), map() | nil) :: [map()]
+  def discovery_requests(
+        %{agent: %{"role" => "worker"}, group_id: group_id, agent_id: agent_id},
+        tool_context
+      )
+      when is_binary(group_id) and group_id != "" and is_binary(agent_id) and agent_id != "" and
+             is_map(tool_context) do
+    case active_qcc_worker_binding(group_id, agent_id, tool_context) do
+      {:ok, %{call_id: call_id, connect_id: connect_id, device_id: device_id}} ->
+        [
+          %{
+            "provider" => "voice",
+            "connect_id" => connect_id,
+            "api" => "voice.present_file",
+            "params" => %{"call_id" => call_id, "device_id" => device_id}
+          }
+        ]
+
+      :error ->
+        []
+    end
+  end
+
+  def discovery_requests(_scope, _tool_context), do: []
+
+  defp active_qcc_worker_binding(group_id, agent_id, tool_context) do
+    origin = SalixStore.ActingPerson.origin(tool_context) || %{}
+
+    with "internal" <- origin["provider"],
+         "agent_task" <- origin["conversation_kind"],
+         ^group_id <- origin["agent_group_id"],
+         conv_id when is_binary(conv_id) and conv_id != "" <- origin["conversation_id"],
+         {:ok, task} <- Conversations.get_group_conversation_record(group_id, conv_id),
+         "agent_task" <- task["kind"],
+         "active" <- task["status"],
+         true <- Conversations.quick_cua_task?(task),
+         ^agent_id <- task["task_worker_agent_id"],
+         meta when is_map(meta) <- task["metadata"],
+         {:ok, bound_call_id} <- required_string(meta["voice_call_id"]),
+         {:ok, bound_connect_id} <- required_string(meta["voice_connect_id"]),
+         {:ok, bound_device_id} <- required_string(meta["voice_cua_device_id"]),
+         {:ok, caller_user_id} <- required_string(meta["voice_caller_user_id"]) do
+      {:ok,
+       %{
+         call_id: bound_call_id,
+         connect_id: bound_connect_id,
+         device_id: bound_device_id,
+         caller_user_id: caller_user_id
+       }}
+    else
+      _ -> :error
+    end
+  end
+
+  defp authorize_present_file_worker(group_id, agent_id, tool_context, connect_id, params) do
+    with {:ok,
+          %{
+            call_id: bound_call_id,
+            connect_id: bound_connect_id,
+            device_id: bound_device_id
+          } = binding} <- active_qcc_worker_binding(group_id, agent_id, tool_context),
+         true <- connect_id in [nil, "", bound_connect_id],
+         {:ok, req_device_id} <- required_string(params["device_id"]),
+         true <- req_device_id == bound_device_id,
+         true <- optional_string(params["call_id"]) in [nil, bound_call_id] do
+      {:ok, binding}
+    else
+      _ -> :error
+    end
+  end
+
   # ---- Settlement & event building ----
 
   defp settle_event_for_status(conversation, status, recent_messages)
@@ -325,7 +480,7 @@ defmodule SalixIM.QuickCuaTask do
   end
 
   defp settle_event_for_status(conversation, "failed", recent_messages) do
-    summary = latest_worker_summary(conversation, recent_messages) || "Couldn't finish."
+    summary = latest_worker_summary(conversation, recent_messages, true) || "Couldn't finish."
     build_event(conversation, :fail, summary)
   end
 
@@ -350,6 +505,7 @@ defmodule SalixIM.QuickCuaTask do
         |> put_present("text", text)
         |> put_present("task_id", task_id)
         |> put_present("delegation_id", delegation_id)
+        |> put_present("turn_seq", meta["voice_turn_seq"])
 
       %{
         call_id: call_id,
@@ -363,13 +519,26 @@ defmodule SalixIM.QuickCuaTask do
     end
   end
 
-  defp latest_worker_summary(conversation, recent_messages) do
+  defp latest_worker_summary(conversation, recent_messages, failed? \\ false) do
     worker = conversation["task_worker_agent_id"]
 
     case recent_messages.() do
       {:ok, messages} when is_list(messages) ->
+        epoch =
+          messages
+          |> Enum.reject(fn m ->
+            m["agent_id"] == worker or TaskRequestTask.non_reply_notice?(m)
+          end)
+          |> Enum.map(&(&1["seq"] || 0))
+          |> Enum.max(fn -> 0 end)
+
         messages
-        |> Enum.filter(&worker_message?(&1, worker))
+        |> Enum.filter(fn m ->
+          (m["seq"] || 0) > epoch and
+            worker_message?(m, worker) and
+            current_worker_message?(m, get_in(conversation, ["metadata", "voice_turn_epoch"])) and
+            (not failed? or get_in(m, ["metadata", "worker_task_failure"]) == true)
+        end)
         |> Enum.max_by(&(&1["seq"] || 0), fn -> nil end)
         |> summarize_message()
 
@@ -394,27 +563,98 @@ defmodule SalixIM.QuickCuaTask do
 
   defp summarize_message(_), do: nil
 
-  defp build_title(text) do
+  defp build_title(text, active_app) do
     single =
       text
       |> String.replace(~r/\s+/u, " ")
       |> String.trim()
 
-    truncate_graphemes(single, @max_title_graphemes)
+    app =
+      case active_app do
+        value when is_binary(value) ->
+          value
+          |> String.replace(~r/\s+/u, " ")
+          |> String.trim()
+
+        _ ->
+          nil
+      end
+
+    cjk? = Regex.match?(~r/[\x{3040}-\x{30FF}\x{3400}-\x{9FFF}\x{AC00}-\x{D7AF}]/u, single)
+    action = classify_title_action(single, cjk?)
+
+    title =
+      if is_binary(app) and app != "" and action not in ["打开应用", "Open"] do
+        bounded_app = truncate_graphemes(app, @max_title_app_graphemes)
+        label = action || if(cjk?, do: "电脑操作", else: "Control")
+        "#{bounded_app} · #{label}"
+      else
+        case action do
+          nil -> if(cjk?, do: "电脑操控", else: "Desktop Control")
+          label -> if(cjk?, do: "电脑 · #{label}", else: "Desktop · #{label}")
+        end
+      end
+
+    truncate_graphemes(title, @max_title_graphemes)
+  end
+
+  defp classify_title_action(text, cjk?) do
+    cleaned =
+      Regex.replace(
+        ~r/(?:不要|别|勿|无需|不用)(?:直接)?(?:回复|发消息|发送|发给|发邮件)|\b(?:don't|do\s+not|never)\s+(?:reply|send)\b/iu,
+        text,
+        " "
+      )
+
+    cond do
+      Regex.match?(~r/\b(?:reply|send|message)\b|回复|发消息|发送|发给|发邮件/iu, cleaned) ->
+        if(cjk?, do: "回复消息", else: "Reply")
+
+      Regex.match?(~r/\b(?:search|find|look\s+up|check|inspect)\b|查|找|搜索|看看|检查/iu, cleaned) ->
+        if(cjk?, do: "查看内容", else: "Check")
+
+      Regex.match?(~r/\b(?:open|switch|launch)\b|打开|切到|切回|切换/iu, cleaned) ->
+        if(cjk?, do: "打开应用", else: "Open")
+
+      Regex.match?(~r/\b(?:write|edit|draft|fill|type)\b|写|改|编辑|草稿|填|输入/iu, cleaned) ->
+        if(cjk?, do: "编辑内容", else: "Edit")
+
+      Regex.match?(~r/\b(?:scroll|read|summarize|summary)\b|翻|滚|总结|读|浏览/iu, cleaned) ->
+        if(cjk?, do: "浏览内容", else: "Review")
+
+      Regex.match?(~r/\b(?:click|select|tap|point)\b|点|选/iu, cleaned) ->
+        if(cjk?, do: "界面操作", else: "Interact")
+
+      true ->
+        nil
+    end
   end
 
   defp build_content(text, device_id, active_app) do
     context =
       %{"device_id" => device_id}
-      |> put_present("active_app", active_app)
-      |> Jason.encode!()
+      |> put_present(
+        "fallback",
+        if(is_binary(active_app) and active_app != "", do: %{"active_app" => active_app})
+      )
+      |> Jason.encode!(escape: :javascript_safe)
 
     """
     Quick Control Computer context: #{context}
 
     #{text}
 
-    Use `env.computer_use` on the named device to complete this request. If `active_app` is present, target it directly with `get_app_state` before listing apps. When finished, reply with one short plain sentence summarizing the outcome.
+    If the user answers a clarifying question, carry out the action they clarified.
+    If the user cancels, only corrects a slip, or gives no actionable request, reply briefly to confirm and stop.
+    If the requested app is unclear, ask which app to use. In either case, do not click, press keys, or type.
+    Use `env.computer_use` on `device_id` directly. Skip `device.list` and `action="help"`, and omit `environment`.
+    `fallback.active_app` only records which app had focus when the user spoke.
+    If the user names a target app or asks to open or switch to one, ignore `fallback.active_app`.
+    Call `env.computer_use(action="get_app_state", args={app: "<target app>"})` directly with the requested app name.
+    Use the target app's snapshot for its actions. Never redirect them to the previous window.
+    Only use `get_app_state` on `fallback.active_app` if present and the request concerns the current window or names no other app.
+    Batch deterministic UI steps into one `action="actions"` call (up to 20 steps). Skip unnecessary intermediate screenshots.
+    When finished, reply with one short plain sentence summarizing the outcome.
     """
     |> String.trim()
   end

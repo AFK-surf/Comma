@@ -755,7 +755,7 @@ export const chatMessageSchema = lazySchema(() =>
       /** A person's message as shown; absent on an agent's message and on one from another platform. */
       display: chatUserMessageDisplaySchema.optional(),
       error: z.string().optional(),
-      failureAction: z.enum(["billing"]).optional(),
+      failureAction: z.enum(["billing", "model"]).optional(),
       messageId: z.string(),
       sourceMessageIds: z.array(z.string().min(1)).optional(),
       /**
@@ -837,7 +837,7 @@ export const chatPendingSendSchema = lazySchema(() =>
     clientRequestId: z.string(),
     createdAt: z.number(),
     error: z.string().optional(),
-    failureAction: z.enum(["billing"]).optional(),
+    failureAction: z.enum(["billing", "model"]).optional(),
     skills: z.array(z.object({ location: z.string() })).optional(),
     replyToMessageId: z.string().optional(),
     /** The question card this message answers. */
@@ -1425,12 +1425,28 @@ export const chatReadUploadedGroupImageInputSchema = lazySchema(() =>
     .strict()
 );
 
+const attachmentFileNameEncoder = new TextEncoder();
+const attachmentPreviewFileNameSchema = () =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .max(chatAttachmentDownloadMaxFileNameBytes)
+    .refine(
+      (value) =>
+        attachmentFileNameEncoder.encode(value).byteLength <=
+        chatAttachmentDownloadMaxFileNameBytes,
+      {
+        message: `File name exceeds ${chatAttachmentDownloadMaxFileNameBytes} bytes.`,
+      }
+    );
+
 export const chatReadAgentBlobImageInputSchema = lazySchema(() =>
   z
     .object({
       agentId: z.string().min(1).max(160),
       blobRef: chatAgentImageBlobRefSchema,
-      fileName: z.string().trim().min(1).max(255),
+      fileName: attachmentPreviewFileNameSchema(),
       groupId: z.string().min(1).max(160),
       mediaType: z.enum(["image/png", "image/jpeg", "image/gif", "image/webp"]),
       source: z.literal("agent-blob"),
@@ -1450,14 +1466,14 @@ export const chatReadDraftUploadImageInputSchema = lazySchema(() =>
 );
 
 /**
- * An image a message carries by its place in it (`ChatAttachment.attachmentIndex`), with no other source to preview it
- * from: read where its conversation keeps it (Comma's server, or the station of a Task one hosts).
+ * An image a message carries by its place in it (`ChatAttachment.attachmentIndex`),
+ * authorized as the message itself is (Comma's server, or the station of a Task one hosts).
  */
 export const chatReadMessageImageInputSchema = lazySchema(() =>
   z
     .object({
       conversationId: z.string().min(1).max(160),
-      fileName: z.string().trim().min(1).max(255),
+      fileName: attachmentPreviewFileNameSchema(),
       groupId: z.string().min(1).max(160),
       index: z.number().int().nonnegative(),
       messageId: z.string().min(1).max(160),

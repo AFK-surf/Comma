@@ -248,7 +248,7 @@ pub fn screen_send_to_chat(m : comma_app_state::AppModel, png : Bytes, note : St
   }
   let (device, screen, name) = about
   let at_ms = signals::untracked(fn() { m.clock.get() })
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ thread, key, note, device, screen, name, at_ms }))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::StageScreenNote(comma_app_state::DraftScreenNote::{ thread, key, note, device, screen, name, at_ms, element: None }))))
   if opens {
     m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
   }

@@ -171,7 +171,7 @@ defmodule CommaWeb.ProactiveDirectHome do
 
   @doc """
   Builds the `direct_home` payload for a routine Arm-C direct delivery,
-  including shortened source link, optional Notebook footer, optional native
+  including shortened source link, optional native
   independent `ConversationQuestion` card (preferring a sanitized contextual
   `item["card"]` authored by screening, falling back to grounded execution
   targets `sandbox_pr`, `sandbox_repo`, or `new_station_task`), and bounded
@@ -199,16 +199,7 @@ defmodule CommaWeb.ProactiveDirectHome do
     human_title = Comma.ProviderDisplay.humanize_text(item["title"], item["facts"] || %{})
     human_excerpt = Comma.ProviderDisplay.humanize_text(item["excerpt"], item["facts"] || %{})
     short_title = shorten_link_label(human_title, item["app"] || item["toolkit"])
-    base_text = Proactive.message(String.trim(message), short_title, item["url"])
-    notebook = get_in(evidence, ["delivery", "notebook"])
-
-    visible_text =
-      if pool not in ~w(code signal prep) and is_binary(notebook) and notebook != "" do
-        base_text <> notebook_footer(zh?)
-      else
-        base_text
-      end
-
+    visible_text = Proactive.message(String.trim(message), short_title, item["url"])
     content = build_content(visible_text, item, pool, evidence["execution"], zh?)
 
     direct_meta =
@@ -308,12 +299,6 @@ defmodule CommaWeb.ProactiveDirectHome do
 
   defp fallback_label(label) when is_binary(label) and label != "", do: String.trim(label)
   defp fallback_label(_label), do: "Source"
-
-  defp notebook_footer(true),
-    do: "\n\n其余事项见 [Notebook.md](comma:system-file/Comma/Notebook.md)。"
-
-  defp notebook_footer(false),
-    do: "\n\nEverything else is in [Notebook.md](comma:system-file/Comma/Notebook.md)."
 
   @doc """
   Whether a proactive matter is eligible to carry a direct-delivery question

@@ -1,5 +1,14 @@
 defmodule BillingCore.Entitlements.Policy do
-  @moduledoc "Normalizer for billing entitlement policy snapshots."
+  @moduledoc """
+  Normalizer for billing entitlement policy snapshots.
+
+  `llm_models` stays in persisted grant snapshots and in the immutable
+  package-version terms comparison. It does not decide which hosted models an
+  account may use: `BillingCore.HostedModels` is that authority
+  (docs/billing-models.md#hosted-model-allowance). An unrestricted grant, such
+  as a signup grant, makes the merged `llm_models` unrestricted, so a model
+  limit written here would not hold.
+  """
 
   @default %{
     "version" => 1,

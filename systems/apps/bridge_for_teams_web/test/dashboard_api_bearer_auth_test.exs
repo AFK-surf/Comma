@@ -230,10 +230,8 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
       doc = %{"content" => "# Plan", "base_revision" => nil}
 
       for {method, path, body} <- [
-            {:post, "#{base}/operators/hire", hire},
             {:patch, "#{swarm}/operator", change},
             {:put, "#{swarm}/operator/docs/plan", doc},
-            {:post, "#{base}/%6Fperators/hire", hire},
             {:patch, "#{swarm}/%6Fperator", change},
             {:put, "#{swarm}/operator/%64ocs/plan", doc}
           ] do
@@ -246,9 +244,6 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
       assert [%{operator_role_template: nil}] =
                Repo.all(from(p in BridgeForTeams.Schema.Project, where: p.org_id == ^org.id))
 
-      assert %{"data" => %{"members" => [_ | _]}} =
-               bearer(token) |> get("#{base}/operators/hire-options") |> json_response(200)
-
       # Reached, not refused: this Swarm is no AI colleague.
       assert %{"error" => %{"code" => "operator_not_found"}} =
                bearer(token) |> get("#{swarm}/operator") |> json_response(404)
@@ -258,16 +253,17 @@ defmodule BridgeForTeamsWeb.DashboardAPIBearerAuthTest do
                |> post("#{swarm}/operator/pause", %{"paused" => true})
                |> json_response(404)
 
-      # On an AI colleague they answer (a pause with the real Salix:
+      # On an existing AI colleague they answer (a pause with the real Salix:
       # DashboardAPIOperatorsTest).
-      {:ok, _} = BridgeForTeams.Operators.update_operator(org, project, user, change)
+      {:ok, existing} = BridgeForTeams.Operators.hire(org, user, hire)
+      existing_swarm = "#{base}/projects/#{existing.id}"
 
       assert %{"data" => %{"operator" => %{"operator" => %{"role_template" => "custom"}}}} =
-               bearer(token) |> get("#{swarm}/operator") |> json_response(200)
+               bearer(token) |> get("#{existing_swarm}/operator") |> json_response(200)
 
       assert %{"data" => %{"paused" => false}} =
                bearer(token)
-               |> post("#{swarm}/operator/pause", %{"paused" => false})
+               |> post("#{existing_swarm}/operator/pause", %{"paused" => false})
                |> json_response(200)
     end
 

@@ -1047,6 +1047,8 @@ export interface ProductInboxItem extends TaskRef {
   latestAgentText?: string | undefined;
   title: string;
   status: string;
+  /** True while an optimistic status write (`tasks.setStatus` / `tasks.archive`) is still unsettled on this item. */
+  statusPending?: boolean | undefined;
   /** The section `status` folds into on every client (`taskStatusBucket`), and whether it failed. Said by the topic. */
   statusBucket?: TaskStatusBucket | undefined;
   statusFailed?: boolean | undefined;
@@ -3861,6 +3863,15 @@ export interface TeamAdminSeats {
   /** Managed orgs only. */
   remaining_seats: number | null;
   over_purchased_seats: boolean;
+  /**
+   * The most members the org may have now: the seats paid for, narrowed at once by a decrease waiting for renewal or
+   * an increase not paid yet. Null when the org is not limited by seats (managed elsewhere, or seats not sold).
+   */
+  seat_limit?: number | null | undefined;
+  /** The seat count a change under way asks for (a decrease waiting for renewal, or an increase waiting for payment). */
+  pending_target?: number | null | undefined;
+  /** The operation key of that change, for an owner or admin to resume it with the same key. */
+  pending_operation_key?: string | null | undefined;
   active_bindings_count: number;
   pending_bindings_count: number;
 }
@@ -3868,6 +3879,12 @@ export interface TeamAdminSeats {
 export interface TeamAdminCapabilities {
   can_update_org: boolean;
   can_manage_members: boolean;
+  /** Whether an invitation now has a free seat. Absent from an older server, which did not limit by seats. */
+  can_invite?: boolean | undefined;
+  /** Whether the viewer may buy, add or remove self-serve seats (`teamAdmin.seatCheckout`, `teamAdmin.changeSeats`). */
+  can_manage_seats?: boolean | undefined;
+  /** Whether the org still sells credit top-ups; false once its seats are sold by the seat. */
+  can_topup?: boolean | undefined;
   can_manage_models: boolean;
   /** False for the org's only owner, who must hand the role on first. */
   can_leave_org: boolean;
@@ -3938,8 +3955,14 @@ export type TeamAdminExhaustion =
 
 export interface TeamAdminUsage {
   billing_tier: "managed" | "self_serve" | "unmanaged" | null;
-  /** A self-serve org: the place to offer the upgrade to a managed plan. */
-  upgrade_placeholder: boolean;
+  /** An older self-serve org without seat billing. Kept for older servers; the seat fields say the rest. */
+  upgrade_placeholder?: boolean | undefined;
+  /**
+   * The Stripe status of the self-serve seat subscription (`active`, `past_due`, `unpaid`, `paused`, `trialing`), or
+   * null when none runs: the org buys its first seats through `teamAdmin.seatCheckout`.
+   */
+  seat_subscription_status?: string | null | undefined;
+  can_topup?: boolean | undefined;
   payer_label_kind: string;
   /** False while the usage snapshot cannot be read. */
   available: boolean;
@@ -4089,6 +4112,21 @@ export interface TeamWorkspaceLeft {
 
 /** A member write's answer as CFT gives it (`member`, `outcome`, `removed`, `sync`); read again after it. */
 export type TeamAdminMemberWrite = Record<string, unknown>;
+
+/** A Stripe page to open: the first seats' checkout or the seat subscription's portal. */
+export interface TeamSeatSession {
+  url: string;
+}
+
+/**
+ * A seat change the server took. `pending` is an increase whose prorated invoice waits for payment (Stripe keeps it
+ * for 23 hours): `quantity` is still the seats paid for, and no other change is taken until it settles.
+ */
+export interface TeamSeatChange {
+  operation_key: string;
+  quantity: number;
+  pending: boolean;
+}
 
 /** The signed-in account's profile. `locale`: the account's app language, null until a device reports one. */
 export interface Profile {
@@ -4773,6 +4811,8 @@ export interface TaskSummary {
   /** The section `status` folds into on every client (`taskStatusBucket`), and whether it failed. Said by the topic. */
   status_bucket?: TaskStatusBucket | undefined;
   status_failed?: boolean | undefined;
+  /** True while an optimistic status write (`tasks.setStatus` / `tasks.archive`) is still unsettled. */
+  status_pending?: boolean | undefined;
   title: string;
   /** The version an archive names. */
   updated_at?: number | undefined;
@@ -6077,6 +6117,30 @@ export interface Calls {
   "teamAdmin.removeMember": {
     params: { workspace: string; bftUserId: string };
     result: TeamAdminMemberWrite;
+  };
+  /**
+   * The Stripe checkout of a self-serve org's first seats (`quantity` at least the members it has, and at least 1).
+   * Fails with `team_seat_limit_reached` (detail `seat_limit`, `occupied_seats`) under that, or
+   * `subscription_already_exists` / `subscription_checkout_pending` when seats are already sold or being bought.
+   */
+  "teamAdmin.seatCheckout": {
+    params: { workspace: string; quantity: number };
+    result: TeamSeatSession;
+  };
+  /**
+   * Sets the seat count of a running seat subscription. An increase is charged at once (prorated); a decrease applies
+   * at renewal and narrows the seat limit at once. `operationKey` (8–100 of `A-Za-z0-9_-`) names one intent: a retry
+   * of it sends the same key. Fails with `team_seat_change_unknown` (503, detail `operation_key`) when the outcome is
+   * not known yet: send the same key and quantity again.
+   */
+  "teamAdmin.changeSeats": {
+    params: { workspace: string; quantity: number; operationKey: string };
+    result: TeamSeatChange;
+  };
+  /** The Stripe portal of the seat subscription: invoices, payment method, cancel. */
+  "teamAdmin.seatPortal": {
+    params: { workspace: string };
+    result: TeamSeatSession;
   };
   /**
    * Whether a new Team Workspace can take `slug` (`GET /v1/comma/me/team-workspaces/slug-availability`). A slug out of

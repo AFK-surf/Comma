@@ -1954,6 +1954,11 @@ async function createElectronMainContext() {
       rendererURL,
       "/browser-inspection-composer"
     ),
+    createBrowserAgentControlOverlayView: () =>
+      new WebContentsView({
+        webPreferences: BROWSER_INSPECTION_COMPOSER_WEB_PREFERENCES,
+      }),
+    browserAgentControlOverlayUrl: withHashRoute(rendererURL, "/browser-agent-control"),
     createPeerMessageChannel: () => new MessageChannelMain(),
     createWindowCommands: ({ surfaces, webContentsRegistry }) =>
       new NativeWindowCommandService({

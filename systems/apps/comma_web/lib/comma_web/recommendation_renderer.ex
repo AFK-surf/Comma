@@ -675,6 +675,24 @@ defmodule CommaWeb.RecommendationRenderer do
     |> Map.delete("response_format")
   end
 
+  @doc """
+  One toolless, bounded Router call for the default-off personal Proactive V2
+  shadow engine (`CommaWeb.ProactiveAttentionV2`). Reuses `proactive_prd_options/4`
+  so metering uses `settlement: "record"` (no credit charge) and replaces any
+  smaller template `max_tokens` default.
+  """
+  def proactive_attention_v2(workspace, model, messages, max_tokens, timeout_ms, opts \\ []) do
+    entrypoint = Keyword.get(opts, :entrypoint, "comma_proactive_v2_shadow")
+
+    run_llm_job(workspace, model, timeout_ms, fn llm_opts, billing ->
+      judgment_request(
+        workspace,
+        messages,
+        proactive_prd_options(llm_opts, billing, max_tokens, entrypoint)
+      )
+    end)
+  end
+
   def proactive_image_brief(workspace, model, input, max_tokens, timeout_ms, owner_id \\ nil) do
     msgs = [
       %{role: "system", content: CommaWeb.ProactiveImage.instructions()},

@@ -709,6 +709,26 @@ describe("buying through the app's store", () => {
     expect(t.api.seen("GET", summaryPath())).toHaveLength(2);
   });
 
+  it("prices only the plans the store sells: a Stripe-only plan has no store price, so the phone offers no purchase of it", async () => {
+    const t = storeSetup();
+    const webOnly = {
+      ...plan,
+      plan_key: "comma_personal_monthly_v1",
+      package_code: "comma_personal",
+      apple_product_id: null,
+    };
+    t.api.on("GET", plansPath, { data: [storePlan, webOnly] });
+    const page = t.watch<BillingValue>({ topic: "billing" });
+    await t.time.pass(100);
+    expect(page()).toMatchObject({
+      status: "ready",
+      store: { provider: "apple", prices: { monthly: "$12.99" } },
+    });
+    const prices = (page() as { store: { prices: Record<string, string> } }).store
+      .prices;
+    expect(Object.keys(prices)).toEqual(["monthly"]);
+  });
+
   it("reports nothing for a purchase given up or waiting for approval", async () => {
     const t = storeSetup();
     for (const status of ["cancelled", "pending"] as const) {

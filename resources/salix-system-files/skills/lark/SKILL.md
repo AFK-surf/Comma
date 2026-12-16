@@ -1,7 +1,8 @@
 ---
 name: lark
-description: "Lark (larksuite.com): groups, members, cloud documents, wiki pages, Base and spreadsheet reads, and Minutes through the Lark connect; writes to sheets and Base, calendar, tasks, approvals, and mail through the official Lark CLI."
+description: "Lark (larksuite.com) only (do not use for unspecified-platform messaging, DMs, or other platforms such as Slack): groups, members, cloud documents, wiki pages, Base and spreadsheet reads, and Minutes through an active Lark connect; writes to sheets and Base, calendar, tasks, approvals, and mail through the official Lark CLI."
 activation: per-message
+requires_capability: im_connect:lark
 ---
 
 Shared procedure: `/.runtime/skills/service-access/SKILL.md`.

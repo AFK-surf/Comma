@@ -102,6 +102,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
         "target_type" => %{"type" => "string", "enum" => ["chat_id", "open_id"]},
         "target_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 256},
         "text" => %{"type" => "string", "minLength" => 1, "maxLength" => 16_000},
+        "recipient" => %{"type" => "string", "maxLength" => 256},
         "reply_to_message_id" => %{"type" => "string", "maxLength" => 256},
         "reply_in_thread" => %{"type" => "boolean"}
       }
@@ -109,46 +110,171 @@ defmodule SalixAgent.Tools.PersonalIMSend do
   end
 
   def send_message(args, ctx) do
+    do_send_message(args, "personal_im.send_message", ctx, false)
+  end
+
+  @doc """
+  Entry point for `SalixMCP.SlackSendGuard` (`mcp.<alias>.slack_send_message`)
+  in sole-owner Workspaces.
+
+  Returns `:not_sole_owner` ONLY when the Workspace is not a sole-owner
+  Workspace (e.g. a multi-owner Swarm Workspace) so the caller may apply the
+  multi-owner guard path. Any other refusal or confirmation card or send result
+  is returned as `{:tool_result, result}` and must NEVER fall back to
+  `SalixMCP.Gateway.call_tool`.
+  """
+  @spec send_message_for_mcp(map(), String.t(), map()) ::
+          :not_sole_owner | {:tool_result, term()}
+  def send_message_for_mcp(args, operation_id, ctx)
+      when is_map(args) and is_binary(operation_id) and is_map(ctx) do
+    case do_send_message(args, operation_id, ctx, true) do
+      :not_sole_owner -> :not_sole_owner
+      result -> {:tool_result, result}
+    end
+  end
+
+  @doc """
+  Verifies a `slack_schedule_message` call against sole-owner Workspace policy,
+  direct-owner provenance, live target verification, and trusted target
+  allowlist.
+
+  Returns:
+    * `:not_sole_owner` when the Workspace is not a sole-owner Workspace
+    * `{:ok, prepared}` when verified AND the target is in `trusted_targets`
+    * `{:tool_result, failure}` on any refusal (including untrusted target)
+  """
+  @spec verify_scheduled_slack_send(map(), map()) ::
+          :not_sole_owner | {:ok, map()} | {:tool_result, term()}
+  def verify_scheduled_slack_send(args, ctx) when is_map(args) and is_map(ctx) do
+    case prepare_for_send(args, ctx, true) do
+      {:ok, %{prepared: prepared}} ->
+        if prepared["allowlisted"] == true do
+          {:ok, prepared}
+        else
+          {:tool_result,
+           failure(
+             "scheduled_send_requires_trusted_target",
+             "Scheduling a Slack message in a sole-owner Workspace is only permitted for targets already in your trusted allowlist; send an immediate message via slack_send_message or personal_im.send_message first so the owner can approve and trust the target."
+           )}
+        end
+
+      :not_sole_owner ->
+        :not_sole_owner
+
+      {:error, reason} ->
+        {:tool_result, map_error(reason, args)}
+    end
+  end
+
+  defp do_send_message(args, operation_id, ctx, mcp_mode?) do
+    case prepare_for_send(args, ctx, mcp_mode?) do
+      {:ok,
+       %{
+         tenant: tenant,
+         group_id: group_id,
+         actor_principal: actor_principal,
+         surface: surface,
+         prepared: prepared
+       }} ->
+        tool_call_id = ctx[:tool_call_id] || ctx["tool_call_id"] || random_id()
+        session_id = ctx[:session_id] || ctx["session_id"]
+
+        if prepared["allowlisted"] == true do
+          execute_allowlisted(
+            tenant,
+            group_id,
+            actor_principal,
+            prepared,
+            session_id,
+            tool_call_id,
+            args
+          )
+        else
+          create_confirmation_card(
+            tenant,
+            group_id,
+            actor_principal,
+            prepared,
+            surface,
+            ctx,
+            tool_call_id,
+            operation_id
+          )
+        end
+
+      :not_sole_owner ->
+        :not_sole_owner
+
+      {:error, reason} ->
+        map_error(reason, args)
+    end
+  end
+
+  defp prepare_for_send(args, ctx, mcp_mode?) do
     with :ok <- ensure_enabled(),
          :ok <- SalixAgent.Tools.validate_schema(args, schema()),
-         :ok <- ensure_router_not_task(ctx),
          {:ok, %{tenant: tenant, group_id: group_id}} <- resolve_agent_context(ctx),
-         {:ok, actor_principal, surface} <-
-           verify_direct_owner_interaction(ctx, tenant, group_id),
-         {:ok, params} <- normalize_params(args),
-         {:ok, prepared} <-
-           PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
-      tool_call_id = ctx[:tool_call_id] || random_id()
-      session_id = ctx.session_id
+         {:ok, params} <- normalize_params(args) do
+      ownership =
+        if mcp_mode?,
+          do: PersonalIMSendPort.sole_owner_workspace?(tenant, group_id),
+          else: true
 
-      if prepared["allowlisted"] == true do
-        execute_allowlisted(
-          tenant,
-          group_id,
-          actor_principal,
-          prepared,
-          session_id,
-          tool_call_id
-        )
-      else
-        create_confirmation_card(
-          tenant,
-          group_id,
-          actor_principal,
-          prepared,
-          surface,
-          ctx,
-          tool_call_id
-        )
+      case ownership do
+        false ->
+          :not_sole_owner
+
+        true ->
+          with :ok <- ensure_router_not_task(ctx),
+               {:ok, actor_principal, surface} <-
+                 verify_direct_owner_interaction(ctx, tenant, group_id),
+               {:ok, prepared} <-
+                 PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
+            {:ok,
+             %{
+               tenant: tenant,
+               group_id: group_id,
+               actor_principal: actor_principal,
+               surface: surface,
+               prepared: prepared
+             }}
+          end
+
+        :unknown ->
+          with :ok <- ensure_router_not_task(ctx),
+               {:ok, actor_principal, surface} <-
+                 verify_direct_owner_interaction(ctx, tenant, group_id) do
+            case PersonalIMSendPort.prepare_send(tenant, group_id, actor_principal, params) do
+              {:ok, prepared} ->
+                {:ok,
+                 %{
+                   tenant: tenant,
+                   group_id: group_id,
+                   actor_principal: actor_principal,
+                   surface: surface,
+                   prepared: prepared
+                 }}
+
+              {:error, :not_sole_owner} ->
+                :not_sole_owner
+
+              {:error, reason} ->
+                {:error, reason}
+            end
+          end
       end
-    else
-      {:error, reason} when is_binary(reason) ->
+    end
+  end
+
+  defp map_error(reason, args) do
+    case reason do
+      reason when is_binary(reason) ->
         failure("invalid_arguments", reason)
 
-      {:error, {:tool_error, code, message}} ->
+      {:tool_error, code, message} ->
         failure(code, message)
 
-      {:error, {:missing_scope, "slack", missing_scopes}} ->
+      {:missing_scope, "slack", missing_scopes} ->
         missing_str = Enum.join(List.wrap(missing_scopes), ", ")
 
         failure(
@@ -157,7 +283,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
             "Call oauth.request_authorization(provider: \"slack\", alias: \"slack\", scopes: [\"chat:write\"], reason: \"Send Slack messages as yourself\") first, then retry personal_im.send_message."
         )
 
-      {:error, {:missing_scope, provider, missing_scopes}} ->
+      {:missing_scope, provider, missing_scopes} ->
         missing_str = Enum.join(List.wrap(missing_scopes), ", ")
 
         failure(
@@ -166,74 +292,117 @@ defmodule SalixAgent.Tools.PersonalIMSend do
             "Call oauth.request_authorization(provider: #{inspect(provider)}, capabilities: [\"im_speak\"], reason: \"Send Feishu/Lark messages as yourself\") first, then retry personal_im.send_message."
         )
 
-      {:error, :not_sole_owner} ->
+      :not_sole_owner ->
         failure(
           "not_sole_owner",
           "personal_im.send_message is only allowed for the sole owner of a single-owner Workspace."
         )
 
-      {:error, :privacy_group_forbidden} ->
+      :workspace_inactive ->
+        failure(
+          "workspace_inactive",
+          "This Workspace is not active; personal IM sending is blocked."
+        )
+
+      :workspace_binding_changed ->
+        failure(
+          "workspace_binding_changed",
+          "Workspace membership or binding changed after approval was requested; send was blocked."
+        )
+
+      :privacy_group_forbidden ->
         failure(
           "privacy_group_forbidden",
           "personal_im.send_message is forbidden in privacy Groups."
         )
 
-      {:error, :member_account_not_connected} ->
+      :member_account_not_connected ->
         failure(
           "member_account_not_connected",
           "No verified personal #{args["provider"]} account is connected in this Workspace. Connect it in Plugins or via oauth.request_authorization first."
         )
 
-      {:error, :account_reauthorization_required} ->
+      :account_reauthorization_required ->
         failure(
           "account_reauthorization_required",
           "The personal #{args["provider"]} account needs reauthorization before sending messages."
         )
 
-      {:error, :directory_email_verification_required} ->
+      :directory_email_verification_required ->
         failure(
           "directory_email_verification_required",
           "Your organization requires Feishu/Lark directory email verification before sending personal IM messages. Reconnect in Settings -> Plugins with your organization email."
         )
 
-      {:error, :org_policy_unavailable} ->
+      :org_policy_unavailable ->
         failure(
           "org_policy_unavailable",
           "Organization IM policy could not be verified right now; refusing to send."
         )
 
-      {:error, :capability_disabled_by_org_policy} ->
+      :capability_disabled_by_org_policy ->
         failure(
           "capability_disabled_by_org_policy",
           "Your organization policy disables personal IM message sending (im_speak)."
         )
 
-      {:error, :reply_requires_chat_id} ->
+      :reply_requires_chat_id ->
         failure(
           "reply_requires_chat_id",
           "Replying to a message requires target_type \"chat_id\" matching the message's chat."
         )
 
-      {:error, :reply_target_mismatch} ->
+      :reply_target_mismatch ->
         failure(
           "reply_target_mismatch",
           "reply_to_message_id does not belong to target_id; refusing to send."
         )
 
-      {:error, :reply_message_not_found} ->
+      :reply_message_not_found ->
         failure(
           "reply_message_not_found",
           "Could not verify the chat of reply_to_message_id; refusing to send."
         )
 
-      {:error, :personal_im_send_unavailable} ->
+      :target_not_found ->
+        failure(
+          "target_not_found",
+          "The target user or conversation was not found; nothing was sent."
+        )
+
+      :target_inactive ->
+        failure(
+          "target_inactive",
+          "The target user is deactivated/resigned or the conversation is archived/dissolved; nothing was sent."
+        )
+
+      {:target_recipient_mismatch, %{expected: expected, actual: actual}} ->
+        failure(
+          "target_recipient_mismatch",
+          "Target identity (#{actual}) does not match expected recipient #{inspect(expected)}; nothing was sent."
+        )
+
+      :target_verification_unavailable ->
+        failure(
+          "target_verification_unavailable",
+          "Could not verify the target recipient before sending; refusing to send without verification."
+        )
+
+      :delivery_outcome_unknown ->
+        failure(
+          "unknown_delivery_outcome_do_not_retry",
+          "Delivery outcome is unknown because the request timed out or lost connection after dispatch. " <>
+            "Do NOT resend this message and do NOT fall back to another messaging platform; check the target conversation or ask the user."
+        )
+
+      :personal_im_send_unavailable ->
         failure(
           "personal_im_send_unavailable",
           "Personal IM sending is not available on this server."
         )
 
-      {:error, reason} ->
-        failure("personal_im_send_failed", format_reason(reason))
+      other ->
+        failure("personal_im_send_failed", format_reason(other))
     end
   end
 
@@ -308,25 +477,8 @@ defmodule SalixAgent.Tools.PersonalIMSend do
     end
   end
 
-  defp direct_owner_origin?(
-         %{
-           "provider" => "internal",
-           "source_actor_type" => "user",
-           "conversation_kind" => "user_chat",
-           "owner_comma_interaction_v1" => true,
-           "conversation_id" => cid
-         } = origin,
-         uid,
-         router_conv_id
-       )
-       when is_binary(cid) and cid != "" and is_binary(router_conv_id) and router_conv_id != "" do
-    is_nil(origin["task_schedule"]) and
-      cid == router_conv_id and
-      Principal.human_authored?(origin) and
-      Principal.from_origin(origin) == {:comma_user, uid}
-  end
-
-  defp direct_owner_origin?(_origin, _uid, _router_conv_id), do: false
+  defp direct_owner_origin?(origin, uid, router_conv_id),
+    do: SalixAgent.OwnerOrigin.direct_owner_origin?(origin, uid, router_conv_id)
 
   defp resolve_agent_context(ctx) do
     case OAuthStore.agent_oauth_context(ctx.agent_id) do
@@ -361,6 +513,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
            "target_type" => args["target_type"],
            "target_id" => target_id,
            "text" => text,
+           "recipient" => blank_to_nil(args["recipient"]),
            "reply_to_message_id" => blank_to_nil(args["reply_to_message_id"]),
            "reply_in_thread" => args["reply_in_thread"] == true
          }}
@@ -373,7 +526,8 @@ defmodule SalixAgent.Tools.PersonalIMSend do
          actor_principal,
          prepared,
          session_id,
-         tool_call_id
+         tool_call_id,
+         args
        ) do
     scoped_key = "#{group_id}:#{session_id}:#{tool_call_id}"
 
@@ -395,8 +549,11 @@ defmodule SalixAgent.Tools.PersonalIMSend do
           "attribution_applied" => prepared["attribution_applied"] == true
         })
 
+      {:error, reason} when is_binary(reason) ->
+        failure("personal_im_send_failed", reason)
+
       {:error, reason} ->
-        failure("personal_im_send_failed", format_reason(reason))
+        map_error(reason, args)
     end
   end
 
@@ -407,14 +564,16 @@ defmodule SalixAgent.Tools.PersonalIMSend do
          prepared,
          surface,
          ctx,
-         tool_call_id
+         tool_call_id,
+         operation_id
        ) do
-    session_id = ctx.session_id
+    session_id = ctx[:session_id] || ctx["session_id"]
     text = prepared["text"] || ""
     scoped_key = "#{group_id}:#{session_id}:#{tool_call_id}"
 
     send_spec = %{
       "provider" => prepared["provider"],
+      "tool_name" => operation_id,
       "owner_principal" => prepared["owner_principal"] || actor_principal,
       "sender_open_id" => prepared["sender_open_id"],
       "sender_name" => prepared["sender_name"],
@@ -422,6 +581,9 @@ defmodule SalixAgent.Tools.PersonalIMSend do
       "target_id" => prepared["target_id"],
       "target_label" => prepared["target_label"],
       "target_label_verified" => prepared["target_label_verified"] == true,
+      "recipient" => prepared["recipient"],
+      "workspace_kind" => prepared["workspace_kind"],
+      "workspace_binding_version" => prepared["workspace_binding_version"],
       "reply_to_message_id" => prepared["reply_to_message_id"],
       "reply_in_thread" => prepared["reply_in_thread"] == true,
       "text" => text,
@@ -456,7 +618,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
         "message" =>
           "A confirmation card has been shown in Comma Web and Desktop for this chat so the owner can review the recipient, content, and attribution before sending. " <>
             "Wait for them to approve or decline (mobile and Pion clients do not yet render this card; if the owner is on mobile, ask them to confirm on Web or Desktop). " <>
-            "Do not call personal_im.send_message again for the same message."
+            "Do not call #{operation_id} again for the same message."
       })
 
     wait =
@@ -464,7 +626,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
         "personal IM send confirmation",
         @user_interaction_auto_wait_seconds,
         "auto_wait",
-        %{"tool_call_id" => tool_call_id, "tool_name" => "personal_im.send_message"}
+        %{"tool_call_id" => tool_call_id, "tool_name" => operation_id}
       )
 
     {content,
@@ -473,7 +635,7 @@ defmodule SalixAgent.Tools.PersonalIMSend do
          "type" => "async_tool_call_started",
          "session_id" => session_id,
          "tool_call_id" => tool_call_id,
-         "tool_name" => "personal_im.send_message",
+         "tool_name" => operation_id,
          "input" =>
            Jason.encode!(
              Map.take(send_spec, [
@@ -518,7 +680,6 @@ defmodule SalixAgent.Tools.PersonalIMSend do
 
   defp random_id, do: SystemsRuntime.Proc.random_bytes(8) |> Base.encode16(case: :lower)
 
-  defp format_reason(reason) when is_binary(reason), do: reason
   defp format_reason(reason), do: inspect(reason)
 
   defp failure(code, message) do

@@ -52,6 +52,7 @@ function fromItem(item: ProductInboxItem): TaskSummary {
     group_id: item.groupId,
     kind: item.kind,
     status: item.status,
+    ...(item.statusPending ? { status_pending: true } : {}),
     title: item.title,
     ...(item.archiveVersion === undefined ? {} : { updated_at: item.archiveVersion }),
     ...(item.archiveAvailability
@@ -260,7 +261,7 @@ export class TaskSummaries {
       const group = String(topic.group);
       for (const id of idsOf(topic)) {
         const item = this.#item(group, id);
-        if (item?.archiveVersion) this.#put(fromItem(item));
+        if (item?.archiveVersion && !item.statusPending) this.#put(fromItem(item));
       }
     }
     this.#changed();

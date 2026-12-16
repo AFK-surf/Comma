@@ -111,7 +111,7 @@ pub struct OsSystem {
 
 ///|
 /// The OS presence for `bridge` (`mac` where the grants are the system's to give); read once now unless `defer_location`
-/// defers the CoreLocation status read to `attach_location`'s background worker (never blocking the render thread).
+/// defers CoreLocation and EventKit status reads to `attach_location`'s background worker (never blocking the render thread).
 pub fn install_os_system(
   bridge : comma_bridge::Bridge,
   ports~ : OsPorts = os_ports(),
@@ -124,12 +124,12 @@ pub fn install_os_system(
   if !defer_location {
     o.refresh()
   } else {
-    o.refresh_non_location()
+    o.refresh_hostapi_permissions()
   }
   o
 }
 
-fn OsSystem::refresh_non_location(self : OsSystem) -> Unit {
+fn OsSystem::refresh_hostapi_permissions(self : OsSystem) -> Unit {
   let m = self.bridge.model
   self.reads = self.reads + 1
   let now = signals::untracked(fn() { m.host_permissions.get() })
@@ -143,7 +143,7 @@ fn OsSystem::refresh_non_location(self : OsSystem) -> Unit {
       notifications: notice_perm_of((self.ports.notices)()),
       microphone: mic,
       camera: perm_of((self.ports.status)(hostapi::SystemPermission::Camera)),
-      calendar: perm_of((self.ports.calendar_status)()),
+      calendar: now.calendar,
       location: now.location,
     }
   } else {
@@ -166,12 +166,12 @@ fn OsSystem::refresh_non_location(self : OsSystem) -> Unit {
 
 ///|
 /// The grants read again from the system: the model's `host_permissions` and Settings › Permissions' rows, each set only
-/// where it changed. When `loc_worker` is attached, CoreLocation status is queried off the render thread via
+/// where it changed. When `loc_worker` is attached, CoreLocation and EventKit status are queried off the render thread via
 /// `LocCmd::RefreshStatus` so focus-return never blocks the render thread.
 pub fn OsSystem::refresh(self : OsSystem) -> Unit {
   match self.loc_worker {
     Some(w) => {
-      self.refresh_non_location()
+      self.refresh_hostapi_permissions()
       let _ = w.send(LocCmd::RefreshStatus)
     }
     None => {
@@ -447,6 +447,7 @@ pub enum LocEv {
   CachedResult(Option[comma_protocol::ClientLocation], String, String, Int)
   AnswerResult(Int, Option[comma_protocol::ClientLocation], Bool, String, String, Int)
   StatusResult(hostapi::PermissionStatus)
+  CalendarStatusResult(hostapi::PermissionStatus)
   PermissionRequested(Bool, hostapi::PermissionStatus)
   OpenPane(String)
 }
@@ -462,6 +463,8 @@ pub fn loc_step_with(
   status_fn~ : () -> hostapi::PermissionStatus = fn() { os_location_status() },
   request_fn~ : () -> Bool = fn() { os_location_request() },
   open_url_fn~ : (String) -> Bool = fn(_u : String) { false },
+  mac~ : Bool = desktop_os() == DesktopOs::MacOS,
+  calendar_status_fn~ : () -> hostapi::PermissionStatus = fn() { os_calendar_status() },
 ) -> Unit {
   let read = fn() -> Result[comma_protocol::ClientLocation, String] {
     let (lat, lon, acc, sample_ts) = read_fn()?
@@ -522,7 +525,12 @@ pub fn loc_step_with(
         Err(why) => emit(LocEv::AnswerResult(batch, None, why == "denied", acct, ws, epoch))
       }
     }
-    LocCmd::RefreshStatus => emit(LocEv::StatusResult(status_fn()))
+    LocCmd::RefreshStatus => {
+      emit(LocEv::StatusResult(status_fn()))
+      if mac {
+        emit(LocEv::CalendarStatusResult(calendar_status_fn()))
+      }
+    }
     LocCmd::RequestPermission(target_os) => {
       let opened = match target_os {
         DesktopOs::MacOS =>
@@ -607,6 +615,19 @@ pub fn OsSystem::attach_location(self : OsSystem, worker : ui::Worker[LocCmd, Lo
       }
       LocEv::StatusResult(st) => {
         self.apply_location_status(st)
+      }
+      LocEv::CalendarStatusResult(cal) => {
+        let m = b.model
+        let now = signals::untracked(fn() { m.host_permissions.get() })
+        let calendar = perm_of(cal)
+        if now.calendar != calendar {
+          let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(comma_app_state::HostPermissions::{ ..now, calendar }))
+        }
+        let granted = calendar == comma_app_state::PermStatus::PermGranted
+        self.say_row("calendar", granted)
+        if granted && signals::untracked(fn() { m.pref("permissionPending", "") }) == "calendar" {
+          self.set_pending_perm("")
+        }
       }
       LocEv::PermissionRequested(_opened, st) => {
         self.set_pending_perm("")

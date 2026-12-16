@@ -27,6 +27,8 @@ defmodule SalixAgent.Application do
     _ = SalixAgent.MemoryBodies.create_table()
     # Node-local cooldown cache for Google Colab GPU accounts.
     _ = SalixAgent.Colab.Pool.create_table()
+    # Active direct-screen (physical-screen) Computer Use sessions per actor.
+    _ = SalixAgent.DirectScreenComputerUse.create_table()
     # miIO and other LAN codec sessions outlive the tool calls that open them.
 
     fleet_max_restarts =
@@ -42,6 +44,7 @@ defmodule SalixAgent.Application do
       # any Server claims or session actor commits.
       SalixAgent.OwnershipCell,
       SalixAgent.SessionResidency,
+      SalixAgent.DirectScreenComputerUse,
       # Owns the table of round configurations built ahead of session actors.
       SalixAgent.RoundConfigPrewarm,
       # Core ownership/recovery work never shares admission with user-selected
@@ -97,6 +100,9 @@ defmodule SalixAgent.Application do
       {SystemsRuntime.Registry, keys: :unique, name: SalixAgent.Tailnet.Registry},
       SalixAgent.Tailnet.Gateway,
       {SystemsRuntime.DynamicSupervisor, name: SalixAgent.Tailnet.Owners, strategy: :one_for_one},
+      # Start StandingMemory.Scheduler BEFORE FleetSup so graceful shutdown stops
+      # InternalSessionActors (and flushes pending targets) before the scheduler exits.
+      background(SalixAgent.StandingMemory.Scheduler, :standing_memory_scheduler),
       {SystemsRuntime.DynamicSupervisor,
        name: SalixAgent.FleetSup,
        strategy: :one_for_one,
@@ -107,7 +113,8 @@ defmodule SalixAgent.Application do
     opts = [strategy: :one_for_one, name: SalixAgent.Supervisor]
 
     SystemsRuntime.Supervisor.start_link(
-      List.flatten(children) ++ SalixAgent.SessionHistory.Supervisor.children(),
+      List.flatten(children) ++
+        SalixAgent.SessionHistory.Supervisor.children(),
       opts
     )
   end

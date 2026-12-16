@@ -64,7 +64,8 @@ class MediaImageFetcherTest {
             assertEquals(1, attachment.blockIndex)
             val routed = attachment.toChatAttachment("cnv1_2089252241788633088", "msg1_2105156758459645952", "image")
             assertEquals(AttachmentDisplay.IMAGE, MediaRouting.display(routed.file))
-            val source = routed.file.source as MediaSource.AgentResource
+            val source = routed.file.source as MediaSource.MessageAttachment
+            assertEquals(1, source.index)
             assertEquals(ref, source.ref)
             val bytes = javaClass.getResource("/media/agent-reply-image.jpg")!!.readBytes()
             assertEquals(70260, bytes.size)
@@ -107,6 +108,63 @@ class MediaImageFetcherTest {
             fetch(factory, data, loader).source.close()
             auth.session.value = session.copy(id = session.id.copy(generation = "next"))
             assertTrue(runCatching { fetch(factory, data, loader) }.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        }
+    }
+
+    @Test fun collaborativeTaskMediaRoutesThumbnailAndDownloadToHostGroup() = runBlocking<Unit> {
+        val root: File = Files.createTempDirectory("fetch-collab-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val session = testSession() // main Group A ("group")
+        val hostGroup = "group-host-b"
+        val auth = FakeAuthorizedHttp(session)
+        val core = FakeDownloadCore(root)
+        val files = MediaFileStore(auth, core, { File(root, it) }, scope)
+        val ratios = AspectRatioCache.memory()
+        val factory = MediaImageFetcherFactory(auth, files, ratios)
+        val loader = ImageLoader.Builder(RuntimeEnvironment.getApplication()).build()
+        try {
+            val bytes = png()
+            val ref = ref(bytes)
+            val attachment = surf.comma.android.conversation.MessageAttachment(
+                blockType = "file",
+                blockIndex = 2,
+                fileName = "collab-shot.png",
+                title = null,
+                mimeType = "image/png",
+                size = bytes.size.toLong(),
+                workspacePath = null,
+                widthPx = null,
+                heightPx = null,
+                blobRef = surf.comma.android.conversation.BlobRef(ref.uuid, ref.hash, ref.size),
+                agentId = "agt_host",
+                downloadable = true,
+            ).toChatAttachment("cnv_collab", "msg_collab", "image", groupId = hostGroup)
+            val source = attachment.file.source as MediaSource.MessageAttachment
+            assertEquals(hostGroup, source.groupId)
+            // Only host Group B serves the attachment; main Group A must never be queried.
+            core.serve(source.fileSource(hostGroup), bytes)
+
+            // 1. Thumbnail/viewer image load routes to Group B and caches under Group B's key.
+            val data = AuthorizedImage(session, MediaImage(source, attachment.file.fileName, attachment.file.mimeType))
+            assertNotEquals(mediaCacheKey(session, source.copy(groupId = null)), data.key)
+            val result = fetch(factory, data, loader)
+            result.source.use { assertArrayEquals(bytes, it.source().readByteArray()) }
+            assertEquals(ImageDimensions(320, 160), ratios.get(data.key))
+            val startCall = core.calls.first { it.first == "downloads.start" }.second
+            assertEquals(hostGroup, startCall.getJSONObject("source").getString("group"))
+
+            // 2. Direct file download (e.g. TaskFilesSheet) with explicit hostGroup starts and completes.
+            val fileAttachment = MediaAttachment("report.pdf", "application/pdf", 12,
+                MediaSource.MessageAttachment("cnv_collab", "msg_collab", 3, null))
+            val pdfBytes = "%PDF-1.4".toByteArray()
+            core.serve(fileAttachment.source!!.fileSource(hostGroup), pdfBytes)
+            val downloaded = files.download(fileAttachment, hostGroup)?.awaitFile()
+            assertNotNull(downloaded)
+            assertArrayEquals(pdfBytes, downloaded!!.readBytes())
+            val pdfStart = core.calls.last { it.first == "downloads.start" }.second
+            assertEquals(hostGroup, pdfStart.getJSONObject("source").getString("group"))
+        } finally {
+            loader.shutdown(); scope.cancel(); root.deleteRecursively()
         }
     }
 

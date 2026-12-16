@@ -1029,7 +1029,6 @@ defmodule SalixAgent.Tools do
 
               outcome = fun.(args, ctx)
               SalixAgent.Tools.Memory.authorize_events!(outcome_events(outcome), ctx)
-              SalixAgent.TriageWriteGuard.authorize_events!(outcome_events(outcome), ctx)
 
               case outcome do
                 {:tool_failure, diagnostic, error_class, visibility, public_summary, events}

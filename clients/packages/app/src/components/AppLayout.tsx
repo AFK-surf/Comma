@@ -221,8 +221,8 @@ export function CommaProductLayout() {
       {productSessionOwners}
       <OverlayPortalProvider getContainer={getProductPortalHost}>
         <div className="h-screen min-h-0 w-full">
-          <div data-comma-product-portal-host="" ref={setProductPortalHost} />
           {productSessionLayout}
+          <div data-comma-product-portal-host="" ref={setProductPortalHost} />
           {/* First-launch introduction: route-independent, beside the shell and
               outside its content containment, one per signed-in account. The
               desktop app shows the onboarding; the web shows WebIntroCard inside

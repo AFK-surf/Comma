@@ -14,6 +14,7 @@ import {
 import type { CommaLocale } from "@comma/i18n";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { realMainClock } from "../clock";
+import { PointToAskController } from "../point-to-ask";
 import { QuickChatService, type QuickChatServiceOptions } from "../quick-chat";
 
 vi.mock("electron-log/main", () => ({
@@ -1298,6 +1299,8 @@ describe("QuickChatService", () => {
     let focus = "ws_a";
     const cua = {
       listen: vi.fn(),
+      warm: vi.fn(),
+      cancel: vi.fn(),
       workspace: vi.fn(() => focus),
       submit: vi.fn(),
       stop: vi.fn(),
@@ -1318,6 +1321,15 @@ describe("QuickChatService", () => {
     expect(fixture.service.listenCua()).toBe(true);
     expect(await host.nextCommand()).toEqual({ type: "listenCua", epoch: 2 });
     expect(cua.listen).toHaveBeenLastCalledWith(2, "ws_a");
+    host.emitEvent({ epoch: 1, type: "cuaWarm" });
+    expect(cua.warm).not.toHaveBeenCalled();
+    host.emitEvent({ epoch: 2, type: "cuaWarm" });
+    expect(cua.warm).toHaveBeenCalledExactlyOnceWith("ws_a", undefined);
+    host.emitEvent({ epoch: 2, type: "cuaWarm", draft: "  Open Notes " });
+    expect(cua.warm).toHaveBeenLastCalledWith("ws_a", "Open Notes");
+    host.emitEvent({ epoch: 2, type: "cuaStop", keepListening: true });
+    expect(cua.cancel).toHaveBeenCalledExactlyOnceWith("ws_a");
+    expect(cua.stop).not.toHaveBeenCalled();
     host.emitEvent({ epoch: 1, requestId, text: "Open Calendar", type: "cuaSubmit" });
     expect(await host.nextCommand()).toMatchObject({
       requestId,
@@ -1327,6 +1339,8 @@ describe("QuickChatService", () => {
 
     // Said in A; the focus moves to B before its words settle: the overlay closes, and A's words go nowhere.
     focus = "ws_b";
+    host.emitEvent({ epoch: 2, type: "cuaWarm" });
+    expect(cua.warm).toHaveBeenCalledTimes(2);
     fixture.service.workspaceChanged();
     expect(await host.nextCommand()).toEqual({ type: "cuaClose" });
     expect(cua.dismiss).toHaveBeenCalledTimes(1);
@@ -2210,6 +2224,214 @@ describe("QuickChatService", () => {
       strings: { resume: "Press Shift to continue" },
       tap: "shift",
     });
+    fixture.service.close();
+  });
+
+  it("coordinates QCC and Point-to-Ask mutual exclusion via onCuaOpen and closeCua", async () => {
+    const onCuaOpen = vi.fn();
+    const cua = {
+      preemptVoiceCall: vi.fn(),
+      listen: vi.fn(),
+      workspace: vi.fn(() => "workspace-1"),
+      submit: vi.fn(),
+      stop: vi.fn(async () => undefined),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    const fixture = createFixture({ cua, cuaEnabled: true, onCuaOpen });
+    const host = await readyHost(fixture);
+
+    expect(fixture.service.listenCua()).toBe(true);
+    expect(onCuaOpen).toHaveBeenCalledTimes(1);
+    expect(cua.preemptVoiceCall).toHaveBeenCalledWith("workspace-1");
+    await expect(host.nextCommand()).resolves.toEqual({ type: "listenCua", epoch: 1 });
+
+    // Opening Point-to-Ask closes QCC overlay without shutting down running cloud Tasks.
+    fixture.service.closeCua();
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    expect(cua.shutDown).not.toHaveBeenCalled();
+    await expect(host.nextCommand()).resolves.toEqual({ type: "cuaClose" });
+    fixture.service.close();
+  });
+
+  it("keeps QCC listening during bridge PointToAsk.drive while preserving manual mutual exclusion", async () => {
+    const cua = {
+      preemptVoiceCall: vi.fn(),
+      listen: vi.fn(),
+      workspace: vi.fn(() => "workspace-1"),
+      submit: vi.fn(),
+      stop: vi.fn(async () => undefined),
+      openTask: vi.fn(),
+      dismiss: vi.fn(),
+      sessionEnded: vi.fn(),
+      shutDown: vi.fn(),
+    };
+    let activeWorkspace: string | undefined = "workspace-1";
+    let pointToAsk!: PointToAskController;
+    const fixture = createFixture({
+      cua,
+      cuaEnabled: true,
+      onCuaOpen: () => {
+        if (pointToAsk.isUserOwned()) pointToAsk.cancel();
+      },
+    });
+    const host = await readyHost(fixture);
+
+    const published: {
+      view: import("@comma/native-bridge").PointToAskView | null;
+    } = { view: null };
+    const dictationTicket = vi.fn(async () => ({
+      ticket: "tok_manual",
+      url: "wss://example.test/dictation",
+    }));
+    const hit = {
+      found: true,
+      protected: false,
+      windowOnly: false,
+      pid: 101,
+      windowId: 11,
+      appName: "Safari",
+      bundleId: "com.apple.Safari",
+      summary: "Submit button",
+      bounds: { x: 10, y: 10, w: 80, h: 30 },
+    };
+    const snap = {
+      aborted: false,
+      protected: false,
+      windowOnly: false,
+      screenContext: {
+        app: { name: "Safari", bundle_id: "com.apple.Safari" },
+        window: { title: "Docs" },
+        target: { role: "AXButton", bounds: hit.bounds },
+        siblings: [],
+      },
+      screenshotPngBase64: "AAAA",
+    };
+
+    pointToAsk = new PointToAskController({
+      clock: realMainClock,
+      pointer: () => ({
+        beginSession: vi.fn(),
+        endSession: vi.fn(),
+        hitTestAsync: vi.fn(async () => hit),
+        snapshotAsync: vi.fn(async () => snap),
+        snapshotRegionAsync: vi.fn(),
+        fillBackAsync: vi.fn(),
+      }),
+      shortcut: { set: vi.fn(), dispose: vi.fn() },
+      prewarm: vi.fn(),
+      destroyWindow: vi.fn(),
+      currentScope: () => activeWorkspace,
+      openWindow: () => ({
+        originX: 0,
+        originY: 0,
+        anchor: () => ({ x: 0, y: 0 }),
+        setInteractive: vi.fn(),
+        paint: vi.fn(),
+        show: vi.fn(),
+        close: vi.fn(),
+      }),
+      openMain: vi.fn(),
+      publish: (v) => {
+        published.view = v;
+      },
+      subscribeHome: vi.fn(async () => () => undefined),
+      prepareScreenshotRef: vi.fn(async () => ({
+        localFileRef: "file_1",
+        displayName: "Selection.png",
+        mediaType: "image/png",
+        size: 4,
+      })),
+      sendMessage: vi.fn(),
+      dictationTicket,
+      onOpen: () => fixture.service.closeCua(),
+    });
+    pointToAsk.setEnabled(true);
+
+    // 1. listenCua -> bridge drive({op: "open"}) -> listenCua keeps both active (true, true).
+    expect(fixture.service.listenCua()).toBe(true);
+    await expect(host.nextCommand()).resolves.toEqual({ type: "listenCua", epoch: 1 });
+
+    const opened = await pointToAsk.drive({ op: "open" });
+    expect(opened).toMatchObject({
+      ok: true,
+      state: { active: true, mode: "picking" },
+    });
+    expect(published.view?.bridgeOwned).toBe(true);
+    expect(pointToAsk.isUserOwned()).toBe(false);
+    expect(cua.dismiss).not.toHaveBeenCalled();
+
+    expect(fixture.service.listenCua()).toBe(true);
+    await expect(host.nextCommand()).resolves.toEqual({ type: "listenCua", epoch: 2 });
+    expect(await pointToAsk.drive({ op: "state" })).toMatchObject({
+      ok: true,
+      state: { active: true, mode: "picking" },
+    });
+
+    // 2. Bridge selects target into panel: bridgeOwned stays true, QCC stays sole active mic, and Main rejects panel dictation.
+    const selected = await pointToAsk.drive({ op: "select", x: 15, y: 15 });
+    expect(selected).toMatchObject({
+      ok: true,
+      state: { active: true, mode: "panel" },
+    });
+    expect(published.view?.bridgeOwned).toBe(true);
+    expect(pointToAsk.isUserOwned()).toBe(false);
+    await expect(pointToAsk.dictationTicket()).rejects.toThrow(
+      "Point & Ask dictation unavailable while Quick Control Computer is active"
+    );
+    await expect(
+      pointToAsk.transcribeDictation({ audio: new Uint8Array([1, 2, 3]) })
+    ).rejects.toThrow(
+      "Point & Ask dictation unavailable while Quick Control Computer is active"
+    );
+    expect(dictationTicket).not.toHaveBeenCalled();
+    expect(cua.dismiss).not.toHaveBeenCalled();
+
+    // 3. Manual user startPicking closes QCC, clears bridgeOwned, and allows panel dictation.
+    pointToAsk.startPicking();
+    expect(published.view?.bridgeOwned).toBeUndefined();
+    expect(pointToAsk.isUserOwned()).toBe(true);
+    expect(cua.dismiss).toHaveBeenCalledTimes(1);
+    await expect(host.nextCommand()).resolves.toEqual({ type: "cuaClose" });
+    await expect(pointToAsk.dictationTicket()).resolves.toEqual({
+      ticket: "tok_manual",
+      url: "wss://example.test/dictation",
+    });
+
+    // 4. Re-opening QCC cancels manual user-owned Point-to-Ask.
+    expect(fixture.service.listenCua()).toBe(true);
+    await expect(host.nextCommand()).resolves.toEqual({ type: "listenCua", epoch: 3 });
+    expect(pointToAsk.isUserOwned()).toBe(false);
+    expect(await pointToAsk.drive({ op: "state" })).toMatchObject({
+      ok: true,
+      state: { active: false },
+    });
+
+    // 5. Bridge cancel and workspace-switch callback clear bridge sessions and ownership cleanly.
+    await pointToAsk.drive({ op: "open" });
+    expect(await pointToAsk.drive({ op: "cancel" })).toMatchObject({
+      ok: true,
+      state: { active: false },
+    });
+    expect(pointToAsk.isUserOwned()).toBe(false);
+
+    await pointToAsk.drive({ op: "select", x: 15, y: 15 });
+    const onWorkspaceChanged = (nextWorkspaceId: string) => {
+      if (nextWorkspaceId !== activeWorkspace) {
+        activeWorkspace = nextWorkspaceId;
+        pointToAsk.cancel();
+      }
+    };
+    onWorkspaceChanged("workspace-2");
+    expect(await pointToAsk.drive({ op: "state" })).toMatchObject({
+      ok: true,
+      state: { active: false },
+    });
+    expect(pointToAsk.isUserOwned()).toBe(false);
+
+    pointToAsk.setEnabled(false);
     fixture.service.close();
   });
 });

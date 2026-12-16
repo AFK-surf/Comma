@@ -743,6 +743,10 @@ defmodule CommaWeb.AuthAbuseHTTPTest do
     assert conn.status == 200
     assert get_resp_header(conn, "set-cookie") == []
     assert get_resp_header(conn, "cache-control") == ["no-store"]
+    assert get_resp_header(conn, "x-frame-options") == []
+    assert [csp] = get_resp_header(conn, "content-security-policy")
+    assert csp =~ "frame-src https://challenges.cloudflare.com"
+    refute csp =~ "frame-ancestors"
     refute conn.resp_body =~ "challenge_secret"
     refute conn.resp_body =~ "registration_continuation"
 

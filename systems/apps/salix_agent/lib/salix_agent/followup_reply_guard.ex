@@ -26,11 +26,6 @@ defmodule SalixAgent.FollowupReplyGuard do
 
   @reason "queued_followup"
 
-  @send_ops ~w(send_message send_text send_dm reply_message reply_text reply_image
-               reply_file reply_video post_message post_channel_message say
-               update_message send_photo send_document send_image send_file
-               post_task_card open_task_topic)
-
   def reason, do: @reason
 
   @doc "The guidance returned for a held send or `end_turn`."
@@ -156,16 +151,10 @@ defmodule SalixAgent.FollowupReplyGuard do
     end
   end
 
-  defp reaching_tool?(name)
-       when name in ["im_api.internal.send_message", "im_api.internal.task.create"],
-       do: true
+  defp reaching_tool?("im_api.internal.task.create"), do: true
 
-  defp reaching_tool?(name) when is_binary(name) do
-    case String.split(String.trim(name), ".") do
-      ["im_api", provider, op] -> provider != "internal" and op in @send_ops
-      _ -> false
-    end
-  end
+  defp reaching_tool?(name) when is_binary(name),
+    do: String.starts_with?(String.trim(name), "im_api.")
 
   defp reaching_tool?(_name), do: false
 

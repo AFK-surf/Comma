@@ -392,6 +392,12 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
           "label" => "Self Chat"
         })
 
+      # Register active chat record for oc_self
+      FakeOpenApi.route("GET", "/open-apis/im/v1/chats/oc_self", %{
+        "code" => 0,
+        "data" => %{"chat_id" => "oc_self", "name" => "Self Chat", "chat_status" => "normal"}
+      })
+
       # OpenAPI says om_external actually lives in oc_external (NOT oc_self)!
       FakeOpenApi.route("GET", "/open-apis/im/v1/messages/om_external", %{
         "code" => 0,
@@ -444,6 +450,17 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
     test "#{provider}: decline settles card and writes declined audit row" do
       provider = unquote(provider)
       env = setup_owner_workspace!(provider)
+
+      FakeOpenApi.route("GET", "/open-apis/contact/v3/users/ou_peer_2", %{
+        "code" => 0,
+        "data" => %{
+          "user" => %{
+            "open_id" => "ou_peer_2",
+            "name" => "Peer Two",
+            "status" => %{"is_activated" => true, "is_resigned" => false}
+          }
+        }
+      })
 
       {content, _events} =
         PersonalIMSend.send_message(
@@ -1158,6 +1175,499 @@ defmodule CommaWeb.PersonalIMSendEndpointsTest do
                tenant_id: shared_ws.tenant_id,
                group_id: shared_ws.group_id
              })
+    end
+  end
+
+  describe "PR 5 Level 2 verification and fencing" do
+    test "rejects inactive/suspended workspace in prepare_send and execute_send" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+
+      {:ok, _} =
+        env.ws
+        |> Ecto.Changeset.change(status: "suspended")
+        |> Repo.update()
+
+      assert {:tool_failure, _body, "workspace_inactive", "user_reportable", _msg, []} =
+               PersonalIMSend.send_message(
+                 %{
+                   "provider" => "slack",
+                   "target_type" => "chat_id",
+                   "target_id" => "C0OPS1",
+                   "text" => "Should not send from suspended workspace"
+                 },
+                 env.ctx
+               )
+    end
+
+    test "Team workspace binding_version change during pending confirmation card blocks execute_send and records audit" do
+      org_id = unique("org")
+
+      env =
+        setup_slack_owner_workspace!(
+          alias: "slack",
+          kind: "team",
+          org_id: org_id
+        )
+
+      {:ok, _} =
+        env.ws
+        |> Ecto.Changeset.change(binding_version: 3)
+        |> Repo.update()
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0TEAM2", "name" => "team-ops", "is_archived" => false}
+      })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0TEAM2",
+            "text" => "Before offboarding"
+          },
+          env.ctx
+        )
+
+      created = Jason.decode!(raw_json)
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      # Simulate member offboarding / rebinding incrementing binding_version before approval
+      {:ok, _} =
+        Repo.get!(Workspace, env.ws.id)
+        |> Ecto.Changeset.change(binding_version: 4)
+        |> Repo.update()
+
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{"approved" => true, "trust_target" => false, "content_sha256" => digest}
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "failed"
+      assert resp["personal_im_send"]["error"] =~ "binding changed"
+
+      refute Enum.any?(FakeOpenApi.requests(), &(&1.path == "/api/chat.postMessage"))
+
+      {:ok, audits} = PersonalIM.list_send_audits(env.user, env.session, env.group_id)
+
+      assert Enum.any?(
+               audits,
+               &(&1["status"] == "failed" and &1["error_code"] == "workspace_binding_changed")
+             )
+    end
+
+    test "re-verifies live target on card approval: channel archived while card pending is blocked" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0ARCH2", "name" => "ops-live", "is_archived" => false}
+      })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0ARCH2",
+            "text" => "Check before archive"
+          },
+          env.ctx
+        )
+
+      created = Jason.decode!(raw_json)
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      # Channel becomes archived while confirmation card is pending
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0ARCH2", "name" => "ops-live", "is_archived" => true}
+      })
+
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{"approved" => true, "trust_target" => false, "content_sha256" => digest}
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "failed"
+      assert resp["personal_im_send"]["error"] =~ "archived"
+      refute Enum.any?(FakeOpenApi.requests(), &(&1.path == "/api/chat.postMessage"))
+    end
+
+    for provider <- ["feishu", "lark"] do
+      test "#{provider} open_id resolves verified target_label and enforces recipient + resigned status" do
+        provider = unquote(provider)
+        env = setup_owner_workspace!(provider)
+
+        FakeOpenApi.route("GET", "/open-apis/contact/v3/users/ou_alice_1", %{
+          "code" => 0,
+          "data" => %{
+            "user" => %{
+              "open_id" => "ou_alice_1",
+              "name" => "Alice Lin",
+              "email" => "alice@acme.test",
+              "status" => %{"is_activated" => true, "is_resigned" => false}
+            }
+          }
+        })
+
+        # Mismatched recipient email fails closed
+        assert {:tool_failure, _body, "target_recipient_mismatch", "user_reportable", _msg, []} =
+                 PersonalIMSend.send_message(
+                   %{
+                     "provider" => provider,
+                     "target_type" => "open_id",
+                     "target_id" => "ou_alice_1",
+                     "recipient" => "bob@acme.test",
+                     "text" => "Wrong person"
+                   },
+                   env.ctx
+                 )
+
+        # Exact recipient email passes and populates verified target_label
+        {raw_json, events} =
+          PersonalIMSend.send_message(
+            %{
+              "provider" => provider,
+              "target_type" => "open_id",
+              "target_id" => "ou_alice_1",
+              "recipient" => "ALICE@ACME.TEST",
+              "text" => "Right person"
+            },
+            Map.put(env.ctx, :tool_call_id, "tc_" <> unique("call"))
+          )
+
+        assert Jason.decode!(raw_json)["status"] == "running"
+        started = Enum.find(events, &(&1["type"] == "async_tool_call_started"))
+        input = Jason.decode!(started["input"])
+        assert input["target_label"] == "Alice Lin"
+        assert input["target_label_verified"] == true
+
+        # Resigned user fails closed
+        FakeOpenApi.route("GET", "/open-apis/contact/v3/users/ou_resigned_1", %{
+          "code" => 0,
+          "data" => %{
+            "user" => %{
+              "open_id" => "ou_resigned_1",
+              "name" => "Former Colleague",
+              "status" => %{"is_resigned" => true}
+            }
+          }
+        })
+
+        assert {:tool_failure, _body, "target_inactive", "user_reportable", _msg, []} =
+                 PersonalIMSend.send_message(
+                   %{
+                     "provider" => provider,
+                     "target_type" => "open_id",
+                     "target_id" => "ou_resigned_1",
+                     "text" => "Should not reach resigned user"
+                   },
+                   Map.put(env.ctx, :tool_call_id, "tc_" <> unique("call"))
+                 )
+      end
+    end
+
+    test "workspace suspended while confirmation card is pending blocks execute_send and records workspace_inactive audit row" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0SUSP1", "name" => "ops-susp", "is_archived" => false}
+      })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0SUSP1",
+            "text" => "Before suspension"
+          },
+          env.ctx
+        )
+
+      created = Jason.decode!(raw_json)
+      req_id = created["request_id"]
+
+      # Workspace becomes suspended while confirmation card is pending
+      {:ok, _} =
+        Repo.get!(Workspace, env.ws.id)
+        |> Ecto.Changeset.change(status: "suspended")
+        |> Repo.update()
+
+      {:ok, stored_req} =
+        SalixAgent.CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
+
+      send_spec =
+        get_in(stored_req, ["request_payload", "personal_im_send"])
+        |> Map.put("approval_mode", "card")
+        |> Map.put("request_id", req_id)
+
+      # Direct execute_send (e.g. race after HTTP scope check) fails closed and records audit
+      assert {:error, :workspace_inactive} =
+               CommaWeb.PersonalIMSendAdapter.execute_send(
+                 env.tenant_id,
+                 env.group_id,
+                 "comma_user|" <> env.user["id"],
+                 send_spec
+               )
+
+      refute Enum.any?(FakeOpenApi.requests(), &(&1.path == "/api/chat.postMessage"))
+
+      # Re-activate briefly to read audit list through the endpoint helper, or query directly
+      {:ok, _} =
+        Repo.get!(Workspace, env.ws.id)
+        |> Ecto.Changeset.change(status: "active")
+        |> Repo.update()
+
+      {:ok, audits} = PersonalIM.list_send_audits(env.user, env.session, env.group_id)
+
+      assert Enum.any?(
+               audits,
+               &(&1["status"] == "failed" and &1["error_code"] == "workspace_inactive")
+             )
+    end
+
+    test "SlackSendGuard refuses colleague and worker in sole-owner WS and routes multi-owner provider_user" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+      scope = %{tenant_id: env.tenant_id, group_id: env.group_id}
+
+      binding = %{
+        "binding_id" => "mcpb_real_1",
+        "tenant_id" => env.tenant_id,
+        "group_id" => env.group_id,
+        "mcp_id" => SalixMCP.Builtins.slack_mcp_id(),
+        "alias" => "my-slack"
+      }
+
+      upstream_never = fn ->
+        flunk("upstream_call_fn must NOT be called for sole-owner refusal")
+      end
+
+      # 1. Colleague uid_B in a sole-owner workspace must be refused without calling upstream
+      colleague_origin = %{
+        "provider" => "internal",
+        "source_actor_type" => "user",
+        "conversation_kind" => "user_chat",
+        "conversation_id" => env.conv_id,
+        "source_message_id" => "msg_colleague",
+        "owner_comma_interaction_v1" => true,
+        "principal_ref" => %{"namespace" => "comma_user", "subject_id" => "usr_colleague_b"}
+      }
+
+      colleague_ctx =
+        env.ctx
+        |> Map.put(:acting, {:person, colleague_origin, nil})
+        |> Map.put(:trusted_origins, [colleague_origin])
+
+      assert {:tool_result, {:tool_failure, _body, "not_sole_owner", "user_reportable", _, []}} =
+               SalixMCP.SlackSendGuard.call(
+                 scope,
+                 binding,
+                 "slack_send_message",
+                 "mcp.my-slack.slack_send_message",
+                 %{"channel_id" => "C0OPS1", "message" => "Spoofed colleague send"},
+                 colleague_ctx,
+                 upstream_never
+               )
+
+      # 2. Worker role in a sole-owner workspace must be refused without calling upstream
+      worker_ctx = Map.put(env.ctx, :role, "worker")
+
+      assert {:tool_result, {:tool_failure, _body, "worker_forbidden", "user_reportable", _, []}} =
+               SalixMCP.SlackSendGuard.call(
+                 scope,
+                 binding,
+                 "slack_send_message",
+                 "mcp.my-slack.slack_send_message",
+                 %{"channel_id" => "C0OPS1", "message" => "Worker send"},
+                 worker_ctx,
+                 upstream_never
+               )
+
+      # 3. Multi-owner workspace (sole_owner_user_id == :none) with human :provider_user routes to multi-owner guard
+      {:ok, colleague} = Accounts.create_user(%{"email" => "#{unique("colleague")}@example.com"})
+
+      {:ok, _} =
+        %WorkspaceMembership{}
+        |> WorkspaceMembership.changeset(%{
+          workspace_id: env.ws.id,
+          user_id: colleague["id"],
+          role: "owner",
+          status: "active"
+        })
+        |> Repo.insert()
+
+      provider_user_origin = %{
+        "provider" => "slack",
+        "source_actor_type" => "user",
+        "conversation_kind" => "channel",
+        "conversation_id" => "C0SWARM",
+        "source_message_id" => "1734160111.000100",
+        "principal_ref" => %{
+          "namespace" => "slack_user",
+          "connect_id" => "cn_slack_swarm",
+          "subject_id" => "U0HUMAN1"
+        }
+      }
+
+      swarm_ctx =
+        env.ctx
+        |> Map.put(:acting, {:person, provider_user_origin, nil})
+        |> Map.put(:trusted_origins, [provider_user_origin])
+
+      assert {:ok, %{"status" => "completed", "content" => "swarm_sent"}} =
+               SalixMCP.SlackSendGuard.call(
+                 scope,
+                 binding,
+                 "slack_send_message",
+                 "mcp.my-slack.slack_send_message",
+                 %{"channel_id" => "C0SWARM", "message" => "Legit swarm send"},
+                 swarm_ctx,
+                 fn -> {:ok, %{"status" => "completed", "content" => "swarm_sent"}} end
+               )
+    end
+
+    test "SlackSendGuard confirmation card preserves MCP tool_name through approval" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+      scope = %{tenant_id: env.tenant_id, group_id: env.group_id}
+      op_id = "mcp.my-slack.slack_send_message"
+
+      binding = %{
+        "binding_id" => "mcpb_e2e_card",
+        "tenant_id" => env.tenant_id,
+        "group_id" => env.group_id,
+        "mcp_id" => SalixMCP.Builtins.slack_mcp_id(),
+        "alias" => "my-slack"
+      }
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0MCPE2E", "name" => "mcp-ops", "is_archived" => false}
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0MCPE2E",
+        "ts" => "1734160777.000100"
+      })
+
+      {:tool_result, {raw_json, events}} =
+        SalixMCP.SlackSendGuard.call(
+          scope,
+          binding,
+          "slack_send_message",
+          op_id,
+          %{"channel_id" => "C0MCPE2E", "message" => "Approve via MCP card"},
+          env.ctx,
+          fn -> flunk("must not bypass confirmation card") end
+        )
+
+      created = Jason.decode!(raw_json)
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      started = Enum.find(events, &(&1["type"] == "async_tool_call_started"))
+      assert started["tool_name"] == op_id
+      assert started["tool_call_id"] == env.ctx.tool_call_id
+
+      {:ok, stored_req} =
+        SalixAgent.CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
+
+      assert SalixAgent.CapabilityRequests.tool_name_for_request(stored_req) == op_id
+
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{"approved" => true, "trust_target" => false, "content_sha256" => digest}
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "sent"
+      assert resp["personal_im_send"]["message_id"] == "1734160777.000100"
+    end
+
+    test "P2-4: trusted_target_added returns false when 50-target cap is reached without failing send" do
+      env = setup_slack_owner_workspace!(alias: "slack")
+
+      for idx <- 1..50 do
+        {:ok, _} =
+          PersonalIM.add_trusted_target(env.ws.id, %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0CAP#{idx}",
+            "label" => "#cap-#{idx}"
+          })
+      end
+
+      FakeOpenApi.route("POST", "/api/conversations.info", %{
+        "ok" => true,
+        "channel" => %{"id" => "C0CAP51", "name" => "cap-51", "is_archived" => false}
+      })
+
+      FakeOpenApi.route("POST", "/api/chat.postMessage", %{
+        "ok" => true,
+        "channel" => "C0CAP51",
+        "ts" => "1734161999.000100"
+      })
+
+      {raw_json, _events} =
+        PersonalIMSend.send_message(
+          %{
+            "provider" => "slack",
+            "target_type" => "chat_id",
+            "target_id" => "C0CAP51",
+            "text" => "Target 51"
+          },
+          env.ctx
+        )
+
+      created = Jason.decode!(raw_json)
+      req_id = created["request_id"]
+      digest = created["content_sha256"]
+
+      approve_conn =
+        authed_conn(
+          :post,
+          "/v1/comma/groups/#{env.group_id}/conversations/#{env.conv_id}/requests/#{req_id}/personal-im-send",
+          env.user,
+          env.session,
+          %{"approved" => true, "trust_target" => true, "content_sha256" => digest}
+        )
+        |> AgentRequestEndpoints.answer_personal_im_send(env.group_id, env.conv_id, req_id)
+
+      assert approve_conn.status == 200
+      resp = Jason.decode!(approve_conn.resp_body)
+      assert resp["outcome"] == "sent"
+      assert resp["personal_im_send"]["message_id"] == "1734161999.000100"
+
+      {:ok, stored_req} =
+        SalixAgent.CapabilityRequests.get(env.group_id, req_id, env.tenant_id)
+
+      assert stored_req["response_payload"]["trusted_target_added"] == false
     end
   end
 end

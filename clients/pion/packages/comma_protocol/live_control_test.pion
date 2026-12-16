@@ -1,0 +1,189 @@
+// Unit tests for `comma.cua.v1` live screen control URL rewriting, codecs, and safe step labels.
+
+import "json"
+
+fn repeat_char(ch : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _i in 0..<n { sb.write_string(ch) }
+  sb.to_string()
+}
+
+test "live_control_url_from_voice_url enforces strict path, scheme, and fragment rules" {
+  debug_assert(LIVE_CONTROL_SUBPROTOCOL == "comma.cua.v1", "subprotocol constant")
+  debug_assert(
+    live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups/g1/voice/sessions")
+      == Some("wss://salix.example.com/v1/agent-groups/g1/live-control/sessions"),
+    "wss path rewritten",
+  )
+  // nosem: javascript.lang.security.detect-insecure-websocket -- unit test for ws:// loopback URL rewrite
+  debug_assert(
+    live_control_url_from_voice_url("ws://127.0.0.1:4000/v1/agent-groups/g1/voice/sessions?v=2&mode=test")
+      == Some("ws://127.0.0.1:4000/v1/agent-groups/g1/live-control/sessions?v=2&mode=test"),
+    "ws with port and query preserved",
+  )
+  debug_assert(live_control_url_from_voice_url("https://salix.example.com/v1/agent-groups/g1/voice/sessions") == None, "https rejected")
+  debug_assert(live_control_url_from_voice_url("http://127.0.0.1:4000/v1/agent-groups/g1/voice/sessions") == None, "http rejected")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups/g1/other") == None, "non-voice path rejected")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups/g1/voice/sessions/extra") == None, "trailing segment rejected")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups/g1/voice/sessions/voice/sessions") == None, "duplicate suffix rejected")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/other/v1/agent-groups/g1/voice/sessions") == None, "arbitrary prefix rejected")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups//voice/sessions") == None, "empty group_id rejected")
+  debug_assert(live_control_url_from_voice_url("wss://example.com/v1/agent-groups/voice/sessions") == None, "missing group_id segment rejected without slice panic")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups/a/b/voice/sessions") == None, "slash in group_id rejected")
+  debug_assert(live_control_url_from_voice_url("wss://salix.example.com/v1/agent-groups/g1/voice/sessions#frag") == None, "fragment rejected")
+  debug_assert(live_control_url_from_voice_url("wss:///v1/agent-groups/g1/voice/sessions") == None, "empty host rejected")
+}
+
+test "live control client frame encoders enforce SalixVoice.LiveControl.Protocol constraints" {
+  let start_default = match encode_live_control_start("dev-1") { Some(s) => s; None => panic("start default") }
+  let j1 = match json::parse(start_default) { Ok(v) => v; Err(_) => panic("valid json") }
+  debug_assert(j1.get_str("type") == Some("session.start"), "session.start type")
+  debug_assert(j1.get_str("device_id") == Some("dev-1"), "device_id")
+  debug_assert(j1.get_str("environment") == Some("desktop"), "default environment")
+  debug_assert(j1.get_str("crop") == Some("active_window"), "default crop")
+  debug_assert(j1.get("model_override") is Some(json::Json::Null), "default model_override null")
+
+  let start_override = match encode_live_control_start("dev-2", environment="mac", crop="display", model_override=Some("gpt-6.1-terra")) {
+    Some(s) => s; None => panic("start override")
+  }
+  let j2 = match json::parse(start_override) { Ok(v) => v; Err(_) => panic("valid json") }
+  debug_assert(j2.get_str("crop") == Some("display") && j2.get_str("model_override") == Some("gpt-6.1-terra"), "override encoded")
+
+  // Invalid crop, model_override, blank fields, and >4096-byte strings return None.
+  let over = repeat_char("a", 4097)
+  debug_assert(encode_live_control_start("   ") == None, "blank device_id rejected")
+  debug_assert(encode_live_control_start("dev-1", environment=" ") == None, "blank environment rejected")
+  debug_assert(encode_live_control_start("dev-1", crop="window") == None, "invalid crop rejected")
+  debug_assert(encode_live_control_start("dev-1", model_override=Some("other-model")) == None, "invalid model rejected")
+  debug_assert(encode_live_control_start(over) == None, ">4096 device_id rejected")
+
+  // Special JSON characters and multibyte UTF-8 round-trip cleanly.
+  let cmd = match encode_live_control_command("cmd-1", "打开\"设置\"\n第二行") { Some(s) => s; None => panic("valid cmd") }
+  let j3 = match json::parse(cmd) { Ok(v) => v; Err(_) => panic("valid json") }
+  debug_assert(j3.get_str("type") == Some("user.command"), "user.command type")
+  debug_assert(j3.get_str("text") == Some("打开\"设置\"\n第二行"), "utf8 and escapes preserved")
+  debug_assert(encode_live_control_command("", "hi") == None, "empty command_id rejected")
+  debug_assert(encode_live_control_command("cmd-1", "  ") == None, "blank text rejected")
+  debug_assert(encode_live_control_command("cmd-1", over) == None, ">4096 text rejected")
+  // 4096-byte UTF-8 boundary: 1365 * 3 + 1 = 4096 accepted; 1366 * 3 = 4098 rejected.
+  let utf8_4096 = repeat_char("中", 1365) + "a"
+  let utf8_4098 = repeat_char("中", 1366)
+  debug_assert(encode_live_control_command("cmd-utf8", utf8_4096).is_some(), "4096B UTF-8 accepted")
+  debug_assert(encode_live_control_command("cmd-utf8", utf8_4098) == None, "4098B UTF-8 rejected")
+
+  let stop = match encode_live_control_stop(reason="esc_pressed") { Some(s) => s; None => panic("valid stop") }
+  let j4 = match json::parse(stop) { Ok(v) => v; Err(_) => panic("valid json") }
+  debug_assert(j4.get_str("type") == Some("session.stop") && j4.get_str("reason") == Some("esc_pressed"), "stop encoded")
+  debug_assert(encode_live_control_stop(reason=" ") == None, "blank stop reason rejected")
+
+  debug_assert(encode_live_control_prefetch() == "{\"type\":\"frame.prefetch\"}", "prefetch frame")
+  let hint = encode_live_control_prefetch(draft=Some("打开日历"))
+  let warm = match json::parse(hint) { Ok(v) => v; Err(_) => panic("valid prefetch") }
+  debug_assert(warm.get_str("type") == Some("frame.prefetch") && warm.get_str("draft") == Some("打开日历"), "prefetch draft")
+  debug_assert(encode_live_control_prefetch(draft=Some(" ")) == encode_live_control_prefetch(), "blank draft omitted")
+  debug_assert(encode_live_control_prefetch(draft=Some(utf8_4098)) == encode_live_control_prefetch(), "oversize draft omitted")
+  debug_assert(encode_live_control_cancel() == "{\"type\":\"user.cancel\"}", "cancel command")
+
+  let ping = encode_live_control_ping()
+  let j5 = match json::parse(ping) { Ok(v) => v; Err(_) => panic("valid json") }
+  debug_assert(j5.get_str("type") == Some("ping"), "ping type")
+}
+
+test "decode_live_control_server_frame enforces strict schema, safe open_url host, and long command_id" {
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"session.started\",\"session_id\":\"s-1\",\"model\":\"claude-haiku-5-5\",\"coord_space\":\"pixel\"}")
+      == Some(LiveControlServerFrame::SessionStarted("s-1", "claude-haiku-5-5", "pixel")),
+    "session.started pixel",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"status\",\"state\":\"observing\",\"step\":2,\"detail\":\"Scanning\"}")
+      == Some(LiveControlServerFrame::Status("observing", 2, Some("Scanning"))),
+    "status with string detail",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":null}")
+      == Some(LiveControlServerFrame::Status("idle", 0, None)),
+    "status with null detail",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"status\",\"state\":\"idle\",\"step\":0,\"detail\":123}") == None,
+    "status with non-string detail rejected",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"open_app\",\"name\":\"Safari\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\",\"reason\":null},\"ttft_ms\":120,\"elapsed_ms\":180}")
+      == Some(LiveControlServerFrame::Step(1, "open_app", Some("Safari"), Some("posted"), None, 180)),
+    "step open_app",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"step\",\"step\":2,\"action_id\":\"a2\",\"action\":{\"type\":\"type\",\"text\":\"secret-pass\"},\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"posted\"},\"ttft_ms\":null,\"elapsed_ms\":95}")
+      == Some(LiveControlServerFrame::Step(2, "type", None, Some("posted"), None, 95)),
+    "step type redacts typed text and allows null ttft_ms",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"step\",\"step\":3,\"action_id\":\"a3\",\"action\":{\"type\":\"open_url\",\"url\":\"https://user:pw@docs.example.com:8443/secret/path?token=demo#top\"},\"receipt\":{\"action_id\":\"a3\",\"outcome\":\"rejected\",\"reason\":\"stale_target\"},\"elapsed_ms\":120}")
+      == Some(LiveControlServerFrame::Step(3, "open_url", Some("docs.example.com"), Some("rejected"), Some("stale_target"), 120)),
+    "step open_url extracts hostname only",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"step\",\"step\":4,\"action_id\":null,\"action\":{\"type\":\"wait\",\"ms\":500},\"receipt\":null,\"elapsed_ms\":500}")
+      == Some(LiveControlServerFrame::Step(4, "wait", None, None, None, 500)),
+    "step wait allows null receipt and null action_id",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"step\",\"step\":5,\"action_id\":null,\"action\":{\"type\":\"zoom\",\"zoom_rect\":{\"x\":0,\"y\":0,\"width\":100,\"height\":100}},\"receipt\":null,\"elapsed_ms\":50}")
+      == Some(LiveControlServerFrame::Step(5, "zoom", None, None, None, 50)),
+    "step zoom with zoom_rect allows null receipt",
+  )
+
+  // Strict step rejections.
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":0,\"action\":{\"type\":\"wait\"},\"receipt\":null,\"elapsed_ms\":1}") == None, "step 0 rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"shell\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":1}") == None, "unknown action type rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":null,\"elapsed_ms\":1}") == None, "physical action null receipt rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"bad\"},\"elapsed_ms\":1}") == None, "invalid receipt outcome rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"outcome\":\"posted\"},\"elapsed_ms\":1}") == None, "missing receipt.action_id rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a2\",\"outcome\":\"posted\"},\"elapsed_ms\":1}") == None, "mismatched action_id rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action\":{\"type\":\"click\"},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":1}") == None, "missing outer action_id rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":\"a1\",\"action\":{\"type\":\"wait\",\"ms\":10},\"receipt\":null,\"elapsed_ms\":10}") == None, "wait with non-null action_id rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":null,\"action\":{\"type\":\"wait\",\"ms\":10},\"receipt\":{\"action_id\":\"a1\",\"outcome\":\"posted\"},\"elapsed_ms\":10}") == None, "wait with non-null receipt rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action\":{\"type\":\"wait\",\"ms\":10},\"receipt\":null,\"elapsed_ms\":10}") == None, "wait missing action_id key rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":null,\"action\":{\"type\":\"wait\",\"ms\":10},\"elapsed_ms\":10}") == None, "wait missing receipt key rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":null,\"action\":{\"type\":\"zoom\"},\"receipt\":null,\"elapsed_ms\":10}") == None, "zoom missing zoom_rect rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":null,\"action\":{\"type\":\"wait\"},\"receipt\":null}") == None, "missing elapsed_ms rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"step\",\"step\":1,\"action_id\":null,\"action\":{\"type\":\"wait\"},\"receipt\":null,\"ttft_ms\":\"bad\",\"elapsed_ms\":10}") == None, "non-int ttft_ms rejected")
+
+  // Long command_id (>256 chars) preserved verbatim in done and handoff.
+  let long_id = "cmd-" + repeat_char("x", 300)
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"done\",\"command_id\":\"" + long_id + "\",\"say\":\"All set\",\"steps\":3}")
+      == Some(LiveControlServerFrame::Done(long_id, "All set", 3)),
+    "done preserves >256-char command_id verbatim",
+  )
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"handoff\",\"command_id\":\"" + long_id + "\",\"reason\":\"needs_worker\",\"summary\":\"Organize Drive\"}")
+      == Some(LiveControlServerFrame::Handoff(long_id, "needs_worker", "Organize Drive")),
+    "handoff preserves >256-char command_id verbatim",
+  )
+  debug_assert(decode_live_control_server_frame("{\"type\":\"error\",\"code\":\"lease_lost\"}") == None, "error missing message rejected")
+  debug_assert(decode_live_control_server_frame("{\"type\":\"error\",\"code\":\"lease_lost\",\"message\":\" \"}") == None, "error blank message rejected")
+  debug_assert(
+    decode_live_control_server_frame("{\"type\":\"error\",\"code\":\"lease_lost\",\"message\":\"lease lost\"}")
+      == Some(LiveControlServerFrame::Error("lease_lost", "lease lost")),
+    "valid error decoded",
+  )
+  debug_assert(decode_live_control_server_frame("{\"type\":\"pong\"}") == Some(LiveControlServerFrame::Pong), "pong")
+}
+
+test "live_control_step_label formats all action types without leaking typed text" {
+  debug_assert(live_control_step_label("click", None) == "Clicking", "click")
+  debug_assert(live_control_step_label("double_click", None) == "Double-clicking", "double_click")
+  debug_assert(live_control_step_label("right_click", None) == "Right-clicking", "right_click")
+  debug_assert(live_control_step_label("drag", None) == "Dragging", "drag")
+  debug_assert(live_control_step_label("scroll", None) == "Scrolling", "scroll")
+  debug_assert(live_control_step_label("type", Some("sensitive-password")) == "Typing text", "type never echoes text")
+  debug_assert(live_control_step_label("key", Some("cmd+k")) == "Pressing cmd+k", "key")
+  debug_assert(live_control_step_label("open_app", Some("Spotify")) == "Opening Spotify", "open_app")
+  debug_assert(live_control_step_label("open_url", Some("example.com")) == "Opening example.com", "open_url host")
+  debug_assert(live_control_step_label("open_url", None) == "Opening link", "open_url fallback")
+  debug_assert(live_control_step_label("wait", None) == "Waiting", "wait")
+  debug_assert(live_control_step_label("zoom", None) == "Zooming in", "zoom")
+}

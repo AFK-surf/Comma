@@ -6191,7 +6191,7 @@ defmodule SalixIM.ProviderTest do
                  "text" => "private message body"
                })
 
-      assert message == "Slack HTTP 500"
+      assert message =~ "unknown_delivery_outcome_do_not_retry"
       refute message =~ "xoxb"
       refute message =~ "private message body"
       refute message =~ "server_error"
@@ -16509,7 +16509,13 @@ defmodule SalixIM.ProviderTest do
 
     rendered_requests =
       Enum.map(MockSlack.requests("chat.postMessage"), fn request ->
-        Map.update!(request.params, "blocks", &Jason.decode!/1)
+        meta = Jason.decode!(request.params["metadata"])
+        assert meta["event_type"] == "comma_delivery"
+        assert is_binary(get_in(meta, ["event_payload", "operation_ref"]))
+
+        request.params
+        |> Map.delete("metadata")
+        |> Map.update!("blocks", &Jason.decode!/1)
       end)
 
     assert rendered_requests == [

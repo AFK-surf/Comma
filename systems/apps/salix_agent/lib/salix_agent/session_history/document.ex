@@ -10,15 +10,34 @@ defmodule SalixAgent.SessionHistory.Document do
   def fold(text),
     do: text |> String.normalize(:nfkc) |> String.downcase() |> String.normalize(:nfkc)
 
-  def text(%{kind: "message", data: data}) do
-    if data["role"] == "tool" and excluded?(data) do
-      ""
-    else
-      calls = Enum.reject(data["tool_calls"] || [], &excluded?/1)
+  @doc "Whether a stored message or record is an Agent-private Standing Memory runtime block (G3)."
+  def private_standing_memory?(%{kind: "message", data: data}) when is_map(data),
+    do: private_standing_memory?(data)
 
-      [plain(data["content"]), if(calls == [], do: "", else: Jason.encode!(calls))]
-      |> Enum.reject(&(&1 == ""))
-      |> Enum.join("\n")
+  def private_standing_memory?(%{"runtime_message_type" => "private_standing_memory"}), do: true
+  def private_standing_memory?(%{"type" => "private_standing_memory"}), do: true
+
+  def private_standing_memory?(%{
+        "do_not_send_to_llm" => %{"runtime_message_type" => "private_standing_memory"}
+      }),
+      do: true
+
+  def private_standing_memory?(_), do: false
+
+  def text(%{kind: "message", data: data}) do
+    cond do
+      private_standing_memory?(data) ->
+        ""
+
+      data["role"] == "tool" and excluded?(data) ->
+        ""
+
+      true ->
+        calls = Enum.reject(data["tool_calls"] || [], &excluded?/1)
+
+        [plain(data["content"]), if(calls == [], do: "", else: Jason.encode!(calls))]
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join("\n")
     end
   end
 

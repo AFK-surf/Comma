@@ -1294,29 +1294,32 @@ defmodule SalixAgent.CatalogDispatchTest do
       assert {:ok, nil} = SalixLlm.SiteProxy.stream(route, req, fn _chunk -> :ok end)
     end
 
-    test "in deduct billing a dispatch without a fee check never spends a platform key", %{
-      tenant: tenant
-    } do
-      assert {:ok, _} =
-               PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => "deduct"})
+    for billing <- ["deduct", "record"] do
+      test "in #{billing} billing a dispatch without its check never spends a platform key", %{
+        tenant: tenant
+      } do
+        billing = unquote(billing)
 
-      unchecked = marked_route(tenant, "gpt-5.6-sol")
-      refute Map.has_key?(unchecked, "platform_admit")
+        assert {:ok, _} =
+                 PlatformRouter.put(tenant, %{"model" => "gpt-5.6-sol", "billing" => billing})
 
-      no_platform_key = fn opts ->
-        if opts["credential_scope"] == "platform",
-          do: flunk("an unchecked deduct dispatch must not reach a platform key"),
-          else: {:ok, opts}
+        unchecked = tenant |> marked_route("gpt-5.6-sol") |> Map.delete("platform_admit")
+
+        no_platform_key = fn opts ->
+          if opts["credential_scope"] == "platform",
+            do: flunk("an unchecked dispatch must not reach a platform key"),
+            else: {:ok, opts}
+        end
+
+        # Nothing of the tenant serves: the dispatch ends without a provider call.
+        assert {:error, error} = AccountPool.dispatch(unchecked, no_platform_key)
+        refute error["funding"]["scope"] == "platform"
+
+        # The tenant's own subscription stays a candidate, funded by the tenant.
+        subscription(tenant, "codex")
+        assert {:ok, opts} = AccountPool.dispatch(unchecked, no_platform_key)
+        assert opts["funding"] == %{"scope" => "tenant", "billing" => billing}
       end
-
-      # Nothing of the tenant serves: the dispatch ends without a provider call.
-      assert {:error, error} = AccountPool.dispatch(unchecked, no_platform_key)
-      refute error["funding"]["scope"] == "platform"
-
-      # The tenant's own subscription stays a candidate, funded by the tenant.
-      subscription(tenant, "codex")
-      assert {:ok, opts} = AccountPool.dispatch(unchecked, no_platform_key)
-      assert opts["funding"] == %{"scope" => "tenant", "billing" => "deduct"}
     end
   end
 
@@ -1408,7 +1411,8 @@ defmodule SalixAgent.CatalogDispatchTest do
     assert record["provider_config"]["platform"] == true
     assert {:ok, %{} = route} = ModelChoice.llm_config(record)
     assert route["catalog_model"] == model
-    route
+    # The check every dispatching entry sets (`LLMMetering.platform_admit_fun/1`), admitting.
+    Map.put(route, "platform_admit", fn _billing -> :ok end)
   end
 
   # A ready subscription account: prepared credentials that do not expire soon,

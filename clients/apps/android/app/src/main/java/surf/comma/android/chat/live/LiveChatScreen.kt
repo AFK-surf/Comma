@@ -143,12 +143,12 @@ class LiveChatScreen(
     private val preprocessor = AndroidImagePreprocessor(activity.contentResolver, File(activity.cacheDir, "outgoing-media"))
     private val draft = ChatImageDraft(media.http, preprocessor, AndroidPickedFileRefs(activity.contentResolver),
         owner.lifecycleScope, repository,
-        ViewModelProvider(activity)[DraftAttachmentPreviews::class.java]) { image, local, captured ->
+        ViewModelProvider(activity)[DraftAttachmentPreviews::class.java]) { image, local, captured, ownerGroup ->
         val images = media.images()
         if (media.http.isCurrent(captured)) {
-            images.remember(image, captured)
+            images.remember(image, captured, ownerGroup)
             if (media.http.isCurrent(captured)) {
-                localPreviews = (localPreviews + (MediaSource.UploadedFile(image.path) to local))
+                localPreviews = (localPreviews + (MediaSource.UploadedFile(image.path, ownerGroup) to local))
                     .entries.toList().takeLast(100).associate { it.key to it.value }
             }
         }

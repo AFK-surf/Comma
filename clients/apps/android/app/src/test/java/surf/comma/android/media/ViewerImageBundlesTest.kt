@@ -28,11 +28,11 @@ class ViewerImageBundlesTest {
     @Test fun everySourceSurvivesTheIntent() {
         val ref = MediaBlobRef("a".repeat(32), "b".repeat(64), 1234)
         val images = listOf(
-            ViewerImage.Remote(MediaImage(MediaSource.AgentResource("agent", ref), "a.png", "image/png", ImageDimensions(4, 3))),
-            ViewerImage.Remote(MediaImage(MediaSource.MessageAttachment("c", "m", 5, ref), "b.gif", null)),
-            ViewerImage.Remote(MediaImage(MediaSource.UploadedFile(UPLOAD_PATH), null, "image/jpeg")),
+            ViewerImage.Remote(MediaImage(MediaSource.AgentResource("agent", ref, "group-b"), "a.png", "image/png", ImageDimensions(4, 3))),
+            ViewerImage.Remote(MediaImage(MediaSource.MessageAttachment("c", "m", 5, ref, "group-b"), "b.gif", null)),
+            ViewerImage.Remote(MediaImage(MediaSource.UploadedFile(UPLOAD_PATH, "group-b"), null, "image/jpeg")),
             ViewerImage.Local(Uri.parse("content://picker/7"), "image/webp", "c.webp", ImageDimensions(10, 20)),
-            ViewerImage.Video(MediaSource.MessageAttachment("c", "m", 2, ref), "clip.mp4", "video/mp4", ImageDimensions(16, 9)),
+            ViewerImage.Video(MediaSource.MessageAttachment("c", "m", 2, ref, "group-b"), "clip.mp4", "video/mp4", ImageDimensions(16, 9)),
         )
         images.forEach { assertEquals(it, roundTrip(it)) }
     }
@@ -45,6 +45,10 @@ class ViewerImageBundlesTest {
         assertNull(ViewerImageBundles.read(bundle))
         assertNull(ViewerImageBundles.read(Bundle().apply { putString("kind", "remote"); putString("source", "upload"); putString("path", "/etc/passwd") }))
         assertNull(ViewerImageBundles.read(Bundle()))
+        // A blank group_id is rejected rather than silently rewritten.
+        val blankGroup = ViewerImageBundles.write(ViewerImage.Remote(MediaImage(MediaSource.MessageAttachment("c", "m", 1, ref, "group-b"), "a.png", "image/png")))
+        blankGroup.putString("group_id", "   ")
+        assertNull(ViewerImageBundles.read(blankGroup))
         // A video page plays only what is a video.
         val video = ViewerImageBundles.write(ViewerImage.Video(MediaSource.UploadedFile(UPLOAD_PATH), "clip.mp4", "video/mp4"))
         video.putString("mime", "application/zip")

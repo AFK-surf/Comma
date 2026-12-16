@@ -185,6 +185,7 @@ pub enum Effect {
   VoiceCallSend(Int, String)
   // Ends the call's socket and desktop audio devices (`graceful = true` drains queued `session.end` + Close(1000) first).
   VoiceCallClose(Int, Bool)
+  LiveControlOpen(Int, Int, String, String, String); LiveControlSend(Int, String); LiveControlClose(Int)
   // This device's endpoint on the mesh (id, its 32-byte key in hex ("" the host makes one), the control plane's
   // relays, its route policy): answered by `MeshOpened`.
   MeshOpen(Int, String, Array[String], String)
@@ -204,7 +205,8 @@ pub enum Effect {
   MeshReadAck(Int, Int)
   MeshCancel(Int)
   // The account changed: every station link let go (the endpoint, this device's, stays).
-  MeshReset
+  // Every link let go (another account), the n-th time: what the links say after it is said with n.
+  MeshReset(Int)
   // Carries this device's packets to a workspace's stations through Salix, the relay of last resort, on the socket the
   // single-use ticket opens at the URL (`StationLinks.relay`): said by `MeshCarry` once Salix took this endpoint's id
   // there or it failed, then once the socket closed. `MeshUncarry` closes it, or gives up its opening: never said then.
@@ -251,6 +253,7 @@ pub enum Input {
   VoiceCallOpened(Int)
   VoiceCallMessage(Int, String)
   VoiceCallClosed(Int, Int, String)
+  LiveControlOpened(Int); LiveControlFrame(Int, String); LiveControlClosed(Int, Int, String)
   // The endpoint is bound: its id and the key it was bound with (hex), or why not.
   MeshOpened(Int, Result[(String, String), String])
   MeshDone(Int, MeshResult)
@@ -261,6 +264,9 @@ pub enum Input {
   MeshChunk(Int, Bytes)
   // A two-way stream's writes done: how much of what was written on it they carried.
   MeshWrote(Int, Int)
+  // How a station link's connection runs now (`station@workspace`): "direct", "relay" or "salix", "" once it went; the
+  // `MeshReset` it is said after (0 before any).
+  MeshVia(String, String, Int)
   // A `MeshCarry`'s socket: registered (Ok), failed before it was (Err: why, never the ticket or the URL), or closed
   // after it was (`MeshCarryEnded`).
   MeshCarried(Int, Result[Unit, String])
@@ -555,6 +561,7 @@ pub enum CoreCmd {
   // A computer's screen over the mesh (station_duplex.pion, `screen-views.ts`): its key, the workspace ("" the
   // current), the device, the screen (`app`, `display`, `android:…`, `simulator:…`) and the view's headers; then what
   // is written on it, its writing side finished, and its close.
+  CloseScreenDevice(String, String, String)
   OpenScreenView(String, String, String, String, ImmArray[(String, String)])
   // One debug action on a device's screen (screen_debug.pion, `screen-debug.ts`): its key, the workspace ("" the
   // current), the device, the screen (`android:…`, `simulator:…`), the action and its query (the screen's `instance`
@@ -581,6 +588,9 @@ pub enum CoreCmd {
   // The models a Task in Comma's cloud can run on, read again for the current workspace (the New task window opened).
   ReadTaskModels
   // A Task request through a person's grant (the New task window's Request): its key, the grant and its words.
+  SwarmDetail(String)
+  MoreSwarmSent(String)
+  SendSwarm(String, String, String, String)
   SendTaskRequest(String, String, String)
   // The New task window's last choice for a workspace ("" the current), kept on the device: its place and its model
   // (task_places.pion `NewTaskChoice`).
@@ -591,6 +601,11 @@ pub enum CoreCmd {
   // A coding session's repositories, their first page read again (new_task_reads.pion); their next page.
   ReadCodingRepos
   MoreCodingRepos
+  OpenRepoPicker
+  CloseRepoPicker
+  MoreRepoOwners
+  SearchRepos(String, String, String)
+  MoreRepoSearch
   // A repository's branches (owner, name).
   ReadCodingBranches(String, String)
   // The account's machines in the current workspace: its own computers (its enrolled stations are the held list's).
@@ -628,6 +643,7 @@ pub enum CoreCmd {
   BeginGuestSignUp
   // --- Desktop Voice Call (voice_call.pion) ---
   VoiceCall(VoiceCallCmd)
+  LiveControl(LiveControlCmd)
   // --- Desktop Local Station / Connector / Local File Snapshots (local_station.pion) ---
   HostRpc(HostRpcCmd)
   // --- Settings › Compute (compute.pion) ---

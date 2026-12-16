@@ -600,6 +600,7 @@ const oauthClientFields = {
   id: Schema.String,
   name: Schema.String,
   confidential: Schema.Boolean,
+  first_party: Schema.Boolean,
   redirect_uris: Schema.Array(Schema.String),
   disabled_at: Schema.NullOr(Schema.String),
   created_at: Schema.NullOr(Schema.String),

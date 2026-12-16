@@ -101,6 +101,7 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
           # The org row lock first (`OrgCommaAccounts`), then the member and the
           # binding: a removal that took the lock first is seen here.
           with :ok <- OrgCommaAccounts.lock_org(org.id),
+               :ok <- BridgeForTeams.TeamWorkspaceSeats.check_capacity(org, :activate),
                {:ok, _role} <- require_bindable_member(org.id, user_id),
                :ok <- claim_account(org.id, user_id, comma_user_id) do
             existing =
@@ -214,9 +215,10 @@ defmodule BridgeForTeams.TeamWorkspaceBindings do
   def resend_binding_invite(%Organization{} = org, user_id, opts \\ [])
       when is_binary(user_id) and is_list(opts) do
     Repo.transaction(fn ->
-      binding = lock_pending_binding(org.id, user_id)
-
-      with :ok <- TeamWorkspaceInvites.check_cooldown(binding.id, :resend),
+      with :ok <- OrgCommaAccounts.lock_org(org.id),
+           :ok <- BridgeForTeams.TeamWorkspaceSeats.check_capacity(org, :activate),
+           binding = lock_pending_binding(org.id, user_id),
+           :ok <- TeamWorkspaceInvites.check_cooldown(binding.id, :resend),
            :ok <-
              TeamWorkspaceInvites.check_send_limits(org.id, Keyword.get(opts, :actor_user_id)),
            {:ok, _invite} <- TeamWorkspaceInvites.enqueue_in_tx(binding, "resend"),

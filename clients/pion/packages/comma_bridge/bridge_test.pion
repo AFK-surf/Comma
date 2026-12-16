@@ -1232,3 +1232,17 @@ test "account language: a refused choice goes back at once while a picture still
   debug_assert(comma_app::locale() == comma_i18n::Locale::En, "back to the saved English at once")
   debug_assert(signals::untracked(fn() { b.model.settings_failed("profile:locale") }), "the refusal said, as its own")
 }
+
+test "Swarm recipients, reports and the next cursor reach Settings from the current requests page" {
+  let r = signed_in()
+  let page = comma_core::RequestsPage::{
+    ..comma_core::requests_page_empty,
+    workspace: Some("ws_demo"),
+    swarm_targets: Some([comma_protocol::SwarmTargetOrg::{ org_id: "o", org_name: "Lab", swarms: [("a", "Design")] }]),
+    swarm_sent: Some(comma_protocol::SwarmSentPage::{ next_cursor: "next", data: [
+      comma_protocol::SwarmRequest::{ id: "r", title: "Review", content: "Review today", status: "completed", report: Some("Ready"), created_at: 1.0, org_name: "Lab", swarm_name: "Design", dashboard_url: None },
+    ] }),
+  }
+  let f = settings_feed_of({ ..r.app.host.core.extra(), workspace: "ws_demo", requests_pages: [("", page)] })
+  debug_assert(f.swarm_targets[0].swarms == [("a", "Design")] && f.swarm_cursor == "next" && f.swarm_sent[0].report == "Ready", "feed")
+}

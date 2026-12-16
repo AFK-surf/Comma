@@ -79,6 +79,10 @@ defmodule CommaProduct.Telemetry do
   @recommendation_outcomes ~w(requested published superseded failed rate_limited other)
   @recommendation_variants ~w(generic member other)
 
+  @client_session_variants ~w(pion electron other unknown)
+  @client_session_platforms ~w(windows macos linux ios android watchos other)
+  @client_session_kinds ~w(session activity other)
+
   def metrics do
     operation_options = [
       event_name: [:comma_product, :operation, :stop],
@@ -87,6 +91,22 @@ defmodule CommaProduct.Telemetry do
     ]
 
     [
+      # Use kind="activity" to compare Pion and Electron desktop activity.
+      # Their GET /v1/comma/auth/session probes omit x-comma-client by default.
+      counter("comma.product.client.sessions.total",
+        event_name: [:comma_product, :client, :session],
+        tags: [:variant, :platform, :kind],
+        tag_values: &client_session_tags/1,
+        reporter_options: [
+          zero_series:
+            for(
+              variant <- ~w(pion electron),
+              platform <- ~w(windows macos linux),
+              kind <- ~w(session activity),
+              do: %{variant: variant, platform: platform, kind: kind}
+            )
+        ]
+      ),
       # HTTP acceptance/failure includes background profile imports.
       counter("comma.product.analytics.batch.total",
         event_name: [:comma_product, :analytics, :batch],
@@ -224,7 +244,7 @@ defmodule CommaProduct.Telemetry do
 
   # Low-cardinality guards for the IdP and IM guest counters: endpoints, lanes,
   # and outcomes collapse to closed enums.
-  @oauth_idp_endpoints ~w(discovery jwks authorize token userinfo)
+  @oauth_idp_endpoints ~w(discovery jwks authorize login token userinfo)
   @oauth_idp_request_outcomes ~w(ok rejected login_redirect rate_limited unavailable not_found error)
   @oauth_idp_rate_limit_outcomes ~w(allow deny unavailable)
   @im_guest_providers ~w(imessage telegram unknown)
@@ -236,6 +256,38 @@ defmodule CommaProduct.Telemetry do
   @im_guest_claim_outcomes ~w(ok converted already_redeemed conflict provisioning busy invalid forbidden error)
   @proactive_tr_lanes ~w(t r_prd r_image r_demo other)
   @proactive_tr_outcomes ~w(delivered accepted dismissed discarded other)
+
+  def emit_client_session(client_header, kind \\ :session) do
+    caps = Comma.ClientCapabilities.from_headers(client_header, nil)
+
+    SystemsRuntime.Telemetry.execute(
+      [:comma_product, :client, :session],
+      %{},
+      client_session_tags(%{variant: client_variant(caps), platform: caps.platform, kind: kind})
+    )
+  catch
+    _, _ -> :ok
+  end
+
+  defp client_variant(%{kind: "electron", version: version}) when is_binary(version) do
+    down = String.downcase(version)
+
+    if String.ends_with?(down, "-pion") or String.contains?(down, "-pion."),
+      do: "pion",
+      else: "electron"
+  end
+
+  defp client_variant(%{kind: "electron"}), do: "electron"
+  defp client_variant(%{kind: nil}), do: "unknown"
+  defp client_variant(_caps), do: "other"
+
+  defp client_session_tags(metadata) do
+    %{
+      variant: finite(metadata[:variant], @client_session_variants),
+      platform: finite(metadata[:platform], @client_session_platforms),
+      kind: finite(metadata[:kind], @client_session_kinds)
+    }
+  end
 
   def emit_proactive_tr_outcome(lane, outcome) do
     SystemsRuntime.Telemetry.execute([:comma_product, :proactive_tr, :outcome], %{count: 1}, %{

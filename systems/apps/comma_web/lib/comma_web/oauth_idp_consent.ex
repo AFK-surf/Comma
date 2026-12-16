@@ -18,6 +18,9 @@ defmodule CommaWeb.OauthIdpConsent do
       (`Comma.OauthIdp.AuthorizeRequests`): resubmitted query parameters
       are ignored, the CSRF token lives and dies with the handle, and
       the request must present a same-origin `Origin` header;
+    * every stored request is bound to the issuer origin it arrived at
+      (`CommaWeb.OauthIdpIssuer`), and resume, consent and the code it
+      issues are accepted only at that issuer;
     * a redirect back to the client happens only through a
       Boruta-validated `redirect_uri` — every other failure renders a
       terminal page with **no** links or fallback redirects (§6.4).
@@ -27,6 +30,15 @@ defmodule CommaWeb.OauthIdpConsent do
   cross-site top-level navigation (that is the OAuth flow), which
   `SameSite=Lax` permits and which never carries an `Origin` header.
   `CommaWeb.Auth` scopes this exemption to exactly this path.
+
+  A first-party client (`Comma.OauthIdp.ClientAdmin.first_party?/1`) gets
+  no consent page: a signed-in user's request is answered with a code at
+  once, `prompt=none` included; `prompt=consent` still shows the page. A
+  third-party client keeps the consent page on every authorization. For
+  every client, `prompt=login` and `prompt=select_account` go to the hosted
+  login page (`CommaWeb.OauthIdpLogin`), which records how they were
+  satisfied, and resume accepts only that proof; without hosted login they
+  answer `login_required` / `account_selection_required`.
   """
 
   import Plug.Conn
@@ -34,7 +46,7 @@ defmodule CommaWeb.OauthIdpConsent do
   alias Boruta.Oauth.AuthorizeResponse
   alias Boruta.Oauth.Error
   alias Boruta.Oauth.ResourceOwner
-  alias Comma.OauthIdp.AuthorizeRequests
+  alias Comma.OauthIdp.{AuthorizeRequests, ClientAdmin}
 
   require EEx
 
@@ -68,12 +80,12 @@ defmodule CommaWeb.OauthIdpConsent do
 
   @spec authorize(Plug.Conn.t()) :: Plug.Conn.t()
   def authorize(conn) do
-    case {conn.query_params["resume"], current_user(conn)} do
-      {nil, {:ok, user}} -> preauthorize(conn, user)
+    case {conn.query_params["resume"], current_session(conn)} do
+      {nil, {:ok, user, _session}} -> preauthorize(conn, user)
       {nil, :forbidden_session} -> render_forbidden_session(conn)
       {_handle, :restricted_email} -> render_restricted_email(conn)
       {nil, :error} -> stash_and_redirect_to_login(conn)
-      {handle, {:ok, user}} when is_binary(handle) -> resume(conn, user, handle)
+      {handle, {:ok, user, session}} when is_binary(handle) -> resume(conn, user, session, handle)
       {handle, :forbidden_session} when is_binary(handle) -> render_forbidden_session(conn)
       # Arriving at resume still logged out means the login round trip
       # failed; redirecting to login again would loop, so this is a
@@ -89,7 +101,9 @@ defmodule CommaWeb.OauthIdpConsent do
   ## Contract with the frontend login page (PR 7): the login URL is
   ## `{web_cookie_origin}/login?oauth_handle={handle}`; after the
   ## session cookie is established the frontend navigates (top-level
-  ## GET) to `{issuer}/oauth2/authorize?resume={handle}`.
+  ## GET) to `{issuer}/oauth2/authorize?resume={handle}`. With hosted
+  ## login on, the login URL is `{issuer}/oauth2/login?handle={handle}`
+  ## (`CommaWeb.OauthIdpLogin`) and the same resume GET follows.
 
   defp stash_and_redirect_to_login(conn) do
     # The full request is validated before anything is stored or any
@@ -122,7 +136,7 @@ defmodule CommaWeb.OauthIdpConsent do
 
           true ->
             case check_fixed_scope(conn.query_params["scope"]) do
-              :ok -> stash_and_redirect(conn)
+              :ok -> interactive_or_stash(conn)
               :invalid_scope -> reject_scope(conn)
             end
         end
@@ -144,22 +158,63 @@ defmodule CommaWeb.OauthIdpConsent do
         scope: conn.query_params["scope"],
         state: conn.query_params["state"],
         nonce: conn.query_params["nonce"],
+        prompt: conn.query_params["prompt"],
         code_challenge: conn.query_params["code_challenge"],
-        code_challenge_method: conn.query_params["code_challenge_method"]
+        code_challenge_method: conn.query_params["code_challenge_method"],
+        issuer: issuer_origin(conn)
       })
 
     conn
     |> CommaWeb.OauthIdpEndpoints.put_outcome(:login_redirect)
-    |> redirect_external(login_url(request.id))
+    |> redirect_external(login_url(conn, request.id))
   end
 
-  defp login_url(handle) do
-    origin = SystemsRuntime.fetch_env!(:comma_web, :web_cookie_origin)
-    origin <> "/login?" <> URI.encode_query(%{"oauth_handle" => handle})
+  # With hosted login on for this issuer, the login page is this origin's
+  # own (`CommaWeb.OauthIdpLogin`), so the session cookie it sets is the one
+  # this endpoint reads. Otherwise the frontend's login page sets it.
+  defp login_url(conn, handle) do
+    if CommaWeb.OauthIdpLogin.enabled?(conn) do
+      CommaWeb.OauthIdpLogin.login_url(conn, handle)
+    else
+      origin = SystemsRuntime.fetch_env!(:comma_web, :web_cookie_origin)
+      origin <> "/login?" <> URI.encode_query(%{"oauth_handle" => handle})
+    end
   end
 
-  defp resume(conn, user, handle) do
-    case AuthorizeRequests.consume_anonymous(handle) do
+  # `login` and `select_account` need the hosted login page, which records
+  # how the user answered them (`AuthorizeRequests.mark_authenticated/3`);
+  # the authorize GET itself never ends a session. Without the hosted page
+  # they answer the OIDC Core §3.1.2.6 errors, for every client and whether
+  # or not the user is signed in.
+  defp interactive_prompt(conn) do
+    prompts = AuthorizeRequests.prompt_values(conn.query_params["prompt"])
+
+    cond do
+      "login" in prompts -> :login
+      "select_account" in prompts -> :select_account
+      true -> nil
+    end
+  end
+
+  defp interactive_or_stash(conn) do
+    case {interactive_prompt(conn), CommaWeb.OauthIdpLogin.enabled?(conn)} do
+      {:login, false} ->
+        settle_vouched_error(conn, :login_required, "Sign in again to continue.")
+
+      {:select_account, false} ->
+        settle_vouched_error(conn, :account_selection_required, "Choose an account to continue.")
+
+      _hosted_or_plain ->
+        stash_and_redirect(conn)
+    end
+  end
+
+  # `consume_for_resume/2` checks, in the same UPDATE that consumes the
+  # handle, that a stashed `login` / `select_account` prompt was satisfied
+  # by exactly this session; a stashed `consent` keeps the consent page
+  # even for a first-party client.
+  defp resume(conn, user, session, handle) do
+    case AuthorizeRequests.consume_for_resume(handle, session["id"], issuer_origin(conn)) do
       {:ok, request} ->
         # Same principle as approve/3: storage is the only input Boruta
         # sees; whatever query string rode along on the resume GET is
@@ -178,7 +233,9 @@ defmodule CommaWeb.OauthIdpConsent do
 
         # Full revalidation against the live client record: the client
         # may have been disabled or rewritten between stash and resume.
-        preauthorize(%{conn | query_params: params}, user)
+        preauthorize(%{conn | query_params: params}, user,
+          require_consent: "consent" in AuthorizeRequests.prompt_values(request.prompt)
+        )
 
       :error ->
         render_error(conn, :expired)
@@ -222,7 +279,7 @@ defmodule CommaWeb.OauthIdpConsent do
     })
   end
 
-  defp preauthorize(conn, user) do
+  defp preauthorize(conn, user, opts \\ []) do
     case Boruta.Oauth.preauthorize(conn, resource_owner(user), __MODULE__) do
       {:preauthorize_success, authorization} ->
         cond do
@@ -233,6 +290,19 @@ defmodule CommaWeb.OauthIdpConsent do
               "The prompt parameter must not combine none with other values."
             )
 
+          interactive_prompt(conn) != nil ->
+            case check_fixed_scope(conn.query_params["scope"]) do
+              :ok -> interactive_or_stash(conn)
+              :invalid_scope -> reject_scope(conn)
+            end
+
+          ClientAdmin.first_party?(authorization.client) and
+              not Keyword.get(opts, :require_consent, false) ->
+            case check_fixed_scope(conn.query_params["scope"]) do
+              :ok -> first_party(conn, user, authorization)
+              :invalid_scope -> reject_scope(conn)
+            end
+
           conn.query_params["prompt"] == "none" ->
             # v1 requires consent on every authorization (decision D8),
             # so a silent request can never be satisfied even for a
@@ -241,7 +311,7 @@ defmodule CommaWeb.OauthIdpConsent do
             settle_vouched_error(
               conn,
               :consent_required,
-              "Comma requires consent on every authorization."
+              "#{brand_name(conn)} requires consent on every authorization."
             )
 
           true ->
@@ -256,6 +326,33 @@ defmodule CommaWeb.OauthIdpConsent do
     end
   end
 
+  # First-party clients (AFK products) skip consent unless the request
+  # asks for it. `login` and `select_account` were settled before this.
+  defp first_party(conn, user, authorization) do
+    if "consent" in AuthorizeRequests.prompt_values(conn.query_params["prompt"]),
+      do: store_and_render(conn, user, authorization),
+      else: issue_code(conn, user)
+  end
+
+  # The code is bound to this request's issuer (`Comma.OauthIdp.HashedCodes`)
+  # and is redeemable only at that issuer's token endpoint.
+  defp issue_code(conn, user) do
+    result =
+      Comma.OauthIdp.with_request_issuer(issuer_origin(conn), fn ->
+        Boruta.Oauth.authorize(conn, resource_owner(user), __MODULE__)
+      end)
+
+    case result do
+      {:authorize_success, %AuthorizeResponse{} = response} ->
+        conn
+        |> CommaWeb.OauthIdpEndpoints.put_outcome(:ok)
+        |> redirect_external(AuthorizeResponse.redirect_to_url(response))
+
+      {:authorize_error, %Error{} = error} ->
+        settle_oauth_error(conn, error)
+    end
+  end
+
   defp store_and_render(conn, user, authorization) do
     request =
       AuthorizeRequests.create!(%{
@@ -266,7 +363,8 @@ defmodule CommaWeb.OauthIdpConsent do
         state: conn.query_params["state"],
         nonce: conn.query_params["nonce"],
         code_challenge: conn.query_params["code_challenge"],
-        code_challenge_method: conn.query_params["code_challenge_method"]
+        code_challenge_method: conn.query_params["code_challenge_method"],
+        issuer: issuer_origin(conn)
       })
 
     render_consent(conn, %{
@@ -350,7 +448,7 @@ defmodule CommaWeb.OauthIdpConsent do
     csrf = conn.body_params["_csrf_token"]
 
     with true <- is_binary(handle) and is_binary(csrf),
-         {:ok, request} <- AuthorizeRequests.consume(handle, user["id"]) do
+         {:ok, request} <- AuthorizeRequests.consume(handle, user["id"], issuer_origin(conn)) do
       if Plug.Crypto.secure_compare(csrf, request.csrf_token) do
         {:ok, request}
       else
@@ -378,15 +476,7 @@ defmodule CommaWeb.OauthIdpConsent do
         }
     }
 
-    case Boruta.Oauth.authorize(authorize_conn, resource_owner(user), __MODULE__) do
-      {:authorize_success, %AuthorizeResponse{} = response} ->
-        conn
-        |> CommaWeb.OauthIdpEndpoints.put_outcome(:ok)
-        |> redirect_external(AuthorizeResponse.redirect_to_url(response))
-
-      {:authorize_error, %Error{} = error} ->
-        settle_oauth_error(conn, error)
-    end
+    issue_code(authorize_conn, user)
   end
 
   @doc false
@@ -445,16 +535,26 @@ defmodule CommaWeb.OauthIdpConsent do
     URI.to_string(%{uri | query: query})
   end
 
-  defp redirect_external(conn, url) do
+  @doc false
+  def redirect_external(conn, url, status \\ 302) do
     conn
     |> put_security_headers()
     |> put_resp_header("location", url)
-    |> send_resp(302, "")
+    |> send_resp(status, "")
   end
 
   ## Session (cookie-only; see moduledoc for why no origin allowlist)
 
-  defp current_user(conn) do
+  @doc false
+  def current_user(conn) do
+    case current_session(conn) do
+      {:ok, user, _session} -> {:ok, user}
+      other -> other
+    end
+  end
+
+  @doc false
+  def current_session(conn) do
     {_conn, token} = CommaWeb.SessionCookie.fetch(conn)
 
     with true <- is_binary(token),
@@ -477,17 +577,18 @@ defmodule CommaWeb.OauthIdpConsent do
           :restricted_email
 
         true ->
-          {:ok, user}
+          {:ok, user, session}
       end
     else
       _missing_or_invalid -> :error
     end
   end
 
-  defp require_same_origin(conn) do
+  @doc false
+  def require_same_origin(conn) do
     origin_ok? =
       case get_req_header(conn, "origin") do
-        [origin] -> origin == issuer_origin()
+        [origin] -> origin == issuer_origin(conn)
         _missing_or_multiple -> false
       end
 
@@ -501,7 +602,13 @@ defmodule CommaWeb.OauthIdpConsent do
     if origin_ok? and fetch_site_ok?, do: :ok, else: :cross_origin
   end
 
-  defp issuer_origin, do: Boruta.Config.issuer()
+  @doc "The issuer origin of this request (`CommaWeb.OauthIdpIssuer.for_conn/1`)."
+  @spec issuer_origin(Plug.Conn.t()) :: String.t()
+  def issuer_origin(conn), do: CommaWeb.OauthIdpIssuer.for_conn(conn)
+
+  @doc "The product name the IdP pages of this request's issuer show."
+  @spec brand_name(Plug.Conn.t()) :: String.t()
+  def brand_name(conn), do: CommaWeb.OauthIdpIssuer.brand_name(issuer_origin(conn))
 
   defp resource_owner(user) do
     %ResourceOwner{sub: user["id"], username: user["email"]}
@@ -517,42 +624,50 @@ defmodule CommaWeb.OauthIdpConsent do
       consent_template(%{
         client_name: escape(client_name),
         client_initial: escape(initial(client_name)),
-        user_name: escape(user["name"] || "Comma user"),
+        user_name: escape(user["name"] || "#{brand_name(conn)} user"),
         user_initial: escape(initial(user["name"] || user["email"] || "?")),
         user_email: escape(user["email"] || ""),
         redirect_host: escape(assigns.redirect_host || ""),
         handle: escape(assigns.handle),
-        csrf_token: escape(assigns.csrf_token)
+        csrf_token: escape(assigns.csrf_token),
+        brand: escape(brand_name(conn)),
+        brand_logo: brand_name(conn) == "Comma"
       })
 
-    send_html(conn, 200, html, consent_csp(assigns.redirect_uri))
+    send_html(conn, 200, html, csp_with_form_actions([assigns.redirect_uri]))
   end
 
   defp render_forbidden_session(conn) do
+    brand = brand_name(conn)
+
     render_error(conn, :invalid,
       title: "This session can’t authorize apps",
       body:
-        "Signing in to another app requires a regular Comma login session. Sign in to Comma yourself, then start again from the app.",
+        "Signing in to another app requires a regular #{brand} login session. Sign in to #{brand} yourself, then start again from the app.",
       error_code: "restricted_session",
       status: 403
     )
   end
 
   defp render_restricted_email(conn) do
+    brand = brand_name(conn)
+
     render_error(conn, :invalid,
       title: "This account can’t sign in to other apps",
       body:
-        "Comma accounts with this email address can’t be used to sign in to other apps. Sign in to Comma with a different email address, then start again from the app.",
+        "#{brand} accounts with this email address can’t be used to sign in to other apps. Sign in to #{brand} with a different email address, then start again from the app.",
       error_code: "restricted_email",
       status: 403
     )
   end
 
   defp render_login_required(conn) do
+    brand = brand_name(conn)
+
     render_error(conn, :error,
-      title: "Sign in to Comma first",
+      title: "Sign in to #{brand} first",
       body:
-        "You need an active Comma session to continue. Open the Comma app, sign in, then start again from the app you came from.",
+        "You need an active #{brand} session to continue. Sign in to #{brand}, then start again from the app you came from.",
       error_code: "login_required",
       status: 401
     )
@@ -560,20 +675,22 @@ defmodule CommaWeb.OauthIdpConsent do
 
   @doc false
   def render_error(conn, kind, overrides \\ []) do
-    copy = error_copy(kind)
+    copy = error_copy(kind, brand_name(conn))
 
     html =
       error_template(%{
         icon: kind,
         title: escape(Keyword.get(overrides, :title, copy.title)),
         body: escape(Keyword.get(overrides, :body, copy.body)),
-        error_code: escape(Keyword.get(overrides, :error_code, copy.error_code))
+        error_code: escape(Keyword.get(overrides, :error_code, copy.error_code)),
+        brand: escape(brand_name(conn)),
+        brand_logo: brand_name(conn) == "Comma"
       })
 
     send_html(conn, Keyword.get(overrides, :status, copy.status), html)
   end
 
-  defp error_copy(:expired) do
+  defp error_copy(:expired, _brand) do
     %{
       title: "This sign-in request expired",
       body:
@@ -583,7 +700,7 @@ defmodule CommaWeb.OauthIdpConsent do
     }
   end
 
-  defp error_copy(:invalid) do
+  defp error_copy(:invalid, _brand) do
     %{
       title: "This sign-in request isn’t valid",
       body:
@@ -593,7 +710,7 @@ defmodule CommaWeb.OauthIdpConsent do
     }
   end
 
-  defp error_copy(:denied) do
+  defp error_copy(:denied, _brand) do
     %{
       title: "Sign-in canceled",
       body: "Nothing was shared. You can close this tab.",
@@ -602,16 +719,18 @@ defmodule CommaWeb.OauthIdpConsent do
     }
   end
 
-  defp error_copy(:error) do
+  defp error_copy(:error, brand) do
     %{
       title: "Something went wrong",
-      body: "Comma couldn’t process this sign-in. Go back to the app and try again in a moment.",
+      body:
+        "#{brand} couldn’t process this sign-in. Go back to the app and try again in a moment.",
       error_code: "server_error",
       status: 500
     }
   end
 
-  defp send_html(conn, status, html, csp \\ @csp) do
+  @doc false
+  def send_html(conn, status, html, csp \\ @csp) do
     conn
     |> put_security_headers(csp)
     |> put_resp_content_type("text/html")
@@ -632,10 +751,18 @@ defmodule CommaWeb.OauthIdpConsent do
   # accepted.) The origin comes from the Boruta-validated stored request,
   # never from caller input, and anything unexpected falls back to the
   # strict policy rather than widening it.
-  defp consent_csp(redirect_uri) do
-    case form_action_origin(redirect_uri) do
-      nil -> @csp
-      origin -> String.replace(@csp, "form-action 'self'", "form-action 'self' " <> origin)
+  @doc false
+  def csp_with_form_actions(urls) do
+    case urls |> Enum.map(&form_action_origin/1) |> Enum.reject(&is_nil/1) |> Enum.uniq() do
+      [] ->
+        @csp
+
+      origins ->
+        String.replace(
+          @csp,
+          "form-action 'self'",
+          Enum.join(["form-action 'self'" | origins], " ")
+        )
     end
   end
 
@@ -699,16 +826,19 @@ defmodule CommaWeb.OauthIdpConsent do
     |> put_resp_header("referrer-policy", "same-origin")
   end
 
-  defp escape(value), do: Plug.HTML.html_escape(to_string(value))
+  @doc false
+  def escape(value), do: Plug.HTML.html_escape(to_string(value))
 
-  defp initial(name) do
+  @doc false
+  def initial(name) do
     case String.first(String.trim(to_string(name))) do
       nil -> "?"
       grapheme -> String.upcase(grapheme)
     end
   end
 
-  defp client_display_name(client) do
+  @doc false
+  def client_display_name(client) do
     name = String.trim(to_string(client.name || ""))
 
     cond do

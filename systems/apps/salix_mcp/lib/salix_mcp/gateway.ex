@@ -4,6 +4,9 @@ defmodule SalixMCP.Gateway do
   alias SalixMCP.{Config, Connection, Credentials, RemoteOAuth, Store}
 
   @tool_call_timeout_ms 600_000
+  # JSON-RPC 2.0 codes that prove the server rejected the request before executing
+  # the tool (Parse error, Invalid Request, Method not found, Invalid params).
+  @definitive_rejection_jsonrpc_codes [-32700, -32600, -32601, -32602]
 
   def create_binding(tenant_id, group_id, attrs) do
     with {:ok, binding} <- Store.create_binding(tenant_id, group_id, attrs) do
@@ -205,7 +208,11 @@ defmodule SalixMCP.Gateway do
            |> credential_failure(definition)}
 
         {:error, {:mcp_error, error}} ->
-          {:ok, mcp_tool_error(error, redactions)}
+          ambiguous? = not definitive_mcp_rejection?(error)
+
+          {:ok,
+           mcp_tool_error(error, redactions)
+           |> Map.put("ambiguous_delivery", ambiguous?)}
 
         {:error, :cancelled} ->
           {:ok,
@@ -219,20 +226,33 @@ defmodule SalixMCP.Gateway do
         {:error, {:http_error, 401, _headers, _body}} when is_map_key(opts_map, :auth_headers) ->
           {:error, :requester_unauthorized}
 
+        {:error, {:init_failed, {:http_error, 401, _headers, _body}}}
+        when is_map_key(opts_map, :auth_headers) ->
+          {:error, :requester_unauthorized}
+
         {:error, reason} ->
-          status = status_for_error(reason)
-          payload = error_payload(reason, redactions)
-          maybe_mark_remote_oauth_reauthorization_required(reason, binding)
-          maybe_mark_oauth_refs_refused(reason, binding)
+          ambiguous? = ambiguous_delivery_error?(reason)
+          inner_reason = unwrap_init_error(reason)
+          status = status_for_error(inner_reason)
+          payload = error_payload(inner_reason, redactions)
+          maybe_mark_remote_oauth_reauthorization_required(inner_reason, binding)
+          maybe_mark_oauth_refs_refused(inner_reason, binding)
           _ = put_error(tenant_id, group_id, binding_id, status, payload, redactions)
-          {:ok, unavailable(status, unavailable_reason(payload))}
+
+          resp =
+            unavailable(status, unavailable_reason(payload))
+            |> Map.put("ambiguous_delivery", ambiguous?)
+
+          {:ok, resp}
       end
     else
       {:error, :disabled} ->
-        {:ok, unavailable("disabled", "MCP binding is disabled")}
+        {:ok,
+         unavailable("disabled", "MCP binding is disabled")
+         |> Map.put("ambiguous_delivery", false)}
 
       {:error, {:unavailable, status, reason}} ->
-        {:ok, unavailable(status, reason)}
+        {:ok, unavailable(status, reason) |> Map.put("ambiguous_delivery", false)}
 
       {:error, reason} ->
         {:error, reason}
@@ -550,6 +570,64 @@ defmodule SalixMCP.Gateway do
     %{"status" => status, "content" => Jason.encode!(%{"status" => status, "error" => reason})}
   end
 
+  defp unwrap_init_error({:init_failed, reason}), do: reason
+  defp unwrap_init_error(reason), do: reason
+
+  defp definitive_mcp_rejection?(%{"code" => code})
+       when code in @definitive_rejection_jsonrpc_codes,
+       do: true
+
+  defp definitive_mcp_rejection?(%{code: code})
+       when code in @definitive_rejection_jsonrpc_codes,
+       do: true
+
+  defp definitive_mcp_rejection?(_error), do: false
+
+  # Whitelist of errors that prove the upstream tool call was not dispatched or
+  # was definitively rejected without side effects. Any other post-dispatch error
+  # (5xx, 408, timeout, bad/empty/truncated response, unknown transport error)
+  # defaults to ambiguous_delivery: true.
+  defp ambiguous_delivery_error?({:init_failed, _reason}), do: false
+
+  defp ambiguous_delivery_error?({:http_error, status})
+       when status in 400..499 and status != 408,
+       do: false
+
+  defp ambiguous_delivery_error?({:http_error, status, _headers, _body})
+       when status in 400..499 and status != 408,
+       do: false
+
+  defp ambiguous_delivery_error?(:disabled), do: false
+  defp ambiguous_delivery_error?(:not_runnable), do: false
+
+  defp ambiguous_delivery_error?({tag, _detail})
+       when tag in [
+              :not_runnable,
+              :missing_root,
+              :missing_config,
+              :missing_oauth,
+              :missing_oauth_client,
+              :oauth_disabled,
+              :reauthorization_required,
+              :device_runtime_required,
+              :device_runtime_not_found,
+              :device_runtime_unavailable,
+              :bad_request,
+              :unavailable
+            ],
+       do: false
+
+  defp ambiguous_delivery_error?({:request_failed, inner}) do
+    not pre_dispatch_connect_error?(inner)
+  end
+
+  defp ambiguous_delivery_error?(_reason), do: true
+
+  defp pre_dispatch_connect_error?(inner) do
+    down = inner |> inspect() |> String.downcase()
+    String.contains?(down, "econnrefused") or String.contains?(down, "nxdomain")
+  end
+
   defp put_error(tenant_id, group_id, binding_id, status, error, redactions) do
     error = redact_value(error, redactions)
 
@@ -679,6 +757,8 @@ defmodule SalixMCP.Gateway do
     end
   end
 
+  defp status_for_non_oauth_error(:bad_response), do: "protocol_error"
+  defp status_for_non_oauth_error({:bad_response, _payload}), do: "protocol_error"
   defp status_for_non_oauth_error(:timeout), do: "protocol_error"
   defp status_for_non_oauth_error(_reason), do: "process_failed"
 

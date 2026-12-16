@@ -167,7 +167,8 @@ defmodule SalixAgent.RoundConfig do
       plugin_projection: snapshot.plugin_projection,
       skill_projection_revision: snapshot.session_config.skill_projection_revision,
       group_search_fingerprint: snapshot[:group_search_fingerprint],
-      sandbox: cached_sandbox_runtimes(snapshot)
+      sandbox: cached_sandbox_runtimes(snapshot),
+      capability_degraded?: snapshot_capability_degraded?(snapshot)
     }
 
     # `build_round_snapshot/2` keeps only the platform of its context.
@@ -204,11 +205,13 @@ defmodule SalixAgent.RoundConfig do
              do: llm,
              else: SalixAgent.LlmResolver.resolve_runtime(agent_id, record)
            ),
-         {:ok, plugins, skills, group_search, sandbox} <- catalog do
+         {:ok, plugins, skills, group_search, sandbox} <-
+           catalog do
       if runtime == inputs.runtime_config and plugins == inputs.plugin_projection and
            skills == inputs.skill_projection_revision and
            group_search == inputs.group_search_fingerprint and
-           sandbox == inputs.sandbox do
+           sandbox == inputs.sandbox and
+           not inputs.capability_degraded? do
         {:ok, {:current, llm_opts, record}}
       else
         with {:ok, snapshot} <- build_round_snapshot(agent_id, catalog_context),
@@ -224,18 +227,44 @@ defmodule SalixAgent.RoundConfig do
     runtime = inputs.runtime_config
 
     with {:ok, plugins} <- runtime_plugin_projection(runtime),
-         {:ok, skills} <-
-           SalixAgent.SkillProjection.revision(%{
-             agent_id: agent_id,
-             tenant_id: runtime[:tenant_id],
-             group_id: runtime[:group_id],
-             skill_projection_revision: inputs.skill_projection_revision,
-             plugin_projection: plugins,
-             plugin_projection_revision: plugins && plugins["revision"]
-           }) do
-      {:ok, plugins, skills, group_search_fingerprint(runtime),
-       current_sandbox_runtimes(runtime, inputs.sandbox)}
+         [skills_res, group_search, sandbox] <-
+           run_parallel([
+             fn ->
+               SalixAgent.SkillProjection.revision(%{
+                 agent_id: agent_id,
+                 tenant_id: runtime[:tenant_id],
+                 group_id: runtime[:group_id],
+                 skill_projection_revision: inputs.skill_projection_revision,
+                 plugin_projection: plugins,
+                 plugin_projection_revision: plugins && plugins["revision"]
+               })
+             end,
+             fn -> group_search_fingerprint(runtime) end,
+             fn -> current_sandbox_runtimes(runtime, inputs.sandbox) end
+           ]),
+         {:ok, skills} <- skills_res do
+      {:ok, plugins, skills, group_search, sandbox}
     end
+  end
+
+  defp snapshot_capability_degraded?(snapshot) do
+    inputs = snapshot[:config_inputs] || %{}
+
+    Map.get(inputs, :im_status, :ok) != :ok or
+      List.wrap(Map.get(inputs, :im_unknown_providers, [])) != [] or
+      Map.get(inputs, :mcp_status, :ok) != :ok
+  end
+
+  defp im_entries_digest(entries) when is_list(entries) do
+    names =
+      entries
+      |> Enum.map(fn entry -> (is_map(entry) && entry["name"]) || "" end)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.sort()
+
+    :crypto.hash(:sha256, Jason.encode!(names))
+    |> Base.url_encode64(padding: false)
+    |> binary_part(0, 16)
   end
 
   # The sandbox runtimes the cached prompts offer, with what decides whether a
@@ -253,7 +282,9 @@ defmodule SalixAgent.RoundConfig do
 
   # Unread now: keep the cached runtimes rather than rebuild for a failed read.
   defp current_sandbox_runtimes(runtime, %{role: role, cloud_vm_retired: retired} = cached) do
-    case sandbox_runtimes(role, retired, runtime[:tenant_id]) do
+    account = fn -> group_billing_account(runtime[:tenant_id], runtime[:group_id]) end
+
+    case sandbox_runtimes(role, retired, runtime[:tenant_id], account) do
       nil -> cached
       runtimes -> %{cached | runtimes: runtimes}
     end
@@ -368,6 +399,34 @@ defmodule SalixAgent.RoundConfig do
   def round_session_context(context) when is_map(context), do: context
   def round_session_context(_context), do: %{}
 
+  # Only the Conversation owner supplies these Task flags. Mixed sources
+  # must not select the direct Worker profile.
+  @doc false
+  def quick_cua_worker?("worker", %{trusted_origins: [%{"conversation_id" => id} | _] = origins})
+      when is_binary(id) and id != "" do
+    Enum.all?(origins, fn
+      %{
+        "provider" => "internal",
+        "conversation_kind" => "agent_task",
+        "conversation_id" => ^id,
+        "quick_cua_direct" => true,
+        "voice_cua_mode" => true
+      } ->
+        true
+
+      _ ->
+        false
+    end)
+  end
+
+  def quick_cua_worker?(_, _), do: false
+
+  @doc false
+  def quick_cua_closed?(%{trusted_origins: origins}) when is_list(origins),
+    do: Enum.any?(origins, &match?(%{"quick_cua_closed" => true}, &1))
+
+  def quick_cua_closed?(_context), do: false
+
   # The policies of a round read its Group first. A Group that cannot be read
   # fails the round: a `privacy` Group's Agent must never run as `:ordinary`.
   defp build_runtime_session_config_from_runtime(agent_id, role, attrs, runtime_config)
@@ -452,8 +511,7 @@ defmodule SalixAgent.RoundConfig do
            skill_materialization_result,
            group_flags_result,
            im_entries_result,
-           mcp_entries_result,
-           mcp_state_result
+           mcp_snapshot_result
          ] <-
            run_parallel_reads([
              if(snapshot,
@@ -471,17 +529,26 @@ defmodule SalixAgent.RoundConfig do
                else: fn -> {:ok, group_flags(base_disclosure_context, role)} end
              ),
              fn ->
-               {:ok, SalixAgent.Tools.ImRouter.dynamic_disclosure_entries(im_disclosure_context)}
+               im_ctx =
+                 if snapshot do
+                   Map.put(
+                     im_disclosure_context,
+                     :plugin_projection,
+                     snapshot.plugin_projection
+                   )
+                 else
+                   im_disclosure_context
+                 end
+
+               {:ok, SalixAgent.Tools.ImRouter.dynamic_disclosure_entries_with_status(im_ctx)}
              end,
              if(cached,
-               do: {:known, {:ok, cached.mcp_entries}},
+               do:
+                 {:known,
+                  {:ok, {Map.get(cached, :mcp_status, :ok), cached.mcp_state, cached.mcp_entries}}},
                else: fn ->
-                 {:ok, SalixAgent.Tools.MCP.dynamic_disclosure_entries(base_disclosure_context)}
+                 {:ok, SalixAgent.Tools.MCP.snapshot_with_status(base_disclosure_context)}
                end
-             ),
-             if(cached,
-               do: {:known, {:ok, cached.mcp_state}},
-               else: fn -> {:ok, SalixAgent.Tools.MCP.provider_state(base_disclosure_context)} end
              )
            ]),
          {:ok, plugin_projection} <- plugin_result,
@@ -492,9 +559,8 @@ defmodule SalixAgent.RoundConfig do
          group_flags = isolate_group_flags(group_flags, cross_swarm_ask_policy),
          group_flags = isolate_group_flags(group_flags, cxo_dreaming_policy),
          group_flags = isolate_group_flags(group_flags, group_triage_policy),
-         {:ok, im_entries} <- im_entries_result,
-         {:ok, mcp_entries} <- mcp_entries_result,
-         {:ok, mcp_provider_state} <- mcp_state_result do
+         {:ok, {im_status, im_entries, im_providers, im_unknown_providers}} <- im_entries_result,
+         {:ok, {mcp_status, mcp_provider_state, mcp_entries}} <- mcp_snapshot_result do
       disclosure_context =
         base_disclosure_context
         |> Map.put(:plugin_projection, plugin_projection)
@@ -542,6 +608,23 @@ defmodule SalixAgent.RoundConfig do
           )
           |> put_strict_governance(group_flags[:strict_governance] == true)
 
+        visible_im_providers =
+          Enum.filter(
+            im_providers,
+            &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
+          )
+
+        visible_unknown_im_providers =
+          Enum.filter(
+            im_unknown_providers,
+            &SalixAgent.PluginPolicy.visible_im_provider?(disclosure_context, &1)
+          )
+
+        mcp_allowed? =
+          SalixAgent.CapabilityBaselineContext.mcp_allowed_in_disclosure?(disclosure)
+
+        effective_mcp_provider_state = if mcp_allowed?, do: mcp_provider_state, else: %{}
+
         config = %{
           platform: platform,
           role: role,
@@ -563,15 +646,36 @@ defmodule SalixAgent.RoundConfig do
           plugin_projection: plugin_projection,
           plugin_projection_revision: plugin_projection && plugin_projection["revision"],
           skill_projection_revision: skill_projection.revision,
-          miniskill_projection: skill_projection,
-          mcp_provider_state: mcp_provider_state,
+          miniskill_projection:
+            if(SalixAgent.GroupTriagePolicy.skills_visible?(disclosure_context),
+              do: skill_projection,
+              else: %{revision: skill_projection.revision, skills: [], paths: %{}}
+            ),
+          mcp_provider_state: effective_mcp_provider_state,
+          capability_baseline:
+            SalixAgent.CapabilityBaselineContext.build_signals(
+              plugin_projection: plugin_projection,
+              im_status: im_status,
+              im_providers: visible_im_providers,
+              im_unknown_providers: visible_unknown_im_providers,
+              im_entries: im_entries,
+              mcp_status: mcp_status,
+              mcp_provider_state: effective_mcp_provider_state,
+              mcp_entries: mcp_entries,
+              tool_disclosure: disclosure
+            ),
           tool_specs: SalixAgent.ToolPolicy.specs_for(role, disclosure)
         }
 
         inputs = %{
           group_flags: group_flags,
+          im_status: im_status,
+          im_providers: visible_im_providers,
+          im_unknown_providers: visible_unknown_im_providers,
+          im_op_digest: im_entries_digest(im_entries),
           mcp_entries: mcp_entries,
-          mcp_state: mcp_provider_state
+          mcp_state: mcp_provider_state,
+          mcp_status: mcp_status
         }
 
         {:ok,
@@ -599,7 +703,12 @@ defmodule SalixAgent.RoundConfig do
       memory_ask_worker_enabled: group["memory_ask_worker_enabled"] == true,
       condensed_workspace_enabled: group["condensed_workspace_enabled"] == true,
       cloud_vm_retired: cloud_vm_retired,
-      sandbox_runtimes: sandbox_runtimes(role, cloud_vm_retired, ctx[:tenant_id]),
+      sandbox_runtimes:
+        sandbox_runtimes(role, cloud_vm_retired, ctx[:tenant_id], fn ->
+          if group == %{},
+            do: group_billing_account(ctx[:tenant_id], ctx[:group_id]),
+            else: SalixAgent.HostedModelPolicy.group_account(group)
+        end),
       router_reply_style: router_reply_style(role, group, ctx[:group_id]),
       workspace_kind: workspace_kind,
       org_id: org_id,
@@ -758,15 +867,35 @@ defmodule SalixAgent.RoundConfig do
   # Worker's (`SalixAgent.ToolPolicy`). One indexed read per round, only for
   # those. Unread, the prompts offer both runtimes and placement still refuses
   # one the sandbox cannot run.
-  defp sandbox_runtimes(role, true, tenant_id)
+  # The platform's runtime is offered only where the Group's hosted model
+  # allowance lends it (`SalixAgent.Sandboxes.runtimes/3`); a billing owner
+  # that cannot be read offers only the Tenant's own runtimes.
+  defp sandbox_runtimes(role, true, tenant_id, account)
        when role in ["router", "worker"] and is_binary(tenant_id) and tenant_id != "" do
-    case SalixAgent.Sandboxes.runtimes(tenant_id) do
+    case SalixAgent.Sandboxes.runtimes(tenant_id, nil, billing_account_id: account.()) do
       {:ok, runtimes} -> runtimes
       {:error, _unread} -> nil
     end
   end
 
-  defp sandbox_runtimes(_role, _retired, _tenant_id), do: nil
+  defp sandbox_runtimes(_role, _retired, _tenant_id, _account), do: nil
+
+  # The Group's billing account: nil for a Group without one, `:unread`
+  # when its record cannot be read.
+  defp group_billing_account(tenant_id, group_id)
+       when is_binary(tenant_id) and is_binary(group_id) do
+    case SalixAgent.GroupContext.get(group_id, tenant_id) do
+      {:ok, group} -> SalixAgent.HostedModelPolicy.group_account(group)
+      {:error, :not_found} -> nil
+      _unread -> :unread
+    end
+  rescue
+    _ -> :unread
+  catch
+    :exit, _ -> :unread
+  end
+
+  defp group_billing_account(_tenant_id, _group_id), do: nil
 
   # The reply style is stored on the Group's Router (Settings › General).
   # `ToolPolicy` applies it to the Router only; Workers stay on the Task default.

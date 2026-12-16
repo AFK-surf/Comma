@@ -215,6 +215,9 @@ pub enum ExtraCmd {
   // Settings › Devices › Add device (`devices.enroll`).
   EnrollDevice
   ClearEnrollment
+  // Add device › More options › Linux server (`computeNode.installCommand`): asked one at a time, again after a failure
+  // under the same `idempotency-key`; `ClearEnrollment` (the dialog closed) lets it go with its key.
+  LinuxCommand
   // Settings › Devices' list and changes (settings_devices.pion).
   Devices(DevicesCmd)
 }
@@ -325,6 +328,7 @@ enum ExtraReq {
   Condensed(String)
   CondensedChange(String, String)
   EnrollDevice(String, Int)
+  LinuxCommand(String, String)
   EnablePersonalMeetingThenJoin(String, String, String, String, Bool)
   RefreshPersonalMeetingThenJoin(String, String, String, String)
   JoinPersonalMeeting(String, String, String)
@@ -506,6 +510,8 @@ pub struct ExtraView {
   pub condensed_error : Bool
   pub enrollment : Option[comma_protocol::StationEnrollment]
   pub enrollment_error : Bool
+  pub linux_command : Option[comma_protocol::ComputeInstallCommand]
+  pub linux_command_error : Bool
   pub incoming_requests : Option[Array[comma_protocol::IncomingTaskRequest]]
   pub incoming_requests_error : Bool
   // Whether the workspace has more requests than were read (`incomingNextCursor`), and how many pagination pages
@@ -655,6 +661,10 @@ struct ExtraState {
   mut enrollment : Option[comma_protocol::StationEnrollment]
   mut enrollment_error : Bool
   mut enrollment_gen : Int
+  // (the Linux server's command, its failure, and the key it is asked under: "" none yet)
+  mut linux_command : Option[comma_protocol::ComputeInstallCommand]
+  mut linux_command_error : Bool
+  mut linux_request : String
   mut incoming_page_gen : Int
   mut invite : Option[comma_protocol::RequestInvite]
   mut entered : Option[(String, String, Bool)]
@@ -792,6 +802,9 @@ fn new_extra_state() -> ExtraState {
     enrollment: None,
     enrollment_error: false,
     enrollment_gen: 0,
+    linux_command: None,
+    linux_command_error: false,
+    linux_request: "",
     incoming_page_gen: 0,
     invite: None,
     entered: None,
@@ -1147,6 +1160,8 @@ pub fn Core::extra(self : Core) -> ExtraView {
     condensed_error: x.condensed_error,
     enrollment: x.enrollment,
     enrollment_error: x.enrollment_error,
+    linux_command: x.linux_command,
+    linux_command_error: x.linux_command_error,
     incoming_requests: rp.received,
     incoming_requests_error: rp.error,
     incoming_requests_more: match rp.next_cursor { Some(c) => c != ""; None => false },
@@ -1312,6 +1327,9 @@ fn Core::close_extra(self : Core) -> Unit {
   self.close_compute()
   self.device_setup_cancel()
 }
+
+// (compute-node-operations.ts `COMPUTE_NODE_TIMEOUT_MS`)
+let COMPUTE_NODE_TIMEOUT_MS : Int64 = 10000L
 
 fn Core::extra_request(self : Core, method : String, path : String, body : Option[json::Json], req : ExtraReq) -> Bool {
   let gen = self.lease_gen()
@@ -2415,7 +2433,30 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         self.extra.enrollment_error = false
         self.bump_extra()
       }
+      // (the Linux server's command goes with the dialog: an answer still on its way is dropped, a new key next time)
+      if self.extra.linux_request != "" {
+        self.extra.linux_command = None
+        self.extra.linux_command_error = false
+        self.extra.linux_request = ""
+        self.extra_settled("devices:linux", None)
+      }
     }
+    ExtraCmd::LinuxCommand =>
+      if !self.extra.busy.contains("devices:linux") && self.extra.linux_command.is_none() {
+        if self.extra.linux_request == "" {
+          self.extra.linux_request = self.uuid_v4()
+        }
+        let rid = self.extra.linux_request
+        self.extra.linux_command_error = false
+        let gen = self.lease_gen()
+        let sent = self.api_request_within("POST", comma_protocol::compute_install_commands_path(ws), Some(comma_protocol::jobj([])), Pending::Extra(gen, ExtraReq::LinuxCommand(ws, rid)), COMPUTE_NODE_TIMEOUT_MS, extra=[("idempotency-key", rid)])
+        if sent.is_some() {
+          self.extra.busy.push("devices:linux")
+        } else {
+          self.extra.linux_command_error = true
+        }
+        self.bump_extra()
+      }
     ExtraCmd::SetRequestMode(grant, auto) =>
       self.requests_call(ws, "grant:" + grant, "PATCH", comma_protocol::task_request_grant_path(ws, grant), Some(comma_protocol::request_mode_body(auto)), ExtraReq::PeopleChange(ws, "grant:" + grant))
     ExtraCmd::RevokeGrant(grant) =>
@@ -4090,6 +4131,20 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           self.extra_settled(key, None)
         }
         Err(e) => self.extra_settled(key, Some(e))
+      }
+    // (only the request asked last in this workspace, the dialog still open: one let go is dropped untold)
+    ExtraReq::LinuxCommand(ws, rid) =>
+      if ws == x.workspace && rid == x.linux_request {
+        match then(r, comma_protocol::decode_compute_install_command) {
+          Ok(c) => {
+            x.linux_command = Some(c)
+            self.extra_settled("devices:linux", None)
+          }
+          Err(e) => {
+            x.linux_command_error = true
+            self.extra_settled("devices:linux", Some(e))
+          }
+        }
       }
     ExtraReq::EnrollDevice(ws, gen) =>
       match then(r, comma_protocol::decode_station_enrollment) {

@@ -7,6 +7,7 @@ import VerifiedKernel.Session.Query.StateCore
 import VerifiedKernel.Session.Query.State
 import VerifiedKernel.Session.Query.Reply
 import VerifiedKernel.Session.Query.Handover
+import VerifiedKernel.Session.TranscriptCore
 
 /-! Queries ported from SalixAgent.Compaction, ContextProviders, Waits, TurnOutcome, and SessionHistory. See the README query catalog. -/
 
@@ -198,20 +199,80 @@ private def pairedPreDeliveryStartId (messages : List Term) (found watermark : T
     startId := msgId
   return startId
 
-/-- `Compaction.fresh_user_input_start_id/2`. -/
-def freshUserInputStartId (state : Term) (messages : List Term) : KernelM Term := do
+/-- Whether `message` carries `no_wake: true` under atom or string key/value. -/
+private def isNoWake (message : Term) : KernelM Bool := do
+  let noWakeAtom ← access message (a "no_wake")
+  let noWakeText ← access message (b "no_wake")
+  return noWakeAtom == a "true" || noWakeAtom == b "true" ||
+    noWakeText == a "true" || noWakeText == b "true"
+
+/-- Whether `message` or its raw transcript record in `state` carries `no_wake: true`.
+(`runtimeModelMessage` strips `no_wake` when projecting `liveMessages`.) -/
+private def isNoWakeInState (state message : Term) : KernelM Bool := do
+  if ← isNoWake message then return true
+  let msgId := compactionMessageId message
+  let stored := listItems ((← field state "messages").default (list []))
+  match stored.find? (fun m => Term.numericEq (compactionMessageId m) msgId) with
+  | some raw => isNoWake raw
+  | none => return false
+
+/-- Maximum number and total bytes of unread `no_wake` user context records kept
+verbatim across a normal handover before older ones archive to history. -/
+def maxUnreadNoWakeUserCount : Nat := 20
+def maxUnreadNoWakeUserBytes : Int := 65536
+
+private def observedInputThrough (state : Term) (messages : List Term) : KernelM Term := do
   let assistants ← messages.filterM (fun message => do
     return (← messageRole message) == b "assistant")
-  let observed ← assistants.foldlM (fun through message => do
+  assistants.foldlM (fun through message => do
     let boundary ← pick message "request_input_through"
-    if boundary.isInteger && integerValue boundary ≥ 0 then maximum boundary through
-    else pure through) ((← field state "last_ack_message_id").default (i 0))
+    if boundary.isInteger && integerValue boundary ≥ 0 then
+      maximum boundary through
+    else
+      let msgId := integerValue (compactionMessageId message)
+      if msgId > 1 then maximum (i (msgId - 1)) through else pure through)
+    ((← field state "last_ack_message_id").default (i 0))
+
+/-- Earliest unread wakeable input (`role == "user"` or `role == "runtime"` with
+`no_wake != true`), plus any paired pre-delivery records immediately before it. -/
+def freshWakeableInputStartId (state : Term) (messages : List Term) : KernelM Term := do
+  let observed ← observedInputThrough state messages
   let found ← findFirst (fun message => do
-    if (← messageRole message) != b "user" then return false
     if !(← greater (compactionMessageId message) observed) then return false
-    return (← pick message "no_wake") != a "true") messages
+    let role ← messageRole message
+    if role != b "user" && role != b "runtime" then return false
+    return !(← isNoWakeInState state message)) messages
   if found == nil then return nil
   pairedPreDeliveryStartId messages found observed
+
+/-- `Compaction.fresh_user_input_start_id/2`: earliest unread input to keep verbatim.
+Preserves `freshWakeableInputStartId` and a bounded tail (at most
+`maxUnreadNoWakeUserCount` messages and `maxUnreadNoWakeUserBytes` bytes) of
+unread `no_wake` user context records before it. -/
+def freshUserInputStartId (state : Term) (messages : List Term) : KernelM Term := do
+  let observed ← observedInputThrough state messages
+  let wakeStart ← freshWakeableInputStartId state messages
+  let unreadNoWake ← messages.filterM (fun message => do
+    let msgId := compactionMessageId message
+    if !(← greater msgId observed) then return false
+    if wakeStart != nil && !(← greater wakeStart msgId) then return false
+    if (← messageRole message) != b "user" then return false
+    isNoWakeInState state message)
+  let mut keptStart : Term := nil
+  let mut keptCount : Nat := 0
+  let mut keptBytes : Int := 0
+  for message in unreadNoWake.reverse do
+    if keptCount ≥ maxUnreadNoWakeUserCount then break
+    let bytes := integerValue (← messageBytes message)
+    let msgBytes := if bytes > 0 then bytes else 0
+    if keptBytes + msgBytes > maxUnreadNoWakeUserBytes then break
+    keptCount := keptCount + 1
+    keptBytes := keptBytes + msgBytes
+    keptStart := compactionMessageId message
+  match keptStart, wakeStart with
+  | .atom "nil", w => return w
+  | k, .atom "nil" => return k
+  | k, w => minimum k w
 
 /-- `Compaction.human_source_activation_start_id/2`. -/
 def humanSourceActivationStartId (state : Term) (messages : List Term) : KernelM Term := do
@@ -467,7 +528,7 @@ def toolClosedGroups (live : List Term) : KernelM (List (List Term)) := do
       if idx + 1 == arr.size then pure true
       else if maxNeeded <= idx && !pairedWithNext[idx]! then do
         let nextRole ← messageRole arr[idx + 1]!
-        pure (nextRole == b "user" || nextRole == b "assistant" || nextRole == b "summary")
+        pure (nextRole == b "user" || nextRole == b "assistant" || nextRole == b "summary" || nextRole == b "runtime")
       else pure false
     if isBoundary then
       groups := groups.push current.toList

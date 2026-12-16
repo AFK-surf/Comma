@@ -982,6 +982,26 @@ pub fn AppModel::browser_pages_all(self : AppModel) -> Array[Int] {
 }
 
 ///|
+/// Whether tab `id` is open in any conversation's sidebar, the one shown or one kept: read again as its tabs change
+/// and as a kept one is let go (`pages_rev`, as `browser_pages_all`).
+pub fn AppModel::side_tab_open(self : AppModel, id : String) -> Bool {
+  let _ = self.sidebar.pages_rev.get()
+  for t in self.sidebar.tabs.get() {
+    if t.id() == id {
+      return true
+    }
+  }
+  for k in self.sidebar.kept {
+    for t in k.1.tabs {
+      if t.id() == id {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
 /// The Drive files a tab holds in any conversation's sidebar, the one shown and the ones kept.
 fn AppModel::drive_tabs_all(self : AppModel) -> Array[String] {
   let out : Array[String] = []
@@ -1285,3 +1305,38 @@ fn AppModel::sidebar_forget(self : AppModel) -> Unit {
   self.pages_changed()
   self.refold()
 }
+
+/// A running screen as listed on its computer. Device actions are available
+/// only after the station has confirmed control.
+#derive(Eq)
+pub struct ScreenChoice {
+  pub id : String
+  pub instance : String
+  pub title : String
+  pub agent : Bool
+  pub closable : Bool
+  pub buttons : Array[String]
+  pub poses : Array[String]
+}
+
+pub fn ScreenChoice::actions(self : ScreenChoice, control : Bool, pose : String) -> Array[String] {
+  let out : Array[String] = []
+  if !control { return out }
+  for name in ["home", "lock", "volume", "rotate"] {
+    if self.buttons.contains(name) {
+      if name == "volume" {
+        out.push("volume_up")
+        out.push("volume_down")
+      } else {
+        out.push(name)
+      }
+    }
+  }
+  let now = if pose == "" { "open" } else { pose }
+  for pair in screen_poses {
+    if self.poses.contains(pair.0) && pair.0 != now { out.push(pair.1) }
+  }
+  out
+}
+
+pub let screen_poses : Array[(String, String)] = [("closed", "fold"), ("book", "half_fold"), ("open", "unfold")]

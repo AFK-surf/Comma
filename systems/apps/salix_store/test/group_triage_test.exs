@@ -16,6 +16,17 @@ defmodule SalixStore.GroupTriageTest do
     END $$;
     """)
 
+    on_exit(fn ->
+      Repo.query!("""
+      DO $$
+      BEGIN
+        DELETE FROM lark_suite_triage_batches;
+        DELETE FROM lark_suite_triage_chats;
+        DELETE FROM lark_suite_triage_sources;
+      END $$;
+      """)
+    end)
+
     :ok
   end
 
@@ -305,6 +316,75 @@ defmodule SalixStore.GroupTriageTest do
       GroupTriage.set_chat_enabled(@tenant, "lark", "con_rd", "oc_rd", false, at(9_400))
 
     assert :refused = GroupTriage.confirm_send_authority(batch, at(9_500))
+  end
+
+  test "lark_suite Stage-1 effect_fence_read settles fenced lapsed claims as effect_unknown and clears effect_started_at on settle_investigation" do
+    source("grp_stage1", "con_stage1", %{provider: "lark"})
+    {:ok, _chat} = add("grp_stage1", "con_stage1", "oc_stage1", "lark")
+
+    ctx = %{context() | group_id: "grp_stage1", connect_id: "con_stage1", chat_id: "oc_stage1"}
+    {:ok, :appended, id1} = GroupTriage.append_ambient_message(ctx, message("om_f1", 1), at(0))
+    assert {:ok, [claimed1]} = GroupTriage.claim_due_batches("w1", 8, at(9_000))
+    assert claimed1.id == id1
+
+    # Simulate a Stage-2 node having written effect_started_at before crashing.
+    Repo.query!(
+      "UPDATE lark_suite_triage_batches SET effect_started_at = $2 WHERE id = $1",
+      [id1, DateTime.add(@at, 9_100, :millisecond)]
+    )
+
+    # After lease expiry, Stage-1 node must NOT re-claim; it settles effect_unknown.
+    assert {:ok, []} = GroupTriage.claim_due_batches("w2", 8, at(200_000))
+
+    assert [["failed", "effect_unknown"]] ==
+             Repo.query!(
+               "SELECT state, error_code FROM lark_suite_triage_batches WHERE id = $1",
+               [id1]
+             ).rows
+
+    # settle_investigation(:reply) must clear any existing effect_started_at.
+    {:ok, :appended, id2} =
+      GroupTriage.append_ambient_message(
+        %{ctx | thread_key: "omt_inv"},
+        message("om_f2", 2),
+        at(210_000)
+      )
+
+    assert {:ok, [claimed2]} = GroupTriage.claim_due_batches("w1", 8, at(220_000))
+    assert claimed2.id == id2
+
+    Repo.query!(
+      "UPDATE lark_suite_triage_batches SET effect_started_at = $2 WHERE id = $1",
+      [id2, DateTime.add(@at, 220_100, :millisecond)]
+    )
+
+    assert :ok =
+             GroupTriage.complete_batch(
+               id2,
+               "w1",
+               %{
+                 state: "applied",
+                 decision_kind: "delegate",
+                 reason_code: "investigating",
+                 task_conversation_id: "cnv1_inv_stage1"
+               },
+               at(220_200)
+             )
+
+    assert :ok =
+             GroupTriage.settle_investigation(
+               "grp_stage1",
+               id2,
+               "cnv1_inv_stage1",
+               {:reply, "Verified draft"},
+               at(225_000)
+             )
+
+    assert [["claimed", "investigation_ready", nil]] ==
+             Repo.query!(
+               "SELECT state, reason_code, effect_started_at FROM lark_suite_triage_batches WHERE id = $1",
+               [id2]
+             ).rows
   end
 
   test "a Telegram message id orders batches of the same second, however late one arrives" do

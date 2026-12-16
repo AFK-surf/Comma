@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+[ "$#" -eq 2 ] && [ "$1" = rpc ] || exit 1
+case "$2" in
+  'Comma.Release.cmft_generation_protocol_probe_rpc()')
+    echo 'COMMA_CMFT_PROTOCOL_PROBE:{"supported":true,"comma_product":true,"bridge_for_teams":true,"deployed_subsystems":["comma_product","bridge_for_teams"],"protocol_version":1}'
+    ;;
+  'Comma.Release.activate_cmft_generation_protocol_rpc(["comma-0"])'|\
+  'Comma.Release.activate_cmft_generation_protocol_rpc(["comma-0", "comma-1"])'|\
+  'Comma.Release.activate_cmft_generation_protocol_rpc(["comma-1", "comma-0"])')
+    echo 'COMMA_CMFT_PROTOCOL_ACTIVATE:{"activated":true,"protocol_version":1}'
+    ;;
+  'Comma.Release.deactivate_cmft_generation_protocol_rpc()')
+    echo 'COMMA_CMFT_PROTOCOL_DEACTIVATE:{"activated":false}'
+    ;;
+  *) exit 1 ;;
+esac

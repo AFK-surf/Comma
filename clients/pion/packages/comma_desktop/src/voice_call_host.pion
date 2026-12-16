@@ -49,6 +49,10 @@ pub let VOICE_FADE_SAMPLES : Int = 240
 pub let VOICE_MIN_BUFFER_SAMPLES : Int = 1920
 pub let VOICE_MAX_BUFFER_SAMPLES : Int = 5760
 pub let VOICE_HARD_CAP_SAMPLES : Int = 48000
+// Audio kept written ahead of the device's play position (80 ms): the pump tops the device up to it each tick in one
+// write, so the device never waits on the next tick, and a device whose own buffer is longer than one 20 ms tick
+// (Bluetooth, AirPods) is never left empty. Below the macOS queue's 12 x 20 ms buffers (`audio_mac.c`).
+pub let VOICE_DEVICE_LEAD_SAMPLES : Int = 1920
 
 ///|
 /// Output device names reported by the native audio backend (empty: default only).
@@ -498,8 +502,22 @@ pub fn VoicePlayoutQueue::on_device_reopened(self : VoicePlayoutQueue) -> Unit {
 /// Stages the next 20 ms frame WITHOUT advancing `head`, `enqueued_cursor`, or firing any marks.
 /// Call `commit_accepted(written, staged)` with the actual frame count accepted by the output device.
 pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue) -> StagedFrame {
-  let out = Bytes::new(VOICE_FRAME_BYTES)
+  self.stage_samples(VOICE_FRAME_SAMPLES, 0L)
+}
+
+///|
+/// Stages up to `max_frames` 20 ms frames as ONE write (or the fade tail alone), WITHOUT advancing `head`,
+/// `enqueued_cursor`, or firing any marks: the pump's top-up of the device to `VOICE_DEVICE_LEAD_SAMPLES`.
+/// An empty queue while the device still holds audio written earlier is no underrun: it waits for more audio, primed.
+/// Call `commit_accepted(written, staged)` with the actual frame count accepted by the output device.
+fn VoicePlayoutQueue::stage_burst(self : VoicePlayoutQueue, max_frames : Int) -> StagedFrame {
+  let n = if max_frames < 1 { 1 } else { max_frames }
+  self.stage_samples(n * VOICE_FRAME_SAMPLES, self.device_written - self.completed_cursor)
+}
+
+fn VoicePlayoutQueue::stage_samples(self : VoicePlayoutQueue, max_samples : Int, device_ahead : Int64) -> StagedFrame {
   if self.fade_left > 0 {
+    let out = Bytes::new(VOICE_FRAME_BYTES)
     let mut sum_sq = 0.0
     let mut fl = self.fade_left
     for i in 0..<VOICE_FRAME_SAMPLES {
@@ -542,14 +560,18 @@ pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue) -> StagedFrame {
         self.primed = true
         self.wait_samples = 0
       } else {
-        return StagedFrame::{ pcm: out, frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+        return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
       }
     } else {
       self.wait_samples = 0
-      return StagedFrame::{ pcm: out, frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+      return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
     }
   }
 
+  if avail <= 0 && device_ahead > 0L {
+    // The device still plays audio written earlier: the next chunk may yet arrive in time.
+    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+  }
   if avail <= 0 {
     // Underrun while primed: widen target jitter buffer by 20 ms up to 240 ms and re-prime.
     self.underruns = self.underruns + 1
@@ -559,10 +581,13 @@ pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue) -> StagedFrame {
     let wider = self.target_samples + VOICE_FRAME_SAMPLES
     self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
     self.last_sample = 0
-    return StagedFrame::{ pcm: out, frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+    return StagedFrame::{ pcm: Bytes::new(VOICE_FRAME_BYTES), frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
   }
 
-  let take = if avail < VOICE_FRAME_SAMPLES { avail } else { VOICE_FRAME_SAMPLES }
+  let take = if avail < max_samples { avail } else { max_samples }
+  // Keep the same RMS window as stage_frame. Only the real samples are submitted.
+  let frames_span = (take + VOICE_FRAME_SAMPLES - 1) / VOICE_FRAME_SAMPLES * VOICE_FRAME_SAMPLES
+  let out = Bytes::new(frames_span * 2)
   let mut sum_sq = 0.0
   for i in 0..<take {
     let s = self.samples[self.head + i]
@@ -572,7 +597,7 @@ pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue) -> StagedFrame {
     out[i * 2] = (u % 256).to_byte()
     out[i * 2 + 1] = (u / 256).to_byte()
   }
-  let rms = (sum_sq / VOICE_FRAME_SAMPLES.to_double()).sqrt()
+  let rms = (sum_sq / frames_span.to_double()).sqrt()
   StagedFrame::{
     pcm: out,
     frames: take,
@@ -624,7 +649,8 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     }
     self.compact()
   }
-  if real_consumed < VOICE_FRAME_SAMPLES && self.buffered_samples() == 0 {
+  // A frame cut short with nothing behind it: the stream ran dry (or the utterance ended) mid-frame.
+  if self.buffered_samples() == 0 && (real_consumed < VOICE_FRAME_SAMPLES || real_consumed % VOICE_FRAME_SAMPLES != 0) {
     if self.marks.length() == 0 {
       self.underruns = self.underruns + 1
       let wider = self.target_samples + VOICE_FRAME_SAMPLES
@@ -634,13 +660,20 @@ pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : In
     self.wait_samples = 0
     self.steady_frames = 0
     self.last_sample = 0
-  } else if real_consumed == VOICE_FRAME_SAMPLES {
-    self.steady_frames = self.steady_frames + 1
+  } else if real_consumed >= VOICE_FRAME_SAMPLES {
+    self.steady_frames = self.steady_frames + real_consumed / VOICE_FRAME_SAMPLES
     if self.steady_frames >= 250 && self.target_samples > VOICE_MIN_BUFFER_SAMPLES {
       self.steady_frames = 0
       let tighter = self.target_samples - VOICE_FRAME_SAMPLES
       self.target_samples = if tighter < VOICE_MIN_BUFFER_SAMPLES { VOICE_MIN_BUFFER_SAMPLES } else { tighter }
     }
+  }
+}
+
+fn VoicePlayoutQueue::update_completed_cursor(self : VoicePlayoutQueue, device_completed : Int64) -> Unit {
+  let capped = if device_completed > self.device_written { self.device_written } else { device_completed }
+  if capped > self.completed_cursor {
+    self.completed_cursor = capped
   }
 }
 
@@ -652,10 +685,7 @@ pub fn VoicePlayoutQueue::advance_completed(self : VoicePlayoutQueue, device_com
   if device_completed < 0L {
     return fired
   }
-  let capped = if device_completed > self.device_written { self.device_written } else { device_completed }
-  if capped > self.completed_cursor {
-    self.completed_cursor = capped
-  }
+  self.update_completed_cursor(device_completed)
   // Map current device's proven completed frame count into monotonic `played_stream_cursor`
   // using exact linear segments `(dev_start, dev_end, stream_start, stream_end)`.
   if self.dev_chunks.length() > 0 {
@@ -710,7 +740,9 @@ pub fn VoicePlayoutQueue::advance_completed(self : VoicePlayoutQueue, device_com
 }
 
 ///|
-/// Executes one playout pump step against `speaker` (shared by production thread and fake-device unit tests).
+/// Executes one playout pump step against `speaker` (shared by production thread and fake-device unit tests): settles
+/// the device's completion, then tops the audio written ahead of its play position up to `VOICE_DEVICE_LEAD_SAMPLES`
+/// in one write (the first write of a start is the whole primed lead), then settles completion again.
 /// Returns `Ok(rms_level)` or `Err(reason)` if the speaker device errored (never emitting `output.played` on error).
 pub fn playout_pump_step(
   queue : VoicePlayoutQueue,
@@ -721,15 +753,25 @@ pub fn playout_pump_step(
     None => Err("speaker_unavailable")
     Some(spk) => {
       let mut level = 0.0
-      let staged = queue.stage_frame()
-      if staged.frames > 0 {
-        let written = (spk.write)(staged.pcm, staged.frames)
-        if written < 0 {
-          return Err("speaker_write_failed")
-        }
-        if written > 0 {
-          queue.commit_accepted(written, staged)
-          level = staged.level
+      let before = (spk.completed)()
+      if before < 0L {
+        return Err("speaker_position_failed")
+      }
+      // Account for playback now, but keep marks pending until the write and both position reads succeed.
+      queue.update_completed_cursor(before)
+      let ahead = queue.device_written - queue.completed_cursor
+      if ahead < VOICE_DEVICE_LEAD_SAMPLES.to_int64() {
+        let need = VOICE_DEVICE_LEAD_SAMPLES - ahead.to_int()
+        let staged = queue.stage_burst((need + VOICE_FRAME_SAMPLES - 1) / VOICE_FRAME_SAMPLES)
+        if staged.frames > 0 {
+          let written = (spk.write)(staged.pcm, staged.frames)
+          if written < 0 {
+            return Err("speaker_write_failed")
+          }
+          if written > 0 {
+            queue.commit_accepted(written, staged)
+            level = staged.level
+          }
         }
       }
       let comp = (spk.completed)()
@@ -1752,11 +1794,13 @@ test "voice playout: device-completion driven output.played, zero/partial/error 
     clear: fn() -> Int { 0 },
   }
   let trim_fired : Array[String] = []
+  // (the device plays 20 ms a tick, so the pump keeps writing ahead of it; the tail stays unplayed until the end)
   for _tick in 0..<110 {
+    trim_comp = if trim_comp + 480L > trim_enq { trim_enq } else { trim_comp + 480L }
     let _ = playout_pump_step(q_trim, Some(trim_spk), fn(n : String) { trim_fired.push(n) })
     if q_trim.buffered_samples() == 0 { break }
   }
-  debug_assert(trim_enq == 48000L && trim_fired.length() == 0, "all 48,000 kept samples written; 0 played before completion")
+  debug_assert(trim_enq == 48000L && trim_comp < trim_enq && trim_fired.length() == 0, "all 48,000 kept samples written; 0 played before completion")
   trim_comp = trim_enq
   let _ = playout_pump_step(q_trim, Some(trim_spk), fn(n : String) { trim_fired.push(n) })
   debug_assert(trim_fired.length() == 1 && trim_fired[0] == "m-kept", "trimmed mark is 0, kept mark fires exactly 1 after real playback")
@@ -1797,16 +1841,148 @@ test "voice playout: device-completion driven output.played, zero/partial/error 
   // Drain all 48,000 kept frames and verify `dev_chunks` coalesces contiguous writes (R4 P2 bounded growth check!).
   let prev_enq = mix_enq
   for _tick in 0..<110 {
+    mix_comp = if mix_comp + 480L > mix_enq { mix_enq } else { mix_comp + 480L }
     let _ = playout_pump_step(q_mix, Some(mix_spk), fn(n : String) { mix_fired.push(n) })
     if q_mix.buffered_samples() == 0 { break }
   }
   debug_assert(mix_enq == 48480L && mix_enq > prev_enq, "all 48,000 kept frames written to same speaker")
-  debug_assert(q_mix.dev_chunks.length() == 1, "contiguous writes coalesce into 1 segment even while device completion stalls")
+  debug_assert(mix_comp < mix_enq && q_mix.dev_chunks.length() == 1, "contiguous writes coalesce into 1 segment while the device plays behind them")
   mix_comp = mix_enq
   let _ = playout_pump_step(q_mix, Some(mix_spk), fn(n : String) { mix_fired.push(n) })
   debug_assert(
     mix_fired.length() == 2 && mix_fired[0] == "m-inflight" && mix_fired[1] == "m-kept",
     "same stream confirms in-flight=1, trimmed=0, kept=1",
+  )
+}
+
+test "voice playout keeps an 80 ms device lead: one primed write starts it, a 20 ms tick never finds it empty, short utterances and partial writes and clear still settle marks exactly" {
+  // A device that plays 20 ms (480 frames) of what it holds each tick, as a real one does between two pump ticks.
+  let mut enq = 0L
+  let mut comp = 0L
+  let mut cap = 1000000 // frames one write accepts at most
+  let mut writes = 0
+  let mut first_write = 0
+  let mut starved = 0 // writes after the first that found the device already empty
+  let mut min_ahead = 1000000L // the least audio the device still held when a later write came
+  let spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      let take = if frames < cap { frames } else { cap }
+      if writes == 0 {
+        first_write = take
+      } else {
+        let ahead = enq - comp
+        if ahead == 0L {
+          starved = starved + 1
+        }
+        if ahead < min_ahead {
+          min_ahead = ahead
+        }
+      }
+      writes = writes + 1
+      enq = enq + take.to_int64()
+      take
+    },
+    completed: fn() -> Int64 { comp },
+    clear: fn() -> Int {
+      enq = 0L
+      comp = 0L
+      0
+    },
+  }
+  let play_tick = fn() { comp = if comp + 480L > enq { enq } else { comp + 480L } }
+
+  // 1. 80 ms primed, then 20 ms arriving each tick for 1 s: the first write is the whole lead, and every later write
+  //    finds >= 60 ms still in the device, never an empty one.
+  let q = VoicePlayoutQueue::new()
+  for i in 0..<4 {
+    q.enqueue(make_tone(7000), 1000L + i.to_int64() * 20L)
+  }
+  let fired : Array[String] = []
+  for i in 0..<50 {
+    play_tick()
+    q.enqueue(make_tone(7000), 1080L + i.to_int64() * 20L)
+    debug_assert(playout_pump_step(q, Some(spk), fn(n : String) { fired.push(n) }).is_ok(), "steady tick ok")
+  }
+  debug_assert(first_write >= 1440, "the first write starts the device with >= 60 ms queued")
+  debug_assert(starved == 0, "no 20 ms tick finds the device already empty")
+  debug_assert(min_ahead >= 1440L, "the device holds >= 60 ms whenever the pump tops it up")
+  debug_assert(enq - comp >= 1440L, "the steady device lead stays >= 60 ms")
+  // The stream ends with a mark: it fires exactly when the device has played the last sample, not before.
+  q.mark("m-end")
+  let end_pos = q.write_cursor
+  for _i in 0..<20 {
+    play_tick()
+    let _ = playout_pump_step(q, Some(spk), fn(n : String) { fired.push(n) })
+    if comp < enq {
+      debug_assert(fired.length() == 0, "m-end waits for the device to finish")
+    }
+  }
+  debug_assert(enq == end_pos && comp == end_pos, "every sample written and played")
+  debug_assert(fired.length() == 1 && fired[0] == "m-end", "m-end fires once after the last sample plays")
+
+  // 2. A 20 ms utterance with its mark: written on the first tick (no wait for more), played, then acknowledged.
+  let _ = (spk.clear)()
+  writes = 0
+  let q1 = VoicePlayoutQueue::new()
+  q1.enqueue(make_tone(9000), 2000L)
+  q1.mark("m-short")
+  let short_fired : Array[String] = []
+  let _ = playout_pump_step(q1, Some(spk), fn(n : String) { short_fired.push(n) })
+  debug_assert(enq == 480L && short_fired.length() == 0, "the short utterance is written at once, unacknowledged")
+  play_tick()
+  let _ = playout_pump_step(q1, Some(spk), fn(n : String) { short_fired.push(n) })
+  debug_assert(short_fired.length() == 1 && short_fired[0] == "m-short", "the short utterance is acknowledged once played")
+
+  // 3. A device that takes at most 1000 frames a write: only what it took is consumed, the rest follows, and the
+  //    mark fires exactly at its position.
+  let _ = (spk.clear)()
+  writes = 0
+  cap = 1000
+  let q2 = VoicePlayoutQueue::new()
+  for i in 0..<4 {
+    q2.enqueue(make_tone(6000), 3000L + i.to_int64() * 20L)
+  }
+  q2.mark("m-part")
+  let part_fired : Array[String] = []
+  let _ = playout_pump_step(q2, Some(spk), fn(n : String) { part_fired.push(n) })
+  debug_assert(enq == 1000L && q2.buffered_samples() == 920, "a partial write consumes only the 1000 frames taken")
+  for _i in 0..<8 {
+    play_tick()
+    let _ = playout_pump_step(q2, Some(spk), fn(n : String) { part_fired.push(n) })
+    debug_assert(part_fired.length() == (if comp >= 1920L { 1 } else { 0 }), "m-part fires exactly when 1920 frames played")
+  }
+  debug_assert(enq == 1920L && part_fired.length() == 1 && part_fired[0] == "m-part", "the tail followed; m-part fired once")
+
+  // 4. `clear` mid-utterance drops its mark; the next utterance builds the device lead again and settles its own mark.
+  cap = 1000000
+  for i in 0..<4 {
+    q2.enqueue(make_tone(6000), 3200L + i.to_int64() * 20L)
+  }
+  q2.mark("m-cleared")
+  let _ = playout_pump_step(q2, Some(spk), fn(n : String) { part_fired.push(n) })
+  q2.clear()
+  let _ = (spk.clear)()
+  writes = 0
+  for i in 0..<4 {
+    q2.enqueue(make_tone(5000), 3400L + i.to_int64() * 20L)
+  }
+  q2.mark("m-after")
+  let mut max_ahead = 0L
+  for _i in 0..<3 {
+    play_tick()
+    let _ = playout_pump_step(q2, Some(spk), fn(n : String) { part_fired.push(n) })
+    if enq - comp > max_ahead {
+      max_ahead = enq - comp
+    }
+  }
+  debug_assert(max_ahead >= 1440L, "after clear the device lead is >= 60 ms again")
+  for _i in 0..<10 {
+    play_tick()
+    let _ = playout_pump_step(q2, Some(spk), fn(n : String) { part_fired.push(n) })
+  }
+  debug_assert(
+    part_fired.length() == 2 && part_fired[0] == "m-part" && part_fired[1] == "m-after",
+    "m-cleared never fires; m-after fires once its audio played",
   )
 }
 

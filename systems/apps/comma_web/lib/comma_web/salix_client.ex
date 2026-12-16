@@ -405,10 +405,7 @@ defmodule CommaWeb.SalixClient do
            "workers" => empty_worker_page(),
            # What each role uses when nothing is chosen for it: the platform
            # model, described so the UI can name it.
-           "platform_defaults" => %{
-             "router" => platform_default_model("router"),
-             "worker" => platform_default_model("worker")
-           }
+           "platform_defaults" => platform_defaults(workspace)
          }
          # A Team Workspace's org model policy (`Comma.TeamModelPolicy`):
          # the models it may choose and the org defaults it runs.
@@ -423,10 +420,22 @@ defmodule CommaWeb.SalixClient do
       do: Comma.TeamModelPolicy.public(workspace["org_model_policy"])
   end
 
+  # A Team Workspace's catalog choices run on platform keys: the org policy's
+  # models a platform key serves, within the hosted model allowance of the
+  # Workspace's billing account. A personal Workspace sends none, so its own
+  # Profiles (BYOK, BYOA, BYOS) stay its candidates.
   defp cloud_task_model_ids(%{"kind" => "team"} = workspace) do
     with {:ok, models} <-
            Comma.TeamModelPolicy.platform_catalog_models(workspace["org_model_policy"]),
-         do: {:ok, Enum.map(models, & &1["id"])}
+         {:ok, policy} <-
+           SalixAgent.HostedModelPolicy.for_account(workspace["billing_account_id"]) do
+      {:ok,
+       for(
+         %{"id" => id} <- models,
+         SalixAgent.HostedModelPolicy.allows?(policy, id),
+         do: id
+       )}
+    end
   end
 
   defp cloud_task_model_ids(_workspace), do: {:ok, nil}
@@ -440,7 +449,10 @@ defmodule CommaWeb.SalixClient do
   defp sandbox_runtimes(workspace) do
     with true <- SalixAgent.Sandboxes.enabled?(),
          tenant_id when is_binary(tenant_id) <- workspace["salix_tenant_id"],
-         {:ok, runtimes} <- SalixAgent.Sandboxes.runtimes(tenant_id) do
+         {:ok, runtimes} <-
+           SalixAgent.Sandboxes.runtimes(tenant_id, nil,
+             billing_account_id: workspace["billing_account_id"]
+           ) do
       runtimes
     else
       _ -> nil
@@ -715,6 +727,45 @@ defmodule CommaWeb.SalixClient do
     case AgentModel.platform_public(role) do
       {:ok, model} -> public_model(model)
       _ -> nil
+    end
+  end
+
+  # What each role runs when nothing is chosen for it. Under a restricted
+  # hosted model allowance whose models leave out a role's platform model,
+  # the role runs the allowance's default model
+  # (`SalixAgent.HostedModelPolicy.govern/3`), so that model is named.
+  defp platform_defaults(workspace) do
+    policy =
+      case SalixAgent.HostedModelPolicy.for_account(workspace["billing_account_id"]) do
+        {:ok, policy} -> policy
+        {:error, _reason} -> SalixAgent.HostedModelPolicy.unrestricted()
+      end
+
+    Map.new(~w(router worker), fn role ->
+      case SalixAgent.HostedModelPolicy.govern(policy, nil, role: role) do
+        {:ok, %{"model" => id}} ->
+          {role, hosted_default_model(id) || platform_default_model(role)}
+
+        _ ->
+          {role, platform_default_model(role)}
+      end
+    end)
+  end
+
+  defp hosted_default_model(id) do
+    case SalixAgent.Models.get(id) do
+      {:ok, model} ->
+        %{
+          "scope" => "platform",
+          "name" => model["name"] || id,
+          "model" => id,
+          "provider" => model["vendor"],
+          "model_display_name" => model["name"] || id,
+          "model_vendor" => model["vendor"]
+        }
+
+      _ ->
+        nil
     end
   end
 

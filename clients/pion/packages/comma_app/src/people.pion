@@ -1177,7 +1177,7 @@ fn together_pane(parent : view::View, f : Frame, d : comma_app_state::TogetherDr
             let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
             let _ = comma_ui::button_node(row, fn() { msg("people_cancel") }, fn() { m.act(comma_app_state::AppAction::People(comma_app_state::PeopleAct::TogetherCancel)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, disabled=fn() { starting })
             let go = if starting {
-              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("LoadingCircleIcon"), disabled=fn() { true })
+              comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("LoadingCircleIcon"), spins=true, disabled=fn() { true })
             } else {
               comma_ui::button_node(row, fn() { msg("station_task_together_start") }, start, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, disabled=fn() { typed.get().trim(" \t\r\n").to_string() == "" || people_ws(m) == "" || nobody })
             }

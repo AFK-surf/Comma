@@ -1,0 +1,348 @@
+// Sidebar picker (browser-sidebar/element-inspector.ts). Accept one main-frame answer per tab and generation.
+// Hide the outline during grab_frame and restore it only if the tab still owns the selection. Once grabbed, ask the
+// page where the element is now: moved (or no answer), the element goes with no picture rather than a wrong one.
+
+import "comma_app"
+import "json"
+import "ui"
+
+let browser_inspector_source : String = include_str("browser_page_inspector.js")
+
+///|
+/// The preload a sidebar web view on `platform` (`hostapi::platform`) runs: the picker, then the WebAuthn guard
+/// (`browser_passkey_preload`). The picker keeps the bridge for its top frame; where the guard is no broker
+/// (`browser_passkey_bridged` false) it takes the bridge from the page, so that the guard sees none as before.
+pub fn browser_page_preload(platform : Int) -> String {
+  "\"use strict\";(" + browser_inspector_source + "\n)(" + (if browser_passkey_bridged(platform) { "true" } else { "false" }) + ");\n" + browser_passkey_preload(platform)
+}
+
+let browser_inspector_word : String = "{\"commaInspector\":1,"
+
+// (the longest word of the picker's heard: an element's text and HTML at their most, escaped)
+let browser_inspector_said_max : Int = 65536
+
+enum BrowserInspectHeard {
+  HeardPick(comma_app::BrowserPick, Double)
+  HeardCancel
+}
+
+// (a pick under way on tab `tab`'s page: its generation and who is told how it ended)
+struct BrowserInspecting {
+  gen : Int
+  told : (comma_app::BrowserPicked) -> Unit
+}
+
+struct BrowserInspections {
+  nonce : String
+  mut gen : Int
+  live : Map[Int, BrowserInspecting]
+  // (per tab, the generation of the element picked last whose place may be asked (`rect`))
+  placed : Map[Int, Int]
+}
+
+fn BrowserInspections::new(nonce : String) -> BrowserInspections {
+  BrowserInspections::{ nonce, gen: 0, live: Map::new(), placed: Map::new() }
+}
+
+fn BrowserInspections::start(self : BrowserInspections, tab : Int, told : (comma_app::BrowserPicked) -> Unit) -> String {
+  self.gen = self.gen + 1
+  let _ = self.placed.remove(tab)
+  self.live.set(tab, BrowserInspecting::{ gen: self.gen, told })
+  "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.start(\"" + self.nonce + "\"," + self.gen.to_string() + ");"
+}
+
+fn BrowserInspections::cancel(self : BrowserInspections, tab : Int) -> String {
+  self.gen = self.gen + 1
+  let _ = self.live.remove(tab)
+  let _ = self.placed.remove(tab)
+  "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.cancel();"
+}
+
+let browser_inspector_highlight : String = "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.highlight();"
+
+let browser_inspector_rect : String = "globalThis.__commaElementInspector&&globalThis.__commaElementInspector.rect();"
+
+// (how far, in CSS pixels, an edge of the element may have gone between the pick and the grab for its picture to stand)
+let browser_pick_moved_most : Double = 2.0
+
+// (how many frames the page's `rect` is waited for after the grab: none by then, no picture)
+let browser_pick_rect_frames : Int = 30
+
+///|
+/// Whether the element at `then` when picked is somewhere else `now` (an edge more than `browser_pick_moved_most` off,
+/// or no box at all), or the page is no longer `then_wide` CSS pixels wide (`now_wide`: the sidebar dragged wider or
+/// narrower, the frame cut at another scale): its grabbed picture would show something else.
+fn browser_pick_moved(then : (Double, Double, Double, Double), now : Option[(Double, Double, Double, Double)], then_wide~ : Double = 0.0, now_wide~ : Double = 0.0) -> Bool {
+  if now_wide <= 0.0 || (now_wide - then_wide).abs() > browser_pick_moved_most {
+    return true
+  }
+  match now {
+    None => true
+    Some((x, y, w, h)) => {
+      let (x0, y0, w0, h0) = then
+      let off = fn(a : Double, b : Double) { (a - b).abs() > browser_pick_moved_most }
+      off(x, x0) || off(y, y0) || off(x + w, x0 + w0) || off(y + h, y0 + h0)
+    }
+  }
+}
+
+fn inspect_rect(o : json::JsonObject) -> Option[(Double, Double, Double, Double)] {
+  match o.get("rect") {
+    Some(json::Json::Object(r)) => Some((inspect_num(r, "x"), inspect_num(r, "y"), inspect_num(r, "width"), inspect_num(r, "height")))
+    _ => None
+  }
+}
+
+///|
+/// The page's answer to `rect` for tab `tab`'s element picked last, under the nonce and that pick's generation, once:
+/// Some((its box now, None where it has none; the page's width now)), None where these words are not that.
+fn BrowserInspections::heard_rect(self : BrowserInspections, tab : Int, words : String, main_frame : Bool) -> Option[(Option[(Double, Double, Double, Double)], Double)] {
+  if !main_frame || words.length() > browser_inspector_said_max || !words.starts_with(browser_inspector_word) {
+    return None
+  }
+  let gen = match self.placed.get(tab) { Some(g) => g; None => return None }
+  let o = match json::parse(words) {
+    Ok(json::Json::Object(o)) => o
+    _ => return None
+  }
+  match o.get("gen") {
+    Some(json::Json::Int(n)) if n == gen.to_int64() => ()
+    _ => return None
+  }
+  if inspect_str(o, "nonce") != self.nonce || inspect_str(o, "status") != "rect" {
+    return None
+  }
+  let _ = self.placed.remove(tab)
+  Some((inspect_rect(o), inspect_num(o, "viewport")))
+}
+
+fn inspect_str(o : json::JsonObject, k : String) -> String {
+  match o.get(k) {
+    Some(json::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn inspect_num(o : json::JsonObject, k : String) -> Double {
+  match o.get(k) {
+    Some(json::Json::Int(n)) => n.to_double()
+    Some(json::Json::Float(d)) => d
+    _ => 0.0
+  }
+}
+
+fn BrowserInspections::heard(self : BrowserInspections, tab : Int, words : String, main_frame : Bool) -> Option[((comma_app::BrowserPicked) -> Unit, BrowserInspectHeard)] {
+  if !main_frame || words.length() > browser_inspector_said_max || !words.starts_with(browser_inspector_word) {
+    return None
+  }
+  let o = match json::parse(words) {
+    Ok(json::Json::Object(o)) => o
+    _ => return None
+  }
+  let gen = match o.get("gen") {
+    Some(json::Json::Int(n)) => n
+    _ => return None
+  }
+  let at = match self.live.get(tab) {
+    Some(x) if x.gen.to_int64() == gen => x
+    _ => return None
+  }
+  if inspect_str(o, "nonce") != self.nonce {
+    return None
+  }
+  let heard = match inspect_str(o, "status") {
+    "cancelled" => BrowserInspectHeard::HeardCancel
+    "selected" => {
+      let (el, page) = match (o.get("element"), o.get("page")) {
+        (Some(json::Json::Object(e)), Some(json::Json::Object(p))) => (e, p)
+        _ => return None
+      }
+      let rect = match inspect_rect(el) { Some(r) => r; None => (0.0, 0.0, 0.0, 0.0) }
+      let attributes : Array[(String, String)] = []
+      match el.get("attributes") {
+        Some(json::Json::Array(xs)) => {
+          for a in xs {
+            match a {
+              json::Json::Array(pair) if pair.length() == 2 => {
+                match (pair[0], pair[1]) {
+                  (json::Json::Str(n), json::Json::Str(v)) => attributes.push((n, v))
+                  _ => ()
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      let tag = inspect_str(el, "tagName")
+      let url = inspect_str(page, "url")
+      if tag == "" || url == "" {
+        return None
+      }
+      BrowserInspectHeard::HeardPick(comma_app::BrowserPick::{
+        inspection_id: inspect_str(o, "inspectionId"),
+        title: inspect_str(page, "title"),
+        url,
+        selector: inspect_str(el, "selector"),
+        tag,
+        attributes,
+        rect,
+        text: inspect_str(el, "text"),
+        html: inspect_str(el, "outerHTML"),
+        png: None,
+      }, inspect_num(o, "viewport"))
+    }
+    _ => return None
+  }
+  let _ = self.live.remove(tab)
+  if heard is BrowserInspectHeard::HeardPick(_, _) {
+    self.placed.set(tab, at.gen)
+  }
+  Some((at.told, heard))
+}
+
+// (an element picked whose page is being grabbed: its tab, what is told, and whether it still is to be told; once
+// grabbed, the frame kept while the page says where the element is now, and how many frames that has been waited for)
+struct BrowserPickGrab {
+  tab : Int
+  view : ui::NativeView
+  pick : comma_app::BrowserPick
+  viewport : Double
+  told : (comma_app::BrowserPicked) -> Unit
+  mut live : Bool
+  mut shot : Option[Bytes]
+  mut waited : Int
+}
+
+// (this install's picks and the grabs under way, read by the web views' `said` and their close)
+let browser_inspections : Array[BrowserInspections] = []
+
+let browser_pick_grabs : Array[BrowserPickGrab] = []
+
+let browser_pick_hook : Array[Int] = []
+
+// (tab `tab`'s grabs under way go to nothing: its pick let go of)
+fn browser_pick_grabs_drop(tab : Int) -> Unit {
+  for g in browser_pick_grabs {
+    if g.tab == tab {
+      g.live = false
+    }
+  }
+}
+
+fn browser_inspect_forget(tab : Int) -> Unit {
+  for ins in browser_inspections {
+    let _ = ins.cancel(tab)
+  }
+  browser_pick_grabs_drop(tab)
+}
+
+// (an element picked, its picture with it (or none), told; then outlined again)
+fn browser_pick_told(g : BrowserPickGrab, png : Option[Bytes]) -> Unit {
+  if !g.live {
+    return
+  }
+  g.told(comma_app::BrowserPicked::Picked(comma_app::BrowserPick::{ ..g.pick, png }))
+  g.view.script(browser_inspector_highlight)
+}
+
+fn browser_inspect_heard(tab : Int, words : String, main_frame : Bool) -> Unit {
+  for ins in browser_inspections {
+    match ins.heard_rect(tab, words, main_frame) {
+      Some((now, wide)) => {
+        let left : Array[BrowserPickGrab] = []
+        for g in browser_pick_grabs {
+          match g.shot {
+            Some(png) if g.tab == tab => browser_pick_told(g, if browser_pick_moved(g.pick.rect, now, then_wide=g.viewport, now_wide=wide) { None } else { comma_app::browser_pick_crop(png, g.viewport, g.pick.rect) })
+            _ => left.push(g)
+          }
+        }
+        browser_pick_grabs.clear()
+        browser_pick_grabs.extend(left)
+        return
+      }
+      None => ()
+    }
+    match ins.heard(tab, words, main_frame) {
+      Some((told, BrowserInspectHeard::HeardCancel)) => told(comma_app::BrowserPicked::PickCancelled)
+      Some((told, BrowserInspectHeard::HeardPick(pick, viewport))) =>
+        match browser_view_of(tab) {
+          Some(v) => {
+            let g = BrowserPickGrab::{ tab, view: v.view, pick, viewport, told, live: true, shot: None, waited: 0 }
+            // (one grab of a view at a time: where one is under way already, the element goes with no picture)
+            if v.view.here() && !v.view.grabbing() {
+              v.view.grab_frame(0.0)
+              browser_pick_grabs.push(g)
+            } else {
+              browser_pick_told(g, None)
+            }
+          }
+          None => ()
+        }
+      None => ()
+    }
+  }
+}
+
+// (each grab that is here taken: kept while the page is asked where the element is now, or let go of; one whose
+// answer has not come in `browser_pick_rect_frames` frames told with no picture)
+fn browser_pick_grabs_take() -> Unit {
+  if browser_pick_grabs.length() == 0 {
+    return
+  }
+  let waiting : Array[BrowserPickGrab] = []
+  for g in browser_pick_grabs {
+    if g.shot is Some(_) {
+      g.waited = g.waited + 1
+      if !g.live {
+        continue
+      }
+      if g.waited > browser_pick_rect_frames { browser_pick_told(g, None) } else { waiting.push(g) }
+      continue
+    }
+    match g.view.grabbed() {
+      Some(png) => if g.live {
+        if png.length() == 0 {
+          browser_pick_told(g, None)
+        } else {
+          g.shot = Some(png)
+          g.view.script(browser_inspector_rect)
+          waiting.push(g)
+        }
+      }
+      None => if g.view.grabbing() { waiting.push(g) } else { browser_pick_told(g, None) }
+    }
+  }
+  browser_pick_grabs.clear()
+  browser_pick_grabs.extend(waiting)
+}
+
+fn install_browser_inspect() -> Unit {
+  for hook in browser_pick_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_pick_hook.clear()
+  browser_pick_grabs.clear()
+  browser_inspections.clear()
+  let ins = BrowserInspections::new(os_random_hex(16))
+  browser_inspections.push(ins)
+  browser_pick_hook.push(ui::on_before_frame(browser_pick_grabs_take))
+  comma_app::set_browser_inspect(Some(comma_app::BrowserInspectPort::{
+    start: fn(tab : Int, told : (comma_app::BrowserPicked) -> Unit) {
+      browser_pick_grabs_drop(tab)
+      match browser_view_of(tab) {
+        Some(v) if v.view.here() => v.view.script(ins.start(tab, told))
+        _ => told(comma_app::BrowserPicked::PickUnavailable("Element selection is not available on this page."))
+      }
+    },
+    cancel: fn(tab : Int) {
+      browser_pick_grabs_drop(tab)
+      let js = ins.cancel(tab)
+      match browser_view_of(tab) {
+        Some(v) => v.view.script(js)
+        None => ()
+      }
+    },
+  }))
+}

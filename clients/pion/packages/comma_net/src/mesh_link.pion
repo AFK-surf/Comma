@@ -25,8 +25,8 @@ pub enum MeshJob {
   // A socket through Salix: id, its URL, its single-use ticket; and its close.
   Carry(Int, String, String)
   Uncarry(Int)
-  // The account changed: every link let go.
-  Reset
+  // The account changed: every link let go, the n-th time (`MeshReset`).
+  Reset(Int)
   Stop
 }
 
@@ -116,6 +116,8 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
   let mut endpoint = ""
   let mut key_hex = ""
   let mut running = true
+  // The last reset's number (`MeshReset`): what the links say is said with it.
+  let mut epoch = 0
   // The sockets through Salix open or opening: each one's URL and ticket, kept only to take them out of what is said.
   let carrying : Map[Int, (String, String)] = Map::new()
   while running {
@@ -233,7 +235,8 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             None => ()
           }
         }
-        MeshJob::Reset => {
+        MeshJob::Reset(n) => {
+          epoch = n
           carrying.clear()
           match hub {
             Some(h) => h.reset()
@@ -271,6 +274,9 @@ pub fn run_mesh(lib : String, jobs : Channel[MeshJob], events : Channel[NetEvent
             }
             None => events.send(mesh_said(d.0, d.1))
           }
+        }
+        for v in h.take_vias() {
+          events.send(NetEvent::MeshVia(v.0, v.1, epoch))
         }
       }
       None => ()

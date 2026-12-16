@@ -257,25 +257,63 @@ defmodule SalixIM.TaskExecution do
   defp delegated?(_command, _task), do: false
 
   def requests(scope, ctx) do
+    {entries, _unknown} = requests_with_status(scope, ctx)
+    Enum.map(entries, fn {request, _connect} -> request end)
+  end
+
+  @doc false
+  def requests_with_status(scope, ctx) do
     case resolve(scope, ctx) do
-      {:ok, grant} -> Enum.filter(grant["requests"], &current_installation?(scope.group_id, &1))
-      _ -> []
+      {:ok, grant} ->
+        {entries, unknown} =
+          Enum.reduce(grant["requests"], {[], []}, fn request, {acc, unknown} ->
+            case check_installation_with_status(scope.group_id, request) do
+              {:ok, connect} ->
+                {[{request, connect} | acc], unknown}
+
+              :mismatch ->
+                {acc, unknown}
+
+              {:error, _reason} ->
+                provider = request["provider"]
+
+                unknown =
+                  if is_binary(provider) and provider != "",
+                    do: [provider | unknown],
+                    else: unknown
+
+                {acc, unknown}
+            end
+          end)
+
+        {Enum.reverse(entries), unknown |> Enum.uniq() |> Enum.sort()}
+
+      _ ->
+        {[], []}
     end
   end
 
   def active?(scope, ctx), do: match?({:ok, _}, resolve(scope, ctx))
 
-  defp current_installation?(group_id, request) do
-    with {:ok, connect} <-
-           ProviderConnects.get_delegatable_connect_by_id(
-             group_id,
-             request["connect_id"],
-             request["provider"]
-           ),
-         {:ok, current} <- installation(connect) do
-      current == request["installation"]
-    else
-      _ -> false
+  defp check_installation_with_status(group_id, request) do
+    expected = request["installation"]
+
+    case ProviderConnects.get_delegatable_connect_by_id_with_status(
+           group_id,
+           request["connect_id"],
+           request["provider"]
+         ) do
+      {:ok, connect} ->
+        case installation(connect) do
+          {:ok, ^expected} -> {:ok, connect}
+          _ -> :mismatch
+        end
+
+      {:error, :not_found} ->
+        :mismatch
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

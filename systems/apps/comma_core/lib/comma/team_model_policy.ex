@@ -20,10 +20,17 @@ defmodule Comma.TeamModelPolicy do
     * A choice with the platform Router mark is never allowed.
 
   A Team Workspace never runs a choice that pins a Profile (`profile_id`).
-  Its Salix tenant holds no Profile of the organization, and an account that
-  the member added before Team Workspaces refused personal accounts is
-  personal. The same rule removes allowed choices and org defaults that pin a
-  Profile.
+  This is a product rule, not a missing feature: a Team Workspace's catalog
+  choice runs on platform keys (`CommaWeb.AgentManagement`), so a pinned
+  Profile has nothing to pin. The same rule removes allowed choices and org
+  defaults that pin a Profile. A choice with the platform Router mark is no
+  allowed choice either; the platform serves it as it serves the platform
+  model.
+
+  The organization policy only narrows. The hosted model allowance of the
+  Workspace's billing account (docs/billing-models.md#hosted-model-allowance)
+  then limits the models platform keys serve, whatever the organization
+  allows.
 
   `govern/3` decides the model that an Agent or a Session of the Workspace
   runs. Every round asks it, so a policy change applies to the next round

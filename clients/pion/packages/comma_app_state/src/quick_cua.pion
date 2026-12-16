@@ -73,3 +73,11 @@ pub struct QuickCuaUi {
   pub escape : () -> Unit
   pub open_task : (String, String) -> Unit
 }
+
+/// A local system volume change. Step up or down by ten percentage points.
+#derive(Eq)
+pub enum QuickVolume {
+  Mute(Bool)
+  Step(Bool)
+  Set(Int)
+}

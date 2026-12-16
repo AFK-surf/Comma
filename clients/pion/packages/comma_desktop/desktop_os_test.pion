@@ -1040,7 +1040,7 @@ test "P1-301 R16 P1-2: Quick Chat keeps uploads alive during dictation finalizat
     debug_assert(b.model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending, "entered QcSending")
     debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "upload MUST remain active during QcSending (never cancelled prematurely)")
     // Real dictation controller delivers final transcript & complete -> SubmitClip hands upload ownership to Core!
-    dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "check files"))
+    dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "check files", None))
     dict.handle_ev(QcDictEv::LiveDone(sid, gen))
     settle()
     debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "upload STILL alive in Core held queue after SubmitClip")
@@ -2750,5 +2750,47 @@ test "Automatic location answers through the desktop worker preserve the sample 
   debug_assert(ctx.recv() is Some(LocCmd::RefreshStatus), "denied read checks permission again")
   debug_assert(!h.has_request("POST", prefix + "b/location") && !message("second").contains("client_location"), "denial clears the cache and leaves the card")
   worker.close()
+  t.dispose()
+}
+
+test "deferred calendar and location grants refresh off the render thread" {
+  let b = signed_in_bridge()
+  let mut calendar = 0
+  let mut location = 0
+  let base = fake_os().ports()
+  let ports = OsPorts::{
+    ..base,
+    calendar_status: fn() { calendar = calendar + 1; hostapi::PermissionStatus::Denied },
+    location_status: fn() { location = location + 1; hostapi::PermissionStatus::Denied },
+  }
+  let o = install_os_system(b, ports~, mac=true, defer_location=true)
+  let (lw, ctx) : (ui::Worker[LocCmd, LocEv], ui::WorkerCtx[LocCmd, LocEv]) = ui::Worker::pair()
+  o.attach_location(lw)
+  o.refresh()
+  debug_assert(calendar == 0 && location == 0, "render thread calls: calendar \{calendar}, location \{location}")
+  let t = ui::Tester::tree(fn(_root : view::View) { () })
+  let pref = fn(key : String) { signals::untracked(fn() { b.model.pref(key, "") }) }
+  let _ = b.model.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("permissionPending", "calendar"))))
+  for allowed in [false, true] {
+    guard ctx.recv() is Some(cmd) else { panic("missing refresh") }
+    debug_assert(cmd is LocCmd::RefreshStatus, "one refresh per snapshot")
+    loc_step_with(cmd, fn(ev) { ctx.emit(ev) }, fn() { Err("unavailable") },
+      mac=true,
+      status_fn=fn() { hostapi::PermissionStatus::Granted },
+      calendar_status_fn=fn() { if allowed { hostapi::PermissionStatus::Granted } else { hostapi::PermissionStatus::Denied } },
+    )
+    t.frame(ms=16.0)
+    let hp = signals::untracked(fn() { b.model.host_permissions.get() })
+    debug_assert(hp.location == comma_app_state::PermStatus::PermGranted && pref("permission.location") == "true", "location grant preserved")
+    if allowed {
+      debug_assert(hp.calendar == comma_app_state::PermStatus::PermGranted && pref("permission.calendar") == "true", "calendar granted")
+      debug_assert(pref("permissionPending") == "", "calendar grant clears pending")
+    } else {
+      debug_assert(hp.calendar == comma_app_state::PermStatus::PermDenied && pref("permission.calendar") == "", "calendar denied")
+      debug_assert(pref("permissionPending") == "calendar", "still waiting for calendar grant")
+    }
+  }
+  lw.close()
+  debug_assert(ctx.recv() is None, "no extra commands")
   t.dispose()
 }

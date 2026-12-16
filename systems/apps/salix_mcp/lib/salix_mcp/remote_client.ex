@@ -145,7 +145,10 @@ defmodule SalixMCP.RemoteClient do
   def decode_response(body, request_id) when is_binary(body) do
     case sse_json_messages(body) do
       [] ->
-        Jason.decode(body)
+        case Jason.decode(body) do
+          {:ok, decoded} -> {:ok, decoded}
+          {:error, reason} -> {:error, {:bad_response, reason}}
+        end
 
       messages ->
         {:ok, response_message(messages, request_id)}

@@ -740,6 +740,8 @@ export interface BrowserSidebarInspectInput {
 export const browserInspectionComposerConsolePrefix =
   "COMMA_BROWSER_INSPECTION_COMPOSER:";
 
+export const browserAgentControlConsolePrefix = "__COMMA_BROWSER_AGENT_CONTROL__:";
+
 export interface BrowserSidebarInspectedElement {
   attributes: Record<string, string>;
   outerHTML?: string | undefined;
@@ -809,6 +811,12 @@ export interface BrowserSidebarState {
   passkey?: BrowserSidebarPasskeyPrompt | undefined;
   /** Whether an agent currently holds this tab (`"agent"`) or the user took control (`"human"`). */
   agentControl?: BrowserSidebarAgentControl | undefined;
+  /** Monotonic counter incremented when the user explicitly returns control to the agent. */
+  agentControlReturnRevision?: number | undefined;
+  /** True while Main's native floating agent-control overlay is mounted and visible for this tab. */
+  agentControlOverlayActive?: boolean | undefined;
+  /** True when the native floating agent-control overlay exhausted recovery retries and fell back to inline controls. */
+  agentControlOverlayUnavailable?: boolean | undefined;
 }
 
 export type SurfaceLifecycle = "creating" | "ready" | "destroying" | "destroyed";
@@ -1925,6 +1933,9 @@ export const browserSidebarStateSchema = z
       .strict()
       .optional(),
     agentControl: browserSidebarAgentControlSchema.optional(),
+    agentControlReturnRevision: z.number().int().positive().optional(),
+    agentControlOverlayActive: z.boolean().optional(),
+    agentControlOverlayUnavailable: z.boolean().optional(),
   })
   .strict() satisfies z.ZodType<BrowserSidebarState>;
 
@@ -4594,6 +4605,7 @@ export type BrowserPageMenuItem = z.infer<typeof browserPageMenuItemSchema>;
 const pointToAskView = z.object({
   selection: z.number(),
   mode: z.enum(["picking", "panel"]),
+  bridgeOwned: z.boolean().optional(),
   originX: z.number(),
   originY: z.number(),
   anchor: z.object({ x: z.number(), y: z.number() }).optional(),

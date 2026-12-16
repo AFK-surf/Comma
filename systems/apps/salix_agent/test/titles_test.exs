@@ -85,7 +85,11 @@ defmodule SalixAgent.TitlesTest do
     {:ok, _} = Fleet.ensure_started(a, create: true)
 
     {:ok, :created} =
-      deliver(a, "u1", %{content: "draft the Q2 report", session_id: @session_id})
+      deliver(a, "u1", %{
+        content: "draft the Q2 report",
+        session_id: @session_id,
+        billing_context: %{"billing_account_id" => "ba-title"}
+      })
 
     {:parked, _owned} = wake_and_settle(a)
 
@@ -118,7 +122,12 @@ defmodule SalixAgent.TitlesTest do
     {:parked, _} = wake_and_settle(a)
 
     SystemsRuntime.put_env(:salix_agent, :llm, MetadataTitleLLM)
-    assert :ok = Titles.generate_and_apply(a, @session_id, "name this")
+
+    assert :ok =
+             Titles.generate_and_apply(a, @session_id, "name this", %{
+               "billing_account_id" => "ba-title"
+             })
+
     eventually(fn -> session_name(a, @session_id) == "Metadata Title" end)
   end
 
@@ -189,6 +198,98 @@ defmodule SalixAgent.TitlesTest do
     # Willow's anti-injection system prompt + content template.
     assert [%{role: "system", content: _sys}, %{role: "user", content: user}] = messages
     assert user =~ "<conversation_content>\nset up CI for the repo\n</conversation_content>"
+  end
+
+  describe "the account a title call is billed to" do
+    defmodule OwnerGroups do
+      def list(_tenant_id), do: {:ok, []}
+
+      def get(group_id, _tenant_id) do
+        case SystemsRuntime.get_env(:salix_agent, :titles_test_owner) do
+          nil ->
+            {:error, :not_found}
+
+          account ->
+            {:ok,
+             %{"group_id" => group_id, "billing_owner" => %{"billing_account_id" => account}}}
+        end
+      end
+    end
+
+    defmodule TenantAnalyze do
+      def resolve(_agent_id) do
+        {:ok,
+         %{
+           "analyze_config" => %{
+             "endpoint" => "https://analyze.example/v1",
+             "model" => "tiny-titler",
+             "credential_scope" => "tenant"
+           }
+         }}
+      end
+    end
+
+    defmodule BilledLLM do
+      def complete(messages, tools), do: complete(messages, tools, [])
+
+      def complete(_messages, _tools, opts) do
+        SystemsRuntime.Proc.send(:titles_test_runner, {:billed, opts["billing_context"]})
+        {:final, "Billed Title"}
+      end
+    end
+
+    setup do
+      previous =
+        for key <- [:group_context_mod, :titles_test_owner],
+            do: {key, SystemsRuntime.fetch_env(:salix_agent, key)}
+
+      on_exit(fn ->
+        for {key, value} <- previous do
+          case value do
+            {:ok, v} -> SystemsRuntime.put_env(:salix_agent, key, v)
+            :error -> SystemsRuntime.delete_env(:salix_agent, key)
+          end
+        end
+      end)
+
+      Process.register(SystemsRuntime.Proc.self(), :titles_test_runner)
+      SystemsRuntime.put_env(:salix_agent, :group_context_mod, OwnerGroups)
+      SystemsRuntime.put_env(:salix_agent, :llm, BilledLLM)
+      :ok
+    end
+
+    test "a platform call without an owner is not sent; a blank key never hides a valid one",
+         %{agent: a} do
+      {:ok, _} = Fleet.ensure_started(a, create: true)
+
+      for context <- [nil, %{}, %{"billing_account_id" => "  "}, %{billing_account_id: ""}] do
+        assert {:error, :billing_owner_missing} = Titles.generate(a, "hello", context)
+      end
+
+      refute_received {:billed, _}
+
+      # A blank string key and a valid atom key: the valid one bills.
+      assert {:ok, "Billed Title"} =
+               Titles.generate(a, "hello", %{
+                 "billing_account_id" => "",
+                 billing_account_id: "ba-atom"
+               })
+
+      assert_received {:billed, %{"billing_account_id" => "ba-atom"} = billed}
+      refute Map.has_key?(billed, :billing_account_id)
+
+      # Without a session account, the Group's billing owner pays.
+      SystemsRuntime.put_env(:salix_agent, :titles_test_owner, "ba-group")
+      assert {:ok, _} = Titles.generate(a, "hello", %{"billing_account_id" => " "})
+      assert_received {:billed, %{"billing_account_id" => "ba-group"}}
+    end
+
+    test "a call on the Tenant's own credentials needs no account", %{agent: a} do
+      SystemsRuntime.put_env(:salix_agent, :media_resolver, TenantAnalyze)
+      {:ok, _} = Fleet.ensure_started(a, create: true)
+      assert {:ok, "Billed Title"} = Titles.generate(a, "hello", %{})
+      assert_received {:billed, %{}}
+    end
   end
 
   # The staged Delivery engine is retired (docs/salix/conversation-owner-actor.md

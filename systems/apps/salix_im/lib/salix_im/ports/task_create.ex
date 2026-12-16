@@ -77,7 +77,17 @@ defmodule SalixIM.Ports.TaskCreate do
   """
   @callback platform_routing() :: map() | nil
 
-  @optional_callbacks session_model: 2,
+  @doc """
+  The platform route table `policy` cut to the models the hosted model
+  allowance of `group`'s billing account allows, or nil when no model is
+  left to choose between (the Task then runs the built-in model, which the
+  allowance governs). A product without an allowance answers `policy`.
+  """
+  @callback govern_platform_routing(group :: map(), policy :: map()) :: map() | nil
+
+  @callback release_quick_cua(String.t(), String.t()) :: :ok
+  @optional_callbacks release_quick_cua: 2,
+                      session_model: 2,
                       runs_on: 2,
                       personal_computers: 1,
                       external_choice_messages: 3,
@@ -85,6 +95,7 @@ defmodule SalixIM.Ports.TaskCreate do
                       default_task_model: 1,
                       voice_cua_task_model: 1,
                       platform_routing: 0,
+                      govern_platform_routing: 2,
                       select_model: 3,
                       task_status_changed: 1
   @callback select_model(map(), map(), String.t()) :: {:ok, map(), map()} | {:error, term()}
@@ -103,6 +114,14 @@ defmodule SalixIM.Ports.TaskCreate do
          function_exported?(impl, :task_status_changed, 1),
        do: impl.task_status_changed(conversation),
        else: :ok
+  end
+
+  def release_quick_cua(agent_id, session_id) do
+    mod = impl()
+
+    if SystemsRuntime.Proc.ensure_loaded?(mod) and function_exported?(mod, :release_quick_cua, 2),
+      do: mod.release_quick_cua(agent_id, session_id),
+      else: :ok
   end
 
   def select_model(context, policy, content) do
@@ -170,6 +189,16 @@ defmodule SalixIM.Ports.TaskCreate do
     if SystemsRuntime.Proc.ensure_loaded?(impl) and function_exported?(impl, :platform_routing, 0),
       do: impl.platform_routing(),
       else: nil
+  end
+
+  @spec govern_platform_routing(map(), map()) :: map() | nil
+  def govern_platform_routing(group, policy) do
+    impl = impl()
+
+    if SystemsRuntime.Proc.ensure_loaded?(impl) and
+         function_exported?(impl, :govern_platform_routing, 2),
+       do: impl.govern_platform_routing(group, policy),
+       else: policy
   end
 
   @spec session_model(map(), map()) :: {:ok, map()} | {:error, term()}

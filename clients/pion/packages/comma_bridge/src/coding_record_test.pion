@@ -1,0 +1,23 @@
+// A coding Session's history as the details' record shows it (CodingSession.tsx `requestsOf`): each request with the
+// steps taken after it, steps read before any request their own, the agent's words left out.
+
+import "comma_app_state"
+import "comma_protocol"
+
+test "coding record: requests with the steps after them; steps before any request make one of their own" {
+  let e = fn(kind : String, text : String) -> comma_protocol::HistoryEntry { comma_protocol::HistoryEntry::{ at: None, kind, text, tool: Some("shell"), ok: None, call: None } }
+  let h = comma_protocol::CodingHistory::{
+    available: true,
+    start: 4,
+    end: 12,
+    total: 9,
+    items: comma_protocol::history_items([e("tool_call", "ls"), e("tool_result", "a"), e("assistant", "Done."), e("user", "Again"), e("thinking", "Plan"), e("tool_call", "pwd"), e("assistant", "Here."), e("tool_call", "cat x")], 4),
+    usage: Some(comma_protocol::CodingUsage::{ calls: 2L, input: 10L, cached: 4L, output: 3L, partial: false, slots: 0 }),
+  }
+  let r = record_view(h)
+  debug_assert(r.available && r.start == 4 && r.requests.length() == 2, "two requests: \{r.requests.length()}")
+  debug_assert(r.requests[0].key == "h4" && r.requests[0].text is None && r.requests[0].steps.length() == 1 && r.requests[0].steps[0].result == Some("a"), "steps before any request")
+  let q = r.requests[1]
+  debug_assert(q.key == "h7" && q.text == Some("Again") && q.steps.length() == 3 && q.steps[0].thinking && q.steps[2].hint == "cat x" && q.steps[2].pending, "a request with every step after it, across the agent's words")
+  debug_assert(r.usage == Some(comma_app_state::CodingUsageView::{ calls: 2L, input: 10L, cached: 4L, output: 3L, partial: false, slots: 0 }), "its usage")
+}

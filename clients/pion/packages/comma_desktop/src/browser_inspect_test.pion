@@ -1,0 +1,267 @@
+// The sidebar browser's element picker on the desktop (`browser_inspect.pion`): a pick's answer heard only from its
+// tab's main frame under this install's nonce and the generation of the pick under way there, once; a start again, a
+// cancel or the tab's view closing lets it go; the picker's words reach it on every platform, the guard's only where
+// it brokers passkeys; through Invar's browser view (its preload, `said` and `script`). Once its page is grabbed, the
+// page is asked where the element is now: there still, its picture cut out; moved, gone or silent, none.
+
+import "comma_app"
+import "signals"
+import "ui"
+import "view"
+
+fn bi_said(r : comma_app::BrowserPicked) -> String {
+  match r {
+    comma_app::BrowserPicked::Picked(p) => "picked " + p.tag
+    comma_app::BrowserPicked::PickCancelled => "cancelled"
+    comma_app::BrowserPicked::PickUnavailable(why) => "unavailable " + why
+  }
+}
+
+fn bi_word(nonce : String, gen : Int, rest : String) -> String {
+  "{\"commaInspector\":1,\"nonce\":\"" + nonce + "\",\"gen\":" + gen.to_string() + "," + rest + "}"
+}
+
+let bi_selected : String = "\"status\":\"selected\",\"inspectionId\":\"i-1\",\"page\":{\"title\":\"Shop\",\"url\":\"https://shop.example/a\"},\"viewport\":400,\"element\":{\"tagName\":\"button\",\"selector\":\"#buy\",\"text\":\"Buy\",\"outerHTML\":\"<button id=\\\"buy\\\">Buy</button>\",\"attributes\":[[\"id\",\"buy\"],[\"onclick\"]],\"rect\":{\"x\":10.5,\"y\":20,\"width\":80,\"height\":30}}"
+
+let bi_cancelled : String = "\"status\":\"cancelled\""
+
+test "browser inspect: an answer heard from its tab's main frame alone, under the nonce and the pick's generation, once" {
+  let ins = BrowserInspections::new("n0nce")
+  let said : Array[String] = []
+  let _ = ins.start(7, fn(r) { said.push(bi_said(r)) })
+  let heard_none = fn(tab : Int, words : String, main_frame : Bool) { ins.heard(tab, words, main_frame) is None }
+  debug_assert(heard_none(7, bi_word("n0nce", 1, bi_selected), false), "an iframe's: not heard")
+  debug_assert(heard_none(7, bi_word("other", 1, bi_selected), true), "another nonce: not heard")
+  debug_assert(heard_none(7, bi_word("n0nce", 2, bi_selected), true), "another generation: not heard")
+  debug_assert(heard_none(8, bi_word("n0nce", 1, bi_selected), true), "another tab: not heard")
+  debug_assert(heard_none(7, "{\"type\":\"document\",\"document\":\"d\"}", true), "the guard's: not the picker's")
+  debug_assert(heard_none(7, bi_word("n0nce", 1, "\"status\":\"selected\",\"page\":{\"url\":\"https://shop.example/a\"},\"element\":{}"), true), "no element in it: not heard")
+  debug_assert(ins.picking(7), "none of those ended it")
+  match ins.heard(7, bi_word("n0nce", 1, bi_selected), true) {
+    Some((told, BrowserInspectHeard::HeardPick(p, viewport))) => {
+      debug_assert(p.tag == "button" && p.selector == "#buy" && p.url == "https://shop.example/a" && p.title == "Shop" && p.inspection_id == "i-1" && p.html == "<button id=\"buy\">Buy</button>", "the element as the page gave it")
+      debug_assert(p.attributes == [("id", "buy")] && p.rect == (10.5, 20.0, 80.0, 30.0) && viewport == 400.0 && p.png is None, "its attributes, box and page width")
+      told(comma_app::BrowserPicked::Picked(p))
+    }
+    _ => abort("the element heard")
+  }
+  debug_assert(said == ["picked button"] && !ins.picking(7) && heard_none(7, bi_word("n0nce", 1, bi_selected), true), "told once, the pick let go of")
+}
+
+test "browser inspect: a start again lets the one before go unsaid; the page's leave heard; a cancel ends it on the page" {
+  let ins = BrowserInspections::new("n0nce")
+  let said : Array[String] = []
+  let first = ins.start(7, fn(r) { said.push("a " + bi_said(r)) })
+  let second = ins.start(7, fn(r) { said.push("b " + bi_said(r)) })
+  debug_assert(first != second && second.contains("\"n0nce\",2"), "each start its own generation")
+  debug_assert(ins.heard(7, bi_word("n0nce", 1, bi_cancelled), true) is None, "the start before: reaches nothing")
+  match ins.heard(7, bi_word("n0nce", 2, bi_cancelled), true) {
+    Some((told, BrowserInspectHeard::HeardCancel)) => told(comma_app::BrowserPicked::PickCancelled)
+    _ => abort("the page's leave heard")
+  }
+  debug_assert(said == ["b cancelled"] && !ins.picking(7), "the second told, once")
+  let _ = ins.start(7, fn(r) { said.push("c " + bi_said(r)) })
+  let js = ins.cancel(7)
+  debug_assert(js.contains("cancel()") && !ins.picking(7) && ins.heard(7, bi_word("n0nce", 3, bi_cancelled), true) is None && said.length() == 1, "cancelled: let go of, nothing told")
+}
+
+test "browser_view_at: the picker in every web view; its words reach it from the main frame on Windows, the guard's none; a close lets its pick go" {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  for hook in browser_tidy_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_tidy_hook.clear()
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  let passkeys : Array[String] = []
+  browser_passkey_said.clear()
+  browser_passkey_said.push(fn(_tab, words, _origin, _main) { passkeys.push(words) })
+  install_browser_inspect()
+  let ins = browser_inspections[0]
+  let files = BrowserDownloads::new(b, fn() { "/tmp" }, fn(_) { false }, fn(_, _) { () }, None)
+  let made : signals::Ref[Option[BrowserView]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    made.v = browser_view_at(b, 7, "https://shop.example/a", files)
+    match made.v {
+      Some(v) => {
+        let _ = ui::native(root, v.view).fill()
+      }
+      None => ()
+    }
+  }, w=320.0, h=240.0, platform=3)
+  let v = match made.v {
+    Some(v) => v
+    None => abort("no web view")
+  }
+  let id = v.view.id()
+  debug_assert(t.browser_preload(id) == Some(browser_page_preload(3)) && t.browser_bridged(id), "the picker and the guard, bridged")
+  let said : Array[String] = []
+  let start = ins.start(7, fn(r) { said.push(bi_said(r)) })
+  v.view.script(start)
+  t.frame()
+  debug_assert(t.view_scripts(id).contains(start), "the start run in the page")
+  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_cancelled), main_frame=false)
+  t.browser_page_says(id, "{\"type\":\"document\",\"document\":\"d\"}")
+  t.frame()
+  debug_assert(said.length() == 0 && passkeys.length() == 0, "an iframe's not heard; the guard brokers nothing on Windows")
+  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_cancelled))
+  t.frame()
+  debug_assert(said == ["cancelled"], "the main frame's leave told")
+  let _ = ins.start(7, fn(r) { said.push(bi_said(r)) })
+  browser_close(v)
+  debug_assert(!ins.picking(7), "the view closed: its pick let go of")
+  browser_views.clear()
+  browser_passkey_said.clear()
+  for hook in browser_pick_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_pick_hook.clear()
+  comma_app::set_browser_inspect(None)
+  t.dispose()
+}
+
+let bi_rect_at : String = "\"status\":\"rect\",\"viewport\":400,\"rect\":{\"x\":10.5,\"y\":20,\"width\":80,\"height\":30}"
+
+let bi_rect_moved : String = "\"status\":\"rect\",\"viewport\":400,\"rect\":{\"x\":10.5,\"y\":140,\"width\":80,\"height\":30}"
+
+// (the same box on a page grown from 400 to 540 wide: the sidebar dragged wider between the pick and the grab)
+let bi_rect_wider : String = "\"status\":\"rect\",\"viewport\":540,\"rect\":{\"x\":10.5,\"y\":20,\"width\":80,\"height\":30}"
+
+fn bi_hex(b : Bytes) -> String {
+  let digits = "0123456789abcdef"
+  let out : Array[String] = []
+  for i in 0..<b.length() {
+    let v = b[i].to_int()
+    out.push(digits.slice(v / 16, v / 16 + 1).to_string() + digits.slice(v % 16, v % 16 + 1).to_string())
+  }
+  out.join("")
+}
+
+test "browser inspect: where the element is now heard once, only for the element picked last under the nonce and its generation" {
+  let ins = BrowserInspections::new("n0nce")
+  let _ = ins.start(7, fn(_r) { () })
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 1, bi_rect_at), true) is None, "no element picked yet: not heard")
+  match ins.heard(7, bi_word("n0nce", 1, bi_selected), true) {
+    Some((_, BrowserInspectHeard::HeardPick(_, _))) => ()
+    _ => abort("the element heard")
+  }
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 1, bi_rect_at), false) is None, "an iframe's: not heard")
+  debug_assert(ins.heard_rect(7, bi_word("other", 1, bi_rect_at), true) is None, "another nonce: not heard")
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 2, bi_rect_at), true) is None, "another generation: not heard")
+  debug_assert(ins.heard_rect(8, bi_word("n0nce", 1, bi_rect_at), true) is None, "another tab: not heard")
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 1, bi_selected), true) is None, "an element again: not a place")
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 1, bi_rect_at), true) == Some((Some((10.5, 20.0, 80.0, 30.0)), 400.0)), "its box now, the page's width")
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 1, bi_rect_at), true) is None, "once")
+  let _ = ins.start(7, fn(_r) { () })
+  match ins.heard(7, bi_word("n0nce", 2, bi_selected), true) {
+    Some(_) => ()
+    None => abort("the second element heard")
+  }
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 2, "\"status\":\"rect\",\"rect\":null,\"viewport\":400"), true) == Some((None, 400.0)), "gone from the page: no box")
+  let _ = ins.start(7, fn(_r) { () })
+  let _ = ins.heard(7, bi_word("n0nce", 3, bi_selected), true)
+  let _ = ins.cancel(7)
+  debug_assert(ins.heard_rect(7, bi_word("n0nce", 3, bi_rect_at), true) is None, "cancelled: not heard")
+  // (an edge more than two CSS pixels off is moved; less is the same place)
+  let at = (10.0, 20.0, 80.0, 30.0)
+  let still = fn(now : Option[(Double, Double, Double, Double)], wide : Double) { !browser_pick_moved(at, now, then_wide=400.0, now_wide=wide) }
+  debug_assert(still(Some((11.5, 20.0, 79.0, 31.0)), 400.0) && !still(Some((10.0, 23.0, 80.0, 30.0)), 400.0) && !still(Some((10.0, 20.0, 83.0, 30.0)), 400.0) && !still(None, 400.0), "moved by its edges")
+  debug_assert(still(Some(at), 401.0) && !still(Some(at), 540.0) && !still(Some(at), 320.0) && !still(Some(at), 0.0), "the page another width (or none said): another scale")
+}
+
+test "browser inspect: grabbed, the page asked where the element is; still there, its picture; moved, none; silent, none in time" {
+  let b = bh_signed_in_bridge([bh_ws("w_1", "Personal", "personal")])
+  for hook in browser_tidy_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_tidy_hook.clear()
+  for w in browser_views {
+    browser_close(w)
+  }
+  browser_views.clear()
+  install_browser_inspect()
+  let ins = browser_inspections[0]
+  let files = BrowserDownloads::new(b, fn() { "/tmp" }, fn(_) { false }, fn(_, _) { () }, None)
+  let made : signals::Ref[Option[BrowserView]] = signals::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    made.v = browser_view_at(b, 7, "https://shop.example/a", files)
+    match made.v {
+      Some(v) => {
+        let _ = ui::native(root, v.view).fill()
+      }
+      None => ()
+    }
+  }, w=320.0, h=240.0, platform=3)
+  let v = match made.v {
+    Some(v) => v
+    None => abort("no web view")
+  }
+  let id = v.view.id()
+  let said : Array[String] = []
+  let frame = comma_app::png_of(400, 300, fn(_x, _y) { 0x336699 })
+  // (as the grab's frame has come: kept, the page asked where the element is)
+  let grabbed = fn(rest : String) {
+    let _ = ins.start(7, fn(r) {
+      match r {
+        comma_app::BrowserPicked::Picked(p) => said.push("picked " + (if p.png is Some(_) { "with" } else { "without" }))
+        _ => said.push(bi_said(r))
+      }
+    })
+    match ins.heard(7, bi_word(ins.nonce, ins.gen, bi_selected), true) {
+      Some((told, BrowserInspectHeard::HeardPick(pick, viewport))) => browser_pick_grabs.push(BrowserPickGrab::{ tab: 7, view: v.view, pick, viewport, told, live: true, shot: Some(frame), waited: 0 })
+      _ => abort("the element heard")
+    }
+    if rest != "" {
+      t.browser_page_says(id, bi_word(ins.nonce, ins.gen, rest))
+    }
+  }
+  // (the whole way once: the element heard from the page, its view grabbed, the frame come, the page asked where the
+  // element is, its answer heard)
+  let _ = ins.start(7, fn(r) {
+    match r {
+      comma_app::BrowserPicked::Picked(p) => said.push("picked " + (if p.png is Some(_) { "with" } else { "without" }))
+      _ => said.push(bi_said(r))
+    }
+  })
+  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_selected))
+  t.frame()
+  debug_assert(v.view.grabbing() && browser_pick_grabs.length() == 1 && said.length() == 0, "its page grabbed, nothing told yet")
+  debug_assert(t.view_said("{\"still\":{\"view\":\{id}},\"b\":\"\{bi_hex(frame)}\"}"), "the frame said")
+  t.frame()
+  t.frame()
+  debug_assert(browser_pick_grabs.length() == 1 && browser_pick_grabs[0].shot is Some(_) && t.view_scripts(id).contains(browser_inspector_rect) && said.length() == 0, "the frame kept, the page asked where the element is")
+  t.browser_page_says(id, bi_word(ins.nonce, ins.gen, bi_rect_at))
+  t.frame()
+  debug_assert(said == ["picked with"] && browser_pick_grabs.length() == 0, "still there: its picture")
+  said.clear()
+  grabbed(bi_rect_at)
+  t.frame()
+  debug_assert(said == ["picked with"] && browser_pick_grabs.length() == 0, "still there: its picture")
+  said.clear()
+  grabbed(bi_rect_wider)
+  t.frame()
+  debug_assert(said == ["picked without"], "the page another width since: no picture cut at the wrong scale")
+  grabbed(bi_rect_moved)
+  t.frame()
+  debug_assert(said == ["picked without", "picked without"], "moved after the pick: no picture rather than a wrong one")
+  grabbed("")
+  for _ in 0..<(browser_pick_rect_frames + 2) {
+    t.frame()
+  }
+  debug_assert(said == ["picked without", "picked without", "picked without"] && browser_pick_grabs.length() == 0, "no answer in time: no picture")
+  browser_close(v)
+  browser_views.clear()
+  for hook in browser_pick_hook {
+    ui::remove_before_frame(hook)
+  }
+  browser_pick_hook.clear()
+  browser_pick_grabs.clear()
+  comma_app::set_browser_inspect(None)
+  t.dispose()
+}
+
+fn BrowserInspections::picking(self : BrowserInspections, tab : Int) -> Bool {
+  self.live.get(tab) is Some(_)
+}

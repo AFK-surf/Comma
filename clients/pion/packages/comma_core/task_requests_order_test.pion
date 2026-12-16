@@ -398,3 +398,117 @@ test "requests order: a page's own read under way when it stops is given up: its
   h.advance(3000L)
   debug_assert(h.core.requests_page_shown("") is None && !h.has_request("GET", TQ_FIRST) && !h.has_request("GET", "/v1/comma/provider-links"), "stopped: its requests aborted")
 }
+
+let TQ_SWARM : String = "/v1/comma/workspaces/ws_1/swarm-requests"
+
+fn swarm_row(id : String, status : String, report~ : String = "Done") -> String {
+  "{\"id\":\"" + id + "\",\"title\":\"Review\",\"content\":\"Review today\",\"created_at\":1,\"status\":\"" + status + "\",\"report_content\":\"" + report + "\",\"recipient\":{\"org_name\":\"Lab\",\"swarm_name\":\"Design\"}}"
+}
+
+fn swarm_host() -> FakeHost {
+  let h = tq_host(kind="standard")
+  let path = TQ_SWARM
+  h.cmd(CoreCmd::Extra(ExtraCmd::RequestsWatch("")))
+  let _ = rq_page(h)
+  let _ = h.respond("GET", path, 200, "{\"data\":[" + swarm_row("a", "running") + "],\"next_cursor\":\"x/y\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/cft-swarm-targets", 200, "{\"data\":[]}")
+  let _ = h.respond("GET", "/v1/comma/me/cft-personal-links", 200, "{\"links\":[]}")
+  h
+}
+
+test "Swarm requests preserve the newest row across pages and refresh the report" {
+  let h = swarm_host()
+  let path = TQ_SWARM
+  h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+  debug_assert(h.respond("GET", path + "?before=x%2Fy", 200, "{\"data\":[" + swarm_row("a", "queued") + "," + swarm_row("b", "failed") + "],\"next_cursor\":null}"), "escaped cursor")
+  match h.core.requests_page("").swarm_sent {
+    Some(p) => debug_assert(p.data.length() == 2 && p.data[0].status == "running" && p.next_cursor == "", "first page wins")
+    None => debug_assert(false, "missing page")
+  }
+  h.cmd(CoreCmd::SwarmDetail("a"))
+  debug_assert(h.respond("GET", path + "/a", 200, swarm_row("a", "completed")), "detail")
+  debug_assert(match h.core.requests_page("").swarm_sent { Some(p) => p.data[0].status == "completed" && p.data[0].report == Some("Done"); None => false }, "new report")
+  h.cmd(CoreCmd::SendSwarm("key_swarm_1", "org", "design", " Review\ntoday "))
+  let body = match h.find("POST", path) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body.contains("\"title\":\"Review\"") && body.contains("\"project_id\":\"design\"") && body.contains("\"org_id\":\"org\"") && body.contains("\"client_request_id\":") && body.contains("Review\\ntoday"), "send body: \{body}")
+  debug_assert(h.respond("POST", path, 201, swarm_row("c", "queued")), "sent")
+  debug_assert(h.core.started_task("key_swarm_1") is Some(StartState::Started(_, "c")), "receipt")
+}
+
+test "Swarm pagination releases Settings when the same account gets a new lease" {
+  let h = swarm_host()
+  let gen = h.core.lease_gen()
+  h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+  debug_assert(h.core.requests_busy_origins().contains("settings"), "busy before reprobe")
+  tq_session_changed(h)
+  debug_assert(h.core.lease_gen() != gen, "lease replaced")
+  debug_assert(h.respond("GET", TQ_SWARM + "?before=x%2Fy", 200, "{\"data\":[],\"next_cursor\":null}"), "old response")
+  debug_assert(!h.core.requests_busy_origins().contains("settings"), "old page must release Settings")
+  debug_assert(match h.core.requests_page("").swarm_sent { Some(p) => p.next_cursor == "x/y"; None => false }, "discard old page")
+}
+
+test "Swarm pagination can retry after an HTTP error or timeout and reports the failure" {
+  for code in ["forbidden", "timeout"] {
+    let h = swarm_host()
+    let path = TQ_SWARM + "?before=x%2Fy"
+    h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+    if code == "timeout" {
+      h.advance(31000L)
+    } else {
+      debug_assert(h.respond("GET", path, 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+    }
+    debug_assert(!h.core.requests_busy_origins().contains("settings") && h.core.extra().request_failed("more_swarm") == Some(code), "released with " + code)
+    h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+    debug_assert(lv_count(h, "GET", path) == 2, "retry")
+  }
+}
+
+test "Swarm detail only refreshes the last request opened" {
+  let h = swarm_host()
+  h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+  debug_assert(h.respond("GET", TQ_SWARM + "?before=x%2Fy", 200, "{\"data\":[" + swarm_row("b", "queued") + "],\"next_cursor\":null}"), "older page")
+  h.cmd(CoreCmd::SwarmDetail("a"))
+  h.cmd(CoreCmd::SwarmDetail("b"))
+  debug_assert(h.respond("GET", TQ_SWARM + "/b", 200, swarm_row("b", "completed", report="Fresh")), "B first")
+  debug_assert(h.respond("GET", TQ_SWARM + "/a", 200, swarm_row("a", "failed", report="Late")), "A last")
+  match h.core.requests_page("").swarm_sent {
+    Some(p) => debug_assert(p.data[0].status == "running" && p.data[0].report == Some("Done") && p.data[1].status == "completed" && p.data[1].report == Some("Fresh"), "ignore A and refresh B")
+    None => debug_assert(false, "missing rows")
+  }
+}
+
+test "Swarm sends reread unavailable targets but keep a whitelist refusal listed" {
+  for code in ["forbidden", "not_found", "inbound_whitelist_denied"] {
+    let h = swarm_host()
+    let targets = "/v1/comma/workspaces/ws_1/cft-swarm-targets"
+    h.cmd(CoreCmd::SendSwarm("key_swarm_1", "org", "design", "Review"))
+    debug_assert(h.respond("POST", TQ_SWARM, if code == "not_found" { 404 } else { 403 }, "{\"error\":{\"code\":\"" + code + "\"}}"), code)
+    debug_assert(lv_count(h, "GET", targets) == (if code == "inbound_whitelist_denied" { 1 } else { 2 }), "target reads for " + code)
+  }
+}
+
+test "Swarm content limit counts UTF-16 units" {
+  let h = swarm_host()
+  let mut block = "中"
+  for _ in 0..<9 { block = block + block }
+  let mut words = ""
+  for _ in 0..<125 { words = words + block }
+  h.cmd(CoreCmd::SendSwarm("key_swarm_1", "org", "design", words))
+  debug_assert(h.has_request("POST", TQ_SWARM), "64000 UTF-16 units are allowed")
+  h.cmd(CoreCmd::SendSwarm("key_swarm_2", "org", "design", words + "x"))
+  debug_assert(h.core.started_task("key_swarm_2") is Some(StartState::StartFailed("invalid", _)), "64001 units refused")
+}
+
+test "Swarm pagination from a cleared page cannot release a newer read with the same cursor" {
+  let h = swarm_host()
+  let path = TQ_SWARM + "?before=x%2Fy"
+  h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+  let old = match h.find("GET", path) { Some(r) => r.id; None => -1 }
+  debug_assert(old >= 0, "older call")
+  h.core.treq.clear_swarm()
+  h.cmd(CoreCmd::MoreSwarmSent("x/y"))
+  h.answer_id(old, 200, [], "{\"data\":[],\"next_cursor\":null}".to_bytes())
+  debug_assert(h.core.requests_busy_origins().contains("settings"), "the newer page is still loading")
+  debug_assert(h.respond("GET", path, 200, "{\"data\":[],\"next_cursor\":\"next\"}"), "current call")
+  debug_assert(!h.core.requests_busy_origins().contains("settings") && (match h.core.requests_page("").swarm_sent { Some(p) => p.next_cursor == "next"; None => false }), "only the new page applies")
+}

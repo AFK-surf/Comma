@@ -403,7 +403,7 @@ pub fn namedrop_dim_alpha(dim_v : Double, qx : Double, qy : Double) -> Double {
 
 ///|
 /// 1:1 portable GLSL ES 3.00 port of `effect.hlsl` / `NameDropEffect.swift`.
-/// Invar composites a premultiplied overlay. Return only the contribution needed over the live desktop.
+/// Invar composites a premultiplied overlay. Cover the moving desktop where the captured backdrop replaces it.
 pub fn namedrop_shader() -> String {
   "float nd_sq(float x) { return x * x; }\n" +
   "float nd_sstep(float a, float b, float x) {\n" +
@@ -655,11 +655,13 @@ pub fn namedrop_shader() -> String {
   "  }\n" +
   "  color = color * dark_mul;\n" +
   "  color = color + light_rgb;\n" +
-  "  // Solve rgb + (1 - alpha) * base = color with the smallest alpha for which 0 <= rgb <= alpha.\n" +
-  "  // Unchanged desktop pixels then pass through even when the rainbow layer is active elsewhere.\n" +
+  // The live Dock may be ahead of the capture. Cover it by the backdrop's own
+  // weight, or more if needed to keep the premultiplied RGB in [0, alpha].
   "  vec3 delta = clamp(color, vec3(0.0), vec3(1.0)) - base;\n" +
   "  vec3 cover = max(-delta / max(base, vec3(0.00001)), delta / max(vec3(1.0) - base, vec3(0.00001)));\n" +
-  "  float alpha = clamp(max(cover.r, max(cover.g, cover.b)), 0.0, 1.0);\n" +
+  "  float backdrop_active = (lift_v > 0.0 || blur_v > 0.0 || shocking_v > 0.0 || u4.y > 0.0) ? 1.0 : 0.0;\n" +
+  "  float min_alpha = clamp(max(cover.r, max(cover.g, cover.b)), 0.0, 1.0);\n" +
+  "  float alpha = clamp(max(min_alpha, fade * backdrop_v * backdrop_active), 0.0, 1.0);\n" +
   "  return vec4(clamp(delta + base * alpha, vec3(0.0), vec3(alpha)), alpha);\n" +
   "}\n"
 }
@@ -692,14 +694,12 @@ pub fn quick_chat_effect_node(
     }
     // Windows supports display scaling up to 500%. Keep one canvas pixel per display pixel.
     let canvas = ui::GpuCanvas::new(fx, cap=5.0)
-    let origin_ms = hostapi::now()
+    let origin_ms = fx.logic_at()
     let clock_s = signals::ref_new(0.0)
     let phase_seen : signals::Ref[comma_app_state::QuickChatOverlayPhase] = signals::ref_new(comma_app_state::QuickChatOverlayPhase::QcClosed)
     let exit_fired = signals::ref_new(false)
-    let pumping = signals::ref_new(false)
     let gpu_on = signals::signal(false)
-    let frame_tick = signals::signal(0)
-    let frame_ms = 1000.0 / 60.0
+    let frame_tick = signals::ref_new(0)
     let was_revealing = signals::ref_new(false)
 
     let current_target = fn() -> Option[ui::ShaderTarget] {
@@ -763,42 +763,14 @@ pub fn quick_chat_effect_node(
       }
     }
 
-    let now_elapsed_s = fn() -> Double {
-      let dt = (hostapi::now() - origin_ms) / 1000.0
-      if dt > clock_s.v { dt } else { clock_s.v + frame_ms / 1000.0 }
-    }
-
-    let step : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
-    step.v = fn() {
-      if !fx.alive() || preview_time.is_some() {
-        pumping.v = false
-        return
-      }
-      let st = signals::untracked(fn() { model.quick_chat.state.get() })
-      if !st.is_open() {
-        pumping.v = false
-        return
-      }
-      clock_s.v = now_elapsed_s()
-      sync_phase(st, clock_s.v)
-      frame_tick.set(frame_tick.untracked() + 1)
-      match st.phase {
-        comma_app_state::QuickChatOverlayPhase::QcLeaving(_) =>
-          if (ui::reduced_motion() || effect.finished(clock_s.v)) && !exit_fired.v {
-            exit_fired.v = true
-            pumping.v = false
-            on_exit_done()
-            return
-          }
-        _ => ()
-      }
-      let _ = ui::after(fx, frame_ms, fn() { (step.v)() }, later=true)
-    }
-
     fx.reacts(fn() {
       let st = model.quick_chat.state.get()
       let (w, h) = fx.laid_size_told().unwrap_or((0.0, 0.0))
-      let tick = frame_tick.get()
+      // Follow only this window's drawing clock. Closing drops the subscription,
+      // and unmounting disposes it with the view, including during an exit.
+      let at = if preview_time is None && st.is_open() {
+        fx.drawn_while(fn(_) { true })
+      } else { origin_ms }
       let pending = revealing()
       // src() subscribes to the texture revision. Once live, the frame clock samples the
       // latest texture without a second full-screen draw for each arriving desktop frame.
@@ -814,17 +786,20 @@ pub fn quick_chat_effect_node(
         }
         _ => (-1, 0)
       }
-      (st, w, h, fx.pixel_scale(), scr_tid, scr_rev, tick, pending)
-    }, fn(arg : (comma_app_state::QuickChatState, Double, Double, Double, Int, Int, Int, Bool)) {
-      let (st, w, h, scale, _scr_tid, _scr_rev, tick, pending) = arg
+      (st, w, h, fx.pixel_scale(), scr_tid, scr_rev, at, pending)
+    }, fn(arg : (comma_app_state::QuickChatState, Double, Double, Double, Int, Int, Double, Bool)) {
+      let (st, w, h, scale, _scr_tid, _scr_rev, at, pending) = arg
       if w < 1.0 || h < 1.0 {
         return
       }
       let now = match preview_time {
         Some(t) => t
         None => {
-          let dt = (hostapi::now() - origin_ms) / 1000.0
-          if dt > clock_s.v { clock_s.v = dt }
+          let dt = (at - origin_ms) / 1000.0
+          if dt > clock_s.v {
+            clock_s.v = dt
+            frame_tick.v = frame_tick.v + 1
+          }
           clock_s.v
         }
       }
@@ -853,10 +828,11 @@ pub fn quick_chat_effect_node(
       // Draw offscreen while waiting. Expose only the newly restarted entrance.
       let visible = drawn && !pending
       if gpu_on.untracked() != visible { gpu_on.set(visible) }
-      on_frame(vals, drawn, tick)
-      if preview_time is None && st.is_open() && !pumping.v {
-        pumping.v = true
-        let _ = ui::after(fx, frame_ms, fn() { (step.v)() }, later=true)
+      on_frame(vals, drawn, frame_tick.v)
+      if preview_time is None && st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_) &&
+         !exit_fired.v && (ui::reduced_motion() || effect.finished(now)) {
+        exit_fired.v = true
+        on_exit_done()
       }
     })
 
@@ -958,7 +934,7 @@ fn quick_chat_resume_trigger(model : comma_app_state::AppModel) -> QuickChatResu
 /// two round buttons (`quick_chat_words_layer`; the Mac's `QuickChatController.swift`, Windows' `main.rs`), `rise` how
 /// far its words rise as they are sent. `focused` says whether the window it is in holds the keyboard: a window beside
 /// the main one reads its own by its id (`ui::window_focused_of`). `on_hit_rects` is told where a click is taken; the
-/// rest of the window lets it through to what is under it. `left_elsewhere` says that what leaves is drawn by
+/// rest of the window lets it through to what is under it. `left_elsewhere` says that the transcript and hint are drawn by
 /// `quick_chat_words_left_node` in another window, the two sharing `scroll`.
 pub fn quick_chat_panel_node(
   parent : view::View,
@@ -1337,7 +1313,7 @@ pub fn quick_chat_panel_node(
 }
 
 ///|
-/// What leaves of Quick Chat's words, alone, over all of `parent` (a box the panel's size at its place in the effect's
+/// Quick Chat’s transcript and hint, including their exit, over all of `parent` (a box the panel's size at its place in the effect's
 /// window): the lines of a send rising with the wave, the words and the hint fading at a close, a failed send's
 /// message, while `here` (the Mac, whose host drew its words in the overlay: the panel and the keyboard go at once,
 /// `QuickChatController.swift` end). It takes no key and no click. `scroll` is the panel's.

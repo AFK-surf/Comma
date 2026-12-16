@@ -284,7 +284,7 @@ defmodule BillingCommerce.TeamWorkspacePool do
           [[cycle_status, db_start, db_end, raw_meta]] when cycle_status != "replaced" ->
             actual_start = db_start || cycle_start
             actual_end = db_end || cycle_end
-            sources = Metadata.object(raw_meta)["payment_sources"] || %{}
+            sources = Metadata.object(raw_meta)
             paid_team_sources = extract_paid_team_sources(sources, actual_start, actual_end)
 
             if paid_team_sources == [] do
@@ -1284,18 +1284,10 @@ defmodule BillingCommerce.TeamWorkspacePool do
 
   defp ensure_no_paid_coverage(repo, org_ba_id, now) do
     case BillingCore.TeamsAccess.coverage_in_repo(repo, org_ba_id, now) do
-      {:ok, %{managed: true, active: true}} ->
-        {:error, :org_has_paid_coverage}
-
-      {:ok, %{managed: true, has_future_paid_cycle: true}} ->
-        {:error, :org_has_paid_coverage}
-
-      # A past-due Stripe subscription may still be paid for the same months.
-      {:ok, %{managed: true, has_active_stripe_subscription: true}} ->
-        {:error, :org_has_paid_coverage}
-
-      {:ok, _} ->
-        :ok
+      {:ok, coverage} ->
+        if BillingCore.TeamsAccess.blocks_manual_grant?(coverage),
+          do: {:error, :org_has_paid_coverage},
+          else: :ok
 
       {:error, :billing_account_not_found} ->
         :ok
@@ -2897,14 +2889,14 @@ defmodule BillingCommerce.TeamWorkspacePool do
       [org_billing_account_id, w_start, w_end]
     ).rows
     |> Enum.flat_map(fn [c_start, c_end, raw_meta] ->
-      sources = Metadata.object(raw_meta)["payment_sources"] || %{}
-      extract_paid_team_sources(sources, c_start, c_end)
+      extract_paid_team_sources(Metadata.object(raw_meta), c_start, c_end)
     end)
     |> Enum.uniq_by(&{&1.provider, &1.payment_key, &1.invoice_id})
   end
 
-  defp extract_paid_team_sources(sources, cycle_start, cycle_end) do
-    sources
+  defp extract_paid_team_sources(metadata, cycle_start, cycle_end) do
+    metadata
+    |> BillingCore.TeamsAccess.paid_seat_sources()
     |> Enum.flat_map(fn {invoice_key, source} ->
       seats = source["teams_seats"]
 

@@ -600,7 +600,7 @@ defmodule SalixMCP.Connection do
             end
 
           {:error, reason, state} ->
-            {:error, reason, state}
+            {:error, {:init_failed, reason}, state}
         end
       end
     else
@@ -642,7 +642,7 @@ defmodule SalixMCP.Connection do
           end
 
         {:error, reason} ->
-          {:error, reason, state}
+          {:error, {:init_failed, reason}, state}
       end
     else
       {:error, reason} -> {:error, reason, state}

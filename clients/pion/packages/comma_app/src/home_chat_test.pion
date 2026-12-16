@@ -299,3 +299,52 @@ test "a compose link's words go after what Home's composer holds, unsent" {
   }
   t.dispose()
 }
+
+test "Chat TaskCard and TaskMention fall back to conversation_ref snapshots and placeholder when absent from Tasks list" {
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{
+      id: "m-unlisted",
+      from: "Comma",
+      at_ms: comma_app_state::fixture_now_ms,
+      parts: [
+        comma_app_state::Part::Markdown("Here is the task:"),
+        comma_app_state::Part::TaskCard("t-unlisted-snap"),
+        comma_app_state::Part::TaskCard("t-unlisted-bare"),
+        comma_app_state::Part::TaskMention("See ", "t-unlisted-snap", " now"),
+      ],
+    },
+  ]
+  let m = comma_app_state::AppModel::new(chat=msgs, tasks=[])
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(
+    comma_app_state::MoreFeed::TaskRefSnapshots([
+      comma_app_state::TaskItem::{
+        id: "t-unlisted-snap",
+        title: "Export fix on local station",
+        state: comma_app_state::TaskState::InProgress,
+        assignee: "",
+        priority: 0,
+        updated_ms: comma_app_state::fixture_now_ms,
+        report: "",
+      },
+    ]),
+  )))
+  let t = page(m)
+  t.run_for(300.0)
+  debug_assert(shows(t, "Export fix on local station"), "snapshot title renders even when Task is absent from tasks list: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("chat_ref_task")), "placeholder title renders when Task has neither live row nor snapshot: \{joined(drawn_words(t))}")
+  // Once the live Tasks list arrives, the live title overrides the snapshot.
+  m.act(comma_app_state::AppAction::TasksLoaded([
+    comma_app_state::TaskItem::{
+      id: "t-unlisted-snap",
+      title: "Export fix (live)",
+      state: comma_app_state::TaskState::Done,
+      assignee: "",
+      priority: 0,
+      updated_ms: comma_app_state::fixture_now_ms + 1000L,
+      report: "",
+    },
+  ]))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Export fix (live)"), "live Task overrides snapshot once loaded: \{joined(drawn_words(t))}")
+  t.dispose()
+}

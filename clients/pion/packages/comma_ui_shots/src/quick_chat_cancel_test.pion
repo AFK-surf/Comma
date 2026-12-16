@@ -1,0 +1,65 @@
+import "comma_app"
+import "comma_app_state"
+import "comma_ui"
+import "film"
+import "host"
+import "pixels"
+import "ui"
+import "view"
+
+// Replay the FX clock while retaining the panel's last presented texture. Sample
+// after the shimmer has crossed the line, so the brightest glyph is 50% white.
+fn cancel_pixels(panel : Bool, frame : Int, dark : Bool, white~ : Bool = false) -> FixedArray[Byte] {
+  let tree = fn(root : view::View) {
+    let _ = root.fill().ground(view::Live::Is(if white { 0xFFFFFFFFL } else { 0x000000FFL }))
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, tasks=[])
+    m.login.set(comma_app_state::LoginStage::SignedIn)
+    m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+    if panel {
+      comma_app::quick_chat_panel_node(root, m, left_elsewhere=fn() { true })
+    } else {
+      comma_app::quick_chat_words_left_node(root, m, fn() { true })
+    }
+    if frame > 0 {
+      let _ = ui::after(root, 1600.0, fn() {
+        m.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+      }, later=true)
+    }
+  }
+  guard film::picture_bytes(tree, w=408.0, h=240.0, scale=2.0, dark~, at=1600.0 + (frame - 1).to_double() * 1000.0 / 60.0, fps=60, theme=comma_ui::ui_theme) is Some(png) else { panic("Quick Chat frame") }
+  guard pixels::decode_png(png) is Some((816, 480, px)) else { panic("Quick Chat pixels") }
+  px
+}
+
+test "Quick Chat cancel never lightens a stale panel in the first three FX frames" {
+  host::install()
+  for dark in [false, true] {
+    let panel = cancel_pixels(true, 0, dark)
+    // Panel over white minus panel over black is transmission, including the halo.
+    // This is independent of how each backend encodes transparent PNGs.
+    let white = cancel_pixels(true, 0, dark, white=true)
+    let mut previous = 255
+    let mut stale = 0
+    let peaks : Array[Int] = []
+    for frame in 0..<4 {
+      let fx = cancel_pixels(false, frame, dark)
+      let mut peak = 0
+      for y in 248..<318 {
+        for x in 60..<756 {
+          let i = (y * 816 + x) * 4
+          let p = panel[i].to_int()
+          let value = p + fx[i].to_int() * (white[i].to_int() - p) / 255
+          if p > stale { stale = p }
+          if value > peak { peak = value }
+        }
+      }
+      peaks.push(peak)
+      film::say("Quick Chat dark=\{dark} frame=\{frame} panel=\{stale} composite=\{peak}")
+    }
+    for peak in peaks {
+      debug_assert(peak <= previous, "cancel flashed from \{previous} to \{peak}")
+      previous = peak
+    }
+    debug_assert(stale == 0 && peaks[0] >= 120 && peaks[1] > 0 && peaks[3] < peaks[0], "only FX holds the hint and fades it")
+  }
+}

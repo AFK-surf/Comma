@@ -6,7 +6,6 @@ import type { BftProjectOverview, BftSwarmWebsites } from "./api";
 import { formatCompact, formatInteger, formatRelative, humanize } from "./format";
 import { coverageMetric } from "./GroupCoverageMetric";
 import { MetricCards } from "./MetricCards";
-import { EnableOperatorDialog, OperatorBadge } from "./OperatorBadge";
 import { messages } from "./messages";
 import { orgHref, projectHref } from "./navSpec";
 import { useApi, useResource, type Resource } from "./resource";
@@ -49,20 +48,14 @@ export function ProjectOverviewPage({
   project,
   overview,
   onRetry,
-  canTriage = false,
 }: {
   org: string;
   project: string;
   overview: Resource<BftProjectOverview>;
   onRetry: () => void;
-  /** The viewer may open group triage (the org's `triage` capability). */
-  canTriage?: boolean;
 }) {
   const data = overview.state === "ready" ? overview.data : undefined;
   const href = (path = "") => projectHref(org, project, path);
-  const [enabling, setEnabling] = useState(false);
-  const admin = data?.project.role === "admin";
-  const isOperator = Boolean(data?.project.operator_role_template);
 
   return (
     <div className="bft-page">
@@ -109,14 +102,6 @@ export function ProjectOverviewPage({
           </p>
         </div>
         <div className="bft-page-actions">
-          {admin &&
-          !isOperator &&
-          data?.project.kind === "standard" &&
-          data.project.status !== "archived" ? (
-            <button className="bft-btn" onClick={() => setEnabling(true)} type="button">
-              {messages.operators.enable}
-            </button>
-          ) : null}
           {data?.project.role === "admin" ? (
             <a className="bft-btn" href={href("/settings")} onClick={spaLinkClick}>
               {t.settings}
@@ -131,38 +116,14 @@ export function ProjectOverviewPage({
           </a>
         </div>
       </div>
-      {enabling ? (
-        <EnableOperatorDialog
-          onClose={() => setEnabling(false)}
-          onSaved={onRetry}
-          org={org}
-          project={project}
-        />
-      ) : null}
-      {/*
-        One scroll area in every state, so the lists below keep their state
-        (and their reads) when the overview turns out to be an AI colleague's.
-        Its badge is taller than a screen: the badge and the lists then scroll
-        as one page. Otherwise the lists fill the screen as before.
-      */}
       <ScrollArea
-        className={
-          isOperator ? "bft-panel-scroll bft-operator-scroll" : "bft-panel-scroll"
-        }
-        contentClassName={isOperator ? "bft-operator-page" : "bft-overview-fill"}
+        className="bft-panel-scroll"
+        contentClassName="bft-overview-fill"
         edgeEffect="none"
         orientation="vertical"
         scrollbarVisibility="hover"
         viewportClassName="bft-scroll-viewport"
       >
-        {isOperator ? (
-          <OperatorBadge
-            admin={admin}
-            canTriage={canTriage}
-            org={org}
-            project={project}
-          />
-        ) : null}
         {overview.state === "error" ? (
           <div className="bft-panel bft-panel-fill">
             <ErrorState onRetry={onRetry} />

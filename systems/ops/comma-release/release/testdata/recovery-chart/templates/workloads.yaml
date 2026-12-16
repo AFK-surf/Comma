@@ -22,9 +22,21 @@ spec:
       labels:
         app.kubernetes.io/name: comma
     spec:
+      terminationGracePeriodSeconds: 1
+      volumes:
+        - name: rpc
+          configMap:
+            name: comma-recovery-rpc
+            defaultMode: 0555
       containers:
         - name: comma
-          image: {{ .Values.image }}
+          image: {{ .Values.commaImage }}
+          workingDir: /app
+          command: ["/bin/sh", "-c", "trap 'exit 0' TERM; sleep 86400 & wait"]
+          volumeMounts:
+            - name: rpc
+              mountPath: /app/bin
+              readOnly: true
           {{- if .Values.unready }}
           readinessProbe:
             exec:

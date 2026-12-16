@@ -50,7 +50,6 @@ defmodule SalixAgent.Round do
     ActivityEvent,
     SessionDriver,
     AgentActor,
-    CondensedWorkspace,
     ContextProviders,
     ProjectKnowledgeContext,
     SendMessageDraftStream,
@@ -443,11 +442,9 @@ defmodule SalixAgent.Round do
          meter_ctx,
          authorization
        ) do
-    with {:ok, session, activation_delta, cw_wait_timing} <-
+    with {:ok, session, activation_delta} <-
            context_provider_activation(context, session_id, session, session_config),
          {:ok, view} <- InternalSession.query(session, :round_view) do
-      # Emitted with the round's other phase facts once its activation key is known.
-      session_config = Map.put(session_config, :cw_wait_timing, cw_wait_timing)
       platform = InternalSession.get(session, :platform)
 
       %{
@@ -470,11 +467,17 @@ defmodule SalixAgent.Round do
         })
 
       activation_delta =
-        ContextProviders.with_interaction_reminder(
-          activation_delta,
+        activation_delta
+        |> ContextProviders.with_interaction_reminder(
           session,
           session_config.tool_disclosure,
           activation_origins
+        )
+        |> ContextProviders.with_standing_memory(
+          session,
+          session_config,
+          activation_origins,
+          context.agent_id
         )
 
       context =
@@ -796,14 +799,6 @@ defmodule SalixAgent.Round do
           :ok
       end
 
-      case session_config[:cw_wait_timing] do
-        %{started_at_ms: started, ended_at_ms: ended} ->
-          SalixAgent.PhaseTelemetry.emit(:cw_wait, meter_ctx, activation_key, started, ended)
-
-        _ ->
-          :ok
-      end
-
       SalixAgent.PhaseTelemetry.emit_delivery_wait(
         meter_ctx,
         opts,
@@ -1088,22 +1083,11 @@ defmodule SalixAgent.Round do
   defp traced_context_provider_activation(context, session_id, session, session_config) do
     base = ContextProviders.prepare_activation_delta(session, session_config)
     knowledge = ProjectKnowledgeContext.prepare(context.agent_id, session_id, session)
-    # Waits up to the check's deadline for the previous response's answer.
-    {reminder, wait_timing} = CondensedWorkspace.Decision.reminder(session_id, session_config)
 
-    delta =
-      base
-      |> merge_activation_delta(knowledge)
-      |> append_activation_messages(reminder)
+    delta = merge_activation_delta(base, knowledge)
 
-    {:ok, session, delta, wait_timing}
+    {:ok, session, delta}
   end
-
-  defp append_activation_messages(delta, :none), do: delta
-  defp append_activation_messages(nil, {:messages, messages}), do: %{messages: messages}
-
-  defp append_activation_messages(delta, {:messages, messages}),
-    do: Map.update(delta, :messages, messages, &(&1 ++ messages))
 
   defp merge_activation_delta(:none, :none), do: nil
 
@@ -1395,8 +1379,6 @@ defmodule SalixAgent.Round do
     with {:ok, written} <- InternalSessionStore.write_revision(revision, events, opts),
          {:ok, task} <-
            InternalSessionStore.start_durable_fence(agent_id, host.session_id, written) do
-      start_workspace_check(host, host.calls)
-
       # The canonical batch passed authorization and schema checks. Resource
       # admission still runs at the Tools seam. Results wait for this revision.
       executed =
@@ -1833,6 +1815,7 @@ defmodule SalixAgent.Round do
       model_supports_images: llm_opt(host.llm_opts, :supports_images) == true,
       agent_id: host.context.agent_id,
       session_id: host.session_id,
+      session_actor_pid: Map.get(host.context, :session_actor_pid),
       # Who the activation acts for before a call names anyone
       # (`SalixStore.ActingPerson`); `ToolCallProvenance.bind_person` binds
       # each call from the full provenance set below.
@@ -1889,8 +1872,6 @@ defmodule SalixAgent.Round do
 
   defp run_tools(host, calls, %{"mode" => "model_turn"} = flags) do
     started = SalixAgent.PhaseTelemetry.now_ms()
-    # A speculative batch started its check before it ran.
-    if is_nil(host.speculative), do: start_workspace_check(host, calls)
 
     {results, pending} =
       host.speculative || execute_internal_tool_calls(calls, host.ctx, host[:request_session])
@@ -1943,23 +1924,6 @@ defmodule SalixAgent.Round do
       end)
 
     {%{host | async_pending: pending, billing_context: billing}, results}
-  end
-
-  # The Condensed Workspace check runs while this response's tools run.
-  defp start_workspace_check(host, calls) do
-    config = host.guard_tool_config || %{}
-
-    CondensedWorkspace.Decision.start(%{
-      enabled: config[:condensed_workspace_enabled] == true,
-      session: loop_state(host.context),
-      calls: Enum.reject(List.wrap(calls), &(tool_name(&1) == "wait_for")),
-      agent_id: host.context.agent_id,
-      session_id: host.session_id,
-      tenant_id: config[:tenant_id],
-      group_id: config[:group_id],
-      meter_ctx: host.meter_ctx,
-      activation_key: host.context[:phase_activation_key]
-    })
   end
 
   # The workspace commit runs once per batch; a retried transaction reuses it
@@ -2540,12 +2504,13 @@ defmodule SalixAgent.Round do
 
   defp put_thinking_replay_after(opts, _boundary), do: opts
 
-  # A platform Router's route (`SalixAgent.PlatformRouter`) in `deduct`
-  # billing asks the fee check again, platform-funded, before a platform key
-  # serves it (`SalixAgent.AccountPool`).
+  # A platform Router's route (`SalixAgent.PlatformRouter`) asks again before
+  # a platform key serves it (`SalixAgent.AccountPool`): the fee check in
+  # `deduct` billing, the hosted model allowance in `record` billing
+  # (`LLMMetering.platform_admit_fun/1`).
   defp put_platform_admit(opts, meter_ctx) do
     if SalixAgent.AccountPool.platform_route?(opts),
-      do: put_opt(opts, :platform_admit, fn -> LLMMetering.platform_admit(meter_ctx) end),
+      do: put_opt(opts, :platform_admit, LLMMetering.platform_admit_fun(meter_ctx)),
       else: opts
   end
 

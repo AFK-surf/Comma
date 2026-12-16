@@ -175,3 +175,24 @@ test "screen view: a view opened again under its key takes no late answer of the
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_y", 200, "{}"), "its own read")
   debug_assert(dx_view(h, "w").error == "unsupported", "its own answer decides")
 }
+
+test "screen shutdown: only the listed instance, escaped path, one JSON ask and its own outcome" {
+  let h = signed_in_host()
+  let _ = dx_asked(h, "app")
+  dx_open(h, "v", "dev_1", "simulator:A%2")
+  let _ = h.respond("GET", "/v1/comma/workspaces/ws_1/devices/dev_1", 200, "{\"id\":\"dev_1\",\"station_id\":\"mac-1\"}")
+  h.mesh_done(dx_last(h).0, MeshResult::MeshAnswered(200, [], "{\"screens\":[{\"id\":\"simulator:A%2\",\"instance\":\"one\",\"agent\":true,\"capabilities\":{\"buttons\":[\"home\"],\"poses\":[\"book\"],\"closable\":true}}]}".to_bytes()))
+  h.mesh_head(h.mesh_duplexes[h.mesh_duplexes.length() - 1].0, 200, [])
+  let row = dx_view(h, "v").screens[0]
+  debug_assert(row.agent && row.closable && row.buttons == ["home"] && row.poses == ["book"], "capabilities")
+  let n = h.mesh_asks.length()
+  h.cmd(CoreCmd::CloseScreenDevice("wrong", "v", "old"))
+  debug_assert(h.mesh_asks.length() == n && dx_view(h, "wrong").phase == DuplexPhase::Failed, "reject stale confirmation")
+  for status in [409, 200] {
+    h.cmd(CoreCmd::CloseScreenDevice("close", "v", "one"))
+    let (id, req) = dx_last(h)
+    debug_assert(req.method == "POST" && req.path == "/screens/simulator%3AA%252/close" && req.body == Some("{\"instance\":\"one\"}"), "bound station request")
+    h.mesh_done(id, MeshResult::MeshAnswered(status, [], "{}".to_bytes()))
+    debug_assert(dx_view(h, "close").phase == (if status == 200 { DuplexPhase::Ended } else { DuplexPhase::Failed }), "wait for station answer")
+  }
+}

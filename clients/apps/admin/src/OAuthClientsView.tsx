@@ -158,6 +158,11 @@ function ClientCatalog({
                     <strong>{client.name}</strong>
                     <span>{client.id}</span>
                   </div>
+                  {client.first_party ? (
+                    <Badge color="gray" size="sm" type="pill-outline">
+                      {messages.admin_first_party()}
+                    </Badge>
+                  ) : null}
                 </th>
                 <td>
                   {client.confidential
@@ -202,7 +207,7 @@ function CreateClientDrawer({
   const run = useAdminCommand();
   const state = useAdminState(model.state);
   const commandBusy = useAdminState(model.confirmation.state, confirmationBusy);
-  const { clientType, created, name, redirectText, secret } = state;
+  const { clientType, created, firstParty, name, redirectText, secret } = state;
   const { formReady } = createClientForm(state);
 
   if (secret) {
@@ -270,7 +275,11 @@ function CreateClientDrawer({
           value={name}
         />
         <NativeField
-          hint={messages.admin_redirects_hint()}
+          hint={
+            firstParty
+              ? messages.admin_redirects_hint_first_party()
+              : messages.admin_redirects_hint()
+          }
           label={messages.admin_column_redirects()}
         >
           <textarea
@@ -297,6 +306,17 @@ function CreateClientDrawer({
             <option value="public">{messages.admin_public_pkce()}</option>
           </select>
         </NativeField>
+        <div>
+          <label className="cmft-checkbox-row">
+            <input
+              checked={firstParty}
+              onChange={(event) => run(model.setFirstParty(event.target.checked))}
+              type="checkbox"
+            />
+            <span>{messages.admin_first_party_label()}</span>
+          </label>
+          <p className="admin-drawer-note">{messages.admin_first_party_hint()}</p>
+        </div>
         <div className="admin-command-actions">
           <Button hierarchy="secondary-gray" onPress={onClose}>
             {messages.admin_cancel()}
@@ -357,6 +377,12 @@ function ClientDetailsDrawer({
       <DetailList
         items={[
           { label: messages.admin_client_id(), value: client.id },
+          {
+            label: messages.admin_client_trust(),
+            value: client.first_party
+              ? messages.admin_first_party()
+              : messages.admin_third_party(),
+          },
           { label: messages.admin_created(), value: formatIso(client.created_at) },
           { label: messages.admin_disabled_at(), value: formatIso(client.disabled_at) },
         ]}

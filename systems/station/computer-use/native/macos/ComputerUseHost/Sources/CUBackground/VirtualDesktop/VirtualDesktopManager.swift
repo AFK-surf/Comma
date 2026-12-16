@@ -98,7 +98,31 @@ public struct AppIdentity: Sendable, Equatable {
 }
 
 public enum AppIdentifierMatcher {
-    public static func bestMatchIndex(for query: String, in candidates: [AppIdentity]) -> Int? {
+    static func runningApplication(
+        matching query: String,
+        in runningApps: [NSRunningApplication]
+    ) -> NSRunningApplication? {
+        let passes: [(NSApplication.ActivationPolicy, Bool)] = [
+            (.regular, false), (.accessory, false), (.regular, true),
+        ]
+        for (policy, allowFuzzy) in passes {
+            let apps = runningApps.filter { $0.activationPolicy == policy }
+            if let index = bestMatchIndex(
+                for: query,
+                in: apps.map(AppIdentity.init(runningApp:)),
+                allowFuzzy: allowFuzzy
+            ) {
+                return apps[index]
+            }
+        }
+        return nil
+    }
+
+    public static func bestMatchIndex(
+        for query: String,
+        in candidates: [AppIdentity],
+        allowFuzzy: Bool = true
+    ) -> Int? {
         let normalized = normalize(query)
         guard !normalized.isEmpty else { return nil }
         let stripped = stripAppSuffix(normalized)
@@ -116,31 +140,105 @@ public enum AppIdentifierMatcher {
         }) {
             return idx
         }
-        if let idx = bestSubstringMatchIndex(
-            needle: stripped,
-            in: candidates,
-            extract: { [stripAppSuffix(normalize($0.localizedName))] }
-        ) {
-            return idx
-        }
-        if let idx = bestSubstringMatchIndex(
-            needle: stripped,
-            in: candidates,
-            extract: { [stripAppSuffix(normalize($0.bundleName)), stripAppSuffix(normalize($0.displayName))] }
-        ) {
-            return idx
-        }
-        return nil
+        guard allowFuzzy else { return nil }
+
+        let matches = { (name: String) in matchesWord(stripped, in: name) }
+        return bestNameMatchIndex(in: candidates, extract: { [$0.localizedName] }, matches: matches)
+            ?? bestNameMatchIndex(in: candidates, extract: { [$0.bundleName, $0.displayName] }, matches: matches)
     }
 
-    private static func bestSubstringMatchIndex(
-        needle: String,
+    private static func matchesWord(_ stripped: String, in name: String) -> Bool {
+        var start = name.startIndex
+        while let range = name.range(of: stripped, options: .caseInsensitive, range: start..<name.endIndex) {
+            if isWordBoundary(range.lowerBound, in: name) && isWordBoundary(range.upperBound, in: name) {
+                return true
+            }
+            start = name.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    static func suggestCandidateAppNames(
+        for query: String, runningApps: [NSRunningApplication], installedAppNames: [String], limit: Int = 15
+    ) -> [String] {
+        guard limit > 0 else { return [] }
+        let query = stripAppSuffix(normalize(query))
+        var running: [String] = []
+        var excluded = Set<String>()
+        for app in runningApps {
+            let stem = app.bundleURL?.deletingPathExtension().lastPathComponent
+            let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if app.activationPolicy == .regular, app.processIdentifier != getpid() {
+                if let name = name?.isEmpty == false ? name : stem { running.append(name) }
+            } else {
+                excluded.formUnion([normalize(name), normalize(stem)])
+            }
+        }
+
+        var seen = Set<String>()
+        var ranked: [(rank: Int, lengthDifference: Int, source: Int, key: String, name: String)] = []
+        for (source, names) in [running, installedAppNames].enumerated() {
+            for name in names {
+                let key = normalize(name)
+                guard !key.isEmpty, source == 0 || !excluded.contains(key), seen.insert(key).inserted else { continue }
+                let rank: Int
+                if !query.isEmpty && key == query {
+                    rank = 0
+                } else if !query.isEmpty && (key.hasPrefix(query) || matchesWord(query, in: name)) {
+                    rank = 1
+                } else {
+                    rank = typoRank(query, key)
+                }
+                let difference = (2...3).contains(rank) ? abs(key.count - query.count) : 0
+                ranked.append((rank, difference, source, key, name))
+            }
+        }
+        return ranked.sorted(by: <).prefix(limit).map(\.name)
+    }
+
+    // Rank names within one edit, or two edits for longer queries. Other names share the fallback rank.
+    private static func typoRank(_ query: String, _ name: String) -> Int {
+        let threshold = query.count < 5 ? 1 : 2
+        guard !query.isEmpty, abs(query.count - name.count) <= threshold else { return 4 }
+        let letters = Array(name)
+        var row = Array(0...letters.count)
+        for character in query {
+            var diagonal = row[0]
+            row[0] += 1
+            for (i, letter) in letters.enumerated() {
+                let above = row[i + 1]
+                row[i + 1] = min(above + 1, row[i] + 1, diagonal + (character == letter ? 0 : 1))
+                diagonal = above
+            }
+            if row.min()! > threshold { return 4 }
+        }
+        let distance = row[letters.count]
+        return distance <= threshold ? 1 + distance : 4
+    }
+
+    private static func isWordBoundary(_ index: String.Index, in name: String) -> Bool {
+        guard index != name.startIndex && index != name.endIndex else { return true }
+        let previous = name[name.index(before: index)]
+        let current = name[index]
+        if !previous.isLetter && !previous.isNumber || !current.isLetter && !current.isNumber { return true }
+        if previous.isNumber != current.isNumber { return true }
+        if (previous.isLetter && !previous.isCased) || (current.isLetter && !current.isCased) { return true }
+        return current.isUppercase && (previous.isLowercase
+            || name[name.index(after: index)...].first?.isLowercase == true)
+    }
+
+    private static func bestNameMatchIndex(
         in candidates: [AppIdentity],
-        extract: (AppIdentity) -> [String]
+        extract: (AppIdentity) -> [String?],
+        matches: (String) -> Bool
     ) -> Int? {
         var best: (index: Int, length: Int, text: String)?
         for (index, candidate) in candidates.enumerated() {
-            let matching = extract(candidate).filter { !$0.isEmpty && $0.contains(needle) }
+            let matching = extract(candidate).compactMap { value -> String? in
+                guard let value else { return nil }
+                let name = stripAppSuffix(value.trimmingCharacters(in: .whitespacesAndNewlines))
+                return matches(name) ? name.lowercased() : nil
+            }
             guard let shortest = matching.min(by: {
                 if $0.count != $1.count { return $0.count < $1.count }
                 return $0 < $1
@@ -165,7 +263,7 @@ public enum AppIdentifierMatcher {
     }
 
     private static func stripAppSuffix(_ value: String) -> String {
-        if value.hasSuffix(".app") {
+        if value.lowercased().hasSuffix(".app") {
             return String(value.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return value
@@ -437,16 +535,14 @@ public enum VirtualDesktopPostLaunchWatchPolicy {
 /// and LaunchServices without launching subprocesses.
 public enum VirtualDesktopAppResolver {
     public static func defaultSearchDirectories() -> [URL] {
-        var dirs: [URL] = [
-            URL(fileURLWithPath: "/Applications", isDirectory: true),
-            URL(fileURLWithPath: "/Applications/Utilities", isDirectory: true),
-            URL(fileURLWithPath: "/System/Applications", isDirectory: true),
-            URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
-        ]
-        let userApps = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Applications", isDirectory: true)
-        dirs.append(userApps)
-        return dirs
+        searchDirectories(includeUtilities: true)
+    }
+
+    private static func searchDirectories(includeUtilities: Bool) -> [URL] {
+        let systemRoots = ["/Applications", "/System/Applications"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        return systemRoots.flatMap { root in
+            includeUtilities ? [root, root.appendingPathComponent("Utilities", isDirectory: true)] : [root]
+        } + [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)]
     }
 
     @MainActor
@@ -470,7 +566,25 @@ public enum VirtualDesktopAppResolver {
             return direct
         }
 
-        let directories = searchDirectories ?? defaultSearchDirectories()
+        let candidates = installedApps(in: searchDirectories ?? defaultSearchDirectories(), excluding: selfBundleID)
+        guard let index = AppIdentifierMatcher.bestMatchIndex(
+            for: trimmed,
+            in: candidates.map(\.identity)
+        ) else {
+            return nil
+        }
+        return candidates[index].url
+    }
+
+    static func installedGUIAppNames(
+        in directories: [URL] = searchDirectories(includeUtilities: false), selfBundleID: String? = Bundle.main.bundleIdentifier
+    ) -> [String] {
+        installedApps(in: directories, excluding: selfBundleID, guiOnly: true).compactMap(\.identity.bundleName)
+    }
+
+    private static func installedApps(
+        in directories: [URL], excluding selfBundleID: String?, guiOnly: Bool = false
+    ) -> [(url: URL, identity: AppIdentity)] {
         let fm = FileManager.default
         var candidates: [(url: URL, identity: AppIdentity)] = []
 
@@ -490,6 +604,7 @@ public enum VirtualDesktopAppResolver {
 
             for url in sortedItems where url.pathExtension.lowercased() == "app" {
                 let info = readBundleInfo(at: url)
+                if guiOnly && !info.isGUI { continue }
                 if let selfBundleID, !selfBundleID.isEmpty, info.bundleIdentifier == selfBundleID {
                     continue
                 }
@@ -503,32 +618,29 @@ public enum VirtualDesktopAppResolver {
                 candidates.append((url, identity))
             }
         }
-
-        guard let index = AppIdentifierMatcher.bestMatchIndex(
-            for: trimmed,
-            in: candidates.map(\.identity)
-        ) else {
-            return nil
-        }
-        return candidates[index].url
+        return candidates
     }
 
     private static func readBundleInfo(at appURL: URL) -> (
         bundleIdentifier: String?,
         displayName: String?,
-        bundleName: String?
+        bundleName: String?,
+        isGUI: Bool
     ) {
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard
             let data = try? Data(contentsOf: plistURL),
             let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else {
-            return (nil, nil, nil)
+            return (nil, nil, nil, false)
         }
         return (
             bundleIdentifier: dict["CFBundleIdentifier"] as? String,
             displayName: dict["CFBundleDisplayName"] as? String,
-            bundleName: dict["CFBundleName"] as? String
+            bundleName: dict["CFBundleName"] as? String,
+            isGUI: !["LSUIElement", "LSBackgroundOnly"].contains { key in
+                (dict[key] as? NSNumber)?.boolValue == true || (dict[key] as? NSString)?.boolValue == true
+            }
         )
     }
 }
@@ -996,6 +1108,66 @@ public final class VirtualDesktopManager {
         )
     }
 
+    /// Physical-screen Quick CUA (`virtual_desktop: false`): launches or activates the target app in the foreground.
+    public func activateOrLaunchAppOnPhysicalScreen(
+        named query: String,
+        preferredWindowTitle: String? = nil,
+        shouldContinue: @MainActor () -> Bool = { true }
+    ) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, shouldContinue() else { return }
+        let generation = sessionGeneration
+        let bringToFront: (NSRunningApplication) -> Void = { app in
+            app.unhide()
+            _ = app.activate()
+            if AXIsProcessTrusted() {
+                let appEl = AXUIElementCreateApplication(app.processIdentifier)
+                _ = AXUIElementSetMessagingTimeout(appEl, Self.focusRestoreAXTimeoutSeconds)
+                _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+        }
+        let running = matchingRunningApplication(for: trimmed)
+        let targetPID: pid_t
+        if let appURL = resolveBundleURL(for: trimmed, runningApp: running) {
+            do {
+                targetPID = try await Self.openApplication(at: appURL, activates: true)
+            } catch {
+                virtualDesktopLogger.warning("Foreground launch failed for \(trimmed, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return
+            }
+            guard !Task.isCancelled, sessionGeneration == generation, shouldContinue() else { return }
+            if let app = NSRunningApplication(processIdentifier: targetPID), !app.isTerminated, !app.isActive {
+                bringToFront(app)
+            }
+        } else if let running {
+            targetPID = running.processIdentifier
+            bringToFront(running)
+        } else {
+            return
+        }
+        if let app = NSRunningApplication(processIdentifier: targetPID), !app.isTerminated, shouldContinue() {
+            let windows = mergedAXWindows(of: app)
+            if !hasUsableAXWindow(in: windows) {
+                _ = unminimizeWindow(in: windows, preferredTitle: preferredWindowTitle)
+            } else if let wanted = preferredWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !wanted.isEmpty {
+                let candidates = windows.map(windowCandidate(for:))
+                if let idx = VirtualDesktopWindowSelector.selectIndex(from: candidates, preferredTitle: wanted),
+                   candidates[idx].title.lowercased().contains(wanted.lowercased())
+                {
+                    _ = AXUIElementPerformAction(windows[idx], kAXRaiseAction as CFString)
+                }
+            }
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            guard !Task.isCancelled, sessionGeneration == generation, shouldContinue(),
+                  let app = NSRunningApplication(processIdentifier: targetPID), !app.isTerminated
+            else { return }
+            if hasUsableAXWindow(of: app) { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     private func launchAppInBackgroundIfNeeded(
         named query: String,
         focusTracker: ScopedFocusTracker,
@@ -1273,21 +1445,7 @@ public final class VirtualDesktopManager {
                 return
             }
 
-            let minimizedWindows = windows.filter {
-                cuBoolAttribute($0, name: kAXMinimizedAttribute as String) == true
-            }
-            if !minimizedWindows.isEmpty {
-                let minimizedCandidates = minimizedWindows.map(windowCandidate(for:))
-                let chosenIdx = VirtualDesktopWindowSelector.selectIndex(
-                    from: minimizedCandidates,
-                    preferredTitle: preferredWindowTitle
-                ) ?? 0
-                let minimizedWindow = minimizedWindows[chosenIdx]
-                _ = AXUIElementSetAttributeValue(
-                    minimizedWindow,
-                    kAXMinimizedAttribute as CFString,
-                    kCFBooleanFalse
-                )
+            if unminimizeWindow(in: windows, preferredTitle: preferredWindowTitle) {
                 var unminimizeRestoreAttempts = 0
                 for _ in 0 ..< 10 {
                     guard !Task.isCancelled,
@@ -1377,7 +1535,7 @@ public final class VirtualDesktopManager {
     ) async {
         let launchedPID: pid_t
         do {
-            launchedPID = try await Self.openApplicationInBackground(at: appURL)
+            launchedPID = try await Self.openApplication(at: appURL, activates: false)
         } catch {
             virtualDesktopLogger.warning(
                 "Background launch failed for \(query, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -1473,10 +1631,10 @@ public final class VirtualDesktopManager {
         }
     }
 
-    private static func openApplicationInBackground(at appURL: URL) async throws -> pid_t {
+    private static func openApplication(at appURL: URL, activates: Bool) async throws -> pid_t {
         try await withCheckedThrowingContinuation { continuation in
             let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
+            config.activates = activates
             config.hides = false
             config.addsToRecentItems = false
             NSWorkspace.shared.openApplication(at: appURL, configuration: config) { app, error in
@@ -1493,23 +1651,8 @@ public final class VirtualDesktopManager {
 
     private func matchingRunningApplication(for query: String) -> NSRunningApplication? {
         let selfPID = getpid()
-        let allRunning = NSWorkspace.shared.runningApplications.filter {
-            $0.activationPolicy != .prohibited && $0.processIdentifier != selfPID
-        }
-        let regular = allRunning.filter { $0.activationPolicy == .regular }
-        if let idx = AppIdentifierMatcher.bestMatchIndex(
-            for: query,
-            in: regular.map(AppIdentity.init(runningApp:))
-        ) {
-            return regular[idx]
-        }
-        if let idx = AppIdentifierMatcher.bestMatchIndex(
-            for: query,
-            in: allRunning.map(AppIdentity.init(runningApp:))
-        ) {
-            return allRunning[idx]
-        }
-        return nil
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.processIdentifier != selfPID }
+        return AppIdentifierMatcher.runningApplication(matching: query, in: apps)
     }
 
     private func resolveBundleURL(for query: String, runningApp: NSRunningApplication?) -> URL? {
@@ -1712,6 +1855,15 @@ public final class VirtualDesktopManager {
             focusedWindow: cuAttribute(appEl, name: kAXFocusedWindowAttribute as String) as AXUIElement?,
             mainWindow: cuAttribute(appEl, name: kAXMainWindowAttribute as String) as AXUIElement?
         )
+    }
+
+    @discardableResult
+    private func unminimizeWindow(in windows: [AXUIElement], preferredTitle: String?) -> Bool {
+        let minimized = windows.filter { cuBoolAttribute($0, name: kAXMinimizedAttribute as String) == true }
+        guard !minimized.isEmpty else { return false }
+        let idx = VirtualDesktopWindowSelector.selectIndex(from: minimized.map(windowCandidate(for:)), preferredTitle: preferredTitle) ?? 0
+        _ = AXUIElementSetAttributeValue(minimized[idx], kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        return true
     }
 
     private func hasUsableAXWindow(of app: NSRunningApplication) -> Bool {

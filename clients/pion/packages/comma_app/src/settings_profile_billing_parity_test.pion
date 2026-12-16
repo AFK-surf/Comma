@@ -32,10 +32,13 @@ test "billing words: prices by the locale, the plan rows' details and actions (P
   debug_assert(price_words("usd", 2000L, false) == "$20.00" && price_words("usd", 2000L, true) == "US$20.00", "USD in English and Chinese")
   debug_assert(price_words("usd", 1000L, false) == "$10.00" && price_words("eur", 123456L, false) == "€1,234.56", "grouped, two decimals")
   set_locale(comma_i18n::Locale::En)
-  debug_assert(subscription_detail(pb_pro) == "$20.00 / month · 20,000 credits every month", "English plan row: \{subscription_detail(pb_pro)}")
+  debug_assert(subscription_detail(pb_pro) == "$20.00 / month + tax · 20K credits ($0.02) every month", "English plan row: \{subscription_detail(pb_pro)}")
+  let personal = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "comma_personal_monthly_v1", name: "Comma Personal", amount_minor: 990L, credits: 80000000L, package_code: "comma_personal" }
+  debug_assert(subscription_detail(personal) == "$9.90 / month + tax · 80M credits ($80) every month", "the monthly personal plan: \{subscription_detail(personal)}")
   debug_assert(plan_action_words(pb_max, Some(pb_pro)) == "Upgrade to Max" && plan_action_words(pb_pro, Some(pb_max)) == "Downgrade to Pro" && plan_action_words(pb_max, None) == "Subscribe", "the actions")
   set_locale(comma_i18n::Locale::ZhCn)
-  debug_assert(subscription_detail(pb_pro) == "US$20.00 / 月 · 每月到账 20,000 credits", "Chinese plan row: \{subscription_detail(pb_pro)}")
+  debug_assert(subscription_detail(pb_pro) == "US$20.00 / 月（不含税）· 每月到账 2万 credits（等值 $0.02）", "Chinese plan row: \{subscription_detail(pb_pro)}")
+  debug_assert(compact_credits(80000000L, true) == "8000万" && compact_credits(1500000L, false) == "1.5M" && compact_credits(999L, false) == "999", "credits said short")
   set_locale(comma_i18n::Locale::En)
 }
 
@@ -141,10 +144,34 @@ test "Usage & billing: nothing read says so with Retry, never the code; a redeem
   t.dispose()
 }
 
+test "Usage & billing with only the monthly plan sold: no period switch and no packs card; a subscriber to a plan no longer sold keeps its card" {
+  let personal = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "comma_personal_monthly_v1", name: "Comma Personal", amount_minor: 990L, credits: 80000000L, package_code: "comma_personal", package_version: "2026-12-monthly" }
+  let fresh = comma_app_state::SettingsFeed::{ ..pb_feed(), billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, credits: 0L }), plans: [personal] }
+  let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=fresh)
+  debug_assert(shows(t, "$9.90 / month + tax · 80M credits ($80) every month") && shows(t, "Subscribe"), "the plan on sale: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_billing_period")) && !shows(t, msg("settings_add_credits")) && !shows(t, msg("settings_billing_packs_empty")), "no switch, no packs")
+  t.dispose()
+  let annual = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "pro-annual", amount_minor: 19200L, period: "year" }
+  let kept = comma_app_state::SettingsFeed::{ ..pb_feed(), billing: Some(comma_app_state::BillingView::{ ..pb_feed().billing.unwrap_or(comma_app_state::billing_view_none), active: Some(annual), pack_expiries: ["2027-01-01 00:00 UTC"] }), plans: [personal] }
+  let (_m2, t2, _fx2) = opened(comma_app_state::SettingsTab::UsageBilling, feed=kept)
+  debug_assert(shows(t2, "Cancel renewal") && shows(t2, msg("settings_manage")) && shows(t2, "2027-01-01 00:00 UTC"), "the plan card and the packs' expiry kept: \{joined(drawn_words(t2))}")
+  debug_assert(!shows(t2, msg("settings_billing_plans")) && !shows(t2, msg("settings_billing_plans_empty")), "no empty list of plans")
+  t2.dispose()
+}
+
+test "Usage & billing: a monthly subscriber to a plan no longer sold is offered no switch the server would refuse" {
+  let personal = comma_app_state::BillingPlanRow::{ ..pb_pro, key: "comma_personal_monthly_v1", name: "Comma Personal", amount_minor: 990L, credits: 80000000L, package_code: "comma_personal", package_version: "2026-12-monthly" }
+  let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=comma_app_state::SettingsFeed::{ ..pb_feed(), plans: [personal] })
+  debug_assert(shows(t, msg("settings_billing_change_plan")) && shows(t, msg("settings_billing_legacy_plan_note")) && shows(t, "Cancel renewal") && shows(t, msg("settings_manage")), "the plan kept, how to change it said: \{joined(drawn_words(t))}")
+  debug_assert(!shows(t, msg("settings_billing_plans")) && !shows(t, "Upgrade to Comma Personal") && !shows(t, "Downgrade to Comma Personal") && !shows(t, "Subscribe"), "no switch offered")
+  debug_assert(billing_error_words("plan_not_purchasable") == msg("settings_billing_error_plan_not_purchasable"), "a refused switch worded")
+  t.dispose()
+}
+
 test "Usage & billing in Chinese: US$ and 每月到账 (P2-065)" {
   set_locale(comma_i18n::Locale::ZhCn)
   let (_m, t, _fx) = opened(comma_app_state::SettingsTab::UsageBilling, feed=pb_feed(), reset_locale=false)
-  debug_assert(shows(t, "US$20.00 / 月 · 每月到账 20,000 credits") && shows(t, "剩余 64%") && shows(t, "当前套餐"), "\{joined(drawn_words(t))}")
+  debug_assert(shows(t, "US$20.00 / 月（不含税）· 每月到账 2万 credits（等值 $0.02）") && shows(t, "剩余 64%") && shows(t, "当前套餐"), "\{joined(drawn_words(t))}")
   t.dispose()
   set_locale(comma_i18n::Locale::En)
 }

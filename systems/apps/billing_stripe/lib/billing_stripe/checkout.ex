@@ -7,6 +7,13 @@ defmodule BillingStripe.Checkout do
       :stripe_checkout,
       BillingStripe.Telemetry.surface(attrs),
       fn ->
+        # Keep the first reservation's tax choice on replays of the same Stripe request.
+        automatic_tax? =
+          SystemsRuntime.get_env(:billing_stripe, :automatic_tax, false) == true and
+            (attrs[:tax_behavior] || attrs["tax_behavior"]) == "exclusive"
+
+        attrs = attrs |> Map.delete("automatic_tax") |> Map.put(:automatic_tax, automatic_tax?)
+
         if (attrs[:mode] || attrs["mode"] || "subscription") == "subscription" do
           BillingCommerce.SubscriptionCheckout.create(
             attrs,
@@ -40,6 +47,7 @@ defmodule BillingStripe.Checkout do
           expires_at: attrs[:expires_at] || attrs["expires_at"]
         }
         |> put_provider_metadata(mode, metadata, attrs)
+        |> put_automatic_tax(mode, attrs)
         |> Enum.reject(fn {_key, value} -> is_nil(value) or value == "" end)
         |> Map.new()
 
@@ -47,6 +55,24 @@ defmodule BillingStripe.Checkout do
         {:ok, session} -> {:ok, public_session(session)}
         {:error, reason} -> {:error, reason}
       end
+    end
+  end
+
+  defp put_automatic_tax(params, "setup", _attrs), do: params
+
+  defp put_automatic_tax(params, _mode, attrs) do
+    if (attrs[:automatic_tax] || attrs["automatic_tax"]) == true do
+      params =
+        Map.merge(params, %{
+          automatic_tax: %{enabled: true},
+          billing_address_collection: "required"
+        })
+
+      if is_binary(params.customer) and params.customer != "",
+        do: Map.put(params, :customer_update, %{address: "auto"}),
+        else: params
+    else
+      params
     end
   end
 
@@ -107,7 +133,8 @@ defmodule BillingStripe.Checkout do
     |> stringify_metadata()
   end
 
-  defp retrieve_session(id) do
+  @doc "Read the current Stripe Checkout Session status."
+  def retrieve_session(id) do
     with {:ok, config} <- config(),
          {:ok, session} <-
            config.api.retrieve_checkout_session(id, %{}, api_key: config.secret_key) do
@@ -129,8 +156,17 @@ defmodule BillingStripe.Checkout do
     metadata
   end
 
-  defp put_provider_metadata(params, "subscription", metadata, _attrs),
-    do: Map.put(params, :subscription_data, %{metadata: metadata})
+  defp put_provider_metadata(params, "subscription", metadata, attrs) do
+    mode = attrs[:billing_mode] || attrs["billing_mode"]
+    data = %{metadata: metadata}
+
+    data =
+      if mode in ["classic", "flexible"],
+        do: Map.put(data, :billing_mode, %{type: mode}),
+        else: data
+
+    Map.put(params, :subscription_data, data)
+  end
 
   defp put_provider_metadata(params, "setup", metadata, _attrs),
     do: Map.put(params, :setup_intent_data, %{metadata: metadata})

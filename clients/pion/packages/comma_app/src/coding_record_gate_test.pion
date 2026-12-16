@@ -1,0 +1,162 @@
+// A coding Task's execution record in its details (CodingSession.tsx `CodingRecordSections`, `UsageBlock`, `StepRow`) and
+// a Session History bar's hover card (SessionTimelineHover.tsx) as a person uses them: what each shows and what a press
+// asks the model for.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn crg_step(id : String, tool : String, pending~ : Bool = false, failed~ : Bool = false, result~ : Option[String] = None, ms~ : Int64 = -1L) -> comma_app_state::CodingStepView {
+  comma_app_state::CodingStepView::{ id, thinking: false, text: "", tool, hint: "pnpm test", body_kind: "command", body: "pnpm test", path: "", lines: "", result, pending, failed, duration_ms: ms }
+}
+
+fn crg_record(start : Int, many : Int) -> comma_app_state::CodingRecordView {
+  let think = comma_app_state::CodingStepView::{ ..crg_step("h3", ""), thinking: true, text: "\nRead the handler first\nthen test" }
+  let steps = [think, crg_step("h4", "exec_command", failed=true, result=Some("1 failed"), ms=2500L), crg_step("h6", "Edit", pending=true)]
+  let more : Array[comma_app_state::CodingStepView] = []
+  for i in 0..<many {
+    more.push(crg_step("m\{i}", "Read\{i}", result=Some("ok"), ms=1250L))
+  }
+  comma_app_state::CodingRecordView::{
+    available: true,
+    start,
+    requests: [
+      comma_app_state::CodingRequestView::{ key: "h2", text: Some("Fix the login"), at_ms: 0L, steps },
+      comma_app_state::CodingRequestView::{ key: "h20", text: Some("Run every check"), at_ms: 0L, steps: more },
+    ],
+    usage: Some(comma_app_state::CodingUsageView::{ calls: 4L, input: 12000L, cached: 9000L, output: 800L, partial: true, slots: 0 }),
+  }
+}
+
+fn crg_feed(m : comma_app_state::AppModel, state : String, record : Option[comma_app_state::CodingRecordView], failed~ : Bool = false, earlier~ : Bool = false, working~ : Bool = false) -> Unit {
+  tcm_work(m, comma_app_state::WorkFeed::Coding([comma_app_state::CodingTask::{ ..tcm_coding("t-q4", tcm_sandbox(state)), record, record_failed: failed, record_earlier: earlier, working }]))
+}
+
+// (a window tall enough for every step to be pressed where it is)
+fn crg_page() -> (comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester) {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4")))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  let t = page(m, w=1920.0, h=2400.0)
+  t.run_for(400.0)
+  (m, fx, t)
+}
+
+fn crg_count(fx : Array[comma_app_state::Effect], c : comma_app_state::WorkCmd) -> Int {
+  let mut n = 0
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::Work(c)) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Task details P-148: a coding Task's record: its tokens by part, each request with its steps; a step opened shows what it did and what came out" {
+  let (m, fx, t) = crg_page()
+  tcm_sandbox_run(m, "t-q4", "ready")
+  t.run_for(400.0)
+  debug_assert(tcm_asked(fx, comma_app_state::WorkCmd::ReadRecord("t-q4")), "its record read as it shows")
+  crg_feed(m, "ready", Some(crg_record(2, 10)))
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("coding_history")) && shows(t, msg("coding_history_usage", args=[("tokens", "13K"), ("calls", "4")])) && shows(t, msg("coding_usage_partial")), "its tokens and calls, partly counted: \{joined(drawn_words(t))}")
+  for w in [msg("coding_usage_cached"), "9K", "70%", msg("coding_usage_input"), "3K", "23%", msg("coding_usage_output"), "800", "6%"] {
+    debug_assert(shows(t, w), "its parts: \{w}")
+  }
+  debug_assert(shows(t, "Fix the login") && shows(t, msg("coding_history_thinking")) && shows(t, "Read the handler first"), "the request, its thinking's first line")
+  debug_assert(shows(t, msg("coding_history_step_failed")) && shows(t, msg("coding_history_running")) && !shows(t, "2.5s"), "a failed step and a running one say so")
+  let row = msg("coding_history_step_failed")
+  t.click(view::Role::Button, label="exec_command · pnpm test · " + row)
+  t.run_for(300.0)
+  debug_assert(shows(t, msg("coding_history_output")) && shows(t, "1 failed"), "opened: what came out: \{joined(drawn_words(t))}")
+  // (10 steps keep their first 2 and last 3)
+  debug_assert(shows(t, "Read0") && shows(t, "Read1") && !shows(t, "Read2") && shows(t, "Read9") && shows(t, "1.3s"), "folded, a step's time")
+  t.click(view::Role::Button, label=msg("coding_history_more", args=[("count", "5")]))
+  t.run_for(300.0)
+  debug_assert(shows(t, "Read2") && shows(t, "Read6"), "all shown: \{joined(drawn_words(t))}")
+  // (earlier steps: read once at a time)
+  t.click(view::Role::Button, label=msg("coding_history_earlier"))
+  t.run_for(200.0)
+  debug_assert(crg_count(fx, comma_app_state::WorkCmd::ReadEarlierRecord("t-q4")) == 1, "the page before asked")
+  crg_feed(m, "ready", Some(crg_record(2, 10)), earlier=true, failed=true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("coding_history_earlier"))
+  t.run_for(200.0)
+  debug_assert(crg_count(fx, comma_app_state::WorkCmd::ReadEarlierRecord("t-q4")) == 1 && shows(t, msg("coding_history_failed")), "not again while one is read; a failure said")
+  t.dispose()
+}
+
+test "Task details P-148: a stopped sandbox's record says it cannot be read and reads no earlier steps; read again as a turn ends" {
+  let (m, fx, t) = crg_page()
+  tcm_sandbox_run(m, "t-q4", "stopped")
+  crg_feed(m, "stopped", Some(comma_app_state::CodingRecordView::{ ..crg_record(2, 0), available: false, requests: [], usage: None }), working=true)
+  t.run_for(400.0)
+  debug_assert(shows(t, msg("coding_record_unavailable")) && !shows(t, msg("coding_history_earlier")), "unavailable: \{joined(drawn_words(t))}")
+  let before = crg_count(fx, comma_app_state::WorkCmd::ReadRecord("t-q4"))
+  crg_feed(m, "stopped", Some(comma_app_state::CodingRecordView::{ ..crg_record(2, 0), available: false, requests: [], usage: None }))
+  t.run_for(300.0)
+  debug_assert(crg_count(fx, comma_app_state::WorkCmd::ReadRecord("t-q4")) == before + 1, "a turn's end reads it again")
+  t.dispose()
+}
+
+test "Session History P-151: a bar's hover card says what it was, how long it took, its first token and when; one not ended says so" {
+  let m = comma_app_state::AppModel::new()
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::SessionHistoryRich(Some(sample_rich_history_feed("t-q4", "worker-q4-real"))))))
+  let tab = comma_app_state::HistoryTab::{ conversation: "t-q4", participant: "worker-q4-real", name: "Kai" }
+  let t = ui::Tester::tree(fn(root) {
+    let _ = root.fill()
+    session_history_view(root, m, tab)
+  }, w=520.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_for(120.0)
+  debug_assert(!shows(t, msg("session_inspector_ttft")), "no card before the pointer comes")
+  let b = t.get(view::Role::Button, label="record:2").rect
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  t.move_to(b.0 + b.2 * 0.5, b.1 + b.3 * 0.5)
+  let listed = crg_said(t, "TTFT 320ms")
+  t.run_for(400.0)
+  debug_assert(crg_said(t, "TTFT 320ms") == listed && crg_said(t, msg("session_model_input") + " 12,400") == 1, "the card says its first token once, its counts in full: \{joined(drawn_words(t))}")
+  for w in [msg("session_item_model"), msg("session_item_success"), msg("session_inspector_duration"), "1.3s", msg("session_inspector_ttft"), "320ms", comma_app_state::session_local_time_short(1720000000200L), "→", comma_app_state::session_local_time_short(1720000001450L), "claude-sonnet-4"] {
+    debug_assert(shows(t, w), "the card says \{w}: \{joined(drawn_words(t))}")
+  }
+  t.move_to(1.0, 670.0)
+  t.run_for(400.0)
+  debug_assert(!shows(t, msg("session_inspector_ttft")), "gone as the pointer leaves")
+  t.dispose()
+  // (a model call still open: its end unknown, its time recorded so far)
+  let entries = comma_app_state::project_session_history_entries(sample_rich_history_feed("t-q4", "worker-q4-real").records)
+  let mut at = 0
+  for i, e in entries {
+    if e.record.id == "2" {
+      at = i
+    }
+  }
+  let model = entries[at]
+  let open = comma_app_state::SessionTimelineSpan::{ id: "record:2", target_id: model.id, record_ids: [], lane: 1, track: 0, start_ms: 1720000000200.0, end_ms: 1720000003200.0, kind: "model", shape: "open" }
+  let ex = model.record.execution.unwrap_or(comma_app_state::SessionHistoryExecution::{ id: "", lane: "", started_at_ms: 0L, first_token_at_ms: None, observed_at_ms: 0L, completed_at_ms: None, duration_ms: 0L, live: false })
+  let x = sh_inspect(open, comma_app_state::SessionHistoryEntry::{ ..model, record: comma_app_state::SessionHistoryRichRecord::{ ..model.record, execution: Some(comma_app_state::SessionHistoryExecution::{ ..ex, completed_at_ms: None, duration_ms: 3000L }) } }, "")
+  debug_assert(x.status == msg("session_inspector_unfinished") && x.duration_label == msg("session_inspector_observed") && x.duration == "3s" && x.end == "" && x.missing_end, "an open call: \{x.status} \{x.duration_label} \{x.duration}")
+}
+
+fn crg_said(t : ui::Tester, w : String) -> Int {
+  let mut n = 0
+  for x in drawn_words(t) {
+    if x == w {
+      n += 1
+    }
+  }
+  n
+}
+
+test "Task details P-148: a Task's sessions added up by the server stand where the record counts one; counts said in their units" {
+  let usage = fn(calls : Int64, slots : Int) { Some(comma_app_state::CodingUsageView::{ calls, input: 10L, cached: 0L, output: 1L, partial: false, slots }) }
+  let task = fn(kept : Option[comma_app_state::CodingUsageView], read : Option[comma_app_state::CodingUsageView]) {
+    comma_app_state::CodingTask::{ ..tcm_coding("t-q4", comma_app_state::SandboxView::{ ..tcm_sandbox("ready"), usage: kept }), record: Some(comma_app_state::CodingRecordView::{ ..crg_record(0, 0), usage: read }) }
+  }
+  debug_assert(record_usage(task(usage(9L, 2), usage(4L, 1))) == usage(9L, 2), "two sessions added up stand over one")
+  debug_assert(record_usage(task(usage(9L, 2), None)) == usage(9L, 2), "and over none")
+  debug_assert(record_usage(task(usage(9L, 2), usage(12L, 3))) == usage(12L, 3), "the record's where it adds them up too")
+  debug_assert(record_usage(task(usage(9L, 1), usage(4L, 0))) == usage(4L, 0), "one session: the record's")
+  for x in [(10000000L, true, "1000万"), (99999999L, true, "1亿"), (100000000L, true, "1亿"), (12000L, true, "1.2万"), (999499L, false, "999K"), (999500L, false, "1M"), (1250L, false, "1.3K")] {
+    debug_assert(compact_count(x.0, x.1) == x.2, "\{x.0}: \{compact_count(x.0, x.1)}")
+  }
+}

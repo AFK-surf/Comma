@@ -1718,6 +1718,7 @@ defmodule BridgeForTeams.TeamWorkspaceBridge do
           with {:ok, _role} <- ensure_org_member(binding.org_id, binding.user_id),
                :ok <- OrgCommaAccounts.claim(binding.org_id, binding.user_id, comma_user_id),
                %Organization{} = org <- Repo.get(Organization, binding.org_id),
+               :ok <- BridgeForTeams.TeamWorkspaceSeats.check_capacity(org, :activate),
                {:ok, updated} <-
                  binding
                  |> OrgMemberCommaBinding.changeset(%{

@@ -1591,7 +1591,10 @@ fn Core::on_meeting_http(self : Core, gen : Int, req : MeetingReq, r : HttpResul
               comma_protocol::SessionRefusal::NotSession => ()
             }
             let e = comma_protocol::api_refusal("", "", status, parsed)
-            self.meeting_answer_failed(op, MeetingFail::{ code: e.code, status: Some(status), host: false })
+            // (a billing refusal keeps its reason: what it says depends on it, `model_not_in_plan` above all)
+            let reason = match parsed { Some(p) => p.get_str("reason").unwrap_or(""); None => "" }
+            let code = if e.code == "billing_unavailable" && reason != "" { reason } else { e.code }
+            self.meeting_answer_failed(op, MeetingFail::{ code, status: Some(status), host: false })
           }
         }
       }
@@ -1952,6 +1955,9 @@ fn Core::meeting_submission_error(self : Core, stage : String, f : MeetingFail, 
       }
       if f.code == "missing_account" {
         return self.meeting_text(comma_i18n::require_key("meeting_submission_account_missing"))
+      }
+      if f.code == "model_not_in_plan" {
+        return self.meeting_text(comma_i18n::require_key("chat_billing_model_not_in_plan"))
       }
       return self.meeting_text(comma_i18n::require_key("meeting_submission_billing_unavailable"))
     }

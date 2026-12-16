@@ -8,6 +8,7 @@
     "dev": "pnpm build:native --incremental && tsx ./scripts/install-dev-protocol-handler.ts && electron-forge start",
     "dev:protocol": "tsx ./scripts/install-dev-protocol-handler.ts",
     "build": "pnpm build:native && electron-forge package",
+    "build:bundles": "pnpm build:native && node ./scripts/build-vite-bundles.mts",
     "build:native": "tsx ./scripts/build-native.ts",
     "build:native:airdrop": "tsx ./scripts/build-native.ts --airdrop-only",
     "pin:opendropkit": "tsx ./scripts/pin-opendropkit-release.ts",

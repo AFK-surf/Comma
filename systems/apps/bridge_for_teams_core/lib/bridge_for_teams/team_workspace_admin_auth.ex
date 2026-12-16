@@ -43,6 +43,7 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
     leave_org: "member",
     update_org: "admin",
     manage_members: "admin",
+    manage_seats: "admin",
     manage_models: "admin",
     manage_tenant_config: "admin",
     read_swarm_usage: "owner",
@@ -69,6 +70,7 @@ defmodule BridgeForTeams.TeamWorkspaceAdminAuth do
           | :leave_org
           | :update_org
           | :manage_members
+          | :manage_seats
           | :manage_models
           | :manage_tenant_config
           | :read_swarm_usage

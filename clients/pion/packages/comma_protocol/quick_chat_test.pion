@@ -25,8 +25,8 @@ test "quick chat protocol: ticket decoding, socket URL, send body, and M4A from 
 }
 
 test "quick chat protocol: DictationSocketEvent, SpeechPause, SpeechText, TranscriptFit, TranscriptScroll, QuickChatSends" {
-  debug_assert(parse_dictation_event("{\"type\":\"partial\",\"segment\":0,\"text\":\"hel\"}") == Some(DictationSocketEvent::Partial(0, "hel")), "partial")
-  debug_assert(parse_dictation_event("{\"type\":\"final\",\"segment\":1,\"text\":\"hello\"}") == Some(DictationSocketEvent::Final(1, "hello")), "final")
+  debug_assert(parse_dictation_event("{\"type\":\"partial\",\"segment\":0,\"text\":\"hel\"}") == Some(DictationSocketEvent::Partial(0, "hel", None)), "partial")
+  debug_assert(parse_dictation_event("{\"type\":\"final\",\"segment\":1,\"text\":\"hello\"}") == Some(DictationSocketEvent::Final(1, "hello", None)), "final")
   debug_assert(parse_dictation_event("{\"type\":\"done\"}") == Some(DictationSocketEvent::Done), "done")
   debug_assert(parse_dictation_event("{\"type\":\"unknown\"}") is None, "unknown ignored")
 
@@ -65,4 +65,14 @@ test "quick chat protocol: DictationSocketEvent, SpeechPause, SpeechText, Transc
   sends.keep("first part")
   sends.keep("second part")
   debug_assert(sends.take_draft() == "first part second part" && sends.take_draft() == "", "kept draft consumed once")
+}
+
+test "Quick CUA cuts only the opted-in socket and waits for a tagged completion" {
+  let t = DictationTicket::{ url: "wss://example.com/d", ticket: "a+b", expires_at: 0L }
+  debug_assert(dictation_socket_url(t, utterances=true) == dictation_socket_url(t) + "&utterances=1", "opt in")
+  debug_assert(dictation_cut(3) == "{\"type\":\"cut\",\"utterance\":3}", "cut")
+  debug_assert(parse_dictation_event("{\"type\":\"partial\",\"segment\":5,\"text\":\"hi\",\"utterance\":3}") == Some(DictationSocketEvent::Partial(5, "hi", Some(3))), "partial")
+  debug_assert(parse_dictation_event("{\"type\":\"final\",\"segment\":6,\"text\":\"ok\",\"utterance\":3}") == Some(DictationSocketEvent::Final(6, "ok", Some(3))), "final")
+  debug_assert(parse_dictation_event("{\"type\":\"utterance_done\",\"utterance\":3}") == Some(DictationSocketEvent::UtteranceDone(3)), "done")
+  debug_assert(parse_dictation_event("{\"type\":\"utterance_done\"}") is None, "no anonymous completion")
 }

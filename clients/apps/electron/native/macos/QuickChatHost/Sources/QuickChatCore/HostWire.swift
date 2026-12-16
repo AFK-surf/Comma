@@ -229,18 +229,20 @@ public enum HostEvent: Encodable, Equatable, Sendable {
     case transcribe(clipId: String, audio: Data, waitForSlot: Bool = false)
     /// A ticket for live dictation, answered by the command of the same name.
     case dictationTicket(requestId: String)
+    /// A pause still needs the final transcript. Main can request the first frame now.
+    case cuaWarm(epoch: Int, draft: String? = nil)
     /// What was said up to a pause in Quick CUA, for the listening `epoch` it was said in: Main hands the words to
     /// the Router at once and answers `result`. `activeApp` names the frontmost non-Comma app, when known.
     case cuaSubmit(requestId: String, text: String, epoch: Int, activeApp: String? = nil)
     /// Quick CUA's stop button or Esc in listening `epoch`: what the Router is doing for that listening's workspace stops.
-    case cuaStop(epoch: Int)
+    case cuaStop(epoch: Int, keepListening: Bool = false)
     /// A step's bubble was clicked: Main shows its Task.
     case cuaOpenTask(taskId: String)
     /// Quick CUA's listening `epoch` closed: Main may hang up the call it made for it.
     case cuaDismiss(epoch: Int)
 
     private enum CodingKeys: String, CodingKey {
-        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp
+        case type, requestId, text, draft, audio, clipId, prepared, update, waitForSlot, taskId, epoch, activeApp, keepListening
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -268,15 +270,20 @@ public enum HostEvent: Encodable, Equatable, Sendable {
         case let .dictationTicket(requestId):
             try container.encode("dictationTicket", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
+        case let .cuaWarm(epoch, draft):
+            try container.encode("cuaWarm", forKey: .type)
+            try container.encode(epoch, forKey: .epoch)
+            if let draft, !draft.isEmpty { try container.encode(draft, forKey: .draft) }
         case let .cuaSubmit(requestId, text, epoch, activeApp):
             try container.encode("cuaSubmit", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(text, forKey: .text)
             try container.encode(epoch, forKey: .epoch)
             if let activeApp, !activeApp.isEmpty { try container.encode(activeApp, forKey: .activeApp) }
-        case let .cuaStop(epoch):
+        case let .cuaStop(epoch, keepListening):
             try container.encode("cuaStop", forKey: .type)
             try container.encode(epoch, forKey: .epoch)
+            if keepListening { try container.encode(true, forKey: .keepListening) }
         case let .cuaOpenTask(taskId):
             try container.encode("cuaOpenTask", forKey: .type)
             try container.encode(taskId, forKey: .taskId)

@@ -109,8 +109,48 @@ defmodule SalixAgent.ToolDisclosure do
   def internal_llm_specs(role, disclosure) when is_map(disclosure),
     do: internal_llm_specs(role)
 
+  # Only include tools that passed the normal policy and current grant checks.
+  # Keep IDs, live app state and provider descriptions out of the cached prefix.
+  @quick_cua_tools %{
+    "env.computer_use" =>
+      "Params: device_id: string, action: get_app_state|actions|list_apps|permissions-status|start|stop, thinking?: string, args?: object, environment?: string. " <>
+        "Omit environment for a single computer-use environment. Start with get_app_state and args.app on the physical screen. Follow the returned action help.",
+    "device.find_files" =>
+      "Search local file metadata by device_id before presenting a file. Ask about ambiguous or truncated matches.",
+    "im.connects_list" => "Find the bound voice connect_id if needed.",
+    "im_api.voice.present_file" =>
+      "Params: connect_id: string (bound voice), device_id: string, path: string (/ or ~/), label?: string. Show a file card. Never upload or open the file locally.",
+    "im_api.internal.send_message" =>
+      ~s|Params: connect_id: "internal", conversation_id: string (source Task), content: [{"type":"text","text":"..."}]. Use for end_turn.reply.|,
+    "env.exec" =>
+      "Only run authorized commands on the requested device. Never bypass a denial or force an app into the foreground.",
+    "tool_call.get_result" =>
+      "Params: exactly one of result_ref: string or tool_call_id: string, offset?: integer >= 0, limit?: integer 1..120000. Continue at result_page.next_offset.",
+    "tool_call.get_status" => "Check a tool_call_id when its state is unclear.",
+    "tool_call.cancel" => "Cancel a pending operation by tool_call_id when the person stops it.",
+    "permission.request" => "Request only the required device permission. Wait for the response.",
+    "help" => "Read a listed tool's parameter schema with params.tool."
+  }
+
   @doc false
-  def prompt_section(disclosure, runtime_kind \\ :internal) when is_map(disclosure) do
+  def prompt_section(disclosure, runtime_kind \\ :internal)
+
+  def prompt_section(%{"quick_cua" => true} = disclosure, :internal) do
+    lines =
+      disclosure
+      |> listed_tools()
+      |> Enum.sort_by(& &1["name"])
+      |> Enum.map_join("\n", fn %{"name" => name} ->
+        "- #{name}: #{Map.fetch!(@quick_cua_tools, name)}"
+      end)
+
+    if lines != "" do
+      "## Tool Disclosure\n\nTools with Params need no help call; call them directly.\n\n" <>
+        lines
+    end
+  end
+
+  def prompt_section(disclosure, runtime_kind) when is_map(disclosure) do
     entries =
       disclosure
       |> Map.fetch!("tools")
@@ -254,6 +294,14 @@ defmodule SalixAgent.ToolDisclosure do
     materialize_candidates(role, runtime_kind, ctx, [])
   end
 
+  defp quick_cua_candidates(candidates, false), do: candidates
+
+  defp quick_cua_candidates(candidates, true) do
+    Enum.filter(candidates, fn %{"name" => name} ->
+      name in @internal_controls or Map.has_key?(@quick_cua_tools, name)
+    end)
+  end
+
   defp materialize_candidates("meeting", runtime_kind, _ctx, _dynamic) do
     %{
       "revision" => revision("meeting", runtime_kind, []),
@@ -269,12 +317,15 @@ defmodule SalixAgent.ToolDisclosure do
     triage_investigation? =
       normalize_role(role) == "worker" and triage_investigation_context?(ctx)
 
+    quick_cua? = runtime_kind == :internal and SalixAgent.RoundConfig.quick_cua_worker?(role, ctx)
+
     candidate_list =
       all_candidates()
       |> Enum.reject(&is_nil/1)
       |> Enum.filter(&role_candidate?(&1, role))
       |> Enum.filter(&runtime_candidate?(&1, runtime_kind))
       |> Kernel.++(dynamic)
+      |> quick_cua_candidates(quick_cua?)
       |> Enum.reject(fn candidate ->
         candidate["name"]
         |> SalixAgent.ToolPolicy.tool_permission_names()
@@ -301,9 +352,11 @@ defmodule SalixAgent.ToolDisclosure do
       |> Enum.with_index()
       |> Enum.map(fn {candidate, index} -> Map.put(candidate, "__order__", index) end)
 
+    visibility = if quick_cua?, do: :quick_cua, else: triage_investigation?
+
     tools =
       candidate_list
-      |> Enum.map(&candidate_to_disclosure(&1, role, runtime_kind, triage_investigation?))
+      |> Enum.map(&candidate_to_disclosure(&1, role, runtime_kind, visibility))
       |> Enum.uniq_by(& &1["name"])
       |> Enum.sort_by(& &1["__order__"])
       |> Enum.map(&Map.drop(&1, ["__order__"]))
@@ -318,9 +371,11 @@ defmodule SalixAgent.ToolDisclosure do
       "listed_fingerprints" => fingerprints_of(stored)
     }
 
-    if triage_investigation?,
-      do: Map.put(disclosure, "triage_investigation", true),
-      else: disclosure
+    cond do
+      quick_cua? -> Map.put(disclosure, "quick_cua", true)
+      triage_investigation? -> Map.put(disclosure, "triage_investigation", true)
+      true -> disclosure
+    end
   end
 
   @doc """
@@ -573,7 +628,7 @@ defmodule SalixAgent.ToolDisclosure do
     end
   end
 
-  defp candidate_to_disclosure(candidate, role, runtime_kind, triage_investigation?) do
+  defp candidate_to_disclosure(candidate, role, runtime_kind, visibility) do
     name = candidate["name"]
 
     %{
@@ -581,7 +636,7 @@ defmodule SalixAgent.ToolDisclosure do
       "prompt_visibility" =>
         if(name in @internal_controls,
           do: @hidden,
-          else: default_visibility(candidate, normalize_role(role), triage_investigation?)
+          else: default_visibility(candidate, normalize_role(role), visibility)
         ),
       "summary" => candidate["summary"] || "",
       "manual_available" => candidate["manual_available"] != false,
@@ -905,6 +960,8 @@ defmodule SalixAgent.ToolDisclosure do
     do: is_map(origin["triage_investigation"])
 
   defp triage_investigation_origin?(_origin), do: false
+
+  defp default_visibility(_candidate, "worker", :quick_cua), do: @summary
 
   defp default_visibility(%{"name" => name}, _role, true)
        when name in @triage_manual_tools or name in @triage_common_manual_tools,

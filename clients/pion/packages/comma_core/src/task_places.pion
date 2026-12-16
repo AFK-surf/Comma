@@ -61,6 +61,7 @@ struct DevicesState {
   mut repos_more_failed : Bool
   mut repos_error : Option[(String, String)]
   mut repos_epoch : Int
+  mut picker : RepoPickerState
   // A repository's branches: whose (`owner/name`), the first page (None while read), and its read's number.
   mut branches_for : String
   mut branches : Option[Array[String]]
@@ -105,6 +106,7 @@ fn new_devices_state() -> DevicesState {
     repos_more_failed: false,
     repos_error: None,
     repos_epoch: 0,
+    picker: new_repo_picker(""),
     branches_for: "",
     branches: None,
     branches_epoch: 0,
@@ -346,7 +348,7 @@ fn Core::kept_task_models(self : Core, ws : String) -> Array[comma_protocol::Clo
 
 // --- A Task request from the New task window -----------------------------------------------------------------------
 
-fn Core::send_task_request(self : Core, key : String, grant : String, text : String) -> Unit {
+fn Core::send_task_request(self : Core, key : String, grant : String, text : String, org~ : Option[String] = None) -> Unit {
   if key.length() < comma_protocol::START_TASK_KEY_MIN || key.length() > comma_protocol::START_TASK_KEY_MAX {
     return
   }
@@ -355,12 +357,15 @@ fn Core::send_task_request(self : Core, key : String, grant : String, text : Str
     _ => ()
   }
   let words = text.trim()
-  if words == "" || grant == "" || words.length() > 16000 {
+  let ws = self.current_workspace.unwrap_or("")
+  if words == "" || grant == "" || (match org {
+    Some(id) => id == "" || ws == "" || comma_protocol::utf16_length(words) > 64000
+    None => words.length() > 16000
+  }) {
     self.live.starts.set(key, StartState::StartFailed("invalid", ""))
     self.bump_starts()
     return
   }
-  let ws = self.current_workspace.unwrap_or("")
   let crid = match self.live.start_ids.get(key) {
     Some(c) => c
     None => {
@@ -369,16 +374,33 @@ fn Core::send_task_request(self : Core, key : String, grant : String, text : Str
       c
     }
   }
-  let sent = self.live_request("POST", comma_protocol::task_request_send_path(grant), Some(comma_protocol::send_request_body(words, crid, ws)), LiveReq::TaskRequest(key))
+  let (path, body) = match org {
+    Some(id) => (comma_protocol::swarm_requests_path(ws), comma_protocol::send_swarm_request_body(id, grant, words, crid))
+    None => (comma_protocol::task_request_send_path(grant), comma_protocol::send_request_body(words, crid, ws))
+  }
+  let sent = self.live_request("POST", path, Some(body), LiveReq::TaskRequest(key, org.is_some()))
   self.live.starts.set(key, if sent { StartState::Starting } else { StartState::StartFailed("signed_out", "") })
   self.bump_starts()
 }
 
-fn Core::on_task_request(self : Core, gen : Int, key : String, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_task_request(self : Core, gen : Int, key : String, r : HttpResult, timed_out : Bool, swarm : Bool) -> Unit {
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
-    self.live.starts.set(key, StartState::Started("", v.get_str("id").unwrap_or("")))
+    if swarm {
+      match comma_protocol::decode_swarm_request(v, "$") {
+        Ok(row) => {
+          self.live.starts.set(key, StartState::Started("", row.id))
+          self.requests_changed()
+        }
+        Err(_) => self.live.starts.set(key, StartState::StartFailed("invalid", ""))
+      }
+    } else {
+      self.live.starts.set(key, StartState::Started("", v.get_str("id").unwrap_or("")))
+    }
     self.bump_starts()
   }, fn(e : comma_protocol::ApiError) {
+    if swarm && (e.code == "forbidden" || e.code == "not_found") {
+      self.requests_changed()
+    }
     // (what the server said, else the window's own words: task-requests `send` `(failure as Error).message`)
     self.live.starts.set(key, StartState::StartFailed(e.code, refusal_words(r)))
     self.bump_starts()
@@ -631,7 +653,7 @@ fn Core::on_tasks_more(self : Core, gen : Int, ws : String, cursor : String, r :
       }
       Err(e) => self.tasks.error = Some("bad_response: " + e.to_string())
     }
-  }, fn(e : comma_protocol::ApiError) { self.tasks.error = Some(e.code) })
+  }, fn(e : comma_protocol::ApiError) { self.tasks.error = Some(task_list_error_code(e)) })
 }
 
 fn Core::set_task_facets(self : Core, labels : Array[String], origins : Array[String], clients : Array[String]) -> Unit {
@@ -1169,20 +1191,46 @@ fn Core::set_task_status(self : Core, conv : String, status : String) -> Unit {
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
     return
   }
-  if self.live_request("POST", comma_protocol::task_status_path(t.group_id, conv), Some(comma_protocol::task_status_body(status, version)), LiveReq::TaskStatusSet(conv, self.chat_instance(conv))) {
-    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "pending" } })
-  } else {
+  if !self.write_task_status(t.group_id, conv, status, version, None) {
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
   }
 }
 
-fn Core::on_task_status_set(self : Core, gen : Int, conv : String, inst : Int, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::write_task_status(self : Core, group : String, conv : String, status : String, version : Int64, stop : Option[VoiceStop]) -> Bool {
+  if self.task_edit(conv).status == "pending" { return false }
+  let req = LiveReq::TaskStatusSet(conv, self.chat_instance(conv), stop, version)
+  if !self.live_request("POST", comma_protocol::task_status_path(group, conv), Some(comma_protocol::task_status_body(status, version)), req) { return false }
+  self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "pending" } })
+  true
+}
+
+fn Core::on_task_status_set(self : Core, gen : Int, conv : String, inst : Int, r : HttpResult, timed_out : Bool, stop : Option[VoiceStop], version : Int64) -> Unit {
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    if stop is Some(s) {
+      if v.get_str("id") != Some(conv) {
+        if self.voice_stop_valid(s) { self.voice_stop_done(s, "failed") }
+        self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
+        self.task_command_answered(conv, inst, None, false)
+        return
+      }
+    }
     self.took_task_answer(conv, v)
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "", status_seq: e.status_seq + 1 } })
     self.task_command_answered(conv, inst, Some(v), true)
+    if stop is Some(s) {
+      if self.voice_stop_valid(s) { self.voice_stop_done(s, "cancelled") }
+    }
   }, fn(e : comma_protocol::ApiError) {
-    if e.status == Some(409) {
+    if stop is Some(s) {
+      if self.voice_stop_valid(s) {
+        if s.after.is_none() && (e.status == Some(409) || e.code == "conflict") {
+          self.edit_task(conv, fn(x) { TaskEdit::{ ..x, status: "" } })
+          if self.current_workspace == Some(s.workspace) { self.refresh_tasks() }
+          return self.voice_read_stop(VoiceStop::{ ..s, after: Some(version) })
+        }
+        self.voice_stop_done(s, "failed")
+      }
+    } else if e.status == Some(409) {
       self.refresh_tasks()
     }
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })

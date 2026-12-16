@@ -117,3 +117,82 @@ test "chat document: carried only where the message has room beside its own file
   debug_assert(doc_carry_fit(docs, 7).length() == 1, "eight in all fit")
   debug_assert(doc_carry_fit(docs, 8).length() == 0, "no room: it waits for the next message")
 }
+
+test "sidebar Markdown moves to its own window and comes back on close" {
+  let (m, first, id) = cd_model()
+  m.ui.workspace_id.set("")
+  let active = signals::signal("")
+  let opened : Array[String] = []
+  let host = DocumentWindows::{
+    show: fn(key) {
+      opened.push(key)
+      active.set(signals::untracked(fn() { document_target(m, key).0 }))
+    },
+    elsewhere: fn(key) { active.get() == key },
+    back: fn(key) { if active.untracked() == key { active.set("") } },
+  }
+  set_document_windows(Some(host))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    preview_tab_panel(root, m, id, own_layer(root, None))
+  }, w=320.0, h=560.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  let open = msg("file_preview_document_open_window")
+  let editor = fn() { t.query(view::Role::Group, label=msg("file_preview_document_editor")) is Some(_) }
+  let press = fn(label : String) {
+    let (x, _, w, _) = t.get(view::Role::Button, label~).rect
+    debug_assert(x >= 0.0 && w > 0.0 && x + w <= 320.0, label)
+    t.click(view::Role::Button, label~)
+    t.run_for(300.0)
+  }
+  for ws in ["", "__global__"] {
+    m.ui.workspace_id.set(ws)
+    t.run_for(100.0)
+    debug_assert(t.query(view::Role::Button, label=open) is None, "no document windows outside a workspace")
+  }
+  m.ui.workspace_id.set("ws-one")
+  t.run_for(100.0)
+  debug_assert(editor(), "inline before opening")
+  press(open)
+  debug_assert(!editor() && t.query(view::Role::Button, label=open) is None, "one editor only")
+  debug_assert(active.untracked() == signals::untracked(fn() { document_target(m, first).0 }), "versions share the same window")
+  m.ui.workspace_id.set("ws-two")
+  t.run_for(100.0)
+  debug_assert(editor(), "the same document in a different workspace is independent")
+  m.ui.workspace_id.set("ws-one")
+  t.run_for(100.0)
+  press(msg("window_show"))
+  debug_assert(opened == [id, id] && !editor(), "front the same window")
+  press(msg("window_move_back_here"))
+  debug_assert(editor() && active.untracked() == "", "move back")
+  press(open)
+  active.set("")
+  t.run_for(300.0)
+  debug_assert(editor(), "closed by the OS")
+  t.dispose()
+  set_document_windows(None)
+  let web = ui::Tester::tree(fn(root : view::View) {
+    preview_tab_panel(root, m, id, own_layer(root, None))
+  }, w=320.0, h=560.0, theme=comma_ui::ui_theme, platform=0)
+  web.set_a11y(true)
+  web.run_for(300.0)
+  debug_assert(web.query(view::Role::Button, label=open) is None, "no windows available")
+  web.dispose()
+}
+
+test "desktop document keeps the original thread and switches versions within the window" {
+  let (m, first, newest) = cd_model()
+  m.route.set(comma_app_state::Route::Home)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    desktop_document_page(root, m, first, "t-doc")
+  }, w=600.0, h=680.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  debug_assert(t.query(view::Role::Group, label=msg("file_preview_document_earlier")) is Some(_), "opened on the chosen version")
+  t.click(view::Role::Button, label=msg("file_preview_document_restore"))
+  t.run_for(300.0)
+  let key = comma_app_state::doc_edit_key("t-doc", newest, "plan.md")
+  debug_assert(m.doc_edit(key).unwrap_or("").contains("Monday") && shows(t, msg("file_preview_document_version_unsent")), "the restored edit stays with its conversation")
+  debug_assert(t.query(view::Role::Button, label=msg("file_preview_document_open_window")) is None, "no nested document windows")
+  t.dispose()
+}

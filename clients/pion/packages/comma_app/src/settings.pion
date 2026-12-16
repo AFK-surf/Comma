@@ -1753,6 +1753,7 @@ pub enum SettingsSubpage {
   Device(String)
   Workload(String)
   // Settings › Requests: a waiting request's Review (the request as it was opened), and Enter invite.
+  SwarmDetail(comma_app_state::SwarmRow)
   TaskRequestReview(comma_app_state::IncomingRequestRow)
   TaskRequestInvite
   // Settings › Model & API: the Add profile page (useModelsCategory.tsx `view.kind === "pick"`), and TokenDance's
@@ -2098,11 +2099,16 @@ pub fn settings_modal(f : Frame) -> Unit {
       make_card(card_at)
     })
   })
-  // (the dialogs over Settings: lazily mounted after Settings' own host on first Settings/dialog open so windows
-  // that never open Settings avoid eager dialog Field/signal/Layer allocations)
+  // (mount once on the first request, after Settings' own host. Plan quotes, sandbox confirmations and
+  // workload dialogs can open independently of SettingsDialog. Opening Settings alone needs none of them.)
   let dialogs_made = signals::ref_new(false)
   let dialogs_host = f.layer.node()
-  dialogs_host.reacts(fn() { m.settings.get() != None || m.settings_dialog.get() != comma_app_state::SettingsDialog::NoDialog }, fn(on : Bool) -> Unit {
+  dialogs_host.reacts(fn() {
+    m.settings_dialog.get() != comma_app_state::SettingsDialog::NoDialog ||
+    m.settings_feed.get().quote is Some(_) ||
+    compute_asked.get().is_some() ||
+    (cw_dialog.get() != "" && cw_target.get().is_some())
+  }, fn(on : Bool) -> Unit {
     if on && !dialogs_made.v {
       dialogs_made.v = true
       settings_dialogs(f)

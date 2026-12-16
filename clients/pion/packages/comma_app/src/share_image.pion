@@ -1138,8 +1138,14 @@ pub fn open_share_image(m : comma_app_state::AppModel, p : SharePayload, title :
 /// The share dialog closed and forgotten (a page let go).
 pub fn reset_share_image() -> Unit {
   sh_copy_gen.v = sh_copy_gen.v + 1
+  sh_save_gen.v = sh_save_gen.v + 1
+  sh_cancel_pending_copy()
+  sh_cancel_pending_save()
   if signals::untracked(fn() { sh_share_image_copied.get() }) {
     sh_share_image_copied.set(false)
+  }
+  if signals::untracked(fn() { sh_share_image_saving.get() }) {
+    sh_share_image_saving.set(false)
   }
   if signals::untracked(fn() { sh_share_image_open.get() }) {
     sh_share_image_open.set(false)
@@ -1149,19 +1155,73 @@ pub fn reset_share_image() -> Unit {
 // (each Copy image pressed, and the dialog each time closed: a copy's answer or its Copied's end from before is not taken)
 let sh_copy_gen : signals::Ref[Int] = signals::ref_new(0)
 
+// (each Save image pressed, and the dialog each time closed: a save's async readback from before is not taken)
+let sh_save_gen : signals::Ref[Int] = signals::ref_new(0)
+
+// (in-flight async export snapshots and deferred clipboard write handle, released/cancelled immediately on close/reset/re-trigger)
+let sh_pending_copy_snap : signals::Ref[Option[ui::FrameSnapshot]] = signals::ref_new(None)
+
+let sh_pending_copy_clip : signals::Ref[Option[ui::ClipboardImageWrite]] = signals::ref_new(None)
+
+let sh_pending_save_snap : signals::Ref[Option[ui::FrameSnapshot]] = signals::ref_new(None)
+
+fn sh_cancel_pending_copy() -> Unit {
+  match sh_pending_copy_clip.v {
+    Some(w) => {
+      sh_pending_copy_clip.v = None
+      w.cancel()
+    }
+    None => ()
+  }
+  match sh_pending_copy_snap.v {
+    Some(snap) => {
+      sh_pending_copy_snap.v = None
+      snap.release()
+    }
+    None => ()
+  }
+}
+
+fn sh_cancel_pending_save() -> Unit {
+  match sh_pending_save_snap.v {
+    Some(snap) => {
+      sh_pending_save_snap.v = None
+      snap.release()
+    }
+    None => ()
+  }
+}
+
 // (the least the preview is drawn at: a window shrunk to nothing still draws a card, and its export at 3 / k stays bounded)
 let sh_least_scale : Double = 0.05
 
 // (the card as a PNG at three times its size (1320 px wide), drawn off the screen from `card`: None where the host
-// draws nothing off the screen)
-fn sh_card_png(card : view::View, k : Double) -> Option[Bytes] {
+// draws nothing off the screen or readback is cancelled. Releases the snapshot only after `encode_png_async` settles
+// so WebGPU never reads back a destroyed layer; sync hosts fall back synchronously inside `encode_png_async`.)
+fn sh_card_png_async(
+  card : view::View,
+  k : Double,
+  slot : signals::Ref[Option[ui::FrameSnapshot]],
+  on_done : (Option[Bytes]) -> Unit,
+) -> Unit {
   match ui::capture_node_snapshot(card, scale=3.0 / k) {
     Some(snap) => {
-      let png = snap.encode_png()
-      snap.release()
-      png
+      let done = [false]
+      slot.v = Some(snap)
+      snap.encode_png_async(fn(png : Option[Bytes]) -> Unit {
+        if done[0] {
+          return
+        }
+        done[0] = true
+        match slot.v {
+          Some(cur) => if cur.layer_id() == snap.layer_id() { slot.v = None }
+          None => ()
+        }
+        snap.release()
+        on_done(png)
+      })
     }
-    None => None
+    None => on_done(None)
   }
 }
 
@@ -1175,9 +1235,13 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
   let close = fn() {
     card_ref.v = None
     sh_copy_gen.v = sh_copy_gen.v + 1
+    sh_save_gen.v = sh_save_gen.v + 1
+    sh_cancel_pending_copy()
+    sh_cancel_pending_save()
     comma_ui::cause(fn() {
       sh_share_image_open.set(false)
       sh_share_image_copied.set(false)
+      sh_share_image_saving.set(false)
     })
   }
   let _ = layer.node().box(fn(h : view::View) -> Unit {
@@ -1259,28 +1323,59 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
               let _ = comma_ui::button_node(cb, fn() { msg(if on { "chat_share_image_copied" } else { "chat_share_image_copy" }) }, fn() {
                 sh_copy_gen.v = sh_copy_gen.v + 1
                 let g = sh_copy_gen.v
+                sh_cancel_pending_copy()
                 match card_ref.v {
                   Some((card, k)) =>
-                    match sh_card_png(card, k) {
-                      Some(png) => ui::clipboard_set_image_then(png, fn(ok : Bool) {
-                        // (an answer to a copy pressed before, or from a dialog closed since: not taken)
-                        if g != sh_copy_gen.v {
-                          return
-                        }
-                        if ok {
-                          comma_ui::cause(fn() { sh_share_image_copied.set(true) })
-                          // (Copied for 1.8 s from the last copy: an earlier copy's end does not cut it short)
-                          let _ = ft.at_moment(ft.cause_at() + 1800.0, fn() {
-                            if g == sh_copy_gen.v {
-                              sh_share_image_copied.set(false)
-                            }
-                          })
-                          m.say(msg("chat_share_image_copied_toast"), tone=comma_app_state::NoticeTone::NoticeDone)
-                        } else {
-                          m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
-                        }
-                      })
+                    match ui::capture_node_snapshot(card, scale=3.0 / k) {
                       None => m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                      Some(snap) => {
+                        // Reserve the browser clipboard write synchronously inside the click gesture before async
+                        // GPU readback / PNG encoding so Safari/WebKit never drops user activation.
+                        let clip = ui::clipboard_begin_image_then(fn(ok : Bool) {
+                          // (an answer to a copy pressed before, or from a dialog closed since: not taken)
+                          if g != sh_copy_gen.v {
+                            return
+                          }
+                          if ok {
+                            comma_ui::cause(fn() { sh_share_image_copied.set(true) })
+                            // (Copied for 1.8 s from the last copy: an earlier copy's end does not cut it short)
+                            let _ = ft.at_moment(ft.cause_at() + 1800.0, fn() {
+                              if g == sh_copy_gen.v {
+                                sh_share_image_copied.set(false)
+                              }
+                            })
+                            m.say(msg("chat_share_image_copied_toast"), tone=comma_app_state::NoticeTone::NoticeDone)
+                          } else {
+                            m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                          }
+                        })
+                        sh_pending_copy_clip.v = Some(clip)
+                        sh_pending_copy_snap.v = Some(snap)
+                        let done = [false]
+                        snap.encode_png_async(fn(png_opt : Option[Bytes]) -> Unit {
+                          if done[0] {
+                            return
+                          }
+                          done[0] = true
+                          match sh_pending_copy_snap.v {
+                            Some(cur) => if cur.layer_id() == snap.layer_id() { sh_pending_copy_snap.v = None }
+                            None => ()
+                          }
+                          snap.release()
+                          if g != sh_copy_gen.v {
+                            clip.cancel()
+                            return
+                          }
+                          sh_pending_copy_clip.v = None
+                          match png_opt {
+                            Some(png) => clip.finish(png)
+                            None => {
+                              clip.cancel()
+                              m.say(msg("chat_share_image_copy_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                            }
+                          }
+                        })
+                      }
                     }
                   None => ()
                 }
@@ -1290,16 +1385,28 @@ pub fn share_image_dialog(layer : comma_ui::Layer, m : comma_app_state::AppModel
               if signals::untracked(fn() { sh_share_image_saving.get() }) {
                 return
               }
+              sh_save_gen.v = sh_save_gen.v + 1
+              let g = sh_save_gen.v
+              sh_cancel_pending_save()
               let date = match signals::untracked(fn() { sh_share_image_payload.get() }) { Some((_, _, d)) => d; None => "" }
               let name = "comma-share-" + sh_without_dots(date) + ".png"
               comma_ui::cause(fn() { sh_share_image_saving.set(true) })
-              let saved = match card_ref.v {
-                Some((card, k)) => match sh_card_png(card, k) { Some(png) => hostapi::save_file(name, png); None => false }
-                None => false
-              }
-              comma_ui::cause(fn() { sh_share_image_saving.set(false) })
-              if !saved {
-                m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+              match card_ref.v {
+                Some((card, k)) =>
+                  sh_card_png_async(card, k, sh_pending_save_snap, fn(png_opt : Option[Bytes]) -> Unit {
+                    if g != sh_save_gen.v {
+                      return
+                    }
+                    let saved = match png_opt { Some(png) => hostapi::save_file(name, png); None => false }
+                    comma_ui::cause(fn() { sh_share_image_saving.set(false) })
+                    if !saved {
+                      m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                    }
+                  })
+                None => {
+                  comma_ui::cause(fn() { sh_share_image_saving.set(false) })
+                  m.say(msg("chat_share_image_save_failed"), tone=comma_app_state::NoticeTone::NoticeFailed)
+                }
               }
             }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, leading=ic("DownloadIcon"), disabled=fn() { sh_share_image_saving.get() })
           })

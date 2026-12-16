@@ -35,6 +35,7 @@ defmodule SalixAgent.Tools.Composio do
 
   alias SalixAgent.{ComposioStore, OAuthStore, Waits}
   alias SalixAgent.Tools.AsyncPolicy
+  alias SalixAgent.Tools.Composio.GmailSendAs
 
   @normal_auto_wait_seconds AsyncPolicy.normal_tool_auto_wait_seconds()
   @user_interaction_auto_wait_seconds AsyncPolicy.user_interaction_tool_auto_wait_seconds()
@@ -352,7 +353,8 @@ defmodule SalixAgent.Tools.Composio do
           "name" => to_string(tool["name"] || ""),
           "description" => to_string(tool["description"] || ""),
           "toolkit" => to_string(get_in(tool, ["toolkit", "slug"]) || ""),
-          "input_parameters" => tool["input_parameters"] || %{}
+          "input_parameters" =>
+            GmailSendAs.maybe_inject_schema(tool_slug, tool["input_parameters"] || %{})
         })
 
       {:ok, []} ->
@@ -424,35 +426,102 @@ defmodule SalixAgent.Tools.Composio do
 
     {settings, group_id} = composio_context!(ctx.agent_id)
 
-    if connected_account_id do
-      case owned_account(settings, connected_account_id, group_id) do
-        {:ok, %{"status" => "ACTIVE"}} -> :ok
-        {:ok, _} -> raise "Composio account is not active"
-        :not_found -> raise "Composio account not found in this group"
-        {:error, _} -> raise "Composio account lookup failed"
+    pinned_account =
+      if connected_account_id do
+        case owned_account(settings, connected_account_id, group_id) do
+          {:ok, %{"status" => "ACTIVE"} = account} -> account
+          {:ok, _} -> raise "Composio account is not active"
+          :not_found -> raise "Composio account not found in this group"
+          {:error, _} -> raise "Composio account lookup failed"
+        end
       end
-    end
 
-    opts = put_opt([], :connected_account_id, connected_account_id)
+    case route_gmail_send_as(tool_slug, arguments) do
+      :send_as ->
+        spec = GmailSendAs.parse_args!(tool_slug, arguments)
 
-    case client().execute_tool(settings, tool_slug, group_id, arguments, opts) do
-      {:ok, envelope} ->
-        %{
-          "tool_slug" => tool_slug,
-          "successful" => envelope["successful"] == true,
-          "data" => envelope["data"] || %{}
-        }
-        |> put_present("error", envelope["error"])
-        |> put_present("log_id", envelope["log_id"])
+        account_id =
+          resolve_gmail_account_id!(settings, group_id, connected_account_id, pinned_account)
+
+        client()
+        |> GmailSendAs.execute_spec(settings, group_id, account_id, tool_slug, spec)
         |> Jason.encode!()
 
-      {:error, :not_found} ->
-        raise "composio tool #{tool_slug} not found; search with composio.list_tools"
+      {:passthrough, clean_arguments} ->
+        opts = put_opt([], :connected_account_id, connected_account_id)
+
+        case client().execute_tool(settings, tool_slug, group_id, clean_arguments, opts) do
+          {:ok, envelope} ->
+            %{
+              "tool_slug" => tool_slug,
+              "successful" => envelope["successful"] == true,
+              "data" => envelope["data"] || %{}
+            }
+            |> put_present("error", envelope["error"])
+            |> put_present("log_id", envelope["log_id"])
+            |> Jason.encode!()
+
+          {:error, :not_found} ->
+            raise "composio tool #{tool_slug} not found; search with composio.list_tools"
+
+          {:error, reason} ->
+            raise "execute composio tool: #{format_reason(reason)}"
+        end
+    end
+  end
+
+  defp route_gmail_send_as(tool_slug, arguments) do
+    if GmailSendAs.supported_slug?(tool_slug) and Map.has_key?(arguments, "from_email") do
+      case Map.get(arguments, "from_email") do
+        nil ->
+          {:passthrough, Map.delete(arguments, "from_email")}
+
+        val when is_binary(val) ->
+          if String.trim(val) == "",
+            do: {:passthrough, Map.delete(arguments, "from_email")},
+            else: :send_as
+
+        _ ->
+          raise "'from_email' must be a string"
+      end
+    else
+      {:passthrough, arguments}
+    end
+  end
+
+  defp resolve_gmail_account_id!(_settings, _group_id, connected_account_id, %{} = account)
+       when is_binary(connected_account_id) do
+    if gmail_toolkit?(account),
+      do: connected_account_id,
+      else: raise("Composio account is not a Gmail connection")
+  end
+
+  defp resolve_gmail_account_id!(settings, group_id, nil, nil) do
+    case client().list_connected_accounts_all(settings, group_id,
+           page_limit: @connected_accounts_page_limit,
+           max_pages: @connected_accounts_max_pages
+         ) do
+      {:ok, items} ->
+        active = SalixStore.Composio.active_status()
+
+        case Enum.filter(items, &(&1["status"] == active and gmail_toolkit?(&1))) do
+          [%{"id" => id}] when is_binary(id) and id != "" ->
+            id
+
+          [] ->
+            raise "No active Gmail connected account found for this agent group"
+
+          _ ->
+            raise "Multiple active Gmail connections found; pass 'connected_account_id' to select one"
+        end
 
       {:error, reason} ->
         raise "execute composio tool: #{format_reason(reason)}"
     end
   end
+
+  defp gmail_toolkit?(account),
+    do: String.downcase(to_string(get_in(account, ["toolkit", "slug"]) || "")) == "gmail"
 
   defp arguments!(nil), do: %{}
   defp arguments!(map) when is_map(map), do: map

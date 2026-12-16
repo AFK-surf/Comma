@@ -75,12 +75,85 @@ defmodule SalixIM.ProviderConnectScanPaginationTest do
     end
   end
 
+  defmodule ScriptedS3 do
+    def list(prefix, opts), do: SalixStore.S3.Fake.list(prefix, opts)
+    def put(key, body, opts), do: SalixStore.S3.Fake.put(key, body, opts)
+
+    def delete(key, opts) do
+      case SystemsRuntime.get_env(:salix_im, :scripted_s3_delete_hook) do
+        fun when is_function(fun, 1) -> fun.(key)
+        _ -> :ok
+      end
+
+      SalixStore.S3.Fake.delete(key, opts)
+    end
+
+    def get(key, opts) do
+      case SystemsRuntime.get_env(:salix_im, :scripted_s3_get_hook) do
+        fun when is_function(fun, 1) -> fun.(key)
+        _ -> :ok
+      end
+
+      SalixStore.S3.Fake.get(key, opts)
+    end
+  end
+
+  defmodule TwoWayBarrier do
+    use GenServer
+
+    def start_link(keys), do: GenServer.start_link(__MODULE__, keys)
+
+    def arrive(pid, key), do: GenServer.call(pid, {:arrive, key}, :infinity)
+
+    @impl true
+    def init(keys), do: {:ok, %{keys: MapSet.new(keys), waiting: [], released: false}}
+
+    @impl true
+    def handle_call({:arrive, key}, from, %{released: false} = state) do
+      if MapSet.member?(state.keys, key) do
+        waiting = [{key, from} | state.waiting]
+
+        if length(waiting) == MapSet.size(state.keys) do
+          Enum.each(waiting, fn {_k, waiter} -> GenServer.reply(waiter, :ok) end)
+          {:noreply, %{state | waiting: [], released: true}}
+        else
+          {:noreply, %{state | waiting: waiting}}
+        end
+      else
+        {:reply, :ok, state}
+      end
+    end
+
+    def handle_call({:arrive, _key}, _from, state), do: {:reply, :ok, state}
+  end
+
+  defmodule BlockingGate do
+    use GenServer
+
+    def start_link({notify_pid, tag}), do: GenServer.start_link(__MODULE__, {notify_pid, tag})
+    def start_link(notify_pid), do: start_link({notify_pid, :delete_started})
+
+    def wait(pid), do: GenServer.call(pid, :wait, :infinity)
+
+    @impl true
+    def init({notify_pid, tag}), do: {:ok, %{notify_pid: notify_pid, tag: tag}}
+
+    @impl true
+    def handle_call(:wait, {caller_pid, _tag}, state) do
+      send(state.notify_pid, {state.tag, caller_pid})
+      {:noreply, state}
+    end
+  end
+
   setup do
     prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
     prev_scan_page = SystemsRuntime.get_env(:salix_im, :connect_scan_page_size)
     prev_lookup_page = SystemsRuntime.get_env(:salix_im, :active_connect_lookup_page_size)
     prev_tg_base = SystemsRuntime.get_env(:salix_im, :telegram_api_base_url)
     prev_loop_mode = SystemsRuntime.get_env(:salix_im, :looping_list_s3_mode)
+    prev_get_hook = SystemsRuntime.get_env(:salix_im, :scripted_s3_get_hook)
+    prev_delete_hook = SystemsRuntime.get_env(:salix_im, :scripted_s3_delete_hook)
+    prev_delete_timeout = SystemsRuntime.get_env(:salix_im, :polled_index_delete_timeout_ms)
 
     SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
     SystemsRuntime.put_env(:salix_im, :connect_scan_page_size, 2)
@@ -111,6 +184,9 @@ defmodule SalixIM.ProviderConnectScanPaginationTest do
       restore_env(:salix_im, :active_connect_lookup_page_size, prev_lookup_page)
       restore_env(:salix_im, :telegram_api_base_url, prev_tg_base)
       restore_env(:salix_im, :looping_list_s3_mode, prev_loop_mode)
+      restore_env(:salix_im, :scripted_s3_get_hook, prev_get_hook)
+      restore_env(:salix_im, :scripted_s3_delete_hook, prev_delete_hook)
+      restore_env(:salix_im, :polled_index_delete_timeout_ms, prev_delete_timeout)
     end)
 
     {:ok, tenant: tenant, group_id: group_id}
@@ -734,5 +810,446 @@ defmodule SalixIM.ProviderConnectScanPaginationTest do
 
     assert {:error, {:connect_scan_failed, :invalid_continuation_page}} =
              ProviderConnects.find_active_im_connects_by_ids(["a"])
+  end
+
+  test "wechat error connects are excluded/cleaned from polled index while prepared wechat and error telegram connects stay indexed",
+       %{tenant: tenant, group_id: group_id} do
+    wx_error =
+      seed_connect!(tenant, group_id, "imc_err_wx", "wechat", %{
+        "status" => "error",
+        "wechat_id" => "wx-err-user",
+        "token" => "wx-err-tok",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    tg_error =
+      seed_connect!(tenant, group_id, "imc_err_tg", "telegram", %{
+        "status" => "error",
+        "bot_token" => "400:err",
+        "bot_user_id" => "400"
+      })
+
+    tg_active =
+      seed_connect!(tenant, group_id, "imc_active_tg", "telegram", %{
+        "status" => "connected",
+        "bot_token" => "401:ok",
+        "bot_user_id" => "401"
+      })
+
+    wx_active =
+      seed_connect!(tenant, group_id, "imc_active_wx", "wechat", %{
+        "status" => "connected",
+        "wechat_id" => "wx-ok-user",
+        "token" => "wx-ok-tok",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    wx_prepared =
+      seed_connect!(tenant, group_id, "imc_prepared_wx", "wechat", %{
+        "status" => "prepared",
+        "wechat_id" => "wx-prep-user",
+        "token" => "wx-prep-tok",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    # 1. index_polled_connects/0 excludes WeChat status="error" but keeps Telegram status="error",
+    #    WeChat "connected", and WeChat "prepared" indexed.
+    assert :ok = ProviderConnects.index_polled_connects()
+
+    assert {:error, :not_found} =
+             CasRecord.get(Keys.ctl_im_polled_connect(wx_error["connect_id"]))
+
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(tg_error["connect_id"]))
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(tg_active["connect_id"]))
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(wx_active["connect_id"]))
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(wx_prepared["connect_id"]))
+
+    # 2. mark_im_connect_error/3 eagerly deletes WeChat polled index, but preserves Telegram polled index.
+    assert :ok =
+             ProviderConnects.mark_im_connect_error(
+               group_id,
+               wx_active["connect_id"],
+               "session expired"
+             )
+
+    assert {:error, :not_found} =
+             CasRecord.get(Keys.ctl_im_polled_connect(wx_active["connect_id"]))
+
+    assert :ok =
+             ProviderConnects.mark_im_connect_error(
+               group_id,
+               tg_active["connect_id"],
+               "bot token revoked"
+             )
+
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(tg_active["connect_id"]))
+
+    # 3. Stale index entry pointing to WeChat status="error" is lazily deleted and excluded,
+    #    while WeChat status="prepared" stays indexed and is excluded from active runtime listing.
+    stale_index_key = Keys.ctl_im_polled_connect(wx_error["connect_id"])
+
+    {:ok, _} =
+      CasRecord.create(stale_index_key, %{
+        "group_id" => group_id,
+        "connect_id" => wx_error["connect_id"],
+        "created_at" => SystemsClock.system_time(:second)
+      })
+
+    assert {:ok, wx_listed} = ProviderConnects.list_runtime_provider_connects(["wechat"])
+    assert wx_listed == []
+    assert {:error, :not_found} = CasRecord.get(stale_index_key)
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(wx_prepared["connect_id"]))
+
+    # 4. Telegram status="error" is not deleted on runtime list and resumes immediately once restored to "connected".
+    assert {:ok, []} = ProviderConnects.list_runtime_provider_connects(["telegram"])
+    assert {:ok, _} = CasRecord.get(Keys.ctl_im_polled_connect(tg_error["connect_id"]))
+
+    {:ok, _} =
+      CasRecord.update(Keys.ctl_im_connect(group_id, tg_error["connect_id"]), fn rec ->
+        Map.put(rec, "status", "connected")
+      end)
+
+    assert {:ok, [resumed_tg]} = ProviderConnects.list_runtime_provider_connects(["telegram"])
+    assert resumed_tg["connect_id"] == tg_error["connect_id"]
+  end
+
+  test "concurrent polled index reads fail closed on corrupt index or unreadable connect record",
+       %{tenant: tenant, group_id: group_id} do
+    wx_ok =
+      seed_connect!(tenant, group_id, "imc_conc_ok", "wechat", %{
+        "status" => "connected",
+        "wechat_id" => "wx-conc-ok",
+        "token" => "wx-conc-ok",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    assert :ok = ProviderConnects.index_polled_connect(wx_ok)
+
+    # Healthy listing returns wx_ok before any fault is injected.
+    assert {:ok, [listed_ok]} = ProviderConnects.list_runtime_provider_connects(["wechat"])
+    assert listed_ok["connect_id"] == wx_ok["connect_id"]
+
+    # Corrupt index entry fails closed.
+    bad_index_key = Keys.ctl_im_polled_connect("imc_conc_bad_index")
+    {:ok, _} = S3.put(bad_index_key, "not json")
+
+    assert {:error, {:connect_record_unavailable, ^bad_index_key, _reason}} =
+             ProviderConnects.list_runtime_provider_connects(["wechat"])
+
+    :ok = S3.delete(bad_index_key)
+
+    # Corrupt connect record referenced by a valid index entry fails closed.
+    bad_connect_id = "imc_conc_bad_connect"
+    bad_connect_key = Keys.ctl_im_connect(group_id, bad_connect_id)
+    {:ok, _} = S3.put(bad_connect_key, "not json")
+
+    {:ok, _} =
+      CasRecord.create(Keys.ctl_im_polled_connect(bad_connect_id), %{
+        "group_id" => group_id,
+        "connect_id" => bad_connect_id,
+        "created_at" => SystemsClock.system_time(:second)
+      })
+
+    assert {:error, {:connect_record_unavailable, ^bad_connect_key, _reason}} =
+             ProviderConnects.list_runtime_provider_connects(["wechat"])
+  end
+
+  test "polled index reads overlap concurrently and preserve deterministic order",
+       %{tenant: tenant, group_id: group_id} do
+    wx_a =
+      seed_connect!(tenant, group_id, "imc_bar_a", "wechat", %{
+        "status" => "connected",
+        "wechat_id" => "wx-bar-a",
+        "token" => "wx-tok-a",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    wx_b =
+      seed_connect!(tenant, group_id, "imc_bar_b", "wechat", %{
+        "status" => "connected",
+        "wechat_id" => "wx-bar-b",
+        "token" => "wx-tok-b",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    assert :ok = ProviderConnects.index_polled_connect(wx_a)
+    assert :ok = ProviderConnects.index_polled_connect(wx_b)
+
+    key_a = Keys.ctl_im_polled_connect(wx_a["connect_id"])
+    key_b = Keys.ctl_im_polled_connect(wx_b["connect_id"])
+    barrier = start_supervised!({TwoWayBarrier, [key_a, key_b]})
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, ScriptedS3)
+    SystemsRuntime.put_env(:salix_im, :scripted_s3_get_hook, &TwoWayBarrier.arrive(barrier, &1))
+
+    assert {:ok, listed} = ProviderConnects.list_runtime_provider_connects(["wechat"])
+    assert Enum.map(listed, & &1["connect_id"]) == [wx_a["connect_id"], wx_b["connect_id"]]
+  end
+
+  test "slow stale-index delete times out independently without blocking healthy connects",
+       %{tenant: tenant, group_id: group_id} do
+    wx_healthy =
+      seed_connect!(tenant, group_id, "imc_slow_del_ok", "wechat", %{
+        "status" => "connected",
+        "wechat_id" => "wx-slow-del-ok",
+        "token" => "wx-tok-ok",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    wx_stale =
+      seed_connect!(tenant, group_id, "imc_slow_del_err", "wechat", %{
+        "status" => "error",
+        "wechat_id" => "wx-slow-del-err",
+        "token" => "wx-tok-err",
+        "base_url" => "https://ilinkai.weixin.qq.com"
+      })
+
+    assert :ok = ProviderConnects.index_polled_connect(wx_healthy)
+
+    stale_key = Keys.ctl_im_polled_connect(wx_stale["connect_id"])
+
+    {:ok, _} =
+      CasRecord.create(stale_key, %{
+        "group_id" => group_id,
+        "connect_id" => wx_stale["connect_id"],
+        "created_at" => SystemsClock.system_time(:second)
+      })
+
+    gate = start_supervised!({BlockingGate, SystemsRuntime.Proc.self()})
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, ScriptedS3)
+    SystemsRuntime.put_env(:salix_im, :polled_index_delete_timeout_ms, 50)
+
+    SystemsRuntime.put_env(:salix_im, :scripted_s3_delete_hook, fn
+      ^stale_key -> BlockingGate.wait(gate)
+      _other -> :ok
+    end)
+
+    assert {:ok, [listed]} = ProviderConnects.list_runtime_provider_connects(["wechat"])
+    assert listed["connect_id"] == wx_healthy["connect_id"]
+
+    assert_received {:delete_started, task_pid}
+    refute Process.alive?(task_pid)
+
+    # mark_im_connect_error/3 also bounds slow S3.delete and returns :ok.
+    healthy_index_key = Keys.ctl_im_polled_connect(wx_healthy["connect_id"])
+
+    SystemsRuntime.put_env(:salix_im, :scripted_s3_delete_hook, fn
+      ^healthy_index_key -> BlockingGate.wait(gate)
+      _other -> :ok
+    end)
+
+    assert :ok =
+             ProviderConnects.mark_im_connect_error(
+               group_id,
+               wx_healthy["connect_id"],
+               "session expired"
+             )
+
+    assert_received {:delete_started, mark_del_pid}
+    refute Process.alive?(mark_del_pid)
+  end
+
+  test "stale polled index cleanup caps deletions to a single concurrency wave per pass",
+       %{tenant: tenant, group_id: group_id} do
+    stale_keys =
+      for i <- 1..20 do
+        connect_id = "imc_cap_err_#{String.pad_leading(Integer.to_string(i), 2, "0")}"
+
+        _ =
+          seed_connect!(tenant, group_id, connect_id, "wechat", %{
+            "status" => "error",
+            "wechat_id" => "wx-cap-#{i}",
+            "token" => "wx-cap-tok-#{i}",
+            "base_url" => "https://ilinkai.weixin.qq.com"
+          })
+
+        stale_key = Keys.ctl_im_polled_connect(connect_id)
+
+        {:ok, _} =
+          CasRecord.create(stale_key, %{
+            "group_id" => group_id,
+            "connect_id" => connect_id,
+            "created_at" => SystemsClock.system_time(:second)
+          })
+
+        stale_key
+      end
+
+    assert {:ok, []} = ProviderConnects.list_runtime_provider_connects(["wechat"])
+
+    remaining =
+      Enum.count(stale_keys, fn key ->
+        match?({:ok, _}, CasRecord.get(key))
+      end)
+
+    assert remaining == 4
+  end
+
+  test "killing the poll_once caller cancels in-flight leased poll tasks before issuing HTTP requests",
+       %{tenant: tenant, group_id: group_id} do
+    start_supervised!(FakeTelegramAPI)
+    base_url = BanditServer.serve_shared_plug!(FakeTelegramAPI)
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, base_url)
+    FakeTelegramAPI.reset()
+
+    tg =
+      seed_connect!(tenant, group_id, "imc_cancel_leased_tg", "telegram", %{
+        "bot_token" => "501:cancel",
+        "bot_user_id" => "501"
+      })
+
+    assert :ok = ProviderConnects.index_polled_connect(tg)
+
+    gate = start_supervised!({BlockingGate, {SystemsRuntime.Proc.self(), :poll_worker_blocked}})
+    reads = start_supervised!({Elixir.Agent, fn -> 0 end})
+    connect_key = Keys.ctl_im_connect(group_id, tg["connect_id"])
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, ScriptedS3)
+
+    SystemsRuntime.put_env(:salix_im, :scripted_s3_get_hook, fn
+      ^connect_key ->
+        count = Elixir.Agent.get_and_update(reads, fn n -> {n + 1, n + 1} end)
+        if count == 2, do: BlockingGate.wait(gate)
+        :ok
+
+      _other ->
+        :ok
+    end)
+
+    caller = spawn(fn -> ProviderRuntime.poll_once(["telegram"]) end)
+
+    worker_pid = receive do: ({:poll_worker_blocked, pid} -> pid)
+    assert {:ok, _} = S3.get(Keys.ctl_im_telegram_poll_lease(tg["connect_id"]))
+
+    worker_ref = Process.monitor(worker_pid)
+    Process.exit(caller, :kill)
+
+    receive do: ({:DOWN, ^worker_ref, :process, ^worker_pid, _reason} -> :ok)
+    refute Process.alive?(worker_pid)
+    assert FakeTelegramAPI.requests() == []
+  end
+
+  test "ProviderRuntime GenServer survives linked child exits during both index read and poll_connect and recovers on the next pass",
+       %{tenant: tenant, group_id: group_id} do
+    start_supervised!(FakeTelegramAPI)
+    base_url = BanditServer.serve_shared_plug!(FakeTelegramAPI)
+    SystemsRuntime.put_env(:salix_im, :telegram_api_base_url, base_url)
+
+    tg =
+      seed_connect!(tenant, group_id, "imc_crash_iso_tg", "telegram", %{
+        "bot_token" => "500:iso",
+        "bot_user_id" => "500"
+      })
+
+    assert :ok = ProviderConnects.index_polled_connect(tg)
+
+    parent = SystemsRuntime.Proc.self()
+
+    handler_id =
+      "provider-runtime-crash-isolation-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    :ok =
+      :telemetry.attach(
+        handler_id,
+        [:salix, :operation, :stop],
+        fn _event, _measurements, meta, pid ->
+          if meta[:operation] == "provider_poll" do
+            send(pid, {:provider_poll_outcome, meta[:outcome]})
+          end
+        end,
+        parent
+      )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    pid =
+      start_supervised!(
+        {ProviderRuntime,
+         name: __MODULE__.CrashIsoRuntime,
+         providers: ["telegram"],
+         interval_ms: 60_000,
+         indexed?: true}
+      )
+
+    index_key = Keys.ctl_im_polled_connect(tg["connect_id"])
+    connect_key = Keys.ctl_im_connect(group_id, tg["connect_id"])
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, ScriptedS3)
+
+    # Phase 1: linked child exits abnormally during polled index read.
+    SystemsRuntime.put_env(:salix_im, :scripted_s3_get_hook, fn
+      ^index_key ->
+        ref = make_ref()
+        spawn_link(fn -> exit(:injected_linked_child_crash) end)
+        receive do: (^ref -> :ok)
+
+      _other ->
+        :ok
+    end)
+
+    send(pid, :poll)
+    _ = :sys.get_state(pid, :infinity)
+
+    assert Process.alive?(pid)
+    assert Process.whereis(__MODULE__.CrashIsoRuntime) == pid
+    assert_received {:provider_poll_outcome, outcome1}
+    assert outcome1 != "ok"
+
+    # Recovery after index-read fault clears.
+    SystemsRuntime.delete_env(:salix_im, :scripted_s3_get_hook)
+    FakeTelegramAPI.reset()
+
+    send(pid, :poll)
+    _ = :sys.get_state(pid, :infinity)
+
+    assert Process.alive?(pid)
+    assert Process.whereis(__MODULE__.CrashIsoRuntime) == pid
+    assert_received {:provider_poll_outcome, "ok"}
+    assert Enum.any?(FakeTelegramAPI.requests(), &String.ends_with?(&1, "/getUpdates"))
+
+    # Phase 2: index read succeeds, then linked child exits abnormally during poll_connect
+    # (2nd GET of connect_key happens inside with_poll_lease -> get_active_connect_by_id).
+    reads = start_supervised!({Elixir.Agent, fn -> 0 end})
+    FakeTelegramAPI.reset()
+
+    SystemsRuntime.put_env(:salix_im, :scripted_s3_get_hook, fn
+      ^connect_key ->
+        count = Elixir.Agent.get_and_update(reads, fn n -> {n + 1, n + 1} end)
+
+        if count == 2 do
+          send(parent, :poll_connect_fault_injected)
+          ref = make_ref()
+          spawn_link(fn -> exit(:injected_poll_linked_child_crash) end)
+          receive do: (^ref -> :ok)
+        end
+
+        :ok
+
+      _other ->
+        :ok
+    end)
+
+    send(pid, :poll)
+    _ = :sys.get_state(pid, :infinity)
+
+    assert Process.alive?(pid)
+    assert Process.whereis(__MODULE__.CrashIsoRuntime) == pid
+    assert_received :poll_connect_fault_injected
+    assert_received {:provider_poll_outcome, "ok"}
+    refute Enum.any?(FakeTelegramAPI.requests(), &String.ends_with?(&1, "/getUpdates"))
+
+    # Recovery after poll_connect fault clears (clear the un-released lease left by the killed task).
+    SystemsRuntime.delete_env(:salix_im, :scripted_s3_get_hook)
+    _ = S3.delete(Keys.ctl_im_telegram_poll_lease(tg["connect_id"]))
+    FakeTelegramAPI.reset()
+
+    send(pid, :poll)
+    _ = :sys.get_state(pid, :infinity)
+
+    assert Process.alive?(pid)
+    assert Process.whereis(__MODULE__.CrashIsoRuntime) == pid
+    assert_received {:provider_poll_outcome, "ok"}
+    assert Enum.any?(FakeTelegramAPI.requests(), &String.ends_with?(&1, "/getUpdates"))
   end
 end

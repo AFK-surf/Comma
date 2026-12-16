@@ -1,6 +1,9 @@
 defmodule BillingCommerce.SubscriptionCheckout do
   @moduledoc "The Billing Account owns its single pending subscription Checkout."
 
+  @personal_package "comma_personal"
+  @expired_creation_grace_seconds 300
+
   def create(attrs, create_session, retrieve_session) do
     repo = SystemsRuntime.fetch_env!(:billing_commerce, :repo)
     account_id = attrs[:billing_account_id] || attrs["billing_account_id"]
@@ -12,10 +15,93 @@ defmodule BillingCommerce.SubscriptionCheckout do
     end
   end
 
+  @doc """
+  Check whether a Comma subscription code can be redeemed. The caller's
+  transaction holds the same account lock as Checkout through issuance.
+  """
+  def check_redeem_subscription(repo, sql, account_id, package) do
+    pending = lock(repo, sql, account_id)
+    now = SystemsClock.utc_now()
+    pending_package = get_in(pending, ["request", "package_code"])
+
+    cond do
+      conflicting_subscription?(repo, sql, account_id, package, now) ->
+        {:error, :subscription_already_exists}
+
+      is_binary(pending_package) and pending_package != package and
+        @personal_package in [pending_package, package] and not expired_creation?(pending, now) ->
+        pending_redemption(pending, now)
+
+      true ->
+        :ok
+    end
+  end
+
+  @doc "Clear the exact reservation whose Session Stripe confirmed expired."
+  def clear_expired_session(repo, sql, account_id, key, session_id) do
+    sql.query!(
+      repo,
+      """
+      UPDATE billing_accounts
+      SET subscription_checkout = NULL, updated_at = now()
+      WHERE id = $1
+        AND subscription_checkout->>'key' = $2
+        AND subscription_checkout->>'stage' IN ('open', 'expired')
+        AND subscription_checkout #>> '{session,id}' = $3
+      """,
+      [account_id, key, session_id]
+    )
+
+    :ok
+  end
+
+  defp pending_redemption(
+         %{"stage" => stage, "key" => key, "session" => %{"id" => id}} = pending,
+         now
+       )
+       when stage in ["open", "expired"] and is_binary(key) and is_binary(id) do
+    if past_expiry_grace?(pending, now),
+      do: {:error, {:checkout_expiry_unverified, key, id}},
+      else: {:error, :subscription_checkout_pending}
+  end
+
+  defp pending_redemption(_pending, _now), do: {:error, :subscription_checkout_pending}
+
+  defp conflicting_subscription?(repo, sql, account_id, package, now) do
+    %{rows: [[conflict?]]} =
+      sql.query!(
+        repo,
+        """
+        SELECT EXISTS (
+          SELECT 1 FROM billing_subscriptions s
+          WHERE s.billing_account_id = $1
+            AND s.surface = 'comma'
+            AND s.package_code <> $2
+            AND $3 IN (s.package_code, $2)
+            AND s.status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
+            AND (
+              s.source_type IN ('stripe_subscription', 'apple_subscription', 'google_subscription')
+              OR EXISTS (
+                SELECT 1 FROM billing_subscription_cycles c
+                WHERE c.subscription_id = s.id
+                  AND c.status <> 'replaced'
+                  AND c.period_start <= $4 AND c.period_end > $4
+              )
+            )
+        )
+        """,
+        [account_id, package, @personal_package, now]
+      )
+
+    conflict?
+  end
+
   defp reserve(repo, account_id, attrs) do
     repo.transaction(fn ->
-      pending = lock(repo, account_id)
+      sql = Ecto.Adapters.SQL
+      pending = lock(repo, sql, account_id)
       now = SystemsClock.utc_now()
+      package = attrs[:package_code] || attrs["package_code"]
 
       if quote_expires_at = attrs[:quote_expires_at] || attrs["quote_expires_at"] do
         if is_integer(quote_expires_at) and DateTime.to_unix(now, :second) >= quote_expires_at do
@@ -42,6 +128,10 @@ defmodule BillingCommerce.SubscriptionCheckout do
         [["stripe_subscription"]] -> repo.rollback(:subscription_already_exists)
         [[_store]] -> repo.rollback(:subscription_active_elsewhere)
       end
+
+      if package == @personal_package and
+           conflicting_subscription?(repo, sql, account_id, package, now),
+         do: repo.rollback(:subscription_already_exists)
 
       %{rows: m2_paid_rows} =
         Ecto.Adapters.SQL.query!(
@@ -78,9 +168,25 @@ defmodule BillingCommerce.SubscriptionCheckout do
 
       if m2_pending_rows != [], do: repo.rollback(:subscription_checkout_pending)
 
-      pending || new_pending(repo, account_id, attrs)
+      if is_nil(pending) or expired_creation?(pending, now) do
+        new_pending(repo, account_id, attrs)
+      else
+        pending
+      end
     end)
   end
+
+  defp expired_creation?(%{"stage" => "creating"} = pending, now) do
+    is_nil(pending["session"]) and past_expiry_grace?(pending, now)
+  end
+
+  defp expired_creation?(_pending, _now), do: false
+
+  defp past_expiry_grace?(%{"request" => %{"expires_at" => expires_at}}, now)
+       when is_integer(expires_at),
+       do: DateTime.to_unix(now, :second) >= expires_at + @expired_creation_grace_seconds
+
+  defp past_expiry_grace?(_pending, _now), do: false
 
   defp new_pending(repo, account_id, attrs) do
     key =
@@ -138,7 +244,7 @@ defmodule BillingCommerce.SubscriptionCheckout do
 
   defp store(repo, account_id, pending, session) do
     repo.transaction(fn ->
-      current = lock(repo, account_id)
+      current = lock(repo, Ecto.Adapters.SQL, account_id)
 
       cond do
         current == nil ->
@@ -163,8 +269,8 @@ defmodule BillingCommerce.SubscriptionCheckout do
     end)
   end
 
-  defp lock(repo, account_id) do
-    case Ecto.Adapters.SQL.query!(
+  defp lock(repo, sql, account_id) do
+    case sql.query!(
            repo,
            "SELECT subscription_checkout FROM billing_accounts WHERE id = $1 FOR UPDATE",
            [account_id]

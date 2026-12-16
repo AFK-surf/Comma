@@ -1968,7 +1968,7 @@ defmodule SalixIM.ConversationDelivery do
        })
        when is_binary(id) and id != "",
        do: [
-         "- voice_cua_device_id: #{id} (target hint: call env.computer_use with this device_id; pass a known environment, or omit it to use the device's one computer_use_tool environment; none is unavailable, several need an explicit environment)"
+         "- voice_cua_device_id: #{id} (target hint: call env.computer_use directly with this device_id—skip device.list and action=\"help\", omit environment to use the device's sole computer_use_tool environment, batch deterministic multi-step UI actions in one action=\"actions\" call up to 20 steps, and skip redundant intermediate screenshots)"
        ]
 
   defp voice_cua_device_context_lines(_rec), do: []

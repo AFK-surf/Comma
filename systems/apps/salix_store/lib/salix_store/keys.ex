@@ -523,6 +523,11 @@ defmodule SalixStore.Keys do
     "ctl/im_slack_thread_bindings/#{group_id}/#{Crypto.hex(identity)}.json"
   end
 
+  def ctl_im_slack_triage_fork_handback(group_id, connect_id, channel_id, thread_ts) do
+    identity = Enum.join([connect_id, channel_id, thread_ts], ":")
+    "ctl/im_slack_triage_fork_handbacks/#{group_id}/#{Crypto.hex(identity)}.json"
+  end
+
   def ctl_im_telegram_task_topic(group_id, connect_id, conversation_id),
     do: "ctl/im_telegram_task_topics/#{group_id}/#{connect_id}/#{conversation_id}.json"
 

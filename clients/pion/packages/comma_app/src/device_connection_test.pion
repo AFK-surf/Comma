@@ -1,0 +1,82 @@
+// A computer's details in Settings › Devices (settings_devices.pion over DeviceSettings.tsx `facts`): how this app
+// reaches another computer's station now (Connection: Direct, Relay or Salix) first among them; never for this
+// computer, nor for one with no station or with nothing said of its connection.
+
+import "comma_app_state"
+import "comma_i18n"
+import "view"
+
+// (the page of `open`, its details unfolded, with stations and links given by id: the words shown)
+fn connection_details(rows : Array[(String, String, String)], open : String) -> Array[String] {
+  set_locale(comma_i18n::Locale::En)
+  let base = devices_fixture()
+  let out : Array[comma_app_state::DeviceRow] = []
+  for r in base.rows {
+    let mut row = r
+    for x in rows {
+      if x.0 == r.id {
+        row = comma_app_state::DeviceRow::{ ..r, station_id: x.1, link: x.2 }
+      }
+    }
+    out.push(row)
+  }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..base, rows: out })))
+  t.run_for(300.0)
+  let name = match base.row(open) { Some(r) => r.name; None => "" }
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", name)]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_details"))
+  t.run_for(600.0)
+  let words = drawn_words(t)
+  t.dispose()
+  words
+}
+
+test "Devices: another computer's Connection says how this app reaches it; this computer's, no station's or no word's never" {
+  for x in [("direct", "settings_devices_link_direct"), ("relay", "settings_devices_link_relay"), ("salix", "settings_devices_link_salix")] {
+    let w = connection_details([("mbp-2", "st_2", x.0)], "mbp-2")
+    debug_assert(w.contains(msg("settings_devices_fact_connection")) && w.contains(msg(x.1)), "Studio: Connection " + x.0)
+  }
+  for x in [(("mac-1", "st_1", "direct"), "mac-1", "this computer: never"), (("mbp-2", "", "direct"), "mbp-2", "no station: none"), (("mbp-2", "st_2", ""), "mbp-2", "nothing said: none")] {
+    let w = connection_details([x.0], x.1)
+    debug_assert(!w.contains(msg("settings_devices_fact_connection")) && !w.contains(msg("settings_devices_link_direct")), x.2)
+  }
+}
+
+test "Devices: unfolded details stay unfolded as the computers' connections change, Connection said anew each time" {
+  set_locale(comma_i18n::Locale::En)
+  let base = devices_fixture()
+  let with = fn(studio : (String, Bool), mine : String) -> comma_app_state::DevicesFeed {
+    let rows : Array[comma_app_state::DeviceRow] = []
+    for r in base.rows {
+      rows.push(if r.id == "mbp-2" { comma_app_state::DeviceRow::{ ..r, station_id: "st_2", link: studio.0, connected: studio.1 } } else { comma_app_state::DeviceRow::{ ..r, station_id: "st_1", link: mine } })
+    }
+    comma_app_state::DevicesFeed::{ ..base, rows }
+  }
+  let (m, t, _) = opened(comma_app_state::SettingsTab::Devices)
+  let load = fn(f : comma_app_state::DevicesFeed) {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(f)))
+    t.run_for(400.0)
+  }
+  load(with(("direct", true), ""))
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Studio")]))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_details"))
+  t.run_for(600.0)
+  let unfolded = fn() { drawn_words(t).contains(msg("settings_devices_device_id")) }
+  debug_assert(unfolded() && shows(t, msg("settings_devices_link_direct")), "unfolded: Direct")
+  load(with(("relay", true), ""))
+  debug_assert(unfolded() && shows(t, msg("settings_devices_link_relay")) && !shows(t, msg("settings_devices_link_direct")), "its way changed: still unfolded, Relay")
+  load(with(("relay", true), "direct"))
+  debug_assert(unfolded() && shows(t, msg("settings_devices_link_relay")), "another computer's changed: still unfolded")
+  load(with(("", false), "direct"))
+  debug_assert(unfolded() && !shows(t, msg("settings_devices_fact_connection")), "gone offline: still unfolded, no Connection")
+  // (another page, and back: folded)
+  let _ = settings_pop_subpage()
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Studio")]))
+  t.run_for(600.0)
+  debug_assert(!unfolded(), "back on its page: folded")
+  t.dispose()
+}

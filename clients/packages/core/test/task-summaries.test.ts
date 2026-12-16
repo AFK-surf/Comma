@@ -395,4 +395,67 @@ describe("a Task's own conversation", () => {
       archive_availability: { allowed: true, reason: null },
     });
   });
+
+  it("keeps status and status_pending atomic on rollback and emits a committed frame on settle", async () => {
+    const t = setup([
+      task("t1", { status: "active", updated_at: 10 }),
+      task("t2", { status: "active", updated_at: 10 }),
+    ]);
+    t.watch({ topic: "tasks", workspace: "" });
+    await t.time.pass(100);
+
+    const frames: Array<{ status: string; status_pending: boolean | undefined }> = [];
+    t.client.subscribe(
+      shown(["t1"]),
+      (value) => {
+        const s = (value as TaskSummariesValue | null)?.summaries.find(
+          (item) => item.id === "t1"
+        );
+        if (s) frames.push({ status: s.status, status_pending: s.status_pending });
+      },
+      () => undefined
+    );
+    await t.time.pass(50);
+    expect(frames.at(-1)).toEqual({ status: "active", status_pending: undefined });
+
+    // (a) Stage optimistic cancel, record another task before rollback, then roll back stage:
+    // no torn { status: "cancelled", status_pending: undefined } frame may ever be emitted.
+    const stageA = t.core.tasks.stage({
+      groupId: "g",
+      conversationId: "t1",
+      status: "cancelled",
+      version: 10,
+    });
+    await t.time.pass(100);
+    expect(frames.at(-1)).toEqual({ status: "cancelled", status_pending: true });
+
+    t.core.taskSummaries.record({
+      id: "t2",
+      group_id: "g",
+      kind: "agent_task",
+      status: "completed",
+      title: "Task t2",
+      updated_at: 11,
+    });
+    t.core.tasks.settle(stageA, false);
+    await t.time.pass(100);
+    expect(frames.at(-1)).toEqual({ status: "active", status_pending: undefined });
+    expect(
+      frames.some((f) => f.status === "cancelled" && f.status_pending !== true)
+    ).toBe(false);
+
+    // (b) Stage optimistic cancel and settle(accepted = true):
+    // even while the list status stays "cancelled", a committed frame with status_pending: undefined is emitted.
+    const stageB = t.core.tasks.stage({
+      groupId: "g",
+      conversationId: "t1",
+      status: "cancelled",
+      version: 10,
+    });
+    await t.time.pass(100);
+    expect(frames.at(-1)).toEqual({ status: "cancelled", status_pending: true });
+    t.core.tasks.settle(stageB, true);
+    await t.time.pass(100);
+    expect(frames.at(-1)).toEqual({ status: "cancelled", status_pending: undefined });
+  });
 });

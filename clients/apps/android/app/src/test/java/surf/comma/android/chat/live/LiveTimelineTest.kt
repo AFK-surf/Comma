@@ -348,8 +348,64 @@ class LiveTimelineTest {
         assertEquals(0, image.galleryIndex)
         assertEquals(rowId("m:msg_4#a1"), rows[0].id)
         assertEquals(rowId("m:msg_4#a2"), rows[1].id)
-        assertTrue(image.file.source is surf.comma.android.media.MediaSource.AgentResource)
+        val imageSource = image.file.source as surf.comma.android.media.MediaSource.MessageAttachment
+        assertEquals(1, imageSource.index)
+        assertEquals("a".repeat(32), imageSource.ref?.uuid)
         assertNull(rows.last().attachment!!.file.source)
+    }
+
+    @Test fun `non-downloadable blob attachment falls back to AgentResource`() {
+        val attachment = surf.comma.android.conversation.MessageAttachment(
+            blockType = "image",
+            blockIndex = -1,
+            fileName = "mirrored.png",
+            title = null,
+            mimeType = "image/png",
+            size = 200,
+            workspacePath = null,
+            widthPx = 100,
+            heightPx = 100,
+            blobRef = surf.comma.android.conversation.BlobRef("a".repeat(32), "b".repeat(64), 200),
+            agentId = "agt_router",
+            downloadable = false,
+        )
+        val routed = attachment.toChatAttachment("cnv_home", "msg_1", "image")
+        assertTrue(routed.file.source is surf.comma.android.media.MediaSource.AgentResource)
+    }
+
+    @Test fun `collaborative task timeline propagates host groupId onto attachment and workspace file sources`() {
+        val ref = JSONObject().put("kind", "blob").put("uuid", "a".repeat(32)).put("hash", "b".repeat(64)).put("size", 200)
+        val path = "/task/cnv_1/uploads/abcdefghijklmnopqrstuv-shot.png"
+        val confirmedFile = surf.comma.android.conversation.WorkspaceFile("shot.png", path, "image/png", 200, 120, 60)
+        val confirmedMsg = canonical(9, "agent", text("Here"),
+            block("file") { put("file_name", "agent-shot.png"); put("mime_type", "image/png"); put("blob_ref", ref) },
+        ) as TimelineEntry.Message
+        val confirmedWithFile = TimelineEntry.Message(
+            confirmedMsg.key,
+            confirmedMsg.message.copy(workspaceFiles = listOf(confirmedFile)),
+        )
+        val pendingWithFile = TimelineEntry.Pending(
+            "p:req-1",
+            PendingMessage(
+                clientRequestId = "req-1",
+                text = "uploading",
+                workspaceFiles = listOf(confirmedFile),
+                replyToMessageId = null,
+                createdAt = 100L,
+                status = PendingStatus.SENDING,
+            ),
+        )
+        val rows = mapConversation(state(confirmedWithFile, pendingWithFile).copy(groupId = "grp_host_b")).rows
+        val confirmedRow = rows.single { it.status == MessageStatus.COMPLETED && it.attachments.isNotEmpty() }
+        val imageSource = confirmedRow.attachments.single { it.file.fileName == "agent-shot.png" }
+            .file.source as surf.comma.android.media.MediaSource.MessageAttachment
+        val confirmedUploadSource = confirmedRow.attachments.single { it.file.fileName == "shot.png" }
+            .file.source as surf.comma.android.media.MediaSource.UploadedFile
+        val pendingUploadSource = rows.single { it.status == MessageStatus.PENDING && it.attachment != null }
+            .attachment!!.file.source as surf.comma.android.media.MediaSource.UploadedFile
+        assertEquals("grp_host_b", imageSource.groupId)
+        assertEquals("grp_host_b", confirmedUploadSource.groupId)
+        assertEquals(confirmedUploadSource, pendingUploadSource)
     }
 
     @Test fun `multiple images in one message group into one row with non-image attachments below`() {

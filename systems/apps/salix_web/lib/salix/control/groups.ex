@@ -564,6 +564,8 @@ defmodule Salix.Control.Groups do
                   :ok <- SalixAgent.DeviceSecrets.delete_group_data(id),
                   :ok <- SalixAgent.Tailnet.delete_group_data(id),
                   :ok <- SalixStore.TaskRoutingLearning.delete_group(id),
+                  {:ok, _epoch} <-
+                    SalixStore.CondensedWorkspaces.purge_group_standing_memories(id),
                   :ok <- SalixAgent.Colab.Account.retire_group_in_tx(group["tenant_id"], id),
                   do: Store.delete_record(Keys.ctl_group(id))
            end) do

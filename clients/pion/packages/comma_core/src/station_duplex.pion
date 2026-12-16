@@ -37,6 +37,7 @@ pub enum DuplexPhase {
 pub struct StationDuplexView {
   pub phase : DuplexPhase
   pub station : String
+  pub screens : Array[ListedScreen]
   pub listed : json::Json
   pub headers : Array[(String, String)]
   pub error : String
@@ -65,6 +66,7 @@ struct DuplexState {
   mut lists : Bool
   headers : Array[(String, String)]
   mut phase : DuplexPhase
+  screens : Array[ListedScreen]
   mut listed : json::Json
   mut answer_headers : Array[(String, String)]
   mut error : String
@@ -93,7 +95,7 @@ struct DuplexState {
 /// What is known of two-way stream `key` (nothing before it was asked, or once closed).
 pub fn Core::station_duplex(self : Core, key : String) -> Option[StationDuplexView] {
   match self.stations.duplexes.get(key) {
-    Some(d) => Some(StationDuplexView::{ phase: d.phase, station: d.station, listed: d.listed, headers: d.answer_headers, error: d.error, message: d.message, sent: d.id >= 0, written: d.written })
+    Some(d) => Some(StationDuplexView::{ phase: d.phase, station: d.station, screens: d.screens, listed: d.listed, headers: d.answer_headers, error: d.error, message: d.message, sent: d.id >= 0, written: d.written })
     None => None
   }
 }
@@ -143,7 +145,7 @@ fn Core::duplex_fail(self : Core, key : String, code : String, message : String)
 
 fn Core::new_duplex(self : Core, ws : String, station : String, screen : String, path : String, headers : Array[(String, String)], phase : DuplexPhase, timeout_ms~ : Int = comma_protocol::STATION_TIMEOUT_MS) -> DuplexState {
   self.stations.duplex_gen = self.stations.duplex_gen + 1
-  DuplexState::{ gen: self.stations.duplex_gen, ws, device: "", task: "", sandbox_ok: false, renew: -1, asking: -1, station, screen, path, lists: true, headers, phase, listed: json::Json::Null, answer_headers: [], error: "", message: "", id: -1, out: [], out_closed: false, body_sent: false, close_sent: false, written: 0L, paced: false, timeout_ms, inbox: [], refused: Bytes::new(0), status: 0 }
+  DuplexState::{ gen: self.stations.duplex_gen, ws, device: "", task: "", sandbox_ok: false, renew: -1, asking: -1, station, screen, path, lists: true, headers, phase, screens: [], listed: json::Json::Null, answer_headers: [], error: "", message: "", id: -1, out: [], out_closed: false, body_sent: false, close_sent: false, written: 0L, paced: false, timeout_ms, inbox: [], refused: Bytes::new(0), status: 0 }
 }
 
 /// Whether `screen` names a device of the computer's (an Android phone or a simulator: `isDevice`).
@@ -445,7 +447,12 @@ fn Core::screen_listed(self : Core, key : String, r : Result[json::Json, (String
     Some(json::Json::Array(items)) => {
       for item in items {
         match item.get("id") {
-          Some(json::Json::Str(id)) => if id == d.screen { shown = Some(item) }
+          Some(json::Json::Str(id)) => {
+            if id == d.screen { shown = Some(item) }
+            if id == "app" || id == "display" || screen_is_device(id) {
+              d.screens.push(listed_screen(id, item))
+            }
+          }
           _ => ()
         }
       }
@@ -583,7 +590,7 @@ fn Core::duplex_close(self : Core, key : String) -> Unit {
     match st.asked.get(id) {
       Some(c) =>
       match c.purpose {
-        StationPurpose::Duplex(k) | StationPurpose::ScreenList(k) => if k == key { mine.push(id) }
+        StationPurpose::Duplex(k) | StationPurpose::ScreenList(k) | StationPurpose::ScreenShutdown(k) => if k == key { mine.push(id) }
         _ => ()
       }
       None => ()
@@ -596,7 +603,7 @@ fn Core::duplex_close(self : Core, key : String) -> Unit {
   let keep : Array[StationCall] = []
   for c in st.queue {
     match c.purpose {
-      StationPurpose::Duplex(k) | StationPurpose::ScreenList(k) => if k != key { keep.push(c) }
+      StationPurpose::Duplex(k) | StationPurpose::ScreenList(k) | StationPurpose::ScreenShutdown(k) => if k != key { keep.push(c) }
       _ => keep.push(c)
     }
   }
@@ -612,4 +619,68 @@ fn Core::duplex_forget(self : Core) -> Unit {
   for key in self.stations.duplexes.keys() {
     self.duplex_fail(key, "cancelled", "")
   }
+}
+
+/// The choices returned with a view. Keep the instance with its capabilities.
+#derive(Eq)
+pub struct ListedScreen {
+  pub id : String
+  pub instance : String
+  pub title : String
+  pub agent : Bool
+  pub closable : Bool
+  pub buttons : Array[String]
+  pub poses : Array[String]
+}
+
+pub fn listed_screen(id : String, item : json::Json) -> ListedScreen {
+  let device = screen_is_device(id)
+  let caps = if device { item.get("capabilities").unwrap_or(json::Json::Null) } else { json::Json::Null }
+  let names = fn(field : String, allowed : Array[String]) -> Array[String] {
+    let out : Array[String] = []
+    match caps.get(field) {
+      Some(json::Json::Array(xs)) => {
+        for x in xs {
+          match x {
+            json::Json::Str(n) if allowed.contains(n) && !out.contains(n) => out.push(n)
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    out
+  }
+  let instance = match item.get("instance") { Some(json::Json::Str(i)) => i; _ => "" }
+  ListedScreen::{
+    id, instance,
+    title: match item.get("title") { Some(json::Json::Str(t)) => t; _ => "" },
+    agent: match item.get("agent") { Some(json::Json::Bool(b)) => b; _ => false },
+    closable: instance != "" && (match caps.get("closable") { Some(json::Json::Bool(b)) => b; _ => false }),
+    buttons: names("buttons", ["home", "lock", "volume", "rotate"]),
+    poses: names("poses", ["closed", "book", "open"]),
+  }
+}
+
+// One ordinary mesh ask. Its result has a separate lifetime from the video stream:
+// the station can end the picture before it answers the POST.
+fn Core::close_screen_device(self : Core, key : String, view : String, instance : String) -> Unit {
+  if key == "" || key == view { return }
+  self.duplex_close(key)
+  let d = self.new_duplex("", "", "", "", [], DuplexPhase::Opening)
+  self.stations.duplexes.set(key, d)
+  self.duplex_bump()
+  match self.stations.duplexes.get(view) {
+    Some(v) if v.phase == DuplexPhase::Open && v.task == "" && v.ws == self.current_workspace.unwrap_or("") => {
+      for row in v.screens {
+        if row.id == v.screen && row.instance == instance && row.closable {
+          let body = comma_protocol::encode(json::Json::obj([("instance", json::Json::Str(instance))]))
+          self.station_ask(v.ws, v.station, "POST", "/screens/" + comma_protocol::enc(v.screen) + "/close", Some(body), "", StationPurpose::ScreenShutdown(key))
+          return
+        }
+      }
+    }
+    _ => ()
+  }
+  self.duplex_fail(key, "invalid", "")
 }

@@ -609,7 +609,7 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
   let booting = fn() { m.session_gate.get() == comma_app_state::SessionGate::GateBooting }
   let local_compute_open = signals::signal(false)
   let _ = root.box(fn(shell : view::View) -> Unit {
-    let _ = shell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).moves_window(view::Live::Is(true))
+    let _ = shell.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_3xl, comma_tokens::space_xl, comma_tokens::space_3xl))).ground(view::Live::By(fn() { if booting() { comma_ui::window_ground() } else { comma_ui::colors().bg_primary } })).moves_window(view::Live::Is(true))
     // (P1-178: cold-start brand loader while session restoration is in flight; renders zero login copy)
     shell.show(booting, fn(b : view::View) -> Unit { brand_boot_stage(b) })
     // (a browser host, where Google draws its own control: LoginScreen.tsx LegacyLoginScreen)
@@ -623,7 +623,7 @@ pub fn login_page(root : view::View, m : comma_app_state::AppModel, layer? : com
 }
 
 // (P1-178: Electron mainWindowBoot.ts / CommaLogoAnimation.tsx cold-start brand loader: 36x36 Comma mark in
-// text-disabled centred on bg-primary with a 3.4s gentle pulse cycle on the window's 60 Hz steps (the logo's loop moves
+// text-disabled centred on the window ground with a 3.4s gentle pulse cycle on the window's 60 Hz steps (the logo's loop moves
 // as often; the resident clock's ten steps a second showed each one), static under reduced motion, no login copy)
 fn brand_boot_stage(shell : view::View) -> Unit {
   let _ = shell.box(fn(box : view::View) -> Unit {

@@ -73,12 +73,15 @@ defmodule SalixIM.GroupTriage.LarkSuite do
          message_id when message_id != "" <- text(message["message_id"]),
          true <- chat_id != "",
          true <- not bound_thread?(provider, connect, chat_id, thread_id) do
+      {sent_at_ms, sent_at_verified} = sent_at(message)
+
       GroupTriage.store_ambient(provider, tenant_id, connect_id, chat_id, thread_id, %{
         message_id: message_id,
         sender_id: text(get_in(sender, ["sender_id", "open_id"])),
         sender_name: "",
         text: message_text(message),
-        sent_at_ms: sent_at_ms(message)
+        sent_at_ms: sent_at_ms,
+        sent_at_verified: sent_at_verified
       })
     else
       _not_watched -> :ok
@@ -246,10 +249,10 @@ defmodule SalixIM.GroupTriage.LarkSuite do
     [title | lines] |> Enum.reject(&(&1 == "")) |> Enum.join("\n")
   end
 
-  defp sent_at_ms(message) do
+  defp sent_at(message) do
     case Integer.parse(text(message["create_time"])) do
-      {ms, ""} when ms > 0 -> ms
-      _missing -> SystemsClock.system_time(:millisecond)
+      {ms, ""} when ms > 0 -> {ms, true}
+      _missing -> {SystemsClock.system_time(:millisecond), false}
     end
   end
 

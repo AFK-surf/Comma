@@ -14,8 +14,15 @@ data class MediaBlobRef(val uuid: String, val hash: String, val size: Long) {
 }
 
 sealed interface MediaSource {
-    data class AgentResource(val agentId: String, val ref: MediaBlobRef) : MediaSource {
-        init { require(agentId.isNotBlank()) }
+    /** Host Group owning this media; null defaults to the signed-in session's own Group. */
+    val groupId: String?
+
+    data class AgentResource(
+        val agentId: String,
+        val ref: MediaBlobRef,
+        override val groupId: String? = null,
+    ) : MediaSource {
+        init { require(agentId.isNotBlank() && (groupId == null || groupId.isNotBlank())) }
     }
     /** A message's file by its place in it; [ref], when the server names its blob, is what its download is checked against. */
     data class MessageAttachment(
@@ -23,12 +30,19 @@ sealed interface MediaSource {
         val messageId: String,
         val index: Int,
         val ref: MediaBlobRef?,
+        override val groupId: String? = null,
     ) : MediaSource {
-        init { require(conversationId.isNotBlank() && messageId.isNotBlank() && index >= 0) }
+        init { require(conversationId.isNotBlank() && messageId.isNotBlank() && index >= 0 && (groupId == null || groupId.isNotBlank())) }
     }
     /** A file uploaded to the group, of any type: an image shows from the server's checked copy, any other plays or downloads. */
-    data class UploadedFile(val path: String) : MediaSource {
-        init { require(validUploadedPath(path)) { "Not an uploaded file path" } }
+    data class UploadedFile(
+        val path: String,
+        override val groupId: String? = null,
+    ) : MediaSource {
+        init {
+            require(validUploadedPath(path)) { "Not an uploaded file path" }
+            require(groupId == null || groupId.isNotBlank())
+        }
     }
 }
 
@@ -58,13 +72,14 @@ internal fun mediaDigest(vararg parts: String): String {
     return hash.digest().joinToString("") { "%02x".format(it) }
 }
 
-fun mediaCacheKey(session: AuthorizedSession, source: MediaSource): String {
+fun mediaCacheKey(session: AuthorizedSession, source: MediaSource, groupId: String? = null): String {
+    val resolvedGroup = groupId?.takeIf(String::isNotBlank) ?: source.groupId ?: session.id.groupId
     val identity = when (source) {
         is MediaSource.AgentResource -> mediaDigest("blob", source.ref.hash)
         is MediaSource.MessageAttachment -> mediaDigest("attachment", source.conversationId, source.messageId, source.index.toString(), source.ref?.hash ?: "")
         is MediaSource.UploadedFile -> mediaDigest("file", source.path)
     }
-    return mediaDigest(session.baseUrl.toString(), session.id.accountId, session.id.generation, session.id.groupId, identity)
+    return mediaDigest(session.baseUrl.toString(), session.id.accountId, session.id.generation, resolvedGroup, identity)
 }
 
 /** Reserved for a later local-file video renderer; no player is instantiated by this module. */

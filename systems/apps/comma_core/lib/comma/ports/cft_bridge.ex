@@ -358,6 +358,15 @@ defmodule Comma.Ports.CftBridge do
               opts :: map()
             ) :: {:ok, member_write_result()} | {:error, term()}
 
+  @callback checkout_team_seats(admin_principal(), org_ref(), map(), String.t()) ::
+              {:ok, map()} | {:error, term()}
+  @callback change_team_seats(admin_principal(), org_ref(), map()) ::
+              {:ok, map()} | {:error, term()}
+  @callback team_seat_portal(admin_principal(), org_ref(), String.t()) ::
+              {:ok, map()} | {:error, term()}
+
+  @optional_callbacks checkout_team_seats: 4, change_team_seats: 3, team_seat_portal: 3
+
   @optional_callbacks invite_team_member: 4,
                       update_team_member_role: 5,
                       update_team_member_cap: 5,
@@ -619,6 +628,15 @@ defmodule Comma.Ports.CftBridge do
   def leave_org(principal, org_ref, opts),
     do: dispatch(:leave_org, [principal, org_ref, opts])
 
+  def checkout_team_seats(principal, org_ref, params, return_url),
+    do: dispatch(:checkout_team_seats, [principal, org_ref, params, return_url])
+
+  def change_team_seats(principal, org_ref, params),
+    do: dispatch(:change_team_seats, [principal, org_ref, params])
+
+  def team_seat_portal(principal, org_ref, return_url),
+    do: dispatch(:team_seat_portal, [principal, org_ref, return_url])
+
   def invite_team_member(principal, org_ref, params, opts),
     do: dispatch(:invite_team_member, [principal, org_ref, params, opts])
 
@@ -679,9 +697,10 @@ defmodule Comma.Ports.CftBridge do
   @callback member_im_policy(org_id :: String.t()) ::
               {:ok,
                %{
-                 require_directory_email_match: boolean(),
-                 personal_im_attribution_suffix: boolean(),
-                 disabled_personal_im_capabilities: [String.t()]
+                 :require_directory_email_match => boolean(),
+                 :personal_im_attribution_suffix => boolean(),
+                 :disabled_personal_im_capabilities => [String.t()],
+                 optional(:standing_memory_enabled) => boolean()
                }}
               | {:error, term()}
   @optional_callbacks verify_swarm_task_request: 2,
@@ -692,7 +711,8 @@ defmodule Comma.Ports.CftBridge do
   @default_member_im_policy %{
     require_directory_email_match: false,
     personal_im_attribution_suffix: false,
-    disabled_personal_im_capabilities: []
+    disabled_personal_im_capabilities: [],
+    standing_memory_enabled: true
   }
 
   def verify_swarm_task_request(request, purpose),
@@ -717,7 +737,8 @@ defmodule Comma.Ports.CftBridge do
          %{
            require_directory_email_match: policy[:require_directory_email_match] == true,
            personal_im_attribution_suffix: policy[:personal_im_attribution_suffix] == true,
-           disabled_personal_im_capabilities: disabled
+           disabled_personal_im_capabilities: disabled,
+           standing_memory_enabled: Map.get(policy, :standing_memory_enabled, true) != false
          }}
 
       {:error, _reason} = error ->

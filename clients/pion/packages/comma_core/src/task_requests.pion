@@ -101,6 +101,10 @@ struct TaskRequests {
   seq : Map[String, Int]
   reading : Map[String, ReqRead]
   failures : Map[String, Int]
+  mut swarm_older : Option[comma_protocol::SwarmSentPage]
+  mut swarm_loading : Bool
+  mut swarm_more_seq : Int
+  mut swarm_detail_seq : Int
   swarm_off_at : Map[String, Int64]
   // The pages live in the order they started (`liveTopics`), by how many views each is watched, and the eviction timer
   // of those no view watches any more (`idle`).
@@ -171,6 +175,10 @@ fn new_task_requests() -> TaskRequests {
     seq: Map::new(),
     reading: Map::new(),
     failures: Map::new(),
+    swarm_older: None,
+    swarm_loading: false,
+    swarm_more_seq: 0,
+    swarm_detail_seq: 0,
     swarm_off_at: Map::new(),
     topics: [],
     watch: Map::new(),
@@ -321,6 +329,7 @@ fn Core::requests_stop(self : Core, prefer : String) -> Unit {
     Some(p) => p.workspace
     None => None
   }
+  if prefer == "" { t.clear_swarm() }
   t.shown.remove(prefer)
   t.failures.remove(prefer)
   match ws {
@@ -662,7 +671,11 @@ fn Core::requests_part_came(self : Core, r : ReqRead) -> Unit {
   let sent = part_value(r.got.get("sent"), comma_protocol::decode_sent_task_requests)
   let links = part_value(r.got.get("links"), comma_protocol::decode_provider_links)
   let own = part_value(r.got.get("own"), comma_protocol::decode_own_mode)
-  let swarm_sent = part_value(r.got.get("swarm_sent"), comma_protocol::decode_swarm_sent)
+  if r.prefer == "" && ws != was.workspace { t.clear_swarm() }
+  let swarm_sent = match part_value(r.got.get("swarm_sent"), comma_protocol::decode_swarm_sent) {
+    Some(first) => Some(merge_swarm(first, if r.prefer == "" { t.swarm_older } else { None }))
+    None => None
+  }
   let swarm_targets = part_value(r.got.get("swarm_targets"), comma_protocol::decode_swarm_targets)
   let cft_links = part_value(r.got.get("cft_links"), comma_protocol::decode_cft_personal_links)
   let blocks = part_value(r.got.get("blocks"), comma_protocol::decode_request_people)
@@ -905,6 +918,7 @@ pub fn Core::requests_busy_keys(self : Core) -> Array[String] {
 /// The views with a change in flight under the Account open now (each one's own `busy`).
 pub fn Core::requests_busy_origins(self : Core) -> Array[String] {
   let out : Array[String] = []
+  if self.treq.swarm_loading { out.push("settings") }
   for id in self.treq.calls.keys() {
     match self.treq.calls.get(id) {
       Some(c) =>
@@ -1355,6 +1369,7 @@ fn Core::requests_forget_account(self : Core) -> Unit {
   t.shown.clear()
   t.extras.clear()
   t.failures.clear()
+  t.clear_swarm()
   t.swarm_off_at.clear()
   // (the changes in flight end by themselves, when their requests do: a call is its Account instance's, so the new
   // one's are neither held up nor shown busy by them; the results were the Account's)
@@ -1378,4 +1393,98 @@ fn people_ordered(cs : Array[comma_protocol::Contact]) -> Array[comma_protocol::
     out.insert(at, c)
   }
   out
+}
+
+// The current workspace's older pages survive a stream reread. As in useTaskRequestsCategory, the
+// newest page wins on overlap, while the oldest page owns the continuation cursor.
+fn TaskRequests::clear_swarm(self : TaskRequests) -> Unit {
+  self.swarm_older = None
+  self.swarm_loading = false
+  self.swarm_more_seq += 1
+  self.swarm_detail_seq += 1
+}
+
+fn merge_swarm(first : comma_protocol::SwarmSentPage, older : Option[comma_protocol::SwarmSentPage]) -> comma_protocol::SwarmSentPage {
+  let seen : Map[String, Bool] = Map::new()
+  let data : Array[comma_protocol::SwarmRequest] = []
+  let add = fn(page : comma_protocol::SwarmSentPage) {
+    for row in page.data {
+      if !seen.contains(row.id) {
+        seen.set(row.id, true)
+        data.push(row)
+      }
+    }
+  }
+  add(first)
+  let next_cursor = match older {
+    Some(page) => { add(page); page.next_cursor }
+    None => first.next_cursor
+  }
+  comma_protocol::SwarmSentPage::{ data, next_cursor }
+}
+
+fn Core::read_swarm(self : Core, value : String, more : Bool) -> Unit {
+  let ws = self.current_workspace.unwrap_or("")
+  let page = self.requests_page("")
+  if ws == "" || page.workspace != Some(ws) || value == "" { return }
+  let t = self.treq
+  let path = if more {
+    if t.swarm_loading || (match page.swarm_sent { Some(p) => p.next_cursor != value; None => true }) { return }
+    t.swarm_more_seq += 1
+    comma_protocol::swarm_requests_before_path(ws, value)
+  } else {
+    t.swarm_detail_seq += 1
+    comma_protocol::swarm_request_detail_path(ws, value)
+  }
+  let seq = if more { t.swarm_more_seq } else { t.swarm_detail_seq }
+  let sent = self.live_request("GET", path, None, LiveReq::SwarmRead(ws, value, more, seq))
+  if more && sent {
+    t.swarm_loading = true
+    self.bump_extra()
+  }
+}
+
+fn Core::swarm_answer(self : Core, gen : Int, ws : String, value : String, more : Bool, seq : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  let t = self.treq
+  // A lease change can discard the answer without ending the account's Settings page.
+  // Release only the read that set it busy, even if the data is now stale.
+  if more && t.swarm_loading && t.swarm_more_seq == seq {
+    t.swarm_loading = false
+    self.bump_extra()
+  }
+  if gen != self.lease_gen() || self.requests_page("").workspace != Some(ws) || self.current_workspace != Some(ws) { return }
+  if more && t.swarm_more_seq != seq { return }
+  let failed = fn(code : String) {
+    if more { self.requests_result(ws, "more_swarm", Some(code), None, origins=["settings"]) }
+  }
+  self.on_product(gen, r, timed_out, fn(j : json::Json) {
+    let page = self.requests_page("")
+    let sent = match page.swarm_sent { Some(p) => p; None => return }
+    let next = if more {
+      if sent.next_cursor != value { return }
+      match comma_protocol::decode_swarm_sent(j, "$") {
+        Ok(p) => {
+          t.swarm_older = Some(match t.swarm_older { Some(old) => merge_swarm(old, Some(p)); None => p })
+          merge_swarm(sent, Some(p))
+        }
+        Err(_) => { failed("invalid"); return }
+      }
+    } else {
+      if t.swarm_detail_seq != seq { return }
+      match comma_protocol::decode_swarm_request(j, "$") {
+        Ok(row) if row.id == value => {
+          let replace = fn(p : comma_protocol::SwarmSentPage) {
+            let data : Array[comma_protocol::SwarmRequest] = []
+            for old in p.data { data.push(if old.id == value { row } else { old }) }
+            comma_protocol::SwarmSentPage::{ ..p, data }
+          }
+          match t.swarm_older { Some(old) => t.swarm_older = Some(replace(old)); None => () }
+          replace(sent)
+        }
+        _ => return
+      }
+    }
+    t.shown.set("", RequestsPage::{ ..page, swarm_sent: Some(next) })
+    self.bump_extra()
+  }, fn(e : comma_protocol::ApiError) { failed(e.code) })
 }

@@ -1,0 +1,265 @@
+// An element picked on a page of the Chat Sidebar's browser to ask about (ChatSidebar.tsx `toggleInspection`,
+// BrowserInspectionComposer.tsx), over a host scripted here: Select element where the host picks, pressed while the
+// page picks; an element picked docks Ask about this element under the page, which gives it the room; sent, it is
+// staged in the chat with its picture (or alone) and the page picks on; a message with no room said, the element and the
+// words kept; its close and Escape in it pick again; the button again, Escape on the page, the page going elsewhere,
+// another tab or workspace end the picking.
+
+import "comma_app_state"
+import "pixels"
+import "ui"
+import "view"
+
+// What the scripted picker was asked: the tabs started and cancelled, and who is told how each start ended.
+struct ScriptedPicker {
+  starts : Array[Int]
+  cancels : Array[Int]
+  tolds : Array[(BrowserPicked) -> Unit]
+}
+
+fn bi_picker() -> ScriptedPicker {
+  let p = ScriptedPicker::{ starts: [], cancels: [], tolds: [] }
+  set_browser_inspect(Some(BrowserInspectPort::{
+    start: fn(tab : Int, told : (BrowserPicked) -> Unit) {
+      p.starts.push(tab)
+      p.tolds.push(told)
+    },
+    cancel: fn(tab : Int) { p.cancels.push(tab) },
+  }))
+  p
+}
+
+fn ScriptedPicker::tells(self : ScriptedPicker, r : BrowserPicked) -> Unit {
+  (self.tolds[self.tolds.length() - 1])(r)
+}
+
+fn bi_pick(png~ : Option[Bytes] = None) -> BrowserPick {
+  BrowserPick::{ inspection_id: "i-1", title: "Shop", url: "https://shop.example/a", selector: "#buy", tag: "button", attributes: [("id", "buy")], rect: (10.0, 20.0, 80.0, 30.0), text: "Buy", html: "<button id=\"buy\">Buy</button>", png }
+}
+
+fn bi_attached(fx : Array[comma_app_state::Effect]) -> Array[String] {
+  let out : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(_, files, _)) => {
+        for f in files {
+          out.push(f.1)
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn bi_rig() -> (ScriptedBrowser, ScriptedPicker, comma_app_state::AppModel, Array[comma_app_state::Effect], ui::Tester, Int) {
+  let host = bg_host()
+  let picker = bi_picker()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+  rs_page(m, "https://shop.example/a")
+  let t = page(m)
+  t.run_for(400.0)
+  (host, picker, m, fx, t, bg_tab(m).id)
+}
+
+fn bi_done(t : ui::Tester) -> Unit {
+  t.dispose()
+  set_browser_view(None)
+  set_browser_inspect(None)
+}
+
+test "browser inspect: Select element only where the host picks; pressed while the page picks, the button again ends it" {
+  let _ = bg_host()
+  set_browser_inspect(None)
+  let m0 = comma_app_state::AppModel::new(tasks=[])
+  rs_page(m0, "https://shop.example/a")
+  let t0 = page(m0)
+  t0.run_for(400.0)
+  debug_assert(t0.query(view::Role::Button, label="Select element", within=bg_bar(t0)) is None, "a host that cannot pick: no button")
+  bi_done(t0)
+  let (_, picker, _, _, t, id) = bi_rig()
+  debug_assert(!bg_nav(t, "Select element").disabled, "a loaded http(s) page: on")
+  bg_press(t, "Select element")
+  t.run_for(200.0)
+  debug_assert(picker.starts == [id] && bg_nav(t, "Cancel element selection").rect.2 > 0.0, "the page picks, the button says so")
+  bg_press(t, "Cancel element selection")
+  t.run_for(200.0)
+  debug_assert(picker.cancels == [id] && t.query(view::Role::Button, label="Cancel element selection", within=bg_bar(t)) is None, "ended, its outline let go of")
+  bi_done(t)
+}
+
+test "browser inspect: an element picked docks Ask about this element under the page; sent, it is staged in the chat and the page picks on" {
+  let (_, picker, m, fx, t, id) = bi_rig()
+  let before = t.get(view::Role::Group, label="web view \{id}").rect
+  bg_press(t, "Select element")
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  t.run_for(400.0)
+  let dock = t.get(view::Role::Group, label="Ask about this element").rect
+  let after = t.get(view::Role::Group, label="web view \{id}").rect
+  debug_assert(after.1 + after.3 <= dock.1 + 0.5 && after.3 < before.3 && dock.3 > 0.0, "the page gives the dock its room, nothing over the web view: \{after.1} \{after.3} \{dock.1}")
+  debug_assert(t.find("<button>").is_some() && t.find("#buy").is_some(), "the element's tag and selector")
+  t.type_text("why so big")
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let notes = m.more.screen_notes.get()
+  debug_assert(notes.length() == 1 && notes[0].thread == "home" && notes[0].note == "why so big", "staged in the sidebar's chat with its note")
+  match notes[0].element {
+    Some(e) => debug_assert(!e.pictured && e.selector == "#buy" && e.tag == "button", "an element with no picture")
+    None => abort("an element's selection")
+  }
+  debug_assert(bi_attached(fx).length() == 0 && m.unpictured_elements_for("home").length() == 1, "no file: a tile of its own")
+  debug_assert(picker.starts.length() == 2 && t.query(view::Role::Group, label="Ask about this element") is None, "the page picks on, the dock gone")
+  // (one with its picture: a file of the message named as Electron names it)
+  picker.tells(BrowserPicked::Picked(bi_pick(png=Some(Bytes::new(16)))))
+  t.run_for(400.0)
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(bi_attached(fx) == ["inspected-element.png"] && m.more.screen_notes.get().length() == 2 && picker.starts.length() == 3, "its picture attached, sent with nothing written, picks on")
+  bi_done(t)
+}
+
+test "browser inspect: a message with no room said, the element and the words kept for another try; Escape in the dock picks again" {
+  let (_, picker, m, fx, t, id) = bi_rig()
+  let full : Array[(String, String, Int64)] = []
+  for i in 0..<comma_app_state::ATTACHMENTS_MAX {
+    full.push(("k-" + i.to_string(), "f.txt", 4L))
+  }
+  let (af, _) = comma_app_state::Attachments::new().add(full, true)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with("home", af)))))
+  bg_press(t, "Select element")
+  picker.tells(BrowserPicked::Picked(bi_pick(png=Some(Bytes::new(16)))))
+  t.run_for(400.0)
+  t.type_text("why")
+  t.key(ui::key_enter)
+  t.run_for(200.0)
+  debug_assert(t.find(msg("chat_selections_full")).is_some() && bi_attached(fx).length() == 0 && m.more.screen_notes.get().length() == 0, "said full, nothing staged, no orphan note")
+  debug_assert(picker.starts.length() == 1 && t.query(view::Role::Group, label="Ask about this element") is Some(_) && t.find("<button>").is_some() && t.get(view::Role::TextField, label="Ask about this element\u{2026}").value == "why", "not taken: the element and its words stay, the page does not pick on")
+  // (a file taken away, the same words go: the host takes the picture as the bridge does)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new()))))
+  m.on_effect(fn(e : comma_app_state::Effect) {
+    fx.push(e)
+    match e {
+      comma_app_state::Effect::More(comma_app_state::MoreCmd::Attach(th, files, _)) => {
+        let took : Array[(String, String, Int64)] = []
+        for f in files {
+          took.push((f.0, f.1, f.2.length().to_int64()))
+        }
+        let (a, _) = comma_app_state::Attachments::new().add(took, true)
+        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::new().with(th, a)))))
+      }
+      _ => ()
+    }
+  })
+  t.run_for(100.0)
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  let notes = m.more.screen_notes.get()
+  debug_assert(notes.length() == 1 && notes[0].note == "why" && bi_attached(fx) == ["inspected-element.png"] && picker.starts.length() == 2, "sent on the second try, the page picks on")
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  t.run_for(400.0)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label="Ask about this element") is None && picker.starts.length() == 3 && picker.cancels.length() == 0 && m.more.screen_notes.get().length() == 1, "Escape in the dock lets the element go and picks again (`reselect`)")
+  debug_assert(bg_nav(t, "Cancel element selection").rect.2 > 0.0, "still picking")
+  // (the dock's close as Escape)
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  t.run_for(400.0)
+  t.click(view::Role::Button, label=msg("common_close"), within=t.get(view::Role::Group, label="Ask about this element"))
+  t.run_for(400.0)
+  debug_assert(t.query(view::Role::Group, label="Ask about this element") is None && picker.starts.length() == 4 && picker.cancels.length() == 0, "its close picks again")
+  // (the toolbar's button ends it)
+  bg_press(t, "Cancel element selection")
+  t.run_for(200.0)
+  debug_assert(picker.cancels == [id] && t.query(view::Role::Button, label="Select element", within=bg_bar(t)) is Some(_), "the button ends the picking")
+  // (Escape on the page: the page ends it, nothing cancelled again)
+  bg_press(t, "Select element")
+  picker.tells(BrowserPicked::PickCancelled)
+  t.run_for(200.0)
+  debug_assert(picker.cancels.length() == 1 && t.query(view::Role::Button, label="Select element", within=bg_bar(t)) is Some(_), "the page left it")
+  bi_done(t)
+}
+
+test "browser inspect: while an element is asked about, the Agent's control pill is away; the dock gone, it is back" {
+  let (_, picker, m, _, t, id) = bi_rig()
+  let before = t.get(view::Role::Group, label="web view \{id}").rect.3
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, Some(comma_app_state::BrowserControl::ByAgent))))
+  t.run_for(400.0)
+  let pill = fn() { t.query(view::Role::Toolbar, label=msg("chat_browser_status_agent")) is Some(_) }
+  let dock = fn() { t.query(view::Role::Group, label="Ask about this element") is Some(_) }
+  let page_h = fn() { t.get(view::Role::Group, label="web view \{id}").rect.3 }
+  let with_pill = page_h()
+  debug_assert(pill() && (before - with_pill).abs() < 0.5, "the Agent pill leaves the page whole")
+  bg_press(t, "Select element")
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  t.run_for(400.0)
+  let docked = t.get(view::Role::Group, label="Ask about this element").rect
+  let web = t.get(view::Role::Group, label="web view \{id}").rect
+  debug_assert(dock() && !pill() && (docked.1 - (web.1 + web.3)).abs() < 0.5, "the dock under the page, no pill between or beside it")
+  // (Escape in the dock: picking again, the pill back)
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!dock() && pill() && (page_h() - with_pill).abs() < 0.5, "the dock gone: the pill back, the page as tall as before")
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  t.run_for(400.0)
+  debug_assert(dock() && !pill(), "another element: away again")
+  t.type_text("why")
+  t.key(ui::key_enter)
+  t.run_for(400.0)
+  debug_assert(!dock() && pill() && m.more.screen_notes.get().length() == 1, "sent: the pill back")
+  bi_done(t)
+}
+
+test "browser inspect: the page going elsewhere, another workspace or the panel going end the picking; an answer after it reaches nothing" {
+  let (host, picker, _, _, t, id) = bi_rig()
+  bg_press(t, "Select element")
+  t.run_for(100.0)
+  host.says(id, bg_at("https://shop.example/b"))
+  t.run_for(200.0)
+  debug_assert(picker.cancels == [id] && t.query(view::Role::Button, label="Select element", within=bg_bar(t)) is Some(_), "another address: ended")
+  picker.tells(BrowserPicked::Picked(bi_pick()))
+  t.run_for(200.0)
+  debug_assert(t.query(view::Role::Group, label="Ask about this element") is None, "the pick before reaches nothing")
+  bg_press(t, "Select element")
+  t.run_for(100.0)
+  t.dispose()
+  debug_assert(picker.cancels == [id, id], "the panel gone: ended")
+  set_browser_view(None)
+  set_browser_inspect(None)
+  let (_, picker2, m2, _, t2, id2) = bi_rig()
+  bg_press(t2, "Select element")
+  t2.run_for(100.0)
+  m2.ui.workspace_id.set("ws-2")
+  t2.run_for(200.0)
+  debug_assert(picker2.cancels == [id2], "another workspace: ended")
+  bi_done(t2)
+}
+
+test "browser inspect: reload and changing tabs cancel without waiting for page metadata" {
+  let (_, picker, m, _, t, id) = bi_rig()
+  bg_press(t, "Select element")
+  t.run_for(200.0)
+  bg_press(t, msg("mini_app_reload"))
+  debug_assert(picker.cancels == [id], "reload cancelled immediately")
+  t.run_for(400.0)
+  bg_press(t, "Select element")
+  t.run_for(200.0)
+  rs_page(m, "https://shop.example/other")
+  t.run_for(500.0)
+  debug_assert(bg_tab(m).id != id && picker.cancels == [id, id], "previous tab cancelled")
+  bi_done(t)
+}
+
+test "browser inspect: crop at twice the CSS scale clips at the viewport and keeps the selected pixels" {
+  let png = sp_quarters_png()
+  let cut = match browser_pick_crop(png, 20.0, (10.0, -1.0, 15.0, 6.0)) {
+    Some(b) => b
+    None => abort("missing visible quadrant")
+  }
+  match pixels::decode_png(cut) {
+    Some((w, h, px)) => debug_assert(w == 20 && h == 10 && px[1].to_int() == 200, "green top right")
+    None => abort("invalid cropped PNG")
+  }
+  debug_assert(browser_pick_crop(png, 20.0, (21.0, 2.0, 3.0, 4.0)) is None, "offscreen: DOM only")
+}

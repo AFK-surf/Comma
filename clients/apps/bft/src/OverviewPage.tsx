@@ -14,7 +14,6 @@ import type {
 import { writeErrorMessage } from "./dialogs";
 import { formatCompact, formatInteger, formatRelative } from "./format";
 import { coverageMetric } from "./GroupCoverageMetric";
-import { HireOperatorDialog } from "./HireOperatorDialog";
 import { MetricCards } from "./MetricCards";
 import { messages } from "./messages";
 import { orgHref, projectHref } from "./navSpec";
@@ -32,28 +31,17 @@ export function OverviewPage({
   canViewHealth = false,
   canViewCoverage = false,
   canViewUsage = false,
-  viewerId,
 }: {
   org: string;
   orgName: string | undefined;
-  /** The signed-in member, once known: the default lead of a hire. */
-  viewerId?: string | undefined;
   overview: Resource<BftOverview>;
   onRetry: () => void;
   canViewHealth?: boolean;
   canViewCoverage?: boolean;
   canViewUsage?: boolean;
 }) {
-  const [hiring, setHiring] = useState(false);
   return (
     <div className="bft-page">
-      {hiring && viewerId ? (
-        <HireOperatorDialog
-          onClose={() => setHiring(false)}
-          org={org}
-          viewerId={viewerId}
-        />
-      ) : null}
       <div className="bft-page-header">
         <div className="bft-page-heading">
           <h1>{t.title}</h1>
@@ -64,21 +52,12 @@ export function OverviewPage({
             {t.inviteMembers}
           </a>
           <a
-            className="bft-btn"
+            className="bft-btn bft-btn-primary"
             href={orgHref(org, "/projects")}
             onClick={spaLinkClick}
           >
             {t.createAgentSwarm}
           </a>
-          {viewerId ? (
-            <button
-              className="bft-btn bft-btn-primary"
-              onClick={() => setHiring(true)}
-              type="button"
-            >
-              {messages.operators.hire}
-            </button>
-          ) : null}
         </div>
       </div>
       {overview.state === "error" ? (

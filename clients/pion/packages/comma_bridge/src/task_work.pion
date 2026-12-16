@@ -116,6 +116,8 @@ fn Bridge::task_work_effect(self : Bridge, c : comma_app_state::WorkCmd) -> Unit
   match c {
     comma_app_state::WorkCmd::ReadTask(t) => go(comma_core::TaskWorkCmd::ReadTask(t))
     comma_app_state::WorkCmd::ReadChanges(t, of) => go(comma_core::TaskWorkCmd::ReadChanges(t, of))
+    comma_app_state::WorkCmd::ReadRecord(t) => go(comma_core::TaskWorkCmd::ReadHistory(t))
+    comma_app_state::WorkCmd::ReadEarlierRecord(t) => go(comma_core::TaskWorkCmd::ReadEarlierHistory(t))
     comma_app_state::WorkCmd::OpenPull(t, draft) => go(comma_core::TaskWorkCmd::OpenPull(t, draft))
     comma_app_state::WorkCmd::UpdatePull(t, title, body, ready) => go(comma_core::TaskWorkCmd::UpdatePull(t, title, body, ready))
     comma_app_state::WorkCmd::MergePull(t, n, head) => go(comma_core::TaskWorkCmd::MergePull(t, n, head))
@@ -214,6 +216,33 @@ fn changes_view(c : comma_protocol::CodingChanges) -> comma_app_state::ChangesVi
   comma_app_state::ChangesView::{ github: c.source == "github", base: c.base, branch: c.branch, files, commits, uncommitted: c.uncommitted }
 }
 
+fn usage_view(u : Option[comma_protocol::CodingUsage]) -> Option[comma_app_state::CodingUsageView] {
+  match u {
+    Some(x) => Some(comma_app_state::CodingUsageView::{ calls: x.calls, input: x.input, cached: x.cached, output: x.output, partial: x.partial, slots: x.slots })
+    None => None
+  }
+}
+
+// (a coding Session's history as its record shows it: each request with the steps taken after it; steps read before any
+// request make one of their own (CodingSession.tsx `requestsOf`))
+fn record_view(h : comma_protocol::CodingHistory) -> comma_app_state::CodingRecordView {
+  let requests : Array[comma_app_state::CodingRequestView] = []
+  for item in h.items {
+    if item.kind == "received" {
+      requests.push(comma_app_state::CodingRequestView::{ key: item.id, text: Some(item.text), at_ms: item.at_ms, steps: [] })
+    } else if item.kind == "group" {
+      if requests.length() == 0 {
+        requests.push(comma_app_state::CodingRequestView::{ key: item.id, text: None, at_ms: 0L, steps: [] })
+      }
+      let steps = requests[requests.length() - 1].steps
+      for s in item.steps {
+        steps.push(comma_app_state::CodingStepView::{ id: s.id, thinking: s.thinking, text: s.text, tool: s.tool, hint: s.hint, body_kind: s.body_kind, body: s.body, path: s.path, lines: s.lines, result: s.result, pending: s.pending, failed: s.failed, duration_ms: s.duration_ms })
+      }
+    }
+  }
+  comma_app_state::CodingRecordView::{ available: h.available, start: h.start, requests, usage: usage_view(h.usage) }
+}
+
 // (whether the Task's Agent is in a turn: its participants, or the open conversation's status)
 fn Bridge::task_working(self : Bridge, task : String) -> Bool {
   for p in self.ports.core.task_participants(task) {
@@ -232,7 +261,7 @@ fn Bridge::coding_of(self : Bridge, task : String, working : Bool) -> Option[com
   let sandbox = match core.task_edit(task).run {
     Some(r) =>
       match r.sandbox {
-        Some(s) => Some(comma_app_state::SandboxView::{ owner: s.owner, name: s.name, base: s.base_ref, branch: s.branch, state: s.state, reason: s.reason, screen_owner: s.screen_owner, totals: s.changes, pull: opt_pull(s.pull) })
+        Some(s) => Some(comma_app_state::SandboxView::{ owner: s.owner, name: s.name, base: s.base_ref, branch: s.branch, state: s.state, reason: s.reason, screen_owner: s.screen_owner, totals: s.changes, pull: opt_pull(s.pull), usage: usage_view(s.usage) })
         None => None
       }
     None => None
@@ -254,6 +283,9 @@ fn Bridge::coding_of(self : Bridge, task : String, working : Bool) -> Option[com
     pull: opt_pull(w.pull),
     busy: w.busy,
     opening: w.opening,
+    record: match w.history { Some(h) => Some(record_view(h)); None => None },
+    record_failed: w.history_failed,
+    record_earlier: w.history_earlier,
   })
 }
 

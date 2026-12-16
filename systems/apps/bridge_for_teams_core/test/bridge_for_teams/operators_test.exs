@@ -545,13 +545,16 @@ defmodule BridgeForTeams.OperatorsTest do
     settle_create_rows!(project)
     assert [{:ok, :converged}] = run_bootstrap!(project)
 
-    assert file(project, "/OPERATOR.md") =~ @charter
-    # The same rule of what needs the lead's yes first as the instructions.
-    assert file(project, "/OPERATOR.md") =~
-             "You only interact directly with members of #{org.name}"
+    profile = file(project, "/OPERATOR.md")
+    assert profile =~ project.name
+    assert profile =~ org.name
+    assert profile =~ "Customer support and feedback"
+    assert profile =~ owner.email
+    assert profile =~ project.operator_charter
+    assert profile =~ "Linear"
+    # Keep the handover profile compact for this short charter and one plugin.
+    assert byte_size(profile) < 4_096
 
-    refute file(project, "/OPERATOR.md") =~ "only work in internal chats"
-    refute file(project, "/OPERATOR.md") =~ "never try to message chats with outside members"
     assert file(project, "/PLAN.md") =~ "First-month plan"
     # Its memory is the Router's native memory file; no workspace copy.
     assert file(project, "/memory/semantic/agent.md") =~ "Corrections and team habits"
@@ -617,10 +620,10 @@ defmodule BridgeForTeams.OperatorsTest do
     assert Repo.get!(Project, project.id).operator_charter == @charter
     assert length(bootstrap_rows(project)) == rows
 
-    # Making an existing Swarm an Operator ignores it like a hire.
+    # Upgrading a plain Swarm to an Operator is closed.
     {:ok, plain} = Projects.create_project(org.id, %{"name" => "Ops"}, creator_user_id: owner.id)
 
-    assert {:ok, %Project{operator_probation_days: 0, operator_probation_ends_at: nil}} =
+    assert {:error, :not_operator} =
              Operators.update_operator(org, plain, owner, %{
                "role_template" => "compute_ops",
                "charter" => "Watch GPU spend.",
@@ -807,7 +810,7 @@ defmodule BridgeForTeams.OperatorsTest do
     assert length(Client.calls(:create_schedule)) == creates
   end
 
-  test "an existing Swarm becomes an Operator and is bootstrapped like a hire",
+  test "upgrading a plain Swarm to an Operator is refused",
        %{org: org, owner: owner} do
     {:ok, project} =
       Projects.create_project(org.id, %{"name" => "Ops"}, creator_user_id: owner.id)
@@ -816,45 +819,14 @@ defmodule BridgeForTeams.OperatorsTest do
 
     assert {:error, :not_operator} = Operators.overview(org, project, owner)
 
-    router_id = router(project).salix_agent_id
-    {:ok, record} = Client.get_agent(router_id, nil)
-    Client.put_agent(router_id, Map.put(record, "router_system_prompt", "Old Router-only rules"))
+    assert {:error, :not_operator} =
+             Operators.update_operator(org, project, owner, %{
+               "role_template" => "compute_ops",
+               "charter" => "Watch GPU spend."
+             })
 
-    # It is in a Feishu chat already: no connect event will come.
-    Client.put_connect(%{"provider" => "feishu", "connect_id" => "imc_1"})
-
-    {:ok, upgraded} =
-      Operators.update_operator(org, project, owner, %{
-        "role_template" => "compute_ops",
-        "charter" => "Watch GPU spend."
-      })
-
-    assert upgraded.operator_lead_user_id == owner.id
-    assert [%{payload: %{"mode" => "bootstrap"}}] = bootstrap_rows(upgraded)
-    assert [{:ok, :converged}] = run_bootstrap!(upgraded)
-    assert schedule(upgraded, "day1")
-
-    # The old Router-only prompt no longer hides the role's prompt.
-    {:ok, record} = Client.get_agent(router_id, nil)
-    assert record["system_prompt"] =~ "Watch GPU spend."
-    assert record["router_system_prompt"] == ""
-
-    {:ok, overview} = Operators.overview(org, Repo.get!(Project, upgraded.id), owner)
-
-    assert %{
-             "operator" => %{"status" => "active", "day1_started" => true},
-             "lead" => %{"email" => email},
-             "plan" => %{"status" => "pending"},
-             "schedules" => %{"status" => "ok", "items" => items}
-           } = overview
-
-    assert email == owner.email
-    assert Enum.map(items, & &1["kind"]) == ~w(beat digest day1 day1_report)
-
-    # Archived through a struct read before the upgrade: no schedule is left.
-    {:ok, _archived} = Projects.archive_project(project)
-    run_bootstrap!(upgraded)
-    assert Enum.all?(~w(beat digest day1), &(schedule(upgraded, &1) == nil))
+    assert is_nil(Repo.get!(Project, project.id).operator_role_template)
+    assert bootstrap_rows(project) == []
   end
 
   test "a long Chinese plan is cut on a character boundary and encodes as JSON",
@@ -1056,11 +1028,10 @@ defmodule BridgeForTeams.OperatorsTest do
     assert {:error, :not_found} =
              Operators.update_operator(org, project, owner, %{"charter" => "x"})
 
-    # Loaded before someone else made it an Operator.
+    # Upgrading a plain Swarm to an Operator is closed.
     {:ok, plain} = Projects.create_project(org.id, %{"name" => "Ops"}, creator_user_id: owner.id)
     upgrade = %{"role_template" => "compute_ops", "charter" => "Watch GPU spend."}
-    {:ok, _} = Operators.update_operator(org, plain, owner, upgrade)
-    assert {:error, :conflict} = Operators.update_operator(org, plain, owner, upgrade)
+    assert {:error, :not_operator} = Operators.update_operator(org, plain, owner, upgrade)
   end
 
   test "pausing before the bootstrap ran is recorded, and the schedules start paused",
@@ -1741,13 +1712,24 @@ defmodule BridgeForTeams.OperatorsTest do
     Client.write_agent_file(router_id, "/OPERATOR.md", "# stale profile")
     Client.put_agent(router_id, Map.put(current_agent, "system_prompt", "stale instructions"))
 
-    Client.update_schedule(Operators.schedule_id(project, "beat"), %{
-      "prompt" => List.last(Operators.legacy_prompts("beat"))
-    })
+    # The Friday cron was a user choice on the daily review from #7810.
+    schedules = %{
+      "beat" => %{"cron" => "15 11 * * 2", "timezone" => "Europe/Berlin"},
+      "digest" => %{
+        "name" => "Daily review and Friday report",
+        "cron" => "0 17 * * 5",
+        "timezone" => "Europe/Berlin"
+      }
+    }
 
-    Client.update_schedule(Operators.schedule_id(project, "digest"), %{
-      "prompt" => List.last(Operators.legacy_prompts("digest"))
-    })
+    for {kind, settings} <- schedules do
+      previous = List.last(Operators.legacy_prompts(kind))
+
+      Client.update_schedule(
+        Operators.schedule_id(project, kind),
+        Map.put(settings, "prompt", previous)
+      )
+    end
 
     assert {:ok, %{enqueued: 2}} = Operators.enqueue_prompt_refresh(org_id: org.id)
     assert [{:ok, :converged}] = run_bootstrap!(project)
@@ -1757,8 +1739,10 @@ defmodule BridgeForTeams.OperatorsTest do
     {:ok, refreshed_agent} = Client.get_agent(router_id, nil)
     assert refreshed_agent["system_prompt"] == fresh_agent["system_prompt"]
 
-    for kind <- ~w(beat digest) do
-      assert schedule(project, kind)["prompt"] == schedule(fresh, kind)["prompt"]
+    for {kind, settings} <- schedules do
+      refreshed = schedule(project, kind)
+      assert refreshed["prompt"] == schedule(fresh, kind)["prompt"]
+      assert Map.take(refreshed, Map.keys(settings)) == settings
     end
 
     assert {:ok, :converged} =
@@ -1782,7 +1766,7 @@ defmodule BridgeForTeams.OperatorsTest do
     })
 
     # An edited prompt next to the earlier default cron.
-    edited = "Every morning, read the support inbox and summarize it."
+    edited = List.last(Operators.legacy_prompts("beat")) <> " Also check the support inbox."
 
     Client.update_schedule(Operators.schedule_id(project, "beat"), %{
       "prompt" => edited,
@@ -1974,27 +1958,10 @@ defmodule BridgeForTeams.OperatorsTest do
       {:upgrade, @old_internal_support_short_zh, "在客服支持群里帮同事答疑", "在内部客服支持群里帮同事答疑", "做事和说话的方式"}
     ]
 
-    for {{mode, charter, current, old_marker, absent_style}, i} <- Enum.with_index(cases) do
+    for {{_mode, charter, current, old_marker, absent_style}, i} <- Enum.with_index(cases) do
       project =
-        case mode do
-          :hire ->
-            hire!(org, owner, %{"name" => "Kept #{i}", "charter" => charter})
-            |> settle_create_rows!()
-
-          :upgrade ->
-            {:ok, plain} =
-              Projects.create_project(org.id, %{"name" => "Kept #{i}"}, creator_user_id: owner.id)
-
-            settle_create_rows!(plain)
-
-            {:ok, upgraded} =
-              Operators.update_operator(org, plain, owner, %{
-                "role_template" => "customer_support",
-                "charter" => charter
-              })
-
-            upgraded
-        end
+        hire!(org, owner, %{"name" => "Kept #{i}", "charter" => charter})
+        |> settle_create_rows!()
 
       run_bootstrap!(project)
       {:ok, moved} = Operators.update_operator(org, project, owner, %{"lead_user_id" => lead.id})
@@ -2025,42 +1992,6 @@ defmodule BridgeForTeams.OperatorsTest do
         if absent_style, do: refute(projected =~ absent_style)
       end
     end
-  end
-
-  test "mentor guidance skips calling station.list when unavailable and keeps internal names and paths out of replies",
-       %{org: org, owner: owner} do
-    project = hire!(org, owner, %{"name" => "Ops Mentor Guard"}) |> settle_create_rows!()
-    assert [{:ok, :converged}] = run_bootstrap!(project)
-
-    {:ok, %{"system_prompt" => prompt}} = Client.get_agent(router(project).salix_agent_id, nil)
-    doc = file(project, "/OPERATOR.md")
-
-    assert prompt =~
-             "record it in /PLAN.md quietly and end with no_reply true—never post a meta-reply in the channel"
-
-    for text <- [prompt, doc] do
-      assert text =~ "your workspace files"
-
-      assert text =~
-               "never claim data is missing or ask a person what one read-only call can settle"
-
-      assert text =~
-               "only when `station.list` is available in your current session tools and its `stillfail_stations` lists a connected Monoid (still.fail) workspace"
-
-      assert text =~ "do not call `station.list`"
-
-      assert text =~
-               "never mention internal tool names, device lists, or internal file paths such as /PLAN.md to people"
-    end
-
-    day1 = Operators.day1_prompt()
-
-    assert day1 =~ "Quietly list your workspace files"
-
-    assert day1 =~
-             "Only if `station.list` is available in your current tools and lists a connected Monoid workspace"
-
-    assert day1 =~ "Otherwise skip this step and do not call `station.list`."
   end
 
   test "colleague mentor slot: hire, update, clear, validation, audit, no admin grant, and org departure",
@@ -2109,10 +2040,10 @@ defmodule BridgeForTeams.OperatorsTest do
     {:ok, %{"system_prompt" => no_mentor_prompt}} =
       Client.get_agent(router(plain_op).salix_agent_id, nil)
 
-    refute no_mentor_prompt =~ "Your colleague mentor is"
+    refute no_mentor_prompt =~ mentor1.email
     refute file(plain_op, "/OPERATOR.md") =~ "- Mentor:"
 
-    # Hire with mentor sets slot, injects guidance, preserves #7504 guard, and grants NO Swarm admin.
+    # A mentor appears on the profile but gets no Swarm admin grant.
     project =
       hire!(org, owner, %{
         "name" => "Mentored Op",
@@ -2147,25 +2078,9 @@ defmodule BridgeForTeams.OperatorsTest do
     doc = file(project, "/OPERATOR.md")
 
     for text <- [prompt, doc] do
+      assert text =~ lead.email
       assert text =~ "Mentor One <mentor1@example.com>"
-      assert text =~ "/memory/scoped/mentor.md"
-
-      assert text =~
-               "if your lead asks you to reach your mentor, reach out to your colleague mentor Mentor One <mentor1@example.com> first"
-
-      refute text =~
-               "if your lead asks you to reach your mentor, tell them briefly in plain language that no Monoid workspace is connected yet"
-
-      assert text =~
-               "only when `station.list` is available in your current session tools and its `stillfail_stations` lists a connected Monoid (still.fail) workspace"
-
-      assert text =~ "do not call `station.list`"
-
-      assert text =~
-               "never mention internal tool names, device lists, or internal file paths such as /PLAN.md to people"
     end
-
-    assert doc =~ "- Mentor: Mentor One <mentor1@example.com>"
 
     # Invalid mentor_user_id on update is rejected (outsider, same as current lead, or simultaneous lead==mentor).
     assert {:error, {:invalid, "mentor_user_id"}} =

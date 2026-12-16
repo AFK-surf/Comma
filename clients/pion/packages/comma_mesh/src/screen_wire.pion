@@ -213,6 +213,7 @@ pub struct ScreenState {
   pub ended : String
   pub ended_code : String
   // Whether an agent's lease on the device lasts (None: not said).
+  pub pose : String
   pub agent : Option[Bool]
 }
 
@@ -289,6 +290,7 @@ pub fn screen_event(kind : Int, payload : Bytes) -> Option[ScreenEvent] {
       refused: s_str(v, "refused"),
       ended: s_str(v, "ended"),
       ended_code: s_str(v, "endedCode"),
+      pose: s_str(v, "pose"),
       agent: s_bool(v, "agent"),
     }))
   }

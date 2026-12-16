@@ -118,6 +118,7 @@ test "quick cua: non-macOS StartCua keeps device_id in call.mode while omitting 
   let _ = host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
   b.set_local_device_in("ws-1", "dev-win", true)
   let q = QuickCua::new(b, QuickCuaPorts::{
+    active_app: fn() { None },
     now: fn() { host.core.now },
     device_of: fn(ws : String) { b.quick_cua_device(ws) },
     window: fn(_o : Bool, _c : Bool) { true },
@@ -126,7 +127,7 @@ test "quick cua: non-macOS StartCua keeps device_id in call.mode while omitting 
     stop_listening: fn() { () },
     open_task: fn(_ws : String, _task : String) { () },
     find_app: fn(_id : String, _names : Array[String]) { false },
-    open_app: fn(_id : String, _path : String) { false },
+    open_app: fn(_id : String, _path : String, _volume) { false },
   })
   q.set_enabled(true)
   debug_assert(q.summon(), "summoned QCC on Windows")

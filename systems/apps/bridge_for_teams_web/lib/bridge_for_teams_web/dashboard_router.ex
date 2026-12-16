@@ -204,11 +204,9 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     post("/onboarding/complete", DashboardAPIController, :complete_onboarding)
     post("/onboarding/skip", DashboardAPIController, :skip_onboarding)
 
-    # AI colleagues (`BridgeForTeams.Operators`): the hire, changes and
+    # Existing AI colleagues (`BridgeForTeams.Operators`): changes and
     # corrections of its plan and memory write text the Router follows, so a
-    # person makes them in a browser; an agent drafts a hire as a `#hire=`
-    # link instead.
-    post("/orgs/:org/operators/hire", DashboardAPIController, :hire_operator)
+    # person makes them in a browser.
     patch("/orgs/:org/projects/:id/operator", DashboardAPIController, :update_project_operator)
 
     put(
@@ -329,9 +327,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     delete("/orgs/:org/departments/:department_id", DashboardAPIController, :delete_department)
     get("/orgs/:org/projects/:id/overview", DashboardAPIController, :project_overview)
 
-    # AI colleagues (`BridgeForTeams.Operators`): the hire form, one Swarm's
-    # badge and pause. The writes of its standing text are browser-only above.
-    get("/orgs/:org/operators/hire-options", DashboardAPIController, :operator_hire_options)
+    # Existing AI colleagues (`BridgeForTeams.Operators`): one Swarm's badge
+    # and pause. The writes of its standing text are browser-only above.
     get("/orgs/:org/projects/:id/operator", DashboardAPIController, :project_operator)
 
     post(
@@ -756,6 +753,8 @@ defmodule BridgeForTeamsWeb.DashboardRouter do
     get("/orgs/:org/settings/general", DashboardAPIController, :settings_general)
     patch("/orgs/:org/settings/general", DashboardAPIController, :update_settings_general)
     get("/orgs/:org/billing/overview", DashboardAPIController, :org_billing_overview)
+    post("/orgs/:org/billing/seats/checkout", DashboardAPIController, :org_seat_checkout)
+    patch("/orgs/:org/billing/seats", DashboardAPIController, :org_seat_change)
     post("/orgs/:org/billing/topup-checkout", DashboardAPIController, :org_topup_checkout)
     post("/orgs/:org/billing/setup-checkout", DashboardAPIController, :org_billing_setup_checkout)
     post("/orgs/:org/billing/setup-intent", DashboardAPIController, :org_billing_setup_intent)

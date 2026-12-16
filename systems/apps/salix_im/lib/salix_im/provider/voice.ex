@@ -79,6 +79,12 @@ defmodule SalixIM.Provider.Voice do
           "text" => text
         })
 
+      request =
+        case params["turn_seq"] do
+          n when is_integer(n) and n > 0 -> Map.put(request, "turn_seq", n)
+          _ -> request
+        end
+
       :ok = SystemsRuntime.Server.cast(pid, {:voice_provider_notify, op, request})
       :ok
     else
@@ -92,9 +98,8 @@ defmodule SalixIM.Provider.Voice do
     params = if is_map(params), do: params, else: %{}
 
     with :ok <- Util.ensure_connected(connect),
-         {:ok, user_id} <- caller_user_id(),
-         {:ok, file} <- file_params(params),
-         {:ok, call_id} <- call_id(params) do
+         {:ok, user_id, call_id} <- present_file_authority(agent_id, connect, params),
+         {:ok, file} <- file_params(params) do
       request =
         Map.merge(file, %{
           "group_id" => connect["group_id"],
@@ -130,6 +135,31 @@ defmodule SalixIM.Provider.Voice do
         |> then(&if(implicit?, do: Map.put(&1, "delegation_implicit", true), else: &1))
 
       dispatch(call_id, op, request)
+    end
+  end
+
+  defp present_file_authority(agent_id, connect, params) do
+    case SalixIM.QuickCuaTask.authorize_present_file_for_agent(
+           connect["group_id"],
+           agent_id,
+           SalixIM.Provider.current_tool_context(),
+           connect["connect_id"],
+           params
+         ) do
+      {:ok, %{caller_user_id: user_id, call_id: cid}} ->
+        {:ok, user_id, cid}
+
+      :error ->
+        case SalixIM.GroupDirectory.get_agent(agent_id) do
+          {:ok, %{"role" => "worker"}} ->
+            {:error, SalixStore.VoiceDevicePolicy.denied_message()}
+
+          _ ->
+            with {:ok, user_id} <- caller_user_id(),
+                 {:ok, cid} <- call_id(params) do
+              {:ok, user_id, cid}
+            end
+        end
     end
   end
 

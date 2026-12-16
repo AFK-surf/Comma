@@ -536,6 +536,179 @@ defmodule CommaWeb.OauthIdpConsentTest do
     end
   end
 
+  describe "first-party clients" do
+    setup do
+      {:ok, first_party} =
+        Admin.create_client(%{
+          name: "Monoid",
+          redirect_uris: [@redirect_uri],
+          supported_grant_types: ["authorization_code"],
+          access_token_ttl: 600,
+          authorization_code_ttl: 60,
+          id_token_ttl: 600,
+          id_token_signature_alg: "RS256",
+          pkce: true,
+          metadata: %{"comma_first_party" => true}
+        })
+
+      %{first_party: first_party}
+    end
+
+    defp redeem!(client, location, verifier) do
+      %{"code" => code} = URI.decode_query(URI.parse(location).query)
+
+      response =
+        conn(
+          :post,
+          "/oauth2/token",
+          URI.encode_query(%{
+            "grant_type" => "authorization_code",
+            "client_id" => client.id,
+            "code" => code,
+            "redirect_uri" => @redirect_uri,
+            "code_verifier" => verifier
+          })
+        )
+        |> put_req_header("content-type", "application/x-www-form-urlencoded")
+        |> call()
+
+      assert response.status == 200
+      Jason.decode!(response.resp_body)
+    end
+
+    test "a signed-in user gets a code without the consent page, prompt=none included",
+         %{session_token: token, first_party: client, user: user} do
+      attach_request_telemetry()
+
+      for overrides <- [%{}, %{"prompt" => "none"}] do
+        {verifier, challenge} = pkce_pair()
+        response = get_consent(token, client, challenge, overrides)
+
+        assert response.status == 302
+        refute response.resp_body =~ "Continue"
+        [location] = get_resp_header(response, "location")
+        assert String.starts_with?(location, @redirect_uri)
+        assert %{"state" => "opaque-state"} = URI.decode_query(URI.parse(location).query)
+        settle_receive({:idp_request, %{count: 1}, %{endpoint: :authorize, outcome: :ok}})
+
+        body = redeem!(client, location, verifier)
+
+        assert {true, jwt, _jws} =
+                 JOSE.JWT.verify_strict(
+                   JOSE.JWK.from_map(
+                     hd(
+                       Jason.decode!(call(conn(:get, "/.well-known/jwks.json")).resp_body)["keys"]
+                     )
+                   ),
+                   ["RS256"],
+                   body["id_token"]
+                 )
+
+        assert jwt.fields["sub"] == user["id"]
+      end
+
+      # The scope and parameter rules still apply.
+      {_verifier, challenge} = pkce_pair()
+      scoped = get_consent(token, client, challenge, %{"scope" => "openid"})
+      assert [location] = get_resp_header(scoped, "location")
+      assert location =~ "error=invalid_scope"
+      refute location =~ "code="
+
+      combined = get_consent(token, client, challenge, %{"prompt" => "none login"})
+      assert [location] = get_resp_header(combined, "location")
+      assert location =~ "error=invalid_request"
+    end
+
+    test "a third-party client still requires consent, and prompt=none answers consent_required",
+         %{session_token: token, client: client} do
+      {_verifier, challenge} = pkce_pair()
+      assert get_consent(token, client, challenge).status == 200
+
+      silent = get_consent(token, client, challenge, %{"prompt" => "none"})
+      assert [location] = get_resp_header(silent, "location")
+      assert location =~ "error=consent_required"
+      refute location =~ "code="
+    end
+
+    test "logged out, prompt=none answers login_required", %{first_party: client} do
+      {_verifier, challenge} = pkce_pair()
+
+      response =
+        conn(
+          :get,
+          "/oauth2/authorize",
+          authorize_params(client, challenge, %{"prompt" => "none"})
+        )
+        |> call()
+
+      assert [location] = get_resp_header(response, "location")
+      assert String.starts_with?(location, @redirect_uri)
+      assert location =~ "error=login_required"
+    end
+
+    test "without hosted login, prompt=login and select_account answer errors and end no session",
+         %{session_token: token, first_party: first_party, client: third_party} do
+      for client <- [first_party, third_party],
+          signed_in <- [token, nil],
+          {prompt, error} <- [
+            {"login", "login_required"},
+            {"select_account", "account_selection_required"}
+          ] do
+        {_verifier, challenge} = pkce_pair()
+
+        response =
+          conn(
+            :get,
+            "/oauth2/authorize",
+            authorize_params(client, challenge, %{"prompt" => prompt})
+          )
+          |> then(&if(signed_in, do: with_session(&1, signed_in), else: &1))
+          |> call()
+
+        assert response.status == 302
+        [location] = get_resp_header(response, "location")
+        assert String.starts_with?(location, @redirect_uri)
+
+        assert %{"error" => ^error, "state" => "opaque-state"} =
+                 URI.decode_query(URI.parse(location).query)
+
+        refute location =~ "code="
+        refute Map.has_key?(response.resp_cookies, CommaWeb.SessionCookie.cookie_name())
+        assert {:ok, _user, _session} = Comma.Accounts.validate_session(token)
+      end
+    end
+
+    test "prompt=consent shows the consent page, also after a logged-out round trip",
+         %{session_token: token, first_party: client, user: user} do
+      {_verifier, challenge} = pkce_pair()
+      consent = get_consent(token, client, challenge, %{"prompt" => "consent"})
+      assert consent.status == 200
+      assert consent.resp_body =~ "Sign in to Monoid"
+
+      logged_out =
+        conn(
+          :get,
+          "/oauth2/authorize",
+          authorize_params(client, challenge, %{"prompt" => "consent"})
+        )
+        |> call()
+
+      [location] = get_resp_header(logged_out, "location")
+      %{"oauth_handle" => handle} = URI.decode_query(URI.parse(location).query)
+
+      {:ok, fresh} = Comma.Accounts.create_session(user["id"])
+      resumed = resume_with(handle, fresh["token"])
+      assert resumed.status == 200
+      assert resumed.resp_body =~ ~s(name="decision")
+    end
+  end
+
+  defp resume_with(handle, session_token) do
+    conn(:get, "/oauth2/authorize", %{"resume" => handle})
+    |> with_session(session_token)
+    |> call()
+  end
+
   describe "logged-out resume flow" do
     defp stash(client, challenge, overrides \\ %{}) do
       response =

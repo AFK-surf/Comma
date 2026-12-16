@@ -73,7 +73,10 @@ import {
   type ChatAttachmentIntakeOutcome,
 } from "./coordinator/ChatCoordinator.ts";
 import { StaleChatSessionError } from "./coordinator/entries/sessionBoundary.ts";
-import { imageMediaTypeOfName } from "./coordinator/workspace/GroupImagePreviews.ts";
+import {
+  hasInlineMediaExtension,
+  inlineImageMediaTypeOf,
+} from "./model/inlineMedia.ts";
 import type { ChatEnv } from "./env.ts";
 import { createChatApi } from "./http.ts";
 import { messageContextInputSchema, readMessageContext } from "./message-context.ts";
@@ -304,8 +307,15 @@ export class Chat {
   #locale: CommaLocale = baseLocale;
   readonly #localeListeners = new Set<() => void>();
   readonly #deviceIds = new Map<string, string>();
+  readonly #deviceListeners = new Set<() => void>();
   clientDeviceId(workspaceId: string): string | undefined {
     return this.#deviceIds.get(workspaceId);
+  }
+  onClientDevicesChange(listener: () => void): () => void {
+    this.#deviceListeners.add(listener);
+    return () => {
+      this.#deviceListeners.delete(listener);
+    };
   }
   /** Each client's retained subscribers (by subscriber id), let go when it disconnects. */
   readonly #leases = new Map<
@@ -1236,6 +1246,7 @@ export class Chat {
           this.#deviceIds.clear();
           for (const [workspace, device] of Object.entries(i.devices))
             this.#deviceIds.set(workspace, device);
+          for (const listener of this.#deviceListeners) listener();
           return null;
         }
       ),
@@ -1453,12 +1464,15 @@ export class Chat {
     const hosted = this.hosted;
     return Effect.gen(function* () {
       const host = ctx.host;
-      const mediaType = imageMediaTypeOfName(input.fileName);
       if (!host.renderImagePreview)
         return yield* Effect.fail(
           new CoreError("unsupported", "Image previews are unavailable.")
         );
-      if (!mediaType) return yield* Effect.fail(CoreError.invalid("not an image"));
+      if (
+        hasInlineMediaExtension(input.fileName) &&
+        !inlineImageMediaTypeOf({ fileName: input.fileName })
+      )
+        return yield* Effect.fail(CoreError.invalid("not an image"));
       const file = yield* readFile(ctx, hosted, {
         source: "attachment",
         group: input.groupId,
@@ -1466,6 +1480,13 @@ export class Chat {
         message: input.messageId,
         index: input.index,
       });
+      if (file.bytes.byteLength === 0)
+        return yield* Effect.fail(CoreError.invalid("not an image"));
+      const mediaType = inlineImageMediaTypeOf({
+        fileName: input.fileName,
+        mimeType: file.type,
+      });
+      if (!mediaType) return yield* Effect.fail(CoreError.invalid("not an image"));
       const preview = yield* host
         .renderImagePreview({ bytes: file.bytes, mediaType })
         .pipe(Effect.mapError((error) => CoreError.host(error)));

@@ -294,7 +294,7 @@ test "parity gate: Reply opens the message's thread over a dimmed transcript; th
   t.run_for(600.0)
   let (_gx, gy, _gw, gh) = gate_rect(t, view::Role::Group, msg("chat_reply_thread"))
   debug_assert(gh > 0.0, "the thread's layer")
-  debug_assert(t.query(view::Role::Group, label=msg("chat_reply")) is Some(_), "the quote stays over the composer")
+  debug_assert(t.query(view::Role::Group, label=msg("chat_reply")) is None, "the thread needs no second quote over the composer")
   // (a press on the message gathered keeps it; one on the space above it closes it)
   match t.drawn_of("本周发布计划") {
     Some((x, y)) => {

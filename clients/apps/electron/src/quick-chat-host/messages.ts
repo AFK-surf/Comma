@@ -60,7 +60,7 @@ export type HostCommand =
       taskTitle?: string;
     };
 
-/** What Quick CUA tells the helper. */
+/** Main → helper. The helper's `{ type: "cuaWarm", epoch, draft? }` hint takes no result. */
 export type QuickCuaCommand = Extract<
   HostCommand,
   { type: "result" | "cuaStatus" | "cuaClose" }

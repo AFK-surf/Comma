@@ -1,0 +1,68 @@
+// A coding Task's tool calls described as coding-history.ts `describe` does, and prompts' words as `promptWords` reads
+// them: an apply_patch, a command after its shell, an edit's lines, a read's range, the first meaningful argument.
+
+test "coding history: tool calls described by what they do" {
+  let patch = "*** Begin Patch\n*** Update File: a.ts\n@@\n-x\n+y\n*** Add File: b.ts\n+z\n*** Delete File: c.ts\n*** End Patch"
+  let p = describe_call("h1", "apply_patch", patch)
+  debug_assert(p.body_kind == "patch" && p.hint == "a.ts, b.ts +1" && p.body == "--- a.ts (Update)\n@@\n-x\n+y\n--- b.ts (Add)\n+z\n--- c.ts (Delete)", "an apply_patch: \{p.hint} | \{p.body}")
+  let q = describe_call("h1", "shell", "{\"input\":\" \\n*** Begin Patch\\n*** Update File: d.ts\\n*** End Patch\"}")
+  debug_assert(q.body_kind == "patch" && q.hint == "d.ts", "an apply_patch in its arguments")
+  let c = describe_call("h1", "shell", "{\"command\":[\"zsh\",\"-c\",\"ls  -la\"]}")
+  debug_assert(c.body_kind == "command" && c.body == "ls  -la", "a command's words after its shell: \{c.body}")
+  let k = describe_call("h1", "shell", "{\"cmd\":\"shellcheck x\"}")
+  debug_assert(k.body == "shellcheck x", "a command named like a shell left whole")
+  let e = describe_call("h1", "MultiEdit", "{\"file_path\":\"a.ts\",\"edits\":[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"\",\"new_string\":\"c\"}]}")
+  debug_assert(e.body_kind == "edit" && e.body == "-a\n+b\n+c" && e.hint == "a.ts", "edits as one diff: \{e.body}")
+  let w = describe_call("h1", "Write", "{\"path\":\"n.md\",\"content\":\"one\\ntwo\"}")
+  debug_assert(w.body == "+one\n+two", "a file written as lines added")
+  let r = describe_call("h1", "view_file", "{\"path\":\"a.ts\",\"offset\":5}")
+  debug_assert(r.body_kind == "read" && r.lines == "5–", "a read from a line: \{r.lines}")
+  let g = describe_call("h1", "Grep", "{\"glob\":\"*.ts\",\"pattern\":\"TODO\"}")
+  debug_assert(g.body_kind == "args" && g.hint == "TODO", "its pattern before any other words")
+  let a = describe_call("h1", "Task", "{\"n\":1,\"note\":\"first\\nsecond\"}")
+  debug_assert(a.hint == "first", "else its first words, their first line")
+  let mut y = ""
+  for _ in 0..<130 {
+    y = y + "y"
+  }
+  let long = describe_call("h1", "x", y)
+  debug_assert(long.body_kind == "args" && utf16_length(long.hint) == 120 && long.hint.ends_with("…"), "free text cut at 120")
+  let wide = describe_call("h1", "x", "中" + y)
+  debug_assert(utf16_length(wide.hint) == 120 && wide.hint.starts_with("中y"), "cut between characters")
+}
+
+test "coding history: a prompt's words without the station's tags; one cut to its length still read" {
+  let items = history_items([
+    HistoryEntry::{ at: None, kind: "user", text: "Note first\n<message via=\"slack\" from=\"a>b\">One</message>\n<message via=\"comma\">Two</message>", tool: None, ok: None, call: None },
+    HistoryEntry::{ at: None, kind: "user", text: "<message via=\"comma\">Cut short\n… (420 more characters)", tool: None, ok: None, call: None },
+    HistoryEntry::{ at: None, kind: "user", text: "Quoting <message via=\"x\">this</message>", tool: None, ok: None, call: None },
+    HistoryEntry::{ at: None, kind: "tool_result", text: "orphan", tool: None, ok: None, call: None },
+  ], 10)
+  debug_assert(items.length() == 3 && items[0].text == "One\nTwo" && items[0].id == "h10", "the messages' words: \{items[0].text}")
+  debug_assert(items[1].text == "Cut short\n… (420 more characters)", "a message cut to its length: \{items[1].text}")
+  debug_assert(items[2].text == "Quoting <message via=\"x\">this</message>", "a message not beginning a line is words")
+}
+
+test "coding history: a page's bounds, its entries' types and its usage's sessions read as historySchema and usageSchema say" {
+  let page = fn(extra : String, entry : String) {
+    match json::parse("{\"available\":true,\"start\":3,\"total\":9,\"entries\":[" + entry + "]" + extra + "}") { Ok(v) => decode_coding_history(v, "$"); Err(_) => Err(DecodeError::new("$", "json")) }
+  }
+  let one = "{\"at\":null,\"kind\":\"assistant\",\"text\":\"Done\",\"subagent\":false}"
+  match page(",\"usage\":{\"modelCalls\":3,\"inputTokens\":10,\"cachedTokens\":2,\"outputTokens\":1,\"model\":null,\"by_slot\":{\"a\":{},\"b\":{}}}", one) {
+    Ok(h) => debug_assert(h.start == 3 && h.end == 4 && (match h.usage { Some(u) => u.slots == 2; None => false }), "its end and its sessions")
+    Err(e) => debug_assert(false, "read: \{e.path}")
+  }
+  for bad in [
+    (",\"usage\":{\"modelCalls\":-1,\"inputTokens\":10,\"cachedTokens\":2,\"outputTokens\":1,\"model\":null}", one),
+    (",\"usage\":{\"modelCalls\":1.5,\"inputTokens\":10,\"cachedTokens\":2,\"outputTokens\":1,\"model\":null}", one),
+    (",\"usage\":{\"modelCalls\":1e300,\"inputTokens\":10,\"cachedTokens\":2,\"outputTokens\":1,\"model\":null}", one),
+    ("", "{\"kind\":\"assistant\",\"text\":\"Done\"}"),
+    ("", "{\"at\":null,\"kind\":\"assistant\",\"text\":\"Done\",\"subagent\":\"yes\"}"),
+  ] {
+    debug_assert(page(bad.0, bad.1) is Err(_), "refused: \{bad.0} \{bad.1}")
+  }
+  match json::parse("{\"available\":true,\"start\":2147483647,\"total\":9,\"entries\":[]}") {
+    Ok(v) => debug_assert(decode_coding_history(v, "$") is Err(_), "a start past any index refused")
+    Err(_) => debug_assert(false, "json")
+  }
+}

@@ -697,7 +697,7 @@ fn menu_scroll(m : view::View, rows : (view::View) -> Unit) -> Unit {
 /// `ground_first`: its ground whole before its rows' words show (`ground_share`, `words_share`), for a menu that opens
 /// over a page's words (one wider than its trigger reaches back over a row's description). `foot`: what is made at the
 /// menu's foot under its rows, not an action (MiniAppChrome's "Made by" over a `0.5px border-primary` rule).
-pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, live~ : Bool = false, foot? : (view::View) -> Unit, laid? : (Double, Double) -> Unit, rows_most~ : Double = 0.0) -> Unit {
+pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool], items : () -> Array[MenuRow], label~ : String = "Menu", width~ : Double = tw(60.0), side~ : view::Side = view::Side::Bottom, along~ : view::Along = view::Along::Start, ground_first~ : Bool = false, live~ : Bool = false, foot? : (view::View) -> Unit, foot_visible~ : () -> Bool = fn() { true }, laid? : (Double, Double) -> Unit, rows_most~ : Double = 0.0) -> Unit {
   // (closing via keyboard — Escape or keyboard row pick, even in a pointer-opened menu — restores the trigger's
   // visible focus ring; pointer picks or outside clicks never leave a lingering focus ring on the trigger: #6754)
   let keyed : signals::Ref[Bool] = signals::ref_new(false)
@@ -772,7 +772,7 @@ pub fn menu_node(layer : Layer, anchor : view::View, open : signals::Signal[Bool
     })
     match foot {
       Some(make) => {
-        let _ = m.box(fn(f : view::View) -> Unit {
+        m.show(foot_visible, at_once=true, fn(f : view::View) -> Unit {
           let _ = f.margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, -comma_tokens::space_sm)))
           let _ = f.box(fn(rule : view::View) -> Unit {
             let _ = rule.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { colors().border_primary }))

@@ -1,7 +1,7 @@
 defmodule Salix.Bindings.MeetingCalendarTest do
   use SystemsClock.Case, async: false
 
-  use SalixAgent.TestSupport.Settle
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.SalixMeet", "Elixir.SalixCalendar"]
 
   alias Salix.Bindings.{
     GoogleCalendarSource,
@@ -1693,9 +1693,10 @@ defmodule Salix.Bindings.MeetingCalendarTest do
     joined = fn -> JoinRecorder.calls() |> Enum.map(& &1["state"]["meet_url"]) end
 
     join = fn ->
+      SystemsRuntime.Proc.send(worker, :join_tick)
+
       barrier =
         SystemsRuntime.Task.async(fn ->
-          SystemsRuntime.Proc.send(worker, :join_tick)
           :sys.get_state(worker, :infinity)
         end)
 

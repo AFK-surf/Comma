@@ -15,11 +15,17 @@ public enum ComputerUseAction {
             selection: WindowSelection(titleSubstring: windowTitle),
             screenshotPolicy: policy
         )
-        return try ComputerUseCore.persistAndFormat(snapshot: snapshot, forceFull: true)
+        return try ComputerUseCore.persistAndFormat(
+            snapshot: snapshot,
+            forceFull: options.full,
+            includeHelp: options.includeHelp
+        )
     }
 
     public static func recaptureMigratedSnapshot(
-        matching metadata: ComputerUseSnapshotMetadata
+        matching metadata: ComputerUseSnapshotMetadata,
+        forceFull: Bool = false,
+        includeHelp: Bool = true
     ) throws -> ComputerUseCommandOutput {
         let policy: ScreenshotCapturePolicy = metadata.screenshotPath != nil
             ? .always
@@ -28,7 +34,11 @@ public enum ComputerUseAction {
             metadata: metadata,
             screenshotPolicy: policy
         )
-        return try ComputerUseCore.persistAndFormat(snapshot: snapshot, forceFull: true)
+        return try ComputerUseCore.persistAndFormat(
+            snapshot: snapshot,
+            forceFull: forceFull,
+            includeHelp: includeHelp
+        )
     }
 
     public static func listApps() -> ComputerUseCommandOutput {
@@ -92,7 +102,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: usedCoordinates),
-            forceFull: options.full
+            options: options
         )
     }
 
@@ -134,7 +144,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
-            forceFull: options.full
+            options: options
         )
     }
 
@@ -159,7 +169,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
-            forceFull: options.full,
+            options: options,
             fastSinglePassWhenChanged: true
         )
     }
@@ -178,7 +188,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
-            forceFull: options.full
+            options: options
         )
     }
 
@@ -486,7 +496,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: false),
-            forceFull: options.full
+            options: options
         )
     }
 
@@ -519,7 +529,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: true),
-            forceFull: options.full
+            options: options
         )
     }
 
@@ -715,7 +725,7 @@ public enum ComputerUseAction {
                     previousID: metadata.id,
                     canDiffAgainstPrevious: fromCache,
                     screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: anyCoordinates),
-                    forceFull: options.full,
+                    options: options,
                     shouldAbort: isAborted
                 )
                 return ComputerUseCommandOutput(
@@ -731,7 +741,7 @@ public enum ComputerUseAction {
             previousID: metadata.id,
             canDiffAgainstPrevious: fromCache,
             screenshotPolicy: screenshotPolicy(explicit: options.screenshot, preferScreenshot: anyCoordinates),
-            forceFull: options.full,
+            options: options,
             shouldAbort: isAborted
         )
         return ComputerUseCommandOutput(
@@ -1244,7 +1254,7 @@ public enum ComputerUseAction {
         previousID: String,
         canDiffAgainstPrevious: Bool,
         screenshotPolicy: ScreenshotCapturePolicy,
-        forceFull: Bool,
+        options: ComputerUseOutputOptions,
         fastSinglePassWhenChanged: Bool = false,
         shouldAbort: (() -> Bool)? = nil
     ) throws -> ComputerUseCommandOutput {
@@ -1258,7 +1268,8 @@ public enum ComputerUseAction {
             snapshot: updated,
             diffAgainst: canDiffAgainstPrevious ? snapshot : nil,
             previousID: previousID,
-            forceFull: forceFull
+            forceFull: options.full,
+            includeHelp: options.includeHelp
         )
     }
 }

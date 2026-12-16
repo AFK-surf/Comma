@@ -138,6 +138,59 @@ defmodule Salix.Bindings.AgentConversations do
   @impl SalixIM.Ports.TaskCreate
   def platform_routing, do: SalixAgent.PlatformModels.routing()
 
+  # Under a restricted hosted model allowance the platform route table keeps
+  # only the models the allowance allows. One model or none left is no
+  # choice: the Task runs the built-in model, which the allowance governs
+  # to its default model (`SalixAgent.HostedModelPolicy.govern/3`). An
+  # allowance that cannot be read routes nothing.
+  @impl SalixIM.Ports.TaskCreate
+  def govern_platform_routing(group, %{"entries" => entries} = policy) when is_list(entries) do
+    case SalixAgent.HostedModelPolicy.for_group(routing_group(group)) do
+      {:ok, hosted} ->
+        if SalixAgent.HostedModelPolicy.restricted?(hosted) do
+          case Enum.filter(
+                 entries,
+                 &SalixAgent.HostedModelPolicy.allows_choice?(hosted, &1["model"])
+               ) do
+            [_, _ | _] = allowed -> %{policy | "entries" => allowed}
+            _one_or_none -> nil
+          end
+        else
+          policy
+        end
+
+      {:error, _reason} ->
+        nil
+    end
+  end
+
+  def govern_platform_routing(_group, _policy), do: nil
+
+  defp routing_group(%{"billing_owner" => _} = group), do: group
+
+  defp routing_group(%{"group_id" => group_id, "tenant_id" => tenant_id})
+       when is_binary(group_id) and is_binary(tenant_id) do
+    case Salix.Control.Groups.get(group_id, tenant_id) do
+      {:ok, group} -> group
+      _unread -> nil
+    end
+  end
+
+  defp routing_group(_group), do: nil
+
+  @impl SalixIM.Ports.TaskCreate
+  def release_quick_cua(agent_id, session_id) do
+    SalixAgent.Placement.run_on_owner(
+      agent_id,
+      {SalixAgent.InternalSessionActor, :release_quick_cua, [agent_id, session_id]},
+      1_000
+    )
+
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
   @impl SalixIM.Ports.TaskCreate
   def task_status_changed(conversation),
     do: Salix.TaskRoutingLearning.task_status_changed(conversation)
@@ -342,7 +395,9 @@ defmodule Salix.Bindings.AgentConversations do
          %{"kind" => "runtime", "provider" => provider}
        )
        when not is_map_key(place, "device_id") do
-    case SalixAgent.Sandboxes.runtimes(scope.tenant_id, scope[:account_id]) do
+    case SalixAgent.Sandboxes.runtimes(scope.tenant_id, scope[:account_id],
+           billing_account_id: group_billing_account(scope)
+         ) do
       {:ok, runtimes} ->
         if provider in runtimes, do: :ok, else: {:error, {:not_in_sandbox, runtimes}}
 
@@ -378,6 +433,16 @@ defmodule Salix.Bindings.AgentConversations do
   end
 
   defp station_runs(_scope, _choice), do: :ok
+
+  # The Group's billing account, whose hosted model allowance decides whether
+  # Salix lends the sandbox the platform's runtime (`SalixAgent.Sandboxes.runtimes/3`).
+  defp group_billing_account(scope) do
+    case Salix.Control.Groups.get(scope.group_id, scope.tenant_id) do
+      {:ok, group} -> SalixAgent.HostedModelPolicy.group_account(group)
+      {:error, :not_found} -> nil
+      _unread -> :unread
+    end
+  end
 
   defp not_on_station(models, true), do: {:not_on_stillfail, models}
   defp not_on_station(models, false), do: {:not_on_station, models}

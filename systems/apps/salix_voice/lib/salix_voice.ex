@@ -525,7 +525,7 @@ defmodule SalixVoice do
   @spec revoke_group(String.t()) :: :ok
   def revoke_group(group_id) when is_binary(group_id) do
     if SystemsRuntime.Proc.whereis(@pg) do
-      for pid <- group_calls(group_id),
+      for pid <- group_calls(group_id) ++ :pg.get_members(@pg, {:live_control_group, group_id}),
           do: SystemsRuntime.Proc.send(pid, {:voice_group_revoked, group_id})
     end
 

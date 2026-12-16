@@ -70,6 +70,7 @@ defmodule CommaWeb.Router do
     missing_account
   )
 
+  plug(SalixWeb.SecurityHeaders)
   # Before :match, so routing and every check below see the canonical path.
   plug(CommaWeb.LegacyPaths)
   plug(:match)
@@ -104,6 +105,16 @@ defmodule CommaWeb.Router do
 
   defp station_mcp_body(conn, _opts), do: conn
 
+  defp oauth_idp_login(conn, handler) do
+    if CommaWeb.OauthIdpLogin.enabled?(conn) do
+      with {:allow, conn} <- CommaWeb.OauthIdpEndpoints.rate_limit(conn, :authorize) do
+        handler.(conn)
+      end
+    else
+      CommaWeb.OauthIdpEndpoints.not_found(conn)
+    end
+  end
+
   defp oauth_idp_telemetry(conn, _opts) do
     CommaWeb.OauthIdpEndpoints.register_telemetry(conn)
   end
@@ -129,7 +140,8 @@ defmodule CommaWeb.Router do
       # Scoped to this path on purpose: /oauth2/token and /oauth2/userinfo
       # are JSON, which rewriting does not target, and RFC 6749 §5.1 pins
       # the token response's Cache-Control to `no-store`.
-      CommaWeb.OauthIdpConsent.authorize_path?(conn.request_path) ->
+      CommaWeb.OauthIdpConsent.authorize_path?(conn.request_path) or
+          CommaWeb.OauthIdpLogin.path?(conn.request_path) ->
         register_before_send(
           conn,
           &put_resp_header(&1, "cache-control", "no-store, no-transform")
@@ -303,6 +315,28 @@ defmodule CommaWeb.Router do
     else
       CommaWeb.OauthIdpEndpoints.not_found(conn)
     end
+  end
+
+  # Hosted IdP login (CommaWeb.OauthIdpLogin): 404 unless the IdP is on and
+  # the request's issuer hosts its login page (`OauthIdpIssuer.hosted_login?/1`).
+  get "/oauth2/login" do
+    oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.show(fetch_query_params(&1)))
+  end
+
+  post "/oauth2/login" do
+    oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.submit/1)
+  end
+
+  get "/oauth2/login/google/callback" do
+    oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.google_callback(fetch_query_params(&1)))
+  end
+
+  post "/oauth2/login/apple/callback" do
+    oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.apple_form_post/1)
+  end
+
+  get "/oauth2/login/apple/callback" do
+    oauth_idp_login(conn, &CommaWeb.OauthIdpLogin.apple_callback(fetch_query_params(&1)))
   end
 
   post "/oauth2/token" do
@@ -611,6 +645,9 @@ defmodule CommaWeb.Router do
       {:error, :disabled} ->
         send_error(conn, 403, :disabled)
 
+      {:error, :signup_disabled} ->
+        send_error(conn, 403, :signup_disabled)
+
       {:error, :rate_limited, retry_after} ->
         send_rate_limited(conn, retry_after)
 
@@ -723,6 +760,11 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/auth/session" do
     with_user(conn, fn user, session ->
+      CommaProduct.Telemetry.emit_client_session(
+        List.first(get_req_header(conn, "x-comma-client")),
+        :session
+      )
+
       send_json(conn, 200, %{
         "expires_at" => session["expires_at"],
         "session_id" => session["id"],
@@ -736,8 +778,16 @@ defmodule CommaWeb.Router do
   post "/v1/comma/auth/session/activity" do
     with_user(conn, fn _user, session ->
       case Comma.Accounts.touch_session_active(session) do
-        :ok -> send_json(conn, 200, %{"ok" => true})
-        {:error, reason} -> send_error(conn, 403, reason)
+        :ok ->
+          CommaProduct.Telemetry.emit_client_session(
+            List.first(get_req_header(conn, "x-comma-client")),
+            :activity
+          )
+
+          send_json(conn, 200, %{"ok" => true})
+
+        {:error, reason} ->
+          send_error(conn, 403, reason)
       end
     end)
   end
@@ -909,6 +959,20 @@ defmodule CommaWeb.Router do
   end
 
   # Team Workspace member writes: one CFT call authorizes and writes.
+  post "/v1/comma/workspaces/:workspace_id/team-admin/seats/checkout",
+    workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceSeatEndpoints.checkout(conn, workspace_id)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/team-admin/seats", workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceSeatEndpoints.change(conn, workspace_id)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/team-admin/seats/portal",
+    workspace_policy: :operation do
+    CommaWeb.TeamWorkspaceSeatEndpoints.portal(conn, workspace_id)
+  end
+
   post "/v1/comma/workspaces/:workspace_id/team-admin/members", workspace_policy: :operation do
     CommaWeb.TeamWorkspaceAdminMemberEndpoints.invite(conn, workspace_id)
   end
@@ -965,6 +1029,9 @@ defmodule CommaWeb.Router do
       case Comma.TeamWorkspaces.accept_visible_invitation(user, binding_id, version) do
         {:ok, workspace} ->
           send_json(conn, 200, %{"workspace" => workspace})
+
+        {:error, {:team_seat_limit_reached, details}} ->
+          send_json(conn, 402, Map.put(details, :error, "team_seat_limit_reached"))
 
         {:error, :stale_binding_version} ->
           send_error(conn, 409, :stale_binding_version)
@@ -2062,7 +2129,8 @@ defmodule CommaWeb.Router do
              target_type: "oauth_client",
              target_id: command.name,
              expected_confirmation: "create-oauth-client:#{command.name}",
-             fingerprint: Map.take(attrs, ["name", "redirect_uris", "confidential"])
+             fingerprint:
+               Map.take(attrs, ["name", "redirect_uris", "confidential", "first_party"])
            }}
         end
       end)
@@ -2573,16 +2641,91 @@ defmodule CommaWeb.Router do
     end
   end
 
+  # Hosted model policies (CommaWeb.AdminHostedModelEndpoints): any admin
+  # reads; a human Comma admin writes, receipted and audited.
+  get "/v1/comma/admin/billing/hosted-models" do
+    with_admin_query(conn, fn ->
+      case CommaWeb.AdminHostedModelEndpoints.list() do
+        {:ok, body} ->
+          conn |> put_resp_header("cache-control", "no-store") |> send_json(200, body)
+
+        {:error, reason} ->
+          hosted_model_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/admin/billing/hosted-models/preview" do
+    with_admin_query(conn, fn ->
+      case CommaWeb.AdminHostedModelEndpoints.preview(conn.body_params || %{}) do
+        {:ok, body} -> send_json(conn, 200, body)
+        {:error, reason} -> hosted_model_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/admin/billing/hosted-models" do
+    result =
+      observe_admin_command("update_model_selection_policy", fn ->
+        CommaWeb.AdminHostedModelEndpoints.put_plan(conn)
+      end)
+
+    case result do
+      {:ok, row} -> send_json(conn, 200, row)
+      {:error, reason} -> hosted_model_error(conn, reason)
+    end
+  end
+
+  get "/v1/comma/admin/organizations/:org_id/hosted-models" do
+    with_admin_query(conn, fn ->
+      case CommaWeb.AdminHostedModelEndpoints.get_org(org_id) do
+        {:ok, body} ->
+          conn |> put_resp_header("cache-control", "no-store") |> send_json(200, body)
+
+        {:error, reason} ->
+          hosted_model_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/admin/organizations/:org_id/hosted-models" do
+    result =
+      observe_admin_command("update_model_selection_policy", fn ->
+        CommaWeb.AdminHostedModelEndpoints.put_org(conn, org_id)
+      end)
+
+    case result do
+      {:ok, row} -> send_json(conn, 200, row)
+      {:error, reason} -> hosted_model_error(conn, reason)
+    end
+  end
+
+  delete "/v1/comma/admin/organizations/:org_id/hosted-models" do
+    result =
+      observe_admin_command("update_model_selection_policy", fn ->
+        CommaWeb.AdminHostedModelEndpoints.delete_org(conn, org_id)
+      end)
+
+    case result do
+      {:ok, row} -> send_json(conn, 200, row)
+      {:error, reason} -> hosted_model_error(conn, reason)
+    end
+  end
+
   get "/v1/comma/admin/billing/package-versions" do
     with_admin_query(conn, fn ->
-      case BillingCommerce.list_package_versions(%{
-             "surface" => conn.query_params["surface"] || "comma",
-             "issuable_only?" => true,
-             "latest_per_package?" => true
-           }) do
-        {:ok, %{data: versions}} ->
-          send_json(conn, 200, %{"data" => Enum.map(versions, &public_package_version/1)})
+      surface = conn.query_params["surface"] || "comma"
+      redeem_catalog? = surface == "comma" and conn.query_params["purpose"] != "workspace_credit"
 
+      with {:ok, %{data: versions}} <-
+             BillingCommerce.list_package_versions(%{
+               surface: surface,
+               issuable_only?: true,
+               latest_per_package?: not redeem_catalog?
+             }),
+           {:ok, versions} <- redeem_package_versions(redeem_catalog?, versions) do
+        send_json(conn, 200, %{"data" => Enum.map(versions, &public_package_version/1)})
+      else
         {:error, reason} ->
           send_error(conn, 500, reason)
       end
@@ -2601,7 +2744,9 @@ defmodule CommaWeb.Router do
         target,
         &BillingCommerce.RedeemCodeCommands.prepare_human_create/3,
         &BillingCommerce.RedeemCodeCommands.legacy_create/1,
-        &BillingCommerce.create_redeem_code/1
+        fn command ->
+          BillingCommerce.RedeemCodes.create_code(command, &authorize_redeem_package/1)
+        end
       )
 
     case result do
@@ -2690,7 +2835,7 @@ defmodule CommaWeb.Router do
         billing_account_id,
         &BillingCommerce.RedeemCodeCommands.prepare_human_apply/3,
         &BillingCommerce.RedeemCodeCommands.legacy_apply/1,
-        &BillingCommerce.apply_redeem_code/1
+        &apply_redeem_code/1
       )
 
     case result do
@@ -6408,7 +6553,7 @@ defmodule CommaWeb.Router do
                },
                "metadata" => %{"channel" => "comma_paywall"}
              }),
-           {:ok, result} <- BillingCommerce.apply_redeem_code(command) do
+           {:ok, result} <- apply_redeem_code(command) do
         CommaWeb.CheckoutAnalytics.redeemed(user["id"], workspace, result)
         send_json(conn, 201, public_redemption_result(result))
       else
@@ -6427,8 +6572,7 @@ defmodule CommaWeb.Router do
       with :ok <- full_workspace_session(session),
            {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id),
            :ok <- apple_provider(attrs),
-           {:ok, plan} <- plan(attrs),
-           :ok <- purchasable(plan),
+           {:ok, plan} <- purchase_plan(attrs, :apple),
            :ok <- store_subscription_allowed(workspace, plan),
            {:ok, token} <- BillingApple.account_token(billing_owner(workspace)) do
         CommaWeb.CheckoutAnalytics.store_started(user["id"], workspace, plan.provider_lookup_key)
@@ -6854,6 +6998,22 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/groups/:group_id/personal-im/audits" do
     CommaWeb.AgentRequestEndpoints.list_personal_im_audits(conn, group_id)
+  end
+
+  get "/v1/comma/groups/:group_id/standing-memory" do
+    CommaWeb.StandingMemoryEndpoints.get(conn, group_id)
+  end
+
+  post "/v1/comma/groups/:group_id/standing-memory/operations" do
+    CommaWeb.StandingMemoryEndpoints.apply_operations(conn, group_id)
+  end
+
+  put "/v1/comma/groups/:group_id/standing-memory/settings" do
+    CommaWeb.StandingMemoryEndpoints.update_settings(conn, group_id)
+  end
+
+  delete "/v1/comma/groups/:group_id/standing-memory" do
+    CommaWeb.StandingMemoryEndpoints.clear_all(conn, group_id)
   end
 
   get "/v1/comma/groups/:group_id/conversations/:conversation_id/participants/:participant_id/history/events" do
@@ -7825,8 +7985,8 @@ defmodule CommaWeb.Router do
     attrs = conn.body_params || %{}
 
     observe_admin_command("issue_workspace_credits", fn ->
-      case {conn.assigns[:admin_actor], conn.assigns[:comma_user]} do
-        {:comma_user, actor_user} when is_map(actor_user) ->
+      case {conn.assigns[:admin_actor], conn.assigns[:comma_user], attrs} do
+        {:comma_user, actor_user, _} when is_map(actor_user) ->
           Comma.Admin.run_human_external_command(
             actor_user,
             "issue_workspace_credits",
@@ -7850,11 +8010,71 @@ defmodule CommaWeb.Router do
             end
           )
 
+        {:ops, _, %{"local_dev" => true}} ->
+          issue_local_dev_workspace_credit(user_id, attrs)
+
         _ ->
           {:error, :forbidden}
       end
     end)
   end
+
+  defp issue_local_dev_workspace_credit(user_id, attrs) do
+    case SystemsRuntime.get_env(:comma_core, :local_dev_session_ttl_seconds) do
+      ttl when is_integer(ttl) and ttl > 0 ->
+        issue_local_dev_workspace_credit_enabled(user_id, attrs)
+
+      _ ->
+        {:error, :forbidden}
+    end
+  end
+
+  defp issue_local_dev_workspace_credit_enabled(
+         user_id,
+         %{"workspace_id" => workspace_id, "idempotency_key" => key}
+       )
+       when is_binary(workspace_id) and is_binary(key) do
+    prefix = "comma-local-dev:#{workspace_id}:credits-v"
+
+    with true <- String.starts_with?(key, prefix),
+         {generation, ""} when generation > 0 <-
+           Integer.parse(String.replace_prefix(key, prefix, "")),
+         {:ok,
+          %{"kind" => "standard", "status" => "active", "owner_user_id" => ^user_id} = workspace} <-
+           Comma.Workspaces.get(workspace_id),
+         account_id = workspace["billing_account_id"],
+         :ok <-
+           BillingCore.Accounts.verify_account(%{
+             billing_account_id: account_id,
+             required_surface: "comma",
+             product_owner_type: "workspace",
+             product_owner_id: workspace_id,
+             enforce_product_owner_identity: true
+           }) do
+      now = SystemsClock.utc_now()
+      month = Date.beginning_of_month(DateTime.to_date(now))
+      expires_at = DateTime.new!(Date.shift(month, month: 1), ~T[00:00:00], "Etc/UTC")
+
+      with {:ok, grant} <-
+             BillingCore.Credits.issue_grant(%{
+               repo: BillingCore.Repo,
+               billing_account_id: account_id,
+               idempotency_key: prefix <> Integer.to_string(generation),
+               source_type: "manual_adjustment",
+               source_id: "comma-local-dev-seed",
+               credits: 20_000_000,
+               valid_from: now,
+               expires_at: expires_at
+             }) do
+        {:ok, %{grant: grant, idempotent: grant.idempotent}}
+      end
+    else
+      _ -> {:error, :invalid_manual_grant}
+    end
+  end
+
+  defp issue_local_dev_workspace_credit_enabled(_user_id, _attrs),
+    do: {:error, :invalid_manual_grant}
 
   defp observe_admin_command(action, fun) do
     started = SystemsClock.monotonic_time()
@@ -7918,7 +8138,8 @@ defmodule CommaWeb.Router do
        do: :rejected
 
   defp admin_command_outcome({:error, reason}) do
-    CommaWeb.AdminOrganizationCommands.telemetry_outcome(reason) ||
+    CommaWeb.AdminHostedModelEndpoints.telemetry_outcome(reason) ||
+      CommaWeb.AdminOrganizationCommands.telemetry_outcome(reason) ||
       CommaWeb.AdminWorkspaceSandboxCommands.telemetry_outcome(reason) ||
       admin_command_base_outcome(reason)
   end
@@ -8001,6 +8222,23 @@ defmodule CommaWeb.Router do
     end
   end
 
+  # A refused hosted model policy names what to fix
+  # (`CommaWeb.AdminHostedModelEndpoints.http_status/1`).
+  defp hosted_model_error(conn, {reason, details} = error)
+       when is_atom(reason) and is_map(details) do
+    case CommaWeb.AdminHostedModelEndpoints.http_status(error) do
+      nil -> admin_command_error(conn, reason)
+      status -> send_json(conn, status, %{error: reason, details: details})
+    end
+  end
+
+  defp hosted_model_error(conn, reason) do
+    case CommaWeb.AdminHostedModelEndpoints.http_status(reason) do
+      nil -> admin_command_error(conn, reason)
+      status -> send_error(conn, status, reason)
+    end
+  end
+
   defp admin_command_error(conn, %Ecto.Changeset{}),
     do: send_error(conn, 400, :validation_failed)
 
@@ -8077,6 +8315,10 @@ defmodule CommaWeb.Router do
 
   defp workspace_agent_models_error(conn, _reason),
     do: send_error(conn, 503, :workspace_agent_models_unavailable)
+
+  defp apply_redeem_code(command) do
+    BillingCommerce.RedeemCodes.apply_code(command, &BillingStripe.Checkout.retrieve_session/1)
+  end
 
   defp redeem_command_error(conn, :team_workspace_billing_managed_by_org),
     do: send_error(conn, 403, :team_workspace_billing_managed_by_org)
@@ -8623,8 +8865,13 @@ defmodule CommaWeb.Router do
   defp comma_error(conn, :stripe_customer_not_linked),
     do: send_error(conn, 409, :stripe_customer_not_linked)
 
-  defp comma_error(conn, :subscription_active_elsewhere),
-    do: send_error(conn, 409, :subscription_active_elsewhere)
+  defp comma_error(conn, reason)
+       when reason in [
+              :subscription_active_elsewhere,
+              :subscription_already_exists,
+              :subscription_checkout_pending
+            ],
+       do: send_error(conn, 409, reason)
 
   defp comma_error(conn, :stripe_price_not_synced),
     do: send_error(conn, 409, :stripe_price_not_synced)
@@ -9696,9 +9943,7 @@ defmodule CommaWeb.Router do
   end
 
   defp create_checkout(workspace, user, attrs) do
-    with {:ok, plan} <- plan(attrs),
-         :ok <- purchasable(plan),
-         :ok <- synced_price(plan),
+    with {:ok, plan} <- purchase_plan(attrs, :stripe),
          {:ok, customer} <-
            BillingStripe.ensure_customer(stripe_customer_attrs(workspace, user, attrs)) do
       BillingStripe.create_checkout_session(%{
@@ -9711,6 +9956,8 @@ defmodule CommaWeb.Router do
         package_version: plan.package_version,
         provider_price_id: plan.provider_price_id,
         mode: plan.mode,
+        tax_behavior:
+          Comma.Billing.PricingV1.version_for_key(plan.provider_lookup_key)[:tax_behavior],
         # DNT on the request also covers the webhook's completion event.
         analytics_opt_out: Process.get(:comma_analytics_suppressed, false),
         success_url: required_body(attrs, "success_url"),
@@ -9753,6 +10000,7 @@ defmodule CommaWeb.Router do
       command =
         Map.merge(command, %{
           provider_price_id: plan.provider_price_id,
+          purchasable_keys: current_billing_keys(),
           success_url: attrs["success_url"],
           current_price_id: attrs["current_price_id"],
           period_end: attrs["period_end"],
@@ -9818,6 +10066,7 @@ defmodule CommaWeb.Router do
               :subscription_payment_pending,
               :subscription_quote_changed,
               :subscription_renewal_cancelled,
+              :plan_not_purchasable,
               :subscription_billing_period_change_unavailable
             ],
        do: send_error(conn, 409, reason)
@@ -9913,7 +10162,11 @@ defmodule CommaWeb.Router do
     do: send_error(conn, 404, :apple_transaction_not_found)
 
   defp store_error(conn, reason)
-       when reason in [:subscription_active_elsewhere, :plan_not_purchasable],
+       when reason in [
+              :subscription_active_elsewhere,
+              :plan_not_purchasable,
+              :stripe_price_not_synced
+            ],
        do: send_error(conn, 409, reason)
 
   # Reporting these again cannot change the result: the client finishes the
@@ -9964,7 +10217,12 @@ defmodule CommaWeb.Router do
       "grant_period" => plan.grant_period,
       "billing_period" => plan.billing_period,
       # The App Store product id equals the plan key.
-      "apple_product_id" => if(BillingApple.configured?(), do: plan.provider_lookup_key)
+      "apple_product_id" =>
+        if(
+          BillingApple.configured?() and
+            Comma.Billing.PricingV1.supports_channel?(plan, :apple),
+          do: plan.provider_lookup_key
+        )
     }
   end
 
@@ -10117,6 +10375,8 @@ defmodule CommaWeb.Router do
   defp redeem_apply_status(:redeem_code_max_redemptions_reached), do: 409
   defp redeem_apply_status(:redeem_code_account_limit_reached), do: 409
   defp redeem_apply_status(:redeem_idempotency_key_conflict), do: 409
+  defp redeem_apply_status(:subscription_already_exists), do: 409
+  defp redeem_apply_status(:subscription_checkout_pending), do: 409
   defp redeem_apply_status(_reason), do: 400
 
   defp comma_billing_plans do
@@ -10131,19 +10391,26 @@ defmodule CommaWeb.Router do
     end
   end
 
-  defp current_billing_keys do
-    Enum.map(Comma.Billing.PricingV1.catalog().versions, & &1.provider_lookup_key)
-  end
+  defp current_billing_keys, do: Comma.Billing.PricingV1.purchasable_keys()
 
-  defp plan(attrs) do
-    lookup_key =
-      attrs["plan_key"] || attrs[:plan_key] ||
-        attrs["provider_lookup_key"] || attrs[:provider_lookup_key]
+  defp purchase_plan(attrs, channel) do
+    lookup_key = plan_key(attrs)
+    keys = current_billing_keys()
 
-    if lookup_key in current_billing_keys() do
-      historical_plan(attrs)
-    else
-      {:error, :invalid_plan_selector}
+    cond do
+      lookup_key not in keys and is_nil(Comma.Billing.PricingV1.version_for_key(lookup_key)) ->
+        {:error, :invalid_plan_selector}
+
+      lookup_key not in keys ->
+        {:error, :plan_not_purchasable}
+
+      true ->
+        with {:ok, plan} <- historical_plan(attrs),
+             :ok <- synced_price(plan) do
+          if purchasable?(plan) and Comma.Billing.PricingV1.supports_channel?(plan, channel),
+            do: {:ok, plan},
+            else: {:error, :plan_not_purchasable}
+        end
     end
   end
 
@@ -10151,16 +10418,33 @@ defmodule CommaWeb.Router do
     BillingCommerce.get_provider_plan(%{
       surface: "comma",
       provider: "stripe",
-      provider_lookup_key:
-        attrs["plan_key"] || attrs[:plan_key] || attrs["provider_lookup_key"] ||
-          attrs[:provider_lookup_key]
+      provider_lookup_key: plan_key(attrs)
     })
+  end
+
+  defp plan_key(attrs) do
+    attrs["plan_key"] || attrs[:plan_key] ||
+      attrs["provider_lookup_key"] || attrs[:provider_lookup_key]
   end
 
   defp purchasable?(plan), do: plan.provider_metadata["comma_purchasable"] == true
 
-  defp purchasable(plan),
-    do: if(purchasable?(plan), do: :ok, else: {:error, :plan_not_purchasable})
+  defp redeem_package_versions(true, versions) do
+    with {:ok, plans} <- comma_billing_plans() do
+      ids = MapSet.new(plans, & &1.id)
+      {:ok, Enum.filter(versions, &MapSet.member?(ids, &1.id))}
+    end
+  end
+
+  defp redeem_package_versions(false, versions), do: {:ok, versions}
+
+  defp authorize_redeem_package(%{surface: "comma"} = version) do
+    with {:ok, plans} <- comma_billing_plans() do
+      if Enum.any?(plans, &(&1.id == version.id)), do: :ok, else: {:error, :plan_not_purchasable}
+    end
+  end
+
+  defp authorize_redeem_package(_version), do: :ok
 
   defp synced_price(%{provider_price_id: price_id}) when is_binary(price_id) and price_id != "",
     do: :ok
@@ -10275,12 +10559,26 @@ defmodule CommaWeb.Router do
     case BillingCore.TeamWorkspacePools.resolve_org_billing_account_id(org_id, timeout: 1_000) do
       {:ok, account_id} ->
         case BillingCore.TeamsAccess.check(account_id) do
-          {:ok, seats} when is_integer(seats) and seats >= 0 -> {seats, false}
-          {:ok, :self_serve} -> {0, false}
-          {:ok, :unmanaged} -> {nil, false}
-          {:error, :billing_account_not_found} -> {0, false}
-          {:error, :teams_subscription_required} -> {0, false}
-          _ -> {nil, true}
+          {:ok, seats} when is_integer(seats) and seats >= 0 ->
+            {seats, false}
+
+          {:ok, :self_serve} ->
+            case BillingCore.TeamsAccess.self_serve_seat_state(account_id) do
+              {:ok, %{purchased: seats}} -> {seats, false}
+              {:error, _} -> {nil, true}
+            end
+
+          {:ok, :unmanaged} ->
+            {nil, false}
+
+          {:error, :billing_account_not_found} ->
+            {0, false}
+
+          {:error, :teams_subscription_required} ->
+            {0, false}
+
+          _ ->
+            {nil, true}
         end
 
       {:error, _} ->
@@ -10440,14 +10738,23 @@ defmodule CommaWeb.Router do
       Ecto.Adapters.SQL.query!(
         BillingCore.Repo,
         """
-        SELECT package_code, package_version, status, source_id, source_metadata, source_type
-        FROM billing_subscriptions
-        WHERE billing_account_id = $1
-          AND status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
-        ORDER BY inserted_at DESC, id DESC
+        SELECT s.package_code, s.package_version, s.status, s.source_id, s.source_metadata, s.source_type
+        FROM billing_subscriptions s
+        WHERE s.billing_account_id = $1
+          AND s.status IN ('active', 'trialing', 'past_due', 'unpaid', 'paused')
+          AND (
+            s.source_type IN ('stripe_subscription', 'apple_subscription', 'google_subscription')
+            OR EXISTS (
+              SELECT 1 FROM billing_subscription_cycles c
+              WHERE c.subscription_id = s.id
+                AND c.status <> 'replaced'
+                AND c.period_start <= $2 AND c.period_end > $2
+            )
+          )
+        ORDER BY s.inserted_at DESC, s.id DESC
         LIMIT 1
         """,
-        [account_id]
+        [account_id, SystemsClock.utc_now()]
       )
 
     case rows do
@@ -11966,6 +12273,11 @@ defmodule CommaWeb.Router do
 
   defp auth_abuse_error(conn, {:error, :disabled}), do: send_error(conn, 403, :disabled)
 
+  # `comma.auth.auto_create_users: false`: a provider login for an unknown
+  # email is a policy refusal, never an outage.
+  defp auth_abuse_error(conn, {:error, :signup_disabled}),
+    do: send_error(conn, 403, :signup_disabled)
+
   defp auth_abuse_error(conn, {:error, reason})
        when reason in [
               :identity_conflict,
@@ -12009,6 +12321,9 @@ defmodule CommaWeb.Router do
        do: send_error(conn, 401, reason)
 
   defp apple_auth_error(conn, {:error, :disabled}), do: send_error(conn, 403, :disabled)
+
+  defp apple_auth_error(conn, {:error, :signup_disabled}),
+    do: send_error(conn, 403, :signup_disabled)
 
   defp apple_auth_error(conn, {:error, reason})
        when reason in [:identity_conflict, :provider_already_linked, :apple_link_changed],

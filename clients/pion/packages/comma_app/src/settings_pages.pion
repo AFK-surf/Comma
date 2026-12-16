@@ -765,10 +765,42 @@ pub fn subscription_price(p : comma_app_state::BillingPlanRow) -> String {
 }
 
 ///|
-/// "$20.00 / month · 20,000 credits every month" (BillingSettings.tsx `subscriptionPlanDetail`).
+/// "$9.90 / month + tax · 80M credits ($80) every month" (BillingSettings.tsx `subscriptionPlanDetail`): a plan on
+/// sale is priced before tax (Stripe adds it at checkout), its credits said short with their worth in dollars.
 pub fn subscription_detail(p : comma_app_state::BillingPlanRow) -> String {
-  let credits = credits_words(p.credits)
-  subscription_price(p) + " · " + msg("settings_billing_credits_every_month", args=[("credits", credits)])
+  msg("settings_billing_plan_detail_tax", args=[("price", subscription_price(p)), ("credits", compact_credits(p.credits, is_zh())), ("worth", credits_worth(p.credits))])
+}
+
+///|
+/// Credits said short, as `Intl.NumberFormat(locale, { notation: "compact" })` writes them: "80M", "20K"; in Chinese
+/// by 万 and 亿 ("8000万", "2万"). Up to one decimal where it is not whole.
+pub fn compact_credits(n : Int64, zh : Bool) -> String {
+  let short = fn(unit : Int64, suffix : String) {
+    let tenths = (n * 10L + unit / 2L) / unit
+    if tenths % 10L == 0L { (tenths / 10L).to_string() + suffix } else { (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + suffix }
+  }
+  if zh {
+    if n >= 100000000L { short(100000000L, "亿") } else if n >= 10000L { short(10000L, "万") } else { credits_words(n) }
+  } else if n >= 1000000000L {
+    short(1000000000L, "B")
+  } else if n >= 1000000L {
+    short(1000000L, "M")
+  } else if n >= 1000L {
+    short(1000L, "K")
+  } else {
+    credits_words(n)
+  }
+}
+
+///|
+/// What credits are worth in US dollars ($1 = 1,000,000 credits): "$80", or with cents where not whole ("$0.02").
+pub fn credits_worth(n : Int64) -> String {
+  if n % 1000000L == 0L {
+    "$" + credits_words(n / 1000000L)
+  } else {
+    let cents = (n + 5000L) / 10000L
+    "$" + credits_words(cents / 100L) + "." + (if cents % 100L < 10L { "0" } else { "" }) + (cents % 100L).to_string()
+  }
 }
 
 // (BillingSettings.tsx `subscriptionStatusLabel`: the three it names, any other as the server says it)
@@ -800,6 +832,18 @@ pub fn plan_action_words(p : comma_app_state::BillingPlanRow, active : Option[co
 
 ///|
 /// What a billing action's refusal says (useUsageBillingCategory.tsx `billingErrorMessage`).
+///|
+/// Whether the running subscription's plan is one of those sold now (useUsageBillingCategory.tsx `activeOnSale`).
+pub fn billing_plan_on_sale(b : comma_app_state::BillingView, plans : Array[comma_app_state::BillingPlanRow]) -> Bool {
+  for p in plans {
+    if p.package_code == b.package_code && p.package_version == b.package_version {
+      return true
+    }
+  }
+  false
+}
+
+///|
 pub fn billing_error_words(code : String) -> String {
   match code {
     "redeem_code_not_found" => msg("settings_redeem_not_found")
@@ -809,6 +853,7 @@ pub fn billing_error_words(code : String) -> String {
     "redeem_code_account_limit_reached" => msg("settings_redeem_already_redeemed")
     "active_subscription_not_found" => msg("settings_billing_subscription_syncing")
     "subscription_change_unavailable" => msg("settings_billing_plan_change_unavailable")
+    "plan_not_purchasable" => msg("settings_billing_error_plan_not_purchasable")
     _ => msg("settings_billing_failed")
   }
 }
@@ -1057,9 +1102,15 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
       let subscribed = match billing { Some(b) => b.subscribed; None => false }
       // Your plan: what the person is on and the way to Stripe; a downgrade the renewal makes; the renewal cancelled.
       section(s, msg("settings_your_plan"), fn(card : view::View) {
+        // (a plan no longer sold has no list of plans: undoing its scheduled downgrade says what went wrong here)
+        let legacy_key = match billing {
+          Some(b) => if b.subscribed && !billing_plan_on_sale(b, plans) { match b.active { Some(p) => p.key; None => "" } } else { "" }
+          None => ""
+        }
         let plan_error = fn() {
           let (k, code) = failed_key()
-          if k == "billing:portal" || k == "billing:cancel" { billing_error_words(code) } else { "" }
+          let legacy = legacy_key != "" && (k == "billing:preview:" + legacy_key || k == "billing:change:" + legacy_key)
+          if k == "billing:portal" || k == "billing:cancel" || legacy { billing_error_words(code) } else { "" }
         }
         match billing {
           None => {
@@ -1083,6 +1134,11 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               }
             }, last=!has_more && signals::untracked(plan_error) == "")
             card.show(fn() { plan_error() != "" }, fn(e : view::View) -> Unit { error_row(e, plan_error()) })
+            // (a subscription to a plan no longer sold changes to nothing: the server takes no switch from it,
+            // `plan_not_purchasable`; it keeps its plan, renewal, portal and a scheduled downgrade's undoing)
+            if b.subscribed && !billing_plan_on_sale(b, plans) {
+              row(card, msg("settings_billing_change_plan"), msg("settings_billing_legacy_plan_note"), fn(_x : view::View) { () }, whole=true)
+            }
             match b.scheduled {
               Some((name, at)) =>
                 row(card, msg("settings_billing_scheduled_downgrade"), name + " · " + comma_app_state::medium_date(at, is_zh()), fn(x : view::View) {
@@ -1123,7 +1179,7 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
                 Some((percent, _)) => allowance_meter(x, percent)
                 None => ()
               }
-            }, last=b.non_llm <= 0L)
+            }, last=b.non_llm <= 0L && b.pack_expiries.length() == 0)
             if b.non_llm > 0L {
               let what = msg("settings_billing_non_llm_credits")
               let ends = if b.non_llm_expires_ms > 0L {
@@ -1132,7 +1188,11 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
               } else {
                 ""
               }
-              row(card, credits_words(b.non_llm), what + ends, fn(_x : view::View) { () }, last=true)
+              row(card, credits_words(b.non_llm), what + ends, fn(_x : view::View) { () }, last=b.pack_expiries.length() == 0)
+            }
+            // (when the credits of packs bought before expire, whether or not packs are still sold)
+            if b.pack_expiries.length() > 0 {
+              row(card, msg("settings_billing_packs_expire"), b.pack_expiries.join(", "), fn(_x : view::View) { () }, last=true)
             }
           }
         }
@@ -1147,7 +1207,8 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
           }
         }
         let fits = match active { Some(a) => a.period == p; None => true }
-        if offered && fits {
+        let on_sale = match billing { Some(b) => !b.subscribed || billing_plan_on_sale(b, plans); None => true }
+        if offered && fits && on_sale {
           available.push(p)
         }
       }
@@ -1177,13 +1238,19 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
       }
       let pending_plan = fn(key : String) { busy("billing:checkout:" + key) || busy("billing:preview:" + key) || busy("billing:change:" + key) }
       let plans_title = msg("settings_billing_plans")
+      // (a subscriber whose plan is no longer sold and has nothing to switch to keeps the plan card above, and sees no
+      // empty list of plans)
+      if available.length() > 0 || !subscribed || billing is None {
       section(s, plans_title, fn(card : view::View) {
         // (useUsageBillingCategory.tsx `emptyRow` and the period's row: stacked, their titles said only)
         if available.length() == 0 {
           let said = if billing is None && load_failed == "" { msg("settings_billing_plans_loading") } else { msg("settings_billing_plans_empty") }
           stack_row(card, plans_title, fn(x : view::View) { let _ = words_node(x, fn() { said }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }, last=true)
         } else {
-          stack_row(card, msg("settings_billing_period"), fn(x : view::View) { period_tabs(x, available, period, shown) }, last=sub_plans.length() == 0)
+          // (one period on offer: no switch, there is nothing to switch to)
+          if available.length() > 1 {
+            stack_row(card, msg("settings_billing_period"), fn(x : view::View) { period_tabs(x, available, period, shown) }, last=sub_plans.length() == 0)
+          }
           for i, p in sub_plans {
             let plan = p
             row(card, p.name, subscription_detail(p), fn(x : view::View) {
@@ -1199,12 +1266,11 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
         }
         card.show(fn() { plans_error(false) != "" }, fn(e : view::View) -> Unit { error_row(e, plans_error(false)) })
       })
-      // Buy credits: the packs bought already and when they end, then one row per pack.
+      }
+      // Buy credits: one row per pack; none on sale, no card at all (the expiry of packs bought before is a balance
+      // fact, in the card above).
+      if packs.length() > 0 || (billing is None && load_failed == "") {
       section(s, msg("settings_add_credits"), fn(card : view::View) {
-        let expiries = match billing { Some(b) => b.pack_expiries; None => [] }
-        if expiries.length() > 0 {
-          row(card, msg("settings_billing_packs_expire"), expiries.join(", "), fn(_x : view::View) { () }, last=packs.length() == 0)
-        }
         if packs.length() == 0 {
           let said = if billing is None && load_failed == "" { msg("settings_billing_packs_loading") } else { msg("settings_billing_packs_empty") }
           stack_row(card, msg("settings_add_credits"), fn(x : view::View) { let _ = words_node(x, fn() { said }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true) }, last=true)
@@ -1220,6 +1286,7 @@ fn usage_category(c : view::View, f : Frame) -> Unit {
         }
         card.show(fn() { plans_error(true) != "" }, fn(e : view::View) -> Unit { error_row(e, plans_error(true)) })
       })
+      }
       // Redeem credits (BillingSettings.tsx `BillingRedeemForm`): a field and Redeem (3 characters or more), the
       // outcome under them; typing again puts the outcome away.
       section(s, msg("settings_redeem_credits"), fn(card : view::View) {
@@ -3292,11 +3359,12 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   comma_device_setup_dialog(f)
   // Add device enrollment dialog (Settings › Devices › Add device, AddComputerCommand.tsx).
   let add_dev_open = signals::signal(false)
-  let add_dev_copied = signals::signal(false)
+  // (which of its commands was copied last: its kind and text, "" none)
+  let add_dev_copied = signals::signal("")
   let add_dev_made = [false]
   f.layer.node().reacts(fn() { m.settings_dialog.get() == comma_app_state::SettingsDialog::AddDevice }, fn(on : Bool) {
     if on {
-      add_dev_copied.set(false)
+      add_dev_copied.set("")
       if !add_dev_made[0] {
         add_dev_made[0] = true
         comma_ui::dialog_node(
@@ -3306,8 +3374,8 @@ pub fn settings_dialogs(f : Frame) -> Unit {
           description=fn() { msg("settings_devices_install_description") },
           body=fn(b : view::View) {
             let _ = b.gap(view::Live::Is(comma_tokens::space_md))
-            b.switch_by(fn() { let sf = m.settings_feed.get(); (sf.enrollment, sf.enrollment_failed, m.settings_busy("devices:enroll"), add_dev_copied.get()) }, fn(v : view::View, k : (Option[comma_app_state::DeviceEnrollmentView], Bool, Bool, Bool)) -> Unit {
-              let (en, failed, loading, copied) = k
+            b.switch_by(fn() { let sf = m.settings_feed.get(); (sf.enrollment, sf.enrollment_failed, m.settings_busy("devices:enroll")) }, fn(v : view::View, k : (Option[comma_app_state::DeviceEnrollmentView], Bool, Bool)) -> Unit {
+              let (en, failed, loading) = k
               let _ = v.gap(view::Live::Is(comma_tokens::space_md))
               if failed || (en.is_none() && !loading) {
                 let _ = words_node(v, fn() { msg("settings_devices_install_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
@@ -3317,26 +3385,11 @@ pub fn settings_dialogs(f : Frame) -> Unit {
                   None => {
                     let _ = words_node(v, fn() { msg("common_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
                   }
-                  Some(info) => {
-                    let cmd_text = info.command
-                    let _ = v.box(fn(well : view::View) -> Unit {
-                      let _ = well.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs)))
-                      comma_ui::face(well, fn() { comma_tokens::radius_lg }, fn() { comma_ui::colors().bg_tertiary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-                      let _ = well.box(fn(cw : view::View) -> Unit {
-                        let _ = cw.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-                        let _ = words_node(cw, fn() { cmd_text }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, wrap=true)
-                      })
-                      let _ = comma_ui::button_node(well, fn() { if copied { msg("common_copied") } else { msg("common_copy") } }, fn() {
-                        ui::clipboard_set(cmd_text)
-                        add_dev_copied.set(true)
-                      }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("CopyIcon"))
-                    })
-                    let _ = words_node(v, fn() { msg("settings_devices_install_expires", args=[("time", time_hm_of(info.expires_at * 1000L))]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
-                  }
+                  Some(info) => device_install_command(v, info, add_dev_copied, "computer")
                 }
               }
             })
-            add_device_more_options(b, m)
+            add_device_more_options(b, m, add_dev_copied)
           },
           actions=fn(a : view::View) {
             let _ = comma_ui::dialog_action_node(a, fn() { msg("common_close") }, fn() {
@@ -3354,6 +3407,10 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     }
   })
   f.layer.node().reacts(fn() { add_dev_open.get() }, fn(on : Bool) {
+    // (closed: nothing of it copied any more)
+    if !on {
+      add_dev_copied.set("")
+    }
     if !on && signals::untracked(fn() { m.settings_dialog.get() }) == comma_app_state::SettingsDialog::AddDevice {
       open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
       act_do(m, comma_app_state::SettingsCmd::ClearEnrollment)
@@ -4163,6 +4220,7 @@ fn task_requests_category(c : view::View, f : Frame) -> Unit {
   c.switch_by(fn() { settings_subpage_now(comma_app_state::SettingsTab::TaskRequests) }, fn(v : view::View, sub : Option[SettingsSubpage]) -> Unit {
     let _ = v.gap(view::Live::Is(comma_tokens::space_3xl))
     match sub {
+      Some(SettingsSubpage::SwarmDetail(r)) => swarm_detail_page(v, m, r)
       Some(SettingsSubpage::TaskRequestReview(r)) => task_request_review_page(v, m, r, busy)
       Some(SettingsSubpage::TaskRequestInvite) => task_request_invite_page(v, m, busy)
       _ => task_requests_list(v, f, nearby, busy)
@@ -4350,6 +4408,7 @@ fn task_request_refusal_words(code : String) -> String {
     "account_inactive" => msg("task_requests_accept_account_inactive")
     "missing_account" => msg("task_requests_accept_account_missing")
     "sandbox_restricted" => msg("task_requests_accept_sandbox_restricted")
+    "model_not_in_plan" => msg("chat_billing_model_not_in_plan")
     _ => msg("task_requests_accept_billing_unavailable")
   }
 }
@@ -4510,12 +4569,15 @@ fn provider_label(p : String) -> String {
 // declined and its reply; Withdraw while it waits, Delete once decided)
 fn sent_requests_section(c : view::View, f : Frame, busy : () -> Bool) -> Unit {
   let m = f.model
-  c.switch_by(fn() { let sf = m.settings_feed.get(); (sf.sent_requests, busy(), locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Bool, comma_i18n::Locale)) -> Unit {
+  c.switch_by(fn() { let sf = m.settings_feed.get(); (sf.sent_requests, busy(), locale(), sf.swarm_sent, sf.swarm_cursor) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Bool, comma_i18n::Locale, Array[comma_app_state::SwarmRow], String)) -> Unit {
+    let swarms = k.3
+    let cursor = k.4
+    let has_swarm = swarms.length() > 0 || cursor != ""
     let held = k.1
     let busy = fn() { held }
     section(s, msg("task_requests_sent"), fn(card : view::View) {
       match k.0 {
-        None => note_row(card, msg("common_loading"))
+        None => if !has_swarm { note_row(card, msg("common_loading")) }
         Some(all_rows) => {
           let rows : Array[comma_app_state::SentRequestRow] = []
           for r in all_rows {
@@ -4523,7 +4585,7 @@ fn sent_requests_section(c : view::View, f : Frame, busy : () -> Bool) -> Unit {
               rows.push(r)
             }
           }
-          if rows.length() == 0 {
+          if rows.length() == 0 && !has_swarm {
             note_row(card, msg("task_requests_sent_empty"))
           } else {
             for i, r in rows {
@@ -4561,10 +4623,73 @@ fn sent_requests_section(c : view::View, f : Frame, busy : () -> Bool) -> Unit {
                     items
                   }, label=msg("task_requests_manage"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
                 }
-              }, last=i == rows.length() - 1)
+              }, last=i == rows.length() - 1 && !has_swarm)
             }
           }
         }
+      }
+      for i, r in swarms {
+        row(card, r.title, r.org + " / " + r.name, fn(x : view::View) {
+          let (label, tone) = swarm_status(r.status)
+          let _ = comma_ui::badge_node(x, fn() { label }, tone~, size=comma_ui::BadgeSize::BadgeSm)
+          row_button(x, fn() { msg("cft_swarm_sent_details") }, fn() {
+            settings_push_subpage(comma_app_state::SettingsTab::TaskRequests, SettingsSubpage::SwarmDetail(r))
+            act_do(m, comma_app_state::SettingsCmd::SwarmDetail(r.id))
+          }, busy~)
+        }, last=i == swarms.length() - 1 && cursor == "")
+      }
+      if cursor != "" {
+        let title = msg("cft_swarm_load_more")
+        let _ = card.box(fn(line : view::View) -> Unit {
+          let _ = line.row(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+          let _ = plain_button(line, fn() { title }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreSwarmSent(cursor)) }, fn(b : view::View) {
+            let _ = words_node(b, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+          }, disabled=busy)
+        })
+      }
+    })
+  })
+}
+
+fn swarm_status(status : String) -> (String, comma_ui::Tone) {
+  match status {
+    "queued" => (msg("cft_swarm_queued"), comma_ui::Tone::Gray)
+    "running" => (msg("cft_swarm_running"), comma_ui::Tone::Gray)
+    "completed" => (msg("cft_swarm_completed"), comma_ui::Tone::Success)
+    "failed" => (msg("cft_swarm_failed"), comma_ui::Tone::Error)
+    "cancelled" => (msg("cft_swarm_cancelled"), comma_ui::Tone::Gray)
+    "dispatch_uncertain" => (msg("cft_swarm_uncertain"), comma_ui::Tone::Warning)
+    _ => (msg("task_requests_status_pending"), comma_ui::Tone::Gray)
+  }
+}
+
+// Show the snapshot at once. Only the report for the request still open can replace it.
+fn swarm_detail_page(c : view::View, m : comma_app_state::AppModel, opened : comma_app_state::SwarmRow) -> Unit {
+  c.switch_by(fn() {
+    for r in m.settings_feed.get().swarm_sent {
+      if r.id == opened.id { return r }
+    }
+    opened
+  }, fn(v : view::View, r : comma_app_state::SwarmRow) -> Unit {
+    let _ = v.gap(view::Live::Is(comma_tokens::space_sm))
+    settings_subpage_head(v, msg("task_requests"), r.title, back=fn() { let _ = settings_pop_subpage() },
+      description=r.org + " / " + r.name + " / " + swarm_status(r.status).0, action=fn(x : view::View) {
+        if r.dashboard.starts_with("https://") {
+          row_button(x, fn() { msg("cft_swarm_open") }, fn() {
+            m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(r.dashboard)))
+          })
+        }
+      })
+    let _ = v.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).gap(view::Live::Is(comma_tokens::space_sm))
+      let ink = fn() { comma_ui::colors().text_secondary }
+      let _ = words_node(body, fn() { r.content }, comma_tokens::type_small, ink, wrap=true)
+      if r.status == "dispatch_uncertain" {
+        let _ = words_node(body, fn() { msg("cft_swarm_uncertain_detail") }, comma_tokens::type_small, ink, wrap=true)
+      }
+      if r.report != "" {
+        let _ = words_node(body, fn() { msg("cft_swarm_report") }, comma_tokens::type_small, ink, weight=comma_tokens::weight_medium)
+        let _ = words_node(body, fn() { r.report }, comma_tokens::type_small, ink, wrap=true)
       }
     })
   })
@@ -4851,6 +4976,7 @@ fn member_write_words(code : String) -> String {
     "comma_account_already_bound" => msg("team_settings_member_error_account_bound")
     "member_inactive" => msg("team_settings_member_error_inactive")
     "binding_provisioning" => msg("team_settings_member_error_provisioning")
+    "team_seat_limit_reached" => msg("team_settings_member_error_seat_limit")
     "teams_subscription_required" | "billing_account_not_found" => msg("team_settings_member_error_subscription")
     "rate_limited" | "invite_rate_limited" => msg("team_settings_member_error_rate_limited")
     _ => msg("team_settings_member_error_failed")
@@ -5237,6 +5363,225 @@ fn invite_dialog(at : view::View, f : Frame, open : signals::Signal[Bool], send 
   })
 }
 
+// --- Seats (teamSeats.ts, TeamSeatDialog.tsx) ----------------------------------------------------------------------
+
+///|
+/// A seat's monthly price before tax, in US cents, and the credits it adds to the shared pool (teamSeats.ts).
+pub let seat_price_cents : Int64 = 8000L
+
+pub let seat_credits : Int64 = 80000000L
+
+///|
+/// The price line every seat card and dialog says (teamSeats.ts `seatPriceLine`).
+pub fn seat_price_line() -> String {
+  msg("team_settings_seats_price", args=[("price", seat_monthly(1)), ("credits", compact_credits(seat_credits, is_zh())), ("amount", credits_worth(seat_credits))])
+}
+
+///|
+/// `n` seats a month before tax, in dollars ("$80", "$400").
+pub fn seat_monthly(n : Int) -> String {
+  credits_worth(n.to_int64() * seat_price_cents * 10000L)
+}
+
+// (the fewest seats an org may hold: one per member, at least one)
+fn seat_minimum(t : comma_app_state::TeamFeed) -> Int {
+  if t.seats_occupied > 1 { t.seats_occupied } else { 1 }
+}
+
+// (a subscription runs: the org changes its seats instead of buying them)
+fn seat_subscribed(t : comma_app_state::TeamFeed) -> Bool {
+  ["active", "trialing", "past_due", "unpaid", "paused"].contains(t.seat_status)
+}
+
+// (the seat count in effect, which a change starts from: the limit (a decrease waiting for renewal narrows it at
+// once, under the seats paid), else the seats paid)
+fn seat_current(t : comma_app_state::TeamFeed) -> Int {
+  match t.seat_cap { Some(n) => n; None => t.seats_purchased.unwrap_or(0) }
+}
+
+// (adding seats opens at one more than the org has in effect, or, before any are bought, with a seat for each
+// member and the one to invite)
+fn seat_add_start(t : comma_app_state::TeamFeed) -> Int {
+  if seat_subscribed(t) {
+    let current = seat_current(t)
+    (if current > t.seats_occupied { current } else { t.seats_occupied }) + 1
+  } else {
+    t.seats_occupied + 1
+  }
+}
+
+///|
+/// What a refused seat write says, by the server's code (teamSeats.ts `seatWriteError`).
+pub fn seat_write_words(code : String, occupied : Int) -> String {
+  match code {
+    "team_seat_limit_reached" | "invalid_team_seat_quantity" | "invalid" => msg("team_settings_seats_error_below_members", args=[("count", member_count_words(if occupied > 1 { occupied } else { 1 }))])
+    "team_seat_change_pending" => msg("team_settings_seats_error_pending")
+    "team_seat_change_unknown" => msg("team_settings_seats_error_unknown")
+    "subscription_already_exists" | "subscription_checkout_pending" => msg("team_settings_seats_error_exists")
+    "team_seat_change_too_small" => msg("team_settings_seats_error_too_small")
+    "team_seat_period_changed" | "team_seat_proration_mismatch" => msg("team_settings_seats_error_period")
+    "team_seat_paid_cycle_required" => msg("team_settings_seats_error_unpaid")
+    "team_seat_dispute_pending" => msg("team_settings_seats_error_dispute")
+    "insufficient_role" | "forbidden" => msg("team_settings_member_error_owner_required")
+    "team_seat_price_not_configured" | "team_seat_subscription_unavailable" | "team_seat_billing_mode_unsupported" | "team_seat_return_url_unavailable" | "billing_unavailable" | "stripe_not_configured" | "teams_managed_account" => msg("team_settings_seats_error_unavailable")
+    _ => msg("team_settings_seats_error_failed")
+  }
+}
+
+// The seats card (TeamSettingsMembersTab.tsx `seatSection`): none bought yet with Buy seats; else the seats taken of
+// the limit with Change seats (none while a change waits), the change under way, and the billing portal.
+fn seat_section(s : view::View, t : comma_app_state::TeamFeed, open : (Int) -> Unit, run : (comma_app_state::MoreCmd) -> Unit, busy : (String) -> Bool) -> Unit {
+  let subscribed = seat_subscribed(t)
+  let limit = seat_current(t)
+  let full = limit > 0 && t.seat_cap is Some(_) && t.seats_occupied >= limit
+  let overdue = t.seat_status == "past_due" || t.seat_status == "unpaid"
+  let note = if overdue { msg("team_settings_seats_past_due") } else if full { msg("team_settings_seats_full") } else { "" }
+  section(s, msg("team_settings_seats"), fn(card : view::View) {
+    if !subscribed && limit > 0 {
+      // (seats the organization was given without a seat subscription: what they are, nothing to buy or change)
+      let used = msg("team_settings_member_seats_fact", args=[("used", member_count_words(t.seats_occupied)), ("total", member_count_words(limit))])
+      team_meter_row(card, used, [], team_percent(t.seats_occupied.to_int64(), limit.to_int64()), t.seats_occupied > limit)
+      row(card, msg("team_settings_seats_used"), msg("team_settings_seats_assigned_detail"), fn(_x : view::View) { () }, last=true, whole=true)
+    } else if !subscribed {
+      row(card, msg("team_settings_seats_none_title"), msg("team_settings_seats_none_detail") + " " + seat_price_line(), fn(x : view::View) {
+        row_button(x, fn() { msg("team_settings_seats_buy") }, fn() { open(seat_minimum(t)) })
+      }, last=true, whole=true)
+    } else {
+      let used = msg("team_settings_member_seats_fact", args=[("used", member_count_words(t.seats_occupied)), ("total", member_count_words(limit))])
+      team_meter_row(card, used, [], team_percent(t.seats_occupied.to_int64(), limit.to_int64()), t.seats_occupied > limit)
+      // (the price under the count, and Change seats beside it: none while a change waits)
+      row(card, msg("team_settings_seats_used"), seat_price_line(), fn(x : view::View) {
+        if t.seats_pending is None {
+          row_button(x, fn() { msg("team_settings_seats_change") }, fn() { open(limit) })
+        }
+      }, whole=true)
+      match t.seats_pending {
+        Some((target, increase, _has_key)) =>
+          // (any change under way is not confirmed yet: checked again under its own key, or, without one, read again)
+          row(card, if increase { msg("team_settings_seats_pending_increase", args=[("count", member_count_words(target))]) } else { msg("team_settings_seats_pending_decrease", args=[("count", member_count_words(target))]) }, if increase { msg("team_settings_seats_pending_increase_detail") } else { msg("team_settings_seats_pending_change_detail") }, fn(x : view::View) {
+            row_button(x, fn() { msg("team_settings_seats_pending_check") }, fn() { run(comma_app_state::MoreCmd::CheckSeatChange) }, busy=fn() { busy("seats") })
+          }, whole=true)
+        None => ()
+      }
+      row(card, msg("team_settings_seats_billing"), msg("team_settings_seats_billing_detail"), fn(x : view::View) {
+        row_button(x, fn() { msg("team_settings_seats_manage_billing") }, fn() { run(comma_app_state::MoreCmd::OpenSeatPortal) }, busy=fn() { busy("seats-page") })
+      }, last=true)
+    }
+  }, note~)
+}
+
+// The seat dialog (TeamSeatDialog.tsx): the count, its least (one per member), the price, and what the change does:
+// the first seats' checkout, an increase charged now for the rest of the period, a decrease at renewal. A count tried
+// again is the same intent: the core sends it under the same key.
+fn seat_dialog(at : view::View, f : Frame, open : signals::Signal[Bool], start : signals::Signal[Int], send : (comma_app_state::MoreCmd, (String) -> Unit, (String) -> Unit) -> Unit, said : (String, String, comma_app_state::NoticeTone) -> Unit) -> Unit {
+  let m = f.model
+  let count = ui::Field::new()
+  let error = signals::signal("")
+  let made = [false]
+  let wide = comma_tokens::dialog_width_default - 2.0 * comma_tokens::space_xl
+  let team = fn() { m.more.team.get() }
+  let quantity = fn() -> Option[Int] {
+    let text = count.text().trim().to_string()
+    if text == "" || text.length() > 6 {
+      return None
+    }
+    let mut n = 0
+    for i in 0..<text.length() {
+      let c = text.code_unit_at(i)
+      if c < 0x30 || c > 0x39 {
+        return None
+      }
+      n = n * 10 + (c - 0x30)
+    }
+    Some(n)
+  }
+  let below = fn() { match quantity() { Some(n) => n < seat_minimum(team()); None => false } }
+  let valid = fn() { match quantity() { Some(n) => n >= seat_minimum(team()) && n >= 1; None => false } }
+  let unchanged = fn() { let t = team(); seat_subscribed(t) && quantity() == Some(seat_current(t)) }
+  // (a change under way takes no other until it settles)
+  let blocked = fn() { team().seats_pending is Some(_) }
+  let summary = fn() -> String {
+    let t = team()
+    if !valid() {
+      return ""
+    }
+    match quantity() {
+      Some(n) => {
+        let total = seat_monthly(n)
+        let paid = t.seats_purchased.unwrap_or(0)
+        let current = seat_current(t)
+        if !seat_subscribed(t) {
+          msg("team_settings_seats_checkout_summary", args=[("total", total)])
+        } else if n > paid {
+          // (only the seats above those paid this period are charged today)
+          msg("team_settings_seats_increase_summary_unknown", args=[("count", member_count_words(n - paid)), ("total", total)]) + " " + msg("team_settings_seats_increase_note")
+        } else if n > current {
+          // (back up to seats already paid this period: nothing charged today)
+          msg("team_settings_seats_restore_summary", args=[("total", total)]) + " " + msg("team_settings_seats_decrease_note", args=[("count", member_count_words(n))])
+        } else if n < current {
+          msg("team_settings_seats_decrease_summary_unknown", args=[("count", member_count_words(current - n)), ("total", total)]) + " " + msg("team_settings_seats_decrease_note", args=[("count", member_count_words(n))])
+        } else {
+          ""
+        }
+      }
+      None => ""
+    }
+  }
+  let busy = fn() { m.more_busy("team:seats") || m.more_busy("team:seats-page") }
+  at.reacts(fn() { open.get() }, fn(on : Bool) {
+    if on {
+      count.set(signals::untracked(fn() { start.get() }).to_string())
+      error.set("")
+    }
+    if on && !made[0] {
+      made[0] = true
+      comma_ui::dialog_node(f.layer, open, fn() { if seat_subscribed(team()) { msg("team_settings_seats_change") } else { msg("team_settings_seats_buy") } }, description=fn() { msg("team_settings_seats_dialog_description", args=[("org", team_name(m))]) }, body=fn(b : view::View) {
+        let _ = b.gap(view::Live::Is(comma_tokens::space_lg))
+        let _ = b.box(fn(e : view::View) -> Unit {
+          let _ = e.gap(view::Live::Is(comma_ui::tw(1.5)))
+          let _ = comma_ui::input_field_node(e, count, label=msg("team_settings_seats_quantity"), width=wide, invalid=below)
+          e.switch_by(below, fn(hb : view::View, bad : Bool) -> Unit {
+            let least = member_count_words(seat_minimum(signals::untracked(team)))
+            if bad {
+              let _ = words_node(hb, fn() { msg("team_settings_seats_error_below_members", args=[("count", least)]) }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+            } else {
+              let _ = words_node(hb, fn() { msg("team_settings_seats_quantity_min", args=[("count", least)]) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            }
+          })
+        })
+        b.reacts(fn() { count.text() }, fn(_t : String) { error.set("") }, at_start=false)
+        let _ = words_node(b, seat_price_line, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+        b.show(fn() { summary() != "" }, fn(w : view::View) -> Unit {
+          let _ = words_node(w, summary, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+        })
+        member_error_line(b, fn() { if error.get() == "" && blocked() { msg("team_settings_seats_error_pending") } else { error.get() } })
+      }, actions=fn(a : view::View) {
+        let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
+        let _ = comma_ui::dialog_action_node(a, fn() { if seat_subscribed(team()) { msg("team_settings_seats_change") } else { msg("team_settings_seats_checkout_confirm") } }, fn() {
+          let go = signals::untracked(valid) && !signals::untracked(unchanged) && !signals::untracked(blocked)
+          match signals::untracked(quantity) {
+            Some(n) if go => {
+              let t = signals::untracked(team)
+              let occupied = t.seats_occupied
+              error.set("")
+              let cmd = if seat_subscribed(t) { comma_app_state::MoreCmd::ChangeSeats(n.to_int64()) } else { comma_app_state::MoreCmd::BuySeats(n.to_int64()) }
+              send(cmd, fn(note : String) {
+                if note.contains("pending") {
+                  said(msg("team_settings_seats_payment_pending"), "", comma_app_state::NoticeTone::NoticeInfo)
+                } else if seat_subscribed(t) {
+                  said(msg("team_settings_seats_changed", args=[("count", member_count_words(n))]), "", comma_app_state::NoticeTone::NoticeDone)
+                }
+                comma_ui::cause(fn() { open.set(false) })
+              }, fn(code : String) { error.set(seat_write_words(code, occupied)) })
+            }
+            _ => ()
+          }
+        }, hierarchy=comma_ui::Hierarchy::Primary, disabled=fn() { busy() || !valid() || unchanged() || blocked() })
+      })
+    }
+  })
+}
+
 // (Members (TeamSettingsMembersTab): the search (read from the server a pause after typing), the seats bought and
 // taken, Invite for who manages members; then the directory (TeamMembersDirectory): a page of members under one bar
 // per workspace status (an owner's or admin's view) or under one Members bar (the read-only directory), each with
@@ -5560,10 +5905,18 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
   }
 
   let admin = fn() { let t = m.more.team.get(); t.role != "" && t.role != "member" }
-  // (`seatFact`: an organization without purchased seats shows no "N of 0 seats")
+  // (the seat dialog: open, and the count it opens at)
+  let seating = signals::signal(false)
+  let seat_start = signals::signal(1)
+  // (`seatFact`: the seat limit where the org sells its seats itself, else those bought; an organization without
+  // any shows no "N of 0 seats")
   let seat_fact = fn() {
     let t = m.more.team.get()
-    match t.seats_purchased {
+    let total = match t.seat_cap {
+      Some(n) => Some(n)
+      None => t.seats_purchased
+    }
+    match total {
       Some(n) => if n > 0 { msg("team_settings_member_seats_fact", args=[("used", member_count_words(t.seats_occupied)), ("total", member_count_words(n))]) } else { "" }
       None => ""
     }
@@ -5583,15 +5936,48 @@ fn org_members_category(c : view::View, f : Frame) -> Unit {
       let _ = words_node(w, seat_fact, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
     })
     let inviting = signals::signal(false)
-    // (`manage`: an owner or admin whom the server lets manage members; nobody else is offered Invite)
+    // (`manage`: an owner or admin whom the server lets manage members; nobody else is offered Invite. A full org
+    // that sells its seats itself adds seats where it would invite: `addSeats`)
+    let full = fn() { let t = m.more.team.get(); !t.can_invite && t.seats_manage }
+    // (a change under way takes no other until it settles: Add seats waits for it)
+    let seat_change_open = fn() { m.more.team.get().seats_pending is Some(_) }
     top.show(fn() { admin() && m.more.team.get().can_manage }, fn(b : view::View) -> Unit {
-      let _ = comma_ui::button_node(b, fn() { msg("team_settings_invite") }, fn() { comma_ui::cause(fn() { inviting.set(true) }) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("PlusSmallIcon"))
+      let _ = comma_ui::button_node(b, fn() { if full() { msg("team_settings_seats_add") } else { msg("team_settings_invite") } }, fn() {
+        if signals::untracked(full) {
+          if !signals::untracked(seat_change_open) {
+            let t = signals::untracked(fn() { m.more.team.get() })
+            seat_start.set(seat_add_start(t))
+            comma_ui::cause(fn() { seating.set(true) })
+          }
+        } else {
+          comma_ui::cause(fn() { inviting.set(true) })
+        }
+      }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs, leading=ic("PlusSmallIcon"), disabled=fn() { full() && seat_change_open() })
     })
     invite_dialog(top, f, inviting, send, said)
+    seat_dialog(top, f, seating, seat_start, send, said)
+  })
+  // Seats of an org that sells them itself (TeamSettingsMembersTab.tsx `seatSection`), to an owner or admin who may
+  // buy them: how many are taken of the limit and what a seat costs, buy or change them, a change waiting for payment
+  // or renewal (checked again under its own key), and Stripe's portal.
+  c.show(fn() { admin() && m.more.team.get().seats_manage }, fn(w : view::View) -> Unit {
+    w.switch_by(fn() { (m.more.team.get(), locale()) }, fn(sv : view::View, k : (comma_app_state::TeamFeed, comma_i18n::Locale)) -> Unit {
+      let (t, _) = k
+      seat_section(sv, t, fn(start : Int) {
+        seat_start.set(start)
+        comma_ui::cause(fn() { seating.set(true) })
+      }, fn(cmd : comma_app_state::MoreCmd) {
+        send(cmd, fn(note : String) {
+          if note.contains("pending") {
+            said(msg("team_settings_seats_payment_pending"), "", comma_app_state::NoticeTone::NoticeInfo)
+          }
+        }, fn(code : String) { said(seat_write_words(code, t.seats_occupied), "", comma_app_state::NoticeTone::NoticeFailed) })
+      }, fn(k : String) { m.more_busy("team:" + k) })
+    })
   })
   // (more members than purchased seats, said to an owner or admin: `flex items-center gap-x-sm px-xl text-sm
   // text-utility-warning-700`, the console a link beside it)
-  c.show(fn() { admin() && m.more.team.get().seats_over }, fn(w : view::View) -> Unit {
+  c.show(fn() { admin() && m.more.team.get().seats_over && !m.more.team.get().seats_manage }, fn(w : view::View) -> Unit {
     let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=msg("team_settings_seats_over"))) }))
     let _ = comma_ui::icon_node(w, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().utility_warning_700 })
     let _ = words_node(w, fn() { msg("team_settings_seats_over") }, comma_tokens::type_small, fn() { comma_ui::colors().utility_warning_700 })
@@ -6241,17 +6627,31 @@ pub fn quote_words(q : comma_app_state::PlanQuote, zh : Bool) -> String {
 fn plan_quote_dialog(f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
-  let quote = fn() { m.settings_feed.get().quote }
-  let pending = fn() {
-    let mut any = false
-    for k in m.settings_feed.get().busy {
-      if k.starts_with("billing:change:") {
-        any = true
+  // (only this watch reads the whole feed. The description and actions follow the quote and its pending state.)
+  let quote_sig : signals::Signal[Option[comma_app_state::PlanQuote]] = signals::signal(None)
+  let pending_sig = signals::signal(false)
+  let quote = fn() { quote_sig.get() }
+  let pending = fn() { pending_sig.get() }
+  let _ = f.layer.node().reacts(fn() { m.settings_feed.get() }, fn(sf : comma_app_state::SettingsFeed) -> Unit {
+    let was = signals::untracked(quote)
+    if sf.quote != was {
+      quote_sig.set(sf.quote)
+      let want = sf.quote.is_some()
+      if want != signals::untracked(fn() { open.get() }) {
+        open.set(want)
       }
     }
-    any
-  }
-  let _ = f.layer.node().reacts(fn() { quote() is Some(_) }, fn(on : Bool) -> Unit { open.set(on) })
+    let mut any = false
+    for k in sf.busy {
+      if k.starts_with("billing:change:") {
+        any = true
+        break
+      }
+    }
+    if any != signals::untracked(pending) {
+      pending_sig.set(any)
+    }
+  })
   let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
     if !on && signals::untracked(quote) is Some(_) {
       act_do(m, comma_app_state::SettingsCmd::DropPreview)

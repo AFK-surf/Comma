@@ -173,9 +173,15 @@ defmodule SalixAgent.ToolCallProvenance do
         {:person, origin, origin["source_message_id"]}
 
       [] ->
-        case origins |> Enum.filter(&is_map/1) |> Enum.uniq() do
-          [origin] -> {kind_of(origin), origin, origin["source_message_id"]}
-          _ -> :none
+        sources = Enum.filter(origins, &is_map/1)
+
+        case Enum.uniq_by(sources, &source_key/1) do
+          [_one] ->
+            origin = List.last(sources)
+            {kind_of(origin), origin, origin["source_message_id"]}
+
+          _ ->
+            :none
         end
 
       _ ->
@@ -221,6 +227,24 @@ defmodule SalixAgent.ToolCallProvenance do
 
   defp person_key(origin),
     do: SalixAgent.Principal.from_origin(origin) || origin["source_message_id"]
+
+  # Only a complete conversation and sender identify a repeat source. Keep the
+  # recipient, sealed principal, grants and any unknown scope fields in the key.
+  @source_scope ~w(provider agent_group_id conversation_kind conversation_id)
+  @message_fields ~w(source_message_id message_id message_seq source_sent_at_ms created_at
+                     voice_turn_seq voice_active_app session_retention)
+
+  defp source_key(origin) do
+    sender? =
+      (present?(origin["source_actor_type"]) and present?(origin["source_participant_id"])) or
+        (present?(origin["actor_type"]) and present?(origin["actor_id"]))
+
+    if sender? and Enum.all?(@source_scope, &present?(origin[&1])) and kind_of(origin) == :source do
+      Map.drop(origin, @message_fields)
+    else
+      origin
+    end
+  end
 
   # The person a send answers: the waiting person whose ledger entry has this
   # exact reply operation (the kernel's `sendExact`: a Feishu reply names only

@@ -78,12 +78,12 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
     }
   end
 
-  test "the hire form and the badge recommend only the role's data sources the catalog has",
+  test "the badge recommends only the role's data sources the catalog has",
        ctx do
-    %{conn: conn, org: org} = ctx
+    %{conn: conn, org: org, owner: owner} = ctx
 
     %{"plugins" => plugins, "recommended_plugins" => recommended} =
-      conn |> get(api(org, "/operators/hire-options")) |> json_response(200) |> data()
+      Operators.hire_options(org, owner)
 
     catalog = Enum.map(plugins, & &1["plugin_id"])
     support = recommended["customer_support"]
@@ -94,7 +94,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
     assert Operators.recommended_plugins("customer_support", ["linear", "absent"]) == ["linear"]
 
     # Picked at the hire: enabled, with no account connected yet.
-    project = hire!(conn, org, "customer_support", %{"plugin_ids" => ["stripe", "hubspot"]})
+    project = hire!(ctx.owner, org, "customer_support", %{"plugin_ids" => ["stripe", "hubspot"]})
 
     %{"plugins" => %{"status" => "ok", "enabled" => enabled, "recommended" => items}} =
       badge(conn, org, project)
@@ -117,7 +117,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
 
   test "only a Swarm admin reads what a colleague at work learned, and corrects it", ctx do
     %{conn: conn, org: org, bystander: bystander, bystander_conn: bystander_conn} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
     [memory_doc, people_doc] = Operators.memory_docs()
     rule = "Refunds over 500 need a second review."
     {:ok, _} = Erpc.write_agent_file(router_id(project), memory_doc, rule)
@@ -226,7 +226,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
   test "a Swarm admin changes a playbook in place; others and read-only skills are refused",
        ctx do
     %{conn: conn, org: org, bystander: bystander, bystander_conn: bystander_conn} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
 
     # A name with no ASCII letter is a playbook too.
     assert conn
@@ -342,7 +342,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
 
   test "an archived colleague's playbooks are not written by any route", ctx do
     %{conn: conn, org: org} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
 
     assert conn
            |> post(skills_path(org, project), %{"name" => "Refunds", "instructions" => "Ask."})
@@ -380,7 +380,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
 
   test "a playbook whose steps cannot be read is not opened as an empty one", ctx do
     %{conn: conn, org: org} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
 
     assert conn
            |> post(skills_path(org, project), %{"name" => "Refunds", "instructions" => "Ask."})
@@ -406,7 +406,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
   test "a correction made while the Router writes the same document is refused, not lost",
        ctx do
     %{conn: conn, org: org} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
     [memory_doc, _people_doc] = Operators.memory_docs()
     {:ok, _} = Erpc.write_agent_file(router_id(project), memory_doc, "- one")
     %{"brain" => %{"memory" => %{"revision" => opened}}} = badge(conn, org, project)
@@ -438,7 +438,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
   test "every correction is checked again: a repeat of an earlier one is neither skipped nor taken",
        ctx do
     %{conn: conn, org: org} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
     [memory_doc, people_doc] = Operators.memory_docs()
     agent = router_id(project)
     sha = &Base.encode16(:crypto.hash(:sha256, &1), case: :lower)
@@ -481,7 +481,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
   test "a document cut on the badge names no version, so nothing replaces it from the cut text",
        ctx do
     %{conn: conn, org: org} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, org, "customer_support")
     [memory_doc, _people_doc] = Operators.memory_docs()
     long = String.duplicate("- a rule\n", 9_000)
     {:ok, _} = Erpc.write_agent_file(router_id(project), memory_doc, long)
@@ -504,8 +504,7 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
 
   test "a node or owner of an older release refuses a checked replace instead of writing it",
        ctx do
-    %{conn: conn, org: org} = ctx
-    project = hire!(conn, org, "customer_support")
+    project = hire!(ctx.owner, ctx.org, "customer_support")
     [memory_doc, _people_doc] = Operators.memory_docs()
     agent = router_id(project)
     {:ok, _} = Erpc.write_agent_file(agent, memory_doc, "- one")
@@ -564,11 +563,11 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
     end
   end
 
-  defp hire!(conn, org, template, params \\ %{}) do
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(
-        api(org, "/operators/hire"),
+  defp hire!(actor, org, template, params \\ %{}) do
+    {:ok, project} =
+      Operators.hire(
+        org,
+        actor,
         Map.merge(
           %{
             "name" => "Support colleague",
@@ -578,11 +577,9 @@ defmodule BridgeForTeamsWeb.OperatorBrainTest do
           params
         )
       )
-      |> json_response(201)
-      |> data()
 
     drain_all()
-    Repo.get!(Project, id)
+    Repo.get!(Project, project.id)
   end
 
   defp badge(conn, org, project) do

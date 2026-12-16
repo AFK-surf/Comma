@@ -906,6 +906,100 @@ struct VirtualDesktopTests {
     }
 
     @Test
+    func appIdentifierMatcherRequiresWordBoundaries() {
+        let names = ["Lark", "Lark Helper", "Archive Utility", "Arc", "Search", "Visual Studio Code",
+                     "WeChat", "Google Chrome", "企业飞书", "Pro-Éditeur_Texte.app"]
+        let apps = names.map { AppIdentity(localizedName: $0) }
+        func match(_ query: String) -> String? {
+            AppIdentifierMatcher.bestMatchIndex(for: query, in: apps).map { names[$0] }
+        }
+
+        #expect(match("Ark") == nil)
+        #expect(match("Arc") == "Arc")
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "Arc", in: [AppIdentity(localizedName: "Archive Utility")]) == nil)
+        #expect(AppIdentifierMatcher.bestMatchIndex(for: "arc", in: [AppIdentity(bundleName: "Search")]) == nil)
+        #expect(match("Code") == "Visual Studio Code")
+        #expect(match("studio code") == "Visual Studio Code")
+        #expect(match("studio cod") == nil)
+        #expect(match("studio co") == nil)
+        #expect(match("go") == nil)
+        #expect(match("chat") == "WeChat")
+        #expect(match("飞书") == "企业飞书")
+        #expect(match("éditeur") == "Pro-Éditeur_Texte.app")
+        #expect(match("diteur") == nil)
+        #expect(match("texte") == "Pro-Éditeur_Texte.app")
+    }
+
+    @Test
+    func appIdentifierMatcherHandlesNumbersAndMixedScripts() {
+        func matches(_ query: String, in name: String) -> Bool {
+            AppIdentifierMatcher.bestMatchIndex(for: query, in: [AppIdentity(localizedName: name)]) == 0
+        }
+
+        #expect(matches("iTerm", in: "iTerm2"))
+        #expect(matches("QQ", in: "QQ音乐"))
+        #expect(matches("QQ", in: "腾讯QQ"))
+        #expect(matches("Arc", in: "Arc浏览器"))
+        #expect(matches("WeChat", in: "WeChat微信"))
+        #expect(matches("360", in: "360安全浏览器"))
+        #expect(!matches("12", in: "123"))
+        #expect(!matches("ндекс", in: "Яндекс"))
+        #expect(!matches("θήνα", in: "Αθήνα"))
+    }
+
+    private final class App: NSRunningApplication, @unchecked Sendable {
+        let name: String
+        let pid: pid_t
+        let policy: NSApplication.ActivationPolicy
+
+        init(_ name: String, _ policy: NSApplication.ActivationPolicy, pid: pid_t = 0) {
+            self.pid = pid
+            self.name = name
+            self.policy = policy
+            super.init()
+        }
+
+        override var processIdentifier: pid_t { pid }
+        override var activationPolicy: NSApplication.ActivationPolicy { policy }
+        override var localizedName: String? { name }
+        override var bundleIdentifier: String? { "org.example." + name.replacingOccurrences(of: " ", with: "") }
+        override var bundleURL: URL? { nil }
+    }
+
+    @Test
+    func runningAppMatcherUsesExactNamesForAccessories() {
+        let helper = App("Lark Helper", .accessory)
+        let regular = App("Lark Helper Tools", .regular)
+        let hidden = App("Lark", .prohibited)
+        let apps = [helper, hidden]
+        #expect(AppIdentifierMatcher.runningApplication(matching: "Lark", in: apps) == nil)
+        #expect(AppIdentifierMatcher.runningApplication(matching: "Lark Helper", in: apps) === helper)
+        #expect(AppIdentifierMatcher.runningApplication(matching: "org.example.LarkHelper", in: apps) === helper)
+        #expect(AppIdentifierMatcher.runningApplication(matching: "Lark Helper", in: apps + [regular]) === helper)
+        #expect(AppIdentifierMatcher.runningApplication(matching: "Lark", in: apps + [regular]) === regular)
+        let exactRegular = App("Lark Helper", .regular)
+        #expect(AppIdentifierMatcher.runningApplication(matching: "Lark Helper", in: apps + [exactRegular]) === exactRegular)
+    }
+
+    @Test
+    func missingAppSuggestsNearbyGUIAppsThenRunningApps() {
+        let apps = [App("Lark", .regular), App("Safari", .regular), App("Lark Helper", .accessory),
+                    App("Hidden", .prohibited), App("Computer Use", .regular, pid: getpid())]
+        let installed = ["Arc", "LARK", "Spotify", "Lark Helper", "Computer Use"]
+        func candidates(_ query: String, limit: Int = 15) -> [String] {
+            AppIdentifierMatcher.suggestCandidateAppNames(for: query, runningApps: apps, installedAppNames: installed, limit: limit)
+        }
+        #expect(candidates("Ark").first == "Arc")
+        #expect(candidates("Spotfy").first == "Spotify")
+        #expect(candidates("飞书") == ["Lark", "Safari", "Arc", "Spotify"])
+        #expect(candidates("飞书", limit: 1) == ["Lark"])
+        #expect(candidates("Ark", limit: 0).isEmpty)
+        #expect(ComputerUseError.appNotRunning("Ark").description == "appNotRunning Ark")
+        #expect(ComputerUseError.appNotRunning("Ark", candidates: candidates("Ark", limit: 2)).description
+            == "appNotRunning Ark (available apps: Arc, Lark)")
+    }
+
+    @Test
     func windowSelectorSkipsMinimizedAndTinyHelpersAndPrefersMainOrTitle() {
         let candidates = [
             VirtualDesktopWindowCandidate(title: "Status", subrole: "AXFloatingWindow", frame: CGRect(x: 0, y: 0, width: 24, height: 24)),
@@ -936,7 +1030,7 @@ struct VirtualDesktopTests {
             .appendingPathComponent("cu-app-resolver-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        func makeFakeApp(folder: String, bundleID: String, displayName: String) throws -> URL {
+        func makeFakeApp(folder: String, bundleID: String, displayName: String, agent: Bool = false) throws -> URL {
             let appURL = dir.appendingPathComponent("\(folder).app", isDirectory: true)
             let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
             try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
@@ -944,6 +1038,7 @@ struct VirtualDesktopTests {
                 "CFBundleIdentifier": bundleID,
                 "CFBundleDisplayName": displayName,
                 "CFBundleName": displayName,
+                "LSUIElement": agent,
             ]
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: contentsURL.appendingPathComponent("Info.plist"))
@@ -952,6 +1047,9 @@ struct VirtualDesktopTests {
 
         let notesURL = try makeFakeApp(folder: "Notes", bundleID: "com.apple.Notes", displayName: "备忘录")
         _ = try makeFakeApp(folder: "Comma Computer Use", bundleID: "surf.comma.CommaComputerUse", displayName: "Comma Computer Use")
+
+        _ = try makeFakeApp(folder: "Menu Agent", bundleID: "org.example.agent", displayName: "Menu Agent", agent: true)
+        #expect(VirtualDesktopAppResolver.installedGUIAppNames(in: [dir], selfBundleID: "surf.comma.CommaComputerUse") == ["Notes"])
 
         let expectedPath = notesURL.resolvingSymlinksInPath().standardizedFileURL.path
         #expect(

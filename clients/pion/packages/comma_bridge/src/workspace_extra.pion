@@ -228,6 +228,8 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::RevokeGrant(g) => send(extra(comma_core::ExtraCmd::RevokeGrant(g)))
     comma_app_state::SettingsCmd::Block(u) => send(extra(comma_core::ExtraCmd::Block(u)))
     comma_app_state::SettingsCmd::Unblock(u) => send(extra(comma_core::ExtraCmd::Unblock(u)))
+    comma_app_state::SettingsCmd::SwarmDetail(id) => send(comma_core::CoreCmd::SwarmDetail(id))
+    comma_app_state::SettingsCmd::MoreSwarmSent(cursor) => send(comma_core::CoreCmd::MoreSwarmSent(cursor))
     comma_app_state::SettingsCmd::SendRequest(g, k, w) => send(extra(comma_core::ExtraCmd::SendRequest(g, k, w)))
     comma_app_state::SettingsCmd::AcceptTaskRequest(id, title) => send(extra(comma_core::ExtraCmd::AcceptTaskRequest(id, title)))
     comma_app_state::SettingsCmd::DeclineTaskRequest(id, reason) => send(extra(comma_core::ExtraCmd::DeclineTaskRequest(id, reason)))
@@ -285,6 +287,7 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::RemoveCondensed(id) => send(extra(comma_core::ExtraCmd::RemoveCondensed(id)))
     comma_app_state::SettingsCmd::EnrollDevice => send(extra(comma_core::ExtraCmd::EnrollDevice))
     comma_app_state::SettingsCmd::ClearEnrollment => send(extra(comma_core::ExtraCmd::ClearEnrollment))
+    comma_app_state::SettingsCmd::GetLinuxCommand => send(extra(comma_core::ExtraCmd::LinuxCommand))
     comma_app_state::SettingsCmd::RevokeAppGrants(_) | comma_app_state::SettingsCmd::RemoveApp(_) => self.net_effect(c)
     comma_app_state::SettingsCmd::SaveTeamName(_)
     | comma_app_state::SettingsCmd::SaveTeamSlug(_)
@@ -846,6 +849,31 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       label_counts.set(lid, label_counts.get(lid).unwrap_or(0) + 1)
     }
   }
+  let swarm_targets : Array[comma_app_state::SwarmOrg] = []
+  let swarm_sent : Array[comma_app_state::SwarmRow] = []
+  let mut swarm_cursor = ""
+  for pair in v.requests_pages {
+    let (prefer, page) = pair
+    if prefer == "" && page.workspace == Some(v.workspace) {
+      for org in page.swarm_targets.unwrap_or([]) {
+        if org.swarms.length() > 0 {
+          swarm_targets.push(comma_app_state::SwarmOrg::{ id: org.org_id, name: org.org_name, swarms: org.swarms })
+        }
+      }
+      match page.swarm_sent {
+        Some(sent) => {
+          swarm_cursor = sent.next_cursor
+          for r in sent.data {
+            swarm_sent.push(comma_app_state::SwarmRow::{
+              id: r.id, title: r.title, content: r.content, status: r.status, report: r.report.unwrap_or(""),
+              org: r.org_name, name: r.swarm_name, dashboard: r.dashboard_url.unwrap_or(""),
+            })
+          }
+        }
+        None => ()
+      }
+    }
+  }
   let has_counts = tasks_loaded
   comma_app_state::SettingsFeed::{
     desktop_flags_ready: v.desktop_flags_ready,
@@ -1081,6 +1109,9 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       }
       None => None
     },
+    swarm_targets,
+    swarm_sent,
+    swarm_cursor,
     targets: targets_of(v.targets),
     collabs: match v.collabs {
       Some(cs) => Some(collabs_of(cs))
@@ -1103,6 +1134,11 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       None => None
     },
     enrollment_failed: v.enrollment_error,
+    linux_command: match v.linux_command {
+      Some(c) => Some(comma_app_state::DeviceEnrollmentView::{ command: c.command, expires_at: c.expires_at })
+      None => None
+    },
+    linux_command_failed: v.linux_command_error,
     incoming_requests: match v.incoming_requests {
       Some(rs) => {
         let out : Array[comma_app_state::IncomingRequestRow] = []

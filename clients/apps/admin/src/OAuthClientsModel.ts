@@ -52,6 +52,7 @@ export interface CreateClientState {
   readonly clientType: OauthClientType;
   /** The created client, without its secret. */
   readonly created: CatalogOauthClient | undefined;
+  readonly firstParty: boolean;
   readonly name: string;
   readonly redirectText: string;
   /** The created client's secret, once created. */
@@ -65,6 +66,7 @@ export interface CreateClientModel {
   readonly confirmation: Confirmation;
   readonly setField: (field: CreateClientField, value: string) => Effect.Effect<void>;
   readonly setClientType: (clientType: OauthClientType) => Effect.Effect<void>;
+  readonly setFirstParty: (firstParty: boolean) => Effect.Effect<void>;
   readonly review: Effect.Effect<void>;
   readonly copySecret: Effect.Effect<void>;
 }
@@ -131,17 +133,23 @@ const copySecretOf = <S extends { readonly secret: ShownSecret | undefined }>(
     );
   }).pipe(Effect.ignore);
 
+/** Redirect URI limits, as the server enforces them. */
+export const redirectUriLimit = { firstParty: 16, thirdParty: 8 } as const;
+
 /** The form fields as the create command sends them. */
 export function createClientForm(state: CreateClientState) {
   const normalizedName = state.name.trim().replace(/\s+/g, " ");
   const redirectUris = parseRedirectUris(state.redirectText);
+  const limit = state.firstParty
+    ? redirectUriLimit.firstParty
+    : redirectUriLimit.thirdParty;
   return {
     expected: `create-oauth-client:${normalizedName}`,
     formReady:
       normalizedName.length >= 3 &&
       normalizedName.length <= 64 &&
       redirectUris.length >= 1 &&
-      redirectUris.length <= 8,
+      redirectUris.length <= limit,
     normalizedName,
     redirectUris,
   };
@@ -152,6 +160,7 @@ const makeCreateClientModel = ({ api, browser, completed, failures }: DrawerCont
     const state = yield* SubscriptionRef.make<CreateClientState>({
       clientType: "confidential",
       created: undefined,
+      firstParty: false,
       name: "",
       redirectText: "",
       secret: undefined,
@@ -172,6 +181,7 @@ const makeCreateClientModel = ({ api, browser, completed, failures }: DrawerCont
           .createOauthClient({
             confidential: current.clientType === "confidential",
             confirmation: expected,
+            firstParty: current.firstParty,
             idempotencyKey: key,
             name: form.normalizedName,
             reason,
@@ -198,6 +208,7 @@ const makeCreateClientModel = ({ api, browser, completed, failures }: DrawerCont
       confirmation,
       setField: (field, value) => update((current) => ({ ...current, [field]: value })),
       setClientType: (clientType) => update((current) => ({ ...current, clientType })),
+      setFirstParty: (firstParty) => update((current) => ({ ...current, firstParty })),
       review: Effect.gen(function* () {
         const { expected } = createClientForm(yield* SubscriptionRef.get(state));
         yield* confirmation.open({

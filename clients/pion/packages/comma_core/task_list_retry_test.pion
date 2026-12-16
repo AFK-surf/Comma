@@ -1,0 +1,248 @@
+// Regression tests for failed first-page task list reads in `comma_core`:
+// - transient failures (network, timeout, 5xx, 429) retry with backoff (1, 2, 4, 8, 15 s cap) while SSE stays up;
+// - recovery clears the error and resets backoff to 1 s;
+// - switching workspace with an in-flight retry does not block the new workspace (A->B and A->B->A);
+// - pagination succeeding while a first-page retry is pending does not swallow the retry or clear the error;
+// - list retry only re-fetches the first-page list and does not bypass SSE stream reconnect backoff;
+// - permanent 4xx refusals (even with body `error: "timeout"`) do not retry;
+// - sign-out cancels pending retries.
+
+fn tlr_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/auth/email/verify",
+      200,
+      "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}",
+    ),
+    "verify asked",
+  )
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/workspaces",
+      200,
+      "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Team\",\"status\":\"ready\"}]}",
+    ),
+    "workspaces asked",
+  )
+  debug_assert(
+    h.respond(
+      "POST",
+      "/v1/comma/me/bootstrap",
+      200,
+      "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}",
+    ),
+    "bootstrap asked",
+  )
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "stream stays up")
+  h
+}
+
+fn tlr_task_page(group : String, id : String, title : String, more~ : String = ",\"has_more\":false") -> String {
+  "{\"data\":[{\"group_id\":\"" + group + "\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"" + title + "\",\"updated_at\":1720000000000}]" + more + "}"
+}
+
+test "task list retries with backoff up to 15 s cap while SSE stream stays up, clears error on recovery, and resets backoff" {
+  let h = tlr_host()
+  let list_path = "/v1/comma/groups/g_1/conversations?archive=include"
+
+  // 1st failure (network) -> 1000 ms
+  debug_assert(h.fail("GET", list_path, "connection reset"), "1st failed")
+  debug_assert(h.core.tasks_view().error == Some("network"), "network error recorded")
+  debug_assert(h.stream_open("/v1/comma/groups/g_1/conversations/events"), "stream still open")
+  h.advance(999L)
+  debug_assert(!h.has_request("GET", list_path), "no 1st retry before 1000 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", list_path), "1st retry at 1000 ms")
+
+  // 2nd failure (503) -> 2000 ms
+  debug_assert(h.respond("GET", list_path, 503, "{\"error\":\"unavailable\"}"), "2nd 503")
+  h.advance(1999L)
+  debug_assert(!h.has_request("GET", list_path), "no 2nd retry before 2000 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", list_path), "2nd retry at 2000 ms")
+
+  // 3rd failure (429) -> 4000 ms
+  debug_assert(h.respond("GET", list_path, 429, "{\"error\":\"rate_limited\"}"), "3rd 429")
+  h.advance(3999L)
+  debug_assert(!h.has_request("GET", list_path), "no 3rd retry before 4000 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", list_path), "3rd retry at 4000 ms")
+
+  // 4th failure (real 30 s timeout) -> 8000 ms
+  h.advance(30000L)
+  debug_assert(h.core.tasks_view().error == Some("timeout"), "timeout recorded")
+  h.advance(7999L)
+  debug_assert(!h.has_request("GET", list_path), "no 4th retry before 8000 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", list_path), "4th retry at 8000 ms")
+
+  // 5th failure (502) -> 15000 ms, and 6th failure stays capped at 15000 ms
+  debug_assert(h.respond("GET", list_path, 502, "{\"error\":\"upstream_unavailable\"}"), "5th 502")
+  h.advance(14999L)
+  debug_assert(!h.has_request("GET", list_path), "no 5th retry before 15000 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", list_path), "5th retry at 15000 ms")
+
+  debug_assert(h.respond("GET", list_path, 500, "{\"error\":\"internal\"}"), "6th 500")
+  h.advance(14999L)
+  debug_assert(!h.has_request("GET", list_path), "6th retry capped at 15000 ms")
+  h.advance(1L)
+  debug_assert(h.has_request("GET", list_path), "6th retry fired at 15000 ms cap")
+
+  // Recovery clears error and resets backoff back to 1000 ms.
+  debug_assert(h.respond("GET", list_path, 200, tlr_task_page("g_1", "t1", "Recovered task")), "recovered")
+  debug_assert(h.core.tasks_view().error == None, "error cleared after recovery")
+  debug_assert(h.core.tasks_view().items.length() == 1 && h.core.tasks_view().items[0].title == "Recovered task", "tasks loaded")
+
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.fail("GET", list_path, "eof"), "later failure")
+  h.advance(1000L)
+  debug_assert(h.has_request("GET", list_path), "backoff reset to 1000 ms after prior success")
+  debug_assert(h.respond("GET", list_path, 200, tlr_task_page("g_1", "t1", "Recovered task")), "recovered again")
+  debug_assert(h.core.tasks_view().error == None, "error cleared again")
+}
+
+test "in-flight task list retry does not block workspace switch (A->B and A->B->A) and ignores stale responses" {
+  let h = tlr_host()
+  let g1_path = "/v1/comma/groups/g_1/conversations?archive=include"
+  let g2_path = "/v1/comma/groups/g_2/conversations?archive=include"
+
+  // Fail A, advance 1 s so A's retry is in flight (loading = true).
+  debug_assert(h.fail("GET", g1_path, "connection reset"), "g_1 failed")
+  h.advance(1000L)
+  let stale_a_req = match h.find("GET", g1_path) {
+    Some(r) => r
+    None => {
+      debug_assert(false, "g_1 retry in flight")
+      abort("unreachable")
+    }
+  }
+  debug_assert(h.core.tasks_view().loading, "g_1 retry is loading")
+
+  // Switch A -> B while A's retry is still in flight: B must immediately start its own first read.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.has_request("GET", g2_path), "g_2 first read starts despite g_1 in-flight retry")
+  debug_assert(h.core.tasks_view().error == None, "workspace switch clears prior error")
+
+  // Switch B -> A while stale_a_req is still unanswered: A starts a fresh read; answering stale_a_req must be ignored.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.answer_id(stale_a_req.id, 200, [], tlr_task_page("g_1", "t_old", "Stale A").to_bytes())
+  debug_assert(h.core.tasks_view().items.length() == 0, "stale A response ignored after A->B->A")
+  debug_assert(h.core.tasks_view().loading, "fresh A request still loading after stale A arrived")
+  debug_assert(h.respond("GET", g1_path, 200, tlr_task_page("g_1", "t_new", "Fresh A")), "fresh A answered")
+  debug_assert(h.core.tasks_view().items.length() == 1 && h.core.tasks_view().items[0].title == "Fresh A", "fresh A accepted")
+}
+
+test "pagination succeeding while a first-page retry is pending does not swallow the first-page retry" {
+  let h = tlr_host()
+  let list_path = "/v1/comma/groups/g_1/conversations?archive=include"
+
+  // Load initial first page with a next cursor.
+  debug_assert(
+    h.respond("GET", list_path, 200, tlr_task_page("g_1", "t1", "First page", more=",\"has_more\":true,\"next_cursor\":\"cur_2\"")),
+    "initial first page",
+  )
+  // Refresh fails transiently -> schedules 1 s first-page retry.
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.fail("GET", list_path, "connection reset"), "refresh failed")
+  debug_assert(h.core.tasks_view().error == Some("network"), "first-page error set")
+
+  // Before the 1 s retry fires, LoadMoreTasks succeeds for cur_2.
+  h.cmd(CoreCmd::LoadMoreTasks)
+  let more_path = "/v1/comma/groups/g_1/conversations?archive=include&limit=50&cursor=cur_2"
+  debug_assert(h.respond("GET", more_path, 200, tlr_task_page("g_1", "t2", "Second page")), "second page 200")
+  debug_assert(h.core.tasks_view().error == Some("network"), "pending first-page error kept until first-page recovers")
+
+  // At 1 s, the first-page retry MUST still fire and clear the error on 200.
+  h.advance(1000L)
+  debug_assert(h.has_request("GET", list_path), "first-page retry still fired after pagination succeeded")
+  debug_assert(h.respond("GET", list_path, 200, tlr_task_page("g_1", "t1", "First page refreshed")), "first-page retry recovered")
+  debug_assert(h.core.tasks_view().error == None, "error cleared once first-page retry succeeded")
+}
+
+test "list retry does not bypass SSE stream backoff, does not retry 4xx with timeout code, and cancels on sign-out" {
+  let h = tlr_host()
+  let g1_path = "/v1/comma/groups/g_1/conversations?archive=include"
+  let g2_path = "/v1/comma/groups/g_2/conversations?archive=include"
+  let g1_stream = "/v1/comma/groups/g_1/conversations/events"
+
+  // Fail list at t=0 (1 s retry), then close SSE stream at t=900 ms (1 s stream reconnect -> t=1900 ms).
+  debug_assert(h.fail("GET", g1_path, "connection reset"), "g_1 list failed")
+  h.advance(900L)
+  // Drop SSE stream at t=900 ms -> schedules TasksReconnect for 1000 ms later (t=1900 ms).
+  debug_assert(h.stream_end(g1_stream, Some("eof")), "g_1 stream ended at t=900 ms")
+  debug_assert(!h.stream_open(g1_stream), "g_1 stream closed")
+  let sent_before = h.sent.length()
+  h.advance(100L)
+  debug_assert(h.has_request("GET", g1_path), "list retry fired at t=1000 ms")
+  debug_assert(!h.stream_open(g1_stream), "list retry did not bypass SSE stream reconnect backoff")
+  debug_assert(h.sent.length() == sent_before + 1, "list retry sent only the list GET, not station tasks or stream")
+  debug_assert(h.respond("GET", g1_path, 200, tlr_task_page("g_1", "t1", "Ok")), "g_1 recovered")
+  h.advance(899L)
+  debug_assert(!h.stream_open(g1_stream), "SSE stream still respects its 1000 ms backoff until t=1900 ms")
+  h.advance(1L)
+  debug_assert(h.stream_open(g1_stream), "SSE stream reconnected at t=1900 ms")
+
+  // 403 whose JSON error code is "timeout" must NOT retry.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.respond("GET", g2_path, 403, "{\"error\":\"timeout\"}"), "g_2 403 with timeout code")
+  debug_assert(h.core.tasks_view().error == Some("timeout"), "403 error shown")
+  h.advance(20000L)
+  debug_assert(!h.has_request("GET", g2_path), "HTTP 403 never retries even when body code is timeout")
+
+  // Sign-out cancels pending retry.
+  h.cmd(CoreCmd::RefreshTasks)
+  debug_assert(h.fail("GET", g2_path, "eof"), "g_2 transient failure")
+  h.cmd(CoreCmd::SignOut)
+  h.advance(20000L)
+  debug_assert(!h.has_request("GET", g2_path), "sign-out cancels pending retry")
+}
+
+test "team workspace lost while first-page GET is in flight recovers cleanly when restored (both early and late stale reply)" {
+  // Case 1: g_t first-page GET answered while ws_t is lost; restoring ws_t immediately starts a fresh GET.
+  let h1 = lost_host()
+  let gt_path = "/v1/comma/groups/g_t/conversations?archive=include"
+  h1.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  debug_assert(h1.has_request("GET", gt_path), "ws_t first read started")
+  debug_assert(h1.core.tasks_view().loading, "ws_t loading")
+  reread(h1, LOST_MINE)
+  debug_assert(h1.core.current_workspace().is_none(), "ws_t lost")
+  debug_assert(!h1.core.tasks_view().loading, "loss clears stale loading")
+  debug_assert(h1.respond("GET", gt_path, 200, tlr_task_page("g_t", "t_lost", "While lost")), "old g_t replied while lost")
+  reread(h1, LOST_BOTH)
+  debug_assert(h1.core.current_workspace() == Some("ws_t"), "ws_t restored")
+  debug_assert(h1.has_request("GET", gt_path), "restore triggers fresh first-page GET")
+  debug_assert(h1.core.tasks_view().loading, "fresh read loading")
+  debug_assert(h1.respond("GET", gt_path, 200, tlr_task_page("g_t", "t_back", "Restored task")), "fresh g_t answered")
+  debug_assert(!h1.core.tasks_view().loading, "loading cleared after restore read")
+  debug_assert(h1.core.tasks_view().items.length() == 1 && h1.core.tasks_view().items[0].title == "Restored task", "restored task shown")
+
+  // Case 2: old g_t GET replies AFTER ws_t is restored; stale generation is ignored and fresh read completes.
+  let h2 = lost_host()
+  h2.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  let stale_gt = match h2.find("GET", gt_path) {
+    Some(r) => r
+    None => {
+      debug_assert(false, "ws_t first read started")
+      abort("unreachable")
+    }
+  }
+  reread(h2, LOST_MINE)
+  debug_assert(h2.core.current_workspace().is_none(), "ws_t lost")
+  reread(h2, LOST_BOTH)
+  debug_assert(h2.core.current_workspace() == Some("ws_t"), "ws_t restored")
+  h2.answer_id(stale_gt.id, 200, [], tlr_task_page("g_t", "t_stale", "Stale before loss").to_bytes())
+  debug_assert(h2.core.tasks_view().items.length() == 0, "stale pre-loss response ignored after restore")
+  debug_assert(h2.core.tasks_view().loading, "fresh post-restore read still loading")
+  debug_assert(h2.respond("GET", gt_path, 200, tlr_task_page("g_t", "t_fresh", "Fresh after restore")), "fresh g_t answered")
+  debug_assert(!h2.core.tasks_view().loading, "loading cleared")
+  debug_assert(h2.core.tasks_view().items.length() == 1 && h2.core.tasks_view().items[0].title == "Fresh after restore", "fresh task accepted")
+}

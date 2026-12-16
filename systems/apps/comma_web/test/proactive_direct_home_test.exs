@@ -150,7 +150,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert ProactiveDirectHome.shorten_link_label(nil, nil) == "Source"
     end
 
-    test "builds localized ordinary direct_home with humanized link, Notebook footer, independent question card, and compact router_context" do
+    test "builds localized ordinary direct_home with humanized link, no Notebook footer, independent question card, and compact router_context" do
       item = %{
         "sourceId" => "src_gh",
         "toolkit" => "github",
@@ -222,7 +222,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
       assert text_block["text"] =~
                "[Fix @Alice timeout on proactive check](https://github.com/AFK-surf/Cue/pull/7650)"
 
-      assert text_block["text"] =~ "其余事项见 [Notebook.md](comma:system-file/Comma/Notebook.md)。"
+      refute text_block["text"] =~ "Notebook.md"
 
       question = Enum.find(rest, &(&1["type"] == "question"))
       assert question["independent"] == true
@@ -319,7 +319,7 @@ defmodule CommaWeb.ProactiveDirectHomeTest do
         })
 
       assert [%{"type" => "text", "text" => text}] = alert_payload["content"]
-      assert text =~ "Notebook.md"
+      refute text =~ "Notebook.md"
       assert is_nil(ConversationQuestion.question_block(alert_payload["content"]))
       assert alert_payload["router_context"]["execution"]["actionable"] == true
 

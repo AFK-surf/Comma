@@ -3,7 +3,7 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
 
   @reporter Module.concat(__MODULE__, Reporter)
 
-  setup do
+  setup context do
     metrics =
       SystemsObservability.Metrics.enabled_metrics([
         :alert_router,
@@ -12,11 +12,88 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
         :salix
       ])
 
-    start_supervised!(
-      {TelemetryMetricsPrometheus.Core, name: @reporter, metrics: metrics, start_async: false}
-    )
+    if context[:client_sessions] do
+      counters = Enum.filter(metrics, &match?(%Telemetry.Metrics.Counter{}, &1))
+      opts = [name: @reporter, metrics: counters, start_async: false]
+
+      start_supervised!(%{
+        id: @reporter,
+        start: {SystemsObservability.Runtime, :start_prometheus, [opts]}
+      })
+    else
+      start_supervised!(
+        {TelemetryMetricsPrometheus.Core, name: @reporter, metrics: metrics, start_async: false}
+      )
+    end
 
     :ok
+  end
+
+  @tag :client_sessions
+  test "desktop session counters start at zero and expose only bounded client labels" do
+    initial = TelemetryMetricsPrometheus.Core.scrape(@reporter)
+
+    for variant <- ~w(pion electron),
+        platform <- ~w(windows macos linux),
+        kind <- ~w(session activity) do
+      assert initial =~
+               ~s(comma_product_client_sessions_total{kind="#{kind}",platform="#{platform}",variant="#{variant}"} 0)
+    end
+
+    CommaProduct.Telemetry.emit_client_session("electron/windows/2.0.0-pion.299-pion")
+    CommaProduct.Telemetry.emit_client_session("electron/windows/2.0.0-pion.299", :activity)
+    CommaProduct.Telemetry.emit_client_session("electron/windows/1.0.8")
+    CommaProduct.Telemetry.emit_client_session("electron/macos/0.1.397-pion", :activity)
+    CommaProduct.Telemetry.emit_client_session("web/macos/1.0.0")
+
+    scrape = TelemetryMetricsPrometheus.Core.scrape(@reporter)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="session",platform="windows",variant="pion"} 1)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="session",platform="windows",variant="electron"} 1)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="activity",platform="windows",variant="pion"} 1)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="activity",platform="macos",variant="pion"} 1)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="session",platform="macos",variant="other"} 1)
+  end
+
+  @tag :client_sessions
+  test "client headers and untrusted event metadata cannot add arbitrary series" do
+    for header <- [
+          "electron/windows/secret-token-xyz",
+          "tenant-secret/evil-os/1.0-pion",
+          nil,
+          "electron/linux/" <> String.duplicate("private", 80)
+        ] do
+      CommaProduct.Telemetry.emit_client_session(header)
+    end
+
+    SystemsRuntime.Telemetry.execute([:comma_product, :client, :session], %{}, %{
+      variant: "secret-client",
+      platform: "evil-os",
+      kind: "secret-kind"
+    })
+
+    scrape = TelemetryMetricsPrometheus.Core.scrape(@reporter)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="session",platform="windows",variant="electron"} 1)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="session",platform="other",variant="unknown"} 3)
+
+    assert scrape =~
+             ~s(comma_product_client_sessions_total{kind="other",platform="other",variant="other"} 1)
+
+    refute scrape =~
+             ~r/secret-token-xyz|tenant-secret|secret-client|secret-kind|evil-os|privateprivate|1\.0-pion/
   end
 
   test "miniskill metrics expose counts without instruction content or source identities" do
@@ -132,6 +209,7 @@ defmodule SystemsObservability.DomainRuntimeMetricsTest do
     refute scrape =~ "secret-"
     refute scrape =~ "private-reason"
   end
+
   test "Router post_message API admission and limiter outcomes are finite" do
     for outcome <- [:queued, :unauthorized, :rate_limited, "group-123?token=secret"] do
       SystemsRuntime.Telemetry.execute(

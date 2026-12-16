@@ -11,6 +11,52 @@ defmodule Salix.Control.Store do
     |> Enum.map(&elem(&1, 1))
   end
 
+  @doc """
+  Honest status variant of `list_records/1` that surfaces storage list and
+  per-record read errors instead of collapsing them into an empty list.
+  """
+  def list_records_with_status(prefix, opts \\ []) do
+    SalixStore.ReadScope.fetch({:list_records_with_status, prefix, opts}, fn ->
+      case S3.list_all(prefix, opts) do
+        {:error, reason} ->
+          {:error, {:list_failed, reason}}
+
+        {:ok, objects} ->
+          context = SystemsObservability.Context.capture()
+
+          {records, errors} =
+            objects
+            |> SystemsClock.async_stream(
+              fn %{key: key} ->
+                SystemsObservability.Context.run(context, fn ->
+                  case get_record(key) do
+                    {:ok, rec} -> {:ok, rec}
+                    {:error, :not_found} -> :skip
+                    {:error, reason} -> {:error, {:record_read_failed, key, reason}}
+                  end
+                end)
+              end,
+              max_concurrency: @list_read_concurrency,
+              ordered: true,
+              timeout: :infinity
+            )
+            |> Enum.reduce({[], []}, fn
+              {:ok, {:ok, rec}}, {recs, errs} -> {[rec | recs], errs}
+              {:ok, :skip}, acc -> acc
+              {:ok, {:error, err}}, {recs, errs} -> {recs, [err | errs]}
+              {:exit, reason}, {recs, errs} -> {recs, [{:task_exit, reason} | errs]}
+            end)
+
+          records = Enum.reverse(records)
+
+          case errors do
+            [] -> {:ok, records}
+            _ -> {:partial, records, Enum.reverse(errors)}
+          end
+      end
+    end)
+  end
+
   def list_keyed_records(prefix, opts \\ []) do
     case S3.list_all(prefix, opts) do
       {:ok, objects} ->

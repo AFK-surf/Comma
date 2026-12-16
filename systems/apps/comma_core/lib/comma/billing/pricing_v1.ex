@@ -4,6 +4,8 @@ defmodule Comma.Billing.PricingV1 do
   @effective_at ~U[2026-06-01 00:00:00Z]
   @annual_effective_at ~U[2026-09-01 00:00:00Z]
   @pro_plus_effective_at ~U[2026-09-30 00:00:00Z]
+  @personal_effective_at ~U[2026-12-01 00:00:00Z]
+  @personal_lookup_suffix "personal_monthly_v1"
   @policy %{"llm_models" => %{"mode" => "unrestricted", "models" => []}}
 
   @spec catalog() :: map()
@@ -12,6 +14,7 @@ defmodule Comma.Billing.PricingV1 do
       name: "comma_pricing_v1",
       provider: "stripe",
       packages: [
+        package("comma_personal", "Comma Personal", "Comma monthly personal subscription."),
         package("comma_value", "Comma Value", "Comma subscription for regular personal usage."),
         package("comma_pro", "Comma Pro", "Comma subscription for heavier personal usage."),
         package(
@@ -37,6 +40,23 @@ defmodule Comma.Billing.PricingV1 do
         )
       ],
       versions: [
+        version(
+          "comma_personal",
+          "Comma Personal",
+          lookup_key(@personal_lookup_suffix),
+          "subscription",
+          "month",
+          80_000_000,
+          "current_period",
+          990,
+          "Comma Personal: 80M credits per paid monthly period."
+        )
+        |> Map.merge(%{
+          version: "2026-12-monthly",
+          effective_at: @personal_effective_at,
+          tax_behavior: "exclusive",
+          channels: [:stripe]
+        }),
         version(
           "comma_value",
           "Comma Value",
@@ -167,6 +187,23 @@ defmodule Comma.Billing.PricingV1 do
     }
   end
 
+  @doc "Lookup keys eligible for new purchases after their Stripe prices are enabled."
+  def purchasable_keys, do: [lookup_key(@personal_lookup_suffix)]
+
+  @doc "Find a version for a current or historical lookup key."
+  def version_for_key(key) when is_binary(key) do
+    Enum.find(catalog().versions, &(&1.provider_lookup_key == key))
+  end
+
+  def version_for_key(_key), do: nil
+
+  @doc "Whether the catalog version supports the given payment channel."
+  def supports_channel?(%{package_code: package, package_version: version}, channel) do
+    Enum.any?(catalog().versions, fn entry ->
+      entry.package_code == package and entry.version == version and channel in entry.channels
+    end)
+  end
+
   # Stripe price lookup keys are provider-registered names. The prefix is
   # deploy-time configuration (`:comma_core, :stripe_lookup_key_prefix`).
   defp lookup_key(suffix) do
@@ -214,6 +251,7 @@ defmodule Comma.Billing.PricingV1 do
         Map.merge(@policy, %{"stripe_lookup_key" => lookup_key, "description" => description}),
       effective_at: @effective_at,
       status: "active",
+      channels: [:stripe, :apple],
       provider_lookup_key: lookup_key
     }
   end

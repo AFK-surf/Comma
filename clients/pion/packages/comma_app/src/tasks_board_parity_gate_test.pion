@@ -874,3 +874,26 @@ test "Cycle 20 parity: lazy task_progress_text_node step swaps, direct board_car
   debug_assert(!th.wanted_after().is_finite(), "Home lazy seam handles settle to 0 FPS after hover/leave: why=\{th.wanted_why()}")
   th.dispose()
 }
+
+test "Tasks: an unreachable refresh says why over the retained board" {
+  for code in ["upstream_unavailable", "network_unavailable"] {
+    let m = tbp_model(comma_app_state::TasksView::Board, [tbp_task("run", "Running task", comma_app_state::TaskState::InProgress)])
+    let t = page(m)
+    t.run_for(300.0)
+    tbp_fed(m, comma_app_state::MoreFeed::TasksLoad(comma_app_state::TasksLoad::{ loading: false, error: code, more_failed: false }))
+    t.run_for(300.0)
+    match m.ui.notice.get() {
+      Some(n) => debug_assert(n.title == msg("product_inbox_network_unavailable"), "unreachable refresh: \{n.title}")
+      None => debug_assert(false, "missing refresh notice")
+    }
+    t.dispose()
+  }
+}
+
+test "list messages: session failures explain that the lease is unavailable" {
+  debug_assert(load_error_words("session_product_lease_unavailable") == msg("product_inbox_session_lease_unavailable"), "session lease message")
+}
+
+test "list messages: storage failures explain that the utility is unavailable" {
+  debug_assert(load_error_words("utility_unavailable") == msg("product_inbox_utility_unavailable"), "utility message")
+}

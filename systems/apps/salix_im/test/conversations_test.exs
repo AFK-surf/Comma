@@ -2766,11 +2766,21 @@ defmodule SalixIM.ConversationsTest do
 
     @impl true
     def evaluate(request, identity) do
-      if pid = SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_pid) do
+      pid = SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_pid)
+
+      if pid do
         SystemsRuntime.Proc.send(pid, {:collab_wake_gate_evaluated, request, identity})
       end
 
-      {:ok, SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_decision, :silence)}
+      if pid && SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_hold, false) do
+        SystemsRuntime.Proc.send(pid, {:collab_wake_gate_held, SystemsRuntime.Proc.self()})
+
+        receive do
+          {:release_fake_collab_wake_gate, decision} -> {:ok, decision}
+        end
+      else
+        {:ok, SystemsRuntime.get_env(:salix_im, :fake_collab_wake_gate_decision, :silence)}
+      end
     end
   end
 
@@ -2947,17 +2957,16 @@ defmodule SalixIM.ConversationsTest do
     settle_refute_receive({:collab_wake_gate_evaluated, _, _}, 100)
   end
 
-  test "CollaborationWakeGate evaluates a batch deferred while the Worker was busy once it settles silently",
+  test "CollaborationWakeGate evaluates and queues unmentioned messages immediately while the Worker is busy, even across concurrent Worker progress replies",
        %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
     prev =
       for key <- [
             :collaboration_wake_gate_enabled,
             :collaboration_wake_gate_mod,
             :collaboration_wake_gate_debounce_ms,
-            :collaboration_wake_gate_busy_retry_ms,
-            :collaboration_wake_gate_busy_retry_max_ms,
             :collaboration_wake_gate_max_evals_per_window,
             :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_hold,
             :fake_collab_wake_gate_decision
           ],
           do: {key, SystemsRuntime.get_env(:salix_im, key)}
@@ -2965,11 +2974,9 @@ defmodule SalixIM.ConversationsTest do
     SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
     SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
     SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
-    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_busy_retry_ms, 100)
-    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_busy_retry_max_ms, 400)
-    # The window's evaluations are spent: only a batch that calls Comma by name goes through.
-    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_max_evals_per_window, 0)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_max_evals_per_window, 12)
     SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_hold, true)
     SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
 
     on_exit(fn ->
@@ -3008,42 +3015,531 @@ defmodule SalixIM.ConversationsTest do
       SystemsClock.system_time(:millisecond)
     )
 
-    assert {:ok, %{"message_id" => addressed_id}} =
+    assert {:ok, %{"message_id" => steer_id}} =
              ConversationServer.append_group_conversation_message(
                group_id,
                conversation_id,
                %{
                  "kind" => "message",
-                 "content" => "comma 来个规划",
-                 "client_request_id" => "collab-wake-gate-busy-addressed"
+                 "content" => "你先去调研一下像素风塔防的配色，再重做高清版",
+                 "client_request_id" => "collab-wake-gate-busy-steer"
                }
              )
 
     settle_receive({:captured_agent_delivery, ^worker_id, _ctx_payload, ctx_opts})
     assert ctx_opts[:no_wake] == true
 
-    # The Worker is busy: the batch waits.
-    SystemsClock.advance(1_000)
-    settle_refute_receive({:collab_wake_gate_evaluated, _, _}, 100)
-
-    # The Worker ends its turn without a visible reply.
-    TaskSessionActivity.set(
-      worker_id,
-      session_id,
-      "stopped",
-      SystemsClock.system_time(:millisecond)
-    )
-
-    SystemsClock.advance(1_000)
+    # Even while the Worker is still active, debounce fires and evaluates immediately.
+    SystemsClock.advance(60)
 
     settle_receive({:collab_wake_gate_evaluated, gate_request, _identity})
-    assert gate_request["addressed_by_name"] == true
-    assert [%{"text" => "comma 来个规划"}] = gate_request["new_messages"]
+    settle_receive({:collab_wake_gate_held, eval_pid})
+    assert gate_request["assistant"]["state"] == "working"
+    assert gate_request["addressed_by_name"] == false
+    assert [%{"text" => "你先去调研一下像素风塔防的配色，再重做高清版"}] = gate_request["new_messages"]
+
+    # Commit a real Worker progress reply while the classifier is still in flight (bumping updated_at).
+    assert {:ok, _progress} =
+             append_task_result_message(
+               group_id,
+               conversation_id,
+               worker_id,
+               "collab-wake-gate-busy-progress",
+               "正在检查当前素材文件。"
+             )
+
+    SystemsRuntime.Proc.send(eval_pid, {:release_fake_collab_wake_gate, :wake})
 
     settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
     assert wake_opts[:no_wake] == false
     assert wake_payload.trusted_origin["provider"] == "collaboration_wake_gate"
-    assert wake_payload.trusted_origin["triggered_message_ids"] == [addressed_id]
+    assert wake_payload.trusted_origin["triggered_message_ids"] == [steer_id]
+    settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 50)
+  end
+
+  test "CollaborationWakeGate hydrates archived history into recent_context and assistant.last_message after actor cold-start",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    prev =
+      for key <- [
+            :collaboration_wake_gate_enabled,
+            :collaboration_wake_gate_mod,
+            :collaboration_wake_gate_debounce_ms,
+            :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_decision
+          ],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
+
+    on_exit(fn ->
+      Enum.each(prev, fn
+        {k, nil} -> SystemsRuntime.delete_env(:salix_im, k)
+        {k, v} -> SystemsRuntime.put_env(:salix_im, k, v)
+      end)
+    end)
+
+    {conversation_id, _session_id, _watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "collab-wake-gate-archive",
+        true,
+        %{
+          "owner_user_id" => "current",
+          "conversation_metadata" => %{"collaboration" => %{"host_user_id" => "current"}},
+          "initial_message_attrs" => %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => "做一个像素风塔防小游戏",
+            "metadata" => %{"message_type" => "task_command"},
+            "client_request_id" => "collab-wake-gate-archive-opening",
+            "created_at" => SystemsClock.system_time(:millisecond)
+          }
+        }
+      )
+
+    assert {:ok, _old_chatter} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "先随便聊一句旧上下文",
+                 "client_request_id" => "collab-wake-gate-archive-old-chatter"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _old_ctx, _old_opts})
+
+    assert {:ok, _reply} =
+             append_task_result_message(
+               group_id,
+               conversation_id,
+               worker_id,
+               "collab-wake-gate-archive-worker-reply",
+               "塔防小游戏第一版已经做好了，可以直接试玩。"
+             )
+
+    # Archive and evict hot bodies so seq 1..3 have payload=NULL in PostgreSQL,
+    # then stop the actor so the next message hits a cold-started wake_gate (nil).
+    assert {:ok, _descriptor} = ConversationServer.archive_messages(group_id, conversation_id, 10)
+    assert {:ok, owner} = ConversationPlacement.ensure_started(group_id, conversation_id)
+    :ok = GenServer.stop(owner, :normal)
+
+    assert {:ok, %{"message_id" => feedback_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "这版画质也差太多了",
+                 "client_request_id" => "collab-wake-gate-archive-feedback"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _ctx_payload, ctx_opts})
+    assert ctx_opts[:no_wake] == true
+
+    SystemsClock.advance(60)
+
+    settle_receive({:collab_wake_gate_evaluated, gate_request, _identity})
+    # Cold-start watermark keeps archived old chatter in recent_context, not new_messages.
+    assert [%{"text" => "这版画质也差太多了"}] = gate_request["new_messages"]
+
+    assert Enum.any?(
+             gate_request["recent_context"],
+             &(&1["from"] == "assistant" and
+                 String.contains?(&1["text"], "塔防小游戏第一版已经做好了"))
+           )
+
+    assert Enum.any?(
+             gate_request["recent_context"],
+             &String.contains?(&1["text"], "先随便聊一句旧上下文")
+           )
+
+    assert String.contains?(
+             get_in(gate_request, ["assistant", "last_message", "text_tail"]) || "",
+             "塔防小游戏第一版已经做好了"
+           )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
+    assert wake_opts[:no_wake] == false
+    assert wake_payload.trusted_origin["provider"] == "collaboration_wake_gate"
+    assert wake_payload.trusted_origin["triggered_message_ids"] == [feedback_id]
+  end
+
+  test "CollaborationWakeGate result never touches archive S3 and suppresses idle-dispatched wake after an archived Worker reply",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    prev =
+      for key <- [
+            :collaboration_wake_gate_enabled,
+            :collaboration_wake_gate_mod,
+            :collaboration_wake_gate_debounce_ms,
+            :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_hold,
+            :fake_collab_wake_gate_decision
+          ],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_hold, true)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
+
+    on_exit(fn ->
+      S3.Fake.clear_blackhole()
+
+      Enum.each(prev, fn
+        {k, nil} -> SystemsRuntime.delete_env(:salix_im, k)
+        {k, v} -> SystemsRuntime.put_env(:salix_im, k, v)
+      end)
+    end)
+
+    {conversation_id, _session_id, _watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "collab-wake-gate-result-archive",
+        true,
+        %{
+          "owner_user_id" => "current",
+          "conversation_metadata" => %{"collaboration" => %{"host_user_id" => "current"}},
+          "initial_message_attrs" => %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => "起草一个发布清单",
+            "metadata" => %{"message_type" => "task_command"},
+            "client_request_id" => "collab-wake-gate-result-archive-opening",
+            "created_at" => SystemsClock.system_time(:millisecond)
+          }
+        }
+      )
+
+    # Case 1: triggering message is archived while classifier is in flight, and archive GET fails.
+    # Result path must NOT call S3 on the Conversation actor and still wakes using pre-captured ids.
+    assert {:ok, %{"message_id" => first_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "顺便把回滚步骤也加上",
+                 "client_request_id" => "collab-wake-gate-result-archive-1"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, ctx_opts})
+    assert ctx_opts[:no_wake] == true
+
+    SystemsClock.advance(60)
+    settle_receive({:collab_wake_gate_evaluated, _, _})
+    settle_receive({:collab_wake_gate_held, eval_pid_1})
+
+    assert {:ok, descriptor_1} =
+             ConversationServer.archive_messages(group_id, conversation_id, 10)
+
+    :ok = S3.Fake.blackhole({:fail, 503, :get, descriptor_1.object_key})
+
+    SystemsRuntime.Proc.send(eval_pid_1, {:release_fake_collab_wake_gate, :wake})
+
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
+    assert wake_opts[:no_wake] == false
+    assert wake_payload.trusted_origin["triggered_message_ids"] == [first_id]
+    :ok = S3.Fake.clear_blackhole()
+
+    # Case 2: Worker was idle at dispatch, a newer unmentioned user message arms the next batch,
+    # then the Worker posts a reply and everything is archived before batch 1's :wake returns.
+    # Batch 1's stale :wake must be suppressed while batch 2 still evaluates with only the new msg.
+    assert {:ok, _msg_batch_1} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "再补一下告警阈值",
+                 "client_request_id" => "collab-wake-gate-result-archive-2"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, _})
+
+    SystemsClock.advance(60)
+    settle_receive({:collab_wake_gate_evaluated, _, _})
+    settle_receive({:collab_wake_gate_held, eval_pid_2})
+
+    assert {:ok, %{"message_id" => next_batch_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "顺便把负责人也列一下",
+                 "client_request_id" => "collab-wake-gate-result-archive-3"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, _})
+
+    assert {:ok, _worker_reply} =
+             append_task_result_message(
+               group_id,
+               conversation_id,
+               worker_id,
+               "collab-wake-gate-result-archive-reply",
+               "已补全回滚步骤和告警阈值。"
+             )
+
+    assert {:ok, _descriptor_2} =
+             ConversationServer.archive_messages(group_id, conversation_id, 10)
+
+    # Batch 1 returns :wake before batch 2's debounce fires -> suppressed.
+    SystemsRuntime.Proc.send(eval_pid_2, {:release_fake_collab_wake_gate, :wake})
+    settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 30)
+
+    # Batch 2's debounce fires -> evaluates ONLY the newer user message with Worker reply in context.
+    SystemsClock.advance(60)
+    settle_receive({:collab_wake_gate_evaluated, batch_2_req, _})
+    settle_receive({:collab_wake_gate_held, eval_pid_3})
+    assert [%{"text" => "顺便把负责人也列一下"}] = batch_2_req["new_messages"]
+
+    assert Enum.any?(
+             batch_2_req["recent_context"],
+             &(&1["from"] == "assistant" and
+                 String.contains?(&1["text"], "已补全回滚步骤和告警阈值"))
+           )
+
+    SystemsRuntime.Proc.send(eval_pid_3, {:release_fake_collab_wake_gate, :wake})
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_2_payload, wake_2_opts})
+    assert wake_2_opts[:no_wake] == false
+    assert wake_2_payload.trusted_origin["triggered_message_ids"] == [next_batch_id]
+  end
+
+  test "CollaborationWakeGate dispatch fails closed on archive S3 error without advancing watermark",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    prev =
+      for key <- [
+            :collaboration_wake_gate_enabled,
+            :collaboration_wake_gate_mod,
+            :collaboration_wake_gate_debounce_ms,
+            :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_hold,
+            :fake_collab_wake_gate_decision
+          ],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_hold, false)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
+
+    on_exit(fn ->
+      S3.Fake.clear_blackhole()
+
+      Enum.each(prev, fn
+        {k, nil} -> SystemsRuntime.delete_env(:salix_im, k)
+        {k, v} -> SystemsRuntime.put_env(:salix_im, k, v)
+      end)
+    end)
+
+    {conversation_id, _session_id, _watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "collab-wake-gate-archive-fail-closed",
+        true,
+        %{
+          "owner_user_id" => "current",
+          "conversation_metadata" => %{"collaboration" => %{"host_user_id" => "current"}},
+          "initial_message_attrs" => %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => "整理一份上线检查表",
+            "metadata" => %{"message_type" => "task_command"},
+            "client_request_id" => "collab-wake-gate-archive-fail-closed-opening",
+            "created_at" => SystemsClock.system_time(:millisecond)
+          }
+        }
+      )
+
+    assert {:ok, _worker_reply} =
+             append_task_result_message(
+               group_id,
+               conversation_id,
+               worker_id,
+               "collab-wake-gate-archive-fail-closed-reply",
+               "已整理初稿。"
+             )
+
+    assert {:ok, descriptor} =
+             ConversationServer.archive_messages(group_id, conversation_id, 10)
+
+    assert {:ok, %{"message_id" => first_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "再补上灰度验证步骤",
+                 "client_request_id" => "collab-wake-gate-archive-fail-closed-1"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, ctx_opts})
+    assert ctx_opts[:no_wake] == true
+
+    # Fail archive S3 GET right before the wake-gate debounce dispatches.
+    :ok = S3.Fake.blackhole({:fail, 503, :get, descriptor.object_key})
+
+    # Archive GET fails -> classifier is NOT called, no wake emitted, inflight_token cleared,
+    # and evaluated_watermark_seq does NOT advance.
+    SystemsClock.advance(60)
+    settle_refute_receive({:collab_wake_gate_evaluated, _, _}, 30)
+    settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 30)
+
+    # Once archive recovers, the next unmentioned message evaluates BOTH messages with context.
+    :ok = S3.Fake.clear_blackhole()
+
+    assert {:ok, %{"message_id" => second_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "还有回滚负责人",
+                 "client_request_id" => "collab-wake-gate-archive-fail-closed-2"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, _})
+
+    SystemsClock.advance(60)
+    settle_receive({:collab_wake_gate_evaluated, req, _})
+    assert Enum.map(req["new_messages"], & &1["text"]) == ["再补上灰度验证步骤", "还有回滚负责人"]
+    assert Enum.any?(req["recent_context"], &(&1["from"] == "assistant"))
+
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
+    assert wake_opts[:no_wake] == false
+    assert wake_payload.trusted_origin["triggered_message_ids"] == [first_id, second_id]
+  end
+
+  test "CollaborationWakeGate fences an in-flight wake across Task close and reopen via lifecycle_epoch",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    prev =
+      for key <- [
+            :collaboration_wake_gate_enabled,
+            :collaboration_wake_gate_mod,
+            :collaboration_wake_gate_debounce_ms,
+            :fake_collab_wake_gate_pid,
+            :fake_collab_wake_gate_hold,
+            :fake_collab_wake_gate_decision
+          ],
+          do: {key, SystemsRuntime.get_env(:salix_im, key)}
+
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_enabled, true)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_mod, FakeCollabWakeGate)
+    SystemsRuntime.put_env(:salix_im, :collaboration_wake_gate_debounce_ms, 50)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_hold, true)
+    SystemsRuntime.put_env(:salix_im, :fake_collab_wake_gate_decision, :wake)
+
+    on_exit(fn ->
+      Enum.each(prev, fn
+        {k, nil} -> SystemsRuntime.delete_env(:salix_im, k)
+        {k, v} -> SystemsRuntime.put_env(:salix_im, k, v)
+      end)
+    end)
+
+    {conversation_id, _session_id, _watch} =
+      start_watched_plain_task(
+        group_id,
+        router_id,
+        worker_id,
+        "collab-wake-gate-reopen-fence",
+        true,
+        %{
+          "owner_user_id" => "current",
+          "conversation_metadata" => %{"collaboration" => %{"host_user_id" => "current"}},
+          "initial_message_attrs" => %{
+            "kind" => "message",
+            "actor_type" => "user",
+            "user_id" => "current",
+            "content" => "写一份接口变更说明",
+            "metadata" => %{"message_type" => "task_command"},
+            "client_request_id" => "collab-wake-gate-reopen-fence-opening",
+            "created_at" => SystemsClock.system_time(:millisecond)
+          }
+        }
+      )
+
+    assert {:ok, %{"message_id" => first_msg_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "补一下兼容策略",
+                 "client_request_id" => "collab-wake-gate-reopen-fence-1"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, ctx_opts})
+    assert ctx_opts[:no_wake] == true
+
+    SystemsClock.advance(60)
+    settle_receive({:collab_wake_gate_evaluated, _, _})
+    settle_receive({:collab_wake_gate_held, stale_eval_pid})
+
+    # Close and reopen the Task while the evaluation is still in flight.
+    assert {:ok, %{"status" => "completed"}} =
+             ConversationServer.update_group_conversation(group_id, conversation_id, %{
+               "status" => "completed"
+             })
+
+    assert {:ok, %{"status" => "active"}} =
+             ConversationServer.update_group_conversation(group_id, conversation_id, %{
+               "status" => "active"
+             })
+
+    # Releasing the pre-close evaluation must be fenced by lifecycle_epoch and emit no wake.
+    SystemsRuntime.Proc.send(stale_eval_pid, {:release_fake_collab_wake_gate, :wake})
+    settle_refute_receive({:captured_agent_delivery, ^worker_id, _, _}, 30)
+
+    # A new unmentioned message after reopen still evaluates and wakes cleanly.
+    assert {:ok, %{"message_id" => reopened_msg_id}} =
+             ConversationServer.append_group_conversation_message(
+               group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "content" => "重新帮我整理一份新版说明",
+                 "client_request_id" => "collab-wake-gate-reopen-fence-2"
+               }
+             )
+
+    settle_receive({:captured_agent_delivery, ^worker_id, _, _})
+
+    SystemsClock.advance(60)
+    settle_receive({:collab_wake_gate_evaluated, _, _})
+    settle_receive({:collab_wake_gate_held, fresh_eval_pid})
+    SystemsRuntime.Proc.send(fresh_eval_pid, {:release_fake_collab_wake_gate, :wake})
+
+    settle_receive({:captured_agent_delivery, ^worker_id, wake_payload, wake_opts})
+    assert wake_opts[:no_wake] == false
+    assert wake_payload.trusted_origin["triggered_message_ids"] == [first_msg_id, reopened_msg_id]
   end
 
   test "TaskWorkerWatch reminds a Worker that recorded only milestones before it stopped", %{
@@ -3528,6 +4024,40 @@ defmodule SalixIM.ConversationsTest do
 
     assert {:ok, %{"status" => "active"}} =
              Conversations.get_group_conversation(group_id, child)
+  end
+
+  test "direct QCC Tasks stay readable by ID but drop out of filtered pages and activity",
+       %{group_id: group_id, router_id: router_id, worker_id: worker_id} do
+    assert {:ok, %{"conversation_id" => regular}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "content" => "Write a summary.",
+               "client_request_id" => "regular-task"
+             })
+
+    assert {:ok, %{"conversation_id" => direct}} =
+             create_task_conversation(group_id, router_id, worker_id, %{
+               "content" => "Open the calendar.",
+               "client_request_id" => "direct-task",
+               "conversation_metadata" => %{"quick_cua_direct" => true}
+             })
+
+    assert {:ok, %{"data" => all}} =
+             Conversations.list_group_conversations(group_id, kind: "agent_task")
+
+    assert Enum.any?(all, &(&1["conversation_id"] == direct))
+
+    assert {:ok, %{"data" => [%{"conversation_id" => ^regular}], "has_more" => false}} =
+             Conversations.list_group_conversations(group_id,
+               kind: "agent_task",
+               limit: 1,
+               exclude_quick_cua: true
+             )
+
+    assert {:ok, %{"data" => [%{"conversation_id" => ^regular}]}} =
+             SalixIM.TaskActivityProjection.list(group_id)
+
+    assert {:ok, record} = Conversations.get_group_conversation_record(group_id, direct)
+    assert Conversations.quick_cua_task?(record)
   end
 
   test "list_group_conversations with exclude_parent_reported_children and TaskActivityProjection omit report_to parent_task child Tasks while keeping router-reported children",

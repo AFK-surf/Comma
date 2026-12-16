@@ -438,6 +438,32 @@ describe("a workspace's task list", () => {
     expect(t.api.streams.filter((s) => s.path === eventsA)).toHaveLength(1);
   });
 
+  it("says the server could not be reached, not a 502, when the desktop host got no answer", async () => {
+    const t = setup();
+    let failing = false;
+    t.api.on("GET", listA, () =>
+      failing
+        ? json(502, { error: "upstream_unavailable" })
+        : json(200, { data: [conversation("c1")] })
+    );
+    t.core.observeSession(signedIn());
+    const inbox = t.watch({ topic: "tasks", workspace: "wsp_a", hosted: "1" });
+    await t.time.pass(100);
+    expect(inbox()).toMatchObject({ source: "live-sync" });
+    failing = true;
+    await t.client.call("tasks.refresh", { workspace: "wsp_a" }).catch(() => undefined);
+    await t.time.pass(100);
+    expect(inbox()).toMatchObject({
+      source: "cache",
+      errorCode: "network_unavailable",
+    });
+    expect(inbox().errorStatus).toBeUndefined();
+    failing = false;
+    await t.time.pass(1_000, 100);
+    expect(inbox()).toMatchObject({ source: "live-sync" });
+    expect(inbox().errorCode).toBeUndefined();
+  });
+
   it("keeps a new team workspace's list loading while it is set up, then shows it", async () => {
     const t = setup();
     let provisioning = true;

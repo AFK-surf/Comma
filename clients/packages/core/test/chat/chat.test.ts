@@ -766,6 +766,227 @@ describe("a workspace image", () => {
     expect(seen[1]!.path).toContain(encodeURIComponent(workerPath));
     expect(t.api.seen("GET", "/v1/comma/groups/grp_1/files")).toHaveLength(0);
   });
+
+  it("reads an attachment image preview through the member collaboration route and falls back to response content-type when extensionless", async () => {
+    const host = new FakeHost();
+    const source = Uint8Array.of(137, 80, 78, 71);
+    const preview = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+    const { Effect } = await import("effect");
+    host.renderImagePreview = (input) =>
+      Effect.sync(() => {
+        expect(input).toEqual({ bytes: source, mediaType: "image/png" });
+        return preview;
+      });
+    host.api.on("GET", "/v1/comma/collaborations", {
+      data: [
+        {
+          id: "invite_1",
+          status: "active",
+          title: "Shared Task",
+          task: {
+            id: "cnv1_collab",
+            group_id: "grp_host",
+            workspace_id: "wsp_host",
+          },
+          host: null,
+          members: [],
+          invited_at: null,
+        },
+      ],
+    });
+    const memberConversationPath = "/v1/comma/collaborations/grp_host/cnv1_collab";
+    host.api.on(
+      "GET",
+      memberConversationPath,
+      conversation([], { group_id: "grp_host", id: "cnv1_collab" })
+    );
+    const attachmentPath = `${memberConversationPath}/messages/msg_1/attachments/1`;
+    const octetStreamPath = `${memberConversationPath}/messages/msg_1/attachments/2`;
+    const mislabeledPath = `${memberConversationPath}/messages/msg_1/attachments/3`;
+    const emptyPath = `${memberConversationPath}/messages/msg_1/attachments/4`;
+    host.api.on("GET", attachmentPath, {
+      status: 200,
+      headers: [["content-type", "image/png; charset=binary"]],
+      body: source,
+    });
+    host.api.on("GET", octetStreamPath, {
+      status: 200,
+      headers: [["content-type", "application/octet-stream"]],
+      body: source,
+    });
+    host.api.on("GET", mislabeledPath, {
+      status: 200,
+      headers: [["content-type", "image/svg+xml"]],
+      body: source,
+    });
+    host.api.on("GET", emptyPath, {
+      status: 200,
+      headers: [["content-type", "image/png"]],
+      body: new Uint8Array(),
+    });
+    const t = setup(host);
+    t.core.observeSession(signedIn());
+    const prepared = t.client.call("chat.prepare", {
+      conversationId: "cnv1_collab",
+      groupId: "grp_host",
+      session: { audience: "https://api.comma.test", sessionId: "session-user-1" },
+    });
+    await t.time.pass(100);
+    await prepared;
+
+    const namedRead = t.client.call("chat.readGroupImage", {
+      conversationId: "cnv1_collab",
+      fileName: "shot1.png",
+      groupId: "grp_host",
+      index: 1,
+      messageId: "msg_1",
+      source: "attachment",
+    });
+    const extensionlessRead = t.client.call("chat.readGroupImage", {
+      conversationId: "cnv1_collab",
+      fileName: "screenshot",
+      groupId: "grp_host",
+      index: 1,
+      messageId: "msg_1",
+      source: "attachment",
+    });
+    const dotfileRead = t.client.call("chat.readGroupImage", {
+      conversationId: "cnv1_collab",
+      fileName: ".screenshot",
+      groupId: "grp_host",
+      index: 1,
+      messageId: "msg_1",
+      source: "attachment",
+    });
+    const octetStreamRead = t.client.call("chat.readGroupImage", {
+      conversationId: "cnv1_collab",
+      fileName: "shot2.png",
+      groupId: "grp_host",
+      index: 2,
+      messageId: "msg_1",
+      source: "attachment",
+    });
+    const rejectedError = t.client
+      .call("chat.readGroupImage", {
+        conversationId: "cnv1_collab",
+        fileName: "report.pdf",
+        groupId: "grp_host",
+        index: 1,
+        messageId: "msg_1",
+        source: "attachment",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    const mislabeledError = t.client
+      .call("chat.readGroupImage", {
+        conversationId: "cnv1_collab",
+        fileName: "fake.png",
+        groupId: "grp_host",
+        index: 3,
+        messageId: "msg_1",
+        source: "attachment",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    const emptyError = t.client
+      .call("chat.readGroupImage", {
+        conversationId: "cnv1_collab",
+        fileName: "empty.png",
+        groupId: "grp_host",
+        index: 4,
+        messageId: "msg_1",
+        source: "attachment",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    const longValidFileName = `${"a".repeat(300)}.png`;
+    const longNameRead = t.client.call("chat.readGroupImage", {
+      conversationId: "cnv1_collab",
+      fileName: longValidFileName,
+      groupId: "grp_host",
+      index: 1,
+      messageId: "msg_1",
+      source: "attachment",
+    });
+    const tooLongUtf8Error = t.client
+      .call("chat.readGroupImage", {
+        conversationId: "cnv1_collab",
+        fileName: `${"图".repeat(341)}.png`,
+        groupId: "grp_host",
+        index: 1,
+        messageId: "msg_1",
+        source: "attachment",
+      })
+      .then(
+        () => undefined,
+        (error: unknown) => error
+      );
+    await t.time.pass(100);
+
+    expect(new Uint8Array((await namedRead) as Uint8Array)).toEqual(preview);
+    expect(new Uint8Array((await extensionlessRead) as Uint8Array)).toEqual(preview);
+    expect(new Uint8Array((await dotfileRead) as Uint8Array)).toEqual(preview);
+    expect(new Uint8Array((await octetStreamRead) as Uint8Array)).toEqual(preview);
+    expect(new Uint8Array((await longNameRead) as Uint8Array)).toEqual(preview);
+    expect(await rejectedError).toMatchObject({ message: "not an image" });
+    expect(await mislabeledError).toMatchObject({ message: "not an image" });
+    expect(await emptyError).toMatchObject({ message: "not an image" });
+    expect(await tooLongUtf8Error).toBeInstanceOf(Error);
+    expect(t.api.seen("GET", attachmentPath)).toHaveLength(4);
+    expect(t.api.seen("GET", octetStreamPath)).toHaveLength(1);
+    expect(t.api.seen("GET", mislabeledPath)).toHaveLength(1);
+    expect(t.api.seen("GET", emptyPath)).toHaveLength(1);
+    expect(t.api.seen("POST", "/v1/comma/groups/grp_host/agents")).toHaveLength(0);
+  });
+
+  it("resolves embedded task upload ownership over caller fallback in files.read while keeping plain task dirs on caller task", async () => {
+    const host = new FakeHost();
+    const uploadBytes = new Uint8Array([1, 2, 3]);
+    const dirBytes = new Uint8Array([4, 5, 6]);
+    const otherTaskPath = "/v1/comma/collaborations/grp_host/other-task/files";
+    const currentTaskPath = "/v1/comma/collaborations/grp_host/cur-task/files";
+    host.api.on("GET", otherTaskPath, {
+      status: 200,
+      headers: [["content-type", "image/png"]],
+      body: uploadBytes,
+    });
+    host.api.on("GET", currentTaskPath, {
+      status: 200,
+      headers: [["content-type", "image/png"]],
+      body: dirBytes,
+    });
+    const t = setup(host);
+    t.core.observeSession(signedIn());
+
+    const uploadRead = t.client.call("files.read", {
+      source: "group-file",
+      group: "grp_host",
+      task: "cur-task",
+      path: "/task/other-task/uploads/abc-shot.png",
+    });
+    const plainDirRead = t.client.call("files.read", {
+      source: "group-file",
+      group: "grp_host",
+      task: "cur-task",
+      path: "/task/design/uploads/final.png",
+    });
+    await t.time.pass(100);
+
+    expect(new Uint8Array(((await uploadRead) as { bytes: Uint8Array }).bytes)).toEqual(
+      uploadBytes
+    );
+    expect(
+      new Uint8Array(((await plainDirRead) as { bytes: Uint8Array }).bytes)
+    ).toEqual(dirBytes);
+    expect(t.api.seen("GET", otherTaskPath)).toHaveLength(1);
+    expect(t.api.seen("GET", currentTaskPath)).toHaveLength(1);
+  });
 });
 
 describe("a task's conversation", () => {

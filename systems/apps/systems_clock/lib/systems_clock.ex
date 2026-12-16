@@ -733,18 +733,71 @@ defmodule SystemsClock do
   """
   @spec async_stream(Enumerable.t(), (term() -> term()), keyword()) :: Enumerable.t()
   def async_stream(enumerable, fun, opts \\ []) do
-    clock_async_stream(enumerable, fun, opts)
+    clock_async_stream(enumerable, fun, opts, &Task.async_stream/3, false)
   end
 
-  defp clock_async_stream(enumerable, fun, opts) do
+  @doc """
+  Unlinked `async_stream/3` backed by a caller-linked temporary
+  `Task.Supervisor` (default `shutdown: :brutal_kill`): a crashing or
+  linked-exiting task yields `{:exit, reason}` without killing the caller,
+  while caller exit or early `:halt` kills all in-flight tasks and their
+  linked children immediately.
+  """
+  @spec async_stream_nolink(Enumerable.t(), (term() -> term()), keyword()) :: Enumerable.t()
+  def async_stream_nolink(enumerable, fun, opts \\ []) do
+    opts = Keyword.put_new(opts, :shutdown, :brutal_kill)
+
+    Stream.transform(
+      [:once],
+      fn ->
+        {:ok, sup} = Task.Supervisor.start_link()
+        sup
+      end,
+      fn :once, sup ->
+        stream =
+          clock_async_stream(
+            enumerable,
+            fun,
+            opts,
+            &Task.Supervisor.async_stream_nolink(sup, &1, &2, &3),
+            true
+          )
+
+        {stream, sup}
+      end,
+      &stop_linked_task_supervisor/1
+    )
+  end
+
+  defp stop_linked_task_supervisor(sup) do
+    Process.unlink(sup)
+
+    try do
+      Supervisor.stop(sup, :shutdown)
+    catch
+      :exit, :noproc -> :ok
+      :exit, :normal -> :ok
+      :exit, :shutdown -> :ok
+      :exit, {:noproc, _} -> :ok
+    end
+
+    receive do
+      {:EXIT, ^sup, _} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp clock_async_stream(enumerable, fun, opts, stream_fn, nolink?) do
     timeout = Keyword.get(opts, :timeout, 5_000)
 
     case :persistent_term.get(@key, nil) do
       %{timers: _} when is_integer(timeout) ->
         on_timeout = Keyword.get(opts, :on_timeout, :exit)
+        runner = if nolink?, do: &run_bounded_linked/2, else: &run_bounded/2
 
         bounded = fn item ->
-          case run_bounded(fn -> fun.(item) end, timeout) do
+          case runner.(fn -> fun.(item) end, timeout) do
             {:ok, result} ->
               {:ok, result}
 
@@ -760,7 +813,7 @@ defmodule SystemsClock do
         end
 
         enumerable
-        |> Task.async_stream(bounded, Keyword.put(opts, :timeout, :infinity))
+        |> stream_fn.(bounded, Keyword.put(opts, :timeout, :infinity))
         |> Stream.map(fn
           {:ok, {:ok, result}} -> {:ok, result}
           {:ok, :timeout} when on_timeout == :kill_task -> {:exit, :timeout}
@@ -769,7 +822,64 @@ defmodule SystemsClock do
         end)
 
       _ ->
-        Task.async_stream(enumerable, fun, opts)
+        stream_fn.(enumerable, fun, opts)
+    end
+  end
+
+  defp run_bounded_linked(fun, ms) when is_function(fun, 0) and is_integer(ms) and ms >= 0 do
+    caller = self()
+    callers = [caller | Process.get(:"$callers", [])]
+    prev_trap = Process.flag(:trap_exit, true)
+
+    try do
+      pid =
+        spawn_link(fn ->
+          Process.put(:"$callers", callers)
+
+          result =
+            try do
+              {:ok, fun.()}
+            catch
+              kind, reason -> {:exit, {kind, reason}}
+            end
+
+          send(caller, {__MODULE__, self(), result})
+        end)
+
+      result =
+        vreceive do
+          {__MODULE__, ^pid, result} ->
+            receive do
+              {:EXIT, ^pid, _} -> :ok
+            after
+              0 -> :ok
+            end
+
+            result
+
+          {:EXIT, ^pid, reason} ->
+            {:exit, reason}
+        after
+          ms -> :timeout
+        end
+
+      if result == :timeout do
+        Process.exit(pid, :kill)
+
+        receive do
+          {:EXIT, ^pid, _} -> :ok
+        end
+
+        receive do
+          {__MODULE__, ^pid, _} -> :ok
+        after
+          0 -> :ok
+        end
+      end
+
+      result
+    after
+      Process.flag(:trap_exit, prev_trap)
     end
   end
 

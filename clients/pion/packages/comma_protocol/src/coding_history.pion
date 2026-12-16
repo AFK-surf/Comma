@@ -1,0 +1,503 @@
+// A coding Task's execution history (core coding.ts `coding.history`, coding-history.ts, coding-wire.ts
+// `usageSchema`; router.ex `…/coding/sessions/:task/history`, CommaWeb.Coding.Endpoints): a page of its Session's
+// transcript entries as its station reads them, made into items, with what its model calls used.
+
+import "json"
+
+///|
+/// What a coding Session's model calls used (`CodingUsage`): its calls, its input tokens with the cached among them,
+/// its output tokens, whether the station could count only part of them, and how many sessions it adds up (`by_slot`,
+/// 0 not said).
+#derive(Eq)
+pub struct CodingUsage {
+  pub calls : Int64
+  pub input : Int64
+  pub cached : Int64
+  pub output : Int64
+  pub partial : Bool
+  pub slots : Int
+}
+
+///|
+/// One step of a group (`CodingStep`): the model's thinking (its `text`), or a tool call with its result. A call says
+/// its tool, its first meaningful argument (`hint`), what it did (`body_kind` `command`, `edit`, `patch`, `read` or
+/// `args`: `body` its command, diff or text, `path` an edit's or read's file, `lines` a read's range), what came out
+/// (None none yet), whether it runs or failed, and how long it took (-1 not known).
+#derive(Eq)
+pub struct CodingStep {
+  pub id : String
+  pub thinking : Bool
+  pub text : String
+  pub tool : String
+  pub hint : String
+  pub body_kind : String
+  pub body : String
+  pub path : String
+  pub lines : String
+  pub result : Option[String]
+  pub pending : Bool
+  pub failed : Bool
+  pub duration_ms : Int64
+}
+
+///|
+/// An item of the history (`CodingHistoryItem`): what a person or the Task asked (`received`), what the agent wrote
+/// (`text`), or the steps between them (`group`, with how many of its calls failed and run); when (Unix ms, 0 not said).
+#derive(Eq)
+pub struct CodingHistoryItem {
+  pub kind : String
+  pub id : String
+  pub text : String
+  pub at_ms : Int64
+  pub steps : Array[CodingStep]
+  pub failures : Int
+  pub pending : Int
+}
+
+///|
+/// A page of the history (`CodingHistory`): whether the sandbox could be read, the index of its first entry (earlier
+/// ones are read before it) and of the one after its last, how many there are, its items, and what the model calls used
+/// (None not said).
+#derive(Eq)
+pub struct CodingHistory {
+  pub available : Bool
+  pub start : Int
+  pub end : Int
+  pub total : Int
+  pub items : Array[CodingHistoryItem]
+  pub usage : Option[CodingUsage]
+}
+
+///|
+/// `coding.history`: the latest page (`before` < 0), or the one ending before entry `before`.
+pub fn coding_history_path(workspace : String, task : String, before : Int) -> String {
+  coding_session_path(workspace, task) + "/history" + (if before >= 0 { "?before=" + before.to_string() } else { "" })
+}
+
+///|
+/// `usageSchema` (coding-wire.ts:91): None where it is null or not said.
+pub fn decode_coding_usage(v : json::Json, key : String, path : String) -> Result[Option[CodingUsage], DecodeError] {
+  let u = match v.get(key) {
+    None | Some(json::Json::Null) => return Ok(None)
+    Some(u) => u
+  }
+  let p = path + "." + key
+  let _ = obj_of(u, p)?
+  // (a count: a whole number, not below 0 and below 10^15, so sums and shares of it stay in range)
+  let n = fn(k : String) -> Result[Int64, DecodeError] {
+    let d = req_num(u, k, p)?
+    if d >= 0.0 && d < 1.0e15 && d.to_int64().to_double() == d { Ok(d.to_int64()) } else { Err(DecodeError::new(p + "." + k, "out of range")) }
+  }
+  let slots = match opt_obj(u, "by_slot", p)? {
+    Some(json::Json::Object(o)) => o.keys().length()
+    _ => 0
+  }
+  Ok(Some(CodingUsage::{ calls: n("modelCalls")?, input: n("inputTokens")?, cached: n("cachedTokens")?, output: n("outputTokens")?, partial: opt_bool(u, "partial", p)?.unwrap_or(false), slots }))
+}
+
+// (`z.number().int().min(0)`, below 10^9 so an entry's index stays in range)
+fn index_of_entries(v : json::Json, key : String, path : String) -> Result[Int, DecodeError] {
+  let n = req_int(v, key, path)?
+  if n < 0L || n >= 1000000000L { Err(DecodeError::new(path + "." + key, "out of range")) } else { Ok(n.to_int()) }
+}
+
+///|
+/// `historySchema` (coding.ts:237): at most 200 entries, made into items (`historyItems`) whose ids are the entries'
+/// indexes, so pages join without clashes.
+pub fn decode_coding_history(v : json::Json, path : String) -> Result[CodingHistory, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "entries", path)?
+  if rows.length() > 200 {
+    return Err(DecodeError::new(path + ".entries", "too many"))
+  }
+  let entries : Array[HistoryEntry] = []
+  for i, e in rows {
+    let p = path + ".entries[" + i.to_string() + "]"
+    let _ = obj_of(e, p)?
+    // (`at` is said, a string or null; `subagent` a boolean where said)
+    if e.get("at") is None {
+      return Err(DecodeError::new(p + ".at", "expected string or null"))
+    }
+    let _ = opt_bool(e, "subagent", p)?
+    entries.push(HistoryEntry::{
+      at: nullish_str(e, "at", p)?,
+      kind: req_str(e, "kind", p)?,
+      text: req_str(e, "text", p)?,
+      tool: opt_str(e, "tool", p)?,
+      ok: opt_bool(e, "ok", p)?,
+      call: opt_str(e, "callId", p)?,
+    })
+  }
+  let start = index_of_entries(v, "start", path)?
+  let total = index_of_entries(v, "total", path)?
+  Ok(CodingHistory::{ available: req_bool(v, "available", path)?, start, end: start + rows.length(), total, items: history_items(entries, start), usage: decode_coding_usage(v, "usage", path)? })
+}
+
+///|
+/// A transcript entry as the station sends it (`HistoryEntry`).
+pub struct HistoryEntry {
+  pub at : Option[String]
+  pub kind : String
+  pub text : String
+  pub tool : Option[String]
+  pub ok : Option[Bool]
+  pub call : Option[String]
+}
+
+///|
+/// The entries from index `start` as items (`historyItems`): what a person or the Task said and what the agent wrote are
+/// items of their own; the tool calls and thinking between them are one group, each call paired with its result by its
+/// call id (else the latest call still open) and described by what it does.
+pub fn history_items(entries : Array[HistoryEntry], start : Int) -> Array[CodingHistoryItem] {
+  let items : Array[CodingHistoryItem] = []
+  // (the open group: its id, its steps, and its calls still open: their key, their step's index, when they began)
+  let group : OpenGroup = OpenGroup::{ id: "", steps: [], open: [] }
+  let item = fn(kind : String, id : String, text : String, at : Option[String]) { items.push(CodingHistoryItem::{ kind, id, text, at_ms: at_ms(at), steps: [], failures: 0, pending: 0 }) }
+  let close = fn() {
+    if group.id != "" {
+      let mut failures = 0
+      let mut pending = 0
+      for s in group.steps {
+        failures += if !s.thinking && s.failed { 1 } else { 0 }
+        pending += if !s.thinking && s.pending { 1 } else { 0 }
+      }
+      items.push(CodingHistoryItem::{ kind: "group", id: group.id, text: "", at_ms: 0L, steps: group.steps, failures, pending })
+      group.id = ""
+      group.steps = []
+      group.open = []
+    }
+  }
+  for index, entry in entries {
+    let id = "h" + (start + index).to_string()
+    let said = entry.text.trim(" \t\n\r").to_string() != ""
+    match entry.kind {
+      "user" => {
+        close()
+        item("received", id, prompt_words(entry.text), entry.at)
+      }
+      "assistant" => {
+        close()
+        if said {
+          item("text", id, entry.text, entry.at)
+        }
+      }
+      "thinking" | "tool_call" => {
+        if entry.kind == "thinking" && !said {
+          continue
+        }
+        if group.id == "" {
+          group.id = id
+        }
+        if entry.kind == "thinking" {
+          group.steps.push(CodingStep::{ ..step_of(id, "", "", "", ""), thinking: true, text: entry.text, pending: false })
+        } else {
+          group.open.push((entry.call.unwrap_or(id), group.steps.length(), at_ms(entry.at)))
+          group.steps.push(describe_call(id, entry.tool.unwrap_or("tool"), entry.text))
+        }
+      }
+      "tool_result" => {
+        // (its call by its id, else the latest still open)
+        let mut at = if entry.call is None { group.open.length() - 1 } else { -1 }
+        for i, o in group.open {
+          if Some(o.0) == entry.call {
+            at = i
+          }
+        }
+        if group.id == "" || at < 0 {
+          continue
+        }
+        let (_, si, began) = group.open.remove(at)
+        let ended = at_ms(entry.at)
+        group.steps[si] = CodingStep::{ ..group.steps[si], result: Some(entry.text), pending: false, failed: entry.ok == Some(false), duration_ms: if began > 0L && ended > 0L && ended >= began { ended - began } else { -1L } }
+      }
+      _ => ()
+    }
+  }
+  close()
+  items
+}
+
+struct OpenGroup {
+  mut id : String
+  mut steps : Array[CodingStep]
+  mut open : Array[(String, Int, Int64)]
+}
+
+fn at_ms(at : Option[String]) -> Int64 {
+  match at { Some(s) => iso_epoch_ms(s).unwrap_or(0L); None => 0L }
+}
+
+// (`firstLine`: the first line of the words trimmed, at most 120 UTF-16 units, cut between characters)
+fn hint_line(text : String) -> String {
+  let t = text.trim(" \t\n\r").to_string()
+  let nl = t.index_of("\n")
+  let line = if nl < 0 { t } else { t.slice(0, nl) }
+  if utf16_length(line) <= 120 {
+    return line
+  }
+  let mut units = 0
+  for i in 0..<line.length() {
+    let b = line.code_unit_at(i)
+    if b < 0x80 || b >= 0xC0 {
+      let w = if b >= 0xF0 { 2 } else { 1 }
+      if units + w > 119 {
+        return line.slice(0, i) + "…"
+      }
+      units = units + w
+    }
+  }
+  line
+}
+
+// (where `needle` is at or after `from`, -1 nowhere)
+fn find_from(s : String, needle : String, from : Int) -> Int {
+  let at = if from >= s.length() { -1 } else { s.slice(from, s.length()).index_of(needle) }
+  if at < 0 { -1 } else { from + at }
+}
+
+// (how the station ends words it cut to its length: `\n… (<n> more characters)` (station read/transcript.ts))
+fn clipped(text : String) -> Bool {
+  let tail = " more characters)"
+  if !text.ends_with(tail) {
+    return false
+  }
+  let end = text.length() - tail.length()
+  let mut i = end
+  while i > 0 && text.code_unit_at(i - 1) >= 0x30 && text.code_unit_at(i - 1) <= 0x39 {
+    i -= 1
+  }
+  let mark = "\n… ("
+  i < end && i >= mark.length() && text.slice(i - mark.length(), i) == mark
+}
+
+// (`promptWords`: the words of the messages a prompt the station built carried, without their tags or its notes around
+// them; a prompt that carries none is its own words. A message begins a line)
+fn prompt_words(text : String) -> String {
+  let opening = "<message via=\""
+  let closing = "</message>"
+  let said : Array[String] = []
+  let mut at = 0
+  while true {
+    let open = find_from(text, opening, at)
+    if open < 0 {
+      break
+    }
+    if open > 0 && text.code_unit_at(open - 1) != 0x0A {
+      at = open + opening.length()
+      continue
+    }
+    // (the tag ends at the first `>` outside its quoted values)
+    let mut head = -1
+    let mut quoted = false
+    for i in open..<text.length() {
+      let c = text.code_unit_at(i)
+      if c == 0x22 {
+        quoted = !quoted
+      } else if c == 0x3E && !quoted {
+        head = i
+        break
+      }
+    }
+    if head < 0 {
+      break
+    }
+    let close = find_from(text, closing, head)
+    if close < 0 && !clipped(text) {
+      break
+    }
+    said.push(text.slice(head + 1, if close < 0 { text.length() } else { close }).trim(" \t\n\r").to_string())
+    if close < 0 {
+      break
+    }
+    at = close + closing.length()
+  }
+  if said.length() > 0 { said.join("\n") } else { text }
+}
+
+fn step_of(id : String, tool : String, hint : String, kind : String, body : String, path~ : String = "", lines~ : String = "") -> CodingStep {
+  CodingStep::{ id, thinking: false, text: "", tool, hint, body_kind: kind, body, path, lines, result: None, pending: true, failed: false, duration_ms: -1L }
+}
+
+// (a shell's `-c` before a command (`/^(?:bash|sh|zsh)\s+-l?c\s+/`): what follows it, else the command as it is)
+fn shell_stripped(command : String) -> String {
+  let gap = fn(from : Int) -> Int {
+    let mut j = from
+    while j < command.length() && is_space(command.code_unit_at(j)) {
+      j += 1
+    }
+    j
+  }
+  for sh in ["bash", "zsh", "sh"] {
+    let a = gap(sh.length())
+    if command.starts_with(sh) && a > sh.length() {
+      let rest = command.slice(a, command.length())
+      let flag = if rest.starts_with("-lc") { 3 } else if rest.starts_with("-c") { 2 } else { 0 }
+      let b = gap(a + flag)
+      if flag > 0 && b > a + flag {
+        return command.slice(b, command.length())
+      }
+    }
+  }
+  command
+}
+
+// (an apply_patch's text: whether it is one)
+fn is_patch(text : String) -> Bool {
+  let mut i = 0
+  while i < text.length() && is_space(text.code_unit_at(i)) {
+    i += 1
+  }
+  text.slice(i, text.length()).starts_with("*** Begin Patch")
+}
+
+// (`patchPaths`, `patchDiff`: the files an apply_patch touches, and its text as a diff with its file headers kept)
+fn patch_parts(text : String) -> (String, String) {
+  let paths : Array[String] = []
+  let lines : Array[String] = []
+  for part in text.split("\n") {
+    let l = part.to_string()
+    if l.starts_with("*** Begin Patch") || l.starts_with("*** End Patch") {
+      continue
+    }
+    let mut header = false
+    for op in ["Add", "Update", "Delete"] {
+      let lead = "*** " + op + " File: "
+      if l.starts_with(lead) {
+        let p = l.slice(lead.length(), l.length())
+        paths.push(p)
+        lines.push("--- " + p + " (" + op + ")")
+        header = true
+      }
+    }
+    if !header {
+      lines.push(l)
+    }
+  }
+  let hint = if paths.length() <= 2 { paths.join(", ") } else { paths[0] + ", " + paths[1] + " +" + (paths.length() - 2).to_string() }
+  (hint, lines.join("\n"))
+}
+
+// (`lineDiff`: an edit as a unified diff of its lines; what both share at their start and end is context)
+fn line_diff(before : String, after : String) -> String {
+  let split = fn(s : String) -> Array[String] {
+    let out : Array[String] = []
+    if s != "" {
+      for l in s.split("\n") {
+        out.push(l.to_string())
+      }
+    }
+    out
+  }
+  let a = split(before)
+  let b = split(after)
+  let mut head = 0
+  while head < a.length() && head < b.length() && a[head] == b[head] {
+    head += 1
+  }
+  let mut tail = 0
+  while tail < a.length() - head && tail < b.length() - head && a[a.length() - 1 - tail] == b[b.length() - 1 - tail] {
+    tail += 1
+  }
+  let out : Array[String] = []
+  for i in 0..<head {
+    out.push(" " + a[i])
+  }
+  for i in head..<(a.length() - tail) {
+    out.push("-" + a[i])
+  }
+  for i in head..<(b.length() - tail) {
+    out.push("+" + b[i])
+  }
+  for i in (a.length() - tail)..<a.length() {
+    out.push(" " + a[i])
+  }
+  out.join("\n")
+}
+
+fn num_text(n : Double) -> String {
+  if n == n.to_int64().to_double() { n.to_int64().to_string() } else { n.to_string() }
+}
+
+///|
+/// A tool call's step (`describe`): its arguments (pretty JSON, else free text) give its hint and how it is shown.
+pub fn describe_call(id : String, tool : String, text : String) -> CodingStep {
+  if is_patch(text) {
+    let (hint, diff) = patch_parts(text)
+    return step_of(id, tool, hint, "patch", diff)
+  }
+  let args = match json::parse(text) {
+    Ok(json::Json::Object(o)) => o
+    _ => return step_of(id, tool, hint_line(text), "args", text)
+  }
+  let str = fn(k : String) -> Option[String] {
+    match args.get(k) {
+      Some(json::Json::Str(s)) => Some(s)
+      _ => None
+    }
+  }
+  let or = fn(a : Option[String], b : Option[String]) -> Option[String] { if a is Some(_) { a } else { b } }
+  let text_of = fn(x : json::Json) -> String { match x { json::Json::Str(s) => s; json::Json::Null => ""; _ => encode(x) } }
+  let words : Array[String] = []
+  let command = match (or(str("command"), str("cmd")), args.get("command")) {
+    (Some(c), _) => Some(c)
+    (None, Some(json::Json::Array(parts))) => {
+      for x in parts {
+        words.push(text_of(x))
+      }
+      Some(words.join(" "))
+    }
+    _ => None
+  }
+  if command is Some(c) {
+    let shown = shell_stripped(c)
+    return step_of(id, tool, hint_line(shown), "command", shown)
+  }
+  let path = or(str("file_path"), or(str("path"), str("notebook_path")))
+  let patch = or(str("patch"), str("input")).unwrap_or("")
+  if is_patch(patch) {
+    let (hint, diff) = patch_parts(patch)
+    return step_of(id, tool, hint, "patch", diff)
+  }
+  match path {
+    Some(file) => {
+      if str("old_string") is Some(_) || str("new_string") is Some(_) {
+        return step_of(id, tool, file, "edit", line_diff(str("old_string").unwrap_or(""), str("new_string").unwrap_or("")), path=file)
+      }
+      match args.get("edits") {
+        Some(json::Json::Array(edits)) => {
+          let diffs : Array[String] = []
+          for e in edits {
+            let side = fn(k : String) -> String { text_of(e.get(k).unwrap_or(json::Json::Null)) }
+            diffs.push(match e { json::Json::Object(_) => line_diff(side("old_string"), side("new_string")); _ => "" })
+          }
+          return step_of(id, tool, file, "edit", diffs.join("\n"), path=file)
+        }
+        _ => ()
+      }
+      if str("content") is Some(c) {
+        return step_of(id, tool, file, "edit", line_diff("", c), path=file)
+      }
+      let low = ascii_lower(tool)
+      if low.starts_with("read") || low.starts_with("view") || low.starts_with("open") {
+        let number = fn(k : String) -> Option[Double] { match args.get(k) { Some(json::Json::Int(n)) => Some(n.to_double()); Some(json::Json::Float(f)) => Some(f); _ => None } }
+        let lines = match (number("offset"), number("limit")) {
+          (Some(o), Some(l)) => num_text(o) + "–" + num_text(o + l)
+          (Some(o), None) => num_text(o) + "–"
+          _ => ""
+        }
+        return step_of(id, tool, file, "read", "", path=file, lines~)
+      }
+    }
+    None => ()
+  }
+  let mut lead = path
+  for k in ["pattern", "query", "url", "description", "prompt"] {
+    lead = or(lead, str(k))
+  }
+  for e in args.entries() {
+    if lead is None && e.1 is json::Json::Str(s) {
+      lead = Some(s)
+    }
+  }
+  step_of(id, tool, match lead { Some(l) => hint_line(l); None => "" }, "args", text)
+}

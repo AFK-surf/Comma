@@ -61,6 +61,13 @@ defmodule CommaWeb.Application do
     SystemsRuntime.put_env(:salix_agent, :channel_link_adapter_mod, CommaWeb.ChannelLinkTools)
     SystemsRuntime.put_env(:salix_agent, :plugin_install_adapter_mod, CommaWeb.PluginInstallTools)
     SystemsRuntime.put_env(:salix_agent, :personal_im_send_mod, CommaWeb.PersonalIMSendAdapter)
+
+    SystemsRuntime.put_env(
+      :salix_agent,
+      :standing_memory_port_mod,
+      CommaWeb.StandingMemoryAdapter
+    )
+
     SystemsRuntime.put_env(:salix_im, :channel_links, CommaWeb.ChannelLinkTools)
     SystemsRuntime.put_env(:salix_agent, :proactive_mail_adapter, CommaWeb.ProactiveMail)
     SystemsRuntime.put_env(:salix_agent, :proactive_adapter, CommaWeb.Proactive)

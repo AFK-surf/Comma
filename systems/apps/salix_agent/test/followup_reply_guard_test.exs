@@ -71,4 +71,74 @@ defmodule SalixAgent.FollowupReplyGuardTest do
     assert held?(reply("a1"), session)
     refute held?(reply("b1"), session)
   end
+
+  test "Slack upload_file is held when a same-thread follow-up is queued, while read-only get_channel_history is not" do
+    slack_origin = fn source ->
+      %{
+        "provider" => "slack",
+        "source_actor_type" => "provider_user",
+        "source_message_id" => source,
+        "provider_context" => %{
+          "connect_id" => "sl-1",
+          "channel_id" => "C1",
+          "thread_ts" => "10.000",
+          "message_ts" => "10.000"
+        }
+      }
+    end
+
+    session =
+      InternalSession.open(%State{agent_id: "agent", session_id: "session", next_message_id: 1})
+      |> InternalSession.apply_events([
+        %{
+          "type" => "delivery",
+          "from_queue" => true,
+          "message_id" => 1,
+          "role" => "user",
+          "source_message_id" => "s1",
+          "content" => "first",
+          "trusted_origin" => slack_origin.("s1")
+        },
+        %{
+          "type" => "queue_append",
+          "kind" => "user_message",
+          "dedupe_key" => "s2",
+          "payload" => %{"content" => "second", "trusted_origin" => slack_origin.("s2")}
+        }
+      ])
+
+    upload =
+      {:assistant, "",
+       [
+         %{
+           id: "u1",
+           name: "call",
+           args: %{
+             "tool" => "im_api.slack.upload_file",
+             "params" => %{
+               "connect_id" => "sl-1",
+               "channel" => "C1",
+               "thread_ts" => "10.000",
+               "path" => "/report.pdf"
+             }
+           }
+         }
+       ]}
+
+    read_history =
+      {:assistant, "",
+       [
+         %{
+           id: "r1",
+           name: "call",
+           args: %{
+             "tool" => "im_api.slack.get_channel_history",
+             "params" => %{"connect_id" => "sl-1", "channel" => "C1", "limit" => 10}
+           }
+         }
+       ]}
+
+    assert held?(upload, session)
+    refute held?(read_history, session)
+  end
 end

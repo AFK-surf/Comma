@@ -18,6 +18,13 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpointsTest do
     def authorize_org_action(_principal, _ref, _cap, _opts), do: {:ok, %{}}
   end
 
+  defmodule SeatStripe do
+    def create_customer(_params, _opts), do: {:ok, %{"id" => "cus_comma_team_test"}}
+
+    def create_checkout_session(_params, _opts),
+      do: {:ok, %{"id" => "cs_comma_team_test", "url" => "https://checkout.stripe.test/seats"}}
+  end
+
   defmodule AvatarStorage do
     def start_put(_key, _content_type), do: {:error, :unused}
     def finish_put(_url, _path, _content_type, _size), do: {:error, :unused}
@@ -186,6 +193,88 @@ defmodule CommaWeb.TeamWorkspaceAdminMemberEndpointsTest do
 
     assert length(sources) >= 5
     assert Enum.all?(sources, &(&1 == "comma_client"))
+  end
+
+  test "the seat checkout and invite endpoints enforce the current organization headcount", ctx do
+    %{org: org, owner: owner, member: member} = ctx
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE billing_accounts SET teams_self_serve = true WHERE id = $1",
+      [org.billing_account_id]
+    )
+
+    previous_base_url = SystemsRuntime.get_env(:salix_web, :public_base_url)
+    on_exit(fn -> SystemsRuntime.put_env(:salix_web, :public_base_url, previous_base_url) end)
+
+    path = fn actor -> "/v1/comma/workspaces/#{actor.ws["id"]}/team-admin/seats/checkout" end
+
+    SystemsRuntime.put_env(:salix_web, :public_base_url, nil)
+
+    assert %{status: 503} =
+             unavailable = call!(:post, path.(owner), owner.token, %{"quantity" => 3})
+
+    assert json(unavailable)["error"] == "team_seat_return_url_unavailable"
+    SystemsRuntime.put_env(:salix_web, :public_base_url, "https://comma.example.com")
+
+    assert call!(:post, path.(member), member.token, %{"quantity" => 3}).status == 403
+
+    conn = call!(:post, path.(owner), owner.token, %{"quantity" => 3})
+    assert {conn.status, json(conn)["error"]} == {409, "team_seat_price_not_configured"}
+
+    assert {:ok, _} =
+             BillingCommerce.sync_local_pricing_catalog(
+               BridgeForTeams.TeamWorkspaceSeats.catalog()
+             )
+
+    {package, version, lookup} = BillingCore.TeamsAccess.self_serve_seat_product()
+
+    assert {:ok, _} =
+             BillingCommerce.put_provider_price(%{
+               package_code: package,
+               package_version: version,
+               provider_lookup_key: lookup,
+               provider: "stripe",
+               provider_price_id: "price_comma_team_test",
+               currency: "usd",
+               amount_minor: 8_000
+             })
+
+    assert %{status: 402} = checkout = call!(:post, path.(owner), owner.token, %{"quantity" => 2})
+
+    assert json(checkout) == %{
+             "error" => "team_seat_limit_reached",
+             "seat_limit" => 2,
+             "occupied_seats" => 3
+           }
+
+    for {key, value} <- [stripe_api: SeatStripe, secret_key: "sk_test_comma_team"] do
+      previous = SystemsRuntime.get_env(:billing_stripe, key)
+      on_exit(fn -> SystemsRuntime.put_env(:billing_stripe, key, previous) end)
+      SystemsRuntime.put_env(:billing_stripe, key, value)
+    end
+
+    assert %{status: 200} = checkout = call!(:post, path.(owner), owner.token, %{"quantity" => 3})
+    assert json(checkout)["url"] == "https://checkout.stripe.test/seats"
+
+    assert [[%{"tax_behavior" => "exclusive", "billing_mode" => "classic"}]] =
+             Ecto.Adapters.SQL.query!(
+               BillingCore.Repo,
+               "SELECT subscription_checkout->'request' FROM billing_accounts WHERE id = $1",
+               [org.billing_account_id]
+             ).rows
+
+    assert %{status: 402} =
+             invite =
+             call!(:post, members_path(owner), owner.token, %{"email" => "fourth@example.com"})
+
+    assert json(invite) == %{
+             "error" => "team_seat_limit_reached",
+             "seat_limit" => 0,
+             "occupied_seats" => 3
+           }
+
+    assert BridgeForTeams.Memberships.count_org_members(org.id) == 3
   end
 
   test "refusals map to stable statuses", ctx do

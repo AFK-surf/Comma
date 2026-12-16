@@ -1,0 +1,46 @@
+test "inline images agree with the name and the declared type" {
+  debug_assert(inline_media_type(" scan.PNG?x=.svg#x", " IMAGE/PNG ; charset=binary") == "image/png", "locator")
+  debug_assert(inline_image_type("x.JPEG#x", "image/jpg") == "image/jpeg", "JPEG alias")
+  debug_assert(inline_image_type("x.jpg", "") == "image/jpeg", "short extension")
+  debug_assert(inline_image_type("x.gif", "application/octet-stream") == "image/gif", "generic declaration")
+  debug_assert(inline_image_type("x.webp", "image/webp") == "image/webp", "WebP")
+  debug_assert(inline_media_type("x.m4v", "video/x-m4v") == "video/mp4", "video alias")
+  debug_assert(inline_image_type("x.webm", "") == "" && inline_image_type("x.svg", "image/svg+xml") == "", "not inline images")
+  debug_assert(inline_image_type("x.png", "image/jpeg") == "" && inline_image_type("x.pdf", "image/png") == "", "extension conflict")
+  let f = ChatFile::{ message: "m", index: 2, name: "scan", mime: "image/png", kind: "file", path: "/uploads/scan", size: 0L, local: false, hosted: true }
+  debug_assert(chat_file_previews_as_image(f) && chat_file_key(f) == "att:m:2", "extensionless file with a message slot")
+  debug_assert(chat_file_previews_as_image(ChatFile::{ ..f, kind: "image", size: 10000000L }), "inclusive size limit")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, size: 10000001L }), "too big")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, local: true }), "local file")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, kind: "image", mime: "image/svg+xml" }), "block type cannot override MIME")
+}
+
+test "inline media reads the type from the path's last segment only" {
+  debug_assert(inline_media_type("/path/to/.png", "") == "", "a dotfile in a directory has no suffix")
+  debug_assert(inline_media_type("/path/to/.png", "image/jpeg") == "image/jpeg", "a dotfile goes by its declared type")
+  debug_assert(inline_media_type("/dir.v1/README", "image/png") == "image/png", "a directory dot is not a suffix")
+  debug_assert(inline_media_type("C:\\dir.v1\\scan", "") == "", "a backslash directory dot is not a suffix")
+  debug_assert(inline_image_type("C:\\dir.v1\\scan.PNG?x=1#y", "image/png; charset=binary") == "image/png", "a Windows path")
+  debug_assert(inline_image_type("/a/b.png?x=/c.svg#d/e.gif", "") == "image/png", "the query and fragment are not the path")
+  debug_assert(inline_image_type("\u{a0}scan.png\u{feff}", "") == "image/png", "white space beyond ASCII at the ends")
+  let f = ChatFile::{ message: "m", index: 0, name: "scan.png", mime: "image/png", kind: "image", path: "/uploads/scan.png", size: 0L, local: false, hosted: false }
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, name: "" }), "no name stays a file card")
+  debug_assert(!chat_file_previews_as_image(ChatFile::{ ..f, size: -1L }), "a declared empty file stays a file card")
+}
+
+test "attachment image responses require bytes and a trustworthy type" {
+  debug_assert(chat_image_response_valid("scan", 4, " Image/PNG; charset=binary"), "extensionless")
+  debug_assert(chat_image_response_valid("scan.jpg", 1, "image/jpg"), "JPEG alias")
+  debug_assert(chat_image_response_valid("scan.png", 4, "application/octet-stream") && chat_image_response_valid("scan.webp", 1, ""), "known extension")
+  debug_assert(!chat_image_response_valid("scan", 4, "application/octet-stream") && !chat_image_response_valid("scan", 1, ""), "no type")
+  debug_assert(!chat_image_response_valid("scan.png", 0, "image/png"), "empty")
+  debug_assert(!chat_image_response_valid("scan.png", 1, "image/svg+xml") && !chat_image_response_valid("scan.pdf", 4, "image/png"), "disallowed")
+  debug_assert(!chat_image_response_valid("scan.png", 4, "image/gif"), "conflict")
+}
+
+test "attachment image responses check the literal final filename as Core does" {
+  debug_assert(!chat_image_response_valid(".svg", 4, "image/png"), "a leading dot also introduces a suffix")
+  debug_assert(chat_image_response_valid(".png", 4, ""), "an allowed suffix")
+  debug_assert(chat_image_response_valid("path.v1/scan", 4, "image/png"), "a directory dot is not a suffix")
+  debug_assert(!chat_image_response_valid("scan.png?download", 4, "image/png"), "the response checks the literal filename")
+}

@@ -79,6 +79,7 @@ defmodule BridgeForTeams.Schema.Organization do
     field :require_directory_email_match, :boolean, default: false
     field :personal_im_attribution_suffix, :boolean, default: false
     field :disabled_personal_im_capabilities, {:array, :string}, default: []
+    field :standing_memory_enabled, :boolean, default: true
 
     has_many :memberships, BridgeForTeams.Schema.OrgMembership, foreign_key: :org_id
     has_many :projects, BridgeForTeams.Schema.Project, foreign_key: :org_id
@@ -152,9 +153,14 @@ defmodule BridgeForTeams.Schema.Organization do
     |> cast(attrs, [
       :require_directory_email_match,
       :personal_im_attribution_suffix,
-      :disabled_personal_im_capabilities
+      :disabled_personal_im_capabilities,
+      :standing_memory_enabled
     ])
-    |> validate_required([:require_directory_email_match, :personal_im_attribution_suffix])
+    |> validate_required([
+      :require_directory_email_match,
+      :personal_im_attribution_suffix,
+      :standing_memory_enabled
+    ])
   end
 
   defp reject_identity_update(%Ecto.Changeset{data: %{id: nil}} = changeset, _attrs, _field),

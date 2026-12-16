@@ -9,6 +9,7 @@ import {
   type BrowserSitePermissionsInput,
 } from "@comma/native-bridge";
 import {
+  browserAgentControlConsolePrefix,
   browserSidebarCaptureInputSchema,
   browserSidebarCloseInputSchema,
   browserInspectionComposerConsolePrefix,
@@ -23,6 +24,7 @@ import {
   maxBrowserSidebarFaviconBytes,
   maxBrowserSidebarFaviconDataUrlLength,
   maxBrowserSidebarSessionsPerOwner,
+  type BrowserSidebarAgentControl,
   type BrowserSidebarCaptureInput,
   type BrowserSidebarCaptureResult,
   type BrowserSidebarCloseInput,
@@ -36,6 +38,7 @@ import {
   type BrowserSidebarSetAgentControlInput,
   type BrowserSidebarState,
   type BrowserSidebarUpdateInput,
+  type CommaClientSettings,
   type SurfaceBounds,
 } from "@comma/native-bridge";
 import type { Session } from "electron";
@@ -256,7 +259,8 @@ interface BrowserSidebarWebContentsLike {
       | "did-stop-loading"
       | "dom-ready"
       | "page-favicon-updated"
-      | "page-title-updated",
+      | "page-title-updated"
+      | "render-process-gone",
     listener: (...args: unknown[]) => void
   ): unknown;
   on(event: "destroyed", listener: () => void): unknown;
@@ -354,6 +358,31 @@ interface BrowserInspectionComposerSurface {
   webContents: BrowserSidebarWebContentsLike;
 }
 
+const AGENT_CONTROL_OVERLAY_STARTUP_TIMEOUT_MS = 3_000;
+
+interface BrowserAgentControlOverlaySurface {
+  activeSessionId?: string | undefined;
+  cancelExitTimer?: (() => void) | undefined;
+  cancelReadyTimer?: (() => void) | undefined;
+  confirmedPresented: boolean;
+  exitGeneration: number;
+  exiting: boolean;
+  height: number;
+  lastAgentControl?: BrowserSidebarAgentControl | undefined;
+  lastPayloadJson?: string | undefined;
+  layoutReady: boolean;
+  loadGeneration: number;
+  owner: BrowserSidebarOwnerWindowLike;
+  ownerWindowId: string;
+  pendingEnterAnimation: boolean;
+  ready: boolean;
+  stateGeneration: number;
+  view: BrowserSidebarViewLike;
+  visible: boolean;
+  webContents: BrowserSidebarWebContentsLike;
+  width: number;
+}
+
 export interface BrowserSidebarOwnerWindowLike {
   readonly contentView: {
     addChildView(view: BrowserSidebarNativeViewLike): void;
@@ -431,6 +460,12 @@ interface ActiveBrowserSidebar {
   agentPresence?: AgentPresenceState | undefined;
   /** True while the user explicitly clicked Take control to hold the tab from the agent. */
   agentControlTaken: boolean;
+  /** True after this tab's floating agent-control overlay has already been presented in the current control span. */
+  agentControlOverlayPresented: boolean;
+  /** True after the floating overlay failed during this tab's current control span and degraded to inline fallback. */
+  agentControlOverlayUnavailable: boolean;
+  /** Monotonic counter incremented when the user explicitly returns control to the agent. */
+  agentControlReturnRevision: number;
   /** Monotonic token incremented whenever presence starts, renews or ends. */
   agentPresenceGeneration: number;
   /** The agent's session, kept attached across active presence and waiting dialogs. */
@@ -471,6 +506,7 @@ interface ActiveBrowserSidebar {
   tabId: string;
   url: string;
   view: BrowserSidebarViewLike;
+  visible: boolean;
   webContents: BrowserSidebarWebContentsLike;
 }
 
@@ -527,6 +563,16 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     | undefined;
   readonly #createComposerView: (() => BrowserSidebarViewLike) | undefined;
   readonly #composerUrl: string | undefined;
+  readonly #createAgentControlOverlayView: (() => BrowserSidebarViewLike) | undefined;
+  readonly #agentControlOverlayUrl: string | undefined;
+  readonly #getClientSettings: (() => CommaClientSettings | undefined) | undefined;
+  readonly #releaseClientSettingsListener: (() => void) | undefined;
+  #latestClientSettings: CommaClientSettings | undefined;
+  readonly #agentControlOverlayByOwnerWindowId = new Map<
+    string,
+    BrowserAgentControlOverlaySurface
+  >();
+  #nextAgentControlReturnRevision = 0;
   readonly #getCallerWindowId: () => string;
   readonly #operationTailByOwnerWindowId = new Map<string, Promise<void>>();
   readonly #clientOperationTailByTabId = new Map<string, Promise<void>>();
@@ -617,6 +663,10 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     handleAppLink,
     createComposerView,
     composerUrl,
+    createAgentControlOverlayView,
+    agentControlOverlayUrl,
+    getClientSettings,
+    subscribeClientSettings,
     getCallerWindowId = () => getCurrentNativeCallerContext().windowId,
     onClientCloseTabRequested,
     onClientOpenTabRequested,
@@ -641,6 +691,12 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     resolvePartition?: (() => string) | undefined;
     createComposerView?: (() => BrowserSidebarViewLike) | undefined;
     composerUrl?: string | undefined;
+    createAgentControlOverlayView?: (() => BrowserSidebarViewLike) | undefined;
+    agentControlOverlayUrl?: string | undefined;
+    getClientSettings?: (() => CommaClientSettings | undefined) | undefined;
+    subscribeClientSettings?:
+      | ((listener: (settings: CommaClientSettings) => void) => () => void)
+      | undefined;
     getCallerWindowId?: (() => string) | undefined;
     onClientCloseTabRequested?:
       | ((ownerWindowId: string, request: BrowserSidebarCloseTabRequest) => boolean)
@@ -670,12 +726,22 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     this.#handleAppLink = handleAppLink;
     this.#createComposerView = createComposerView;
     this.#composerUrl = composerUrl;
+    this.#createAgentControlOverlayView = createAgentControlOverlayView;
+    this.#agentControlOverlayUrl = agentControlOverlayUrl;
+    this.#getClientSettings = getClientSettings;
+    this.#latestClientSettings = getClientSettings?.();
     this.#getCallerWindowId = getCallerWindowId;
     this.#onClientCloseTabRequested = onClientCloseTabRequested;
     this.#onClientOpenTabRequested = onClientOpenTabRequested;
     this.#onStateChanged = onStateChanged;
     this.#resolveOwnerWindow = resolveOwnerWindow;
     this.#surfaces = surfaces;
+    this.#releaseClientSettingsListener = subscribeClientSettings?.((settings) => {
+      this.#latestClientSettings = settings;
+      for (const ownerWindowId of this.#agentControlOverlayByOwnerWindowId.keys()) {
+        this.#syncAgentControlOverlay(ownerWindowId);
+      }
+    });
     this.#releaseOwnerWindowListener = onOwnerWindowUnregistered?.((windowId) => {
       void this.disposeOwner(windowId).catch(() => undefined);
     });
@@ -936,7 +1002,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       this.#touchActive(previous);
       placeView(previous.view, parsed.bounds, parsed.cornerRadii);
       previous.inspectionComposer?.position();
-      previous.view.setVisible(parsed.visible !== false);
+      previous.visible = parsed.visible !== false;
+      previous.view.setVisible(previous.visible);
+      this.#syncAgentControlOverlay(ownerWindowId, { bringToFront: true });
       const requestedNavigationRevision = parsed.navigationRevision ?? 0;
       if (requestedNavigationRevision > previous.navigationRevision) {
         previous.navigationRevision = requestedNavigationRevision;
@@ -989,6 +1057,9 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     const webContents = view.webContents;
     const destructionSignal = createDestructionSignal();
     const active: ActiveBrowserSidebar = {
+      agentControlOverlayPresented: false,
+      agentControlOverlayUnavailable: false,
+      agentControlReturnRevision: 0,
       agentControlTaken: false,
       agentPresenceGeneration: 0,
       agentSyntheticInputDepth: 0,
@@ -1007,6 +1078,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       tabId,
       url: normalizeBrowserSidebarUrl(parsed.url),
       view,
+      visible: parsed.visible !== false,
       webContents,
     };
     try {
@@ -1038,7 +1110,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       this.#installNavigationStatePublishing(active);
       this.#installPasskeys(active);
       placeView(view, parsed.bounds, parsed.cornerRadii);
-      view.setVisible(parsed.visible !== false);
+      view.setVisible(active.visible);
       owner.contentView.addChildView(view.nativeView ?? view);
     } catch (error: unknown) {
       try {
@@ -1081,6 +1153,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         bounds: view.getBounds(),
         lifecycle: "ready",
       });
+      this.#syncAgentControlOverlay(ownerWindowId, { bringToFront: true });
     } catch (error: unknown) {
       if (this.#active(ownerWindowId, parsed.sessionId) === active) {
         await this.#closeActive(active);
@@ -1478,6 +1551,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     this.#clearAgentPresenceSync(active, {
       detach: !this.#isWebContentsDestroyed(active),
     });
+    this.#syncAgentControlOverlay(active.ownerWindowId);
     if (options.focusWebContents && !this.#isWebContentsDestroyed(active)) {
       try {
         active.webContents.focus();
@@ -1504,6 +1578,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       releaseDetachListener: () => debuggerApi.removeListener("detach", onDetach),
     };
     active.agentPresence = presence;
+    this.#syncAgentControlOverlay(active.ownerWindowId);
     if (!active.closing && !this.#isWebContentsDestroyed(active)) {
       void this.#publishState(active).catch(() => undefined);
     }
@@ -1644,6 +1719,11 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         // Detach is cleanup. Never hide a primary failure.
       }
     }
+    if (!active.agentControlTaken) {
+      active.agentControlOverlayPresented = false;
+      active.agentControlOverlayUnavailable = false;
+    }
+    this.#syncAgentControlOverlay(active.ownerWindowId);
     if (presence && !active.closing && !this.#isWebContentsDestroyed(active)) {
       void this.#publishState(active).catch(() => undefined);
     }
@@ -1724,7 +1804,13 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         void this.#cancelInspection(active);
         this.#pauseNavigation(active);
       }
+      active.visible = parsed.visible;
       active.view.setVisible(parsed.visible);
+    }
+    if (parsed.bounds || parsed.visible !== undefined) {
+      this.#syncAgentControlOverlay(ownerWindowId, {
+        bringToFront: parsed.visible === true,
+      });
     }
     if (parsed.url) {
       const nextUrl = normalizeBrowserSidebarUrl(parsed.url);
@@ -1796,8 +1882,17 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
     if (parsed.action === "take") {
       await this.#takeAgentControl(active, { focusWebContents: true });
     } else {
+      const wasTaken = active.agentControlTaken;
       active.agentControlTaken = false;
+      if (!active.agentPresence) {
+        active.agentControlOverlayPresented = false;
+        active.agentControlOverlayUnavailable = false;
+      }
+      if (wasTaken) {
+        active.agentControlReturnRevision = ++this.#nextAgentControlReturnRevision;
+      }
     }
+    this.#syncAgentControlOverlay(ownerWindowId);
 
     const next = await this.#state(ownerWindowId, parsed.sessionId);
     this.#onStateChanged?.(ownerWindowId, next);
@@ -1827,9 +1922,15 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         new Error("Browser sidebar reset before the tab became ready.")
       );
     }
-    const ownerWindowIds = Array.from(this.#activeByOwnerWindowId.keys());
+    const ownerWindowIds = Array.from(
+      new Set([
+        ...this.#activeByOwnerWindowId.keys(),
+        ...this.#agentControlOverlayByOwnerWindowId.keys(),
+      ])
+    );
     for (const ownerWindowId of ownerWindowIds) {
       this.#preemptOwner(ownerWindowId);
+      this.#disposeAgentControlOverlay(ownerWindowId);
     }
     await Promise.all(
       ownerWindowIds.map((ownerWindowId) =>
@@ -1892,6 +1993,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
   }
 
   async #closeForOwner(ownerWindowId: string) {
+    this.#disposeAgentControlOverlay(ownerWindowId);
     const sessions = this.#activeByOwnerWindowId.get(ownerWindowId);
     await Promise.all(
       Array.from(sessions?.values() ?? [], (active) => this.#closeActive(active))
@@ -1942,7 +2044,13 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         new Error("Browser sidebar service was disposed before the tab closed.")
       );
     }
+    this.#releaseClientSettingsListener?.();
     this.#releaseOwnerWindowListener?.();
+    for (const ownerWindowId of Array.from(
+      this.#agentControlOverlayByOwnerWindowId.keys()
+    )) {
+      this.#disposeAgentControlOverlay(ownerWindowId);
+    }
     for (const release of this.#releaseOwnerLifecycleByWindowId.values()) {
       release();
     }
@@ -2005,6 +2113,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       firstError ??= error;
     }
     try {
+      active.visible = false;
       active.view.setVisible(false);
     } catch (error: unknown) {
       firstError ??= error;
@@ -2105,6 +2214,19 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         view.lifecycle !== "destroyed"
     );
     active.url = currentSafeUrl(active.webContents, active.url);
+    const overlay = this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId);
+    const agentControl = this.#agentControlFor(active);
+    const agentControlOverlayActive = Boolean(
+      overlay?.visible &&
+      active.visible &&
+      !active.closing &&
+      !active.inspectionComposer &&
+      this.#foregroundSessionIds.get(ownerWindowId) === active.sessionId &&
+      agentControl
+    );
+    const agentControlOverlayUnavailable = Boolean(
+      agentControl && active.agentControlOverlayUnavailable
+    );
     return {
       active: true,
       available: true,
@@ -2118,11 +2240,14 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       title: active.webContents.getTitle(),
       ...(active.favicon ? { favicon: active.favicon } : {}),
       ...(active.passkeys?.prompt ? { passkey: active.passkeys.prompt } : {}),
-      ...(active.agentControlTaken
-        ? { agentControl: "human" as const }
-        : active.agentPresence
-          ? { agentControl: "agent" as const }
-          : {}),
+      ...(agentControl ? { agentControl } : {}),
+      ...(active.agentControlReturnRevision > 0
+        ? { agentControlReturnRevision: active.agentControlReturnRevision }
+        : {}),
+      ...(agentControlOverlayActive ? { agentControlOverlayActive: true } : {}),
+      ...(agentControlOverlayUnavailable
+        ? { agentControlOverlayUnavailable: true }
+        : {}),
       visible: active.view.getVisible(),
     };
   }
@@ -2637,9 +2762,11 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         } catch {
           // Owner teardown may already have destroyed the reusable surface.
         }
+        this.#syncAgentControlOverlay(active.ownerWindowId);
         resolve(result);
       };
       active.inspectionComposer = { finish, position, selection, view: surface.view };
+      this.#syncAgentControlOverlay(active.ownerWindowId);
       position();
       surface.view.setVisible(true);
       surface.webContents.focus();
@@ -2833,6 +2960,7 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
         this.#activeByOwnerWindowId.delete(active.ownerWindowId);
       }
     }
+    this.#syncAgentControlOverlay(active.ownerWindowId);
   }
 
   #hideOtherSessions(ownerWindowId: string, sessionId: string) {
@@ -2843,20 +2971,591 @@ export class NativeBrowserSidebarService implements BrowserSidebarProvider {
       if (!active.webContents.isDestroyed()) {
         this.#pauseNavigation(active);
       }
+      active.visible = false;
       active.view.setVisible(false);
     }
+    this.#syncAgentControlOverlay(ownerWindowId);
   }
 
   #preemptSession(ownerWindowId: string, sessionId: string) {
     const active = this.#active(ownerWindowId, sessionId);
     if (!active) return;
     active.closing = true;
+    active.visible = false;
     void this.#cancelInspection(active);
     this.#invalidateNavigation(active);
     if (!active.webContents.isDestroyed()) {
       active.webContents.stop();
     }
     active.view.setVisible(false);
+    this.#syncAgentControlOverlay(ownerWindowId);
+  }
+
+  #agentControlFor(
+    active: ActiveBrowserSidebar
+  ): BrowserSidebarAgentControl | undefined {
+    if (active.agentControlTaken) return "human";
+    if (active.agentPresence) return "agent";
+    return undefined;
+  }
+
+  #syncAgentControlOverlay(
+    ownerWindowId: string,
+    options: { bringToFront?: boolean } = {}
+  ) {
+    const foregroundSessionId = this.#foregroundSessionIds.get(ownerWindowId);
+    const active = foregroundSessionId
+      ? this.#active(ownerWindowId, foregroundSessionId)
+      : undefined;
+    const agentControl = active ? this.#agentControlFor(active) : undefined;
+    const existing = this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId);
+
+    // Case B: control ended, tab closed, or switched to a tab without agent control.
+    if (
+      !active ||
+      active.closing ||
+      active.webContents.isDestroyed() ||
+      !agentControl
+    ) {
+      if (!existing) return;
+      const isOntologicalExit = Boolean(
+        active &&
+        active.visible &&
+        !active.closing &&
+        !active.webContents.isDestroyed() &&
+        !active.inspectionComposer &&
+        !agentControl
+      );
+      if (
+        isOntologicalExit &&
+        existing.visible &&
+        existing.ready &&
+        existing.lastAgentControl
+      ) {
+        if (existing.exiting) return;
+        existing.exiting = true;
+        existing.exitGeneration += 1;
+        existing.stateGeneration += 1;
+        existing.activeSessionId = undefined;
+        const generation = existing.exitGeneration;
+        const browserBounds = active!.view.getBounds();
+        const maxWidth = Math.max(0, browserBounds.width - 8);
+        const clientSettings =
+          this.#latestClientSettings ?? this.#getClientSettings?.();
+        this.#pushAgentControlOverlayState(existing, {
+          agentControl: existing.lastAgentControl,
+          animate: true,
+          ...(clientSettings ? { clientSettings } : {}),
+          disabled: true,
+          exitGeneration: generation,
+          maxWidth,
+          presented: false,
+          sessionId: null,
+          stateGeneration: existing.stateGeneration,
+        });
+        this.#cancelAgentControlOverlayExitTimer(existing);
+        existing.cancelExitTimer = this.#clock.setTimer(260, () => {
+          this.#finishAgentControlOverlayExit(ownerWindowId, generation);
+        });
+        return;
+      }
+
+      this.#hideAndClearAgentControlOverlay(existing);
+      return;
+    }
+
+    // Once this tab's control span has degraded to inline fallback, hide any overlay
+    // left over from another tab and never create another overlay view for this tab.
+    if (active.agentControlOverlayUnavailable) {
+      if (existing) {
+        this.#hideAndClearAgentControlOverlay(existing);
+      }
+      return;
+    }
+
+    // Case A: the foreground tab still has agent control, only temporarily hidden
+    // (sidebar/overlay suppression, inspection composer, or tiny viewport).
+    // Hide the native view without clearing DOM or layoutReady so restoration is instant.
+    const browserBounds = active.view.getBounds();
+    if (
+      !active.visible ||
+      Boolean(active.inspectionComposer) ||
+      browserBounds.width < 160 ||
+      browserBounds.height < 96
+    ) {
+      if (existing) {
+        this.#cancelAgentControlOverlayReadyTimer(existing);
+        if (existing.exiting) {
+          this.#cancelAgentControlOverlayExitTimer(existing);
+          existing.exiting = false;
+          existing.layoutReady = false;
+          existing.activeSessionId = undefined;
+          existing.lastAgentControl = undefined;
+          existing.stateGeneration += 1;
+          existing.pendingEnterAnimation = true;
+        }
+        if (existing.visible) {
+          try {
+            existing.view.setVisible(false);
+          } catch {
+            // Owner teardown may already have removed the overlay view.
+          }
+          existing.visible = false;
+        }
+      }
+      return;
+    }
+
+    const overlay = this.#ensureAgentControlOverlaySurface(ownerWindowId, active.owner);
+    if (!overlay) return;
+
+    if (overlay.exiting) {
+      this.#cancelAgentControlOverlayExitTimer(overlay);
+      overlay.exiting = false;
+      overlay.exitGeneration += 1;
+      overlay.pendingEnterAnimation = true;
+    }
+
+    if (
+      overlay.activeSessionId !== active.sessionId ||
+      overlay.lastAgentControl !== agentControl
+    ) {
+      overlay.stateGeneration += 1;
+      overlay.activeSessionId = active.sessionId;
+      overlay.lastAgentControl = agentControl;
+    }
+
+    const maxWidth = Math.max(0, browserBounds.width - 8);
+    const width = Math.min(overlay.width, maxWidth);
+    const height = Math.min(overlay.height, browserBounds.height);
+    const x = Math.round(browserBounds.x + (browserBounds.width - width) / 2);
+    const y = Math.round(browserBounds.y + browserBounds.height - height);
+    overlay.view.setBounds({ height, width, x, y });
+
+    if (options.bringToFront || !overlay.visible) {
+      try {
+        active.owner.contentView.addChildView(overlay.view);
+      } catch {
+        // Owner teardown may already have destroyed the content view.
+      }
+    }
+
+    if (!overlay.confirmedPresented) {
+      this.#armAgentControlOverlayReadyTimer(ownerWindowId, overlay);
+    }
+
+    const clientSettings = this.#latestClientSettings ?? this.#getClientSettings?.();
+    if (overlay.ready && overlay.layoutReady) {
+      if (!overlay.visible) {
+        overlay.view.setVisible(true);
+        overlay.visible = true;
+      }
+      const animateEnter =
+        overlay.pendingEnterAnimation && !active.agentControlOverlayPresented;
+      overlay.pendingEnterAnimation = false;
+      active.agentControlOverlayPresented = true;
+      if (!overlay.webContents.isDestroyed()) {
+        this.#pushAgentControlOverlayState(overlay, {
+          agentControl,
+          animate: animateEnter,
+          ...(clientSettings ? { clientSettings } : {}),
+          disabled: false,
+          maxWidth,
+          presented: true,
+          sessionId: active.sessionId,
+          stateGeneration: overlay.stateGeneration,
+        });
+      }
+    } else {
+      if (overlay.visible) {
+        overlay.view.setVisible(false);
+        overlay.visible = false;
+      }
+      if (overlay.ready && !overlay.webContents.isDestroyed()) {
+        this.#pushAgentControlOverlayState(overlay, {
+          agentControl,
+          animate: !active.agentControlOverlayPresented,
+          ...(clientSettings ? { clientSettings } : {}),
+          disabled: false,
+          maxWidth,
+          presented: false,
+          sessionId: active.sessionId,
+          stateGeneration: overlay.stateGeneration,
+        });
+      }
+    }
+  }
+
+  #cancelAgentControlOverlayExitTimer(overlay: BrowserAgentControlOverlaySurface) {
+    const cancel = overlay.cancelExitTimer;
+    overlay.cancelExitTimer = undefined;
+    cancel?.();
+  }
+
+  #cancelAgentControlOverlayReadyTimer(overlay: BrowserAgentControlOverlaySurface) {
+    const cancel = overlay.cancelReadyTimer;
+    overlay.cancelReadyTimer = undefined;
+    cancel?.();
+  }
+
+  #armAgentControlOverlayReadyTimer(
+    ownerWindowId: string,
+    overlay: BrowserAgentControlOverlaySurface
+  ) {
+    if (overlay.confirmedPresented || overlay.cancelReadyTimer) return;
+    overlay.cancelReadyTimer = this.#clock.setTimer(
+      AGENT_CONTROL_OVERLAY_STARTUP_TIMEOUT_MS,
+      () => {
+        overlay.cancelReadyTimer = undefined;
+        if (!overlay.confirmedPresented) {
+          this.#failAgentControlOverlay(ownerWindowId, overlay);
+        }
+      }
+    );
+  }
+
+  #finishAgentControlOverlayExit(ownerWindowId: string, generation: number) {
+    const overlay = this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId);
+    if (!overlay || !overlay.exiting || overlay.exitGeneration !== generation) {
+      return;
+    }
+    this.#cancelAgentControlOverlayExitTimer(overlay);
+    this.#cancelAgentControlOverlayReadyTimer(overlay);
+    overlay.exiting = false;
+    overlay.layoutReady = false;
+    overlay.confirmedPresented = false;
+    overlay.activeSessionId = undefined;
+    overlay.lastAgentControl = undefined;
+    overlay.stateGeneration += 1;
+    overlay.pendingEnterAnimation = true;
+    if (overlay.visible) {
+      try {
+        overlay.view.setVisible(false);
+      } catch {
+        // Owner teardown may already have removed the overlay view.
+      }
+      overlay.visible = false;
+    }
+    if (overlay.ready && !overlay.webContents.isDestroyed()) {
+      this.#pushAgentControlOverlayState(overlay, {
+        agentControl: null,
+        animate: false,
+        disabled: false,
+        presented: false,
+        sessionId: null,
+        stateGeneration: overlay.stateGeneration,
+      });
+    }
+  }
+
+  #hideAndClearAgentControlOverlay(overlay: BrowserAgentControlOverlaySurface) {
+    this.#cancelAgentControlOverlayExitTimer(overlay);
+    this.#cancelAgentControlOverlayReadyTimer(overlay);
+    overlay.exiting = false;
+    overlay.layoutReady = false;
+    overlay.confirmedPresented = false;
+    if (
+      overlay.activeSessionId !== undefined ||
+      overlay.lastAgentControl !== undefined
+    ) {
+      overlay.stateGeneration += 1;
+    }
+    overlay.activeSessionId = undefined;
+    overlay.lastAgentControl = undefined;
+    overlay.pendingEnterAnimation = true;
+    if (overlay.visible) {
+      try {
+        overlay.view.setVisible(false);
+      } catch {
+        // Owner teardown may already have removed the overlay view.
+      }
+      overlay.visible = false;
+    }
+    if (overlay.ready && !overlay.webContents.isDestroyed()) {
+      this.#pushAgentControlOverlayState(overlay, {
+        agentControl: null,
+        animate: false,
+        disabled: false,
+        presented: false,
+        sessionId: null,
+        stateGeneration: overlay.stateGeneration,
+      });
+    }
+  }
+
+  #failAgentControlOverlay(
+    ownerWindowId: string,
+    surface: BrowserAgentControlOverlaySurface
+  ) {
+    if (this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId) !== surface) {
+      return;
+    }
+    this.#disposeAgentControlOverlay(ownerWindowId);
+    if (this.#disposed) return;
+
+    const foregroundSessionId = this.#foregroundSessionIds.get(ownerWindowId);
+    const active = foregroundSessionId
+      ? this.#active(ownerWindowId, foregroundSessionId)
+      : undefined;
+    if (active && !active.closing && !this.#isWebContentsDestroyed(active)) {
+      active.agentControlOverlayUnavailable = true;
+      void this.#publishState(active).catch(() => undefined);
+    }
+  }
+
+  #pushAgentControlOverlayState(
+    overlay: BrowserAgentControlOverlaySurface,
+    payload: {
+      agentControl: BrowserSidebarAgentControl | null;
+      animate: boolean;
+      clientSettings?: CommaClientSettings | undefined;
+      disabled: boolean;
+      exitGeneration?: number | undefined;
+      maxWidth?: number | undefined;
+      presented: boolean;
+      sessionId: string | null;
+      stateGeneration: number;
+    }
+  ) {
+    const payloadJson = JSON.stringify(payload);
+    if (payloadJson === overlay.lastPayloadJson) return;
+    overlay.lastPayloadJson = payloadJson;
+    const loadGeneration = overlay.loadGeneration;
+    const stateGeneration = overlay.stateGeneration;
+    void overlay.webContents
+      .executeJavaScript(
+        `globalThis.dispatchEvent(new CustomEvent('comma-browser-agent-control-state', { detail: ${payloadJson} }));`
+      )
+      .then(() => {
+        if (
+          this.#agentControlOverlayByOwnerWindowId.get(overlay.ownerWindowId) ===
+            overlay &&
+          overlay.loadGeneration === loadGeneration &&
+          overlay.stateGeneration === stateGeneration &&
+          payload.presented &&
+          overlay.ready &&
+          overlay.layoutReady &&
+          overlay.visible &&
+          !overlay.exiting
+        ) {
+          overlay.confirmedPresented = true;
+          this.#cancelAgentControlOverlayReadyTimer(overlay);
+        }
+      })
+      .catch(() => {
+        if (
+          this.#agentControlOverlayByOwnerWindowId.get(overlay.ownerWindowId) !==
+            overlay ||
+          overlay.loadGeneration !== loadGeneration
+        ) {
+          return;
+        }
+        overlay.lastPayloadJson = undefined;
+        this.#failAgentControlOverlay(overlay.ownerWindowId, overlay);
+      });
+  }
+
+  #ensureAgentControlOverlaySurface(
+    ownerWindowId: string,
+    owner: BrowserSidebarOwnerWindowLike
+  ): BrowserAgentControlOverlaySurface | undefined {
+    const current = this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId);
+    if (current && !current.webContents.isDestroyed()) {
+      return current;
+    }
+    const createView = this.#createAgentControlOverlayView;
+    const overlayUrl = this.#agentControlOverlayUrl;
+    if (!createView || !overlayUrl || this.#disposed || owner.isDestroyed?.()) {
+      return undefined;
+    }
+
+    const view = createView();
+    const webContents = view.webContents;
+    const surface: BrowserAgentControlOverlaySurface = {
+      confirmedPresented: false,
+      exitGeneration: 0,
+      exiting: false,
+      height: 64,
+      layoutReady: false,
+      loadGeneration: 0,
+      owner,
+      ownerWindowId,
+      pendingEnterAnimation: true,
+      ready: false,
+      stateGeneration: 0,
+      view,
+      visible: false,
+      webContents,
+      width: 280,
+    };
+    this.#agentControlOverlayByOwnerWindowId.set(ownerWindowId, surface);
+    this.#armAgentControlOverlayReadyTimer(ownerWindowId, surface);
+
+    webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    webContents.on("will-navigate", (event, url) => {
+      const targetUrl = typeof url === "string" ? url : event.url;
+      if (!isAllowedUrl(targetUrl, BROWSER_INSPECTION_COMPOSER_NAVIGATION_ORIGINS)) {
+        event.preventDefault();
+      }
+    });
+    webContents.on("destroyed", () => {
+      try {
+        owner.contentView.removeChildView(view);
+      } catch {
+        // Owner teardown may remove the child first.
+      }
+      try {
+        view.setVisible(false);
+      } catch {
+        // The native view may already be gone with its WebContents.
+      }
+      if (this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId) === surface) {
+        this.#agentControlOverlayByOwnerWindowId.delete(ownerWindowId);
+      }
+      const foregroundSessionId = this.#foregroundSessionIds.get(ownerWindowId);
+      const active = foregroundSessionId
+        ? this.#active(ownerWindowId, foregroundSessionId)
+        : undefined;
+      if (active && !active.closing && !this.#isWebContentsDestroyed(active)) {
+        void this.#publishState(active).catch(() => undefined);
+      }
+    });
+    webContents.on("render-process-gone", () => {
+      this.#failAgentControlOverlay(ownerWindowId, surface);
+    });
+    webContents.on("did-start-loading", () => {
+      this.#cancelAgentControlOverlayExitTimer(surface);
+      surface.loadGeneration += 1;
+      surface.exiting = false;
+      surface.ready = false;
+      surface.layoutReady = false;
+      surface.confirmedPresented = false;
+      surface.lastPayloadJson = undefined;
+      surface.pendingEnterAnimation = true;
+      if (surface.visible) {
+        try {
+          surface.view.setVisible(false);
+        } catch {
+          // Owner teardown may already have removed the overlay view.
+        }
+        surface.visible = false;
+      }
+      this.#armAgentControlOverlayReadyTimer(ownerWindowId, surface);
+    });
+    webContents.on("console-message", (...args) => {
+      const message = consoleMessageFromArgs(args);
+      if (!message?.startsWith(browserAgentControlConsolePrefix)) return;
+      const payload = parseAgentControlOverlayMessage(
+        message.slice(browserAgentControlConsolePrefix.length)
+      );
+      if (!payload) return;
+      if (payload.type === "ready") {
+        surface.ready = true;
+        surface.lastPayloadJson = undefined;
+        this.#syncAgentControlOverlay(ownerWindowId);
+        return;
+      }
+      if (payload.type === "layout") {
+        const wasVisible = surface.visible;
+        surface.width = payload.width;
+        surface.height = payload.height;
+        surface.layoutReady = true;
+        this.#syncAgentControlOverlay(ownerWindowId);
+        if (!wasVisible && surface.visible) {
+          const foregroundSessionId = this.#foregroundSessionIds.get(ownerWindowId);
+          const active = foregroundSessionId
+            ? this.#active(ownerWindowId, foregroundSessionId)
+            : undefined;
+          if (active && !active.closing && !this.#isWebContentsDestroyed(active)) {
+            void this.#publishState(active).catch(() => undefined);
+          }
+        }
+        return;
+      }
+      if (payload.type === "exited") {
+        this.#finishAgentControlOverlayExit(ownerWindowId, payload.generation);
+        return;
+      }
+      void this.#handleAgentControlOverlayAction(
+        ownerWindowId,
+        payload.action,
+        payload.sessionId,
+        payload.generation
+      ).catch(() => undefined);
+    });
+    view.setBackgroundColor?.("#00000000");
+    view.setVisible(false);
+    owner.contentView.addChildView(view);
+    void webContents.loadURL(overlayUrl).catch(() => {
+      this.#failAgentControlOverlay(ownerWindowId, surface);
+    });
+    return surface;
+  }
+
+  #disposeAgentControlOverlay(ownerWindowId: string) {
+    const surface = this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId);
+    if (!surface) return;
+    this.#agentControlOverlayByOwnerWindowId.delete(ownerWindowId);
+    this.#cancelAgentControlOverlayExitTimer(surface);
+    this.#cancelAgentControlOverlayReadyTimer(surface);
+    surface.exiting = false;
+    surface.visible = false;
+    try {
+      surface.owner.contentView.removeChildView(surface.view);
+    } catch {
+      // Owner teardown may remove the child first.
+    }
+    try {
+      surface.view.setVisible(false);
+    } catch {
+      // Continue to explicit WebContents teardown.
+    }
+    if (!surface.webContents.isDestroyed()) {
+      surface.webContents.close({ waitForBeforeUnload: false });
+    }
+  }
+
+  async #handleAgentControlOverlayAction(
+    ownerWindowId: string,
+    action: "take" | "return",
+    sessionId: string,
+    generation: number
+  ) {
+    const surface = this.#agentControlOverlayByOwnerWindowId.get(ownerWindowId);
+    if (
+      !surface ||
+      surface.exiting ||
+      surface.activeSessionId !== sessionId ||
+      surface.stateGeneration !== generation
+    ) {
+      return;
+    }
+    const foregroundSessionId = this.#foregroundSessionIds.get(ownerWindowId);
+    if (foregroundSessionId !== sessionId) return;
+    const active = this.#active(ownerWindowId, foregroundSessionId);
+    if (
+      !active ||
+      active.sessionId !== sessionId ||
+      !active.visible ||
+      active.closing ||
+      active.webContents.isDestroyed()
+    ) {
+      return;
+    }
+    if (action === "take") {
+      if (active.agentControlTaken || !active.agentPresence) return;
+      await this.#takeAgentControl(active, { focusWebContents: true });
+    } else {
+      if (!active.agentControlTaken) return;
+      active.agentControlTaken = false;
+      if (!active.agentPresence) {
+        active.agentControlOverlayPresented = false;
+        active.agentControlOverlayUnavailable = false;
+      }
+      active.agentControlReturnRevision = ++this.#nextAgentControlReturnRevision;
+    }
+    this.#syncAgentControlOverlay(ownerWindowId);
+    await this.#publishState(active);
   }
 
   #preemptOwner(ownerWindowId: string) {
@@ -2975,6 +3674,17 @@ type InspectionComposerMessage =
   | { type: "cancel" }
   | { message: string; type: "submit" };
 
+type AgentControlOverlayMessage =
+  | { type: "ready" }
+  | { height: number; type: "layout"; width: number }
+  | {
+      action: "take" | "return";
+      generation: number;
+      sessionId: string;
+      type: "action";
+    }
+  | { generation: number; type: "exited" };
+
 function consoleMessageFromArgs(args: unknown[]) {
   for (const argument of args) {
     if (typeof argument === "string") return argument;
@@ -3033,6 +3743,65 @@ function parseInspectionComposerMessage(
     if (message.length > 0 && message.length <= 4_000) {
       return { message, type: "submit" };
     }
+  }
+  return undefined;
+}
+
+function parseAgentControlOverlayMessage(
+  value: string
+): AgentControlOverlayMessage | undefined {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+  if (!payload || typeof payload !== "object" || !("type" in payload)) {
+    return undefined;
+  }
+  if (payload.type === "ready") return { type: "ready" };
+  if (
+    payload.type === "layout" &&
+    "width" in payload &&
+    "height" in payload &&
+    typeof payload.width === "number" &&
+    typeof payload.height === "number" &&
+    Number.isFinite(payload.width) &&
+    Number.isFinite(payload.height)
+  ) {
+    return {
+      height: Math.min(160, Math.max(40, Math.ceil(payload.height))),
+      type: "layout",
+      width: Math.min(1_200, Math.max(120, Math.ceil(payload.width))),
+    };
+  }
+  if (
+    payload.type === "action" &&
+    "action" in payload &&
+    (payload.action === "take" || payload.action === "return") &&
+    "sessionId" in payload &&
+    typeof payload.sessionId === "string" &&
+    payload.sessionId.length > 0 &&
+    "generation" in payload &&
+    typeof payload.generation === "number" &&
+    Number.isInteger(payload.generation) &&
+    payload.generation > 0
+  ) {
+    return {
+      action: payload.action,
+      generation: payload.generation,
+      sessionId: payload.sessionId,
+      type: "action",
+    };
+  }
+  if (
+    payload.type === "exited" &&
+    "generation" in payload &&
+    typeof payload.generation === "number" &&
+    Number.isInteger(payload.generation) &&
+    payload.generation > 0
+  ) {
+    return { generation: payload.generation, type: "exited" };
   }
   return undefined;
 }

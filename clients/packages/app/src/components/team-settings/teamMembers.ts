@@ -151,6 +151,8 @@ export function memberWriteError(m: Messages, code: string | undefined): string 
       return m.team_settings_member_error_inactive();
     case "binding_provisioning":
       return m.team_settings_member_error_provisioning();
+    case "team_seat_limit_reached":
+      return m.team_settings_member_error_seat_limit();
     case "teams_subscription_required":
     case "billing_account_not_found":
       return m.team_settings_member_error_subscription();

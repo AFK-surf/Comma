@@ -76,8 +76,8 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
       {:ok,
        %{
          "general" => general(ctx, roles, billing),
-         "seats" => seats(roles, bindings, billing),
-         "permissions" => permissions(ctx, roles, admin?),
+         "seats" => seats(roles, bindings, billing, admin?),
+         "permissions" => permissions(ctx, roles, billing, admin?),
          "security" => security(org, admin?),
          "usage" => usage(ctx, billing, snapshot, admin?)
        }}
@@ -141,24 +141,16 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
       "billing_tier" => billing.tier,
       "billing_available" => billing.available,
       "subscription_active" => billing.subscription_active,
-      "seat_limit" => billing.seats,
+      "seat_limit" => finite_limit(billing),
       "cft_dashboard_url" =>
         dashboard_url(org, if(ctx.role in @admin_roles, do: "/settings", else: ""))
     }
   end
 
-  # Joining the org directory takes a seat (`Memberships.put_org_member/4`
-  # admits by `TeamsAccess.check/1`, then the membership counts). A Team
-  # Workspace binding takes no further seat; it shares the org's credit pool.
-  defp seats(roles, bindings, billing) do
-    purchased =
-      case billing.tier do
-        "managed" -> billing.seats || 0
-        "self_serve" -> 0
-        _unmanaged_or_unknown -> nil
-      end
-
-    remaining = if billing.tier == "managed", do: max(purchased - roles.total, 0)
+  defp seats(roles, bindings, billing, admin?) do
+    purchased = billing.seats
+    limit = Map.get(billing, :limit, purchased)
+    remaining = if is_integer(limit), do: max(limit - roles.total, 0)
 
     %{
       "seat_consumption_rule" => "org_membership",
@@ -166,14 +158,17 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
       "directory_member_count" => roles.total,
       "occupied_seats" => roles.total,
       "remaining_seats" => remaining,
-      "over_purchased_seats" => billing.tier == "managed" and roles.total > purchased,
+      "over_purchased_seats" => is_integer(limit) and roles.total > limit,
+      "pending_target" => Map.get(billing, :pending_target),
+      "pending_operation_key" => if(admin?, do: Map.get(billing, :pending_operation_key)),
+      "seat_limit" => if(is_integer(limit), do: limit),
       "active_bindings_count" => Map.get(bindings, "active", 0),
       "pending_bindings_count" =>
         @pending_binding_statuses |> Enum.map(&Map.get(bindings, &1, 0)) |> Enum.sum()
     }
   end
 
-  defp permissions(%{org: org, role: role}, roles, admin?) do
+  defp permissions(%{org: org, role: role}, roles, billing, admin?) do
     sole_owner? = role == "owner" and roles.owner == 1
     reaches? = &reaches?(role, &1)
 
@@ -182,6 +177,9 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
       "capabilities" => %{
         "can_update_org" => reaches?.(:update_org),
         "can_manage_members" => reaches?.(:manage_members),
+        "can_invite" => reaches?.(:manage_members) and can_invite?(billing, roles.total),
+        "can_manage_seats" => reaches?.(:manage_seats) and seat_management_available?(billing),
+        "can_topup" => admin? and can_topup?(billing),
         "can_manage_models" => reaches?.(:manage_models),
         "can_leave_org" => reaches?.(:leave_org) and not sole_owner?,
         "is_sole_owner" => sole_owner?
@@ -235,7 +233,10 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
   defp usage(ctx, billing, snapshot, admin?) do
     base = %{
       "billing_tier" => billing.tier,
-      "upgrade_placeholder" => billing.tier == "self_serve",
+      "upgrade_placeholder" =>
+        billing.tier == "self_serve" and Map.get(billing, :limit) == :unlimited,
+      "seat_subscription_status" => Map.get(billing, :subscription_status),
+      "can_topup" => admin? and can_topup?(billing),
       "payer_label_kind" => "company_pool"
     }
 
@@ -581,7 +582,18 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
         %{tier: "unmanaged", seats: nil, subscription_active: nil, available: true}
 
       {:ok, :self_serve} ->
-        %{tier: "self_serve", seats: nil, subscription_active: nil, available: true}
+        case TeamsAccess.self_serve_seat_state(org.billing_account_id) do
+          {:ok, state} ->
+            Map.merge(state, %{
+              tier: "self_serve",
+              seats: state.purchased,
+              subscription_active: state.subscription_status == "active",
+              available: true
+            })
+
+          {:error, _} ->
+            %{tier: "self_serve", seats: nil, subscription_active: nil, available: false}
+        end
 
       {:ok, seats} when is_integer(seats) ->
         %{tier: "managed", seats: seats, subscription_active: true, available: true}
@@ -593,6 +605,28 @@ defmodule BridgeForTeams.TeamWorkspaceAdminRead do
         %{tier: nil, seats: nil, subscription_active: nil, available: false}
     end
   end
+
+  defp finite_limit(billing) do
+    case Map.get(billing, :limit, billing.seats) do
+      limit when is_integer(limit) -> limit
+      _ -> nil
+    end
+  end
+
+  defp can_invite?(%{available: false}, _), do: false
+  defp can_invite?(%{tier: "managed", subscription_active: active?}, _), do: active?
+
+  defp can_invite?(%{tier: "self_serve", limit: limit}, occupied) when is_integer(limit),
+    do: occupied < limit
+
+  defp can_invite?(_billing, _occupied), do: true
+
+  defp can_topup?(%{available: false}), do: false
+  defp can_topup?(%{tier: "self_serve", limit: limit}), do: limit == :unlimited
+  defp can_topup?(_billing), do: true
+
+  defp seat_management_available?(%{tier: "self_serve", limit: limit}), do: is_integer(limit)
+  defp seat_management_available?(_), do: false
 
   defp usage_snapshot(org_id, bft_user_ids, now) do
     TeamWorkspacePools.get_org_usage_snapshot(org_id, now, bft_user_ids: bft_user_ids)

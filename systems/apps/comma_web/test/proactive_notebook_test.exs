@@ -361,9 +361,15 @@ defmodule CommaWeb.ProactiveNotebookTest do
     # Zero enabled sources -> 24h
     assert CommaWeb.MemberSourceIngest.next_interval_s(profile.([]), [], false, now) == 24 * 3_600
 
-    # Billing cooldown active -> 2h (even with enabled polling sources)
+    # Billing cooldown active -> 2h boolean or explicit integer delay (even with enabled polling sources)
     assert CommaWeb.MemberSourceIngest.next_interval_s(profile.(["s1"]), [], true, now) ==
              2 * 3_600
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(profile.(["s1"]), [], 6 * 3_600, now) ==
+             6 * 3_600
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(profile.(["s1"]), [], 20 * 3_600, now) ==
+             20 * 3_600
 
     # All enabled sources failing with permanent reconnect/identity -> 1h / 6h / 24h backoff
     reconnect_30m = %MemberSourceState{
@@ -396,6 +402,21 @@ defmodule CommaWeb.ProactiveNotebookTest do
              false,
              now
            ) == 24 * 3_600
+
+    # Billing cooldown combined with longer permanent reconnect backoff keeps the longer interval.
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [reconnect_18h],
+             true,
+             now
+           ) == 24 * 3_600
+
+    assert CommaWeb.MemberSourceIngest.next_interval_s(
+             profile.(["s1"]),
+             [reconnect_30m],
+             6 * 3_600,
+             now
+           ) == 6 * 3_600
 
     # All enabled sources healthy with active webhook triggers -> 60m fallback
     webhook_ok = %MemberSourceState{

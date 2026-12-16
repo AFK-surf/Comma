@@ -3,7 +3,7 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
 
   require Logger
 
-  alias BillingCore.TeamWorkspacePools
+  alias BillingCore.{TeamsAccess, TeamWorkspacePools}
   alias BillingStripe.Payments
   alias BridgeForTeams.{Orgs, OrgTopup}
   alias Ecto.Adapters.SQL
@@ -89,11 +89,19 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
            """
            UPDATE org_auto_topup_jobs SET updated_at = $1
            WHERE id = (
-             SELECT id FROM org_auto_topup_jobs
-             WHERE status = 'processing' AND updated_at <= $2
-               AND (stripe_payment_intent_id IS NOT NULL OR stripe_request_started_at IS NULL
-                    OR stripe_request_started_at >= $3)
-             ORDER BY updated_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+             SELECT j.id FROM org_auto_topup_jobs j
+             JOIN team_workspace_pools p ON p.org_id = j.org_id
+             JOIN billing_accounts a ON a.id = p.org_billing_account_id
+             WHERE j.status = 'processing' AND j.updated_at <= $2
+               AND (j.stripe_payment_intent_id IS NOT NULL OR j.stripe_request_started_at IS NULL
+                    OR j.stripe_request_started_at >= $3)
+               AND NOT (
+                 a.teams_self_serve AND #{TeamsAccess.self_serve_seat_price_sql()}
+                 AND j.stripe_request_started_at IS NOT NULL
+                 AND j.stripe_payment_intent_id IS NULL
+                 AND j.failure_code IS NOT DISTINCT FROM 'stripe_outcome_unknown'
+               )
+             ORDER BY j.updated_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
            )
            RETURNING
            """ <> @job_fields,
@@ -111,6 +119,15 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
   end
 
   defp resume(org, job) do
+    case TeamsAccess.self_serve_seat_price_synced?(org.billing_account_id) do
+      {:ok, true} when is_nil(job.started_at) -> skip_unsent_self_serve(job)
+      {:ok, true} -> unknown_outcome(job)
+      {:ok, false} -> resume_unsettled(org, job)
+      error -> error
+    end
+  end
+
+  defp resume_unsettled(org, job) do
     case check_live_settings(org, job) do
       :ok -> pay(org, job)
       {:skip, _, reason} when is_nil(job.started_at) -> skip(job, reason)
@@ -174,8 +191,10 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
            FROM team_workspace_pools p
            JOIN billing_provider_customers c ON c.billing_account_id = p.org_billing_account_id
              AND c.provider = 'stripe' AND c.provider_context = 'default' AND c.status = 'active'
+           JOIN billing_accounts a ON a.id = p.org_billing_account_id
            JOIN credit_balances b ON b.billing_account_id = p.pool_billing_account_id
-           WHERE p.org_id = $1 AND p.auto_topup_enabled AND p.stripe_default_payment_method_id IS NOT NULL
+           WHERE p.org_id = $1 AND NOT (a.teams_self_serve AND #{TeamsAccess.self_serve_seat_price_sql()})
+             AND p.auto_topup_enabled AND p.stripe_default_payment_method_id IS NOT NULL
              AND p.auto_topup_amount_credits >= $4 AND b.balance_credits < p.auto_topup_threshold_credits
            ON CONFLICT DO NOTHING
            RETURNING
@@ -233,6 +252,15 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
   end
 
   defp pay(org, job) do
+    case TeamsAccess.self_serve_seat_price_synced?(org.billing_account_id) do
+      {:ok, true} when is_nil(job.started_at) -> skip_unsent_self_serve(job)
+      {:ok, true} -> unknown_outcome(job)
+      {:ok, false} -> check_card_and_pay(org, job)
+      error -> error
+    end
+  end
+
+  defp check_card_and_pay(org, job) do
     case OrgTopup.current_default_card(job.customer) do
       {:ok, %{method: method}} when method == job.method ->
         if start_request(job), do: request_payment(org, job), else: :ok
@@ -258,7 +286,8 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
       UPDATE org_auto_topup_jobs j
       SET stripe_request_started_at = COALESCE(j.stripe_request_started_at, $2), updated_at = $2
       FROM team_workspace_pools p
-      WHERE j.id = $1 AND j.status = 'processing' AND j.stripe_payment_intent_id IS NULL
+      JOIN billing_accounts a ON a.id = p.org_billing_account_id
+      WHERE j.id = $1 AND NOT (a.teams_self_serve AND #{TeamsAccess.self_serve_seat_price_sql()}) AND j.status = 'processing' AND j.stripe_payment_intent_id IS NULL
         AND (j.stripe_request_started_at IS NULL OR j.stripe_request_started_at >= $3)
         AND p.org_id = j.org_id AND p.auto_topup_enabled
         AND p.stripe_default_payment_method_id = j.stripe_payment_method_id
@@ -440,6 +469,21 @@ defmodule BridgeForTeams.OrgAutoTopupWorker do
     _ -> Logger.warning("Organization auto top-up failure alert failed")
   catch
     _, _ -> Logger.warning("Organization auto top-up failure alert failed")
+  end
+
+  defp skip_unsent_self_serve(job) do
+    SQL.query!(
+      repo(),
+      """
+      UPDATE org_auto_topup_jobs
+      SET status = 'skipped', failure_code = 'teams_self_serve_account', updated_at = $2
+      WHERE id = $1 AND status = 'processing' AND stripe_request_started_at IS NULL
+        AND stripe_payment_intent_id IS NULL
+      """,
+      [job.id, SystemsClock.utc_now()]
+    )
+
+    :ok
   end
 
   defp skip(job, reason) do

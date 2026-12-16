@@ -228,6 +228,11 @@ public final class VirtualDesktopClickRipple {
         appliedBadgeOrdering = nil
     }
 
+    /// True while a `Comma AI` cursor badge panel is currently live.
+    public var hasCursorBadge: Bool {
+        badgePanel != nil
+    }
+
     /// Builds the unified cursor label view (shared by live panel and offscreen previews).
     public static func makeBadgeView(
         label: String = "Comma AI",

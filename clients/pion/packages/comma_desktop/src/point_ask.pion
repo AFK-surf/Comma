@@ -158,6 +158,8 @@ fn map_region_notice(abort_reason : String, prot : Bool) -> String {
 }
 
 pub struct PointAskHost {
+  mut open_source : String
+  mut close_cua : () -> Unit
   bridge : comma_bridge::Bridge; core : comma_core::Core; dispatch : (comma_core::CoreCmd) -> Unit
   worker : ui::Worker[PointCmd, PointEv]; latest : AtomicInt; mut hotkey : Bool
   mut shortcut : String; mut active : Bool
@@ -197,7 +199,7 @@ pub struct PointAskHost {
 
 pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit,
   worker : ui::Worker[PointCmd, PointEv], latest : AtomicInt, shortcut : String) -> PointAskHost {
-  let host = PointAskHost::{ bridge, core, dispatch, worker, latest, hotkey: false, shortcut: shortcut.trim(), active: false,
+  let host = PointAskHost::{ open_source: "", close_cua: fn() { () }, bridge, core, dispatch, worker, latest, hotkey: false, shortcut: shortcut.trim(), active: false,
     revoked: fn() { comma_point_revoked() != 0 }, locked: fn() { comma_point_is_screen_locked() != 0 }, cursor: read_screen_cursor, full: fn() { ui::screen_full_bounds_at_cursor() },
     work: (0.0,0.0,0.0,0.0), now_ms: fn() { clock_monotonic_us() / 1000L },
     on_region_abort_log: fn(reason, bundle_id) {
@@ -230,7 +232,7 @@ pub fn install_point_ask(bridge : comma_bridge::Bridge, core : comma_core::Core,
         ui::window_set_hit_rects(wid,[(side,top,w-2.0*side,height-top-bottom)])
       }
     }, model=Some(bridge.model), on_voice_guard=fn() {
-      host.panel > 0 && host.valid() && !(host.revoked)() && !(host.locked)()
+      host.can_start_voice()
     }, on_fill_back=fn(msg_id) { host.fill_back(msg_id) }, ended=host.ended)
   })
   ui::when_window_closed(fn(wid) {
@@ -320,15 +322,21 @@ fn PointAskHost::valid(self : PointAskHost) -> Bool {
     (self.home == "" || self.core.point_home() == self.home)
 }
 
-pub fn PointAskHost::enter_selection(self : PointAskHost) -> Unit {
+fn PointAskHost::can_start_voice(self : PointAskHost) -> Bool {
+  self.panel > 0 && self.open_source != "bridge" && self.valid() && !(self.revoked)() && !(self.locked)()
+}
+
+pub fn PointAskHost::enter_selection(self : PointAskHost, bridge~ : Bool = false) -> Unit {
   if !self.enabled() { return }
+  if !bridge { (self.close_cua)() }
   self.cancel()
+  self.open_source = if bridge { "bridge" } else { "user" }
   self.account = self.core.account_key(); self.ws = self.core.current_workspace().unwrap_or("")
   self.home = self.core.point_home()
   comma_point_begin_session()
   if !self.valid() || (self.revoked)() { self.cancel(); return }
   let full = (self.full)()
-  self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: full.0, oy: full.1 })
+  self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, bridge_owned: bridge, ox: full.0, oy: full.1 })
   if self.kept_for != self.account { self.close_kept() }
   self.kept_for = self.account
   if point_kept(self.kept, point_ask_overlay_what) {
@@ -554,7 +562,7 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
     let notice = map_region_notice(abort_reason, prot)
     self.notice_until_ms = (self.now_ms)() + 3000L
     self.hit = (0, 0); self.context = None; self.region_png = None; self.region_file = None; self.region_preparing = false; self.region_required = false
-    self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, protected_target: prot, region_notice: notice })
+    self.state.set(comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, bridge_owned: st.bridge_owned, ox: st.ox, oy: st.oy, protected_target: prot, region_notice: notice })
     self.drive_done("region_aborted","Region selection aborted (" + notice + ").")
     return
   }
@@ -606,7 +614,7 @@ fn PointAskHost::accept(self : PointAskHost, ev : PointEv) -> Unit {
       app_icon: point_icon(v,st.app_icon), bundle_id: v.get_str("bundle_id").unwrap_or(""), app_name: v.get_str("app_name").unwrap_or(""), summary: v.get_str("summary").unwrap_or(""),
       bx: b.x, by: b.y, bw: b.w, bh: b.h, window_only: v.get_bool("window_only").unwrap_or(true),
       protected_target: v.get_bool("protected").unwrap_or(true), region_notice: keep_notice }
-    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, ox: st.ox, oy: st.oy, protected_target:v.get_bool("protected").unwrap_or(false), region_notice: keep_notice }
+    _ => comma_app::PointAskUiState::{ ..comma_app::point_ask_closed_ui, bridge_owned: st.bridge_owned, ox: st.ox, oy: st.oy, protected_target:v.get_bool("protected").unwrap_or(false), region_notice: keep_notice }
   }
   if next != st { self.state.set(next) }
   if self.driving.is_some() { self.after_hover(); return }
@@ -655,6 +663,7 @@ pub fn PointAskHost::on_blur(self : PointAskHost, wid : Int) -> Unit {
 }
 
 pub fn PointAskHost::cancel(self : PointAskHost) -> Unit {
+  self.open_source = ""
   let _ = self.advance()
   self.last_point = None; self.driven_work = None; self.messages = 0
   self.clear_overlay()
@@ -954,7 +963,7 @@ fn PointAskHost::drive(self : PointAskHost, job : PointJob) -> Unit {
   }
   if !self.enabled() { reply("point_to_ask_disabled","Point to Ask is disabled."); return }
   if self.core.current_workspace().is_none() { reply("no_workspace","No active workspace is available for Point to Ask."); return }
-  if cmd.op == "open" || self.overlay <= 0 || self.panel > 0 { self.enter_selection() }
+  if cmd.op == "open" || self.overlay <= 0 || self.panel > 0 { self.enter_selection(bridge=true) }
   if self.overlay <= 0 { reply("unavailable","Could not open Point to Ask overlay."); return }
   if cmd.op == "open" { reply("",""); return }
   if self.picking || !self.valid() || (self.locked)() || (self.revoked)() {

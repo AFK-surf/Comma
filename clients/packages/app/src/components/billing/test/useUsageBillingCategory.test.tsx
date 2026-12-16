@@ -148,6 +148,124 @@ describe("useUsageBillingCategory Comma for Teams section", () => {
   });
 });
 
+const personalPlan: BillingPlan = {
+  plan_key: "comma_personal_monthly_v1",
+  package_code: "comma_personal",
+  package_version: "2026-12-monthly",
+  name: "Comma Personal",
+  currency: "usd",
+  amount_minor: 990,
+  grant_credits: 80_000_000,
+  grant_period: "current_period",
+  mode: "subscription",
+  billing_period: "month",
+  apple_product_id: null,
+};
+
+describe("useUsageBillingCategory with the monthly personal catalog", () => {
+  it("shows the plan's price before tax and its credits, with no period switch and no credit packs", async () => {
+    renderBilling([personalPlan]);
+
+    expect(
+      await screen.findByText("$9.90 / month + tax · 80M credits ($80) every month")
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Subscribe" })).toBeVisible();
+    expect(
+      screen.queryByRole("group", { name: "Billing period" })
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Buy credits")).not.toBeInTheDocument();
+    expect(screen.queryByText("No credit packs available.")).not.toBeInTheDocument();
+  });
+
+  it("keeps an annual subscriber's plan, renewal and portal when only the monthly plan is sold", async () => {
+    const annual: BillingPlan = {
+      ...hostedSubscriptionPlan,
+      plan_key: "comma_pro:1:year",
+      package_code: "comma_pro",
+      name: "Comma Pro",
+      amount_minor: 19_200,
+      billing_period: "year",
+    };
+    renderBilling([personalPlan], {
+      active_subscription: {
+        package_code: "comma_pro",
+        package_version: "1",
+        status: "active",
+        source_id: "sub_annual",
+        provider: "stripe",
+        plan: annual,
+        source_metadata: {
+          cancel_at_period_end: false,
+          current_period_end: 1_798_761_600,
+        },
+      },
+    });
+
+    expect(await screen.findByText("Comma Pro")).toBeVisible();
+    expect(screen.getByText("$192.00 / year · Active")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Manage" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel renewal" })).toBeEnabled();
+    // Nothing on sale shares its period: no list of plans, and no empty one.
+    expect(screen.queryByText("Subscription plans")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("No subscription plans available.")
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers a monthly subscriber to a plan no longer sold no switch the server would refuse", async () => {
+    renderBilling([personalPlan], {
+      active_subscription: {
+        package_code: hostedSubscriptionPlan.package_code,
+        package_version: hostedSubscriptionPlan.package_version,
+        status: "active",
+        source_id: "sub_legacy",
+        provider: "stripe",
+        plan: hostedSubscriptionPlan,
+        source_metadata: {
+          cancel_at_period_end: false,
+          current_period_end: 1_798_761_600,
+        },
+      },
+    });
+
+    expect(await screen.findByText("Comma Pro Plus")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Manage" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Cancel renewal" })).toBeEnabled();
+    expect(screen.getByText("Change plan")).toBeVisible();
+    expect(
+      screen.getByText(
+        "This plan is no longer sold. To move to a current plan, cancel renewal and subscribe again after this period ends."
+      )
+    ).toBeVisible();
+    expect(screen.queryByText("Subscription plans")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Upgrade to|Downgrade to|Subscribe/u })
+    ).toBeNull();
+  });
+
+  it("keeps the expiry of packs bought before once packs are no longer sold", async () => {
+    renderBilling([personalPlan], {
+      active_grants: [
+        {
+          id: "grant_pack",
+          package_code: "comma_addon_4m",
+          package_version: "1",
+          original_credits: 4_000_000,
+          remaining_credits: 2_000_000,
+          valid_from: "2026-12-02T00:00:00Z",
+          expires_at: "2027-01-01T00:00:00Z",
+          source_type: "stripe_checkout",
+          source_id: "cs_pack",
+        },
+      ],
+    });
+
+    expect(await screen.findByText("Purchased credits expire")).toBeVisible();
+    expect(screen.getByText("2027-01-01 00:00 UTC")).toBeVisible();
+    expect(screen.queryByText("Buy credits")).not.toBeInTheDocument();
+  });
+});
+
 describe("useUsageBillingCategory in a team workspace", () => {
   it("shows each allowance fact as its own segment", async () => {
     const { container } = renderBilling([], {

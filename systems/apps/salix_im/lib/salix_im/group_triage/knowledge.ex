@@ -16,9 +16,13 @@ defmodule SalixIM.GroupTriage.Knowledge do
     (literal API keys, credential URLs, or known credential header/field
     assignments).
   * Persistence: called only after `SalixStore.GroupTriage.complete_batch/4`
-    confirms batch lease ownership; explicit non-conflicting candidates
-    activate automatically under the project's canonical `subject_key`, and
-    inferred or conflicting candidates are not kept.
+    confirms batch lease ownership; `inferred`/`unattributed` candidates return
+    `not_retained`, `explicit` non-conflicting candidates activate automatically
+    under the project's canonical `subject_key`, matching active values
+    reinforce idempotently without bumping `updated_at`, and conflicting
+    `explicit` values atomically supersede only when both the active entry and
+    incoming candidate carry complete verified explicit timestamps with a
+    strictly newer incoming timestamp (all other conflicts return `stale_ignored`).
   """
 
   require Logger
@@ -282,9 +286,20 @@ defmodule SalixIM.GroupTriage.Knowledge do
               )
           }
 
-          case format_sent_at(msg["sent_at_ms"]) do
-            nil -> base
-            timestamp -> Map.put(base, "message_ts", timestamp)
+          verified_ts? = batch.provider == "slack" or msg["sent_at_verified"] == true
+
+          if verified_ts? do
+            case format_sent_at(msg["sent_at_ms"]) do
+              nil ->
+                base
+
+              timestamp ->
+                base
+                |> Map.put("message_ts", timestamp)
+                |> Map.put("ts_verified", true)
+            end
+          else
+            base
           end
         end)
 

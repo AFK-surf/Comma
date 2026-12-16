@@ -81,6 +81,10 @@ defmodule SalixAgent.GroupTriagePolicy do
     end
   end
 
+  @doc "Whether this round may see workspace skills in its prompt and projections."
+  @spec skills_visible?(term()) :: boolean()
+  def skills_visible?(ctx), do: level(ctx) not in [:external, :unbound]
+
   def allowed_tool?(ctx, name) do
     name = to_string(name || "")
 

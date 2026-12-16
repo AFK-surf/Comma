@@ -568,3 +568,32 @@ it("releases the serial queue immediately on timeout or timeout_in_flight even w
     await bridge.dispose();
   }
 });
+
+it("times out a client connection that never sends a newline and cleans up its socket", async () => {
+  const runtimeRoot = makeTempRuntimeRoot();
+  const transport = createMemoryUnixTransport();
+  const clock = new ManualMainClock(1000);
+  const bridge = new PointToAskBridge({
+    runtimeRoot,
+    controller: {
+      drive: vi.fn(async () => ({
+        ok: true as const,
+        state: { active: false, enabled: true, messagesCount: 0 },
+      })),
+    },
+    clock,
+    createServer: transport.createServer,
+    requestTimeoutMs: 500,
+  });
+  try {
+    await bridge.sync(true);
+    const pairing = JSON.parse(
+      readFileSync(bridge.pairingPath, "utf8")
+    ) as PointToAskBridgePairing;
+    const silentResponse = transport.send(pairing.socketPath, '{"op":"state"');
+    await clock.advanceTo(1500);
+    expect(await silentResponse).toMatchObject({ ok: false, error: "timeout" });
+  } finally {
+    await bridge.dispose();
+  }
+});

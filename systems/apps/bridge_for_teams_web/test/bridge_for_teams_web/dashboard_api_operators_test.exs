@@ -81,28 +81,50 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     schedules |> Enum.map(& &1["id"]) |> MapSet.new()
   end
 
-  test "hire, bootstrap, badge and archive", ctx do
-    %{conn: conn, org: org, lead: lead, lead_conn: lead_conn} = ctx
+  defp hire!(org, actor, params) do
+    {:ok, project} = Operators.hire(org, actor, params)
+    project
+  end
 
-    assert %{"can_create" => true, "members" => members} =
-             conn |> get(api(org, "/operators/hire-options")) |> json_response(200) |> data()
+  test "hire, hire-options, and upgrading a plain Swarm are closed", ctx do
+    %{conn: conn, org: org, owner: owner} = ctx
 
-    assert Enum.any?(members, &(&1["email"] == lead.email))
+    assert conn |> get(api(org, "/operators/hire-options")) |> response(404)
 
-    assert %{"project" => %{"id" => id}, "href" => href} =
+    assert conn
+           |> post(api(org, "/operators/hire"), %{
+             "name" => "Support colleague",
+             "role_template" => "customer_support",
+             "charter" => "Answer tickets."
+           })
+           |> response(404)
+
+    {:ok, plain} =
+      Projects.create_project(org.id, %{"name" => "Plain Swarm"}, creator_user_id: owner.id)
+
+    assert %{"error" => %{"code" => "operator_not_found"}} =
              conn
-             |> post(api(org, "/operators/hire"), %{
-               "name" => "Support colleague",
-               "role_template" => "customer_support",
-               "charter" => "Answer tickets. Never promise refunds.",
-               "lead_user_id" => lead.id,
-               # Sent by a page opened before the probation was retired.
-               "probation_days" => 7
+             |> patch(api(org, "/projects/#{plain.id}/operator"), %{
+               "role_template" => "custom",
+               "charter" => "Upgrade attempt."
              })
-             |> json_response(201)
-             |> data()
+             |> json_response(404)
 
-    assert href == "/orgs/#{org.slug}/projects/#{id}"
+    assert is_nil(Repo.get!(Project, plain.id).operator_role_template)
+  end
+
+  test "bootstrap, badge and archive of an existing operator", ctx do
+    %{org: org, owner: owner, lead: lead, lead_conn: lead_conn} = ctx
+
+    %{id: id} =
+      hire!(org, owner, %{
+        "name" => "Support colleague",
+        "role_template" => "customer_support",
+        "charter" => "Answer tickets. Never promise refunds.",
+        "lead_user_id" => lead.id,
+        "probation_days" => 7
+      })
+
     drain_all()
 
     project = Repo.get!(Project, id)
@@ -130,18 +152,49 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert schedule_ids(project) == MapSet.new()
   end
 
-  test "a CLI session reads the badge and pauses a hired colleague, but cannot hire", ctx do
-    %{conn: conn, owner: owner, org: org} = ctx
+  test "archiving a Swarm with a stale plain struct retires its Operator schedules", ctx do
+    %{org: org, owner: owner} = ctx
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    {:ok, stale_plain} =
+      Projects.create_project(org.id, %{"name" => "Review"}, creator_user_id: owner.id)
+
+    drain_all()
+
+    operator =
+      stale_plain
+      |> Ecto.Changeset.change()
+      |> Project.put_operator(%{
+        "operator_role_template" => "custom",
+        "operator_charter" => "Review tickets.",
+        "operator_lead_user_id" => owner.id
+      })
+      |> Repo.update!()
+
+    assert {:ok, :converged} =
+             Operators.bootstrap_from_outbox(%{
+               "project_id" => operator.id,
+               "mode" => "bootstrap",
+               "actor_user_id" => owner.id
+             })
+
+    assert schedule_ids(operator) ==
+             MapSet.new(~w(beat digest), &Operators.schedule_id(operator, &1))
+
+    assert is_nil(stale_plain.operator_role_template)
+    assert {:ok, _} = Projects.archive_project(stale_plain)
+    drain_all()
+    assert schedule_ids(operator) == MapSet.new()
+  end
+
+  test "a CLI session reads the badge and pauses an existing colleague", ctx do
+    %{owner: owner, org: org} = ctx
+
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Bot",
         "role_template" => "custom",
         "charter" => "Watch the queue."
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
 
@@ -165,54 +218,18 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
              |> data()
 
     assert %Project{operator_paused_at: %DateTime{}} = Repo.get!(Project, id)
-
-    assert %{"error" => %{"code" => "cli_session_not_allowed"}} =
-             cli
-             |> post(api(org, "/operators/hire"), %{
-               "name" => "Bot 2",
-               "role_template" => "custom",
-               "charter" => "Watch the queue."
-             })
-             |> json_response(403)
   end
 
   test "bad input is 422 and only a Swarm admin changes or pauses it", ctx do
-    %{conn: conn, org: org, bystander: bystander, bystander_conn: bystander_conn} = ctx
+    %{conn: conn, org: org, owner: owner, bystander: bystander, bystander_conn: bystander_conn} =
+      ctx
 
-    assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
-             conn
-             |> post(api(org, "/operators/hire"), %{
-               "name" => "Bot",
-               "role_template" => "custom",
-               "charter" => "x",
-               "plugin_ids" => ["plg1_9999999999999999999"]
-             })
-             |> json_response(422)
-
-    assert Map.has_key?(fields, "plugin_ids")
-
-    # What is stored is what a person sees: no hidden or reordering characters.
-    for {field, body} <- [
-          {"name", %{"name" => "Bot\u202Egpj.exe", "charter" => "Watch the queue."}},
-          {"charter", %{"name" => "Bot", "charter" => "Watch\u200B the queue.\u{E0041}"}}
-        ] do
-      assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
-               conn
-               |> post(api(org, "/operators/hire"), Map.put(body, "role_template", "custom"))
-               |> json_response(422)
-
-      assert Map.keys(fields) == [field]
-    end
-
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Bot",
         "role_template" => "custom",
         "charter" => "Watch the queue."
       })
-      |> json_response(201)
-      |> data()
 
     # A page opened before the probation was retired may still send a
     # confirmation or a length: refused, and nothing changes.
@@ -266,18 +283,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   end
 
   test "each change reaches the Router's instructions in Salix", ctx do
-    %{conn: conn, org: org, lead: lead, lead_conn: lead_conn} = ctx
+    %{org: org, owner: owner, lead: lead, lead_conn: lead_conn} = ctx
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Support colleague",
         "role_template" => "customer_support",
         "charter" => "Answer tickets. Never promise refunds.",
         "lead_user_id" => lead.id
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     project = Repo.get!(Project, id)
@@ -302,46 +316,19 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
 
   # Regressions from the independent review (Astra, PR #7114 round 1).
 
-  test "archiving with a struct read before the upgrade removes every schedule", ctx do
-    %{org: org, conn: conn, owner: owner} = ctx
-
-    {:ok, before_upgrade} =
-      Projects.create_project(org.id, %{"name" => "Archive review"}, creator_user_id: owner.id)
-
-    drain_all()
-
-    conn
-    |> patch(api(org, "/projects/#{before_upgrade.id}/operator"), %{
-      "role_template" => "custom",
-      "charter" => "Review tickets."
-    })
-    |> json_response(200)
-
-    drain_all()
-    # Beat and daily review with its Friday report; Day 1 waits for a chat.
-    assert MapSet.size(schedule_ids(before_upgrade)) == 2
-
-    {:ok, _} = Projects.archive_project(before_upgrade)
-    drain_all()
-    assert MapSet.size(schedule_ids(before_upgrade)) == 0
-  end
-
   # Day 1 and its plan report fire once each. A replay of the bootstrap
   # row makes the same occurrence again (its time is a stored fact), and its
   # run claim answers the second firing without delivering.
   test "a one-shot that fired is not delivered again when its bootstrap row is replayed",
        ctx do
-    %{org: org, conn: conn} = ctx
+    %{org: org, owner: owner} = ctx
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Welcome review",
         "role_template" => "custom",
         "charter" => "Review tickets."
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     project = Repo.get!(Project, id)
@@ -383,17 +370,14 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   # any later convergence, here a replay after the Router changed its session:
   # correctness does not rest on how each session dedupes a delivery.
   test "a one-shot that fired is not made again after the Router changed its session", ctx do
-    %{org: org, conn: conn} = ctx
+    %{org: org, owner: owner} = ctx
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Session review",
         "role_template" => "custom",
         "charter" => "Review tickets."
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     project = Repo.get!(Project, id)
@@ -450,19 +434,16 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   end
 
   test "a strict hire has a single lead", ctx do
-    %{org: org, conn: conn, owner: owner, lead: lead} = ctx
+    %{org: org, owner: owner, lead: lead} = ctx
     {:ok, _} = BridgeForTeams.SwarmGovernance.set(org, true, actor_user_id: owner.id)
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Strict review",
         "role_template" => "custom",
         "charter" => "Review tickets.",
         "lead_user_id" => lead.id
       })
-      |> json_response(201)
-      |> data()
 
     assert Memberships.explicit_project_admin_ids(id) == [lead.id]
   end
@@ -471,18 +452,15 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   # the newer charter, because each row writes the profile as it is when it
   # applies.
   test "a late row of an earlier change does not bring back the earlier charter", ctx do
-    %{org: org, conn: conn} = ctx
+    %{org: org, owner: owner, conn: conn} = ctx
     alias BridgeForTeams.Schema.ReconcileOutbox
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Charter review",
         "role_template" => "custom",
         "charter" => "First charter."
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     path = api(org, "/projects/#{id}/operator")
@@ -509,17 +487,14 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   end
 
   test "editing the charter changes the Router's actual instructions", ctx do
-    %{org: org, conn: conn} = ctx
+    %{org: org, owner: owner, conn: conn} = ctx
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Edit review",
         "role_template" => "custom",
         "charter" => "Review weekly."
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
 
@@ -538,17 +513,14 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   # The AI colleague's own schedules do not block archiving (archiving deletes
   # them); a schedule someone made still does.
   test "archiving is blocked only by schedules people made", ctx do
-    %{org: org, conn: conn} = ctx
+    %{org: org, owner: owner, conn: conn} = ctx
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Archive own",
         "role_template" => "custom",
         "charter" => "Review tickets."
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     project = Repo.get!(Project, id)
@@ -578,21 +550,18 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
   # The hire form fills the charter with the role's way of working; it reaches
   # the Router's instructions with the rest of the charter.
   test "the way of working in the charter reaches the Router's instructions", ctx do
-    %{org: org, conn: conn} = ctx
+    %{org: org, owner: owner} = ctx
 
     charter =
       "Answer customer questions.\n\nHow you work and speak\n" <>
         "Acknowledge the person's concern first, then give the next step."
 
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Style review",
         "role_template" => "customer_support",
         "charter" => charter
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
     prompt = router_prompt(Repo.get!(Project, id))
@@ -600,47 +569,25 @@ defmodule BridgeForTeamsWeb.DashboardAPIOperatorsTest do
     assert prompt =~ "Acknowledge the person's concern first"
   end
 
-  test "hire and update mentor_user_id through API without granting Swarm admin", ctx do
-    %{conn: conn, org: org, lead: lead, bystander: mentor, bystander_conn: mentor_conn} = ctx
+  test "update mentor_user_id through API without granting Swarm admin", ctx do
+    %{
+      conn: conn,
+      org: org,
+      owner: owner,
+      lead: lead,
+      bystander: mentor,
+      bystander_conn: mentor_conn
+    } =
+      ctx
 
-    outsider = user_fixture()
-
-    assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => fields}}} =
-             conn
-             |> post(api(org, "/operators/hire"), %{
-               "name" => "Bad mentor",
-               "role_template" => "customer_support",
-               "charter" => "Help colleagues.",
-               "mentor_user_id" => outsider.id
-             })
-             |> json_response(422)
-
-    assert Map.has_key?(fields, "mentor_user_id")
-
-    assert %{"error" => %{"code" => "invalid_operator", "details" => %{"fields" => same_fields}}} =
-             conn
-             |> post(api(org, "/operators/hire"), %{
-               "name" => "Same lead and mentor",
-               "role_template" => "customer_support",
-               "charter" => "Help colleagues.",
-               "lead_user_id" => lead.id,
-               "mentor_user_id" => lead.id
-             })
-             |> json_response(422)
-
-    assert Map.has_key?(same_fields, "mentor_user_id")
-
-    %{"project" => %{"id" => id}} =
-      conn
-      |> post(api(org, "/operators/hire"), %{
+    %{id: id} =
+      hire!(org, owner, %{
         "name" => "Mentored colleague",
         "role_template" => "customer_support",
         "charter" => "Help colleagues.",
         "lead_user_id" => lead.id,
         "mentor_user_id" => mentor.id
       })
-      |> json_response(201)
-      |> data()
 
     drain_all()
 

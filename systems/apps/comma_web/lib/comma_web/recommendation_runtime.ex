@@ -127,7 +127,7 @@ defmodule CommaWeb.RecommendationRuntime do
              stage(authorized_workspace(profile), :workspace_unavailable),
            remaining = RecommendationGenerate.remaining_ms(run),
            true <- remaining > 0,
-           :ok <- scheduled_billing_ready(run, profile),
+           :ok <- scheduled_billing_ready(run, workspace, profile),
            {:ok, collection} <-
              stage(
                collect(
@@ -238,13 +238,18 @@ defmodule CommaWeb.RecommendationRuntime do
         collection_timeout_ms: timeout_ms
       )
 
-  defp scheduled_billing_ready(%{trigger: "schedule"}, %RecommendationProfile{id: profile_id}) do
-    if CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id),
-      do: {:error, :insufficient_credits},
-      else: :ok
+  defp scheduled_billing_ready(
+         %{trigger: "schedule"},
+         workspace,
+         %RecommendationProfile{id: profile_id}
+       ) do
+    if CommaWeb.ProactiveCheck.billing_cooldown_active?(profile_id) and
+         not CommaWeb.ProactiveCheck.billing_recovered?(workspace),
+       do: {:error, :insufficient_credits},
+       else: :ok
   end
 
-  defp scheduled_billing_ready(_run, _profile), do: :ok
+  defp scheduled_billing_ready(_run, _workspace, _profile), do: :ok
 
   defp author_cards(
          workspace,

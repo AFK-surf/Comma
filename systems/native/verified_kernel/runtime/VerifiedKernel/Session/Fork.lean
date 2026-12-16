@@ -9,11 +9,24 @@ namespace VerifiedKernel.Session.Fork
 open Data
 open Lifecycle (build maxStamped normalize)
 
+/-- G3 isolation: `private_standing_memory` runtime messages never travel across a fork. -/
+private def isPrivateStandingMemory (message : Term) : KernelM Bool := do
+  let mtype ← alias message (a "type") (b "type")
+  if mtype == b "private_standing_memory" then return true
+  let rtype ← alias message (a "runtime_message_type") (b "runtime_message_type")
+  if rtype == b "private_standing_memory" then return true
+  let hidden ← alias message (a "do_not_send_to_llm") (b "do_not_send_to_llm")
+  if hidden.isMap then
+    let nested ← alias hidden (a "runtime_message_type") (b "runtime_message_type")
+    return nested == b "private_standing_memory"
+  return false
+
 /-- `fork_window_messages/2`: stamped messages above the compaction watermark, up to the cutoff. -/
 def windowMessages (source maxId : Term) : KernelM (List Term) := do
   let compacted := (← field source "compacted_seq").default (i 0)
   let messages ← asList ((← field source "messages").default (list []))
   messages.filterM (fun message => do
+    if ← isPrivateStandingMemory message then return false
     let seq ← access message (a "seq")
     if !seq.isInteger then return false
     if !(← greater seq compacted) then return false
@@ -188,13 +201,14 @@ def currentFork (source sessionId attrs maxId : Term) : KernelM Term := do
 
 /-- `legacy_fork_from/4`: the whole-copy selection for a format-1 source. -/
 def legacyFork (source sessionId attrs maxId : Term) : KernelM Term := do
-  let messages ←
-    if maxId.isInteger then do
-      let all ← asList (← field source "messages")
-      let kept ← all.filterM (fun message => do
-        atMost ((← access message (a "id")).default (i 0)) maxId)
-      pure (list kept)
-    else field source "messages"
+  let all ← asList (← field source "messages")
+  let kept ← all.filterM (fun message => do
+    if ← isPrivateStandingMemory message then return false
+    if maxId.isInteger then
+      atMost ((← access message (a "id")).default (i 0)) maxId
+    else
+      return true)
+  let messages := list kept
   let copy ← copyCompaction source maxId
   let created ← alias attrs (b "created_at") (a "created_at")
   let nextId ← match messages with | .list xs => nextMessageId xs | _ => pure (i 1)

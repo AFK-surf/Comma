@@ -25,7 +25,7 @@ In Admin: select the User, deny Admin access, then **Review login code**. Set si
 ## Native Apple credentials
 
 iOS [SessionCustody](../clients/apps/apple/iOS/Core/SessionCustody.swift) and the Watch's [CommaCore](../clients/packages/apple-core/Sources/CommaCore/Client/Credentials.swift) bind bearers to the API origin. Widgets and WatchConnectivity get no bearer. Auth requests need `x-comma-session-transport: bearer`.
-Sign in with Apple and Google: [AppleAuth](../systems/apps/comma_core/lib/comma/apple_auth.ex) and the Google path check signature, issuer, audience, single-use 5-minute nonce, and lifetime. Linking an existing email needs mailbox OTP.
+Sign in with Apple and Google: [AppleAuth](../systems/apps/comma_core/lib/comma/apple_auth.ex) and the Google path check signature, issuer, audience, single-use 5-minute nonce, and lifetime. Apple links an existing email only after mailbox OTP; Google links at once only an address it is the authority for (`gmail.com`, `googlemail.com`, or the `hd` Workspace domain), others after mailbox OTP.
 A Watch pairs with a two-minute single-use grant from a full session. Parent revocation rejects paired sessions. APNs: [Native Apple clients](clients.md#native-apple-clients).
 
 ## App registration checks
@@ -46,6 +46,52 @@ bin/comma rpc 'IO.inspect(Comma.OauthIdp.SigningKeys.list())'                 # 
 ```
 
 Compromise only: `rotate_compromised!()` (active key) or `remove_compromised!/1` (`verify_only` key), then tell relying parties to drop JWKS caches; cached keys verify forged tokens until expiry, and rotation does not revoke relying-party sessions. KEK rotation needs separately reviewed re-encryption.
+
+## OAuth IdP clients and hosted login
+
+A first-party client is an AFK product. Admin sets `first_party: true` at create time only. The flag lives in `oauth_clients.metadata["comma_first_party"]`, which every authorize and token request reads from the database. A first-party client can use a reserved name (Comma, AFK) and up to 16 redirect URIs; a third-party client has 8 and cannot use a reserved name.
+
+For a signed-in user, a first-party client gets a code without the consent page, also for `prompt=none`; `prompt=consent` still shows it. For every client, `prompt=login` and `prompt=select_account` go to the hosted login page. Without hosted login they answer `login_required` and `account_selection_required`. The authorize GET never ends a session. `prompt=login` accepts only a new email code: the page offers no Google, Apple, or "continue as". A logged-out `prompt=none` answers `login_required`. A third-party client always shows the consent page, and `prompt=none` answers `consent_required`.
+
+The stashed request keeps its `prompt` (`comma_oauth_authorize_requests.prompt`). For `login`, the hosted page always asks for a new sign-in. A completed login, or the "continue as" choice for `select_account`, records the session id on the request. The resume GET consumes the request in one `UPDATE` only for that session. A stashed `consent` shows the consent page after login.
+
+`comma.web.oauth_idp.hosted_login` (`COMMA_OAUTH_IDP_HOSTED_LOGIN`, default `false`) serves `/oauth2/login` on the primary issuer origin. A logged-out authorize request then goes there instead of `web_cookie_origin/login`, and the `comma_session` Cookie is set on the issuer origin. A dedicated issuer such as `auth.afk.surf` thus needs no cross-site Cookie. `comma.web.oauth_idp.brand_name` (`COMMA_OAUTH_IDP_BRAND_NAME`) names the pages; it defaults to `AFK` with hosted login, else `Comma`.
+
+### Issuers
+
+`comma.web.oauth_idp.issuer` is the primary issuer. Boruta signs it into every id_token, and the RPs already registered keep it. `comma.web.oauth_idp.additional_issuers` (`COMMA_OAUTH_IDP_ADDITIONAL_ISSUERS`, comma-separated; JSON array) adds other origins, for example `https://auth.afk.surf`. Each entry is a bare lower-case origin: HTTPS (HTTP only in local environments), no credentials, path, query, fragment, trailing slash, or default port (such as `:443`), and not the primary issuer. A bad entry stops startup.
+
+- The request issuer is the request origin (lower-case host; `x-forwarded-proto` sets the scheme) if the list contains it. Any other origin gets the primary issuer. A request never chooses an issuer outside the list.
+- Discovery derives `issuer` and all endpoint URLs from the request issuer. It sends `Cache-Control: public, max-age=600` and `Vary: Host`.
+- The primary issuer keeps `hosted_login` and its brand. An additional issuer always serves `/oauth2/login` on its own origin, with `brand_name` or else `AFK`.
+- A stashed request (`comma_oauth_authorize_requests.issuer`), a provider grant, and an authorization code (`oauth_tokens.issuer`) keep the issuer they were created at. `NULL` is the primary issuer. Login, provider callbacks, resume, consent, and the token exchange accept them only at that issuer. A code redeemed at another issuer is burned and answers `invalid_grant`.
+- For an additional issuer, the token endpoint signs the id_token again with the same active key. Only `iss` changes.
+
+### Relying party contract
+
+Production uses `https://auth.afk.surf`; staging uses `https://auth-staging.afk.surf`. Never point a production RP at a staging issuer.
+
+- Use authorization code with PKCE `S256`. The scope is exactly `openid email profile`. The IdP issues no refresh token and no `picture` claim.
+- Use a single-use `state` bound to the browser (an HttpOnly `SameSite=Lax` Cookie, `__Host-` where possible) and a single-use `nonce`.
+- Validate the id_token: RS256 only, signature from JWKS, `iss` equal to the configured issuer, `exp`, and `nonce`. `aud` must contain the client ID; if `aud` has more than one value, `azp` must equal the client ID. Cache JWKS for at most 10 minutes and refetch once for an unknown `kid`.
+- `sub` (`usr_*`) is the stable key. An existing product maps `(issuer, sub)` to its user. It links by email only when `email_verified` is `true`, and never replaces an existing link.
+- `email_verified` is `true` only for a registered account without a review login code. Comma Admins manage accounts. An RP that links privileged accounts by email trusts that boundary; a sensitive product can turn off email linking for them.
+- First-party clients: a signed-in user gets a code at once; `prompt=none` answers `login_required` when signed out. Send `prompt=select_account` to switch accounts, `prompt=login` for a new sign-in, and `prompt=consent` for the consent page.
+- Keep IdP settings separate from other OIDC settings. Use short timeouts and short negative caching for discovery and JWKS.
+
+The page offers email code, Google, and Apple:
+
+- Google needs `comma.google_auth.web_client_id` and `web_client_secret` (`COMMA_GOOGLE_WEB_CLIENT_SECRET`). Register `{issuer}/oauth2/login/google/callback`.
+- Apple needs `comma.apple_auth.web_client_id` (Services ID), `team_id`, `key_id`, and `private_key` (ES256 PEM), or `COMMA_APPLE_WEB_CLIENT_ID`, `COMMA_APPLE_TEAM_ID`, `COMMA_APPLE_KEY_ID`, `COMMA_APPLE_PRIVATE_KEY`. Set all four or none. Register `{issuer}/oauth2/login/apple/callback`. The ID token audience must be the Services ID.
+
+Security limits:
+
+- Pages use no JavaScript, a deny-all CSP, `X-Frame-Options: DENY`, and `Cache-Control: no-store, no-transform`. `form-action` lists only the issuer, the configured providers, and the request's validated `redirect_uri` origin.
+- Every form post needs a same-origin `Origin` and the stashed request's CSRF token. Only the resume GET consumes the handle.
+- A provider redirect carries a single-use 10-minute grant ([OneTimeCredentials](../systems/apps/comma_core/lib/comma/auth/one_time_credentials.ex), purpose `oauth_idp_login`). Its id is the `state`; its secret is in its own HttpOnly `SameSite=Lax` Cookie `__Host-comma_oauth_login_<id>` (Path `/`, no Domain), so tabs never overwrite each other. A callback in a browser without that Cookie fails. Apple's cross-site `form_post` keeps `code` and `state` in a 60-second single-use grant; the same-origin GET gets only its handle, never the code.
+- A callback checks the stashed request and client again before it exchanges the code, and again before it sets the session Cookie.
+- Account resolution stays with [AppleAuth](../systems/apps/comma_core/lib/comma/apple_auth.ex) and [GoogleAuth](../systems/apps/comma_core/lib/comma/google_auth.ex). A first Apple login for an existing email needs mailbox OTP. Google links at once only when it is the authority for the email (`gmail.com`, `googlemail.com`, or the `hd` Workspace domain); other addresses need mailbox OTP. With `comma.auth.auto_create_users: false`, Google and Apple create no account, like email login; their provider APIs answer `403 signup_disabled`. Captcha and abuse challenges are not shown; the page asks for another method.
+- The IdP publishes no `picture` claim: avatars are private.
 
 ## Task Share links
 

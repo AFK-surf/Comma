@@ -46,21 +46,27 @@ defmodule Comma.OauthIdp.ResourceOwners do
     # The claim set follows the token's granted scope, so a token can
     # never unlock more identity data than its scope admits — even if
     # the authorize endpoint's fixed-scope rule changes later.
-    case Accounts.get_user(sub) do
-      {:ok, user} ->
+    case Repository.get_user(sub) do
+      {:ok, %User{} = user} ->
         granted = String.split(scope || "", " ", trim: true)
 
         %{}
         |> put_scope_claims("email" in granted, %{
-          "email" => user["email"],
-          "email_verified" => true
+          "email" => user.email,
+          "email_verified" => email_verified?(user)
         })
-        |> put_scope_claims("profile" in granted, %{"name" => user["name"]})
+        |> put_scope_claims("profile" in granted, %{"name" => user.name})
 
       _ ->
         %{}
     end
   end
+
+  # Only a registered account proves its mailbox at sign-in. An account
+  # with a review login code signs in with a fixed operator-set code
+  # instead, so its address is not proven to belong to the person.
+  defp email_verified?(%User{kind: "registered", review_login_code_hash: nil}), do: true
+  defp email_verified?(%User{}), do: false
 
   defp put_scope_claims(claims, true, additions), do: Map.merge(claims, additions)
   defp put_scope_claims(claims, false, _additions), do: claims

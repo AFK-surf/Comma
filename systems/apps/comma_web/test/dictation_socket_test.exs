@@ -611,6 +611,67 @@ defmodule CommaWeb.DictationSocketTest do
              DictationSocket.init(%{user_id: user, provider: {CountingAsr, %{}}})
   end
 
+  test "utterances mode tags partial/final frames with utterance and emits utterance_done after all segments settle" do
+    user = "user-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+
+    {:ok, state} =
+      DictationSocket.init(%{
+        user_id: user,
+        provider: {CountingAsr, %{test: self()}},
+        transcribe: nil,
+        utterances?: true
+      })
+
+    # Utterance 0: >30 s of continuous speech splits into 2 server segments (750 frames = 30 s max_frames)
+    # under the same utterance 0; cut(0) must wait until BOTH segments are final before emitting utterance_done(0).
+    state = send_pcm(state, speech(760))
+
+    {:ok, state} =
+      DictationSocket.handle_in({~s({"type":"cut","utterance":0}), opcode: :text}, state)
+
+    assert state.utterance == 1
+
+    {frames0, state} =
+      drain(state, [], fn frames ->
+        Enum.any?(frames, &match?(%{"type" => "utterance_done", "utterance" => 0}, &1))
+      end)
+
+    finals0 = Enum.filter(frames0, &match?(%{"type" => "final", "utterance" => 0}, &1))
+    assert finals0 |> Enum.map(& &1["segment"]) |> Enum.sort() == [0, 1]
+    assert Enum.count(frames0, &match?(%{"type" => "utterance_done", "utterance" => 0}, &1)) == 1
+    assert %{"type" => "utterance_done", "utterance" => 0} = List.last(frames0)
+
+    # Utterance 1: quiet/below-VAD audio; cut immediately emits utterance_done(1) and clears preroll.
+    quiet = :binary.copy(<<120::signed-little-16>>, 640 * 10)
+    state = send_pcm(state, quiet)
+
+    assert {:push, [{:text, done_frame}], state} =
+             DictationSocket.handle_in({~s({"type":"cut","utterance":1}), opcode: :text}, state)
+
+    assert %{"type" => "utterance_done", "utterance" => 1} = Jason.decode!(done_frame)
+    assert state.utterance == 2
+    assert state.segmenter.preroll == []
+
+    # Utterance 2: speech tagged with utterance 2 and contains no preroll leaked from utterance 1.
+    state = send_pcm(state, speech(10))
+
+    {:ok, state} =
+      DictationSocket.handle_in({~s({"type":"cut","utterance":2}), opcode: :text}, state)
+
+    {frames2, _state} =
+      drain(state, [], fn frames ->
+        Enum.any?(frames, &match?(%{"type" => "utterance_done", "utterance" => 2}, &1))
+      end)
+
+    expected_bytes = byte_size(speech(10))
+    expected_text = "said #{expected_bytes}"
+
+    assert %{"type" => "final", "segment" => 2, "utterance" => 2, "text" => ^expected_text} =
+             Enum.find(frames2, &match?(%{"type" => "final", "utterance" => 2}, &1))
+
+    assert %{"type" => "utterance_done", "utterance" => 2} = List.last(frames2)
+  end
+
   defp wait_done({:stop, _, _, _, _} = stop), do: stop
   defp wait_done({:ok, state}), do: wait_done_drain(state)
   defp wait_done({:push, _frames, state}), do: wait_done_drain(state)

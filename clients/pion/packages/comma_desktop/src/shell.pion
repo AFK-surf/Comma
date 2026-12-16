@@ -329,6 +329,12 @@ pub struct Shell {
   mini : comma_host::MiniAppHost
   // A document's native view waiting on bytes the core has not read yet: the file and the box it fills.
   docs_native : Array[(String, view::View)]
+  // Only the initial version and its conversation. WindowBook owns liveness.
+  document_sources : Map[String, (String, String)]
+  document_change : signals::Signal[Int]
+  // The screen each `screen:` window shows (its tab), by what it shows; one more each time one opens or closes.
+  screen_sources : Map[String, comma_app_state::ScreenTab]
+  screen_change : signals::Signal[Int]
   // What the desktop adds once it is up (attach): its desk, Quick Chat, its microphone.
   mut desk : Option[DeskHost]
   mut quick : Option[QuickChat]
@@ -661,7 +667,7 @@ fn window_to_front() -> Unit {
 pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::CommaChannel, feed : String, updates : ui::Worker[UpdateCmd, UpdateEv], mini : comma_host::MiniAppHost, prefs~ : DeskPrefs = default_desk_prefs(), mono_ms~ : () -> Int64 = fn() { clock_monotonic_us() / 1000L }, wall_ms~ : Option[() -> Int64] = None, update_clock~ : UpdateClock = UpdateClock::new(), browser_downloads? : ui::Worker[BrowserDownloadCmd, BrowserDownloadEv]) -> Shell {
   let voice_call = VoiceCallHost::new(bridge)
   let tray = TrayMenuHost::new()
-  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
+  let sh = Shell::{ bridge, scheme: comma_protocol::config_for(channel).url_scheme, product: product_name(channel), feed, updates, fetching: "", menus_said: "", docs_waiting: [], picks: [], mini, docs_native: [], document_sources: Map::new(), document_change: signals::signal(0), screen_sources: Map::new(), screen_change: signals::signal(0), desk: None, quick: None, cua: None, point_ask: None, audio: None, voice_sample: None, voice_call, mac: None, nearby: None, notch: None, file_card_presenter: None, call_delivery: None, proactivity: None, downloads: "", sounds: "", hotkeys: ("", ""), open_suspended: false, point_ask_hotkey_seen: None, point_ask_env_override: false, quick_chat_enabled: true, focused_seen: ui::window_focused_of(0), front_seen: ui::app_focused(), delivered: comma_app_state::DeliveredNotices::new(), update_sched: UpdateSchedule::new(), update_clock, tray, tray_mono_ms: mono_ms, wall_now_ms: wall_ms, on_quit: None, on_update_quit: None, quitting: false, velo: None, velo_missing: false }
   let m = bridge.model
   let _ = m.dispatch(comma_app_state::AppAction::DesktopLoaded(comma_app_state::DesktopPrefs::{ launch_at_login: hostapi::auto_launch(), in_menu_bar: prefs.in_menu_bar, launch_at_login_requires_approval: false }))
   let _ = m.dispatch(comma_app_state::AppAction::UpdateState(if feed == "" { comma_app_state::UpdateView::NoFeed } else { comma_app_state::UpdateView::UpdateIdle }))
@@ -792,6 +798,7 @@ pub fn install_shell(bridge : comma_bridge::Bridge, channel : comma_protocol::Co
   install_surfaces(bridge, sh.picks, saved=fn(name) { sh.saved(name) }, browser_saved=fn(dir, name) { sh.saved(name, dir=dir) }, browser_downloads?=browser_downloads)
   // (a document's own window: the file's preview, natively; and the custom-drawn system tray popover)
   comma_host::window_kind("document", fn(root : view::View, _wid : Int, what : String) { sh.document_window_tree(root, what) })
+  comma_host::window_kind("screen", fn(root : view::View, _wid : Int, what : String) { sh.screen_window_tree(root, what) })
   comma_host::window_kind("tray", fn(root : view::View, _wid : Int, _what : String) { sh.tray_window_tree(root) })
   // (the tray's panel closed by the system: forgotten at once, its id free for the next window opened)
   ui::when_window_closed(fn(wid : Int) { sh.tray.host_closed(wid) })
@@ -921,7 +928,8 @@ fn Shell::tray_activate(self : Shell, ev : hostapi::TrayActivate) -> Unit {
     return
   }
   let mono_ms = (self.tray_mono_ms)()
-  let _ = self.tray.on_activate(ev, mono_ms, self.bridge.model, self.tray_extras_now(), self.bridge.ports.dispatch)
+  let opened = self.tray.on_activate(ev, mono_ms, self.bridge.model, self.tray_extras_now(), self.bridge.ports.dispatch)
+  hostapi::log("tray_activate kind=\{ev.kind} mono_ms=\{mono_ms} opened=\{opened} reason=\{self.tray.last_activate_reason} wid=\{self.tray.wid} since_close_ms=\{self.tray.last_activate_since_close_ms} windows_here=\{hostapi::windows_in_process()}")
 }
 
 fn Shell::tray_blur(self : Shell, wid : Int) -> Unit {
@@ -1013,6 +1021,39 @@ fn Shell::tray_action(self : Shell, act : comma_app::TrayMenuAction) -> Unit {
 /// microphone, and where Downloads is.
 pub fn Shell::attach(self : Shell, desk~ : DeskHost, quick? : QuickChat, audio? : AudioHost, mac? : MacAppsHost, voice_sample? : VoiceSampleHost, downloads~ : String = "", sounds~ : String = "", is_macos~ : Bool = desktop_os() == DesktopOs::MacOS) -> Unit {
   self.desk = Some(desk)
+  desk.book.on_closed("document", fn(_, what) {
+    self.document_sources.remove(what)
+    self.document_change.set(self.document_change.untracked() + 1)
+  })
+  if hostapi::windows_in_process() {
+    comma_app::set_document_windows(Some(comma_app::DocumentWindows::{
+      show: fn(id) { let _ = self.open_document_window(id) },
+      elsewhere: fn(key) {
+        let _ = self.document_change.get()
+        desk.book.find(DOCUMENT_PREFIX + key) is Some(_)
+      },
+      back: fn(key) { desk.book.close(DOCUMENT_PREFIX + key) },
+    }))
+  } else {
+    comma_app::set_document_windows(None)
+  }
+  // (a screen's own window, closed by Move back or by the system: the screen back in its tab)
+  desk.book.on_closed("screen", fn(_, what) {
+    self.screen_sources.remove(what)
+    self.screen_change.set(self.screen_change.untracked() + 1)
+  })
+  comma_app::set_screen_windows(if hostapi::windows_in_process() {
+    Some(comma_app::ScreenWindows::{
+      show: fn(key, tab, w, h) { let _ = self.open_screen_window(key, tab, w, h) },
+      elsewhere: fn(key) {
+        let _ = self.screen_change.get()
+        desk.book.find(SCREEN_PREFIX + key) is Some(_)
+      },
+      back: fn(key) { desk.book.close(SCREEN_PREFIX + key) },
+    })
+  } else {
+    None
+  })
   self.mac = mac
   self.voice_sample = voice_sample
   self.sounds = sounds
@@ -1054,29 +1095,61 @@ fn Shell::saved(self : Shell, name : String, dir? : String) -> Unit {
 let DOCUMENT_PREFIX : String = "document:"
 
 ///|
-/// The file previewed in Drive shown in a window of its own (one per file: asked again, that window comes to the
+/// The file previewed in Drive or the sidebar shown in a window of its own (one per file: asked again, that window comes to the
 /// front). Whether a window shows it.
 pub fn Shell::open_document_window(self : Shell, id : String) -> Bool {
   let book = match self.desk {
     Some(d) => d.book
     None => return false
   }
-  let name = match comma_app_state::find_file(signals::untracked(fn() { self.bridge.model.files.get() }), id) {
-    Some(f) => f.name
+  let (key, name, thread) = signals::untracked(fn() { comma_app::document_target(self.bridge.model, id) })
+  if name == "" { return false }
+  let what = DOCUMENT_PREFIX + key
+  if book.find(what) is None { self.document_sources.set(what, (id, thread)) }
+  let opened = book.show(what, name, w=900.0, h=1000.0, min_w=420.0, min_h=360.0) > 0
+  if !opened { self.document_sources.remove(what) }
+  self.document_change.set(self.document_change.untracked() + 1)
+  opened
+}
+
+let SCREEN_PREFIX : String = "screen:"
+
+///|
+/// A computer's screen in a window of its own (screenWindows.ts: one per screen; asked again, that window comes to the
+/// front), `w` by `h` as it opens. Whether a window shows it.
+pub fn Shell::open_screen_window(self : Shell, key : String, tab : comma_app_state::ScreenTab, w : Double, h : Double) -> Bool {
+  let book = match self.desk {
+    Some(d) => d.book
     None => return false
   }
-  book.show(DOCUMENT_PREFIX + id, name, w=900.0, h=1000.0, min_w=420.0, min_h=360.0) > 0
+  if key == "" { return false }
+  let what = SCREEN_PREFIX + key
+  if book.find(what) is None { self.screen_sources.set(what, tab) }
+  let opened = book.show(what, comma_app::screen_title(tab), w~, h~, min_w=360.0, min_h=240.0) > 0
+  if !opened { self.screen_sources.remove(what) }
+  self.screen_change.set(self.screen_change.untracked() + 1)
+  opened
+}
+
+fn Shell::screen_window_tree(self : Shell, root : view::View, what : String) -> Unit {
+  guard self.screen_sources.get(what) is Some(tab) else { return }
+  let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  comma_app::desktop_screen_page(root, self.bridge.model, tab, fn() {
+    match self.desk { Some(d) => d.book.close(what); None => () }
+  })
 }
 
 fn Shell::document_window_tree(self : Shell, root : view::View, what : String) -> Unit {
   if !what.starts_with(DOCUMENT_PREFIX) {
     return
   }
-  let id = what.slice(DOCUMENT_PREFIX.length(), what.length())
+  guard self.document_sources.get(what) is Some((id, thread)) else { return }
   let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
   let _ = root.box(fn(slot : view::View) {
     let _ = slot.fill()
-    let _ = self.mount(slot, comma_app::WebSlot::DocumentSlot(id))
+    if !self.mount(slot, comma_app::WebSlot::DocumentSlot(id)) {
+      comma_app::desktop_document_page(slot, self.bridge.model, id, thread)
+    }
   })
 }
 
@@ -1158,7 +1231,37 @@ pub fn Shell::follow(self : Shell, root : view::View) -> Unit {
       self.auto_launch_said()
     }
   }, at_start=false)
-  root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(_x : (Bool, String)) { self.tray.usage.reset() }, at_start=false)
+  root.reacts(fn() { (m.route.get() == comma_app_state::Route::Login, m.ui.workspace_id.get()) }, fn(_x : (Bool, String)) {
+    self.tray.usage.reset()
+    // The file keys and the versions in these windows belong to the previous workspace.
+    if self.desk is Some(d) {
+      for entry in d.book.open_list() {
+        let what = entry.1
+        if what.starts_with(DOCUMENT_PREFIX) || what.starts_with(SCREEN_PREFIX) { d.book.close(what) }
+      }
+    }
+    self.document_sources.clear()
+    self.screen_sources.clear()
+  }, at_start=false)
+  // (a screen whose tab closed, in any conversation's sidebar (closed by the person, its device shut down): its window
+  // closes with it)
+  root.reacts(fn() {
+    let _ = self.screen_change.get()
+    let gone : Array[String] = []
+    for what in self.screen_sources.keys() {
+      match self.screen_sources.get(what) {
+        Some(tab) if !m.side_tab_open(comma_app_state::SideTab::Screen(tab).id()) => gone.push(what)
+        _ => ()
+      }
+    }
+    gone
+  }, fn(gone : Array[String]) {
+    if self.desk is Some(d) {
+      for what in gone {
+        d.book.close(what)
+      }
+    }
+  })
   // (none on Windows: Electron's `app.setBadgeCount` there does nothing, index.ts:1723-1729, so the old app showed none)
   if hostapi::platform() != 3 {
     root.reacts(fn() { m.inbox_badge_count() }, fn(n : Int) { hostapi::set_badge(n) })

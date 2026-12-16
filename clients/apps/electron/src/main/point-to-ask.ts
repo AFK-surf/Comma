@@ -138,6 +138,8 @@ export type PointToAskDeps = {
   ): Promise<CommaLocalFileRef>;
   sendMessage(req: Send): Promise<QuickChatMessage>;
   readAppIcon?: ((bundleId: string) => Promise<string | undefined>) | undefined;
+  /** Called when Point to Ask opens (e.g. to close Quick CUA overlay and avoid mic/Esc conflicts). */
+  onOpen?: (() => void) | undefined;
   dictationTicket?: (() => Promise<{ ticket: string; url: string } | null>) | undefined;
   transcribeDictation?: ((audio: Uint8Array) => Promise<string>) | undefined;
   initialShortcut?: GlobalShortcutBinding | undefined;
@@ -216,6 +218,7 @@ export class PointToAskController implements PointToAskProvider {
   #close: (() => void) | undefined;
   #action: ((a: PointToAskAction) => Promise<void>) | undefined;
   #session: PointToAskSessionHandle | undefined;
+  #openSource: "user" | "bridge" | null = null;
   constructor(private readonly deps: PointToAskDeps) {
     this.#shortcut =
       deps.initialShortcut === undefined
@@ -227,6 +230,9 @@ export class PointToAskController implements PointToAskProvider {
   }
   get shortcutStatus() {
     return this.#shortcutStatus;
+  }
+  isUserOwned(): boolean {
+    return this.#openSource === "user";
   }
   #setShortcutStatus(status: AppPreferences["pointToAskShortcutStatus"]) {
     if (status === this.#shortcutStatus) return;
@@ -308,6 +314,10 @@ export class PointToAskController implements PointToAskProvider {
   async dictationTicket(): Promise<{ ticket: string; url: string } | null> {
     if (!this.#enabled || !this.#close || !this.deps.currentScope())
       throw new Error("Point & Ask selection inactive");
+    if (this.#openSource === "bridge")
+      throw new Error(
+        "Point & Ask dictation unavailable while Quick Control Computer is active"
+      );
     return (await this.deps.dictationTicket?.()) ?? null;
   }
   async transcribeDictation({
@@ -317,6 +327,10 @@ export class PointToAskController implements PointToAskProvider {
   }): Promise<{ transcript: string }> {
     if (!this.#enabled || !this.#close || !this.deps.currentScope())
       throw new Error("Point & Ask selection inactive");
+    if (this.#openSource === "bridge")
+      throw new Error(
+        "Point & Ask dictation unavailable while Quick Control Computer is active"
+      );
     if (!this.deps.transcribeDictation) return { transcript: "" };
     return { transcript: await this.deps.transcribeDictation(audio) };
   }
@@ -361,7 +375,7 @@ export class PointToAskController implements PointToAskProvider {
     }
     const preconditionError = this.#checkOpenPreconditions();
     if (preconditionError) return { ok: false, result: preconditionError };
-    this.startPicking();
+    this.startPicking("bridge");
     if (!this.#session) {
       return {
         ok: false,
@@ -399,7 +413,7 @@ export class PointToAskController implements PointToAskProvider {
       case "open": {
         const preconditionError = this.#checkOpenPreconditions();
         if (preconditionError) return preconditionError;
-        this.startPicking();
+        this.startPicking("bridge");
         if (!this.#session) {
           return {
             ok: false,
@@ -499,13 +513,14 @@ export class PointToAskController implements PointToAskProvider {
       }
     }
   }
-  startPicking() {
+  startPicking(openSource: "user" | "bridge" = "user") {
     if (!this.#enabled) return;
     this.cancel();
     const d = this.deps;
     const workspace = d.currentScope();
     const pointer = this.#pointer;
     if (!workspace || !pointer) return d.openMain();
+    if (openSource === "user") d.onOpen?.();
     // The window owns one selection. Closing it invalidates every async continuation.
     const current = () => this.#close === close;
     let unsubscribe: (() => void) | undefined;
@@ -514,6 +529,7 @@ export class PointToAskController implements PointToAskProvider {
     const close = () => {
       if (!current()) return;
       this.#close = this.#action = this.#session = undefined;
+      this.#openSource = null;
       cancelHover?.();
       cancelAutoClose?.();
       cancelAutoClose = undefined;
@@ -532,10 +548,12 @@ export class PointToAskController implements PointToAskProvider {
       void (current() && (view.mode === "picking" || view.anchor) && close());
     const win = d.openWindow(close, onBlur);
     this.#close = close;
+    this.#openSource = openSource;
     pointer.beginSession();
     const view: PointToAskView = {
       selection: ++this.#selection,
       mode: "picking",
+      ...(openSource === "bridge" ? { bridgeOwned: true } : {}),
       originX: win.originX,
       originY: win.originY,
       appName: "",
@@ -559,6 +577,8 @@ export class PointToAskController implements PointToAskProvider {
     let context: ScreenContext | undefined;
     let prepared: Promise<[void, void] | void> | undefined;
     let hoverId = 0;
+    let selectionGeneration = 0;
+    let subscribePromise: Promise<void> | undefined;
     let selectingRegion = false;
     let file: CommaLocalFileRef | undefined;
     let request: Send | undefined;
@@ -621,25 +641,47 @@ export class PointToAskController implements PointToAskProvider {
       if (!current() || workspace !== d.currentScope())
         throw new Error("Selection closed");
     };
-    const subscribe = async () => {
-      const stop = await d.subscribeHome(
-        workspace,
-        (v) => {
-          if (current()) {
-            home = v;
-            project();
-          }
-        },
-        close
-      );
-      if (!current()) return stop();
-      unsubscribe = stop;
+    const subscribe = async (gen: number) => {
+      if (unsubscribe) return;
+      if (subscribePromise) {
+        await subscribePromise;
+        return;
+      }
+      const pendingSub = (async () => {
+        const stop = await d.subscribeHome(
+          workspace,
+          (v) => {
+            if (current()) {
+              home = v;
+              project();
+            }
+          },
+          close
+        );
+        if (!current() || gen !== selectionGeneration) {
+          stop();
+          return;
+        }
+        if (unsubscribe) {
+          stop();
+          return;
+        }
+        unsubscribe = stop;
+      })();
+      subscribePromise = pendingSub;
+      try {
+        await pendingSub;
+      } finally {
+        if (subscribePromise === pendingSub) subscribePromise = undefined;
+      }
     };
     const capture = async (
+      gen: number,
       ...args: Parameters<ScreenPointerPlatform["snapshotAsync"]>
     ) => {
       const snap = await pointer.snapshotAsync(...args);
       check();
+      if (gen !== selectionGeneration) return;
       const parsed = screenContextSchema.safeParse(snap.screenContext);
       if (
         snap.aborted ||
@@ -663,8 +705,19 @@ export class PointToAskController implements PointToAskProvider {
         view.editableTarget = undefined;
       }
       publish();
-      if (!snap.protected && snap.screenshotPngBase64)
-        file = await d.prepareScreenshotRef(workspace, snap.screenshotPngBase64, check);
+      if (!snap.protected && snap.screenshotPngBase64) {
+        const checkGen = () => {
+          check();
+          if (gen !== selectionGeneration) throw new Error("Selection superseded");
+        };
+        const preparedFile = await d.prepareScreenshotRef(
+          workspace,
+          snap.screenshotPngBase64,
+          checkGen
+        );
+        checkGen();
+        file = preparedFile;
+      }
       check();
     };
     const dispatch = async (req: Send, options?: PointToAskDriveOptions) => {
@@ -722,6 +775,7 @@ export class PointToAskController implements PointToAskProvider {
       | { kind: "closed" }
     > => {
       if (options?.signal?.aborted) return { kind: "cancelled" };
+      ++selectionGeneration;
       const id = ++hoverId;
       let failed = false;
       const next = await pointer.hitTestAsync(x, y, view.bundleId ?? "").catch(() => {
@@ -731,7 +785,8 @@ export class PointToAskController implements PointToAskProvider {
       });
       if (!current()) return { kind: "closed" };
       if (options?.signal?.aborted) return { kind: "cancelled" };
-      if (failed || id !== hoverId) return { kind: "superseded" };
+      if (failed || id !== hoverId || view.mode !== "picking")
+        return { kind: "superseded" };
       // Native ScreenPointer returns null when hovering the same AX leaf (unchanged target).
       if (next === null) {
         if (hit) {
@@ -759,11 +814,15 @@ export class PointToAskController implements PointToAskProvider {
       x: number,
       y: number,
       options?: PointToAskDriveOptions
-    ): Promise<"ok" | "cancelled" | "closed"> => {
-      if (!hit?.found || hit.protected || !hit.bounds) return "closed";
-      const { pid, windowId: wid, windowOnly } = hit;
+    ): Promise<"ok" | "cancelled" | "superseded" | "closed"> => {
+      const selectedHit = hit;
+      if (!selectedHit?.found || selectedHit.protected || !selectedHit.bounds)
+        return "closed";
+      const { pid, windowId: wid, windowOnly } = selectedHit;
       if (!pid || !wid) return "closed";
-      const { x: bx, y: by, w, h } = hit.bounds;
+      const selectedBounds = { ...selectedHit.bounds };
+      const { x: bx, y: by, w, h } = selectedBounds;
+      const gen = ++selectionGeneration;
       cancelHover?.();
       ++hoverId;
       noticeUntil = -Infinity;
@@ -780,6 +839,7 @@ export class PointToAskController implements PointToAskProvider {
           .snapshotAsync(x, y, pid, wid, bx, by, w, h, windowOnly)
           .catch(() => undefined);
         if (!current()) return "closed";
+        if (gen !== selectionGeneration || view.mode !== "picking") return "superseded";
         if (options.signal.aborted) return "cancelled";
         const parsed = screenContextSchema.safeParse(snap?.screenContext);
         if (
@@ -813,12 +873,18 @@ export class PointToAskController implements PointToAskProvider {
         options.signal.addEventListener("abort", onAbort, { once: true });
         let abortedDuringPrepare = false;
         try {
+          view.bounds = selectedBounds;
+          view.appName = selectedHit.appName ?? "";
+          view.bundleId = selectedHit.bundleId;
+          view.summary = selectedHit.windowOnly ? "" : (selectedHit.summary ?? "");
+          view.protectedTarget = false;
           view.mode = "panel";
-          view.anchor = win.anchor(hit.bounds);
+          view.anchor = win.anchor(selectedBounds);
           publish();
           win.setInteractive(false);
           const checkWithSignal = () => {
             check();
+            if (gen !== selectionGeneration) throw new Error("Selection superseded");
             if (options.signal?.aborted) throw new Error("Selection cancelled");
           };
           prepared = Promise.all([
@@ -834,17 +900,18 @@ export class PointToAskController implements PointToAskProvider {
                     file = r;
                   })
               : Promise.resolve(),
-            subscribe(),
+            subscribe(gen),
           ]).catch(() => {
             if (options.signal?.aborted) {
               abortedDuringPrepare = true;
             }
-            close();
+            if (gen === selectionGeneration) close();
           });
           await prepared;
         } finally {
           options.signal.removeEventListener("abort", onAbort);
         }
+        if (gen !== selectionGeneration) return "superseded";
         if (abortedDuringPrepare || options.signal.aborted) {
           if (current()) close();
           return "cancelled";
@@ -852,15 +919,23 @@ export class PointToAskController implements PointToAskProvider {
         return current() ? "ok" : "closed";
       }
 
+      view.bounds = selectedBounds;
+      view.appName = selectedHit.appName ?? "";
+      view.bundleId = selectedHit.bundleId;
+      view.summary = selectedHit.windowOnly ? "" : (selectedHit.summary ?? "");
+      view.protectedTarget = false;
       view.mode = "panel";
-      view.anchor = win.anchor(hit.bounds);
+      view.anchor = win.anchor(selectedBounds);
       publish();
       win.setInteractive(false);
       prepared = Promise.all([
-        capture(x, y, pid, wid, bx, by, w, h, windowOnly),
-        subscribe(),
-      ]).catch(close);
+        capture(gen, x, y, pid, wid, bx, by, w, h, windowOnly),
+        subscribe(gen),
+      ]).catch(() => {
+        if (gen === selectionGeneration) close();
+      });
       await prepared;
+      if (gen !== selectionGeneration) return "superseded";
       return current() ? "ok" : "closed";
     };
     const performSelectRegion = async (
@@ -870,8 +945,11 @@ export class PointToAskController implements PointToAskProvider {
       h: number,
       expectedWindowId?: number,
       options?: PointToAskDriveOptions
-    ): Promise<"ok" | "aborted" | "target_changed" | "cancelled" | "closed"> => {
+    ): Promise<
+      "ok" | "aborted" | "target_changed" | "cancelled" | "superseded" | "closed"
+    > => {
       if (options?.signal?.aborted) return "cancelled";
+      const gen = ++selectionGeneration;
       selectingRegion = true;
       cancelHover?.();
       ++hoverId;
@@ -883,8 +961,9 @@ export class PointToAskController implements PointToAskProvider {
           ? pointer.snapshotRegionAsync(x, y, w, h, expectedWindowId)
           : pointer.snapshotRegionAsync(x, y, w, h)
       ).catch(() => undefined);
-      selectingRegion = false;
-      if (!current() || view.mode !== "picking") return "closed";
+      if (gen === selectionGeneration) selectingRegion = false;
+      if (!current()) return "closed";
+      if (gen !== selectionGeneration || view.mode !== "picking") return "superseded";
       if (options?.signal?.aborted) return "cancelled";
       if (
         snap?.abortReason === "target_changed" ||
@@ -959,6 +1038,7 @@ export class PointToAskController implements PointToAskProvider {
         win.setInteractive(false);
         const checkWithSignal = () => {
           check();
+          if (gen !== selectionGeneration) throw new Error("Selection superseded");
           if (options?.signal?.aborted) throw new Error("Selection cancelled");
         };
         prepared = Promise.all([
@@ -966,17 +1046,18 @@ export class PointToAskController implements PointToAskProvider {
             checkWithSignal();
             file = r;
           }),
-          subscribe(),
+          subscribe(gen),
         ]).catch(() => {
           if (options?.signal?.aborted) {
             abortedDuringPrepare = true;
           }
-          close();
+          if (gen === selectionGeneration) close();
         });
         await prepared;
       } finally {
         options?.signal?.removeEventListener("abort", onAbort);
       }
+      if (gen !== selectionGeneration) return "superseded";
       if (abortedDuringPrepare || options?.signal?.aborted) {
         if (current()) close();
         return "cancelled";
@@ -1187,6 +1268,14 @@ export class PointToAskController implements PointToAskProvider {
         const selectY = targetY ?? lastHoverPoint?.y ?? hit.bounds.y + hit.bounds.h / 2;
         syncDisplayForPoint(selectX, selectY);
         const selectOutcome = await performSelect(selectX, selectY, options);
+        if (selectOutcome === "superseded") {
+          return {
+            ok: false,
+            error: "selection_superseded",
+            message: "Point to Ask select was superseded by a newer selection.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
         if (selectOutcome === "cancelled") {
           return {
             ok: false,
@@ -1266,6 +1355,15 @@ export class PointToAskController implements PointToAskProvider {
           expectedWindowId,
           options
         );
+        if (outcome === "superseded") {
+          return {
+            ok: false,
+            error: "selection_superseded",
+            message:
+              "Point to Ask region selection was superseded by a newer selection.",
+            state: current() ? snapshot() : this.#inactiveState(),
+          };
+        }
         if (outcome === "cancelled") {
           return {
             ok: false,

@@ -1,0 +1,109 @@
+// Unit tests for `LiveControlReducer` (`comma.cua.v1` pure state machine).
+
+import "comma_app_state"
+import "comma_protocol"
+
+test "LiveControlReducer lifecycle: session.started -> status -> >6 steps truncated -> say/done -> stop" {
+  let r = LiveControlReducer::new()
+  debug_assert(!r.ready && !r.running && r.session_id == None, "initial state")
+
+  r.apply(comma_protocol::LiveControlServerFrame::SessionStarted("sess-1", "claude-haiku-5-5", "pixel"))
+  debug_assert(r.ready && !r.running, "ready after session.started")
+  debug_assert(r.session_id == Some("sess-1") && r.phase == LiveControlPhase::LcIdle, "session_id and idle")
+
+  r.apply(comma_protocol::LiveControlServerFrame::Status("observing", 1, None))
+  debug_assert(r.running && r.phase == LiveControlPhase::LcObserving, "observing")
+
+  r.apply(comma_protocol::LiveControlServerFrame::Status("acting", 1, None))
+  debug_assert(r.running && r.phase == LiveControlPhase::LcActing, "acting")
+
+  let apps = ["App1", "App2", "App3", "App4", "App5", "App6", "App7", "App8"]
+  for i in 0..<apps.length() {
+    r.apply(comma_protocol::LiveControlServerFrame::Step(i + 1, "open_app", Some(apps[i]), Some("posted"), None, 100))
+  }
+  let steps = r.overlay_steps()
+  debug_assert(steps.length() == LIVE_CONTROL_MAX_STEPS, "capped at 6 steps")
+  debug_assert(steps[0].text == "Opening App3" && steps[0].state == comma_app_state::QuickCuaStepState::CuaPast, "oldest kept is past")
+  debug_assert(steps[5].text == "Opening App8" && steps[5].state == comma_app_state::QuickCuaStepState::CuaWorking, "newest is working")
+
+  r.apply(comma_protocol::LiveControlServerFrame::Say("Finished opening App8"))
+  debug_assert(r.last_say == Some("Finished opening App8"), "say recorded")
+
+  r.apply(comma_protocol::LiveControlServerFrame::Done("cmd-1", "All done", 8))
+  debug_assert(!r.running && r.ready && r.phase == LiveControlPhase::LcIdle, "done returns to idle")
+  debug_assert(r.steps[5].text == "All done" && r.steps[5].state == comma_app_state::QuickCuaStepState::CuaDone, "done step")
+
+  r.apply(comma_protocol::LiveControlServerFrame::Pong)
+  debug_assert(r.ready && r.phase == LiveControlPhase::LcIdle, "pong is no-op")
+
+  r.stop()
+  debug_assert(!r.ready && !r.running && r.session_id == None && r.steps.length() == 0, "stop clears state")
+  debug_assert(r.phase == LiveControlPhase::LcStopped && r.last_say == None, "stop resets phase and say")
+}
+
+test "LiveControlReducer matches Salix event sequences: permission_denied, handoff, secure_input dedup, session isolation" {
+  // 1. permission_denied -> idle stays recoverable (ready == true).
+  let rp = LiveControlReducer::new()
+  rp.apply(comma_protocol::LiveControlServerFrame::SessionStarted("s-perm", "claude-haiku-5-5", "pixel"))
+  rp.apply(comma_protocol::LiveControlServerFrame::Status("observing", 1, None))
+  rp.apply(comma_protocol::LiveControlServerFrame::Error("permission_denied", "raw internal detail salix_vk_demo"))
+  debug_assert(rp.ready && !rp.running && rp.last_error == Some("permission_denied"), "permission_denied keeps ready")
+  debug_assert(rp.steps[0].text == "Screen control permission denied", "fixed safe permission_denied copy")
+  rp.apply(comma_protocol::LiveControlServerFrame::Status("idle", 0, None))
+  debug_assert(rp.ready && !rp.running && rp.phase == LiveControlPhase::LcIdle, "trailing idle restores LcIdle")
+
+  // 2. handed_off -> handoff -> idle keeps ready == true and preserves LcHandedOff.
+  let rh = LiveControlReducer::new()
+  rh.apply(comma_protocol::LiveControlServerFrame::SessionStarted("s-hand", "claude-haiku-5-5", "pixel"))
+  rh.apply(comma_protocol::LiveControlServerFrame::Status("handed_off", 2, None))
+  debug_assert(rh.ready && !rh.running && rh.phase == LiveControlPhase::LcHandedOff, "status handed_off keeps ready")
+  rh.apply(comma_protocol::LiveControlServerFrame::Handoff("cmd-9", "long_task", "Organize Drive files"))
+  debug_assert(rh.ready && !rh.running && rh.phase == LiveControlPhase::LcHandedOff, "handoff keeps ready")
+  debug_assert(rh.handoff_summary == Some("Organize Drive files"), "handoff summary recorded")
+  rh.apply(comma_protocol::LiveControlServerFrame::Status("idle", 0, None))
+  debug_assert(rh.ready && !rh.running && rh.phase == LiveControlPhase::LcHandedOff, "trailing idle preserves LcHandedOff")
+
+  // 3. paused_secure_input -> error(secure_input) deduplicates bubble.
+  let rs = LiveControlReducer::new()
+  rs.apply(comma_protocol::LiveControlServerFrame::SessionStarted("s-sec", "gpt-6.1-terra", "normalized_1000"))
+  rs.apply(comma_protocol::LiveControlServerFrame::Status("paused_secure_input", 1, Some("raw detail salix_vk_demo")))
+  rs.apply(comma_protocol::LiveControlServerFrame::Error("secure_input", "raw error salix_vk_demo"))
+  debug_assert(rs.phase == LiveControlPhase::LcPausedSecureInput && rs.last_error == Some("secure_input"), "secure_input recorded")
+  debug_assert(rs.steps.length() == 1 && rs.steps[0].text == "Paused for secure input", "single deduplicated secure_input bubble")
+
+  // 4. stopped -> new SessionStarted isolates session state.
+  rs.apply(comma_protocol::LiveControlServerFrame::Status("stopped", 0, None))
+  debug_assert(!rs.ready && !rs.running && rs.session_id == None && rs.phase == LiveControlPhase::LcStopped, "stopped clears session_id")
+  rs.apply(comma_protocol::LiveControlServerFrame::SessionStarted("s-new", "claude-haiku-5-5", "pixel"))
+  debug_assert(rs.ready && rs.session_id == Some("s-new") && rs.steps.length() == 0, "new session clears prior steps")
+  debug_assert(rs.last_say == None && rs.last_error == None && rs.handoff_summary == None, "new session clears prior metadata")
+
+  // 5. Fatal errors (user_takeover, lease_lost, screen_locked, outcome_unknown) stop readiness.
+  for code in ["user_takeover", "lease_lost", "screen_locked", "outcome_unknown"] {
+    let rf = LiveControlReducer::new()
+    rf.apply(comma_protocol::LiveControlServerFrame::SessionStarted("s", "m", "pixel"))
+    rf.apply(comma_protocol::LiveControlServerFrame::Error(code, "raw secret salix_vk_demo"))
+    debug_assert(!rf.ready && !rf.running && rf.last_error == Some(code), "fatal stops: " + code)
+    debug_assert(!rf.steps[0].text.contains("salix_vk_"), "raw error message never leaked")
+  }
+}
+
+test "LiveControlReducer sanitizes tokens, URL query params, and multibyte overflow in display text" {
+  let r = LiveControlReducer::new()
+  r.apply(comma_protocol::LiveControlServerFrame::SessionStarted("s-san", "claude-haiku-5-5", "pixel"))
+  r.apply(comma_protocol::LiveControlServerFrame::Say("Used salix_vk_demo123 and https://example.com/salix_vk_demo plus HTTPS://user:pass@example.com/p?t=1 and salix_conn_demo456"))
+  let say = match r.last_say { Some(s) => s; None => panic("expected say") }
+  debug_assert(!say.contains("salix_vk_") && !say.contains("salix_conn_"), "tokens redacted everywhere")
+  debug_assert(!say.contains("user:pass") && !say.contains("example.com") && !say.contains("t=1"), "urls collapsed to [link]")
+  debug_assert(say.contains("[redacted]") && say.contains("[link]"), "safe placeholders emitted")
+
+  r.apply(comma_protocol::LiveControlServerFrame::Handoff("cmd-url", "long", "Check HTTPS://user:pass@example.com/p?t=1 and https://example.com/salix_vk_demo"))
+  let hsum = match r.handoff_summary { Some(s) => s; None => panic("expected handoff_summary") }
+  debug_assert(!hsum.contains("user:pass") && !hsum.contains("salix_vk_") && hsum.contains("[link]"), "handoff summary sanitized")
+
+  let sb = StringBuilder::new()
+  for _i in 0..<180 { sb.write_string("中") }
+  r.apply(comma_protocol::LiveControlServerFrame::Handoff("cmd-utf8", "long", sb.to_string()))
+  let sum = match r.handoff_summary { Some(s) => s; None => panic("expected handoff_summary") }
+  debug_assert(sum.length() == 160 * 3, "multibyte UTF-8 bounded to 160 scalar values without splitting")
+}

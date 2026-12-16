@@ -199,7 +199,7 @@ test("TestVMWebSocketReconnectDoesNotCancelActorOwnedExec", { skip: process.plat
     }),
   ));
 
-test("TestVMReplacementDuringComputerUseLaunchDoesNotPoisonConnector", { skip: process.platform === "darwin" ? false : "computer_use is macOS-only" }, () =>
+test("TestVMReplacementDuringComputerUseLaunchDoesNotPoisonConnector", { skip: process.platform === "darwin" ? false : "computer_use is macOS-only" }, (t) =>
   scoped(
     Effect.gen(function* () {
       const root = tempDir();
@@ -207,7 +207,12 @@ test("TestVMReplacementDuringComputerUseLaunchDoesNotPoisonConnector", { skip: p
       execFileSync("mkdir", ["-p", join(helperApp, "Contents", "MacOS"), join(root, "bin")]);
       writeFileSync(join(helperApp, "Contents", "MacOS", "CommaComputerUseDaemon"), `#!/bin/sh\nprintf "%s\\n" "$0.app"\n`, { mode: 0o755 });
       const started = join(root, "open-started");
-      writeFileSync(join(root, "bin", "open"), `#!/bin/sh\nprintf started > '${started}'\nexec /bin/sleep 30\n`, { mode: 0o755 });
+      // Hold the fake launcher through replacement. Closing the last writer releases it even if an assertion fails.
+      const gate = join(root, "open-gate");
+      mkfifo(gate);
+      const fd = openSync(gate, constants.O_RDWR);
+      t.after(() => closeSync(fd));
+      writeFileSync(join(root, "bin", "open"), `#!/bin/sh\nexec 3< '${gate}'\nprintf started > '${started}'\nread -r line <&3 || exit 0\n`, { mode: 0o755 });
       const c = makeConnector({ root, testClock: true, env: { HOME: tempDir(), PATH: join(root, "bin") }, computerUseHelperApp: helperApp, computerUseSocketPath: join(root, "computer-use.sock") });
       const oldWs = yield* dial(c);
       yield* oldWs.send({ id: "blocked-computer-use", type: "request", method: "computer_use", params: { action: "status" } });

@@ -331,4 +331,392 @@ defmodule SalixAgent.HandoverActorTest do
     assert adopted["model_context"] == %{"version" => 1}
     assert adopted["migration_notice"] == %{"version" => SalixAgent.MigrationNotice.version()}
   end
+
+  defmodule MarginalClaudeResolver do
+    @behaviour SalixAgent.LlmResolver
+
+    @impl true
+    def resolve(_agent_id) do
+      marginal? = SystemsRuntime.get_env(:salix_agent, :test_marginal_mode, true)
+
+      {:ok,
+       %{
+         "model" => "claude-fable-latest",
+         "protocol" => "anthropic",
+         "profile_id" => "prf_a",
+         "context_tokens" => 1_000_000,
+         "handover" => %{"cold_marginal_mode" => marginal?}
+       }}
+    end
+  end
+
+  describe "activation shadow telemetry through InternalSessionActor" do
+    setup do
+      prev_resolver = SystemsRuntime.get_env(:salix_agent, :llm_resolver)
+      prev_marginal = SystemsRuntime.get_env(:salix_agent, :test_marginal_mode)
+      prev_log_path = CommaLog.path()
+
+      log_path =
+        Path.join(
+          System.tmp_dir!(),
+          "handover_actor_shadow_#{SystemsRuntime.Proc.unique_integer([:positive])}.jsonl"
+        )
+
+      SystemsRuntime.put_env(:salix_agent, :llm_resolver, MarginalClaudeResolver)
+      SystemsRuntime.put_env(:salix_agent, :test_marginal_mode, true)
+      :ok = CommaLog.enable(log_path)
+
+      on_exit(fn ->
+        if prev_log_path, do: CommaLog.enable(prev_log_path), else: CommaLog.disable()
+        File.rm(log_path)
+        restore(:llm_resolver, prev_resolver)
+        restore(:test_marginal_mode, prev_marginal)
+      end)
+
+      {:ok, log_path: log_path}
+    end
+
+    defp seed_for_activation!(agent_id, tokens, created_at_s, prompt_bytes \\ 80_000) do
+      seed!(agent_id, [
+        %{
+          "type" => "session_system_prompt",
+          "session_id" => @session,
+          "system_prompt" => String.duplicate("a", prompt_bytes)
+        },
+        %{
+          "type" => "delivery",
+          "from_queue" => true,
+          "session_id" => @session,
+          "message_id" => 1,
+          "content" => "build the report"
+        },
+        %{
+          "type" => "assistant",
+          "session_id" => @session,
+          "message_id" => 2,
+          "content" => "Wrote /report.md.",
+          "model" => "claude-fable-latest",
+          "profile_id" => "prf_a",
+          "protocol" => "anthropic",
+          "input_tokens" => tokens,
+          "request_summary_sequence" => 0,
+          "request_compacted_through" => 0,
+          "created_at" => created_at_s
+        },
+        %{"type" => "ack", "session_id" => @session, "last_ack_message_id" => 2},
+        %{
+          "type" => "delivery",
+          "from_queue" => true,
+          "session_id" => @session,
+          "message_id" => 3,
+          "content" => "next step"
+        }
+      ])
+    end
+
+    defp read_log_events(log_path, event_name) do
+      :ok = CommaLog.flush()
+
+      case File.read(log_path) do
+        {:ok, body} ->
+          body
+          |> String.split("\n", trim: true)
+          |> Enum.map(&Jason.decode!/1)
+          |> Enum.filter(&(&1["event"] == event_name))
+
+        _ ->
+          []
+      end
+    end
+
+    defp wake_and_wait!(agent_id, expected_reply) do
+      Mock.script([{:final, expected_reply}])
+      _pid = passive_actor_pid(agent_id)
+      :ok = InternalSessionFleet.wake(agent_id, @session)
+
+      assert settle_until(fn ->
+               Enum.any?(
+                 read!(agent_id).messages,
+                 &((&1[:content] || &1["content"]) == expected_reply)
+               )
+             end)
+    end
+
+    test "expired both-retain emits exactly one policy eval and no handover", %{
+      agent_id: agent_id,
+      log_path: log_path
+    } do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+      :ok = seed_for_activation!(agent_id, 10_000, expired_at)
+      wake_and_wait!(agent_id, "retained reply")
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 0
+
+      assert [eval] = read_log_events(log_path, "session_handover_policy_eval")
+      assert eval["legacy_reason"] == nil
+      assert eval["marginal_reason"] == nil
+      assert eval["disagree"] == false
+      assert read_log_events(log_path, "session_handover") == []
+    end
+
+    test "expired disagree (75k/20k marginal retains) emits one eval without compact_round", %{
+      agent_id: agent_id,
+      log_path: log_path
+    } do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+      :ok = seed_for_activation!(agent_id, 75_000, expired_at)
+      wake_and_wait!(agent_id, "marginal retained reply")
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 0
+
+      assert [eval] = read_log_events(log_path, "session_handover_policy_eval")
+      assert eval["legacy_reason"] == "cold_cache"
+      assert eval["marginal_reason"] == nil
+      assert eval["disagree"] == true
+      assert eval["evictable_tok"] == 55_004
+      assert read_log_events(log_path, "session_handover") == []
+    end
+
+    test "expired both-cut (120k/20k) enters compact_round and logs eval once without double-count",
+         %{agent_id: agent_id, log_path: log_path} do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+      :ok = seed_for_activation!(agent_id, 120_000, expired_at)
+      wake_and_wait!(agent_id, "handed over reply")
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 1
+      assert session.handover["reason"] == "cold_cache"
+
+      assert [eval] = read_log_events(log_path, "session_handover_policy_eval")
+      assert eval["legacy_reason"] == "cold_cache"
+      assert eval["marginal_reason"] == "cold_cache"
+      assert eval["disagree"] == false
+      assert eval["evictable_tok"] == 100_004
+
+      assert [handover_log] = read_log_events(log_path, "session_handover")
+      assert handover_log["reason"] == "cold_cache"
+      assert handover_log["evictable_tok"] == 100_004
+    end
+
+    test "warm cache activation and Handover.facts/2 status query emit zero policy eval logs", %{
+      agent_id: agent_id,
+      log_path: log_path
+    } do
+      warm_at = SystemsClock.system_time(:second)
+      :ok = seed_for_activation!(agent_id, 120_000, warm_at)
+
+      # Pure status query on warm or expired session must never log.
+      {:ok, session_before} = InternalSessionStore.read(agent_id, @session)
+
+      _facts =
+        SalixAgent.Handover.facts(session_before, %{
+          "model" => "claude-fable-latest",
+          "protocol" => "anthropic",
+          "profile_id" => "prf_a",
+          "context_tokens" => 1_000_000,
+          "handover" => %{"cold_marginal_mode" => true}
+        })
+
+      wake_and_wait!(agent_id, "warm reply")
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 0
+      assert read_log_events(log_path, "session_handover_policy_eval") == []
+      assert read_log_events(log_path, "session_handover") == []
+    end
+
+    defp seed_settled_for_stage!(agent_id, tokens, created_at_s, prompt_bytes) do
+      prompt_events =
+        if is_integer(prompt_bytes) and prompt_bytes > 0 do
+          [
+            %{
+              "type" => "session_system_prompt",
+              "session_id" => @session,
+              "system_prompt" => String.duplicate("a", prompt_bytes)
+            }
+          ]
+        else
+          []
+        end
+
+      seed!(
+        agent_id,
+        prompt_events ++
+          [
+            %{
+              "type" => "delivery",
+              "from_queue" => true,
+              "session_id" => @session,
+              "message_id" => 1,
+              "content" => "build the report"
+            },
+            %{
+              "type" => "assistant",
+              "session_id" => @session,
+              "message_id" => 2,
+              "content" => "Wrote /report.md.",
+              "model" => "claude-fable-latest",
+              "profile_id" => "prf_a",
+              "protocol" => "anthropic",
+              "input_tokens" => tokens,
+              "request_summary_sequence" => 0,
+              "request_compacted_through" => 0,
+              "created_at" => created_at_s
+            },
+            %{"type" => "ack", "session_id" => @session, "last_ack_message_id" => 2}
+          ]
+      )
+    end
+
+    defp stage_and_wait!(agent_id, source_id, expected_reply) do
+      Mock.script([{:final, expected_reply}])
+
+      assert {:ok, :committed, _targets} =
+               SalixAgent.AgentActor.SessionDelivery.stage(agent_id, %{
+                 source_message_id: source_id,
+                 payload: %{
+                   content: "next staged step",
+                   role: "user",
+                   session_id: @session
+                 },
+                 conversation_source: %{
+                   "conversation_id" => "conv-#{source_id}",
+                   "participant_id" => "part-1",
+                   "generation" => @session,
+                   "start_seq" => 0,
+                   "seq" => 1
+                 },
+                 activate_on_admission: true
+               })
+
+      assert settle_until(fn ->
+               Enum.any?(
+                 read!(agent_id).messages,
+                 &((&1[:content] || &1["content"]) == expected_reply)
+               )
+             end)
+    end
+
+    test "SessionDelivery.stage (activate_fast -> fallback -> full -> compact_round) logs eval exactly once",
+         %{agent_id: agent_id, log_path: log_path} do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+      :ok = seed_settled_for_stage!(agent_id, 120_000, expired_at, 80_000)
+      stage_and_wait!(agent_id, "stage-both-cut-1", "staged cut reply")
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 1
+      assert session.handover["reason"] == "cold_cache"
+
+      assert [eval] = read_log_events(log_path, "session_handover_policy_eval")
+      assert eval["legacy_reason"] == "cold_cache"
+      assert eval["marginal_reason"] == "cold_cache"
+      assert eval["disagree"] == false
+      assert eval["evictable_tok"] == 100_004
+
+      assert [handover_log] = read_log_events(log_path, "session_handover")
+      assert handover_log["reason"] == "cold_cache"
+      assert handover_log["static_prefix_tok"] == 20_000
+      assert handover_log["evictable_tok"] == 100_004
+    end
+
+    test "SessionDelivery.stage disagree (75k/20k) emits equal 1:1 eval denominators in legacy cut vs marginal fast-path retain",
+         %{agent_id: agent_id, log_path: log_path} do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+
+      # Arm 1: marginal mode enabled -> fast-path retains (1 eval, 0 handover).
+      SystemsRuntime.put_env(:salix_agent, :test_marginal_mode, true)
+      :ok = seed_settled_for_stage!(agent_id, 75_000, expired_at, 80_000)
+      stage_and_wait!(agent_id, "stage-disagree-marginal", "marginal fast reply")
+
+      assert read!(agent_id).summary_sequence == 0
+      assert [eval_m] = read_log_events(log_path, "session_handover_policy_eval")
+      assert eval_m["legacy_reason"] == "cold_cache"
+      assert eval_m["marginal_reason"] == nil
+      assert eval_m["disagree"] == true
+      assert read_log_events(log_path, "session_handover") == []
+
+      # Arm 2: fresh agent with legacy mode -> activate_fast falls back to full -> compact_round cuts (1 eval, 1 handover).
+      legacy_agent = SalixAgent.TestSupport.new_agent_id()
+      SalixAgent.TestSupport.create_control_agent!(legacy_agent)
+      {:ok, _} = SalixAgent.Placement.ensure_started(legacy_agent, process_on_init: false)
+
+      on_exit(fn ->
+        :ok = SalixAgent.TestSupport.await_session_quiet(legacy_agent, @session)
+      end)
+
+      SystemsRuntime.put_env(:salix_agent, :test_marginal_mode, false)
+      :ok = seed_settled_for_stage!(legacy_agent, 75_000, expired_at, 80_000)
+      stage_and_wait!(legacy_agent, "stage-disagree-legacy", "legacy cut reply")
+
+      assert read!(legacy_agent).summary_sequence == 1
+      assert read!(legacy_agent).handover["reason"] == "cold_cache"
+
+      evals = read_log_events(log_path, "session_handover_policy_eval")
+      assert length(evals) == 2
+      legacy_eval = Enum.find(evals, &(&1["agent_id"] == legacy_agent))
+      assert legacy_eval["legacy_reason"] == "cold_cache"
+      assert legacy_eval["marginal_reason"] == nil
+      assert legacy_eval["disagree"] == true
+
+      handovers = read_log_events(log_path, "session_handover")
+      assert [legacy_handover] = Enum.filter(handovers, &(&1["agent_id"] == legacy_agent))
+      assert legacy_handover["reason"] == "cold_cache"
+      assert legacy_handover["static_prefix_tok"] == 20_000
+    end
+
+    test "missing stored system_prompt preserves activation config static_prefix_tok across compact_round",
+         %{agent_id: agent_id, log_path: log_path} do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+
+      # No `session_system_prompt` event stored on session; activation config supplies the live prompt.
+      :ok = seed_settled_for_stage!(agent_id, 120_000, expired_at, nil)
+      stage_and_wait!(agent_id, "stage-fallback-prompt", "fallback prompt reply")
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 1
+      assert session.handover["reason"] == "cold_cache"
+
+      assert [eval] = read_log_events(log_path, "session_handover_policy_eval")
+      assert [handover_log] = read_log_events(log_path, "session_handover")
+      assert eval["static_prefix_tok"] > 0
+      assert handover_log["static_prefix_tok"] == eval["static_prefix_tok"]
+    end
+
+    test "context_overflow recovery after marginal retain does not emit a second policy eval", %{
+      agent_id: agent_id,
+      log_path: log_path
+    } do
+      expired_at = max(1, SystemsClock.system_time(:second) - 4_000)
+      :ok = seed_for_activation!(agent_id, 75_000, expired_at)
+
+      Mock.script([
+        SalixAgent.LLM.Error.context_overflow("mock", "context_length_exceeded"),
+        {:final, "recovered"}
+      ])
+
+      _pid = passive_actor_pid(agent_id)
+      :ok = InternalSessionFleet.wake(agent_id, @session)
+
+      assert settle_until(fn ->
+               Enum.any?(
+                 read!(agent_id).messages,
+                 &((&1[:content] || &1["content"]) == "recovered")
+               )
+             end)
+
+      session = read!(agent_id)
+      assert session.summary_sequence == 1
+      assert session.handover["reason"] == "context_overflow"
+
+      assert [eval] = read_log_events(log_path, "session_handover_policy_eval")
+      assert eval["legacy_reason"] == "cold_cache"
+      assert eval["marginal_reason"] == nil
+      assert eval["disagree"] == true
+
+      assert [handover_log] = read_log_events(log_path, "session_handover")
+      assert handover_log["reason"] == "context_overflow"
+    end
+  end
 end

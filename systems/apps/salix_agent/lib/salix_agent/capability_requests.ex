@@ -295,12 +295,20 @@ defmodule SalixAgent.CapabilityRequests do
   defp expire_due(%{"request_type" => "personal_im_send", "status" => "executing"} = request) do
     response = %{"status" => "failed", "error" => "unknown_delivery_outcome_do_not_retry"}
 
+    provider_label =
+      case get_in(request, ["request_payload", "personal_im_send", "provider"]) do
+        "slack" -> "Slack"
+        "feishu" -> "Feishu"
+        "lark" -> "Lark"
+        _ -> "Feishu, Lark, or Slack"
+      end
+
     result =
       failed_result(
         "unknown_delivery_outcome_do_not_retry",
-        "The personal IM send execution lease expired after an interrupted process; delivery outcome is unknown, do NOT automatically retry sending this message.",
+        "The personal IM send execution lease expired after an interrupted process; delivery outcome is unknown, do NOT automatically retry sending this message or fall back to another messaging platform.",
         response,
-        "Message delivery outcome is unknown; please check Feishu/Lark before retrying."
+        "Message delivery outcome is unknown; please check #{provider_label} before retrying."
       )
 
     settled =
@@ -1443,8 +1451,12 @@ defmodule SalixAgent.CapabilityRequests do
   def tool_name_for_request(%{"request_type" => "task_create"}),
     do: "task.request_create"
 
-  def tool_name_for_request(%{"request_type" => "personal_im_send"}),
-    do: "personal_im.send_message"
+  def tool_name_for_request(%{"request_type" => "personal_im_send"} = request) do
+    case get_in(request, ["request_payload", "personal_im_send", "tool_name"]) do
+      name when is_binary(name) and name != "" -> name
+      _ -> "personal_im.send_message"
+    end
+  end
 
   # A phone's consent (env.android) or a simulator's (env.screen): the call that asked waits for it.
   def tool_name_for_request(%{

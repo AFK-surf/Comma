@@ -1179,7 +1179,10 @@ defmodule SalixWeb.StationTasks do
     start = resolve_start_person(tenant, group, start)
     group_station? = group_station?(group, device)
 
-    case {group_station? and blank?(start["model"]), start["runtime"], SalixWeb.StationLLM.tier()} do
+    lent? = group_station? and blank?(start["model"])
+    tier = if lent?, do: SalixWeb.StationLLM.tier(%{tenant_id: tenant, group_id: group})
+
+    case {lent?, start["runtime"], tier} do
       {false, _runtime, _tier} ->
         {:ok, start}
 

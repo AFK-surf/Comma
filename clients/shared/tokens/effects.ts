@@ -73,7 +73,13 @@ export const zIndex = {
    * context with, under the meeting recorder (50) and the app's menus and dialogs.
    */
   pictureInPicture: 40,
-  modalOverlay: 50,
+  /**
+   * Matches React Aria `useOverlayPosition`'s inline `zIndex` (`100000`) so
+   * modals and popovers sharing a portal host stack strictly in open order:
+   * a dialog opened from a popover paints above it, and a dropdown or menu
+   * opened inside that dialog paints above the dialog.
+   */
+  modalOverlay: 100000,
 } as const;
 
 export type ShadowKey = keyof typeof shadow;

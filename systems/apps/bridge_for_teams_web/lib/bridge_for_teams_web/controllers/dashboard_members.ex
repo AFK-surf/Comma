@@ -31,11 +31,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         b.status in ~w(pending_signup pending_acceptance provisioning active)
       end)
 
-    purchased_seats =
-      case TeamsAccess.coverage(org.billing_account_id, now) do
-        {:ok, %{active: true, licensed_seats: seats}} when is_integer(seats) -> seats
-        _ -> 0
-      end
+    seats = purchased_seats(org, now, member_count, admin?)
 
     pool = snapshot.pool
 
@@ -44,10 +40,8 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         "exists" => pool.exists,
         "team_workspaces_enabled" => org_team_workspaces_enabled?(org.id),
         "pool_billing_account_id" => pool.pool_billing_account_id,
-        "purchased_seats" => purchased_seats,
         "member_count" => member_count,
         "bound_member_count" => bound_member_count,
-        "over_purchased_seats" => purchased_seats > 0 and member_count > purchased_seats,
         "cft_billed_separately" => not Map.get(pool, :cft_shares_pool, false),
         "default_member_cap_credits" => pool.default_member_cap_credits,
         "credits_per_seat" => pool.credits_per_seat,
@@ -55,6 +49,7 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
         "period_start" => format_iso8601(pool.period_start),
         "period_end" => format_iso8601(pool.period_end)
       }
+      |> Map.merge(seats)
       |> maybe_put_pool_credits(admin?, pool)
 
     %{
@@ -83,6 +78,43 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
   defp org_team_workspaces_enabled?(org_id) do
     SystemsRuntime.get_env(:comma_core, :team_workspaces_enabled, false) == true or
       org_id in List.wrap(SystemsRuntime.get_env(:comma_core, :team_workspaces_org_ids, []))
+  end
+
+  defp purchased_seats(org, now, occupied, admin?) do
+    case TeamsAccess.coverage(org.billing_account_id, now) do
+      {:ok, %{self_serve: true}} ->
+        case TeamsAccess.self_serve_seat_state(org.billing_account_id) do
+          {:ok, state} ->
+            limited? = is_integer(state.limit)
+
+            %{
+              "purchased_seats" => state.purchased,
+              "occupied_seats" => occupied,
+              "remaining_seats" => if(limited?, do: max(state.limit - occupied, 0)),
+              "pending_target" => state.pending_target,
+              "pending_operation_key" => if(admin?, do: state.pending_operation_key),
+              "over_purchased_seats" => limited? and occupied > state.limit,
+              "can_invite" => admin? and (not limited? or occupied < state.limit),
+              "can_topup" => admin? and not limited?,
+              "can_manage_seats" => admin? and limited?
+            }
+
+          {:error, _} ->
+            %{
+              "purchased_seats" => nil,
+              "billing_unavailable" => true,
+              "can_invite" => false,
+              "can_topup" => false,
+              "can_manage_seats" => false
+            }
+        end
+
+      {:ok, %{active: true, licensed_seats: seats}} when is_integer(seats) ->
+        %{"purchased_seats" => seats, "over_purchased_seats" => seats > 0 and occupied > seats}
+
+      _ ->
+        %{"purchased_seats" => 0, "over_purchased_seats" => false}
+    end
   end
 
   @doc "Add a user (found or created by email) to the org with `role`."
@@ -115,6 +147,10 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
                Memberships.put_org_member(org.id, invitee.id, new_role, audit_opts(user)) do
           :ok
         else
+          {:error, {:team_seat_limit_reached, details}} ->
+            {:error, 402, "team_seat_limit_reached",
+             gettext("Buy more seats before inviting another member."), details}
+
           {:error, :teams_subscription_required} ->
             {:error, 402, "teams_subscription_required",
              gettext("Renew the Teams subscription before inviting another member."), %{}}
@@ -191,6 +227,9 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
 
         {:ok, _binding, _outcome} ->
           {:ok, "converged"}
+
+        {:error, {:team_seat_limit_reached, details}} ->
+          seat_limit_error(details)
 
         {:error, :invalid_email} ->
           {:error, 422, "invalid_email", gettext("Enter a valid email address."), %{}}
@@ -271,6 +310,14 @@ defmodule BridgeForTeamsWeb.DashboardMembers do
       end
     end
   end
+
+  defp seat_limit_error(details),
+    do:
+      {:error, 402, "team_seat_limit_reached",
+       gettext("Buy more seats before inviting another member."), details}
+
+  defp invite_write_error({:team_seat_limit_reached, details}, _message),
+    do: seat_limit_error(details)
 
   defp invite_write_error(:not_found, _message),
     do: {:error, 404, "binding_not_found", gettext("Binding not found."), %{}}

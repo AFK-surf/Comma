@@ -34,8 +34,9 @@ func TestHelmRecoveryE2E(t *testing.T) {
 		Chart: filepath.Join("testdata", "recovery-chart"), Timeout: 5 * time.Minute,
 		ValuesJSON: []byte("maintenance:\n  enabled: false\n"),
 	}
+	tracker := &preflightTrackingRunner{base: kubectl}
 	platform := KubectlPlatform{
-		Kubectl: kubectl, Helm: helm,
+		Kubectl: tracker, Helm: helm,
 		Spec: EnvironmentSpec{Environment: "e2e", Namespace: namespace, RuntimeServiceAccount: "runtime-local@local-project.iam.gserviceaccount.com"},
 	}
 
@@ -85,9 +86,14 @@ func TestHelmRecoveryE2E(t *testing.T) {
 		store := &memoryStore{exists: true, record: Record{State: state, Version: "1"}}
 		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 
+		tracker.calls = nil
 		recovered, err := engine.Recover(ctx, state.ReleaseID)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !slicesContainSubstring(tracker.calls, "bin/comma rpc Comma.Release.cmft_generation_protocol_probe_rpc()") ||
+			!slicesContainSubstring(tracker.calls, `bin/comma rpc Comma.Release.activate_cmft_generation_protocol_rpc(["comma-0"])`) {
+			t.Fatalf("missing CMFT probe or activation after restore: %v", tracker.calls)
 		}
 		if recovered.Phase != PhaseRecovered {
 			t.Fatalf("recovery phase = %q, want %q", recovered.Phase, PhaseRecovered)
@@ -107,9 +113,13 @@ func TestHelmRecoveryE2E(t *testing.T) {
 		store := &memoryStore{exists: true, record: Record{State: state, Version: "1"}}
 		engine := Engine{Store: store, Platform: platform, Now: e2eNow}
 
+		tracker.calls = nil
 		recovered, err := engine.Recover(ctx, state.ReleaseID)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if !slicesContainSubstring(tracker.calls, "bin/comma rpc Comma.Release.deactivate_cmft_generation_protocol_rpc()") {
+			t.Fatalf("missing CMFT deactivation before maintenance: %v", tracker.calls)
 		}
 		if recovered.Phase != PhaseForwardOnly || recovered.ForwardPhase != PhaseApplying {
 			t.Fatalf("post-cutover recovery = %q/%q, want forward_only/applying", recovered.Phase, recovered.ForwardPhase)
@@ -250,7 +260,7 @@ func TestHelmRepairE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := KubectlStore{Runner: kubectl, Namespace: namespace}
-	old := NewState("e2e", "broken-old", "registry.k8s.io/pause:3.10", revision.Revision, e2eNow())
+	old := NewState("e2e", "broken-old", recoveryCommaImage, revision.Revision, e2eNow())
 	old.Phase = PhaseApplying
 	old.RequiredMode = ModeOnline
 	old.ManifestDigest = "sha256:" + strings.Repeat("c", 64)

@@ -635,6 +635,8 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     }
     comma_core::Effect::VoiceCallOpen(id, _, _, _, _, _) => self.inputs.push(comma_core::Input::VoiceCallClosed(id, 0, "unsupported"))
     comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
+    comma_core::Effect::LiveControlOpen(id, _, _, _, _) => self.inputs.push(comma_core::Input::LiveControlClosed(id, 0, "unsupported"))
+    comma_core::Effect::LiveControlSend(_, _) | comma_core::Effect::LiveControlClose(_) => ()
     comma_core::Effect::MeshOpen(id, key_hex, relays, policy) => {
       match self.mesh.open(id, key_hex, relays, policy) {
         Some(inp) => self.inputs.push(inp)
@@ -657,7 +659,7 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     comma_core::Effect::MeshDuplex(id, _, _) => self.inputs.push(comma_core::Input::MeshDone(id, comma_core::MeshResult::MeshFailed("unsupported", "This app does not keep two-way streams with stations.")))
     comma_core::Effect::MeshWrite(_, _) | comma_core::Effect::MeshDuplexClose(_) | comma_core::Effect::MeshPace(_, _) | comma_core::Effect::MeshReadAck(_, _) => ()
     comma_core::Effect::MeshCancel(id) => self.mesh.cancel(id)
-    comma_core::Effect::MeshReset => self.mesh.reset()
+    comma_core::Effect::MeshReset(_) => self.mesh.reset()
     comma_core::Effect::MeshCarry(id, url, ticket) => {
       match self.mesh.carry(id, url, ticket, self.core.config().api_base_url, self.page_origin) {
         Some(inp) => self.inputs.push(inp)

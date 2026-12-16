@@ -57,6 +57,32 @@ test("the guests of a host share snapshots through its store", async () => {
       );
       return { stdout, outputs };
     };
+    const macos = "clients/apps/electron/dist/native/macos";
+    const files = [
+      "CommaMenuBarHost.app/Contents/MacOS/CommaMenuBarHost",
+      "comma-file-applications.node",
+      "comma-font-families.node",
+    ];
+    const native = {
+      FAMILY: "e2e-macos-native",
+      KEY: "e2e-macos-native-v1-a",
+      PATHS: files.map((file) => join(macos, file.split("/")[0])).join("\n"),
+    };
+    const dir = join(root, "native", macos);
+    mkdirSync(join(dir, files[0], ".."), { recursive: true });
+    for (const file of files) {
+      writeFileSync(join(dir, file), file, { mode: 0o755 });
+    }
+    await job("native", { ...native, MODE: "save" });
+    rmSync(dir, { recursive: true });
+    await job("native", { ...native, MODE: "restore", KEY: "e2e-macos-native-v1-b" });
+    assert.ok(!existsSync(dir));
+    await job("native", { ...native, MODE: "restore" });
+    for (const file of files) {
+      assert.equal(readFileSync(join(dir, file), "utf8"), file);
+    }
+    assert.ok(statSync(join(dir, files[0])).mode & 0o100);
+
     const sdk = join(root, "sdk");
     const save = async (key, content) => {
       mkdirSync(sdk, { recursive: true });

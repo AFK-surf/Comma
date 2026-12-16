@@ -4,7 +4,10 @@
 // - a new Team Workspace (its slug checked as typed; a create that did not succeed sent again under the same key, so
 //   the server resumes it; the new workspace read and selected), the invitations answered (`team-workspaces.ts`);
 // - Settings › Team Workspace: the overview and a page of members, and the writes an owner or admin makes, each then
-//   read again; leaving the organization (`team-admin.ts`);
+//   read again; leaving the organization (`team-admin.ts`); a self-serve org's seats: the first bought through
+//   Stripe's checkout, a count changed under one key per intent (the same count tried again sends the same key, so
+//   it applies once), a change waiting for payment checked under its own key, Stripe's portal; each page the server
+//   answers is opened once by the host (`team_seat_page`);
 // - a Task's always-on sandbox (1..30 days, the seats it takes; `coding.ts`, Cue #6434);
 // - Drive's System Files (`system-files.ts`): loaded whole (each root the server lists, page by page, the Router's
 //   instructions and the workspace's skills), read, written and deleted under the hash read; a file made by its path
@@ -60,6 +63,12 @@ pub enum TeamCmd {
   SetMemberCap(String, String, Int64)
   UnbindMember(String, String)
   RemoveTeamMember(String, String)
+  // Self-serve seats (workspace, seats): the first bought through Stripe's checkout; the count of a running
+  // subscription set; the change under way checked again under its own key; Stripe's portal.
+  BuySeats(String, Int64)
+  ChangeSeats(String, Int64)
+  CheckSeatChange(String)
+  OpenSeatPortal(String)
   LeaveTeam(String)
   // A Task's always-on sandbox (workspace, task; days 0 the server's default).
   ReadTaskKeepalive(String, String)
@@ -126,6 +135,10 @@ enum TeamReq {
   Members(String, Int, Int, String)
   // (workspace, change key)
   AdminWrite(String, String)
+  // (workspace, change key, the operation key sent): a seat change
+  SeatChange(String, String, String)
+  // (workspace, change key): a Stripe page to open (the first seats' checkout, the portal)
+  SeatPage(String, String)
   Leave(String)
   // (workspace/task, read | set | end)
   Keepalive(String, String, String, Int)
@@ -188,6 +201,13 @@ struct TeamState {
   write_notes : Map[String, String]
   // Team › MCP's read by workspace: loading, ready, or the server's code of a failure.
   mcp_reads : Map[String, String]
+  // Each workspace's seat change with no settled answer yet: (the seats it asks for, its operation key). Asking for
+  // the same count again sends the same key; another count is another intent, with a new key; an answer that
+  // settles it (done, or refused for good) lets it go, one whose outcome is unknown keeps it.
+  seat_intents : Map[String, (Int64, String)]
+  // The last Stripe page answered for seats (its number, its URL), for the host to open once.
+  mut seat_page : Option[(Int, String)]
+  mut seat_pages : Int
   mut ver : Int
 }
 
@@ -221,6 +241,9 @@ fn new_team_state() -> TeamState {
     changes: Map::new(),
     write_notes: Map::new(),
     mcp_reads: Map::new(),
+    seat_intents: Map::new(),
+    seat_page: None,
+    seat_pages: 0,
     ver: 0,
   }
 }
@@ -242,9 +265,12 @@ fn Core::bump_team(self : Core) -> Unit {
 fn Core::forget_team(self : Core) -> Unit {
   let e = self.team.epoch
   let v = self.team.ver
+  // (the seat pages' number keeps growing: the host has opened those it has seen, and opens only a later one)
+  let pages = self.team.seat_pages
   self.team = new_team_state()
   self.team.epoch = e + 1
   self.team.ver = v + 1
+  self.team.seat_pages = pages
 }
 
 // Whether `group` is the current workspace's (an answer for another's is dropped).
@@ -455,6 +481,16 @@ pub fn Core::team_change_note(self : Core, key : String) -> Option[String] {
   self.team.write_notes.get(key)
 }
 
+///|
+/// The last Stripe page the server answered for seats (`team-admin/seats/checkout`, `/portal`): its number, which
+/// grows by one per page, and its URL. The host opens each number once.
+pub fn Core::team_seat_page(self : Core) -> Option[(Int, String)] {
+  self.team.seat_page
+}
+
+// Codes after which a seat change's outcome is not known yet: the same count is sent again under the same key.
+let SEAT_RETRYABLE : Array[String] = ["team_seat_change_unknown", "team_seat_subscription_unavailable", "billing_unavailable", "network", "timeout", "signed_out"]
+
 // --- Commands ----------------------------------------------------------------------------------------------------------------
 
 fn Core::team_request(self : Core, method : String, path : String, body : Option[json::Json], req : TeamReq) -> Bool {
@@ -499,6 +535,21 @@ fn Core::admin_go(self : Core, ws : String, key : String, method : String, path 
     }
   }
   self.team_change_go(key, method, path, body, TeamReq::AdminWrite(ws, key))
+}
+
+fn Core::seat_change(self : Core, ws : String, n : Int64, op : String) -> Unit {
+  let key = "admin:" + ws + ":seats"
+  match self.team.changes.get(key) {
+    Some(SendState::Sending) => return
+    _ => {
+      self.team.write_notes.remove(key)
+      ()
+    }
+  }
+  match comma_protocol::team_seats_body(n, Some(op)) {
+    Ok(body) => self.team_change_go(key, "PATCH", comma_protocol::team_seats_path(ws), Some(body), TeamReq::SeatChange(ws, key, op))
+    Err(_) => self.team_refuse(key, "invalid")
+  }
 }
 
 // The page of members a workspace's Settings show, read: an answer for a page no longer shown is dropped
@@ -651,6 +702,35 @@ fn Core::on_team_cmd(self : Core, cmd : TeamCmd) -> Unit {
     // (`teamAdmin.unbindMember`, `teamAdmin.removeMember`: a DELETE with no body)
     TeamCmd::UnbindMember(ws, m) => self.admin_go(ws, "admin:" + ws + ":unbind:" + m, "DELETE", comma_protocol::team_member_path(ws, m) + "/binding", None)
     TeamCmd::RemoveTeamMember(ws, m) => self.admin_go(ws, "admin:" + ws + ":remove:" + m, "DELETE", comma_protocol::team_member_path(ws, m), None)
+    // (`admin:<ws>:seats` for a change, `admin:<ws>:seats-page` for a page; a change answered `pending` notes it)
+    TeamCmd::BuySeats(ws, n) =>
+      match comma_protocol::team_seats_body(n, None) {
+        Ok(body) => self.team_change_go("admin:" + ws + ":seats-page", "POST", comma_protocol::team_seats_path(ws) + "/checkout", Some(body), TeamReq::SeatPage(ws, "admin:" + ws + ":seats-page"))
+        Err(_) => self.team_refuse("admin:" + ws + ":seats-page", "invalid")
+      }
+    TeamCmd::OpenSeatPortal(ws) =>
+      self.team_change_go("admin:" + ws + ":seats-page", "POST", comma_protocol::team_seats_path(ws) + "/portal", Some(comma_protocol::jobj([])), TeamReq::SeatPage(ws, "admin:" + ws + ":seats-page"))
+    TeamCmd::ChangeSeats(ws, n) => {
+      let op = match t.seat_intents.get(ws) {
+        Some((target, k)) if target == n => k
+        _ => {
+          let k = self.random_id("seats")
+          t.seat_intents.set(ws, (n, k))
+          k
+        }
+      }
+      self.seat_change(ws, n, op)
+    }
+    // (the change the server holds under way, under its own key: its answer settles this workspace's intent too)
+    TeamCmd::CheckSeatChange(ws) =>
+      match t.overviews.get(ws) {
+        Some(o) =>
+          match (o.pending_target, o.pending_operation_key) {
+            (Some(n), Some(k)) => self.seat_change(ws, n, k)
+            _ => self.read_team_admin(ws)
+          }
+        None => ()
+      }
     TeamCmd::LeaveTeam(ws) => self.team_change_go("leave:" + ws, "POST", comma_protocol::team_leave_path(ws), Some(comma_protocol::jobj([])), TeamReq::Leave(ws))
     TeamCmd::ReadTaskKeepalive(ws, task) => {
       let ka_gen = self.ws_ka_gen(ws)
@@ -1027,6 +1107,44 @@ fn Core::on_team_answer(self : Core, req : TeamReq, r : Result[json::Json, (Stri
       match r {
         Ok(_) if key.ends_with(":icon") || key.contains(":general:") => self.request_workspaces()
         _ => ()
+      }
+    }
+    TeamReq::SeatChange(ws, key, op) => {
+      // (an answer is taken only whole: the key sent, the seats it holds, whether it waits for payment; anything
+      // short of that is no settled answer, and the intent stays for the same count)
+      let answer = match r {
+        Ok(v) =>
+          match (v.get_str("operation_key"), v.get_i64("quantity"), v.get_bool("pending")) {
+            (Some(k), Some(_), Some(p)) if k == op => Ok(p)
+            _ => Err(("bad_response", 0))
+          }
+        Err(e) => Err(e)
+      }
+      self.team_done(key, match answer { Ok(_) => Ok(json::Json::Null); Err(e) => Err(e) })
+      match answer {
+        Ok(pending) => {
+          t.seat_intents.remove(ws)
+          if pending {
+            t.write_notes.set(key, "pending")
+          }
+        }
+        // (an outcome not known yet keeps the intent; any other answer ends it)
+        Err((c, _)) => if !SEAT_RETRYABLE.contains(c) && c != "bad_response" { t.seat_intents.remove(ws) }
+      }
+      self.read_team_admin(ws)
+    }
+    TeamReq::SeatPage(ws, key) => {
+      self.team_done(key, r)
+      match r {
+        Ok(v) =>
+          match comma_protocol::decode_billing_session(v, "$") {
+            Ok(url) => {
+              t.seat_pages = t.seat_pages + 1
+              t.seat_page = Some((t.seat_pages, url))
+            }
+            Err(_) => t.changes.set(key, SendState::SendFailed("bad_response"))
+          }
+        Err(_) => self.read_team_admin(ws)
       }
     }
     TeamReq::Leave(ws) => {

@@ -152,6 +152,7 @@ pub struct Bridge {
   // Home's Router chat's cards: what each answers to, the marks last given, its requests followed while Home shows it
   // (group, conversation).
   home_refs : Map[String, CardRef]
+  task_ref_snapshots : Map[String, comma_app_state::TaskItem]
   mut home_marks_seen : Array[comma_app_state::CardMark]
   mut home_watching : (String, String)
   // Drive: opened this session, the listing last given, the files read (their text), the file previewed.
@@ -287,6 +288,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     more_seen: 0,
     card_refs: Map::new(),
     home_refs: Map::new(),
+    task_ref_snapshots: Map::new(),
     home_marks_seen: [],
     home_watching: ("", ""),
     uis_asked: Map::new(),
@@ -454,6 +456,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::StartCloudTask(key, words, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model, effort)))
     comma_app_state::Effect::StartWorkDeviceTask(key, words, device, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::WorkDevicePlace(model, effort, device)))
     comma_app_state::Effect::StartComputerTask(key, words, station, runtime, profile, model) => send(comma_core::CoreCmd::StartStationTask(key, "", words, station, runtime, profile, model, "", ""))
+    comma_app_state::Effect::SendSwarm(key, org, swarm, words) => send(comma_core::CoreCmd::SendSwarm(key, org, swarm, words))
     comma_app_state::Effect::SendTaskRequest(key, grant, words) => send(comma_core::CoreCmd::SendTaskRequest(key, grant, words))
     comma_app_state::Effect::KeepNewTaskChoice(place, model) => send(comma_core::CoreCmd::KeepNewTaskChoice("", place, model))
     comma_app_state::Effect::KeepNewTaskStillfailRun(dev, provider, model) => send(comma_core::CoreCmd::KeepNewTaskStillfailRun("", dev, provider, model))
@@ -705,6 +708,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.marks_seen = []
   self.watching = ("", "")
   self.home_refs.clear()
+  self.task_ref_snapshots.clear()
   self.home_marks_seen = []
   self.home_watching = ("", "")
   self.drive_opened = false
@@ -994,6 +998,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       // (Home's chat in the workspace before: its requests no longer followed, its cards forgotten)
       self.unwatch_home()
       self.home_refs.clear()
+  self.task_ref_snapshots.clear()
       self.home_marks_seen = []
       self.home_opened = false
       self.home_seen = []
@@ -1617,7 +1622,8 @@ fn thread_rows_of(
         let decoded = comma_protocol::decode_user_message(comma_protocol::strip_comma_protocol_markers(p.text))
         let parts = user_parts_of_decoded(decoded)
         let final_parts = if parts.length() > 0 || decoded.files.length() > 0 { parts } else { [comma_app_state::Part::Said(p.text)] }
-        out.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms: 0L, parts: final_parts })
+        let at_ms = if p.created_at <= 0L { 0L } else if p.created_at < 100000000000L { p.created_at * 1000L } else { p.created_at }
+        out.push(comma_app_state::Message::{ id: p.client_request_id, from: "", at_ms, parts: final_parts })
       }
       comma_core::ChatRow::Draft(d) => {
         let clean = comma_protocol::strip_comma_protocol_markers(d.text)
@@ -1627,7 +1633,7 @@ fn thread_rows_of(
       }
     }
   }
-  // (a row with no moment of its own (a send not yet taken, the reply streaming, a message without `created_at`) takes
+  // (a row with no moment of its own (an undated send, the reply streaming, a message without `created_at`) takes
   // its neighbour's, so the stamp over the thread never reads the epoch)
   let mut known = 0L
   for m in out {

@@ -6,7 +6,7 @@
 #
 # Invar's own web build (`scripts/invar web build`, release: pionc --release --target wasm32 with wasm-opt -Oz, every
 # Wasm import checked against the JS runtime, the JS glue minified when esbuild is on PATH) makes comma_web.wasm and
-# copies Invar's host (host.js, pion_host_bridge.mjs, pion_wasm_rt_web.min.mjs) and its licences. Then this script puts
+# copies Invar's host (host.js, host_webgpu.js, pion_host_bridge.mjs, pion_wasm_rt_web.min.mjs) and its licences. Then this script puts
 # in Comma's pages (web/index.html, web/task-panel.html), JS bridges, faces (Inter, Geist Mono: WOFF2, OFL), brand
 # favicon, pdfjs-dist, and web-mesh wasm32, and prints each file's size raw, gzip -9 and brotli -q 11.
 # --no-compress-report prints only the raw sizes (gzip and brotli as -): the files written are the same.
@@ -117,6 +117,12 @@ print("invar web build: wasm-opt by %s (%s), JS minified: %s, %d Wasm imports, n
     r.get("wasm_opt_by"), r.get("wasm_opt_skipped", "ran"), r.get("js_minify_ran"), r.get("imports_total", 0), r.get("elapsed_ms", 0)))
 EOF
 rm -f "$out/.invar-web-build.json"
+
+# Verify the lazy-loaded WebGPU companion was emitted beside host.js (prevents silent 404 fallback when WebGPU is enabled).
+if [ ! -s "$out/host_webgpu.js" ]; then
+  echo "build-web.sh: missing or empty $out/host_webgpu.js (expected from invar web build)" >&2
+  exit 1
+fi
 
 # Remove Invar's default _headers / _redirects (Invar's _headers sets connect-src 'self', which blocks Salix & GIS).
 rm -f "$out/_headers" "$out/_redirects" "$out/inter.woff2"
@@ -246,8 +252,8 @@ for f in comma_web.wasm host.js pion_host_bridge.mjs pion_wasm_rt_web.min.mjs st
 done
 printf '%-32s %10s %10s %10s\n' total "$total_raw" "$( [ "$compress_report" -eq 1 ] && echo "$total_gz" || echo - )" "$( [ "$total_br" -gt 0 ] && echo "$total_br" || echo - )"
 
-# Lazy-loaded Station Mesh and PDF.js assets (zero initial-load cost).
-for f in mesh-bridge.mjs mesh/comma_mesh_wasm.js mesh/comma_mesh_wasm_bg.wasm pdfjs/pdf.min.mjs pdfjs/pdf.worker.min.mjs; do
+# Lazy-loaded WebGPU companion, Station Mesh, and PDF.js assets (zero initial-load cost under default WebGL2).
+for f in host_webgpu.js mesh-bridge.mjs mesh/comma_mesh_wasm.js mesh/comma_mesh_wasm_bg.wasm pdfjs/pdf.min.mjs pdfjs/pdf.worker.min.mjs; do
   if [ -f "$out/$f" ]; then
     raw="$(wc -c < "$out/$f" | tr -d ' ')"
     g="$(gz "$out/$f")"

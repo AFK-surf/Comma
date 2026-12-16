@@ -307,6 +307,15 @@ pub struct TeamFeed {
   pub seats_purchased : Option[Int]
   pub seats_occupied : Int
   pub seats_over : Bool
+  // An org that sells its seats itself (teamSeats.ts `seatState`): whether the person may buy or change them, the
+  // seat subscription's Stripe status ("" none runs: the first seats are bought by checkout), the most members it
+  // may have now (None: not limited by seats), and a change under way (the count it asks for, whether it adds seats,
+  // whether the person may check it again). `can_invite` false: every seat is taken.
+  pub seats_manage : Bool
+  pub seat_status : String
+  pub seat_cap : Option[Int]
+  pub seats_pending : Option[(Int, Bool, Bool)]
+  pub can_invite : Bool
   pub console_url : String
   // The default monthly cap of a member (None: none).
   pub default_cap : Option[Int64]
@@ -358,6 +367,11 @@ pub let team_none : TeamFeed = TeamFeed::{
   seats_purchased: None,
   seats_occupied: 0,
   seats_over: false,
+  seats_manage: false,
+  seat_status: "",
+  seat_cap: None,
+  seats_pending: None,
+  can_invite: true,
   console_url: "",
   default_cap: None,
   members: [],
@@ -905,10 +919,9 @@ pub enum SpanRead {
 pub let media_part_max : Int = 8388608
 
 ///|
-/// The media type a message's attachment plays in place as (runtime-files/inlineMedia.ts `inlineMediaTypeOf`, its
-/// videos): `video/mp4` or `video/webm`, else "" (a file card). Its name's extension and its declared type must agree
+/// A message attachment's inline type (inlineMedia.ts `inlineMediaTypeOf`), else a file card. Name and MIME must agree
 /// where both are said; an undeclared type (`""`, `application/octet-stream`) goes by the name alone.
-pub fn inline_video_type(name : String, mime : String) -> String {
+pub fn inline_media_type(name : String, mime : String) -> String {
   // (`inlineMediaName`: a locator-shaped name keeps its type in the path, not the query)
   let mut cut = name.length()
   for i in 0..<name.length() {
@@ -918,42 +931,81 @@ pub fn inline_video_type(name : String, mime : String) -> String {
       break
     }
   }
-  let bare = name.slice(0, cut).trim(" \t\r\n").to_string()
+  let bare = name.slice(0, cut).trim(" \t\n\u{b}\u{c}\r\u{a0}\u{feff}").to_string()
+  // (`inlineMediaBasename`: only the last `/` or `\` segment's dot past its first character is a suffix)
+  let mut base = 0
   let mut dot = -1
   for i in 0..<bare.length() {
-    if bare.code_unit_at(i) == 0x2E {
+    let c = bare.code_unit_at(i)
+    if c == 0x2F || c == 0x5C {
+      base = i + 1
+      dot = -1
+    } else if c == 0x2E {
       dot = i
     }
   }
-  let has_ext = dot > 0
-  let by_ext = if has_ext {
+  media_type_for_suffix(bare, if dot > base { dot } else { -1 }, mime)
+}
+
+fn media_type_for_suffix(bare : String, dot : Int, mime : String) -> String {
+  let by_ext = if dot >= 0 {
     match lower_ascii(bare.slice(dot + 1, bare.length())) {
       "mp4" | "m4v" => "video/mp4"
       "webm" => "video/webm"
-      // (a picture's: never played)
-      "png" | "jpg" | "jpeg" | "gif" | "webp" => "image"
+      "png" => "image/png"
+      "jpg" | "jpeg" => "image/jpeg"
+      "gif" => "image/gif"
+      "webp" => "image/webp"
       _ => ""
     }
   } else {
     ""
   }
   let declared = lower_ascii(cut_at(mime, 0x3B).0.trim(" \t\r\n").to_string())
-  let undeclared = declared == "" || declared == "application/octet-stream"
-  let typed = if undeclared {
-    by_ext
-  } else {
-    match declared {
-      "video/mp4" | "video/x-m4v" => "video/mp4"
-      "video/webm" => "video/webm"
-      "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" => "image"
-      _ => ""
+  let typed = match declared {
+    "" | "application/octet-stream" => by_ext
+    "video/x-m4v" => "video/mp4"
+    "image/jpg" => "image/jpeg"
+    "video/mp4" | "video/webm" | "image/png" | "image/jpeg" | "image/gif" | "image/webp" => declared
+    _ => ""
+  }
+  if dot >= 0 && by_ext != typed { "" } else { typed }
+}
+
+pub fn inline_video_type(name : String, mime : String) -> String {
+  let t = inline_media_type(name, mime)
+  if t.starts_with("video/") { t } else { "" }
+}
+
+pub fn inline_image_type(name : String, mime : String) -> String {
+  let t = inline_media_type(name, mime)
+  if t.starts_with("image/") { t } else { "" }
+}
+
+// Both file and image blocks can carry a picture (imagePreviewRefs.ts `eligibleRemoteImage`): a name, a size of 0
+// (unknown) or 1..=`attachment_max_bytes` (a negative one is a declared empty or invalid size), an allowed type.
+pub fn chat_file_previews_as_image(f : ChatFile) -> Bool {
+  !f.local && f.name != "" && f.size >= 0L && f.size <= attachment_max_bytes && inline_image_type(f.name, f.mime) != ""
+}
+
+pub fn chat_image_response_valid(name : String, bytes_len : Int, response_mime : String) -> Bool {
+  if bytes_len <= 0 {
+    return false
+  }
+  // Chat.#readMessageImage checks the literal final component, including a leading dot.
+  let mut dot = -1
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 0x2E {
+      dot = i
+    } else if c == 0x2F || c == 0x5C {
+      dot = -1
     }
   }
-  if typed == "" || typed == "image" || (!undeclared && has_ext && by_ext != typed) {
-    ""
-  } else {
-    typed
+  if dot + 1 == name.length() {
+    dot = -1
   }
+  media_type_for_suffix(name, dot, response_mime).starts_with("image/")
 }
 
 ///|
@@ -1350,6 +1402,8 @@ pub enum MoreFeed {
   TaskOrders(Array[(String, Array[String])])
   // What each Task's card wears beside its title (its labels, origin, pull request, Loop …), by Task.
   TaskMeta(Array[TaskMeta])
+  // Snapshots carried on `conversation_ref` message blocks, used when a referenced Task is not in `tasks`.
+  TaskRefSnapshots(Array[TaskItem])
   // Each followed running Task's Worker's latest step, in words, by Task (TaskSteps, taskSteps.tsx).
   TaskSteps(Array[(String, String)])
   // Task ids whose bound Worker is actively working now (`task_participant_statuses`: `bound_worker` active).
@@ -1815,6 +1869,12 @@ pub enum MoreCmd {
   // (member: their company workspace suspended, the membership kept)
   PauseMember(String)
   RemoveTeamMember(String)
+  // A self-serve org's seats: the first bought through Stripe's checkout (seats), the count set (seats), the change
+  // waiting for payment checked under its own key, and Stripe's portal (TeamSettingsMembersTab.tsx `seatSection`).
+  BuySeats(Int64)
+  ChangeSeats(Int64)
+  CheckSeatChange
+  OpenSeatPortal
   LeaveTeam
   ReadInvitations
   // (binding_id, binding_version)
@@ -1910,6 +1970,8 @@ pub enum MoreCmd {
   // A screen's selection staged with its picture (draftSelections.ts, `about.kind` "screen"): its thread, its
   // picture's attachment key (a paste's), what the person wrote about it, and which screen it is; gone with its picture.
   StageScreenNote(DraftScreenNote)
+  // A staged selection let go of by its key (an element staged with no picture: its tile's ×, or sent).
+  DropScreenNote(String)
   // A composer's file whose upload failed, sent again (its key: a paste's or a drop's own, a pick's `picked_key`).
   RetryAttachment(String)
   // The composer's unsent words for a thread ("" none): kept apart per thread and on the device until sent.
@@ -2271,6 +2333,7 @@ pub struct MoreState {
   task_previews : signals::Signal[Array[(String, TaskPreviewState)]]
   task_orders : signals::Signal[Array[(String, Array[String])]]
   task_meta : signals::Signal[Array[TaskMeta]]
+  task_ref_snapshots : signals::Signal[Array[TaskItem]]
   task_steps : signals::Signal[Array[(String, String)]]
   active_workers : signals::Signal[Array[String]]
   tasks_load : signals::Signal[TasksLoad]
@@ -2348,10 +2411,11 @@ pub fn AppModel::pasted_for(self : AppModel, thread : String) -> Attachments {
 }
 
 ///|
-/// A screen's selection staged in a thread's composer (draftSelections.ts `ChatDraftSelection`, `about.kind`
-/// "screen"): the thread, its picture's attachment key, what the person wrote about it, the computer's device id and
-/// the screen's id (`display`, `android:<serial>`, `simulator:<udid>`; either "": no line names it), the screen's name
-/// ("" none) and when its frame was held (`at`, Unix ms).
+/// A screen's or a page element's selection staged in a thread's composer (draftSelections.ts `ChatDraftSelection`,
+/// `about.kind` "screen" or "element"): the thread, its picture's attachment key (an element with no picture: a key of
+/// its own, `element_key_prefix`, its tile the composer's), what the person wrote about it, the computer's device id
+/// and the screen's id (`display`, `android:<serial>`, `simulator:<udid>`; either "": no line names it), the screen's
+/// name ("" none), when its frame was held (`at`, Unix ms), and for an element what it is on its page.
 #derive(Eq)
 pub struct DraftScreenNote {
   pub thread : String
@@ -2361,7 +2425,31 @@ pub struct DraftScreenNote {
   pub screen : String
   pub name : String
   pub at_ms : Int64
+  pub element : Option[DraftElement]
 }
+
+///|
+/// An element picked on a page of the Chat Sidebar's browser (`BrowserSidebarInspectedElement` with its pick's id and
+/// page): the pick's id, the page's title ("" none) and address, the element's selector, tag, allowed attributes (name,
+/// value), its box in the page's CSS pixels (left, top, width, height), its visible text and sanitized HTML, and
+/// whether a picture of it goes with it (one not on screen has none).
+#derive(Eq)
+pub struct DraftElement {
+  pub inspection_id : String
+  pub title : String
+  pub url : String
+  pub selector : String
+  pub tag : String
+  pub attributes : Array[(String, String)]
+  pub rect : (Double, Double, Double, Double)
+  pub text : String
+  pub html : String
+  pub pictured : Bool
+}
+
+///|
+/// What starts the key of an element staged with no picture: no file is it, its tile the composer's own.
+pub let element_key_prefix : String = "inspected-element-"
 
 ///|
 /// `encodeURIComponent` of `s`: its UTF-8 bytes, letters, digits and -_.!~*'() kept, every other one `%XX`.
@@ -2423,45 +2511,164 @@ pub fn shared_screen_file_name(at_ms : Int64, marked : Bool) -> String {
   "screen-" + t.slice(0, 2).to_string() + t.slice(3, 5).to_string() + t.slice(6, 8).to_string() + (if marked { "-marked" } else { "" }) + ".png"
 }
 
+// (draftSelections.ts `pictureName`: selection `i`'s picture among `count`)
+fn selection_picture_name(x : DraftScreenNote, i : Int, count : Int) -> String {
+  let base = if x.element is Some(_) { "inspected-element" } else { "screen" }
+  if count == 1 { base + ".png" } else { base + "-" + (i + 1).to_string() + ".png" }
+}
+
 ///|
-/// The name each staged screen's picture goes with the message as (draftSelections.ts `pictureName`): `screen.png`
-/// where it is the only selection, numbered as its note is where there are several (`screen-2.png`); by its key.
+/// The name each staged selection's picture goes with the message as (draftSelections.ts `pictureName`): `screen.png`
+/// or `inspected-element.png` where it is the only selection, numbered as its note is where there are several
+/// (`screen-2.png`); by its key.
 pub fn screen_picture_names(notes : Array[DraftScreenNote]) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   for i, x in notes {
-    out.push((x.key, if notes.length() == 1 { "screen.png" } else { "screen-" + (i + 1).to_string() + ".png" }))
+    out.push((x.key, selection_picture_name(x, i, notes.length())))
   }
   out
 }
 
+// (an element staged with no picture: no file of the thread's is it)
+fn unpictured(x : DraftScreenNote) -> Bool {
+  match x.element {
+    Some(e) => !e.pictured
+    None => false
+  }
+}
+
 ///|
-/// The screens' selections staged in `thread`'s composer whose pictures are among `keys`, in the order they were
-/// staged.
+/// The selections staged in `thread`'s composer whose pictures are among `keys`, and its elements staged with none,
+/// in the order they were staged.
 pub fn AppModel::screen_notes_for(self : AppModel, thread : String, keys : Array[String]) -> Array[DraftScreenNote] {
   let out : Array[DraftScreenNote] = []
   for x in self.more.screen_notes.get() {
-    if x.thread == thread && keys.contains(x.key) {
+    if x.thread == thread && (keys.contains(x.key) || unpictured(x)) {
       out.push(x)
     }
   }
   out
 }
 
-// (`maxNoteLength`: a note longer is cut there)
+///|
+/// The elements staged with no picture in `thread`'s composer: tiles of their own, gone as the message goes.
+pub fn AppModel::unpictured_elements_for(self : AppModel, thread : String) -> Array[DraftScreenNote] {
+  let out : Array[DraftScreenNote] = []
+  for x in self.more.screen_notes.get() {
+    if x.thread == thread && unpictured(x) {
+      out.push(x)
+    }
+  }
+  out
+}
+
+// (`maxNoteLength`: a note longer is cut there; `maxElementTextLength`, `maxHtmlLength`: an element's text and HTML,
+// each element's share of them where there are several, no less than `minElementShare`)
 let screen_note_most : Int = 4000
 
+let element_text_most : Int = 2000
+
+let element_html_most : Int = 4000
+
+let element_share_least : Int = 400
+
+// (draftSelections.ts `clipped`)
+fn clipped_to(s : String, most : Int) -> String {
+  if s.length() <= most { s } else { s.slice(0, most).to_string() + "\n...[truncated]" }
+}
+
+// (`escapedAttribute`: an XML attribute's value)
+fn xml_attribute(s : String) -> String {
+  s.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+// (`rounded`: to a tenth, as JavaScript's `String` writes it: `12`, `12.5`, `-0.5`)
+fn tenths(v : Double) -> String {
+  let r = (v * 10.0 + 0.5).floor().to_int()
+  let a = if r < 0 { -r } else { r }
+  (if r < 0 { "-" } else { "" }) + (a / 10).to_string() + (if a % 10 != 0 { "." + (a % 10).to_string() } else { "" })
+}
+
+// (what a page wrote, its `<` before the tags the element's context is wrapped in written `&lt;`: no page can end the
+// `<user-reminder>` early or open another, so the chat still takes the whole context off the message it shows)
+fn page_said(s : String) -> String {
+  let mut out = s
+  for tag in ["user-reminder", "browser_element_context", "browser-element-inspection"] {
+    out = out.replace("</" + tag, "&lt;/" + tag).replace("<" + tag, "&lt;" + tag)
+  }
+  out
+}
+
+// (`elementLines`: what the agent reads of one picked element, `picture` its picture's name ("" none), one of `count`;
+// all of it but the picture's name the page's (`page_said`))
+fn element_lines(lines : Array[String], el : DraftElement, picture : String, count : Int) -> Unit {
+  let attrs : Array[(String, String)] = []
+  for a in el.attributes {
+    attrs.push((page_said(a.0), page_said(a.1)))
+  }
+  let e = DraftElement::{ ..el, title: page_said(el.title), url: page_said(el.url), selector: page_said(el.selector), tag: page_said(el.tag), attributes: attrs, text: page_said(el.text), html: page_said(el.html) }
+  let share = fn(most : Int) {
+    let least = if most < element_share_least { most } else { element_share_least }
+    if most / count > least { most / count } else { least }
+  }
+  let title = js_trim(e.title)
+  if title != "" {
+    lines.push("Page title: " + title)
+  }
+  lines.push("Page URL: " + e.url)
+  lines.push("Selector: " + e.selector)
+  lines.push("Tag: " + e.tag)
+  let names : Array[String] = []
+  for a in e.attributes {
+    names.push(a.0)
+  }
+  names.sort()
+  let attributes : Array[String] = []
+  for n in names {
+    for a in e.attributes {
+      if a.0 == n {
+        attributes.push(a.0 + "=" + a.1)
+        break
+      }
+    }
+  }
+  if attributes.length() > 0 {
+    lines.push("Attributes: " + attributes.join(", "))
+  }
+  let (x, y, w, h) = e.rect
+  lines.push("Bounding rect: x=" + tenths(x) + ", y=" + tenths(y) + ", width=" + tenths(w) + ", height=" + tenths(h))
+  if picture != "" {
+    lines.push("Screenshot: attached as " + picture)
+  }
+  let text = js_trim(e.text)
+  if text != "" {
+    lines.push("")
+    lines.push("Element text:")
+    lines.push(clipped_to(text, share(element_text_most)))
+  }
+  let html = js_trim(e.html)
+  if html != "" {
+    lines.push("")
+    lines.push("Element HTML excerpt:")
+    lines.push("```html")
+    lines.push(clipped_to(html, share(element_html_most)))
+    lines.push("```")
+  }
+}
+
 ///|
-/// The message's words with the screens' selections folded in after them (`composeMessageWithSelections`): one
-/// selection's note as it is, several numbered as their pictures are (`1. …`), then a line naming each screen once by
-/// its link (`shared_screen_line`, in the order first staged), each part a blank line apart; none, the words.
+/// The message's words with the selections folded in after them (`composeMessageWithSelections`): one selection's
+/// note as it is, several numbered as their pictures are (`1. …`), then a line naming each screen once by its link
+/// (`shared_screen_line`, in the order first staged), and last, for the agent alone, what the picked elements are on
+/// their pages (`<browser_element_context>` in a `<user-reminder>`, which the chat takes off the message it shows),
+/// each part a blank line apart; none, the words.
 pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote]) -> String {
   if notes.length() == 0 {
     return words
   }
   let said : Array[String] = []
   for i, x in notes {
-    let t = js_trim(x.note)
-    let n = if t.length() <= screen_note_most { t } else { t.slice(0, screen_note_most).to_string() + "\n...[truncated]" }
+    let n = clipped_to(js_trim(x.note), screen_note_most)
     said.push(if notes.length() == 1 { n } else { (i + 1).to_string() + ". " + n })
   }
   let parts : Array[String] = []
@@ -2484,6 +2691,29 @@ pub fn compose_with_screen_notes(words : String, notes : Array[DraftScreenNote])
   }
   if screens.length() > 0 {
     parts.push(screens.join("\n"))
+  }
+  let elements : Array[(Int, DraftScreenNote, DraftElement)] = []
+  for i, x in notes {
+    match x.element {
+      Some(e) => elements.push((i, x, e))
+      None => ()
+    }
+  }
+  if elements.length() > 0 {
+    let lines = ["<user-reminder>", "<browser-element-inspection id=\"" + xml_attribute(elements[0].2.inspection_id) + "\" />", "<browser_element_context>"]
+    for at, el in elements {
+      let (i, x, e) = el
+      if at > 0 {
+        lines.push("")
+      }
+      if notes.length() > 1 {
+        lines.push("Selection " + (i + 1).to_string() + " of " + notes.length().to_string())
+      }
+      element_lines(lines, e, if e.pictured { selection_picture_name(x, i, notes.length()) } else { "" }, elements.length())
+    }
+    lines.push("</browser_element_context>")
+    lines.push("</user-reminder>")
+    parts.push(lines.join("\n"))
   }
   parts.join("\n\n")
 }
@@ -2787,6 +3017,7 @@ pub fn MoreState::new() -> MoreState {
     task_previews: signals::signal([]),
     task_orders: signals::signal([]),
     task_meta: signals::signal([]),
+    task_ref_snapshots: signals::signal([]),
     task_steps: signals::signal([]),
     active_workers: signals::signal([]),
     tasks_load: signals::signal(tasks_load_none),
@@ -2868,6 +3099,7 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.task_previews.set([])
   self.task_orders.set([])
   self.task_meta.set([])
+  self.task_ref_snapshots.set([])
   self.task_steps.set([])
   self.active_workers.set([])
   self.tasks_load.set(tasks_load_none)
@@ -2917,6 +3149,8 @@ pub fn team_write_key(c : MoreCmd) -> Option[String] {
     MoreCmd::SetMemberCap(id, _) => Some("cap:" + id)
     MoreCmd::PauseMember(id) => Some("unbind:" + id)
     MoreCmd::RemoveTeamMember(id) => Some("remove:" + id)
+    MoreCmd::ChangeSeats(_) | MoreCmd::CheckSeatChange => Some("seats")
+    MoreCmd::BuySeats(_) | MoreCmd::OpenSeatPortal => Some("seats-page")
     _ => None
   }
 }
@@ -2969,7 +3203,7 @@ pub fn more_busy_key(c : MoreCmd) -> Option[String] {
     MoreCmd::SetKeepalive(t, _) | MoreCmd::EndKeepalive(t) => Some("keepalive:" + t)
     MoreCmd::ReleaseWorkspaceKeepalive => Some("keepalive:ws")
     MoreCmd::CreateTeam(_, _) => Some("team:create")
-    MoreCmd::Invite(_, _) | MoreCmd::SetRole(_, _) | MoreCmd::SetMemberCap(_, _) | MoreCmd::PauseMember(_) | MoreCmd::RemoveTeamMember(_) =>
+    MoreCmd::Invite(_, _) | MoreCmd::SetRole(_, _) | MoreCmd::SetMemberCap(_, _) | MoreCmd::PauseMember(_) | MoreCmd::RemoveTeamMember(_) | MoreCmd::BuySeats(_) | MoreCmd::ChangeSeats(_) | MoreCmd::CheckSeatChange | MoreCmd::OpenSeatPortal =>
       match team_write_key(c) {
         Some(k) => Some("team:" + k)
         None => None
@@ -3391,10 +3625,15 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::Lost(l) => s.lost.set(l)
     MoreFeed::Attachments(a) => {
       s.attachments_bridged = true
-      // (a screen's note whose picture is no longer among its thread's files goes: sent, taken away, refused)
+      // (a screen's note whose picture is no longer among its thread's files goes: sent, taken away, refused; an
+      // element's with none stays till it goes itself)
       let notes = signals::untracked(fn() { s.screen_notes.get() })
       let kept_notes : Array[DraftScreenNote] = []
       for x in notes {
+        if unpictured(x) {
+          kept_notes.push(x)
+          continue
+        }
         for d in a.of(x.thread).items {
           if d.key == x.key {
             kept_notes.push(x)
@@ -3506,6 +3745,7 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
     MoreFeed::TaskPreviews(tp) => s.task_previews.set(tp)
     MoreFeed::TaskOrders(to) => s.task_orders.set(to)
     MoreFeed::TaskMeta(ms) => if signals::untracked(fn() { s.task_meta.get() }) != ms { s.task_meta.set(ms) }
+    MoreFeed::TaskRefSnapshots(ss) => if signals::untracked(fn() { s.task_ref_snapshots.get() }) != ss { s.task_ref_snapshots.set(ss) }
     MoreFeed::TaskSteps(ss) => if signals::untracked(fn() { s.task_steps.get() }) != ss { s.task_steps.set(ss) }
     MoreFeed::ActiveWorkers(ws) => if signals::untracked(fn() { s.active_workers.get() }) != ws { s.active_workers.set(ws) }
     MoreFeed::TasksLoad(l) => if signals::untracked(fn() { s.tasks_load.get() }) != l { s.tasks_load.set(l) }
@@ -3651,7 +3891,7 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
     MoreCmd::ForgetCreatedKey => s.channels.set(ChannelsFeed::{ ..signals::untracked(fn() { s.channels.get() }), created: None })
     MoreCmd::LeaveTeam => s.team.set(TeamFeed::{ ..signals::untracked(fn() { s.team.get() }), leave_failed: "" })
     // (a member write sent again: what the last one of its key said is let go, so its answer is read as its own)
-    MoreCmd::Invite(_, _) | MoreCmd::SetRole(_, _) | MoreCmd::SetMemberCap(_, _) | MoreCmd::PauseMember(_) | MoreCmd::RemoveTeamMember(_) =>
+    MoreCmd::Invite(_, _) | MoreCmd::SetRole(_, _) | MoreCmd::SetMemberCap(_, _) | MoreCmd::PauseMember(_) | MoreCmd::RemoveTeamMember(_) | MoreCmd::BuySeats(_) | MoreCmd::ChangeSeats(_) | MoreCmd::CheckSeatChange | MoreCmd::OpenSeatPortal =>
       match team_write_key(c) {
         Some(k) => {
           let t = signals::untracked(fn() { s.team.get() })
@@ -3702,6 +3942,19 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
       let next = signals::untracked(fn() { s.screen_notes.get() }).copy()
       next.push(note)
       s.screen_notes.set(next)
+      return []
+    }
+    MoreCmd::DropScreenNote(key) => {
+      let notes = signals::untracked(fn() { s.screen_notes.get() })
+      let keep : Array[DraftScreenNote] = []
+      for x in notes {
+        if x.key != key {
+          keep.push(x)
+        }
+      }
+      if keep.length() != notes.length() {
+        s.screen_notes.set(keep)
+      }
       return []
     }
     MoreCmd::StageSnippet(thread, text, source, app_id, url) => {

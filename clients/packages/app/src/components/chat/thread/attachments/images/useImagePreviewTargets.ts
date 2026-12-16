@@ -1,15 +1,11 @@
 import { useMemo } from "react";
 import type { ChatAttachment, ChatImagePreviewRef } from "@comma/core/chat";
-import { draftUploadPreviewRef, isGroupImagePreviewPath } from "@comma/core/chat";
+import { draftUploadPreviewRef } from "@comma/core/chat";
 import {
   isLocalFilePreviewRef,
   type LocalFilePreviewLoader,
 } from "../useLocalFilePreviews";
-import {
-  agentBlobImagePreviewRef,
-  imagePreviewRefKey,
-  messageImagePreviewRef,
-} from "./imagePreviewRefs";
+import { imagePreviewRefKey, resolveRemoteImagePreviewRef } from "./imagePreviewRefs";
 
 export type ImagePreviewTargets = ReturnType<typeof useImagePreviewTargets>;
 
@@ -26,74 +22,68 @@ export function useImagePreviewTargets({
   onPreviewLocalFile: LocalFilePreviewLoader | undefined;
   showImages: boolean;
 }) {
-  // An image needs a byte source to join the group: one with none (a platform
-  // send recorded by name only) would hold the placeholder open forever, so it
-  // shows as a file card instead.
-  const imagePositions = useMemo(
-    () =>
-      new Set(
-        attachments.flatMap((attachment, position) =>
-          (attachment.blockType === "image" &&
-            imagePreviewRef(attachment, messageId) !== undefined) ||
-          (inlineMediaSection &&
-            onPreviewLocalFile !== undefined &&
-            agentBlobImagePreviewRef(attachment) !== undefined)
-            ? [position]
-            : []
-        )
-      ),
-    [attachments, inlineMediaSection, messageId, onPreviewLocalFile]
-  );
-  const previewImages = useMemo(
+  // Resolve every eligible image once so `imagePositions` and `previewImages`
+  // can never disagree (a position in the group with no previewRef would hold
+  // the group placeholder open forever).
+  const resolved = useMemo(
     () =>
       attachments.flatMap((attachment, position) => {
-        const previewRef = imagePreviewRef(attachment, messageId);
-        if (
-          !showImages ||
-          !imagePositions.has(position) ||
-          !previewRef ||
-          !onPreviewLocalFile
-        ) {
-          return [];
-        }
-        return [
-          {
+        const previewRef = resolveImagePreviewRef(
+          attachment,
+          messageId,
+          inlineMediaSection,
+          onPreviewLocalFile !== undefined
+        );
+        return previewRef ? [{ attachment, position, previewRef }] : [];
+      }),
+    [attachments, inlineMediaSection, messageId, onPreviewLocalFile]
+  );
+
+  const imagePositions = useMemo(
+    () => new Set(resolved.map(({ position }) => position)),
+    [resolved]
+  );
+
+  const previewImages = useMemo(
+    () =>
+      showImages && onPreviewLocalFile
+        ? resolved.map(({ attachment, position, previewRef }) => ({
             attachment,
             key: `${messageId}:${position}:${imagePreviewRefKey(previewRef)}`,
             previewRef,
             position,
-          },
-        ];
-      }),
-    [attachments, imagePositions, messageId, onPreviewLocalFile, showImages]
+          }))
+        : [],
+    [messageId, onPreviewLocalFile, resolved, showImages]
   );
+
   return { imagePositions, previewImages };
 }
 
 /**
- * Where an image attachment's bytes can be read from, if anywhere: what it names, else its place in message
- * `messageId`.
+ * Where an attachment's inline image bytes can be read from, if anywhere:
+ * - An image block reads from its in-flight upload, its message attachment
+ *   slot (authorized for every reader of the conversation), an agent blob, or
+ *   a local/group file path.
+ * - In an undivided agent section with a preview loader, a file block admitted
+ *   by the inline-media allowlist reads from its message attachment slot first,
+ *   else its agent blob.
  */
-function imagePreviewRef(
+function resolveImagePreviewRef(
   attachment: ChatAttachment,
-  messageId: string
+  messageId: string,
+  inlineMediaSection: boolean,
+  hasLoader: boolean
 ): ChatImagePreviewRef | undefined {
-  // An image still uploading shows from the bytes the core holds.
-  const uploadingRef = attachment.uploadingId
-    ? draftUploadPreviewRef(attachment.uploadingId)
-    : undefined;
-  const previewRef =
-    agentBlobImagePreviewRef(attachment) ??
-    uploadingRef ??
-    attachment.localFileRef ??
-    attachment.workspacePath;
-  if (
-    typeof previewRef === "string" &&
-    previewRef !== uploadingRef &&
-    !isLocalFilePreviewRef(previewRef) &&
-    !isGroupImagePreviewPath(previewRef)
-  ) {
-    return messageImagePreviewRef(attachment, messageId);
+  if (attachment.blockType !== "image") {
+    if (!inlineMediaSection || !hasLoader) return undefined;
+    return resolveRemoteImagePreviewRef(attachment, messageId, true);
   }
-  return previewRef || messageImagePreviewRef(attachment, messageId);
+  if (attachment.uploadingId) return draftUploadPreviewRef(attachment.uploadingId);
+  const remoteRef = resolveRemoteImagePreviewRef(attachment, messageId);
+  if (remoteRef) return remoteRef;
+  if (attachment.localFileRef && isLocalFilePreviewRef(attachment.localFileRef)) {
+    return attachment.localFileRef;
+  }
+  return undefined;
 }

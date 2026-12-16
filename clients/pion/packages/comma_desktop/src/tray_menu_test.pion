@@ -77,13 +77,20 @@ test "a right click on the tray icon opens and closes the panel as a left click 
   guard said is Some(ev) else { panic("tray_menu_test: a secondary click's tray_activate not read") }
   let open = fn() { signals::untracked(fn() { host.open_sig.get() }) }
   debug_assert(host.on_activate(ev, 1000L, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "a right click opens the panel")
+  debug_assert(host.last_activate_reason == "opened" && host.last_activate_since_close_ms == -1L, "opened diagnostic")
   // (the panel open, the right click again: it closes)
   debug_assert(!host.on_activate(ev, 2000L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "a right click on the open panel closes it")
+  debug_assert(host.last_activate_reason == "toggled_closed" && host.last_activate_since_close_ms == -1L, "toggled_closed diagnostic")
   debug_assert(host.on_activate(ev, 3000L, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "and opens it again")
+  debug_assert(host.last_activate_reason == "opened" && host.last_activate_since_close_ms == 1000L, "opened diagnostic")
   // (the panel had the keys: the click on the icon blurs it first; the click that follows is the same act, never a reopen)
   debug_assert(host.on_blur(42, 4000L) && !open(), "the blur closes it")
   debug_assert(!host.on_activate(ev, 4000L + TRAY_RECLICK_DEBOUNCE_MS - 1L, m, comma_app::tray_menu_extras_default, no_dispatch) && !open(), "the right click right behind the blur does not reopen it")
+  debug_assert(host.last_activate_reason == "debounced" && host.last_activate_since_close_ms == TRAY_RECLICK_DEBOUNCE_MS - 1L, "debounced diagnostic")
   debug_assert(host.on_activate(ev, 4000L + TRAY_RECLICK_DEBOUNCE_MS, m, comma_app::tray_menu_extras_default, no_dispatch) && open(), "a later right click opens it")
+  let failed = TrayMenuHost::new(ports=TrayPanelPorts::{ ..ports, open: fn(_spec : String) { 0 } })
+  debug_assert(!failed.on_activate(ev, 5000L, m, comma_app::tray_menu_extras_default, no_dispatch), "native open failed")
+  debug_assert(failed.last_activate_reason == "open_failed" && failed.last_activate_since_close_ms == -1L, "open failure diagnostic")
 }
 
 test "the tray's panel takes no click while hidden: made letting clicks through, its card's rect set before it shows and takes clicks, lets them through before it hides" {

@@ -121,6 +121,9 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     now = SystemsClock.utc_now()
 
     case BillingCore.TeamsAccess.coverage(org.billing_account_id, now) do
+      {:ok, %{self_serve: true}} ->
+        self_serve_billing(org)
+
       {:ok, %{managed: false}} ->
         {nil,
          %{
@@ -201,6 +204,54 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
       {:error, _} ->
         {%{"active" => false, "licensed_seats" => 0, "available" => false},
          %{"mode" => "managed"}}
+    end
+  end
+
+  defp self_serve_billing(org) do
+    occupied = BridgeForTeams.Memberships.count_org_members(org.id)
+
+    case BillingCore.TeamsAccess.self_serve_seat_state(org.billing_account_id) do
+      {:ok, %{limit: :unlimited}} ->
+        {nil,
+         %{
+           "mode" => "unmanaged",
+           "billing_tier" => "self_serve",
+           "member_count" => occupied,
+           "purchased_seats" => 0,
+           "occupied_seats" => occupied,
+           "can_invite" => true,
+           "can_topup" => true,
+           "can_manage_seats" => false
+         }}
+
+      {:ok, state} ->
+        {nil,
+         %{
+           "mode" => "unmanaged",
+           "billing_tier" => "self_serve",
+           "member_count" => occupied,
+           "purchased_seats" => state.purchased,
+           "occupied_seats" => occupied,
+           "remaining_seats" => max(state.limit - occupied, 0),
+           "pending_target" => state.pending_target,
+           "pending_operation_key" => state.pending_operation_key,
+           "subscription_status" => state.subscription_status,
+           "can_invite" => occupied < state.limit,
+           "can_topup" => false,
+           "can_manage_seats" => true
+         }}
+
+      {:error, _} ->
+        {nil,
+         %{
+           "mode" => "unmanaged",
+           "billing_tier" => "self_serve",
+           "member_count" => occupied,
+           "billing_unavailable" => true,
+           "can_invite" => false,
+           "can_topup" => false,
+           "can_manage_seats" => false
+         }}
     end
   end
 
@@ -335,7 +386,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
       end
 
     {platform_status, platform_models} =
-      case Models.platform_catalog() do
+      case Models.platform_catalog(org) do
         {:ok, models} -> {"ok", models}
         {:error, _reason} -> {"unavailable", []}
       end

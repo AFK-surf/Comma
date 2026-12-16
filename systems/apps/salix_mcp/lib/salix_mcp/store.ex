@@ -390,32 +390,133 @@ defmodule SalixMCP.Store do
   end
 
   def list_group_bindings(tenant_id, group_id, opts \\ []) do
+    case list_group_bindings_with_status(tenant_id, group_id, opts) do
+      {:ok, bindings} -> bindings
+      {:partial, bindings, _errors} -> bindings
+      {:error, _reason} -> []
+    end
+  end
+
+  @doc """
+  Lists group MCP bindings while preserving storage listing and per-binding
+  read failures instead of collapsing them into an empty list.
+  """
+  def list_group_bindings_with_status(tenant_id, group_id, opts \\ []) do
     include_disabled = Keyword.get(opts, :include_disabled, true)
+    tenant_id = trim(tenant_id)
+    group_id = trim(group_id)
 
-    context = SystemsObservability.Context.capture()
+    case read_group_bindings(tenant_id, group_id) do
+      {:ok, all_bindings} ->
+        {:ok, filter_disabled_bindings(all_bindings, include_disabled)}
 
-    # Each worker reads one binding and its connection. Keep fresh reads, but
-    # bound storage concurrency instead of serializing two reads per binding.
-    Keys.ctl_mcp_group_bindings_prefix(trim(tenant_id), trim(group_id))
-    |> list_state_keys()
-    |> SystemsClock.async_stream(
-      fn key ->
-        SystemsObservability.Context.run(context, fn ->
-          with {:ok, rec} <- get_record(key),
-               false <- !!rec["deleted_at"],
-               true <- include_disabled or rec["enabled"] != false do
-            [public_binding_with_connection(rec)]
-          else
-            _ -> []
+      {:partial, all_bindings, errors} ->
+        {:partial, filter_disabled_bindings(all_bindings, include_disabled), errors}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp filter_disabled_bindings(bindings, true), do: bindings
+
+  defp filter_disabled_bindings(bindings, false),
+    do: Enum.filter(bindings, &(&1["enabled"] != false))
+
+  defp read_group_bindings(tenant_id, group_id) do
+    prefix = Keys.ctl_mcp_group_bindings_prefix(tenant_id, group_id)
+
+    case S3.list_all(prefix) do
+      {:error, reason} ->
+        {:error, {:list_failed, reason}}
+
+      {:ok, objects} ->
+        keys =
+          objects
+          |> Enum.map(& &1.key)
+          |> Enum.filter(&String.ends_with?(&1, "/state.json"))
+
+        context = SystemsObservability.Context.capture()
+
+        # Each worker reads one binding and its connection. Keep fresh reads,
+        # but bound storage concurrency instead of serializing two reads per binding.
+        {records, errors} =
+          keys
+          |> SystemsClock.async_stream(
+            fn key ->
+              SystemsObservability.Context.run(context, fn ->
+                read_group_binding_entry(key)
+              end)
+            end,
+            max_concurrency: 4,
+            ordered: true,
+            timeout: :infinity
+          )
+          |> Enum.reduce({[], []}, fn
+            {:ok, {:ok, record}}, {recs, errs} ->
+              {[record | recs], errs}
+
+            {:ok, {:partial_record, record, err}}, {recs, errs} ->
+              {[record | recs], [err | errs]}
+
+            {:ok, :skip}, acc ->
+              acc
+
+            {:ok, {:error, err}}, {recs, errs} ->
+              {recs, [err | errs]}
+
+            {:exit, reason}, {recs, errs} ->
+              {recs, [{:task_exit, reason} | errs]}
+          end)
+
+        sorted =
+          records
+          |> Enum.sort_by(&{&1["alias"] || "", &1["binding_id"] || ""})
+
+        case errors do
+          [] -> {:ok, sorted}
+          _ -> {:partial, sorted, Enum.reverse(errors)}
+        end
+    end
+  end
+
+  defp read_group_binding_entry(key) do
+    case get_record(key) do
+      {:error, :not_found} ->
+        :skip
+
+      {:error, reason} ->
+        {:error, {:binding_read_failed, key, reason}}
+
+      {:ok, rec} ->
+        if !!rec["deleted_at"] do
+          :skip
+        else
+          case read_connection(rec["tenant_id"], rec["group_id"], rec["binding_id"]) do
+            {:ok, conn} ->
+              {:ok, public_binding_with_connection(rec, conn)}
+
+            {:error, :not_found} ->
+              conn =
+                default_connection(
+                  rec,
+                  if(rec["enabled"] == false, do: "disabled", else: "configured")
+                )
+
+              {:ok, public_binding_with_connection(rec, conn)}
+
+            {:error, reason} ->
+              conn =
+                default_connection(
+                  rec,
+                  if(rec["enabled"] == false, do: "disabled", else: "configured")
+                )
+
+              {:partial_record, public_binding_with_connection(rec, conn),
+               {:connection_read_failed, rec["binding_id"], reason}}
           end
-        end)
-      end,
-      max_concurrency: 4,
-      ordered: true,
-      timeout: :infinity
-    )
-    |> Enum.flat_map(fn {:ok, records} -> records end)
-    |> Enum.sort_by(&{&1["alias"] || "", &1["binding_id"] || ""})
+        end
+    end
   end
 
   defp get_definition_record(mcp_id, tenant_id) do
@@ -760,7 +861,11 @@ defmodule SalixMCP.Store do
   end
 
   def public_binding_with_connection(binding) do
-    connection = public_connection(read_connection_or_default(binding))
+    public_binding_with_connection(binding, read_connection_or_default(binding))
+  end
+
+  def public_binding_with_connection(binding, connection) do
+    connection = public_connection(connection)
 
     binding
     |> public_binding()
@@ -1602,11 +1707,20 @@ defmodule SalixMCP.Store do
     do: validate_device_runtime(placement, attrs, tenant_id, group_id)
 
   defp ensure_unique_alias(tenant_id, group_id, alias_name) do
-    exists? =
-      list_group_bindings(tenant_id, group_id, include_disabled: true)
-      |> Enum.any?(&(&1["alias"] == alias_name))
+    case list_group_bindings_with_status(tenant_id, group_id, include_disabled: true) do
+      {:ok, bindings} ->
+        if Enum.any?(bindings, &(&1["alias"] == alias_name)),
+          do: {:error, {:bad_request, "MCP binding alias already exists"}},
+          else: :ok
 
-    if exists?, do: {:error, {:bad_request, "MCP binding alias already exists"}}, else: :ok
+      {:partial, bindings, _errors} ->
+        if Enum.any?(bindings, &(&1["alias"] == alias_name)),
+          do: {:error, {:bad_request, "MCP binding alias already exists"}},
+          else: {:error, :binding_list_unavailable}
+
+      {:error, _reason} ->
+        {:error, :binding_list_unavailable}
+    end
   end
 
   defp validate_alias_update(tenant_id, group_id, current, %{"alias" => alias_name}) do

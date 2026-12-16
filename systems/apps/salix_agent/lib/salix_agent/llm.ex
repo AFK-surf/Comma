@@ -188,6 +188,7 @@ defmodule SalixAgent.LLM do
         |> maybe_put("entrypoint", Keyword.get(opts, :entrypoint))
         |> maybe_put("actor_type", Keyword.get(opts, :actor_type))
         |> maybe_put("max_account_attempts", Keyword.get(opts, :max_account_attempts))
+        |> Map.put("model_purpose", Keyword.get(opts, :model_purpose, :image_generation))
 
       images =
         Enum.map(Keyword.get(opts, :input_images, []), fn img ->
@@ -277,7 +278,8 @@ defmodule SalixAgent.LLM do
       Map.merge(config, %{
         billing_context: billing,
         entrypoint: Keyword.fetch!(metering, :entrypoint),
-        actor_type: Keyword.fetch!(metering, :actor_type)
+        actor_type: Keyword.fetch!(metering, :actor_type),
+        model_purpose: :decision
       })
       |> then(fn map ->
         case Keyword.get(metering, :settlement) do
@@ -826,11 +828,13 @@ defmodule SalixAgent.LLM do
     end
   end
 
-  # A platform Router's request (`SalixAgent.PlatformRouter`) in `deduct`
-  # billing asks the fee check again before a platform key serves it, as that
-  # key spends the organization's credits. The check runs in the dispatch.
+  # A platform Router's request (`SalixAgent.PlatformRouter`) asks again
+  # before a platform key serves it (`LLMMetering.platform_admit_fun/1`): the
+  # fee check in `deduct` billing, as that key spends the organization's
+  # credits, and the hosted model allowance in `record` billing. The checks
+  # run in the dispatch.
   defp put_platform_admit(llm_opts, context) do
-    admit = fn -> LLMMetering.platform_admit(context) end
+    admit = LLMMetering.platform_admit_fun(context)
 
     cond do
       not SalixAgent.AccountPool.platform_route?(llm_opts) -> llm_opts
@@ -840,7 +844,7 @@ defmodule SalixAgent.LLM do
     end
   end
 
-  defp dispatch_meter_result(context, result, duration_ms) do
+  def dispatch_meter_result(context, result, duration_ms) do
     meta = response_meta(result)
 
     context

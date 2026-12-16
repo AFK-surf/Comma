@@ -298,6 +298,30 @@ defmodule SalixVoice.Carrier.WebSocketTest do
 
       assert {[{:text, mode_voice}], ^state} = WebSocket.encode({:call_mode, :voice, nil}, state)
       assert Jason.decode!(mode_voice) == %{"type" => "call.mode", "mode" => "voice"}
+
+      # call.local_device late-binds local_device_id on a live call; malformed values are ignored.
+      assert {:ok, [{:call_local_device, "dev_late_1"}], ^state} =
+               WebSocket.decode(
+                 {:text, ~s({"type":"call.local_device","local_device_id":" dev_late_1 "})},
+                 state
+               )
+
+      for bad <- [
+            ~s(""),
+            ~s("bad id"),
+            "42",
+            "null",
+            ~s(") <> String.duplicate("x", 129) <> ~s(")
+          ] do
+        assert {:ok, [], ^state} =
+                 WebSocket.decode(
+                   {:text, ~s({"type":"call.local_device","local_device_id":#{bad}})},
+                   state
+                 )
+      end
+
+      assert {:ok, [], ^state} =
+               WebSocket.decode({:text, ~s({"type":"call.local_device"})}, state)
     end
 
     test "session.resume is the other first frame; it needs a token" do

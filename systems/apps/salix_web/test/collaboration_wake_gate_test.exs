@@ -61,6 +61,24 @@ defmodule SalixWeb.CollaborationWakeGateTest do
     end
   end
 
+  defmodule FakeDecideMidConfidence do
+    def config, do: {:ok, %{model: "jev-1.13.0"}}
+
+    def collaboration_wake_gate_call(_args, _ctx, _deadline) do
+      {:ok,
+       %{
+         "model" => "jev-1.13.0",
+         "answers" => %{
+           "wake_gate" => %{
+             "choice" => "wake",
+             "probabilities_bp" => %{"wake" => 6_800, "silence" => 3_200},
+             "confidence_bp" => 6_800
+           }
+         }
+       }}
+    end
+  end
+
   defmodule FakeDecideUnconfigured do
     def config, do: {:error, :not_configured}
   end
@@ -113,12 +131,24 @@ defmodule SalixWeb.CollaborationWakeGateTest do
     assert ctx.session_id == "sess_1"
   end
 
-  test "fails closed to :silence when wake probability is below threshold" do
+  test "wakes at 6_800 under the default 6_500 threshold and fails closed below threshold" do
+    assert {:ok, :wake} =
+             CollaborationWakeGate.evaluate(sample_request(), sample_identity(),
+               decide_mod: FakeDecideMidConfidence,
+               groups_mod: FakeGroups
+             )
+
+    assert {:ok, :silence} =
+             CollaborationWakeGate.evaluate(sample_request(), sample_identity(),
+               decide_mod: FakeDecideMidConfidence,
+               groups_mod: FakeGroups,
+               wake_threshold_bp: 7_500
+             )
+
     assert {:ok, :silence} =
              CollaborationWakeGate.evaluate(sample_request(), sample_identity(),
                decide_mod: FakeDecideLowConfidence,
-               groups_mod: FakeGroups,
-               wake_threshold_bp: 7_500
+               groups_mod: FakeGroups
              )
   end
 

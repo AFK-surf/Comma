@@ -139,14 +139,29 @@ struct BackgroundMouseDispatcher {
     /// Polled before every new button press, drag step and scroll page: once the user takes over it returns the
     /// error to stop with, and no further input goes in. A press already down is still released.
     var interruption: () -> Error? = { nil }
+    var onPost: (() -> Void)?
     /// Receives each synthesized event instead of the target process (tests).
     var eventSink: ((CGEvent) -> Void)?
     var primerCache: BackgroundClickPrimerCache = .shared
     /// Waits between scroll pages while the main queue keeps running (the pause button, the cursor's glide).
     var pause: (TimeInterval) -> Void = { ActionOverlayRuntime.pump(for: $0) }
+    /// When true and the target window is already frontmost and focused, skip `primeClick` and `runLightMove`.
+    var skipPrimerWhenFrontmostFocused: Bool = false
+    /// Test hook overriding frontmost+focused detection when `skipPrimerWhenFrontmostFocused` is true.
+    var isFrontmostFocused: (() -> Bool)? = nil
 
     func checkInterruption() throws {
         if let error = interruption() { throw error }
+    }
+
+    private func defaultIsFrontmostFocused() -> Bool {
+        guard windowNumber != 0,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+        else { return false }
+        guard Self.isAXWindowStillFocused(pid: targetPID, windowNumber: windowNumber, timeout: 0.03) else {
+            return false
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
     }
 
     func click(at windowLocalPoint: CGPoint, button: MouseButton = .left, clicks: Int = 1) throws {
@@ -154,6 +169,21 @@ struct BackgroundMouseDispatcher {
             throw ComputerUseError.invalidArgument("clicks must be 1, 2, or 3")
         }
         try checkInterruption()
+        let postClick: () throws -> Void = {
+            let events = try makeClickEvents(at: windowLocalPoint, button: button, clicks: clicks)
+            for (idx, event) in events.enumerated() {
+                // Each press is checked; its release always follows it.
+                if idx.isMultiple(of: 2) { try checkInterruption() }
+                postMouseEvent(event); onPost?()
+                if idx + 1 < events.count {
+                    usleep(idx.isMultiple(of: 2) ? 1000 : 15000)
+                }
+            }
+        }
+        if skipPrimerWhenFrontmostFocused, isFrontmostFocused?() ?? defaultIsFrontmostFocused() {
+            try postClick()
+            return
+        }
         try Self.performClickWithPrimer(
             pid: targetPID,
             windowNumber: windowNumber,
@@ -165,17 +195,7 @@ struct BackgroundMouseDispatcher {
                 postMouseEvent(move)
                 usleep(1000)
             },
-            postClick: {
-                let events = try makeClickEvents(at: windowLocalPoint, button: button, clicks: clicks)
-                for (idx, event) in events.enumerated() {
-                    // Each press is checked; its release always follows it.
-                    if idx.isMultiple(of: 2) { try checkInterruption() }
-                    postMouseEvent(event)
-                    if idx + 1 < events.count {
-                        usleep(idx.isMultiple(of: 2) ? 1000 : 15000)
-                    }
-                }
-            }
+            postClick: postClick
         )
     }
 
@@ -269,7 +289,7 @@ struct BackgroundMouseDispatcher {
                 targetPID: targetPID,
                 windowID: CGWindowID(windowNumber)
             )
-            usleep(50000)
+            pause(0.05)
         }
         // Again right before the press: the user may have taken over while the window was being focused.
         try checkInterruption()
@@ -285,7 +305,7 @@ struct BackgroundMouseDispatcher {
             timestamp: timestamp,
             eventNumber: Int(base)
         )
-        postMouseEvent(down)
+        postMouseEvent(down); onPost?()
 
         return DragHandle(
             dispatcher: self,
@@ -367,9 +387,10 @@ struct BackgroundMouseDispatcher {
         return true
     }
 
-    private static func isAXWindowStillFocused(pid: pid_t, windowNumber: Int) -> Bool {
+    private static func isAXWindowStillFocused(pid: pid_t, windowNumber: Int, timeout: Float? = nil) -> Bool {
         guard windowNumber != 0 else { return false }
         let appElement = AXUIElementCreateApplication(pid)
+        if let timeout { AXUIElementSetMessagingTimeout(appElement, timeout) }
         guard let focusedWindow = cuAttribute(appElement, name: kAXFocusedWindowAttribute as String) as AXUIElement?,
               let focusedID = BackgroundSkyLight.cgWindowID(forAXWindow: focusedWindow)
         else {
@@ -386,10 +407,11 @@ struct BackgroundMouseDispatcher {
         let focused: Bool
         if windowID != 0 {
             focused = BackgroundSkyLight.focusWithoutRaise(targetPID: targetPID, windowID: windowID)
-            usleep(50000)
+            pause(0.05)
         } else {
             focused = false
         }
+        try checkInterruption()
 
         let screenPoint = axScreenPoint(
             fromWindowLocal: Point<WindowLocalSpace>(windowLocalPoint),
@@ -431,12 +453,12 @@ struct BackgroundMouseDispatcher {
         )
 
         postMouseEvent(move)
-        usleep(15000)
+        pause(0.015)
         try checkInterruption()
         postMouseEvent(primerDown)
         usleep(1000)
         postMouseEvent(primerUp)
-        usleep(100_000)
+        pause(0.1)
         return focused
     }
 
@@ -688,23 +710,28 @@ struct BackgroundKeyboardDispatcher {
         }
     }
 
-    func press(keyCombination: String) throws {
-        let combo = try KeyCombination.parse(keyCombination)
+    func press(keyCombination: String, shouldContinue: (() -> String?)? = nil) throws {
+        let combo: KeyCombination
+        do { combo = try KeyCombination.parse(keyCombination) } catch {
+            throw shouldContinue != nil ? (LiveControlRejectedError("unsupported_action") as Error) : error
+        }
         let timestamp = CGEventTimestamp(ProcessInfo.processInfo.systemUptime * 1_000_000_000)
-
+        var pressedMods: [KeyModifier] = []; var combinedFlags = CGEventFlags()
+        func checkBeforePress() throws {
+            guard let reason = shouldContinue?() else { return }
+            var rem = combinedFlags
+            for m in pressedMods.reversed() {
+                rem.subtract(m.flags)
+                if let e = try? buildKeyEvent(keyCode: m.virtualKey, flags: rem, isDown: false, timestamp: timestamp) { e.postToPid(targetPID) }
+            }
+            throw pressedMods.isEmpty ? (LiveControlRejectedError(reason) as Error) : LiveControlPartialExecutionError(reason)
+        }
         for modifier in combo.modifiers {
-            let event = try buildKeyEvent(
-                keyCode: modifier.virtualKey,
-                flags: modifier.flags,
-                isDown: true,
-                timestamp: timestamp
-            )
-            event.postToPid(targetPID)
+            try checkBeforePress()
+            let event = try buildKeyEvent(keyCode: modifier.virtualKey, flags: modifier.flags, isDown: true, timestamp: timestamp)
+            event.postToPid(targetPID); pressedMods.append(modifier); combinedFlags.formUnion(modifier.flags)
         }
-
-        let combinedFlags = combo.modifiers.reduce(into: CGEventFlags()) { partial, modifier in
-            partial.formUnion(modifier.flags)
-        }
+        try checkBeforePress()
 
         let down = try buildKeyEvent(
             keyCode: combo.keyCode,

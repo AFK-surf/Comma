@@ -2,11 +2,33 @@ import AVFoundation
 import Foundation
 import QuickChatCore
 
+/// One ordered piece of dictation: a live segment or a fallback clip.
+struct DictationPiece: Equatable, Sendable {
+    let index: Int
+    let text: String
+    let isFinal: Bool
+    /// Non-nil when produced by a fallback clip bound to a specific capture-time utterance slot.
+    let slotId: Int?
+
+    init(index: Int, text: String, isFinal: Bool, slotId: Int? = nil) {
+        self.index = index
+        self.text = text
+        self.isFinal = isFinal
+        self.slotId = slotId
+    }
+}
+
 /// Where Quick Chat's words come from while it listens.
 @MainActor
 protocol TranscriptSource: AnyObject {
     /// The whole text so far, each time it changes.
     var onText: ((String) -> Void)? { get set }
+    /// Ordered pieces of dictation (segment index, text, final) each time any piece changes.
+    var onPieces: (([DictationPiece]) -> Void)? { get set }
+    /// Fires when all segments/clips for a sealed utterance slot have finished (`utterance_done` or clip drain).
+    var onUtteranceDone: ((Int) -> Void)? { get set }
+    /// Whether this source signals explicit utterance completion via `onUtteranceDone`.
+    var usesExplicitUtteranceCompletion: Bool { get }
     /// The voice's loudness, 0…1, with each audio buffer (about ten a second).
     var onLevel: ((CGFloat) -> Void)? { get set }
     /// Speech began, or the person paused after it (`SpeechPause`): once each.
@@ -18,6 +40,12 @@ protocol TranscriptSource: AnyObject {
     var draft: String { get }
     /// The words go as text, so a send needs no whole-recording payload.
     var audio: Data? { get }
+    /// Whether this source has fallen back to offline clip transcription.
+    var isClipFallbackActive: Bool { get }
+    /// Seals the current utterance (flushing PCM and sending `cut` if live) and returns its slot ID.
+    func sealCurrentUtterance() -> Int?
+    /// Marks an utterance slot (and any live piece indices it owned) as delivered/expired so fallback never re-clips it.
+    func retireSlot(_ slotId: Int?, pieceIndices: [Int])
     func start()
     /// Cancel: stops listening; nothing is sent.
     func stop()
@@ -27,6 +55,15 @@ protocol TranscriptSource: AnyObject {
     /// have them. A send waits for transcription admission and retries
     /// failed background clips once. Nil if this source was cancelled.
     func serverWords(waitForSlot: Bool) async -> String?
+}
+
+extension TranscriptSource {
+    var onPieces: (([DictationPiece]) -> Void)? { get { nil } set {} }
+    var onUtteranceDone: ((Int) -> Void)? { get { nil } set {} }
+    var usesExplicitUtteranceCompletion: Bool { false }
+    var isClipFallbackActive: Bool { false }
+    func sealCurrentUtterance() -> Int? { nil }
+    func retireSlot(_ slotId: Int?, pieceIndices: [Int]) {}
 }
 
 enum SpeechFailure: Error {
@@ -60,6 +97,8 @@ final class LiveDictation: TranscriptSource {
     static let backlogFrames = 64
 
     var onText: ((String) -> Void)?
+    var onPieces: (([DictationPiece]) -> Void)?
+    var onUtteranceDone: ((Int) -> Void)?
     var onLevel: ((CGFloat) -> Void)?
     var onSpeech: ((SpeechEdge) -> Void)?
     var onFailure: ((SpeechFailure) -> Void)?
@@ -67,16 +106,50 @@ final class LiveDictation: TranscriptSource {
     let draft: String
     let audio: Data? = nil
     private(set) var live = Live.waiting
+    var isClipFallbackActive: Bool { live == .off }
+    var usesExplicitUtteranceCompletion: Bool { requireSpeechForClips }
     /// What the words continue: the draft, or live dictation's words when it failed partway.
+    private struct UtteranceSlot {
+        let id: Int
+        var range: Range<Double>
+        var sealed = false
+        var retired = false
+    }
+
+    private enum BacklogItem {
+        case pcm(Data)
+        case cut(Int)
+    }
+
     private var base: String
-    private var segments: [Int: String] = [:]
+    private var segments: [Int: DictationPiece] = [:]
+    /// Live piece indices already delivered/expired by the controller.
+    private var retiredLiveSegments: Set<Int> = []
+    /// Per-utterance set of slots that received non-empty live words (isolated so late finals never taint silent slots).
+    private var utterancesWithLiveWords: Set<Int> = []
+    /// Joined non-empty live words per slot at disconnect time, used if any pre-disconnect clip fails.
+    private var liveFallbackPrefix: [Int: String] = [:]
+    /// All pre-disconnect fallback clip piece indices per slot (created during `fallBack()`).
+    private var preDisconnectClipIndices: [Int: [Int]] = [:]
+    /// Raw clip transcription outcomes (`nil` = failure) per slot and piece index, synthesized once the slot completes.
+    private var clipResults: [Int: [Int: String?]] = [:]
+    /// Capture-time utterance slots in chronological order.
+    private var slots: [UtteranceSlot] = []
+    /// Active fallback clip ranges bound to their capture-time slot IDs and chronological piece indices.
+    private var clipBindings: [(range: Range<Double>, slotId: Int, pieceIndex: Int)] = []
+    /// Number of in-flight fallback clips per slot ID; a slot's clip pieces become final only when sealed and 0 remain.
+    private var pendingClipsForSlot: [Int: Int] = [:]
+    private var currentUtterance = 0
+    private var nextPieceIndex = 0
     private var clipWords: [(clip: Range<Double>, words: String?)] = []
     private var clips: ClipTranscriptions?
     private var connection: (any DictationConnection)?
     private var frame = Data()
-    private var backlog: [Data] = []
+    private var backlog: [BacklogItem] = []
     private var heardThrough = 0.0
-    /// Where speech began (a short run-up before it) since the last clip was cut at a pause, in seconds of audio.
+    /// Upper bound of the most recently sealed utterance slot.
+    private var lastSealedEnd = 0.0
+    /// Where speech began (with run-up) for the currently open utterance, in seconds of audio.
     private var speechStart: Double?
     /// Audio kept before speech began, so its first sound is not cut.
     static let speechRunUp = 0.5
@@ -87,15 +160,66 @@ final class LiveDictation: TranscriptSource {
     private var work: Task<Void, Never>?
     private var recording: Recording?
     private let engine = AVAudioEngine()
+    var audioEngine: AVAudioEngine { engine }
+    let pauseDetector: PauseDetector
+    private var tapInstalled = false
+    private var configObserver: NSObjectProtocol?
+    private let reconfigureMicrophone: (@MainActor () throws -> Void)?
     private let ticket: @MainActor () async -> DictationTicket?
     private let connect: @MainActor (DictationTicket) -> (any DictationConnection)?
     private let transcribe: @MainActor (Data, Bool) async -> String?
     private let encodeAudio: ClipTranscriptions.Encode?
     private let listens: Bool
-    /// The quiet after speech that is a pause, in seconds.
-    private let pauseLength: Double
 
-    /// `pauseLength` and `fast` (no second hearing at Salix) make a quicker listener, for Quick CUA.
+    func sealCurrentUtterance() -> Int? {
+        guard requireSpeechForClips else { return nil }
+        let id = currentUtterance
+        currentUtterance += 1
+        let hadLiveWords = utterancesWithLiveWords.remove(id) != nil
+        if let idx = slots.firstIndex(where: { $0.id == id }) {
+            slots[idx].range = slots[idx].range.lowerBound..<max(slots[idx].range.upperBound, heardThrough)
+            slots[idx].sealed = true
+        } else {
+            let start = speechStart ?? (hadLiveWords ? lastSealedEnd : heardThrough)
+            slots.append(UtteranceSlot(id: id, range: start..<max(start, heardThrough), sealed: true))
+        }
+        lastSealedEnd = max(lastSealedEnd, heardThrough)
+        speechStart = nil
+        switch live {
+        case .waiting, .on:
+            flushFrame()
+            sendCut(id)
+        case .off:
+            guard let clips, let slot = slots.first(where: { $0.id == id }) else { break }
+            if slot.range.upperBound > clips.through, slot.range.upperBound > slot.range.lowerBound {
+                enqueueClip(clips, range: slot.range, slotId: id)
+            } else if clips.through < heardThrough {
+                clips.skip(through: heardThrough)
+            }
+            if (pendingClipsForSlot[id] ?? 0) == 0 {
+                let shown = text
+                let changed = syncClipSlot(id, isFinal: true)
+                if changed { onPieces?(currentPieces) }
+                if text != shown { onText?(text) }
+                onUtteranceDone?(id)
+            }
+        }
+        return id
+    }
+
+    func retireSlot(_ slotId: Int?, pieceIndices: [Int]) {
+        retiredLiveSegments.formUnion(pieceIndices)
+        guard let slotId else { return }
+        utterancesWithLiveWords.remove(slotId)
+        liveFallbackPrefix.removeValue(forKey: slotId)
+        preDisconnectClipIndices.removeValue(forKey: slotId)
+        clipResults.removeValue(forKey: slotId)
+        if let idx = slots.firstIndex(where: { $0.id == slotId }) {
+            slots[idx].retired = true
+        }
+    }
+
+    /// `pauseLength` sets the silence threshold that ends a segment; `fast` skips Salix's second-pass transcription.
     init(
         draft: String,
         ticket: @escaping @MainActor () async -> DictationTicket?,
@@ -105,24 +229,30 @@ final class LiveDictation: TranscriptSource {
         listens: Bool = true,
         pauseLength: Double = SpeechPause.length,
         fast: Bool = false,
-        requireSpeechForClips: Bool = false
+        requireSpeechForClips: Bool = false,
+        reconfigureMicrophone: (@MainActor () throws -> Void)? = nil
     ) {
-        self.pauseLength = pauseLength
+        pauseDetector = PauseDetector(length: pauseLength)
         self.requireSpeechForClips = requireSpeechForClips
+        self.reconfigureMicrophone = reconfigureMicrophone
         self.draft = draft
         base = draft
         self.ticket = ticket
-        self.connect = connect ?? { DictationSocket(ticket: $0, fast: fast) }
+        self.connect = connect ?? { DictationSocket(ticket: $0, fast: fast, utterances: requireSpeechForClips) }
         self.transcribe = transcribe
         self.encodeAudio = encodeAudio
         self.listens = listens
+    }
+
+    isolated deinit {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
     }
 
     /// The draft, then every segment's or clip's words so far, in order.
     var text: String {
         var spoken = ""
         for index in segments.keys.sorted() {
-            spoken = SpeechText.joined(spoken, segments[index]!.trimmingCharacters(in: .whitespacesAndNewlines))
+            spoken = SpeechText.joined(spoken, segments[index]!.text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         for clip in clipWords {
             if let words = clip.words { spoken = SpeechText.joined(spoken, words) }
@@ -130,7 +260,12 @@ final class LiveDictation: TranscriptSource {
         return SpeechText.joined(base, spoken)
     }
 
+    private var currentPieces: [DictationPiece] {
+        segments.keys.sorted().map { segments[$0]! }
+    }
+
     func start() {
+        guard work == nil else { return }
         work = Task { [weak self] in await self?.run() }
     }
 
@@ -149,6 +284,9 @@ final class LiveDictation: TranscriptSource {
     func finish() async -> String {
         guard !finished else { return text }
         finished = true
+        if requireSpeechForClips {
+            for idx in slots.indices { slots[idx].sealed = true }
+        }
         stopMicrophone()
         switch live {
         case .on:
@@ -207,12 +345,19 @@ final class LiveDictation: TranscriptSource {
             } catch {
                 return fail(.unavailable)
             }
+        } else if reconfigureMicrophone != nil {
+            observeConfigurationChange()
         }
         let ticket = await ticket()
         guard !cancelled, live == .waiting else { return }
         guard let ticket, let connection = connect(ticket) else { return fallBack() }
         self.connection = connection
-        for frame in backlog { connection.send(frame) }
+        for item in backlog {
+            switch item {
+            case let .pcm(data): connection.send(data)
+            case let .cut(utterance): connection.cut(utterance: utterance)
+            }
+        }
         backlog = []
         if finished {
             flushFrame()
@@ -228,14 +373,29 @@ final class LiveDictation: TranscriptSource {
     func receive(_ event: DictationEvent) {
         guard !cancelled, live != .off else { return }
         switch event {
-        case let .partial(segment, words), let .final(segment, words):
-            // Live dictation answered: what the recording kept meanwhile is not needed.
+        case let .partial(segment, words, utterance), let .final(segment, words, utterance):
+            let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+            if requireSpeechForClips, utterance == nil {
+                // Connected to a legacy server that does not support `utterances=1`: fall back to clip slots.
+                if !trimmed.isEmpty, currentUtterance == 0, slots.isEmpty {
+                    utterancesWithLiveWords.insert(0)
+                }
+                fallBack()
+                return
+            }
+            let isFinal = if case .final = event { true } else { false }
             live = .on
+            if requireSpeechForClips, let utterance, !trimmed.isEmpty {
+                utterancesWithLiveWords.insert(utterance)
+            }
+            nextPieceIndex = max(nextPieceIndex, segment + 1)
             let shown = text
-            segments[segment] = words
-            // A segment the server heard no words in (noise) is no new text,
-            // so it does not start the wait for words over.
+            segments[segment] = DictationPiece(index: segment, text: words, isFinal: isFinal, slotId: utterance)
+            onPieces?(currentPieces)
             if text != shown { onText?(text) }
+        case let .utteranceDone(utterance):
+            live = .on
+            onUtteranceDone?(utterance)
         case .done:
             resumeSettled()
         case .unavailable:
@@ -243,20 +403,117 @@ final class LiveDictation: TranscriptSource {
         }
     }
 
-    /// Live dictation is not there, or stopped answering: clips from here on,
-    /// continuing its words; from the start when it never gave any.
+    private func enqueueClip(_ clips: ClipTranscriptions, range: Range<Double>, slotId: Int, isPreDisconnect: Bool = false) {
+        guard range.upperBound > range.lowerBound, range.upperBound > clips.through else { return }
+        var cursor = max(clips.through, range.lowerBound)
+        if cursor > clips.through { clips.skip(through: cursor) }
+        while cursor < range.upperBound {
+            let next = min(range.upperBound, cursor + ClipTranscriptions.clipLength)
+            let index = nextPieceIndex
+            nextPieceIndex += 1
+            if isPreDisconnect {
+                preDisconnectClipIndices[slotId, default: []].append(index)
+            }
+            clipBindings.append((cursor..<next, slotId, index))
+            pendingClipsForSlot[slotId, default: 0] += 1
+            cursor = next
+        }
+        clips.append(through: range.upperBound)
+    }
+
+    /// Idempotently synthesizes pieces for a clip slot (both in-flight for deadline fallback and on final completion):
+    /// - Pre-disconnect group: if any clip fails (`nil`) or is incomplete at finalization, falls back as one whole group to `liveFallbackPrefix`; otherwise joins succeeded clips.
+    /// - Post-disconnect group: joins succeeded clip results in chronological `pieceIndex` order.
+    @discardableResult
+    private func syncClipSlot(_ slotId: Int, isFinal: Bool) -> Bool {
+        let results = isFinal ? (clipResults.removeValue(forKey: slotId) ?? [:]) : (clipResults[slotId] ?? [:])
+        let preIndices = (isFinal ? (preDisconnectClipIndices.removeValue(forKey: slotId) ?? []) : (preDisconnectClipIndices[slotId] ?? [])).sorted()
+        let fallback = isFinal ? liveFallbackPrefix.removeValue(forKey: slotId) : liveFallbackPrefix[slotId]
+        let slotPieceKeys = Set(segments.values.compactMap { $0.slotId == slotId ? $0.index : nil })
+            .union(results.keys)
+            .sorted()
+        guard !slotPieceKeys.isEmpty else { return false }
+
+        let preSet = Set(preIndices)
+        var preText = ""
+        if !preIndices.isEmpty {
+            let anyPreFailed = preIndices.contains { results[$0] == .some(nil) }
+            let allPreSucceeded = preIndices.allSatisfy { (results[$0] ?? nil) != nil }
+            if let fallback, anyPreFailed || (isFinal && !allPreSucceeded) {
+                preText = fallback
+            } else {
+                for key in preIndices {
+                    if let w = (results[key] ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty {
+                        preText = SpeechText.joined(preText, w)
+                    }
+                }
+            }
+        }
+        var postText = ""
+        for key in results.keys.filter({ !preSet.contains($0) }).sorted() {
+            if let w = (results[key] ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines), !w.isEmpty {
+                postText = SpeechText.joined(postText, w)
+            }
+        }
+        let combined = SpeechText.joined(preText, postText)
+        let firstKey = slotPieceKeys[0]
+        segments[firstKey] = DictationPiece(index: firstKey, text: combined, isFinal: isFinal, slotId: slotId)
+        for key in slotPieceKeys.dropFirst() {
+            segments[key] = DictationPiece(index: key, text: "", isFinal: isFinal, slotId: slotId)
+        }
+        return true
+    }
+
+    private func binding(for clip: Range<Double>) -> (slotId: Int, pieceIndex: Int)? {
+        clipBindings.first { clip.lowerBound >= $0.range.lowerBound - 1e-6 && clip.upperBound <= $0.range.upperBound + 1e-6 }
+            .map { ($0.slotId, $0.pieceIndex) }
+    }
+
+    /// Live dictation is not there, or stopped answering:
+    /// - For continuous Quick CUA (`requireSpeechForClips`), keeps retired live segments and clips only
+    ///   unretired capture-time utterance slots (plus any in-progress speech), binding each clip to its slot.
+    /// - For Quick Chat (`requireSpeechForClips == false`), keeps all live words received so far and clips from here on.
     private func fallBack() {
         let wasOn = live == .on
         live = .off
         connection?.cancel()
         connection = nil
         backlog = []
-        if wasOn {
-            base = text
-            segments = [:]
+        if requireSpeechForClips {
+            // Preserve ordered live words per unretired slot so prefix clip failure never loses them.
+            var grouped: [Int: [DictationPiece]] = [:]
+            for piece in segments.values where !retiredLiveSegments.contains(piece.index) {
+                if let slot = piece.slotId { grouped[slot, default: []].append(piece) }
+            }
+            for (slot, list) in grouped {
+                let joined = list.sorted { $0.index < $1.index }.reduce("") { acc, p in
+                    let trimmed = p.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? acc : SpeechText.joined(acc, trimmed)
+                }
+                if !joined.isEmpty { liveFallbackPrefix[slot] = joined }
+            }
+            if let start = speechStart, heardThrough > start {
+                upsertOpenSlot(range: start..<heardThrough)
+            } else if utterancesWithLiveWords.contains(currentUtterance), lastSealedEnd < heardThrough {
+                speechStart = lastSealedEnd
+                upsertOpenSlot(range: lastSealedEnd..<heardThrough)
+            }
+        }
+        let unretiredSlots = slots.filter { !$0.retired && $0.range.upperBound > $0.range.lowerBound }
+        let emptySealedSlots = slots.filter { !$0.retired && $0.sealed && $0.range.upperBound <= $0.range.lowerBound }
+        let fallbackFrom: Double
+        if requireSpeechForClips {
+            segments = segments.filter { retiredLiveSegments.contains($0.key) }
+            fallbackFrom = unretiredSlots.first?.range.lowerBound ?? heardThrough
+        } else {
+            if wasOn {
+                base = text
+                segments = [:]
+            }
+            fallbackFrom = wasOn ? heardThrough : 0
         }
         let clips = ClipTranscriptions(
-            from: wasOn ? heardThrough : 0,
+            from: fallbackFrom,
             encode: { [weak self] clip in
                 guard let self, !cancelled else { return nil }
                 if let encodeAudio { return await encodeAudio(clip) }
@@ -265,23 +522,75 @@ final class LiveDictation: TranscriptSource {
             transcribe: transcribe,
             completed: { [weak self] clip, words in
                 guard let self, !cancelled else { return }
-                clipWords.append((clip, words))
-                clipWords.sort { $0.clip.lowerBound < $1.clip.lowerBound }
-                onText?(text)
+                guard requireSpeechForClips else {
+                    clipWords.append((clip, words))
+                    clipWords.sort { $0.clip.lowerBound < $1.clip.lowerBound }
+                    onText?(text)
+                    return
+                }
+                let shown = text
+                let bound = binding(for: clip)
+                let slot = bound?.slotId
+                let index = bound?.pieceIndex ?? {
+                    let next = nextPieceIndex
+                    nextPieceIndex += 1
+                    return next
+                }()
+                let allDone: Bool
+                if let slot {
+                    clipResults[slot, default: [:]][index] = words
+                    let left = max(0, (pendingClipsForSlot[slot] ?? 1) - 1)
+                    pendingClipsForSlot[slot] = left
+                    let isSealed = slots.first(where: { $0.id == slot })?.sealed ?? true
+                    allDone = (isSealed || finished) && left == 0
+                } else {
+                    allDone = true
+                }
+                if let slot {
+                    syncClipSlot(slot, isFinal: allDone)
+                } else {
+                    segments[index] = DictationPiece(index: index, text: words ?? "", isFinal: allDone, slotId: nil)
+                }
+                onPieces?(currentPieces)
+                if text != shown { onText?(text) }
+                if allDone, let slot { onUtteranceDone?(slot) }
             }
         )
         self.clips = clips
-        // What was heard before live dictation answered, or all of it after Enter.
-        if !wasOn || finished { cutClip(clips, through: heardThrough, paused: finished) }
+        if requireSpeechForClips {
+            for slot in unretiredSlots {
+                enqueueClip(clips, range: slot.range, slotId: slot.id, isPreDisconnect: true)
+            }
+            for slot in emptySealedSlots {
+                onUtteranceDone?(slot.id)
+            }
+        } else if !wasOn || finished {
+            cutClip(clips, through: heardThrough, paused: finished)
+        }
         resumeSettled()
+    }
+
+    private func upsertOpenSlot(range: Range<Double>) {
+        if let idx = slots.firstIndex(where: { $0.id == currentUtterance }) {
+            slots[idx].range = slots[idx].range.lowerBound..<max(slots[idx].range.upperBound, range.upperBound)
+        } else {
+            slots.append(UtteranceSlot(id: currentUtterance, range: range, sealed: finished))
+        }
     }
 
     /// Each microphone buffer as 16 kHz mono s16le, heard through `seconds`:
     /// it goes up to live dictation, or closes a clip at a pause or the length limit.
     func hear(_ pcm: Data, through seconds: Double, paused: Bool, began: Bool = false) {
         guard !finished else { return }
-        if began, speechStart == nil { speechStart = max(0, heardThrough - Self.speechRunUp) }
+        if began, speechStart == nil {
+            speechStart = max(lastSealedEnd, heardThrough - Self.speechRunUp)
+        }
         heardThrough = max(heardThrough, seconds)
+        // Standalone tests without a controller (`onSpeech == nil`) still seal on `paused`.
+        if requireSpeechForClips, paused, onSpeech == nil {
+            _ = sealCurrentUtterance()
+            return
+        }
         switch live {
         case .waiting, .on:
             frame.append(pcm)
@@ -291,10 +600,18 @@ final class LiveDictation: TranscriptSource {
             }
         case .off:
             guard let clips else { return }
-            while heardThrough - clips.through >= ClipTranscriptions.clipLength {
-                cutClip(clips, through: clips.through + ClipTranscriptions.clipLength, paused: false)
+            if requireSpeechForClips {
+                if !paused, let start = speechStart, heardThrough - max(clips.through, start) >= ClipTranscriptions.clipLength {
+                    upsertOpenSlot(range: start..<heardThrough)
+                    let clipStart = max(clips.through, start)
+                    enqueueClip(clips, range: clipStart..<(clipStart + ClipTranscriptions.clipLength), slotId: currentUtterance)
+                }
+            } else {
+                while heardThrough - clips.through >= ClipTranscriptions.clipLength {
+                    cutClip(clips, through: clips.through + ClipTranscriptions.clipLength, paused: false)
+                }
+                if paused { cutClip(clips, through: heardThrough, paused: true) }
             }
-            if paused { cutClip(clips, through: heardThrough, paused: true) }
         }
     }
 
@@ -308,7 +625,15 @@ final class LiveDictation: TranscriptSource {
         if let connection {
             connection.send(Data(pcm))
         } else if backlog.count < Self.backlogFrames {
-            backlog.append(Data(pcm))
+            backlog.append(.pcm(Data(pcm)))
+        }
+    }
+
+    private func sendCut(_ utterance: Int) {
+        if let connection {
+            connection.cut(utterance: utterance)
+        } else {
+            backlog.append(.cut(utterance))
         }
     }
 
@@ -319,15 +644,26 @@ final class LiveDictation: TranscriptSource {
     }
 
     private func startMicrophone() throws {
+        try installMicrophoneTap()
+        observeConfigurationChange()
+    }
+
+    private func installMicrophoneTap() throws {
         let node = engine.inputNode
         let natural = node.outputFormat(forBus: 0)
-        guard let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
+        guard natural.sampleRate > 0, natural.channelCount > 0,
+              let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
               let converter = AVAudioConverter(from: natural, to: format)
         else { throw SpeechFailure.unavailable }
-        let recording = Recording(format: format)
+        let recording = self.recording ?? Recording(format: format)
         self.recording = recording
+        if tapInstalled {
+            node.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         let tap = MicrophoneTap(
-            converter: converter, format: format, recording: recording, pauses: SpeechPause(length: pauseLength),
+            converter: converter, format: format, recording: recording,
+            pauseDetector: pauseDetector, initialFrames: recording.frameCount,
             heard: { [weak self] level, pcm, time, edge in
                 Task { @MainActor in
                     self?.onLevel?(level)
@@ -337,14 +673,39 @@ final class LiveDictation: TranscriptSource {
             }
         )
         tap.install(on: node, format: natural)
+        tapInstalled = true
         engine.prepare()
         try engine.start()
     }
 
+    private func observeConfigurationChange() {
+        guard configObserver == nil else { return }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleConfigurationChange() }
+        }
+    }
+
+    private func handleConfigurationChange() {
+        guard !finished, !cancelled else { return }
+        do {
+            try reconfigureMicrophone?() ?? installMicrophoneTap()
+        } catch {
+            fail(.unavailable)
+        }
+    }
+
     private func stopMicrophone() {
-        guard engine.isRunning else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+            self.configObserver = nil
+        }
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning { engine.stop() }
     }
 
     private func fail(_ failure: SpeechFailure) {
@@ -361,30 +722,50 @@ final class LiveDictation: TranscriptSource {
     }
 }
 
+/// Thread-safe `SpeechPause` holder shared across `AVAudioEngineConfigurationChange` tap reinstalls.
+final class PauseDetector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pauses: SpeechPause
+
+    init(length: Double) {
+        pauses = SpeechPause(length: length)
+    }
+
+    func hear(decibels: Double, seconds: Double) -> SpeechEdge? {
+        lock.withLock {
+            let quiet = !pauses.speaking
+            let paused = pauses.hear(decibels: decibels, seconds: seconds)
+            return paused ? .paused : (quiet && pauses.speaking ? .began : nil)
+        }
+    }
+}
+
 /// Runs on the audio thread: measures each buffer's loudness, converts it to
 /// 16 kHz mono and finds the person's pauses in it. It is not on the main
 /// actor: AVAudioEngine calls a tap on its own queue, and a tap block formed
 /// on the main actor would trap there in Swift 6's isolation check.
-private final class MicrophoneTap: @unchecked Sendable {
+final class MicrophoneTap: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let format: AVAudioFormat
     private let recording: Recording
     /// Loudness, the buffer as s16le, the seconds heard so far, and whether speech began or paused there.
     private let heard: @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void
-    private var pauses: SpeechPause
+    private let pauseDetector: PauseDetector
     private var frames: Int64 = 0
 
     init(
         converter: AVAudioConverter,
         format: AVAudioFormat,
         recording: Recording,
-        pauses: SpeechPause,
+        pauseDetector: PauseDetector,
+        initialFrames: Int64 = 0,
         heard: @escaping @Sendable (CGFloat, Data, Double, SpeechEdge?) -> Void
     ) {
-        self.pauses = pauses
+        self.pauseDetector = pauseDetector
         self.converter = converter
         self.format = format
         self.recording = recording
+        self.frames = initialFrames
         self.heard = heard
     }
 
@@ -394,7 +775,7 @@ private final class MicrophoneTap: @unchecked Sendable {
         }
     }
 
-    private func process(_ buffer: AVAudioPCMBuffer) {
+    func process(_ buffer: AVAudioPCMBuffer) {
         let decibels = Self.decibels(buffer)
         // -50…-10 dBFS shows as 0…1.
         let level = CGFloat(max(0, min(1, (decibels + 50) / 40)))
@@ -424,9 +805,7 @@ private final class MicrophoneTap: @unchecked Sendable {
                 output[index] = Int16(max(-1, min(1, samples[index])) * Float(Int16.max)).littleEndian
             }
         }
-        let quiet = !pauses.speaking
-        let paused = pauses.hear(decibels: decibels, seconds: Double(buffer.frameLength) / buffer.format.sampleRate)
-        let edge: SpeechEdge? = paused ? .paused : quiet && pauses.speaking ? .began : nil
+        let edge = pauseDetector.hear(decibels: decibels, seconds: Double(buffer.frameLength) / buffer.format.sampleRate)
         heard(level, pcm, Double(frames) / format.sampleRate, edge)
     }
 
@@ -450,6 +829,7 @@ final class Recording: @unchecked Sendable {
     private var frames: Int64 = 0
 
     var duration: Double { lock.withLock { Double(frames) / format.sampleRate } }
+    var frameCount: Int64 { lock.withLock { frames } }
 
     init(format: AVAudioFormat) {
         self.format = format

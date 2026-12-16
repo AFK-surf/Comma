@@ -359,9 +359,18 @@ def ledgerWaiting (state : Term) : KernelM Term := do
   return list (open_.map (fun entry =>
     if obligationValue entry "kind" == b "task_card" then
       Term.map [(b "owed", b "task_card"), (b "conversation_id", obligationValue entry "conversation_id")]
-    else Term.map [(b "provider", obligationValue entry "provider"), (b "place", obligationValue entry "channel"),
-      (b "thread", obligationValue entry "thread_ts"),
-      (b "source_message_ids", (obligationValue entry "source_message_ids").default (list []))]))
+    else
+      let base := Term.map [(b "provider", obligationValue entry "provider"), (b "place", obligationValue entry "channel"),
+        (b "thread", obligationValue entry "thread_ts"),
+        (b "source_message_ids", (obligationValue entry "source_message_ids").default (list []))]
+      match wrap (obligationValue entry "targets") with
+      | primary :: _ =>
+        let tool := obligationValue primary "tool"
+        let params := obligationValue primary "params"
+        if tool.isBinary && params.isMap then
+          base.put (b "reply_target") (Term.map [(b "tool", tool), (b "params", params)])
+        else base
+      | [] => base))
 
 /-- The owed Task cards. -/
 def cardCount (state : Term) : KernelM Nat := do

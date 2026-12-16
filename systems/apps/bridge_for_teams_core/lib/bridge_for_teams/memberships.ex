@@ -123,6 +123,9 @@ defmodule BridgeForTeams.Memberships do
       {:ok, :unmanaged} ->
         :ok
 
+      {:ok, :self_serve} ->
+        BridgeForTeams.TeamWorkspaceSeats.check_capacity(org, :join)
+
       {:ok, _seats} ->
         :ok
 

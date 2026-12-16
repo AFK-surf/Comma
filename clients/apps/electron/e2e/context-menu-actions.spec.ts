@@ -131,6 +131,54 @@ test(
         "Paste through Main"
       );
 
+      // The conversation can scroll its ancestors while the right button is
+      // still down. The opening press must leave Copy usable.
+      const bubble = conversation.getByTestId("chat-user-bubble-content");
+      const copy = appWindow.getByRole("menuitem", { name: "Copy", exact: true });
+      await writeOsClipboard(app, "before-scroll-copy");
+      await bubble.hover();
+      await appWindow.mouse.down({ button: "right" });
+      try {
+        await expect(copy).toBeVisible();
+        await appWindow.evaluate(() =>
+          document.body.dispatchEvent(new Event("scroll"))
+        );
+      } finally {
+        await appWindow.mouse.up({ button: "right" });
+      }
+      await copy.click();
+      expect(await waitForOsClipboard(app, "Paste through Main")).toBe(
+        "Paste through Main"
+      );
+
+      await bubble.click({ button: "right" });
+      await expect(copy).toBeVisible();
+      await appWindow.keyboard.press("Escape");
+      await expect(copy).toHaveCount(0);
+
+      await bubble.click({ button: "right" });
+      await expect(copy).toBeVisible();
+      await appWindow.evaluate(() => window.dispatchEvent(new Event("blur")));
+      await expect(copy).toHaveCount(0);
+
+      // Make the document scrollable, then wheel outside the menu.
+      const spacer = await appWindow.addStyleTag({
+        content:
+          "html { overflow: auto !important } body { min-height: 110vh !important }",
+      });
+      try {
+        await bubble.click({ button: "right" });
+        await expect(copy).toBeVisible();
+        await appWindow.mouse.move(40, 40);
+        await appWindow.mouse.wheel(0, 80);
+        await expect(copy).toHaveCount(0);
+        expect(await appWindow.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      } finally {
+        await spacer.evaluate((node) => {
+          node.parentNode?.removeChild(node);
+        });
+      }
+
       await writeOsClipboard(app, "before-copy-link");
       await externalLink.click({ button: "right" });
       await appWindow.getByRole("menuitem", { name: "Copy Link" }).click();

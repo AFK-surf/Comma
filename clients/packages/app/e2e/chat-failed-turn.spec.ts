@@ -65,23 +65,25 @@ test("channel activity follows live participant updates, reconnects, and failure
           };
         })
       ).toEqual(thinkingFrame);
-      await pill.evaluate((element) =>
-        Promise.allSettled(
-          element
-            .getAnimations({ subtree: true })
-            .filter(
-              (animation) =>
-                animation.effect?.getComputedTiming().iterations !==
-                Number.POSITIVE_INFINITY
-            )
-            .map((animation) => animation.finished)
-        )
-      );
-      await page.screenshot({ path: testInfo.outputPath(`${provider}-page.png`) });
-      await pill.screenshot({
-        path: testInfo.outputPath(`${provider}.png`),
-        animations: "disabled",
-      });
+      if (process.env.COMMA_PLAYWRIGHT_RECORD_ALL === "1") {
+        await pill.evaluate((element) =>
+          Promise.allSettled(
+            element
+              .getAnimations({ subtree: true })
+              .filter(
+                (animation) =>
+                  animation.effect?.getComputedTiming().iterations !==
+                  Number.POSITIVE_INFINITY
+              )
+              .map((animation) => animation.finished)
+          )
+        );
+        await page.screenshot({ path: testInfo.outputPath(`${provider}-page.png`) });
+        await pill.screenshot({
+          path: testInfo.outputPath(`${provider}.png`),
+          animations: "disabled",
+        });
+      }
     }
 
     await page.reload();

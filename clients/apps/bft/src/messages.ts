@@ -9,6 +9,23 @@ const en = {
     title: "Billing & audit",
     balance: "Available balance",
     balanceExpiring: (amount: string) => `Includes ${amount} in expiring credits`,
+    selfServeTitle: "Team Workspace subscription",
+    selfServeDescription:
+      "This organization uses the self-serve $80 / seat / month subscription. New manual and automatic credit top-ups are disabled; any remaining prepaid balance stays usable.",
+    selfServeSeatSummary: (occupied: number, purchased: number, remaining?: number) =>
+      remaining === undefined
+        ? `${occupied} occupied / ${purchased} purchased seats`
+        : `${occupied} occupied / ${purchased} purchased seats (${remaining} remaining)`,
+    selfServeSubscriptionStatus: (status: string) => `Subscription status: ${status}`,
+    selfServeUnavailable: "Seat and subscription status is temporarily unavailable.",
+    selfServeUnlaunched:
+      "Self-serve Team Workspace billing is not enabled for this workspace yet.",
+    selfServeUnsubscribed: "No active Team Workspace subscription yet.",
+    selfServePendingTarget: (target: number) =>
+      `Seat update in progress: targeting ${target} seats.`,
+    topupUnavailableTitle: "Credit top-ups",
+    topupUnavailableDescription:
+      "Credit top-ups are currently unavailable for this organization. Any remaining prepaid balance stays usable.",
     topup: "Add credits",
     amount: "Amount",
     topupRange: "$5 to $50,000, up to two decimals.",
@@ -865,6 +882,25 @@ const en = {
         "To add seats during the current quarter, contact sales or create a separate organization (creating a new organization does not add seats to this one).",
       billingUnmanagedNote:
         "This organization is managed by an enterprise contract or invite code rather than self-serve billing.",
+      billingSelfServeTitle: "Team Workspace subscription",
+      billingSelfServeNote:
+        "Billed at $80 / seat / month via Stripe. Each seat adds $80 in monthly credits to the shared organization pool.",
+      billingSelfServeSeats: (
+        occupied: number,
+        purchased: number,
+        remaining?: number
+      ) =>
+        remaining === undefined
+          ? `${occupied} occupied / ${purchased} purchased seats`
+          : `${occupied} occupied / ${purchased} purchased seats (${remaining} remaining)`,
+      billingSelfServeStatus: (status: string) => `Subscription status: ${status}`,
+      billingSelfServeUnavailable:
+        "Seat and subscription status is temporarily unavailable.",
+      billingSelfServeUnlaunched:
+        "Self-serve Team Workspace billing is not enabled for this workspace yet.",
+      billingSelfServeUnsubscribed: "No active Team Workspace subscription yet.",
+      billingSelfServePendingTarget: (target: number) =>
+        `Seat update in progress: targeting ${target} seats.`,
       contactSales: "Contact sales",
       billingUnavailable: "Subscription status is unavailable. Try again later.",
       manageBilling: "Manage billing",
@@ -2380,142 +2416,6 @@ const en = {
       `Messaging channels and third-party accounts for ${swarm}.`,
     messagingTitle: "Messaging",
     messagingNote: "Where people reach this Agent Swarm, and where it replies.",
-    moreChannels: "Other channels: QQ, Telegram, WeCom, Signal",
-    otherChannelsNote: (name: string) =>
-      `${name} does not chat with colleagues on these channels. They are here to see or manage existing connects; chat with ${name} on Slack, Feishu or Lark.`,
-    otherChannelNote: "Not a chat channel of this AI coworker. Existing connects only.",
-    operatorDescription: (name: string) =>
-      `Where ${name} chats with the team, and the accounts and network it works with.`,
-    operatorChatsTitle: "Chat",
-    operatorChatsNote: (name: string) =>
-      `Where people reach ${name}, and where ${name} replies.`,
-    operatorChatsPausedNote: (name: string) =>
-      `Where people reach ${name}. While paused, it does not handle messages.`,
-    operatorChatsPendingNote: (name: string) =>
-      `Once a chat is connected, people reach ${name} there and it replies there.`,
-    operatorAccountsTitle: "Accounts and tools",
-    operatorAccountsNote: (name: string) =>
-      `Third-party accounts ${name} acts with for the team.`,
-    operatorNetworkNote: (name: string) =>
-      `Devices on the organization's own network that ${name} can reach.`,
-    operatorBadgeLink: "See the first-month plan on its badge",
-    operatorStepsTitle: (name: string) => `Start working with ${name}`,
-    listSeparator: ", ",
-    stepChat: "Connect a chat",
-    stepChatDone: "Connected",
-    stepChatAwaiting: "Waiting for Slack authorization",
-    stepChatStuck: "No messages yet",
-    stepChatUnsure: "Cannot confirm yet",
-    stepChatNone: "Not connected yet",
-    stepChatPreparing: "Preparing",
-    stepChatUnread: "Cannot read now",
-    stepChatPreparingBody:
-      "The Agent Swarm is still preparing, so its chats cannot be read yet. Retry shortly.",
-    stepChatUnreadBody: "Its chats cannot be read right now. Retry shortly.",
-    stepChatAwaitingBody: (apps: string) =>
-      `${apps} is created. Authorize its install in Slack to finish; when you come back here, this page updates by itself.`,
-    stepChatAwaitingMember: (apps: string) =>
-      `${apps} still needs its install authorized in Slack. Ask a Swarm admin to finish it.`,
-    stepChatStuckBody: (platform: string) =>
-      `The ${platform} app is connected, but its messages do not arrive yet. See ${platform} below for its state, or run its checks.`,
-    stepChatUnsureBody: (platform: string) =>
-      `The ${platform} app is connected, but whether its messages arrive cannot be confirmed now. Run its checks below shortly.`,
-    stepChatNotRoutedMember: (platform: string) =>
-      `The ${platform} app is connected, but its messages are not confirmed to arrive yet. Ask a Swarm admin to check it.`,
-    stepChatNoneBody: "Pick Slack, Feishu or Lark below. One is enough.",
-    stepChatNoneMember: "Ask a Swarm admin to connect Slack, Feishu or Lark.",
-    stepDay1: "Day 1 check-in",
-    stepDay1Started: "Started by itself",
-    stepDay1Starting: "Starting by itself",
-    stepWaitsForChat: "Starts once chat is connected",
-    stepDay1Body: (name: string) =>
-      `${name} checks in with its lead in a direct message. If it cannot reach the lead, it writes the check-in into the first-month plan.`,
-    stepDay1SlackBody: (name: string) =>
-      `${name} checks in with its lead in a direct message (under Apps in Slack). If it cannot reach the lead, it writes the check-in into the first-month plan.`,
-    stepDay1Later: (name: string) =>
-      `It starts by itself after step 1: ${name} checks in with its lead in a direct message. No group is needed for it.`,
-    stepGroups: "Add it to groups",
-    stepGroupsNow: "You can do this now",
-    stepGroupsSlack: "In each Slack channel that needs help, send",
-    stepGroupsSlackApp: (app: string) =>
-      `In each Slack channel that needs help, open the channel details, then Integrations, then Add apps, and pick ${app}.`,
-    stepGroupsLark: (platforms: string) =>
-      `${platforms}: in the group settings, add the connected bot app under Bots.`,
-    stepGroupsAutoJoin: (apps: string, manage: boolean) =>
-      `${apps} also joins each new public channel by itself.${manage ? " You can turn this off below." : ""}`,
-    stepGroupsNoAutoJoin: "In Slack, it does not join new public channels by itself.",
-    stepGroupsLater: (name: string) =>
-      `Once chat is connected, add ${name} to the groups that need its help.`,
-    stepPausedTitle: "Day 1 and groups",
-    stepPaused: "Paused",
-    stepPausedBody: (name: string) =>
-      `While paused, ${name} does not handle messages or work in groups. You can still set up its connections; Day 1 and group work continue after it resumes.`,
-    stepPausedLink: "Resume on its badge",
-    stepPausedMember: (name: string) =>
-      `While paused, ${name} does not handle messages or work in groups. A Swarm admin resumes it on its badge.`,
-    choicesFirst: "Pick a platform to connect",
-    choicesMore: "You can also connect",
-    choiceNotes: {
-      slack: "Create a Slack app, then authorize it in Slack to start chatting.",
-      feishu: "Scan with Feishu: it makes a bot app and connects it.",
-      lark: "Scan with Lark: it makes a bot app and connects it.",
-    },
-    choicePausedNotes: {
-      slack: "Create and authorize a Slack app; chat starts after it resumes work.",
-      feishu:
-        "Scan with Feishu to connect a bot app; chat starts after it resumes work.",
-      lark: "Scan with Lark to connect a bot app; chat starts after it resumes work.",
-    },
-    otherWays: "Other ways",
-    scanToConnect: "Scan to connect",
-    notConnected: "Not connected",
-    authorizeInSlack: "Authorize in Slack",
-    authorizeAppInSlack: (app: string) => `Authorize ${app} in Slack`,
-    reinstallInSlack: "Install again in Slack",
-    awaitingAuthorize: "Waiting for authorization",
-    moreSettings: "More settings",
-    plainSlackNote:
-      "Mention it in a Slack channel or message it under Apps; it replies in Slack.",
-    plainPausedNote: "Paused: it does not handle messages here until it resumes.",
-    plainSlackPending:
-      "Once an app is installed, mention it in a Slack channel or message it under Apps.",
-    plainFeishuPending:
-      "Once its messages arrive, mention it in a Feishu group or message it directly.",
-    plainLarkPending:
-      "Once its messages arrive, mention it in a Lark group or message it directly.",
-    plainFeishuNote:
-      "Mention it in a Feishu group or message it directly; it replies in Feishu.",
-    plainPlatformsNote: (name: string) =>
-      `Connect an account and ${name} can act on that platform with it. The organization's OAuth settings decide which platforms are offered.`,
-    plainComposioNote: (name: string) =>
-      `Connect more apps through Composio so ${name} can act in them. One Composio API key serves the whole organization.`,
-    plainTailnetNote: (name: string) =>
-      `Put ${name} on your Tailscale network. A tailnet admin approves it once; the tailnet policy decides which devices and ports it reaches.`,
-    plainLarkNote:
-      "Mention it in a Lark group or message it directly; it replies in Lark.",
-    plainRoutes: {
-      ready: "Connected",
-      disabled: "Turned off",
-      missing_router: "No messages yet",
-      not_connected: "Not connected",
-      unknown: "State unknown",
-    },
-    plainRouteNext: {
-      ready: "",
-      disabled: "This connection is turned off, so no messages arrive.",
-      missing_router:
-        "Messages do not arrive yet. This usually settles in a few minutes.",
-      unknown: "Cannot tell now whether messages arrive.",
-      not_connected: "No app is connected, so no messages arrive.",
-    },
-    plainRouteAdmin: {
-      ready: "",
-      disabled: "Turn it on in its menu.",
-      missing_router: "If it stays, run the checks or contact support.",
-      unknown: "Run the checks again shortly.",
-      not_connected: "Connect an app above.",
-    },
-    routeAskAdmin: "Ask a Swarm admin if it needs a change.",
     accountsTitle: "Accounts",
     accountsNote: "Third-party accounts the agents of this Agent Swarm act with.",
     preparing: "Agent Swarm is still preparing. Retry shortly.",
@@ -3499,7 +3399,7 @@ const en = {
     workspace: "Chat workspace",
     memoryWriters: "Who may change memory",
     memoryWritersHint:
-      "The assistant remembers what people ask it to, and uses it later for everyone in this Agent Swarm. Turn this on to let only the people below make it remember or change something. It tells anyone else that it cannot. While this is on, requests from the Comma App cannot change memory. This includes scheduled tasks made there. The list is about what people ask it in chats: an admin of this Agent Swarm can still correct its notes on its AI colleague badge.",
+      "The assistant remembers what people ask it to, and uses it later for everyone in this Agent Swarm. Turn this on to let only the people below make it remember or change something. It tells anyone else that it cannot. While this is on, requests from the Comma App cannot change memory. This includes scheduled tasks made there.",
     memoryRestricted: "Only these people may change memory",
     noMemoryWriters: "Nobody is on the list, so nobody can change memory.",
     addMemoryWriter: "Add person",
@@ -4138,289 +4038,6 @@ const en = {
         "The sourced assertion was recorded in this project's append-only knowledge record. This view does not invent an extraction model run that was not recorded.",
     },
   },
-  operators: {
-    hire: "Hire an AI colleague",
-    hireShort: "Hire AI colleague",
-    hireBody:
-      "Pick a role and a lead. Its Day 1 starts once Slack, Feishu or Lark is connected, and it tries to message its lead privately.",
-    hireConfirm: "Hire and start",
-    cannotHire: "You cannot create an Agent Swarm here. Ask an organization owner.",
-    draftNotice:
-      "An agent drafted this role. Check the responsibilities, red lines and direct lead before you hire, and pick its tools yourself.",
-    templatesTitle: "Start with a role",
-    templateLabel: "Role",
-    nameLabel: "Name",
-    charterLabel: "Responsibilities and red lines",
-    charterHint:
-      "Plain words. It only responds to colleagues in your company (never interacting directly with outsiders). It is told to get its lead's yes in a private message before changing an outside system, spending money, stopping a system or doing anything it cannot undo. Set hard limits in its tools and permissions.",
-    leadLabel: "Direct lead",
-    leadHint:
-      "Assigns its work and answers when it asks about a risky action. Its rules are the same from Day 1 on and do not loosen over time.",
-    leadSearch: "Search by name or email",
-    leadListPartial: "Only the first 500 members are listed, by name.",
-    leadNone: "No member matches.",
-    leadPick: "Choose a lead",
-    mentorLabel: "Mentor",
-    mentorOptionalLabel: "Mentor (optional)",
-    mentorHint:
-      "Teaches it the business, team habits and who owns what. Cannot approve its actions. You can choose one later.",
-    mentorNoneOption: "No mentor",
-    pluginsLabel: "Company tools it may use",
-    beatLabel: "Work beat",
-    beatSummary: (hour: number, timezone: string) =>
-      `Checks in on weekdays at ${hour}:00 (${timezone}), and sends its lead a 3-line report on Fridays.`,
-    beatHour: "Hour",
-    timezoneLabel: "Time zone",
-    departmentLabel: "Department",
-    noDepartment: "No department",
-    errors: {
-      name: "Enter a name.",
-      charter: "Describe the responsibilities.",
-      lead: "Choose a lead.",
-      mentor: "This person is no longer in the organization. Choose someone else.",
-    },
-    templates: {
-      customer_support: {
-        title: "Customer support",
-        description: "Answers questions and collects feedback.",
-        name: "Support colleague",
-        charter:
-          "Answer colleagues' questions in the support chats. Collect recurring customer problems and feedback, and summarize them for the team. Red lines: never promise refunds, discounts or delivery dates; hand anything about money or contracts to the lead.",
-      },
-      engineering_oncall: {
-        title: "Engineering on-call",
-        description: "Watches alerts and follows releases.",
-        name: "On-call colleague",
-        charter:
-          "Watch alerts and incident chats, collect context, and follow releases until they are done. Tell the right engineer about anything urgent. Red lines: never restart, roll back or change production without the lead's yes.",
-      },
-      compute_ops: {
-        title: "Compute cost ops",
-        description: "Tracks GPU and cloud spend.",
-        name: "Compute ops colleague",
-        charter:
-          "Track GPU and cloud usage and cost, find idle or oversized machines, and propose savings with numbers. Red lines: never buy, stop or resize resources without the lead's yes.",
-      },
-      data_ops: {
-        title: "Data and operations review",
-        description: "Checks business numbers every day.",
-        name: "Data ops colleague",
-        charter:
-          "Check the key business numbers and dashboards every working day, explain unusual changes, and keep a short log of findings. Red lines: never change source data or share numbers outside the company.",
-      },
-      custom: {
-        title: "Custom role",
-        description: "Paste a job description.",
-        name: "AI colleague",
-        charter: "",
-      },
-    },
-    status: {
-      working: "At work",
-      waiting: "Waiting for Day 1",
-      paused: "Paused",
-      unknown: "Status unknown",
-      left: "Left · handover kept",
-    },
-    badgeLabel: "AI colleague",
-    peopleLabel: "Who looks after it",
-    leadMissing: "No lead",
-    leadRole:
-      "Assigns its work. It is told to get their yes before changing outside systems, spending money or other risky actions.",
-    mentorRole:
-      "Teaches the business, team habits and who owns what. Cannot approve its actions.",
-    mentorNone: "Not chosen",
-    mentorSet: "Choose",
-    mentorSetLabel: "Choose a mentor",
-    mentorChange: "Change",
-    mentorChangeLabel: "Change mentor",
-    mentorDialogTitle: "Choose a mentor",
-    mentorDialogBody:
-      "The lead manages, the mentor teaches. A mentor helps it learn the business, team habits and who owns what, and cannot approve its actions. It saves up its questions and asks its mentor privately now and then.",
-    workspaceLabel: "Technical mentor",
-    workspaceUnnamed: "Monoid workspace",
-    workspaceOnline: "Online",
-    workspaceOffline: "Offline",
-    workspaceNone: "Not set up",
-    workspaceUnavailable: "Could not be read now",
-    workspaceReadyNote: "It looks up code and product docs here.",
-    workspaceOfflineNote:
-      "It cannot look things up while this computer is offline, and carries on once it is back.",
-    workspaceNoneNote:
-      "Optional. Connect a Monoid workspace and it can also look up code and product docs on its own.",
-    workspaceUnavailableNote: "Refresh in a moment to check again.",
-    workspaceSetUp: "Set up",
-    workspaceManage: "Manage",
-    pause: "Pause work",
-    resume: "Resume work",
-    pauseHint:
-      "It stops answering chat messages and listening in groups at once, and its scheduled work usually stops right away too. Tasks already running finish. Its loops keep running: pause or end them on the Loops page.",
-    groupMessagesNotice:
-      "It cannot hear group messages that do not mention it: grant the Feishu or Lark app the scope to read all group messages (im:message.group_msg).",
-    imNoticeLink: "Connect",
-    workLabel: "Where it works and how to reach it",
-    chatsLabel: "Chat apps",
-    chatsManage: "Manage",
-    chatsConnect: "Connect a chat app",
-    chatsNone: "Not connected",
-    chatsLost: "All disconnected",
-    chatsDay1Waiting:
-      "Day 1 starts once Slack, Feishu or Lark is connected, and it tries to message its lead privately.",
-    chatsDay1Starting:
-      "Day 1 starts by itself in a moment: it tries to message its lead privately.",
-    chatsDay1Started: "Day 1 started.",
-    chatsLostNote: "It receives no messages until one is connected again.",
-    readUnavailable: "Could not be read now",
-    listeningLabel: "Listens in",
-    listeningChoose: "Choose chats to listen in",
-    listeningChange: "Change",
-    listeningNone: "No group chat yet",
-    listeningNoneNote:
-      "Without one, it stays quiet in groups unless someone @mentions it. Add it to a chat first, then choose that chat here.",
-    listeningNoneMember:
-      "Without one, it stays quiet in groups unless someone @mentions it. An organization admin chooses its chats in Triage.",
-    listeningNote:
-      "It reads every message there and answers open questions on its own; it stays out of chatter.",
-    listeningPaused: "Paused: it does not listen or reply until work resumes.",
-    listeningOff: (count: number) =>
-      count === 1
-        ? "1 more chat is added with listening off."
-        : `${count} more chats are added with listening off.`,
-    listeningMore: (count: number) => `+${count}`,
-    listSeparator: ", ",
-    sentenceGap: " ",
-    listeningNeedsChat: "After a chat app is connected",
-    listeningNeedsChatNote:
-      "It can listen in Slack, Feishu, Lark and Telegram group chats.",
-    unnamedChat: "Unnamed chat",
-    askLabel: "Ask it directly",
-    askValue: "@mention it, or message it",
-    askSlack: "In Slack: @mention it in a channel it is in, or message it under Apps.",
-    askOther: "@mention it in a group it is in, or message the bot privately.",
-    askNeedsChatNote: "Once connected, it first checks in with its lead privately.",
-    profileTitle: "Role and red lines",
-    editCharter: "Edit",
-    editCharterTitle: "Edit responsibilities and red lines",
-    editCharterBody: "It follows the new text from its next run.",
-    planTitle: "First-month plan",
-    planPending:
-      "It writes its plan on Day 1, which starts once Slack, Feishu or Lark is connected.",
-    planUnavailable: "The plan could not be read now.",
-    planTruncated: "Showing the start of the plan.",
-    planOpen: "Open agent",
-    toolsTitle: "Company tools",
-    accessNoPlugins: "No tools enabled.",
-    accessUnavailable: "Could not be read now.",
-    managePlugins: "Plugins",
-    rhythmTitle: "Report card and activity",
-    reportTitle: "Latest weekly report",
-    reportPending: "Its first weekly report comes on Friday.",
-    reportUnavailable: "The weekly report could not be read now.",
-    recentTitle: "Recent tasks",
-    recentEmpty: "No tasks yet.",
-    recentUnavailable: "The tasks could not be read now.",
-    recentAll: "All tasks",
-    untitledTask: "Untitled task",
-    handoverTitle: "Handover",
-    handoverBody:
-      "What it left stays here. A successor you hire to take it over gets a copy of its profile, plan and notes to read; its skills stay with this Swarm.",
-    handoverMemory: "Corrections and team habits",
-    handoverPeople: "Who owns what",
-    handoverSkills: "Skills of this role",
-    handoverNoSkills: "No skills of its own.",
-    handoverEmpty: "Nothing written.",
-    handoverUnavailable: "This could not be read now.",
-    handoverForbidden:
-      "Only an organization owner or an admin of this Agent Swarm can read what it learned.",
-    takeOverLabel: "Take over from",
-    takeOverNone: "Nobody (start fresh)",
-    takeOverHint:
-      "Copies that colleague's profile, plan and notes into the new colleague's workspace as a handover to read. Anyone who can talk with the new colleague may see them. Skills do not move. If the copy cannot be made, someone who may read that colleague's badge can read it there.",
-    takeOverView: "View handover",
-    scheduleTitle: "Scheduled work",
-    rhythmUnavailable: "The schedules could not be read now.",
-    rhythmEmpty: "Setting up its schedules.",
-    rhythmLeft: "It has left: no scheduled work.",
-    scheduleKinds: {
-      beat: "Work beat",
-      digest: "Daily review & Friday report",
-      day1: "Day 1 message to the lead",
-      day1_report: "Day 1 plan",
-    },
-    nextRun: (when: string) => `Next ${when}`,
-    pausedSchedule: "Paused",
-    enable: "Make it an AI colleague",
-    enableTitle: "Make this Swarm an AI colleague",
-    enableBody:
-      "Give it a role and a lead. It writes its plan and starts its work rhythm.",
-    enableConfirm: "Make AI colleague",
-    pluginsRecommendedLabel: "Where this role's data lives",
-    pluginsRecommendedHint:
-      "Tick the ones your team uses. Once an account is connected, it can look up records there itself. Connect each one on its badge after the hire.",
-    pluginsOthers: (count: number) => `Other tools (${count})`,
-    pluginsAll: (count: number) => `Choose company tools (${count})`,
-    toolsRecommendedTitle: "Where its data lives",
-    toolsMissing: (count: number) =>
-      count === 1
-        ? "1 is on but its account is not connected yet: it cannot read that data until it is."
-        : `${count} are on but their accounts are not connected yet: it cannot read that data until they are.`,
-    toolsHint: "Where this role's data usually lives. Turn on the ones your team uses.",
-    toolOn: "Connected",
-    toolOff: "Not on",
-    toolConnect: "Connect",
-    toolEnable: "Turn on",
-    toolsAlso: "Also on",
-    toolNeedsSetup: "On · account not connected yet",
-    toolExternal: "On · through Composio; check the account on its plugin page",
-    toolEnabled: "On",
-    toolManage: "Manage",
-    planEdit: "Edit",
-    planEditTitle: "Edit its plan",
-    planEditBody:
-      "It works from this plan and keeps it current itself. It reads your change the next time it reads the plan.",
-    brainTitle: "What it remembers",
-    brainBody:
-      "Notes it works from: your corrections and team habits, who owns what, and the team's playbooks. Correct anything wrong here at any time. These are guidance, not a lock: to stop it from doing something, set that in its tools and permissions.",
-    brainForbidden:
-      "Only an organization owner or an admin of this Agent Swarm can see what it remembers.",
-    playbooksLabel: "Playbooks",
-    docCount: (count: number) => (count === 1 ? "1 note" : `${count} notes`),
-    docEmpty: "Nothing yet",
-    docLatest: (text: string) => `Latest: ${text}`,
-    docOpen: "View and correct",
-    docOpenLabel: (name: string) => `View and correct: ${name}`,
-    docTooLong: "Too long to edit here.",
-    memoryEmptyNote: "Your corrections and the team's habits, one dated line each.",
-    peopleEmptyNote: "Who owns what, as it learns it.",
-    playbookCount: (count: number) =>
-      count === 1 ? "1 playbook" : `${count} playbooks`,
-    playbooksEmptyNote:
-      "Write down how your team handles a recurring case, in plain words. It looks it up when such a case comes in.",
-    playbookAdd: "Add",
-    playbooksShowAll: (count: number) => `Show all ${count}`,
-    playbooksShowLatest: (count: number) => `Show latest ${count}`,
-    playbooksShowLess: "Show fewer",
-    playbooksListed: (count: number) => `Showing the latest ${count}.`,
-    playbookStepsRequired: "Write the steps.",
-    playbookAddLabel: "Add a playbook",
-    memoryEditBody:
-      "Corrections and team habits it works from. One dated line each; delete a line that no longer applies.",
-    peopleEditBody: "Who owns what. It uses this to know whom to ask or hand work to.",
-    docLabel: "Content",
-    playbookNewTitle: "New playbook",
-    playbookEditTitle: "Edit playbook",
-    playbookBody:
-      "How your team handles one kind of case, in plain words. It looks these steps up when the case comes in; to forbid an action, set that in its tools and permissions.",
-    playbookName: "Name",
-    playbookWhen: "When to use it",
-    playbookWhenHint: "For example: a customer asks for a refund.",
-    playbookSteps: "Steps",
-    playbookStepsHint: "One step per line. Say who to ask and what never to do.",
-    playbookDelete: "Delete playbook",
-    playbookDeleteTitle: "Delete this playbook?",
-    playbookDeleteBody: "It stops following it from its next run.",
-    playbookNameRequired: "Enter a name.",
-  },
   common: {
     cancel: "Cancel",
     remove: "Remove",
@@ -4778,6 +4395,21 @@ const zhHans: Messages = {
     title: "计费与审计",
     balance: "可用余额",
     balanceExpiring: (amount: string) => `其中 ${amount} 会过期`,
+    selfServeTitle: "Team Workspace 订阅",
+    selfServeDescription:
+      "当前组织采用 $80 / 席位 / 月自助订阅。已关闭新建手动充值与自动充值；下方存量预付额度仍可继续消耗。",
+    selfServeSeatSummary: (occupied: number, purchased: number, remaining?: number) =>
+      remaining === undefined
+        ? `已用 ${occupied} / 已购 ${purchased} 席位`
+        : `已用 ${occupied} / 已购 ${purchased} 席位（剩余 ${remaining}）`,
+    selfServeSubscriptionStatus: (status: string) => `订阅状态：${status}`,
+    selfServeUnavailable: "席位与订阅状态暂时不可用。",
+    selfServeUnlaunched: "当前工作区尚未开启自助 Team Workspace 计费。",
+    selfServeUnsubscribed: "当前尚未开通有效的 Team Workspace 订阅。",
+    selfServePendingTarget: (target: number) => `席位变更处理中：目标 ${target} 席位。`,
+    topupUnavailableTitle: "额度充值",
+    topupUnavailableDescription:
+      "当前组织暂不可用额度充值；下方存量预付额度仍可继续消耗。",
     topup: "充值",
     amount: "金额",
     topupRange: "US$5 至 US$50,000，最多两位小数。",
@@ -5618,6 +5250,23 @@ const zhHans: Messages = {
       billingStripeSeatNote:
         "当前季度内如需增加席位，请联系销售，或新建独立组织（新建组织不会增加当前组织的席位）。",
       billingUnmanagedNote: "当前组织由企业合同或邀请码管理，无需自助订阅续费。",
+      billingSelfServeTitle: "Team Workspace 订阅",
+      billingSelfServeNote:
+        "通过 Stripe 按 $80 / 席位 / 月订阅计费，每席位每月向组织共享池发放 $80 等额额度。",
+      billingSelfServeSeats: (
+        occupied: number,
+        purchased: number,
+        remaining?: number
+      ) =>
+        remaining === undefined
+          ? `已用 ${occupied} / 已购 ${purchased} 席位`
+          : `已用 ${occupied} / 已购 ${purchased} 席位（剩余 ${remaining}）`,
+      billingSelfServeStatus: (status: string) => `订阅状态：${status}`,
+      billingSelfServeUnavailable: "席位与订阅状态暂时不可用。",
+      billingSelfServeUnlaunched: "当前工作区尚未开启自助 Team Workspace 计费。",
+      billingSelfServeUnsubscribed: "当前尚未开通有效的 Team Workspace 订阅。",
+      billingSelfServePendingTarget: (target: number) =>
+        `席位变更处理中：目标 ${target} 席位。`,
       contactSales: "联系销售",
       billingUnavailable: "暂时无法读取订阅状态，请稍后重试。",
       manageBilling: "管理账单",
@@ -7047,130 +6696,6 @@ const zhHans: Messages = {
     description: (swarm: string) => `${swarm} 的消息渠道和第三方账号。`,
     messagingTitle: "消息",
     messagingNote: "成员通过这些渠道联系此 Agent Swarm，并在这里收到回复。",
-    moreChannels: "其他渠道：QQ、Telegram、企业微信、Signal",
-    otherChannelsNote: (name: string) =>
-      `${name} 不在这些渠道里和同事对话，这里只用于查看或管理已有连接；和 ${name} 聊天请用 Slack、飞书或 Lark。`,
-    otherChannelNote: "不是 AI 同事的聊天渠道，仅管理已有连接。",
-    operatorDescription: (name: string) =>
-      `${name} 在哪里和同事聊天，以及工作时用的账号和网络。`,
-    operatorChatsTitle: "聊天",
-    operatorChatsNote: (name: string) => `同事在这里找 ${name}，${name} 也在这里回复。`,
-    operatorChatsPausedNote: (name: string) =>
-      `同事在这里找 ${name}。暂停期间，${name} 不处理这些消息。`,
-    operatorChatsPendingNote: (name: string) =>
-      `接通后，同事在这里找 ${name}，${name} 也在这里回复。`,
-    operatorAccountsTitle: "账号与工具",
-    operatorAccountsNote: (name: string) => `${name} 替团队办事时使用的第三方账号。`,
-    operatorNetworkNote: (name: string) => `${name} 可以访问的、组织自己网络中的设备。`,
-    operatorBadgeLink: "在工牌上查看首月计划",
-    operatorStepsTitle: (name: string) => `开始和 ${name} 合作`,
-    listSeparator: "、",
-    stepChat: "接通聊天",
-    stepChatDone: "已接通",
-    stepChatAwaiting: "等待 Slack 授权",
-    stepChatStuck: "还收不到消息",
-    stepChatUnsure: "暂时无法确认",
-    stepChatNone: "还没接通",
-    stepChatPreparing: "准备中",
-    stepChatUnread: "暂时读不到",
-    stepChatPreparingBody: "Agent Swarm 还在准备，暂时读不到聊天状态，请稍后重试。",
-    stepChatUnreadBody: "暂时读不到聊天状态，请稍后重试。",
-    stepChatAwaitingBody: (apps: string) =>
-      `「${apps}」已创建，还差在 Slack 中授权安装。授权完回到这里，页面会自动更新。`,
-    stepChatAwaitingMember: (apps: string) =>
-      `「${apps}」还差在 Slack 中授权安装，请联系 Swarm 管理员完成。`,
-    stepChatStuckBody: (platform: string) =>
-      `${platform}应用已连上，但消息还到不了这里。请在下方「${platform}」中查看状态或运行检查。`,
-    stepChatUnsureBody: (platform: string) =>
-      `${platform}应用已连上，但暂时无法确认消息能否到达。请稍后在下方「${platform}」中运行检查。`,
-    stepChatNotRoutedMember: (platform: string) =>
-      `${platform}应用已连上，但还不能确认消息能到达。请联系 Swarm 管理员检查。`,
-    stepChatNoneBody: "在下方选 Slack、飞书或 Lark，接通一个就够了。",
-    stepChatNoneMember: "请联系 Swarm 管理员接通 Slack、飞书或 Lark。",
-    stepDay1: "Day 1 报到",
-    stepDay1Started: "已自动开始",
-    stepDay1Starting: "正在自动开始",
-    stepWaitsForChat: "接通聊天后开始",
-    stepDay1Body: (name: string) =>
-      `${name} 会私聊直属主管报到；联系不上时，写进工牌上的首月计划。`,
-    stepDay1SlackBody: (name: string) =>
-      `${name} 会私聊直属主管报到（在 Slack 左侧「应用」下查看）；联系不上时，写进工牌上的首月计划。`,
-    stepDay1Later: (name: string) =>
-      `第 1 步完成后自动开始：${name} 私聊直属主管报到，不用先拉群。`,
-    stepGroups: "拉进群里协作",
-    stepGroupsNow: "现在就可以",
-    stepGroupsSlack: "在需要帮忙的 Slack 频道里发送",
-    stepGroupsSlackApp: (app: string) =>
-      `在需要帮忙的 Slack 频道里，打开频道详情 →「集成」→「添加应用」，选择「${app}」。`,
-    stepGroupsLark: (platforms: string) =>
-      `${platforms}：在群设置的「群机器人」中添加已接通的机器人应用。`,
-    stepGroupsAutoJoin: (apps: string, manage: boolean) =>
-      `${apps} 还会自动加入新建的公开频道${manage ? "，可在下方关闭" : ""}。`,
-    stepGroupsNoAutoJoin: "在 Slack 里不会自动加入新建的公开频道。",
-    stepGroupsLater: (name: string) => `接通后，把 ${name} 拉进需要它帮忙的群。`,
-    stepPausedTitle: "报到与群协作",
-    stepPaused: "已暂停",
-    stepPausedBody: (name: string) =>
-      `暂停期间 ${name} 不处理消息，也不在群里协作。连接可以照常设置，恢复工作后再继续报到和群协作。`,
-    stepPausedLink: "到工牌恢复工作",
-    stepPausedMember: (name: string) =>
-      `暂停期间 ${name} 不处理消息，也不在群里协作。恢复工作由 Swarm 管理员在工牌上操作。`,
-    choicesFirst: "选一个平台接通",
-    choicesMore: "也可以接通",
-    choiceNotes: {
-      slack: "创建 Slack 应用，在 Slack 中授权后即可聊天。",
-      feishu: "用飞书扫码，自动建好机器人应用并接通。",
-      lark: "用 Lark 扫码，自动建好机器人应用并接通。",
-    },
-    choicePausedNotes: {
-      slack: "可以先创建并授权 Slack 应用，恢复工作后才开始聊天。",
-      feishu: "可以先用飞书扫码接通机器人应用，恢复工作后才开始聊天。",
-      lark: "可以先用 Lark 扫码接通机器人应用，恢复工作后才开始聊天。",
-    },
-    otherWays: "其他方式",
-    scanToConnect: "扫码连接",
-    notConnected: "未接通",
-    authorizeInSlack: "在 Slack 中授权",
-    authorizeAppInSlack: (app: string) => `在 Slack 中授权「${app}」`,
-    reinstallInSlack: "在 Slack 中重新安装",
-    awaitingAuthorize: "等待授权",
-    moreSettings: "更多设置",
-    plainSlackNote: "在 Slack 频道里 @ 它，或在「应用」里私聊它，它会在 Slack 里回复。",
-    plainPausedNote: "已暂停：恢复工作前不处理这里的消息。",
-    plainSlackPending:
-      "应用授权安装完成后，可以在 Slack 频道里 @ 它，或在「应用」里私聊它。",
-    plainFeishuPending: "消息能到达后，可以在飞书群里 @ 它或私聊它。",
-    plainLarkPending: "消息能到达后，可以在 Lark 群里 @ 它或私聊它。",
-    plainFeishuNote: "在飞书群里 @ 它或私聊它，它会在飞书里回复。",
-    plainPlatformsNote: (name: string) =>
-      `连接账号后，${name} 可以用这个账号在对应平台办事。能连接哪些平台，由组织的 OAuth 设置决定。`,
-    plainComposioNote: (name: string) =>
-      `通过 Composio 连接更多应用，让 ${name} 可以在其中操作。整个组织共用一个 Composio API Key。`,
-    plainTailnetNote: (name: string) =>
-      `把 ${name} 接入你的 Tailscale 网络。tailnet 管理员批准一次后，${name} 只能访问 tailnet 策略允许的设备和端口。`,
-    plainLarkNote: "在 Lark 群里 @ 它或私聊它，它会在 Lark 里回复。",
-    plainRoutes: {
-      ready: "已接通",
-      disabled: "已停用",
-      missing_router: "还收不到消息",
-      not_connected: "未接通",
-      unknown: "状态未知",
-    },
-    plainRouteNext: {
-      ready: "",
-      disabled: "此连接已停用，收不到消息。",
-      missing_router: "消息还到不了这里，通常几分钟内就绪。",
-      unknown: "暂时无法确认能否收到消息。",
-      not_connected: "还没接通应用，收不到消息。",
-    },
-    plainRouteAdmin: {
-      ready: "",
-      disabled: "可在它的菜单中启用。",
-      missing_router: "一直这样请运行检查或联系支持。",
-      unknown: "请稍后运行检查。",
-      not_connected: "请在上方接通一个应用。",
-    },
-    routeAskAdmin: "如需处理，请联系 Swarm 管理员。",
     accountsTitle: "账号",
     accountsNote: "此 Agent Swarm 的 agent 使用的第三方账号。",
     preparing: "Agent Swarm 仍在准备中，请稍后重试。",
@@ -8070,7 +7595,7 @@ const zhHans: Messages = {
     workspace: "聊天工作区",
     memoryWriters: "谁可以修改记忆",
     memoryWritersHint:
-      "助手会记住别人让它记的内容，之后对这个 Agent Swarm 的所有人使用。打开后，只有下面这些人能让它记住或修改内容，其他人让它记，它会告诉对方不能记。打开期间，从 Comma App 发起的请求（包括在那里创建的定时任务）也不能修改记忆。这份名单管的是在聊天里让它记东西；这个 Agent Swarm 的管理员仍可在 AI 同事工牌上直接纠正它的笔记。",
+      "助手会记住别人让它记的内容，之后对这个 Agent Swarm 的所有人使用。打开后，只有下面这些人能让它记住或修改内容，其他人让它记，它会告诉对方不能记。打开期间，从 Comma App 发起的请求（包括在那里创建的定时任务）也不能修改记忆。",
     memoryRestricted: "只允许这些人修改记忆",
     noMemoryWriters: "名单是空的，现在谁都不能修改记忆。",
     addMemoryWriter: "添加人员",
@@ -8632,267 +8157,6 @@ const zhHans: Messages = {
       recordedBody:
         "这条有来源的知识已写入本项目的追加式知识记录。本视图不会虚构未被记录的提取模型运行。",
     },
-  },
-  operators: {
-    hire: "招一位 AI 同事",
-    hireShort: "招一位 AI 同事",
-    hireBody: "选岗位、定主管。接通聊天账号后开始 Day 1，它会尝试私聊主管报到。",
-    hireConfirm: "一键入职，开始干活",
-    cannotHire: "你在这个组织里不能新建班子，请联系组织所有者。",
-    draftNotice:
-      "这份岗位草稿由 Agent 起草。招入前请核对职责、红线和直属主管，要用的工具请自己勾选。",
-    templatesTitle: "从一个岗位开始",
-    templateLabel: "岗位",
-    nameLabel: "名字",
-    charterLabel: "岗位职责与红线",
-    charterHint:
-      "用大白话写。它只响应公司同事（绝不与外人直接沟通）；要求它在改动外部系统、花钱、停机或做无法撤回的操作前先私信征得主管同意。硬限制请在工具和权限里设置。",
-    leadLabel: "直属主管",
-    leadHint: "给它派活，回复它对有风险操作的请示。从 Day 1 起规则不变，不随时间放宽。",
-    leadSearch: "按姓名或邮箱搜索",
-    leadListPartial: "只列出按姓名排序的前 500 位成员。",
-    leadNone: "没有匹配的成员。",
-    leadPick: "选择主管",
-    mentorLabel: "导师",
-    mentorOptionalLabel: "导师（可选）",
-    mentorHint: "教它业务背景、团队规矩和谁管什么，不能审批它的操作。也可以以后再定。",
-    mentorNoneOption: "不指定导师",
-    pluginsLabel: "可以使用的公司工具",
-    beatLabel: "工作节拍",
-    beatSummary: (hour: number, timezone: string) =>
-      `工作日 ${hour}:00（${timezone}）自查一次，每周五给主管发 3 行周报。`,
-    beatHour: "几点",
-    timezoneLabel: "时区",
-    departmentLabel: "部门",
-    noDepartment: "不归部门",
-    errors: {
-      name: "请填写名字。",
-      charter: "请写岗位职责。",
-      lead: "请选择主管。",
-      mentor: "这位同事已不在组织里，请换一位。",
-    },
-    templates: {
-      customer_support: {
-        title: "客户支持与反馈",
-        description: "答疑并收集反馈。",
-        name: "客服同事",
-        charter:
-          "在客服支持群里帮同事答疑，收集反复出现的客户问题与反馈并整理给团队。红线：绝不承诺退款、折扣或交付日期；涉及钱和合同的事交给主管。",
-      },
-      engineering_oncall: {
-        title: "研发值班与发布跟进",
-        description: "盯告警，跟发布。",
-        name: "值班同事",
-        charter:
-          "盯告警和故障群，收集上下文，跟进发布直到完成；紧急的事及时告诉对应工程师。红线：没有主管同意，绝不重启、回滚或改动生产环境。",
-      },
-      compute_ops: {
-        title: "算力成本运维",
-        description: "盯 GPU 和云开销。",
-        name: "算力运维同事",
-        charter:
-          "跟踪 GPU 和云资源的用量与成本，找出闲置或配置过大的机器，带着数字提出节省方案。红线：没有主管同意，绝不购买、停止或调整资源。",
-      },
-      data_ops: {
-        title: "业务数据与运营巡检",
-        description: "每天看一遍关键数字。",
-        name: "数据巡检同事",
-        charter:
-          "每个工作日检查关键业务数字和看板，解释异常变化，记一份简短的发现日志。红线：绝不修改源数据，绝不把数字发到公司外。",
-      },
-      custom: {
-        title: "自定义岗位",
-        description: "粘贴一份岗位描述。",
-        name: "AI 同事",
-        charter: "",
-      },
-    },
-    status: {
-      working: "在岗",
-      waiting: "等待 Day 1",
-      paused: "已暂停工作",
-      unknown: "状态未知",
-      left: "已离职 · 交接已留存",
-    },
-    badgeLabel: "AI 同事",
-    peopleLabel: "谁在带它",
-    leadMissing: "未设主管",
-    leadRole: "给它派活；改外部系统、花钱等，要求它先征得主管同意。",
-    mentorRole: "教业务、规矩和谁管什么；不能审批它的操作。",
-    mentorNone: "未指定",
-    mentorSet: "指定",
-    mentorSetLabel: "指定导师",
-    mentorChange: "更换",
-    mentorChangeLabel: "更换导师",
-    mentorDialogTitle: "选择导师",
-    mentorDialogBody:
-      "主管负责管，导师负责教。导师帮它了解业务背景、团队规矩和谁管什么，不能审批它的操作。它会把问题攒在一起，偶尔私聊导师请教。",
-    workspaceLabel: "技术导师",
-    workspaceUnnamed: "Monoid 工作区",
-    workspaceOnline: "在线",
-    workspaceOffline: "离线",
-    workspaceNone: "未设置",
-    workspaceUnavailable: "暂时读不到",
-    workspaceReadyNote: "它会在这里查代码和产品资料。",
-    workspaceOfflineNote: "这台电脑离线时它查不了，开机后会接着用。",
-    workspaceNoneNote: "可选。连上 Monoid 工作区，它还能查代码和产品资料。",
-    workspaceUnavailableNote: "稍后刷新再看。",
-    workspaceSetUp: "设置",
-    workspaceManage: "管理",
-    pause: "暂停工作",
-    resume: "恢复工作",
-    pauseHint:
-      "立即不再回复聊天消息、不再旁听群聊，定时工作通常也随即停止；已在执行的任务会跑完。暂停不影响它在跑的循环任务，需要的话到循环任务页暂停或结束。",
-    groupMessagesNotice:
-      "群里没有 @ 它的消息它收不到：请为飞书 / Lark 应用开通“获取群组中所有消息”权限（im:message.group_msg）。",
-    imNoticeLink: "去连接",
-    workLabel: "它在哪里干活、怎么找它",
-    chatsLabel: "聊天账号",
-    chatsManage: "管理",
-    chatsConnect: "接通聊天账号",
-    chatsNone: "还没接通",
-    chatsLost: "已全部断开",
-    chatsDay1Waiting: "接上 Slack / 飞书 / Lark 后开始 Day 1，它会尝试私聊主管报到。",
-    chatsDay1Starting: "Day 1 马上自动开始：它会尝试私聊主管报到。",
-    chatsDay1Started: "Day 1 已开始。",
-    chatsLostNote: "重新接上之前，它收不到任何消息。",
-    readUnavailable: "暂时读不到",
-    listeningLabel: "旁听的群",
-    listeningChoose: "选择旁听的群",
-    listeningChange: "调整",
-    listeningNone: "还没有",
-    listeningNoneNote:
-      "没选群时，它在群里只有被 @ 才回复。先把它拉进群，再回这里选上。",
-    listeningNoneMember:
-      "没选群时，它在群里只有被 @ 才回复。组织管理员可以在「分诊」里为它选群。",
-    listeningNote: "它会读这些群里的每条消息，主动解答没人接的问题，闲聊不插话。",
-    listeningPaused: "已暂停：恢复工作前不旁听，也不回复。",
-    listeningOff: (count: number) => `另有 ${count} 个群已加入，但没开旁听。`,
-    listeningMore: (count: number) => `+${count}`,
-    listSeparator: "、",
-    sentenceGap: "",
-    listeningNeedsChat: "接通聊天账号后可选",
-    listeningNeedsChatNote: "可以旁听 Slack、飞书、Lark 和 Telegram 的群。",
-    unnamedChat: "未命名的群",
-    askLabel: "直接找它",
-    askValue: "@ 它，或私聊它",
-    askSlack: "Slack 里：在它所在的频道 @ 它，或在左侧「应用」里私聊它。",
-    askOther: "在它所在的群里 @ 它，或直接私聊这个机器人。",
-    askNeedsChatNote: "接通后，它会先私聊主管报到。",
-    profileTitle: "岗位档案与红线",
-    editCharter: "编辑职责",
-    editCharterTitle: "编辑岗位职责与红线",
-    editCharterBody: "下一次运行起按新内容执行。",
-    planTitle: "首月工作计划",
-    planPending: "接上 Slack / 飞书 / Lark 后开始 Day 1，它会在 Day 1 写好计划。",
-    planUnavailable: "暂时读不到计划。",
-    planTruncated: "只显示计划的开头部分。",
-    planOpen: "查看它的工作",
-    toolsTitle: "可用的公司工具",
-    accessNoPlugins: "还没有启用工具。",
-    accessUnavailable: "暂时读不到。",
-    managePlugins: "插件",
-    rhythmTitle: "成绩单与动态",
-    reportTitle: "最近一期周报",
-    reportPending: "第一期周报会在周五发出。",
-    reportUnavailable: "暂时读不到周报。",
-    recentTitle: "最近的任务",
-    recentEmpty: "还没有任务。",
-    recentUnavailable: "暂时读不到任务。",
-    recentAll: "全部任务",
-    untitledTask: "未命名任务",
-    handoverTitle: "交接",
-    handoverBody:
-      "它留下的东西都在这里。招一位接手它的继任者，会把它的岗位档案、计划和笔记抄一份给继任者阅读；技能留在原班子。",
-    handoverMemory: "纠正与团队习惯",
-    handoverPeople: "谁管什么",
-    handoverSkills: "岗位技能",
-    handoverNoSkills: "没有自己的技能。",
-    handoverEmpty: "还没写过。",
-    handoverUnavailable: "暂时读不到。",
-    handoverForbidden: "只有组织所有者或这个班子的管理员能查看它学到的内容。",
-    takeOverLabel: "接手",
-    takeOverNone: "不接手（从零开始）",
-    takeOverHint:
-      "会把这位同事留下的岗位档案、计划和笔记抄一份放进新同事的工作区（能和新同事对话的人都可能看到）。技能不随接手转移；没能抄成时，请有权查看那位同事离职工牌的负责人在工牌上查阅。",
-    takeOverView: "查看交接",
-    scheduleTitle: "定时工作",
-    rhythmUnavailable: "暂时读不到日程。",
-    rhythmEmpty: "正在安排日程。",
-    rhythmLeft: "已离职，不再有定时工作。",
-    scheduleKinds: {
-      beat: "日常工作节拍",
-      digest: "每日复盘（周五附周报）",
-      day1: "Day 1 私聊主管",
-      day1_report: "Day 1 交首月计划",
-    },
-    nextRun: (when: string) => `下次 ${when}`,
-    pausedSchedule: "已暂停",
-    enable: "启用 AI 同事模式",
-    enableTitle: "把这个班子变成 AI 同事",
-    enableBody: "给它定岗位和主管。它会写好计划，开始工作节拍。",
-    enableConfirm: "启用",
-    pluginsRecommendedLabel: "这个岗位最该接的数据",
-    pluginsRecommendedHint:
-      "勾选团队在用的。接通账号后，它就能直接查这些地方的记录。入职后在工牌上逐个接通。",
-    pluginsOthers: (count: number) => `其他工具（${count}）`,
-    pluginsAll: (count: number) => `选择公司工具（${count}）`,
-    toolsRecommendedTitle: "该接的数据",
-    toolsMissing: (count: number) =>
-      `有 ${count} 个已启用但还没接通账号，接通后它才能查到里面的数据。`,
-    toolsHint: "这个岗位常用的数据来源，按团队实际在用的启用。",
-    toolOn: "已接通",
-    toolOff: "未启用",
-    toolConnect: "去接通",
-    toolEnable: "启用",
-    toolsAlso: "另外已启用",
-    toolNeedsSetup: "已启用 · 还没接通账号",
-    toolExternal: "已启用 · 经 Composio 接入（账号状态请到插件页确认）",
-    toolEnabled: "已启用",
-    toolManage: "管理",
-    planEdit: "修改",
-    planEditTitle: "修改它的工作计划",
-    planEditBody: "它按这份计划干活，也会自己更新。它下次看计划时就会看到你的修改。",
-    brainTitle: "它记住的事",
-    brainBody:
-      "这里是它干活时参考的笔记：你的纠正和团队习惯、谁管什么、业务规程。发现记错了随时改。这些是参考，不是硬限制；要禁止它做某类操作，请在工具和权限里设置。",
-    brainForbidden: "只有组织所有者或这个班子的管理员能查看它记住的事。",
-    playbooksLabel: "业务规程",
-    docCount: (count: number) => `${count} 条`,
-    docEmpty: "还没有",
-    docLatest: (text: string) => `最新：${text}`,
-    docOpen: "查看和纠正",
-    docOpenLabel: (name: string) => `查看和纠正：${name}`,
-    docTooLong: "内容太长，这里改不了。",
-    memoryEmptyNote: "你的纠正和团队习惯，每条一行、带日期。",
-    peopleEmptyNote: "它了解到的谁负责什么。",
-    playbookCount: (count: number) => `${count} 份`,
-    playbooksEmptyNote:
-      "用大白话写下团队处理某类事情的做法，遇到相关的事它会拿来参考。",
-    playbookAdd: "新增",
-    playbooksShowAll: (count: number) => `展开全部 ${count} 份`,
-    playbooksShowLatest: (count: number) => `展开最近 ${count} 份`,
-    playbooksShowLess: "收起",
-    playbooksListed: (count: number) => `只列出最近 ${count} 份。`,
-    playbookStepsRequired: "请写出做法。",
-    playbookAddLabel: "新增业务规程",
-    memoryEditBody:
-      "它干活时参考的纠正和团队习惯。每条一行、带日期；不再适用的整行删掉。",
-    peopleEditBody: "谁负责什么。它靠这里判断该问谁、把事情交给谁。",
-    docLabel: "内容",
-    playbookNewTitle: "新增业务规程",
-    playbookEditTitle: "修改业务规程",
-    playbookBody:
-      "用大白话写下团队处理某一类事情的做法，遇到这类事它会拿来参考；要禁止某个操作，请在工具和权限里设置。",
-    playbookName: "名称",
-    playbookWhen: "什么时候用",
-    playbookWhenHint: "例如：客户要求退款时。",
-    playbookSteps: "做法",
-    playbookStepsHint: "一步一行。写清楚找谁、什么绝对不能做。",
-    playbookDelete: "删除这份规程",
-    playbookDeleteTitle: "删除这份规程？",
-    playbookDeleteBody: "删除后，它下一次干活起不再照这份做。",
-    playbookNameRequired: "请填写名称。",
   },
   common: {
     remove: "移除",

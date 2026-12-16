@@ -13,7 +13,7 @@
   --reel-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: var(--z-index-modal-overlay);
   background: rgb(8 8 10 / 0.86);
   backdrop-filter: blur(24px) saturate(0.6);
   outline: none;

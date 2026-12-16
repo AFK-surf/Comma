@@ -290,7 +290,7 @@ fn Core::on_inbox_more(self : Core, ws : String, cursor : String, v : json::Json
 fn Core::on_inbox_more_error(self : Core, ws : String, cursor : String, e : comma_protocol::ApiError) -> Unit {
   self.live.inbox_more = false
   if self.next_page_current(ws, cursor) {
-    self.live.inbox_error = Some(e.code)
+    self.live.inbox_error = Some(task_list_error_code(e))
   }
   self.bump_inbox()
 }

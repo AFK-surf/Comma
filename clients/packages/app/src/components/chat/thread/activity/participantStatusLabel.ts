@@ -65,6 +65,8 @@ function issueLabel(
       return messages.chat_issue_sign_in();
     case "model_unavailable":
       return messages.chat_issue_model_unavailable();
+    case "model_not_in_plan":
+      return messages.chat_billing_model_not_in_plan();
     case "insufficient_credits":
       if (detail?.exhaustionScope === "team_member_cap")
         return messages.billing_team_member_cap_title();

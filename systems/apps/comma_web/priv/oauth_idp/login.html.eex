@@ -1,0 +1,146 @@
+<%!-- Hosted IdP login page — comma_web server-rendered, zero JS (CommaWeb.OauthIdpLogin). --%>
+<%!-- Classic EEx does NOT auto-escape: every string assign is HTML-escaped by --%>
+<%!-- CommaWeb.OauthIdpLogin before it reaches this template. Never add an assign here without escaping it there first. --%>
+<%!-- String assigns: @brand, @client_name, @client_initial, @handle, @csrf_token, @email, @error, --%>
+<%!--   @account_name, @account_email, @account_initial. Booleans: @brand_logo, @google, @apple, @account. --%>
+<%!-- CSP: default-src 'none'; style-src 'unsafe-inline'; form-action 'self' + configured providers + the redirect_uri origin. --%>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<%!-- Same rule as the consent page: never `no-referrer`, or Fetch sends --%>
+<%!-- `Origin: null` on the form posts and require_same_origin/1 rejects them. --%>
+<meta name="referrer" content="same-origin">
+<title>Sign in with <%= @brand %></title>
+<style>
+:root{color-scheme:light dark;
+ --bg:#ffffff;--fg:#1a1b1e;--fg-secondary:#4a4c50;--fg-tertiary:#7f8286;
+ --surface:#fafafa;--surface-strong:#f1f1f1;--chip-bg:#f5f5f5;--border:#f1f1f1;
+ --btn-bg:#ffffff;--btn-fg:#222326;--btn-border:#dfe0e2;--btn-hover:#fafafa;
+ --input-border:#dfe0e2;--danger-bg:#fef3f2;--danger-fg:#b42318;
+ --brand:#205bff;--brand-border:#1040f2;--brand-hover:#1040f2;
+ --shadow:0 1px 2px 0 rgba(16,24,40,.05)}
+@media (prefers-color-scheme:dark){:root{
+ --bg:#0f0f10;--fg:#f6f6f6;--fg-secondary:#d1d1d1;--fg-tertiary:#a4a5a9;
+ --surface:#18191b;--surface-strong:#27282b;--chip-bg:#27282b;--border:#27282b;
+ --btn-bg:#18191b;--btn-fg:#d1d1d1;--btn-border:#343538;--btn-hover:#27282b;
+ --input-border:#343538;--danger-bg:#2b1715;--danger-fg:#fda29b;
+ --shadow:0 1px 2px 0 rgba(0,0,0,.32)}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:flex;align-items:center;justify-content:center;
+ padding:32px 16px;background:var(--bg);color:var(--fg);
+ font-family:InterVariable,Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+ -webkit-font-smoothing:antialiased}
+.col{width:360px;max-width:100%;display:flex;flex-direction:column;align-items:center}
+.brandline{display:flex;align-items:center;gap:7px;color:var(--fg-tertiary);font-size:12px;font-weight:500;line-height:1}
+.brandline svg{width:16px;height:16px;color:var(--fg)}
+.app-badge{margin-top:24px;width:56px;height:56px;border-radius:16px;background:var(--chip-bg);
+ border:1px solid var(--border);display:flex;align-items:center;justify-content:center;
+ font-size:24px;font-weight:500;color:var(--fg-secondary)}
+h1{margin:14px 0 0;font-size:24px;line-height:32px;font-weight:500;letter-spacing:-.02em;
+ text-align:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub{margin:2px 0 0;font-size:13px;line-height:20px;color:var(--fg-tertiary);text-align:center;
+ max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.alert{margin:20px 0 0;width:100%;border-radius:12px;padding:10px 14px;background:var(--danger-bg);
+ color:var(--danger-fg);font-size:13px;line-height:20px;text-wrap:pretty}
+form{margin:0;width:100%}
+.stack{margin-top:20px;width:100%;display:flex;flex-direction:column;gap:12px}
+.btn{width:100%;height:44px;border-radius:16px;padding:0 16px;font:inherit;font-size:13px;font-weight:500;
+ cursor:pointer;box-shadow:var(--shadow);display:flex;align-items:center;justify-content:center;gap:10px}
+.btn svg{width:18px;height:18px;flex:none}
+.btn:focus-visible,.input:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.btn-secondary{background:var(--btn-bg);border:1px solid var(--btn-border);color:var(--btn-fg)}
+.btn-secondary:hover{background:var(--btn-hover)}
+.btn-primary{background:var(--brand);border:1px solid var(--brand-border);color:#fff}
+.btn-primary:hover{background:var(--brand-hover)}
+.divider{display:flex;align-items:center;gap:12px;color:var(--fg-tertiary);font-size:12px;line-height:18px}
+.divider::before,.divider::after{content:"";flex:1;height:1px;background:var(--border)}
+label{display:block;font-size:12px;line-height:18px;font-weight:500;color:var(--fg-secondary);padding:0 2px 6px}
+.input{width:100%;height:44px;border-radius:12px;border:1px solid var(--input-border);background:var(--bg);
+ color:var(--fg);font:inherit;font-size:14px;padding:0 14px}
+.input::placeholder{color:var(--fg-tertiary)}
+.fields{display:flex;flex-direction:column;gap:12px}
+.identity{width:100%;background:var(--surface);border:1px solid var(--border);
+ border-radius:12px;padding:11px 14px;display:flex;align-items:center;gap:11px}
+.avatar{width:36px;height:36px;border-radius:50%;background:var(--surface-strong);flex:none;
+ display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:500;color:var(--fg-secondary)}
+.identity .meta{min-width:0}
+.id-name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.id-email{font-size:12px;line-height:16px;color:var(--fg-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.footnote{margin:16px 0 0;font-size:12px;line-height:18px;color:var(--fg-tertiary);text-align:center;text-wrap:pretty}
+.footnote a{color:var(--fg-secondary);font-weight:500;text-decoration:none}
+.footnote a:hover{text-decoration:underline}
+.code-input{letter-spacing:.3em;font-variant-numeric:tabular-nums;text-align:center;font-size:18px}
+</style>
+</head>
+<body>
+<main class="col">
+  <div class="brandline">
+    <%= if @brand_logo do %>
+    <svg viewBox="0 0 48 48" fill="none" aria-hidden="true"><path d="M24.0293 4.44182C35.2292 4.44193 44.3086 13.5212 44.3086 24.7211C44.3086 26.2292 44.141 27.698 43.8271 29.1117C43.7274 29.5609 43.0935 29.5949 42.8828 29.186C41.9591 27.3916 40.5289 25.8315 38.6514 24.7475C33.4379 21.7378 26.7689 23.5256 23.7588 28.7387C20.7499 33.9519 22.5373 40.6193 27.75 43.6293C27.798 43.657 27.8462 43.6845 27.8945 43.7113C28.2968 43.9348 28.2441 44.5646 27.792 44.6498C26.5728 44.8795 25.3151 45.0004 24.0293 45.0004C12.8294 45.0004 3.75017 35.9209 3.75 24.7211C3.75001 13.5212 12.8293 4.44182 24.0293 4.44182ZM27.5752 30.475C29.5842 26.9956 34.0342 25.803 37.5137 27.8119C40.8501 29.7385 42.081 33.9084 40.4053 37.3158C40.4099 37.3203 40.4144 37.3251 40.4189 37.3295C40.3568 37.4447 40.2857 37.5685 40.2051 37.6977C40.1952 37.715 40.1858 37.7331 40.1758 37.7504C39.7991 38.4028 39.3363 38.9749 38.8105 39.4604C37.1152 41.2376 34.3055 43.2112 30.4131 43.7602C30.2618 43.7814 30.1769 43.5981 30.29 43.4955C30.9997 42.8536 31.8303 42.0905 32.6543 41.2846C31.8262 41.1437 31.0084 40.8571 30.2383 40.4125C26.7589 38.4036 25.5665 33.9545 27.5752 30.475Z" fill="currentColor"/></svg>
+    <% end %>
+    <span>Sign in with <%= @brand %></span>
+  </div>
+  <div class="app-badge" aria-hidden="true"><%= @client_initial %></div>
+  <h1>Sign in to <%= @client_name %></h1>
+  <p class="sub">with your <%= @brand %> account</p>
+  <%= if @error != "" do %>
+  <div class="alert" role="alert"><%= @error %></div>
+  <% end %>
+  <%= if @account do %>
+  <div class="stack">
+    <div class="identity">
+      <div class="avatar" aria-hidden="true"><%= @account_initial %></div>
+      <div class="meta">
+        <div class="id-name"><%= @account_name %></div>
+        <div class="id-email"><%= @account_email %></div>
+      </div>
+    </div>
+    <form method="post" action="/oauth2/login">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
+    <input type="hidden" name="handle" value="<%= @handle %>">
+      <button type="submit" name="via" value="continue" class="btn btn-primary">Continue as <%= @account_email %></button>
+    </form>
+    <form method="post" action="/oauth2/login">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
+    <input type="hidden" name="handle" value="<%= @handle %>">
+      <button type="submit" name="via" value="switch" class="btn btn-secondary">Use another account</button>
+    </form>
+  </div>
+  <% else %>
+  <div class="stack">
+    <%= if @google do %>
+    <form method="post" action="/oauth2/login">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
+    <input type="hidden" name="handle" value="<%= @handle %>">
+      <button type="submit" name="via" value="google" class="btn btn-secondary"><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg><span>Continue with Google</span></button>
+    </form>
+    <% end %>
+    <%= if @apple do %>
+    <form method="post" action="/oauth2/login">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
+    <input type="hidden" name="handle" value="<%= @handle %>">
+      <button type="submit" name="via" value="apple" class="btn btn-secondary"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg><span>Continue with Apple</span></button>
+    </form>
+    <% end %>
+    <%= if @google or @apple do %>
+    <div class="divider">or</div>
+    <% end %>
+    <form method="post" action="/oauth2/login" class="fields">
+    <input type="hidden" name="_csrf_token" value="<%= @csrf_token %>">
+    <input type="hidden" name="handle" value="<%= @handle %>">
+      <input type="hidden" name="via" value="email">
+      <div>
+        <label for="email">Email address</label>
+        <input id="email" class="input" type="email" name="email" value="<%= @email %>" autocomplete="email" placeholder="you@example.com" maxlength="320" required>
+      </div>
+      <button type="submit" class="btn btn-primary">Continue with email</button>
+    </form>
+  </div>
+  <% end %>
+  <p class="footnote">After you sign in, you’ll go back to <%= @client_name %>.</p>
+</main>
+</body>
+</html>

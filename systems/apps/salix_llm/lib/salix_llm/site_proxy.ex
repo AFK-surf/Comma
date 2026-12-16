@@ -64,8 +64,8 @@ defmodule SalixLlm.SiteProxy do
   `{:ok, resp, meta}` or `{:error, reason, meta}`. On a catalog route,
   `meta["funding"]` names what served or refused the request
   (`SalixAgent.AccountPool`); otherwise `meta` is `%{}`. Neither the
-  response body nor the error reason carries it. `opts[:platform_admit]` is the caller's fee check that
-  `deduct` billing asks before a platform key serves.
+  response body nor the error reason carries it. `opts[:platform_admit]` is the caller's check
+  (`SalixAgent.LLMMetering.platform_admit_fun/1`) that a platform key asks before it serves.
   """
   @spec complete_served(map() | keyword() | nil, req(), keyword()) ::
           {:ok, map(), map()} | {:error, term(), map()}
@@ -125,7 +125,7 @@ defmodule SalixLlm.SiteProxy do
     admit = Keyword.get(opts, :platform_admit)
 
     cond do
-      not is_function(admit, 0) -> llm_opts
+      not (is_function(admit, 0) or is_function(admit, 1)) -> llm_opts
       not SalixAgent.AccountPool.platform_route?(llm_opts) -> llm_opts
       is_map(llm_opts) -> Map.put(llm_opts, :platform_admit, admit)
       Keyword.keyword?(llm_opts) -> Keyword.put(llm_opts, :platform_admit, admit)

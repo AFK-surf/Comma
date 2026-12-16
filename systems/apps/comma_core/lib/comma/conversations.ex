@@ -79,10 +79,14 @@ defmodule Comma.Conversations do
                  archive: archive,
                  limit: limit,
                  cursor: Keyword.get(opts, :cursor),
-                 exclude_parent_reported_children: true
+                 exclude_parent_reported_children: true,
+                 exclude_quick_cua: true
                ),
              visible_conversations =
-               Enum.reject(page["data"] || [], &parent_reported_child_task?/1),
+               Enum.reject(
+                 page["data"] || [],
+                 &(parent_reported_child_task?(&1) or quick_cua_task?(&1))
+               ),
              {:ok, conversations} <-
                present_tasks(workspace, visible_conversations, user, archive) do
           cursor = Keyword.get(opts, :cursor)
@@ -1266,6 +1270,9 @@ defmodule Comma.Conversations do
          true <- SalixStore.Ids.valid_conversation_id?(conversation_id),
          {:ok, %{"kind" => "agent_task"} = salix_conversation} <-
            salix_get_group_conversation(workspace, conversation_id),
+         true <-
+           not (Keyword.get(opts, :exclude_quick_cua, false) and
+                  quick_cua_task?(salix_conversation)),
          binding <- canonical_binding(workspace, salix_conversation, user) do
       preview = public_task_preview(workspace, binding, salix_conversation)
 
@@ -1398,7 +1405,7 @@ defmodule Comma.Conversations do
          # Restricted bearer scopes remain exact; Group activity never widens one.
          {:ok, data} <-
            conversations
-           |> Enum.reject(&parent_reported_child_task?/1)
+           |> Enum.reject(&(parent_reported_child_task?(&1) or quick_cua_task?(&1)))
            |> Enum.filter(fn conversation ->
              Workspaces.group_session_scope(session, group_id, conversation["conversation_id"]) ==
                :ok and
@@ -2246,6 +2253,11 @@ defmodule Comma.Conversations do
        do: SalixStore.Ids.valid_conversation_id?(origin)
 
   defp parent_reported_child_task?(_conversation), do: false
+
+  defp quick_cua_task?(%{"kind" => "agent_task", "metadata" => %{"quick_cua_direct" => true}}),
+    do: true
+
+  defp quick_cua_task?(_), do: false
 
   defp present_binding(binding, salix_conversation) do
     summary = binding |> projected_summary() |> public_summary()

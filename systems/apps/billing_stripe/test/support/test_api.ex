@@ -207,9 +207,10 @@ defmodule BillingStripe.TestAPI do
        unit_amount: params[:unit_amount],
        type: if(Map.has_key?(params, :recurring), do: "recurring", else: "one_time"),
        recurring: params[:recurring],
+       tax_behavior: params[:tax_behavior],
        nickname: params[:nickname],
        product: params[:product],
-       metadata: Map.put_new(params[:metadata] || %{}, :comma_purchasable, "true")
+       metadata: params[:metadata] || %{}
      }}
   end
 

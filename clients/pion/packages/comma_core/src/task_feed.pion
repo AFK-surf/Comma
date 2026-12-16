@@ -330,6 +330,15 @@ fn Core::on_task_feed_cmd(self : Core, cmd : TaskFeedCmd) -> Unit {
   }
 }
 
+fn Core::on_feed_page_error(self : Core, first : Bool, e : comma_protocol::ApiError) -> Unit {
+  if first {
+    self.feed.error = list_error_code(e)
+    self.feed.loaded = true
+  } else {
+    self.feed.more_failed = true
+  }
+}
+
 fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, timed_out : Bool) -> Unit {
   self.feed_follow()
   match req {
@@ -371,12 +380,7 @@ fn Core::on_feed_http(self : Core, gen : Int, req : FeedReq, r : HttpResult, tim
           Err(_) => if first { self.feed.error = "protocol_mismatch"; self.feed.loaded = true } else { self.feed.more_failed = true }
         }
       }, fn(e : comma_protocol::ApiError) {
-        if first {
-          self.feed.error = if e.code == "" { "unknown" } else { e.code }
-          self.feed.loaded = true
-        } else {
-          self.feed.more_failed = true
-        }
+        self.on_feed_page_error(first, e)
       })
       self.bump_feed()
       if first && self.feed.again {

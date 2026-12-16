@@ -44,6 +44,7 @@ import {
   type MeetingRecorderWindowLayout,
   type MeetingRecorderWindowDrag,
   defaultCommaClientSettings,
+  type CommaClientSettings,
   defaultAirDropName,
   airDropStateChangedEvent,
   nearbyStateChangedEvent,
@@ -141,7 +142,8 @@ import {
 } from "../notch";
 import { PointToAskBridge } from "../point-to-ask-bridge";
 import { QuickChatService, type QuickChatNotch } from "../quick-chat";
-import { QuickCua } from "../quick-cua";
+import { LiveControlClient } from "../live-control-client";
+import { QuickCua, type QuickCuaOptions } from "../quick-cua";
 import { localApps } from "../quick-cua-local";
 import {
   openSystemNotificationSettings,
@@ -541,6 +543,8 @@ export interface ElectronMainRuntimeDeps {
     | undefined;
   createBrowserInspectionComposerView?: (() => BrowserSidebarViewLike) | undefined;
   browserInspectionComposerUrl?: string | undefined;
+  createBrowserAgentControlOverlayView?: (() => BrowserSidebarViewLike) | undefined;
+  browserAgentControlOverlayUrl?: string | undefined;
   readClipboardImage: () => Promise<Uint8Array | null>;
   readClipboardText: () => Promise<string>;
   /** Writes text to the clipboard, with `html` beside it as the same content for rich editors. */
@@ -863,6 +867,7 @@ export async function createElectronMainContext(
   let activeWorkspaceId: string | undefined;
   let quickChat: QuickChatService | undefined;
   let quickCua: QuickCua | undefined;
+  let liveControlClient: LiveControlClient | undefined;
   let fileCardPresenter: FileCardPresenter | undefined;
   let callDelivery: CallDeliveryPresenter | undefined;
   let stopCallDelivery: (() => void) | undefined;
@@ -887,10 +892,16 @@ export async function createElectronMainContext(
 
   /** The menu-bar menu has a Quick Chat row while it runs. */
   let quickChatAvailable = false;
+  const clientSettingsListeners = new Set<(settings: CommaClientSettings) => void>();
   const appPreferencesService = await AppPreferencesService.open({
     clock,
     filePath: deps.appPreferencesFilePath,
     onStateChanged: (preferences) => {
+      if (preferences.clientSettings) {
+        for (const listener of clientSettingsListeners) {
+          listener(preferences.clientSettings);
+        }
+      }
       const preference = preferences.clientSettings?.localePreference;
       if (preference && preference !== "system" && preference !== mainLocale) {
         mainLocale = preference;
@@ -1678,6 +1689,7 @@ export async function createElectronMainContext(
           .catch(() => undefined);
       },
       readAppIcon,
+      onOpen: () => quickChat?.closeCua(),
       currentScope: () =>
         session.state().phase === "signed_in" ? activeWorkspaceId : undefined,
       publish: (view) => nativeEventBus.emit(pointToAskChangedEvent, view),
@@ -1753,8 +1765,8 @@ export async function createElectronMainContext(
   }
   if (deps.quickChat && coreHost) {
     const host = coreHost;
-    if (process.platform === "darwin")
-      quickCua = new QuickCua({
+    if (process.platform === "darwin") {
+      const options: QuickCuaOptions = {
         clock,
         locale: currentMainLocale,
         call: async (name, params) =>
@@ -1770,6 +1782,11 @@ export async function createElectronMainContext(
             () => undefined
           ),
         workspace: () => activeWorkspaceId,
+        canVoice: (workspace) =>
+          workspaceKinds.has(workspace) &&
+          getWorkspaceCapabilities({ kind: workspaceKinds.get(workspace) }).has(
+            "voice"
+          ),
         // This computer's device where its station connected to the workspace.
         deviceId: (workspace) =>
           connectorRuntimeRef
@@ -1801,18 +1818,22 @@ export async function createElectronMainContext(
                 if (!value || settled) return;
                 const val = value as import("@comma/core/contract").TaskSummariesValue;
                 const found = val.summaries.find((s) => s.id === task) ?? null;
-                if (val.pending && !found) return;
-                if (
-                  found &&
-                  opts?.afterVersion !== undefined &&
-                  found.updated_at === opts.afterVersion &&
-                  found.status !== "completed" &&
-                  found.status !== "cancelled" &&
-                  found.status !== "failed" &&
-                  found.status !== "archived"
-                ) {
+                // Wait for any unsettled optimistic status write to commit or roll back.
+                if (found?.status_pending === true) return;
+                if (opts?.afterVersion !== undefined) {
+                  if (!found) {
+                    if (val.pending) return;
+                    finish(null);
+                    return;
+                  }
+                  const newerVersion =
+                    typeof found.updated_at === "number" &&
+                    found.updated_at > opts.afterVersion;
+                  if (!newerVersion) return;
+                  finish(found);
                   return;
                 }
+                if (val.pending && !found) return;
                 if (!val.pending || found) finish(found);
               },
               () => finish(null)
@@ -1821,10 +1842,17 @@ export async function createElectronMainContext(
             if (settled) sub();
           }),
         local: localApps(),
-      });
+      };
+      quickCua = new QuickCua(options);
+      if (process.env.COMMA_LIVE_CONTROL === "1")
+        liveControlClient = new LiveControlClient({ ...options, fallback: quickCua });
+    }
     quickChat = new QuickChatService({
       clock,
-      cua: quickCua,
+      cua: liveControlClient ?? quickCua,
+      onCuaOpen: () => {
+        if (pointToAsk?.isUserOwned()) pointToAsk.cancel();
+      },
       // Settings › Debug, off by default.
       cuaEnabled:
         appPreferencesService.state().clientSettings?.quickControlComputerEnabled ===
@@ -2301,6 +2329,15 @@ export async function createElectronMainContext(
           : undefined,
         createComposerView: deps.createBrowserInspectionComposerView,
         composerUrl: deps.browserInspectionComposerUrl,
+        createAgentControlOverlayView: deps.createBrowserAgentControlOverlayView,
+        agentControlOverlayUrl: deps.browserAgentControlOverlayUrl,
+        getClientSettings: () => appPreferencesService.state().clientSettings,
+        subscribeClientSettings: (listener) => {
+          clientSettingsListeners.add(listener);
+          return () => {
+            clientSettingsListeners.delete(listener);
+          };
+        },
         onClientCloseTabRequested: (windowId, request) =>
           nativeEventBus.emit(browserSidebarCloseTabRequestedEvent, request, {
             target: { type: "window", windowId },
@@ -2722,6 +2759,7 @@ export async function createElectronMainContext(
       statusTrayTasks?.follow(undefined);
       // The helper takes ⌘ and the microphone; it must not outlive Main.
       quickChat?.close();
+      liveControlClient?.close();
       quickCua?.close();
       stopFollowingTaskRequests();
       stopOnboardingDiscovery();

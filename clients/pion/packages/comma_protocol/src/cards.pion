@@ -306,10 +306,10 @@ fn collapse_space(s : String) -> String {
   sb.to_string()
 }
 
-pub fn decode_dynamic_ui(block : json::Json, message : SalixMessage, index : Int) -> Option[DynamicUiBlock] {
-  if block.get_str("type") != Some("dynamic_ui") || message.agent_id.is_none() {
-    return None
-  }
+///|
+/// A block's `blob_ref` (conversationChannel.ts `salixBlobRefValue`): `kind: "blob"`, a 32-digit and a 64-digit
+/// lower-case hex `uuid` and `hash`, and a whole `size` of 0 or more, as `(uuid, hash, size)`; else none.
+pub fn salix_blob_ref(block : json::Json) -> Option[(String, String, Int64)] {
   let blob = block.get("blob_ref")?
   if blob.get_str("kind") != Some("blob") {
     return None
@@ -320,6 +320,14 @@ pub fn decode_dynamic_ui(block : json::Json, message : SalixMessage, index : Int
   if !is_hex(uuid, 32) || !is_hex(hash, 64) || size < 0L {
     return None
   }
+  Some((uuid, hash, size))
+}
+
+pub fn decode_dynamic_ui(block : json::Json, message : SalixMessage, index : Int) -> Option[DynamicUiBlock] {
+  if block.get_str("type") != Some("dynamic_ui") || message.agent_id.is_none() {
+    return None
+  }
+  let (uuid, _, _) = salix_blob_ref(block)?
   let title = match block.get_str("title") {
     Some(t) => {
       let one = collapse_space(t)

@@ -92,8 +92,28 @@ fn find_header_end(buf : Array[Byte]) -> Int {
   -1
 }
 
-fn parse_upgrade_response(head : String, expected_accept : String) -> Result[Unit, String] {
-  match ws_validate_handshake(head, expected_accept, [comma_protocol::VOICE_SUBPROTOCOL], require_subprotocol=true) {
+///|
+/// Returns true when `COMMA_LIVE_CONTROL=1` is set in the process environment.
+pub fn live_control_enabled(w : World) -> Bool {
+  env_get(w, "COMMA_LIVE_CONTROL") == Some("1")
+}
+
+fn ws_ev_opened(id : Int, sub : String) -> NetEvent {
+  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL { NetEvent::LiveControlOpened(id) } else { NetEvent::VoiceCallOpened(id) }
+}
+fn ws_ev_msg(id : Int, text : String, sub : String) -> NetEvent {
+  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL { NetEvent::LiveControlFrame(id, text) } else { NetEvent::VoiceCallMessage(id, text) }
+}
+fn ws_ev_closed(id : Int, code : Int, reason : String, sub : String) -> NetEvent {
+  if sub == comma_protocol::LIVE_CONTROL_SUBPROTOCOL { NetEvent::LiveControlClosed(id, code, reason) } else { NetEvent::VoiceCallClosed(id, code, reason) }
+}
+
+fn parse_upgrade_response(
+  head : String,
+  expected_accept : String,
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
+) -> Result[Unit, String] {
+  match ws_validate_handshake(head, expected_accept, [subprotocol], require_subprotocol=true) {
     Ok(_) => Ok(())
     Err(why) => {
       if why.starts_with("websocket upgrade refused (") && why.ends_with(")") {
@@ -307,16 +327,18 @@ struct VoiceCallSlot {
   call_gen : Int
   // No desktop audio: silence keeps the socket alive, and marks are played at once.
   text_only : Bool
+  subprotocol : String
   keep_alive : AtomicInt
   revoked : AtomicInt
   audio_started : Mutex[Array[Int]]
   conn : Mutex[Array[(Int, VoiceOutboundQueue)]]
 }
 
-fn VoiceCallSlot::new(call_gen : Int, text_only~ : Bool = false) -> VoiceCallSlot {
+fn VoiceCallSlot::new(call_gen : Int, text_only~ : Bool = false, subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL) -> VoiceCallSlot {
   VoiceCallSlot::{
     call_gen,
     text_only,
+    subprotocol,
     keep_alive: AtomicInt::new(0),
     revoked: AtomicInt::new(0),
     audio_started: Mutex::new([0]),
@@ -557,9 +579,11 @@ fn VoiceSocketManager::close_socket_only(self : VoiceSocketManager, graceful : B
 fn VoiceSocketManager::close_call(self : VoiceSocketManager, graceful : Bool) -> Unit {
   // 1. Revoke the logical call slot immediately so no trailing mic frames can enter.
   let mut closed_gen = 0
+  let mut closed_voice = false
   match self.active_slot {
     Some(slot) => {
       closed_gen = slot.call_gen
+      closed_voice = slot.subprotocol == comma_protocol::VOICE_SUBPROTOCOL
       slot.revoke()
       let _ = slot.take_audio_started()
       self.active_slot = None
@@ -570,7 +594,7 @@ fn VoiceSocketManager::close_call(self : VoiceSocketManager, graceful : Bool) ->
   self.close_socket_only(graceful)
   // 3. Always notify host with `closed_gen` (even if cancelled during Calling before audio started) so pre-connect
   //    mute state for `closed_gen` is released and only a matching active call generation is stopped.
-  if closed_gen != 0 {
+  if closed_gen != 0 && closed_voice {
     match self.audio_channel() {
       Some(ch) => { let _ = ch.send(VoiceAudioCmd::Stop(closed_gen)) }
       None => ()
@@ -590,6 +614,10 @@ fn VoiceSocketManager::send_text(self : VoiceSocketManager, conn_id : Int, text 
   }
 }
 
+fn can_reuse_voice_slot(slot : VoiceCallSlot, call_gen : Int, subprotocol : String) -> Bool {
+  slot.call_gen == call_gen && slot.subprotocol == subprotocol && slot.revoked.load() == 0
+}
+
 fn VoiceSocketManager::open(
   self : VoiceSocketManager,
   w : World,
@@ -601,10 +629,11 @@ fn VoiceSocketManager::open(
   api_key : String,
   first_frame : String,
   text_only~ : Bool = false,
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
 ) -> Unit {
   // Determine whether this is a `session.resume` of the active logical call or a brand-new call.
   let slot = match self.active_slot {
-    Some(existing) if existing.call_gen == call_gen && existing.revoked.load() == 0 => {
+    Some(existing) if can_reuse_voice_slot(existing, call_gen, subprotocol) => {
       // Same logical call reconnecting: abort stale socket without stopping desktop audio.
       self.close_socket_only(false)
       existing
@@ -612,15 +641,20 @@ fn VoiceSocketManager::open(
     _ => {
       // Brand-new logical call: revoke and stop any previous call cleanly.
       self.close_call(false)
-      let fresh = VoiceCallSlot::new(call_gen, text_only~)
+      let fresh = VoiceCallSlot::new(call_gen, text_only~, subprotocol~)
       self.active_slot = Some(fresh)
       fresh
     }
   }
+  // Never publish a socket without writing session.start/session.resume first.
+  if first_frame == "" {
+    events.send(ws_ev_closed(conn_id, 0, "missing_first_frame", subprotocol))
+    return
+  }
   let (origin, target) = match parse_voice_ws_url(url) {
     Ok(x) => x
     Err(why) => {
-      events.send(NetEvent::VoiceCallClosed(conn_id, 0, why))
+      events.send(ws_ev_closed(conn_id, 0, why, subprotocol))
       return
     }
   }
@@ -636,7 +670,7 @@ fn VoiceSocketManager::open(
   let insecure_test = self.insecure_tls_for_test
   // Do NOT publish `out_q` to `slot` or start audio until HTTP 101 upgrade + `first_frame` succeed!
   spawn(s, fn() -> Unit {
-    run_voice_ws_conn(w, s, origin, target, api_key, first_frame, conn_id, slot, intr, out_q, insecure_test, events)
+    run_voice_ws_conn(w, s, origin, target, api_key, first_frame, conn_id, slot, intr, out_q, insecure_test, events, subprotocol~)
   })
 }
 
@@ -801,13 +835,16 @@ fn dispatch_ws_step(
       Some((opt_code, reason))
     }
     WsParseStep::Frame(WsFrame::Binary(pcm)) => {
+      if slot.subprotocol == comma_protocol::LIVE_CONTROL_SUBPROTOCOL {
+        return Some((Some(1003), "binary_frame"))
+      }
       if slot.revoked.load() == 0 && !slot.text_only && pcm.length() > 0 && pcm.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && pcm.length() % 2 == 0 {
         send_voice_audio(slot.call_gen, VoiceAudioCmd::Pcm(slot.call_gen, pcm.to_imm()))
       }
       None
     }
     WsParseStep::Frame(WsFrame::Text(text)) => {
-      if slot.revoked.load() == 0 {
+      if slot.revoked.load() == 0 && slot.subprotocol == comma_protocol::VOICE_SUBPROTOCOL {
         match comma_protocol::decode_voice_server_frame(text) {
           Some(comma_protocol::VoiceServerFrame::OutputClear) =>
             if !slot.text_only {
@@ -823,10 +860,17 @@ fn dispatch_ws_step(
           _ => ()
         }
       }
-      events.send(NetEvent::VoiceCallMessage(conn_id, text))
+      events.send(ws_ev_msg(conn_id, text, slot.subprotocol))
       None
     }
   }
+}
+
+fn publish_voice_ws_opened(conn_id : Int, slot : VoiceCallSlot, out_q : VoiceOutboundQueue, events : Channel[NetEvent], subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL) -> (Bool, Bool) {
+  out_q.mark_established()
+  if !slot.attach(conn_id, out_q) { return (false, false) }
+  events.send(ws_ev_opened(conn_id, subprotocol))
+  (true, subprotocol == comma_protocol::VOICE_SUBPROTOCOL)
 }
 
 fn publish_and_start_audio(
@@ -836,13 +880,11 @@ fn publish_and_start_audio(
   slot : VoiceCallSlot,
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
 ) -> Bool {
-  out_q.mark_established()
-  if !slot.attach(conn_id, out_q) {
-    // Call was already hung up while handshake was finishing: do NOT start audio.
-    return false
-  }
-  events.send(NetEvent::VoiceCallOpened(conn_id))
+  let (opened, start_media) = publish_voice_ws_opened(conn_id, slot, out_q, events, subprotocol~)
+  if !opened { return false }
+  if !start_media { return true }
   if slot.text_only {
     // One keep-alive per call, across reopens; it ends when the call is revoked.
     if slot.keep_alive.fetch_add(1) == 0 {
@@ -889,6 +931,7 @@ fn run_voice_ws_conn(
   out_q : VoiceOutboundQueue,
   insecure_test : Bool,
   events : Channel[NetEvent],
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
 ) -> Unit {
   let hs_deadline_us = clock_monotonic_us() + VOICE_HANDSHAKE_TIMEOUT_MS * 1000L
   // On macOS/iOS where TLS connect+read are blocking, a lightweight watchdog enforces the 15 s handshake deadline.
@@ -909,7 +952,7 @@ fn run_voice_ws_conn(
     Err(why) => {
       hs_done.store(1)
       if !out_q.is_aborted() {
-        events.send(NetEvent::VoiceCallClosed(conn_id, 1006, why))
+        events.send(ws_ev_closed(conn_id, 1006, why, subprotocol))
       }
       return
     }
@@ -922,14 +965,14 @@ fn run_voice_ws_conn(
     "Connection: Upgrade\r\n" +
     "Sec-WebSocket-Key: " + client_key + "\r\n" +
     "Sec-WebSocket-Version: 13\r\n" +
-    "Sec-WebSocket-Protocol: " + comma_protocol::VOICE_SUBPROTOCOL + "\r\n" +
+    "Sec-WebSocket-Protocol: " + subprotocol + "\r\n" +
     "Authorization: Bearer " + api_key + "\r\n\r\n"
 
   match transport {
     VoiceTransport::Duplex(d) =>
-      run_duplex_ws(w, s, d, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events)
+      run_duplex_ws(w, s, d, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events, subprotocol~)
     VoiceTransport::MacTls(sc) =>
-      run_mactls_ws(w, s, sc, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events)
+      run_mactls_ws(w, s, sc, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events, subprotocol~)
   }
 }
 
@@ -947,6 +990,7 @@ fn run_duplex_ws(
   intr : comma_tls::Interrupt,
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
 ) -> Unit {
   // 1. Write HTTP 101 upgrade request within handshake deadline.
   match duplex_write_all_bounded(d, req.to_bytes(), hs_deadline_us, intr) {
@@ -955,7 +999,7 @@ fn run_duplex_ws(
       hs_done.store(1)
       d.close()
       if !out_q.is_aborted() {
-        events.send(NetEvent::VoiceCallClosed(conn_id, 1006, why))
+        events.send(ws_ev_closed(conn_id, 1006, why, subprotocol))
       }
       return
     }
@@ -991,7 +1035,7 @@ fn run_duplex_ws(
     hs_done.store(1)
     d.close()
     if !out_q.is_aborted() {
-      events.send(NetEvent::VoiceCallClosed(conn_id, 1006, hs_err))
+      events.send(ws_ev_closed(conn_id, 1006, hs_err, subprotocol))
     }
     return
   }
@@ -999,14 +1043,14 @@ fn run_duplex_ws(
   for i in 0..<head_end {
     head_bytes[i] = raw_head[i]
   }
-  match parse_upgrade_response(head_bytes.to_string(), expected_accept) {
+  match parse_upgrade_response(head_bytes.to_string(), expected_accept, subprotocol~) {
     Ok(_) => ()
     Err(why) => {
       hs_done.store(1)
       d.close()
       if !out_q.is_aborted() {
         let code = if why == "http_401" { 4401 } else if why == "http_403" { 4503 } else if why == "http_404" { 4404 } else { 1006 }
-        events.send(NetEvent::VoiceCallClosed(conn_id, code, why))
+        events.send(ws_ev_closed(conn_id, code, why, subprotocol))
       }
       return
     }
@@ -1017,22 +1061,20 @@ fn run_duplex_ws(
     leftover[i] = raw_head[head_end + 4 + i]
   }
   // 3. Send opening protocol frame (`session.start` or `session.resume`) before publishing connection & starting audio.
-  if first_frame != "" {
-    let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
-    match duplex_write_all_bounded(d, f, hs_deadline_us, intr) {
-      Ok(_) => ()
-      Err(why) => {
-        hs_done.store(1)
-        d.close()
-        if !out_q.is_aborted() {
-          events.send(NetEvent::VoiceCallClosed(conn_id, 1006, why))
-        }
-        return
+  let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
+  match duplex_write_all_bounded(d, f, hs_deadline_us, intr) {
+    Ok(_) => ()
+    Err(why) => {
+      hs_done.store(1)
+      d.close()
+      if !out_q.is_aborted() {
+        events.send(ws_ev_closed(conn_id, 1006, why, subprotocol))
       }
+      return
     }
   }
   hs_done.store(1)
-  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events) {
+  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events, subprotocol~) {
     // Call was cancelled during handshake: send Close(1000) best-effort and close.
     let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(Some(1000)), os_random_i64())
     let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
@@ -1213,7 +1255,7 @@ fn run_duplex_ws(
   intr.fire()
   d.close()
   if !out_q.is_aborted() && !out_q.is_closing() {
-    events.send(NetEvent::VoiceCallClosed(conn_id, close_code, close_reason))
+    events.send(ws_ev_closed(conn_id, close_code, close_reason, subprotocol))
   }
 }
 
@@ -1233,6 +1275,7 @@ fn run_mactls_ws(
   intr : comma_tls::Interrupt,
   out_q : VoiceOutboundQueue,
   events : Channel[NetEvent],
+  subprotocol~ : String = comma_protocol::VOICE_SUBPROTOCOL,
 ) -> Unit {
   match sc.write_bytes(req.to_bytes()) {
     Ok(_) => ()
@@ -1240,7 +1283,7 @@ fn run_mactls_ws(
       hs_done.store(1)
       sc.close()
       if !out_q.is_aborted() {
-        events.send(NetEvent::VoiceCallClosed(conn_id, 1006, "handshake_write_failed"))
+        events.send(ws_ev_closed(conn_id, 1006, "handshake_write_failed", subprotocol))
       }
       return
     }
@@ -1264,7 +1307,7 @@ fn run_mactls_ws(
     hs_done.store(1)
     sc.close()
     if !out_q.is_aborted() {
-      events.send(NetEvent::VoiceCallClosed(conn_id, 1006, "handshake_eof"))
+      events.send(ws_ev_closed(conn_id, 1006, "handshake_eof", subprotocol))
     }
     return
   }
@@ -1272,14 +1315,14 @@ fn run_mactls_ws(
   for i in 0..<head_end {
     head_bytes[i] = raw_head[i]
   }
-  match parse_upgrade_response(head_bytes.to_string(), expected_accept) {
+  match parse_upgrade_response(head_bytes.to_string(), expected_accept, subprotocol~) {
     Ok(_) => ()
     Err(why) => {
       hs_done.store(1)
       sc.close()
       if !out_q.is_aborted() {
         let code = if why == "http_401" { 4401 } else if why == "http_403" { 4503 } else if why == "http_404" { 4404 } else { 1006 }
-        events.send(NetEvent::VoiceCallClosed(conn_id, code, why))
+        events.send(ws_ev_closed(conn_id, code, why, subprotocol))
       }
       return
     }
@@ -1289,22 +1332,20 @@ fn run_mactls_ws(
   for i in 0..<leftover_len {
     leftover[i] = raw_head[head_end + 4 + i]
   }
-  if first_frame != "" {
-    let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
-    match sc.write_bytes(f) {
-      Ok(_) => ()
-      Err(_) => {
-        hs_done.store(1)
-        sc.close()
-        if !out_q.is_aborted() {
-          events.send(NetEvent::VoiceCallClosed(conn_id, 1006, "start_write_failed"))
-        }
-        return
+  let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
+  match sc.write_bytes(f) {
+    Ok(_) => ()
+    Err(_) => {
+      hs_done.store(1)
+      sc.close()
+      if !out_q.is_aborted() {
+        events.send(ws_ev_closed(conn_id, 1006, "start_write_failed", subprotocol))
       }
+      return
     }
   }
   hs_done.store(1)
-  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events) {
+  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events, subprotocol~) {
     // Call was already cancelled during handshake handoff: release immediately without an unbounded blocking Close write.
     intr.fire()
     sc.close()
@@ -1413,7 +1454,7 @@ fn run_mactls_ws(
     }
   })
   if !out_q.is_aborted() && !out_q.is_closing() {
-    events.send(NetEvent::VoiceCallClosed(conn_id, close_code, close_reason))
+    events.send(ws_ev_closed(conn_id, close_code, close_reason, subprotocol))
   }
 }
 
@@ -1923,6 +1964,13 @@ pub fn run_ws_tls_post_handshake_101_timeout_e2e(w : World) -> Result[Unit, Stri
 /// Real full-chain Core + NetHost + real playout cursor + automatic Core `session.resume` + graceful hangup +
 /// slow-handshake abort E2E (runs on both Linux and Windows CI and in `comma_net/e2e`).
 pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
+  scope(w, fn(s : Scope) -> Unit {
+    let mgr = VoiceSocketManager::new()
+    let events : Channel[NetEvent] = Channel::new(8)
+    mgr.open(w, s, events, 1, 1, "ws://127.0.0.1:1/s", "test", "")
+    debug_assert(mgr.active_q.is_none(), "B8 empty first frame admitted")
+    mgr.close_call(false)
+  })
   // 1. Slow-handshake abort check: server accepts TCP and stays silent; hangup must NOT deadlock and must NOT start audio.
   let slow_lfd = tcp_listen(w, "127.0.0.1", 0)
   if slow_lfd < 0 {
@@ -2137,7 +2185,7 @@ pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
                   Err(_) => break
                 }
               }
-              let _ = tcp_write(w, fd, ws_encode_server_frame(1, "{\"type\":\"session.started\",\"call_id\":\"c-e2e\",\"resume_token\":\"rt-e2e-2\",\"resumed\":true}".to_bytes()).to_string())
+              let _ = tcp_write(w, fd, ws_encode_server_frame(1, "{\"type\":\"session.started\",\"call_id\":\"c-e2e\",\"resume_token\":\"rt-e2e-2\",\"audio_format\":\"pcm16_24k\",\"resumed\":true}".to_bytes()).to_string())
               let mut got_close = false
               while !got_close {
                 match dec.next_event() {
@@ -2425,4 +2473,21 @@ test "voice text-only call: no Router audio, marks played at once, silence every
   slot.revoke()
   let _ = voice_keep_alive_tick(slot, 30000000L, next, silence)
   debug_assert(q.pop_next().is_none(), "none after the call ended")
+}
+
+test "B8 reconnect drops microphone, played and silence until resume is written" {
+  let slot = VoiceCallSlot::new(7)
+  let bridge = VoiceMediaBridge::{ slot }
+  let old = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+  old.mark_established()
+  vc_ok(slot.attach(1, old))
+  slot.detach_if(1)
+  let next = VoiceOutboundQueue::new(comma_tls::Interrupt::new())
+  vc_ok(!bridge.send_pcm(Bytes::new(960)))
+  vc_ok(!bridge.send_played("old"))
+  let _ = voice_keep_alive_tick(slot, 1L, 1L, Bytes::new(960).to_imm())
+  vc_ok(old.pop_next().is_none() && next.pop_next().is_none())
+  next.mark_established()
+  vc_ok(slot.attach(2, next))
+  vc_ok(bridge.send_pcm(Bytes::new(960)) && bridge.send_played("new"))
 }

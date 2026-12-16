@@ -42,6 +42,7 @@ defmodule SalixStore.GroupTriage do
       providers: ~w(feishu lark telegram),
       batch_id_prefix: "ltb_",
       effect_fence: false,
+      effect_fence_read: true,
       rollout: nil
     },
     slack: %{
@@ -49,6 +50,7 @@ defmodule SalixStore.GroupTriage do
       providers: ~w(slack),
       batch_id_prefix: "sgb_",
       effect_fence: true,
+      effect_fence_read: true,
       rollout: nil
     }
   }
@@ -599,9 +601,11 @@ defmodule SalixStore.GroupTriage do
   end
 
   defp unfenced(%{effect_fence: true}), do: " AND effect_started_at IS NULL"
+  defp unfenced(%{effect_fence_read: true}), do: " AND effect_started_at IS NULL"
   defp unfenced(_t), do: ""
 
-  defp settle_unknown_effects(%{effect_fence: true} = t, now, limit) do
+  defp settle_unknown_effects(%{effect_fence: fence, effect_fence_read: read} = t, now, limit)
+       when fence or read do
     case Repo.query(
            """
            WITH lapsed AS (
@@ -826,7 +830,7 @@ defmodule SalixStore.GroupTriage do
         {:reply, text} when is_binary(text) ->
           {"state = 'claimed', lease_holder = NULL, lease_until = $4, " <>
              "reason_code = 'investigation_ready', reply_text = $5" <>
-             if(t.effect_fence, do: ", effect_started_at = NULL", else: ""),
+             if(t.effect_fence or t.effect_fence_read, do: ", effect_started_at = NULL", else: ""),
            [now, text |> redact() |> bounded(@max_text_bytes)]}
 
         :silent ->
@@ -1016,8 +1020,10 @@ defmodule SalixStore.GroupTriage do
              WHERE tenant_id = $1 AND provider = $2 AND connect_id = $3 AND chat_id = $4
                AND inserted_at >= $5
                AND state = 'applied'
-               AND decision_kind = 'delegate'
-               AND reason_code IN ('operator_wake', 'cmft_router')
+               AND (
+                 (decision_kind = 'delegate' AND reason_code IN ('operator_wake', 'cmft_router'))
+                 OR (decision_kind = 'reply' AND reason_code = 'operator_fork_reply')
+               )
              ORDER BY inserted_at DESC
              LIMIT 50
              """,
@@ -1121,7 +1127,7 @@ defmodule SalixStore.GroupTriage do
         messages,
         &Map.take(
           &1,
-          ~w(message_id sender_id sender_name text sent_at_ms reply_to sender_type bot_user_id bot_team_id file_attachments)
+          ~w(message_id sender_id sender_name text sent_at_ms sent_at_verified reply_to sender_type bot_user_id bot_team_id file_attachments)
         )
       )
 
@@ -1204,6 +1210,7 @@ defmodule SalixStore.GroupTriage do
          sender_name: bounded(message[:sender_name] || "", 256),
          text: stored_text(message[:text]),
          sent_at_ms: message[:sent_at_ms],
+         sent_at_verified: message[:sent_at_verified] == true,
          reply_to: reply_to_json(message[:reply_to]),
          sender_type: if(message[:sender_type] in ~w(user app), do: message[:sender_type]),
          bot_user_id: optional_bounded(message[:bot_user_id], 64),
@@ -1262,6 +1269,11 @@ defmodule SalixStore.GroupTriage do
     }
 
     json = if message.reply_to, do: Map.put(json, "reply_to", message.reply_to), else: json
+
+    json =
+      if message.sent_at_verified,
+        do: Map.put(json, "sent_at_verified", true),
+        else: json
 
     json =
       if message.sender_type, do: Map.put(json, "sender_type", message.sender_type), else: json

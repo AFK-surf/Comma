@@ -7,6 +7,7 @@ defmodule SalixIM.TaskFeed do
   transaction (`SalixIM.ConversationPGStore`) with zero cross-conversation
   scans and zero polling:
 
+  - Direct QCC Tasks skip both live updates and backfill.
   - Creating a live `agent_task` Conversation (with its `seq == 1` brief or a
     message-less create) materializes its initial `brief` cluster row so newly
     created Tasks appear in the Feed right away.
@@ -117,6 +118,14 @@ defmodule SalixIM.TaskFeed do
   """
   @spec sync!(map(), map() | nil, map(), map() | nil) :: :ok
   def sync!(scope, previous, %{"kind" => "agent_task"} = record, message) do
+    if SalixIM.Conversations.quick_cua_task?(record),
+      do: :ok,
+      else: sync_task!(scope, previous, record, message)
+  end
+
+  def sync!(_scope, _previous, _record, _message), do: :ok
+
+  defp sync_task!(scope, previous, record, message) do
     cond do
       message ->
         sync_message!(scope, record, message)
@@ -135,8 +144,6 @@ defmodule SalixIM.TaskFeed do
     :ok
   end
 
-  def sync!(_scope, _previous, _record, _message), do: :ok
-
   @doc """
   Replays a page of historical Messages (`seq ASC`) into `salix_task_feed_entries`
   inside the caller's transaction, returning the resulting `_task_feed_cluster`
@@ -147,6 +154,14 @@ defmodule SalixIM.TaskFeed do
 
   def backfill_messages!(scope, %{"kind" => "agent_task"} = record, messages, initial_cluster)
       when is_list(messages) do
+    if SalixIM.Conversations.quick_cua_task?(record),
+      do: initial_cluster,
+      else: backfill_task_messages!(scope, record, messages, initial_cluster)
+  end
+
+  def backfill_messages!(_scope, _record, _messages, _initial_cluster), do: nil
+
+  defp backfill_task_messages!(scope, record, messages, initial_cluster) do
     seed =
       case initial_cluster do
         cluster when is_map(cluster) -> Map.put(record, "_task_feed_cluster", cluster)
@@ -171,8 +186,6 @@ defmodule SalixIM.TaskFeed do
 
     final_record["_task_feed_cluster"]
   end
-
-  def backfill_messages!(_scope, _record, _messages, _initial_cluster), do: nil
 
   ## Backfill
 

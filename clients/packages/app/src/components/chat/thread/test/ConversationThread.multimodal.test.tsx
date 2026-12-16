@@ -148,11 +148,10 @@ describe("real chat Markdown and attachment composition", () => {
     expect(image).toHaveAttribute("src", previewUrl);
     expect(preview).toHaveBeenCalledWith(
       {
-        kind: "agent-blob",
-        agentId: "agt_worker",
-        blobRef,
         fileName: "home.png",
-        mediaType: "image/png",
+        index: 1,
+        kind: "attachment",
+        messageId: "msg_coding_image",
       },
       expect.anything()
     );
@@ -781,9 +780,10 @@ describe("real chat Markdown and attachment composition", () => {
       );
       expect(preview).toHaveBeenCalledWith(
         expect.objectContaining({
-          blobRef,
-          kind: "agent-blob",
-          mediaType: "image/png",
+          fileName: "chart.png",
+          index: 0,
+          kind: "attachment",
+          messageId: "msg_agent_media",
         }),
         expect.anything()
       );

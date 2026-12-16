@@ -11,7 +11,7 @@ import type {
 } from "@comma/core-client";
 import { advance, flush } from "@comma/test-utils/fake-clock";
 import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
-import { render, screen, within } from "@comma/test-utils/render";
+import { act, render, screen, within } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -550,6 +550,15 @@ async function memberMenu(
   return screen.getAllByRole("menuitem").map((item) => item.textContent ?? "");
 }
 
+/** A seat change whose outcome the server does not know yet (503). */
+const seatChangeUnknown = () => {
+  throw Object.assign(new Error("team_seat_change_unknown"), {
+    code: "team_seat_change_unknown",
+    status: 503,
+    detail: { operation_key: "x" },
+  });
+};
+
 const writeError = (code: string) => () => {
   throw Object.assign(new Error(code), { code, status: 409 });
 };
@@ -746,6 +755,365 @@ describe("Settings › Team Workspace › Members", () => {
     await flush();
     expect([...reads]).toEqual([0, 3]);
     expect(bars()).toEqual(["Paused1"]);
+  });
+
+  /** A self-serve org that sells its own seats, as an owner sees it. */
+  function seatOverview(seat: {
+    status: string | null;
+    paid: number;
+    limit: number;
+    occupied: number;
+    pending?: { target: number; key: string };
+  }): TeamAdminOverview {
+    const overview = teamOverview("owner");
+    return {
+      ...overview,
+      general: {
+        ...overview.general,
+        billing_tier: "self_serve",
+        seat_limit: seat.limit,
+      },
+      seats: {
+        ...overview.seats,
+        purchased_seats: seat.paid,
+        seat_limit: seat.limit,
+        occupied_seats: seat.occupied,
+        directory_member_count: seat.occupied,
+        remaining_seats: Math.max(seat.limit - seat.occupied, 0),
+        over_purchased_seats: seat.occupied > seat.limit,
+        pending_target: seat.pending?.target ?? null,
+        pending_operation_key: seat.pending?.key ?? null,
+      },
+      permissions: {
+        ...overview.permissions,
+        capabilities: {
+          ...overview.permissions.capabilities,
+          can_invite: seat.occupied < seat.limit,
+          can_manage_seats: true,
+          can_topup: false,
+        },
+      },
+      usage: {
+        ...overview.usage,
+        billing_tier: "self_serve",
+        seat_subscription_status: seat.status,
+        can_topup: false,
+      },
+    };
+  }
+
+  it("has an org without seats buy its first seats through Stripe checkout", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue({
+      opener: null,
+      location: { href: "" },
+      close: vi.fn(),
+    } as never);
+    const { user, core } = teamSettings({
+      overview: seatOverview({ status: null, paid: 0, limit: 0, occupied: 1 }),
+      page: adminPage("owner"),
+      calls: (name) =>
+        name === "teamAdmin.seatCheckout"
+          ? { url: "https://checkout.stripe.com/c/seats" }
+          : null,
+    });
+    await openMembers(user);
+    expect(setting("team.members.seats.none").getByText("No seats yet")).toBeVisible();
+    // A full org adds seats where it would invite.
+    expect(screen.queryByRole("button", { name: /Invite/ })).toBeNull();
+    await user.click(
+      setting("team.members.seats.none").getByRole("button", { name: "Buy seats" })
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Buy seats" });
+    expect(within(dialog).getByRole("textbox", { name: "Seats" })).toHaveValue("1");
+    expect(
+      within(dialog).getByText(
+        "Total: $80 per month + tax. Stripe checkout opens in your browser."
+      )
+    ).toBeVisible();
+    await user.click(
+      within(dialog).getByRole("button", { name: "Continue to checkout" })
+    );
+    await flush();
+    expect(core.sentTo("teamAdmin.seatCheckout")).toEqual([
+      { workspace: "ws_team", quantity: 1 },
+    ]);
+    expect(open).toHaveBeenCalledWith("about:blank", "_blank");
+    open.mockRestore();
+  });
+
+  it("adds seats with a key kept for a retry, and keeps the seats under the members", async () => {
+    let answer: () => unknown = seatChangeUnknown;
+    const { user, core } = teamSettings({
+      overview: seatOverview({ status: "active", paid: 3, limit: 3, occupied: 3 }),
+      page: adminPage("owner"),
+      calls: (name) => (name === "teamAdmin.changeSeats" ? answer() : null),
+    });
+    await openMembers(user);
+    expect(setting("team.members.seats.used").getByText("3 of 3 seats")).toBeVisible();
+    expect(
+      screen.getByText("All seats are taken. Add seats before you invite more members.")
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Add seats" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change seats" });
+    const field = within(dialog).getByRole("textbox", { name: "Seats" });
+    expect(field).toHaveValue("4");
+    expect(
+      within(dialog).getByText(/^Seats added now: 1\. Today you pay about \$/u)
+    ).toBeVisible();
+
+    await user.click(within(dialog).getByRole("button", { name: "Change seats" }));
+    await flush();
+    expect(
+      within(dialog).getByText(
+        "The seat change is still being confirmed. Try again to check it: you are not charged twice."
+      )
+    ).toBeVisible();
+    answer = () => ({ operation_key: "x", quantity: 3, pending: true });
+    await user.click(within(dialog).getByRole("button", { name: "Change seats" }));
+    await flush();
+    const sent = core.sentTo("teamAdmin.changeSeats") as {
+      quantity: number;
+      operationKey: string;
+    }[];
+    expect(sent.map((p) => p.quantity)).toEqual([4, 4]);
+    expect(sent[0]!.operationKey).toMatch(/^[A-Za-z0-9_-]{8,100}$/u);
+    // The same intent tried again is the same key.
+    expect(sent[1]!.operationKey).toBe(sent[0]!.operationKey);
+    await advance(1_000);
+    expect(screen.queryByRole("dialog", { name: "Change seats" })).toBeNull();
+
+    // Fewer seats than members is refused before it is sent.
+    await user.click(
+      setting("team.members.seats.used").getByRole("button", { name: "Change seats" })
+    );
+    const again = await screen.findByRole("dialog", { name: "Change seats" });
+    await user.clear(within(again).getByRole("textbox", { name: "Seats" }));
+    await user.type(within(again).getByRole("textbox", { name: "Seats" }), "2");
+    expect(
+      within(again).getByText("Choose at least 3: one seat for each member.")
+    ).toBeVisible();
+    expect(within(again).getByRole("button", { name: "Change seats" })).toBeDisabled();
+  });
+
+  it("shows an increase waiting for payment and checks it with the same key", async () => {
+    const { user, core } = teamSettings({
+      overview: seatOverview({
+        status: "active",
+        paid: 3,
+        limit: 3,
+        occupied: 2,
+        pending: { target: 5, key: "seats-pending-key" },
+      }),
+      page: adminPage("owner"),
+      calls: (name) =>
+        name === "teamAdmin.changeSeats"
+          ? { operation_key: "seats-pending-key", quantity: 5, pending: false }
+          : null,
+    });
+    await openMembers(user);
+    const pending = setting("team.members.seats.pending");
+    expect(pending.getByText("Seats after payment: 5")).toBeVisible();
+    expect(pending.getByText("Awaiting payment")).toBeVisible();
+    // No second change while one waits.
+    expect(
+      setting("team.members.seats.used").queryByRole("button", { name: "Change seats" })
+    ).toBeNull();
+    await user.click(pending.getByRole("button", { name: "Check status" }));
+    await flush();
+    expect(core.sentTo("teamAdmin.changeSeats")).toEqual([
+      { workspace: "ws_team", quantity: 5, operationKey: "seats-pending-key" },
+    ]);
+  });
+
+  it("starts a change from the seats in effect after a decrease, and charges only what is above the seats paid", async () => {
+    // Paid 3 this period, decreased to 1 (the limit narrows at once), one member.
+    const { user } = teamSettings({
+      overview: seatOverview({ status: "active", paid: 3, limit: 1, occupied: 1 }),
+      page: adminPage("owner"),
+    });
+    await openMembers(user);
+    expect(setting("team.members.seats.used").getByText("1 of 1 seats")).toBeVisible();
+    // Full: Add seats opens at one more than the seats in effect.
+    await user.click(screen.getByRole("button", { name: "Add seats" }));
+    const dialog = await screen.findByRole("dialog", { name: "Change seats" });
+    const field = within(dialog).getByRole("textbox", { name: "Seats" });
+    expect(field).toHaveValue("2");
+    // Back up to seats paid this period: nothing charged today.
+    const restore =
+      "No charge today: these seats are paid for this period. From the next renewal: $160 per month + tax.";
+    expect(within(dialog).getByText(restore)).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Change seats" })).toBeEnabled();
+    await user.clear(field);
+    await user.type(field, "3");
+    expect(
+      within(dialog).getByText(
+        "No charge today: these seats are paid for this period. From the next renewal: $240 per month + tax."
+      )
+    ).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Change seats" })).toBeEnabled();
+    // Above the seats paid: only those above are charged today.
+    await user.clear(field);
+    await user.type(field, "4");
+    expect(
+      within(dialog).getByText(/^Seats added now: 1\. Today you pay about /u)
+    ).toBeVisible();
+    // The seats in effect: nothing to change.
+    await user.clear(field);
+    await user.type(field, "1");
+    expect(within(dialog).getByRole("button", { name: "Change seats" })).toBeDisabled();
+  });
+
+  it("takes no other change while one is under way, and checks any change under its own key", async () => {
+    const { user, core } = teamSettings({
+      overview: seatOverview({
+        status: "active",
+        paid: 3,
+        limit: 2,
+        occupied: 2,
+        pending: { target: 2, key: "seats-decrease-0001" },
+      }),
+      page: adminPage("owner"),
+      calls: (name) =>
+        name === "teamAdmin.changeSeats"
+          ? { operation_key: "seats-decrease-0001", quantity: 2, pending: false }
+          : null,
+    });
+    await openMembers(user);
+    // Full and a change under way: Add seats waits for it.
+    expect(screen.getByRole("button", { name: "Add seats" })).toBeDisabled();
+    const pending = setting("team.members.seats.pending");
+    expect(pending.getByText("Changing seats to 2")).toBeVisible();
+    expect(pending.getByText("Not confirmed")).toBeVisible();
+    await user.click(pending.getByRole("button", { name: "Check status" }));
+    await flush();
+    expect(core.sentTo("teamAdmin.changeSeats")).toEqual([
+      { workspace: "ws_team", quantity: 2, operationKey: "seats-decrease-0001" },
+    ]);
+  });
+
+  it("keeps a change's key only while its outcome is unknown: settled under the server's key, a new count and back take new keys", async () => {
+    let answer: (params: unknown) => unknown = seatChangeUnknown;
+    const { user, core } = teamSettings({
+      overview: seatOverview({ status: "active", paid: 3, limit: 3, occupied: 2 }),
+      page: adminPage("owner"),
+      calls: (name, params) =>
+        name === "teamAdmin.changeSeats" ? answer(params) : null,
+    });
+    await openMembers(user);
+    const change = async (to: string) => {
+      await user.click(
+        setting("team.members.seats.used").getByRole("button", { name: "Change seats" })
+      );
+      const dialog = await screen.findByRole("dialog", { name: "Change seats" });
+      const field = within(dialog).getByRole("textbox", { name: "Seats" });
+      await user.clear(field);
+      await user.type(field, to);
+      await user.click(within(dialog).getByRole("button", { name: "Change seats" }));
+      await flush();
+      await advance(1_000);
+    };
+    const keys = () =>
+      (core.sentTo("teamAdmin.changeSeats") as { operationKey: string }[]).map(
+        (p) => p.operationKey
+      );
+    await change("5");
+    // Not known yet: the dialog says so; closed and opened again, the same count keeps its key.
+    await user.click(screen.getByRole("button", { name: /^Cancel/u }));
+    await advance(1_000);
+    await change("5");
+    expect(keys()[1]).toBe(keys()[0]);
+    await user.click(screen.getByRole("button", { name: /^Cancel/u }));
+    await advance(1_000);
+    // The server names the change under way: checked under its key, it settles.
+    answer = (params) => ({
+      operation_key: (params as { operationKey: string }).operationKey,
+      quantity: (params as { quantity: number }).quantity,
+      pending: false,
+    });
+    act(() =>
+      core.emit("teamAdmin", {
+        status: "ready",
+        workspace: "ws_team",
+        overview: seatOverview({
+          status: "active",
+          paid: 3,
+          limit: 3,
+          occupied: 2,
+          pending: { target: 5, key: keys()[0]! },
+        }),
+        error: null,
+      })
+    );
+    await flush();
+    await user.click(
+      setting("team.members.seats.pending").getByRole("button", {
+        name: "Check status",
+      })
+    );
+    await flush();
+    expect(keys()[2]).toBe(keys()[0]);
+    act(() =>
+      core.emit("teamAdmin", {
+        status: "ready",
+        workspace: "ws_team",
+        overview: seatOverview({ status: "active", paid: 5, limit: 5, occupied: 2 }),
+        error: null,
+      })
+    );
+    await flush();
+    await change("4");
+    // Down to 4 from the 5 paid: the limit narrows at once.
+    act(() =>
+      core.emit("teamAdmin", {
+        status: "ready",
+        workspace: "ws_team",
+        overview: seatOverview({ status: "active", paid: 5, limit: 4, occupied: 2 }),
+        error: null,
+      })
+    );
+    await flush();
+    await change("5");
+    expect(
+      (core.sentTo("teamAdmin.changeSeats") as { quantity: number }[]).map(
+        (p) => p.quantity
+      )
+    ).toEqual([5, 5, 5, 4, 5]);
+    const [first, , , four, five] = keys();
+    expect(five).toMatch(/^[A-Za-z0-9_-]{8,100}$/u);
+    expect(four).not.toBe(first);
+    expect(five).not.toBe(first);
+    expect(five).not.toBe(four);
+  });
+
+  it("offers to add seats when an invitation finds every seat taken", async () => {
+    const { user } = teamSettings({
+      overview: seatOverview({ status: "active", paid: 4, limit: 4, occupied: 3 }),
+      page: adminPage("owner"),
+      calls: (name) => {
+        if (name === "teamAdmin.inviteMember")
+          throw Object.assign(new Error("team_seat_limit_reached"), {
+            code: "team_seat_limit_reached",
+            status: 402,
+            detail: { seat_limit: 4, occupied_seats: 4 },
+          });
+        return null;
+      },
+    });
+    await openMembers(user);
+    await user.click(screen.getByRole("button", { name: /Invite/ }));
+    const dialog = await screen.findByRole("dialog");
+    await user.type(
+      within(dialog).getByRole("textbox", { name: "Email" }),
+      "bo@example.com"
+    );
+    await user.click(within(dialog).getByRole("button", { name: /Send invitation/ }));
+    await flush();
+    expect(
+      within(dialog).getByText("All seats are taken. Add seats to invite more members.")
+    ).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "Add seats" }));
+    const seats = await screen.findByRole("dialog", { name: "Change seats" });
+    expect(within(seats).getByRole("textbox", { name: "Seats" })).toHaveValue("5");
   });
 
   it("invites in one step, with role and limit, and words a refusal", async () => {

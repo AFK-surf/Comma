@@ -75,7 +75,7 @@ defmodule SalixAgent.Tools.Media do
 
     reject_runtime_output!(output)
 
-    cfg = config!(ctx, "image_config")
+    cfg = hosted_config!(ctx, "image_config")
 
     inputs = read_input_images(ctx, args["input_image_paths"] || args[:input_image_paths] || [])
 
@@ -134,7 +134,7 @@ defmodule SalixAgent.Tools.Media do
 
     reject_runtime_output!(output)
 
-    cfg = config!(ctx, "video_config")
+    cfg = hosted_config!(ctx, "video_config")
 
     inputs = read_input_images(ctx, input_paths)
 
@@ -378,6 +378,40 @@ defmodule SalixAgent.Tools.Media do
       {:error, _} -> raise "write audio transcript failed"
     end
   end
+
+  # Image and video generation on platform credentials is not in a restricted
+  # hosted model allowance (docs/billing-models.md#hosted-model-allowance).
+  # Generation on the Tenant's own Codex subscription stays.
+  defp hosted_config!(ctx, key) do
+    case SalixAgent.HostedModelPolicy.for_agent(ctx.agent_id) do
+      {:ok, policy} ->
+        if SalixAgent.HostedModelPolicy.restricted?(policy) do
+          case MediaResolver.resolve(ctx.agent_id) do
+            {:ok, %{} = media} ->
+              cfg = media[key] || %{}
+
+              if cfg["credential_scope"] == "tenant" and MediaResolver.generation_configured?(cfg),
+                do: cfg,
+                else: raise(not_in_plan(key))
+
+            _ ->
+              raise not_in_plan(key)
+          end
+        else
+          config!(ctx, key)
+        end
+
+      {:error, _reason} ->
+        raise "the plan's models could not be read; try again later"
+    end
+  end
+
+  defp not_in_plan("video_config"),
+    do: "video generation is not included in your plan"
+
+  defp not_in_plan(_key),
+    do:
+      "image generation is not included in your plan; connect your own Codex subscription to generate images"
 
   defp config!(ctx, key) do
     cfg =

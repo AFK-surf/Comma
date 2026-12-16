@@ -11,3 +11,4 @@ pnpm architecture:inventory  # 单独重建 generated/（不提交）
 ```
 
 LikeC4 校验只检查模型结构，不证明产品语义：语义收敛须由独立架构评审读生产代码和直接测试确认。发布迁移遵循 [systems/AGENTS.md](../../systems/AGENTS.md#release-convergence-and-migrations)。
+目标设计见 [实时看屏操控协议 RFD](live-control-rfd.md)。

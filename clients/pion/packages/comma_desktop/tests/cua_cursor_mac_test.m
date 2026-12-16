@@ -23,6 +23,14 @@ static void notify(NSString *name, NSNumber *pid) {
 
 int main(void) {
     @autoreleasepool {
+        char app[128];
+        assert(copyAppName(nil, @"Mail", NULL) == 0);
+        assert(copyAppName(@"surf.comma.desktop", @"Comma", app) == 0);
+        assert(copyAppName(nil, @"  ", app) == 0);
+        assert(copyAppName(nil, @"  Mail  ", app) == 4 && !memcmp(app, "Mail", 4));
+        NSString *prefix = [@"x" stringByPaddingToLength:125 withString:@"x" startingAtIndex:0];
+        assert(copyAppName(nil, [prefix stringByAppendingString:@"邮局"], app) == 128);
+        assert(copyAppName(nil, [prefix stringByAppendingString:@"👩‍💻"], app) == 125);
         [NSApplication sharedApplication];
         comma_cua_cursor_start();
         comma_cua_cursor_start();

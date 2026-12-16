@@ -50,6 +50,26 @@ defmodule SalixWeb.StationLLM do
   @doc "The platform tier a station is lent, when it is configured for Codex (`responses`)."
   def tier, do: PlatformModels.station_tier()
 
+  @doc """
+  The platform tier the station of Group `group_id` is lent (`tier/0`), when
+  the hosted model allowance of the Group's billing account allows its model
+  (`SalixAgent.HostedModelPolicy.station_tier_allowed?/1`). Otherwise
+  `{:error, :platform_model_not_in_plan}`: Salix lends no platform runtime.
+  """
+  def tier(%{tenant_id: tenant_id, group_id: group_id}) do
+    with {:ok, template} <- tier() do
+      case SalixAgent.HostedModelPolicy.for_scope(%{tenant_id: tenant_id, group_id: group_id}) do
+        {:ok, policy} ->
+          if SalixAgent.HostedModelPolicy.station_tier_allowed?(policy),
+            do: {:ok, template},
+            else: {:error, :platform_model_not_in_plan}
+
+        {:error, _reason} = error ->
+          error
+      end
+    end
+  end
+
   @doc "A key for the station of `connection` (its device and the Workload generation it proved)."
   def token(%{tenant_id: tenant} = connection) do
     with {:ok, sealed} <-
@@ -128,9 +148,12 @@ defmodule SalixWeb.StationLLM do
   def serve(%{assigns: %{station_llm: station}} = conn) do
     with %{} = body <- conn.body_params,
          {:ok, body} <- sanitize_body(body),
-         {:ok, template} <- tier() do
+         {:ok, template} <- tier(station) do
       proxy(conn, station, template, provider_body(body, template))
     else
+      {:error, :platform_model_not_in_plan} ->
+        error(conn, 402, "the platform model is not included in the plan")
+
       {:error, :unsupported_tool} ->
         error(conn, 400, "only client-executed tools are supported")
 

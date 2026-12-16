@@ -42,9 +42,12 @@ export interface QuickChatNotch extends MainNotchTasks {
 /** Quick CUA (quick-cua.ts): what the helper says in its Computer mode. */
 export interface QuickChatCua {
   /** Hangs up any active non-text-only voice call before Quick CUA takes the microphone. */
-  preemptVoiceCall?(): void;
+  preemptVoiceCall?(workspace?: string): void;
   /** The overlay listens (`epoch`) in `workspace`: it shows that workspace's run, and the call is dialled ahead. */
   listen(epoch: number, workspace: string | undefined): void;
+  /** Request the first frame while the helper waits for the final transcript. */
+  warm?(workspace: string | undefined, draft?: string): void;
+  cancel?(workspace: string): void;
   /** The workspace in focus. */
   workspace(): string | undefined;
   /** What was said, for the Router in `workspace` (where the listening began), with optional frontmost app name. */
@@ -131,6 +134,8 @@ export interface QuickChatServiceOptions {
   openRoute(route: string): void;
   /** Quick CUA, on macOS: its requests, stop and close. Absent, the helper is never asked for it. */
   cua?: QuickChatCua | undefined;
+  /** Called before Quick CUA opens (e.g. to dismiss Point-to-Ask and avoid mic/Esc conflicts). */
+  onCuaOpen?: (() => void) | undefined;
   /** The person's setting (`quickControlComputerEnabled`): off, Quick CUA neither starts nor takes requests. */
   cuaEnabled?: boolean | undefined;
   /** Whether `listen` can start Quick Chat: its helper is running and ready. */
@@ -309,6 +314,7 @@ export class QuickChatService {
   readonly #selectWorkspace: QuickChatServiceOptions["selectWorkspace"];
   readonly #openRoute: QuickChatServiceOptions["openRoute"];
   readonly #onAvailableChanged: QuickChatServiceOptions["onAvailableChanged"];
+  readonly #onCuaOpen: QuickChatServiceOptions["onCuaOpen"];
   readonly #cua: QuickChatCua | undefined;
   #cuaEnabled: boolean;
   /**
@@ -356,6 +362,7 @@ export class QuickChatService {
     selectWorkspace,
     openRoute,
     onAvailableChanged,
+    onCuaOpen,
     cua,
     cuaEnabled = false,
     enabled = true,
@@ -381,6 +388,7 @@ export class QuickChatService {
     this.#selectWorkspace = selectWorkspace;
     this.#openRoute = openRoute;
     this.#onAvailableChanged = onAvailableChanged;
+    this.#onCuaOpen = onCuaOpen;
     this.#enabled = enabled;
     this.#shortcut = shortcut;
     this.#clock = clock;
@@ -467,16 +475,24 @@ export class QuickChatService {
   listenCua() {
     const host = this.#host;
     if (this.#closed || !this.#cua || !this.#cuaEnabled || !host?.ready) return false;
+    this.#onCuaOpen?.();
     // Every listening has a number of its own: what an earlier one says late is never this one's.
     const listening = {
       epoch: ++this.#cuaListenings,
       workspace: this.#cua.workspace(),
     };
     this.#cuaListening = listening;
-    this.#cua.preemptVoiceCall?.();
+    this.#cua.preemptVoiceCall?.(listening.workspace);
     this.#write(host, { type: "listenCua", epoch: listening.epoch });
     this.#cua.listen(listening.epoch, listening.workspace);
     return true;
+  }
+
+  /** Closes the Quick CUA overlay (releasing mic and Esc) while keeping already-running cloud Tasks alive. */
+  closeCua() {
+    if (this.#closed || !this.#cua) return;
+    this.#endCuaListening();
+    if (this.#host?.ready) this.#write(this.#host, { type: "cuaClose" });
   }
 
   /** The workspace in focus changed: Quick CUA's listening in another one ends, and nothing more of it goes. */
@@ -729,6 +745,23 @@ export class QuickChatService {
       this.#giveDictationTicket(host, event.requestId);
       return;
     }
+    if (event.type === "cuaWarm") {
+      const listening = this.#cuaListening;
+      if (
+        this.#cua &&
+        this.#cuaEnabled &&
+        listening &&
+        event.epoch === listening.epoch &&
+        listening.workspace === this.#cua.workspace()
+      ) {
+        const draft =
+          typeof event.draft === "string" && event.draft.trim()
+            ? event.draft.trim()
+            : undefined;
+        this.#cua.warm?.(listening.workspace, draft);
+      }
+      return;
+    }
     if (
       this.#cua &&
       event.type === "cuaSubmit" &&
@@ -786,7 +819,9 @@ export class QuickChatService {
       // Only the open listening stops, and only its workspace's run: an earlier one's stop arriving late does nothing.
       const listening = this.#cuaListening;
       if (!listening || event.epoch !== listening.epoch || !listening.workspace) return;
-      void this.#cua.stop(listening.workspace);
+      if (event.keepListening === true && this.#cua.cancel)
+        this.#cua.cancel(listening.workspace);
+      else void this.#cua.stop(listening.workspace);
       return;
     }
     if (this.#cua && event.type === "cuaOpenTask" && typeof event.taskId === "string") {

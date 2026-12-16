@@ -60,7 +60,7 @@ enum Pending {
   ActivityPage(Int, String, Int64)
   MessageContext(Int, String, String)
   SendMsg(Int, String, String)
-  TaskList(Int, String)
+  TaskList(Int, String, Int)
   StationTaskList(Int, String, Int)
   // The requests of this wave's areas (live.pion).
   Live(Int, LiveReq)
@@ -92,6 +92,8 @@ enum Pending {
   Meeting(Int, MeetingReq)
   // Desktop Voice Call key mint/delete (voice_call.pion): (generation, request).
   VoiceCall(Int, VoiceCallReq)
+  // Desktop Live Control key mint/delete (live_control.pion): (generation, request).
+  LiveControl(Int, LiveControlReq)
   // Desktop host-only RPCs (local_station.pion): (generation, request).
   HostRpc(Int, HostRpcReq)
   // A Comma device's Bluetooth setup (device_setup.pion): (generation, request).
@@ -144,6 +146,8 @@ enum Timer {
   // instance.
   ChatRelease(String, Int)
   TasksReconnect(String, Int)
+  // A failed task-list read retried with backoff while the list's stream may stay up: (lease_gen, workspace, seq).
+  TaskListRetry(Int, String, Int)
   CaptchaTimeout(Int)
   Live(LiveTimer)
   Conn(ConnTimer)
@@ -361,6 +365,11 @@ pub struct TasksState {
   mut stream_group : String
   mut stream_reader : comma_protocol::SseReader
   mut retry : Int
+  // Request generation and backoff retry state for first-page task list reads (separate from the SSE stream's `retry`).
+  mut list_req_gen : Int
+  mut list_retry : Int
+  mut list_retry_seq : Int
+  mut list_retry_timer : Option[Int]
   // How many times the Tasks' stream was answered 2xx again after it had failed: the connection back (`online`); and
   // whether it failed since its last 2xx (its own, not `retry`, which a list read also clears).
   mut back : Int
@@ -556,6 +565,8 @@ pub struct Core {
   meeting : MeetingLane
   // Desktop voice call (`comma.voice.v1`, voice_call.pion).
   voice_call : VoiceCallState
+  // Desktop Live Control (`comma.cua.v1`, live_control.pion).
+  live_control : LiveControlState
   // Desktop host-only RPCs & local_file sends (local_station.pion).
   host_rpc : HostRpcState
   // The `client_request_id`s this device's sends went under since the core started (Core::send_id), each with its
@@ -587,6 +598,10 @@ fn new_tasks_state() -> TasksState {
     stream_group: "",
     stream_reader: comma_protocol::SseReader::new(),
     retry: 0,
+    list_req_gen: 0,
+    list_retry: 0,
+    list_retry_seq: 0,
+    list_retry_timer: None,
     back: 0,
     down: false,
     version: "",
@@ -725,6 +740,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     web_cookie_reconcile_in_flight: false,
     meeting: new_meeting_lane(),
     voice_call: new_voice_call_state(info.client_kind == comma_protocol::ClientKind::Electron),
+    live_control: new_live_control_state(),
     host_rpc: new_host_rpc_state(),
     sent_ids: Map::new(),
     client_location: None,
@@ -992,6 +1008,9 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::VoiceCallOpened(id) => self.on_voice_call_opened(id)
     Input::VoiceCallMessage(id, text) => self.on_voice_call_message(id, text)
     Input::VoiceCallClosed(id, code, reason) => self.on_voice_call_closed(id, code, reason)
+    Input::LiveControlOpened(id) => self.on_live_control_opened(id)
+    Input::LiveControlFrame(id, text) => self.on_live_control_frame(id, text)
+    Input::LiveControlClosed(id, code, reason) => self.on_live_control_closed(id, code, reason)
     Input::MeshOpened(id, r) => self.on_mesh_opened(id, r)
     Input::MeshDone(id, r) => self.on_mesh_done(id, r)
     // (an answer to a batch asked and not taken yet; any other is none of this core's)
@@ -1004,6 +1023,7 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::MeshHead(id, status, headers) => self.on_mesh_head(id, status, headers)
     Input::MeshChunk(id, bytes) => self.on_mesh_chunk(id, bytes)
     Input::MeshWrote(id, n) => self.on_mesh_wrote(id, n)
+    Input::MeshVia(link, via, epoch) => self.on_mesh_via(link, via, epoch)
     Input::MeshCarried(id, r) => self.on_mesh_carried(id, r)
     Input::MeshCarryEnded(id) => self.on_mesh_carry_ended(id)
     Input::IdleRead(id, s) => self.on_idle_read(id, s)
@@ -1086,6 +1106,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
     CoreCmd::Meeting(m) => self.on_meeting_cmd(m)
     CoreCmd::VoiceCall(x) => self.on_voice_call_cmd(x)
+    CoreCmd::LiveControl(x) => self.on_live_control_cmd(x)
     CoreCmd::HostRpc(x) => self.on_host_rpc_cmd(x)
     CoreCmd::Compute(x) => self.on_compute_cmd(x)
     CoreCmd::SendLocalFiles(conv, text, raw_files) => {
@@ -1126,6 +1147,7 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::ReplyWait(conv) => self.on_reply_wait(conv, id)
     Timer::ChatRelease(conv, inst) => self.on_chat_release(conv, inst, id)
     Timer::TasksReconnect(group, retry) => self.on_tasks_reconnect(group, retry)
+    Timer::TaskListRetry(gen, ws, seq) => self.on_task_list_retry(gen, ws, seq)
     Timer::CaptchaTimeout(epoch) => self.on_captcha_timeout(epoch)
     Timer::Live(t) => self.on_live_timer(t)
     Timer::StationChatPoll(conv, id) => self.poll_station_chat(conv, id)
@@ -1215,7 +1237,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::ActivityPage(gen, conv, before) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_activity_page(conv, before, v) }, fn(_e : comma_protocol::ApiError) { self.activity_stopped(conv) })
     Pending::MessageContext(gen, conv, message) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_message_context(conv, id, message, v) }, fn(_e : comma_protocol::ApiError) { self.message_context_ended(conv, id) })
     Pending::SendMsg(gen, conv, crid) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_sent(conv, crid, v) }, fn(e : comma_protocol::ApiError) { self.on_send_error(conv, crid, e, send_refusal(r)) })
-    Pending::TaskList(gen, ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, e) })
+    Pending::TaskList(gen, ws, req_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_list(ws, req_gen, v) }, fn(e : comma_protocol::ApiError) { self.on_task_list_error(ws, req_gen, e) })
     Pending::StationTaskList(gen, ws, ws_gen) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_station_task_list(ws, ws_gen, v) }, fn(_e : comma_protocol::ApiError) { self.on_station_task_list_error(ws, ws_gen) })
     Pending::Live(gen, req) => self.on_live_http(gen, req, r, timed_out)
     Pending::Stations(gen, req) => self.on_stations_http(gen, req, r, timed_out)
@@ -1234,6 +1256,7 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Compute(gen, req) => self.on_compute_http(gen, req, r, timed_out)
     Pending::Meeting(gen, req) => self.on_meeting_http(gen, req, r, timed_out)
     Pending::VoiceCall(gen, req) => self.on_voice_call_http(gen, req, r, timed_out)
+    Pending::LiveControl(gen, req) => self.on_live_control_http(gen, req, r, timed_out)
     Pending::HostRpc(gen, req) => self.on_host_rpc_http(gen, req, r, timed_out)
     Pending::Activity(gen, mark) => self.on_activity_http(gen, mark, r, timed_out)
     Pending::Loopback(n) => self.loop_exchanged(n, r)

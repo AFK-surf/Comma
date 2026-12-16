@@ -1104,4 +1104,180 @@ defmodule SystemsClockTest do
     SystemsClock.advance(0)
     assert_received :second
   end
+
+  test "async_stream_nolink isolates linked child exits and honors manual clock on_timeout: :kill_task" do
+    assert [{:ok, :alive}, {:exit, :linked_child_crash}] =
+             SystemsClock.async_stream_nolink(
+               [:ok, :crash],
+               fn
+                 :ok ->
+                   :alive
+
+                 :crash ->
+                   ref = make_ref()
+                   spawn_link(fn -> exit(:linked_child_crash) end)
+                   receive do: (^ref -> :ok)
+               end,
+               ordered: true,
+               timeout: 5_000,
+               on_timeout: :kill_task
+             )
+             |> Enum.to_list()
+
+    SystemsClock.manual()
+    test = self()
+
+    InScope.start(fn ->
+      res =
+        SystemsClock.async_stream_nolink(
+          [:fast, :slow],
+          fn
+            :fast ->
+              :done
+
+            :slow ->
+              SystemsClock.sleep(10_000)
+              :late
+          end,
+          ordered: true,
+          timeout: 100,
+          on_timeout: :kill_task
+        )
+        |> Enum.to_list()
+
+      send(test, {:stream_result, res})
+    end)
+
+    SystemsClock.settle(
+      scope: [Atom.to_string(InScope)],
+      until: fn ->
+        {:messages, messages} = Process.info(self(), :messages)
+        Enum.any?(messages, &match?({:stream_result, _}, &1))
+      end
+    )
+
+    assert_received {:stream_result, [{:ok, :done}, {:exit, :timeout}]}
+  end
+
+  test "async_stream_nolink kills in-flight workers when the caller dies" do
+    test = self()
+
+    caller =
+      spawn(fn ->
+        SystemsClock.async_stream_nolink(
+          [:block],
+          fn :block ->
+            send(test, {:worker_started, self()})
+            ref = make_ref()
+            receive do: (^ref -> :ok)
+          end,
+          timeout: :infinity
+        )
+        |> Enum.to_list()
+      end)
+
+    worker_pid = receive do: ({:worker_started, pid} -> pid)
+    worker_ref = Process.monitor(worker_pid)
+
+    Process.exit(caller, :kill)
+
+    receive do: ({:DOWN, ^worker_ref, :process, ^worker_pid, _reason} -> :ok)
+    refute Process.alive?(worker_pid)
+  end
+
+  test "async_stream_nolink under manual clock reclaims inner worker immediately on early halt" do
+    SystemsClock.manual()
+    test = self()
+    started = SystemsClock.monotonic_time(:millisecond)
+
+    InScope.start(fn ->
+      result =
+        SystemsClock.async_stream_nolink(
+          [:first, :second],
+          fn
+            :first ->
+              send(test, {:first_ready, self()})
+              receive do: (:release_first -> {:error, :corrupt})
+
+            :second ->
+              send(test, {:inner_started, self()})
+              ref = make_ref()
+              receive do: (^ref -> :ok)
+          end,
+          max_concurrency: 2,
+          ordered: true,
+          timeout: 20_000,
+          on_timeout: :kill_task
+        )
+        |> Enum.reduce_while(:ok, fn
+          {:ok, {:error, :corrupt} = err}, _acc -> {:halt, err}
+          _, acc -> {:cont, acc}
+        end)
+
+      send(test, {:halt_result, result})
+    end)
+
+    SystemsClock.settle(
+      scope: [Atom.to_string(InScope)],
+      until: fn ->
+        {:messages, messages} = Process.info(self(), :messages)
+
+        Enum.any?(messages, &match?({:first_ready, _}, &1)) and
+          Enum.any?(messages, &match?({:inner_started, _}, &1))
+      end
+    )
+
+    assert_received {:first_ready, first_pid}
+    assert_received {:inner_started, inner_pid}
+    inner_ref = Process.monitor(inner_pid)
+
+    send(first_pid, :release_first)
+
+    SystemsClock.settle(
+      scope: [Atom.to_string(InScope)],
+      until: fn ->
+        {:messages, messages} = Process.info(self(), :messages)
+
+        Enum.any?(messages, &match?({:halt_result, _}, &1)) and
+          Enum.any?(messages, &match?({:DOWN, ^inner_ref, :process, ^inner_pid, _}, &1))
+      end
+    )
+
+    assert_received {:halt_result, {:error, :corrupt}}
+    assert_received {:DOWN, ^inner_ref, :process, ^inner_pid, _reason}
+    refute Process.alive?(inner_pid)
+    assert SystemsClock.monotonic_time(:millisecond) == started
+  end
+
+  test "async_stream_nolink with default on_timeout: :exit exits cleanly after earlier item succeeds" do
+    SystemsClock.manual()
+    test = self()
+
+    InScope.start(fn ->
+      try do
+        SystemsClock.async_stream_nolink(
+          [:fast, :slow],
+          fn
+            :fast -> :done
+            :slow -> SystemsClock.sleep(10_000)
+          end,
+          max_concurrency: 1,
+          timeout: 100
+        )
+        |> Enum.to_list()
+      catch
+        :exit, reason -> send(test, {:stream_exit, reason})
+      end
+    end)
+
+    SystemsClock.settle(
+      scope: [Atom.to_string(InScope)],
+      until: fn ->
+        {:messages, messages} = Process.info(self(), :messages)
+        Enum.any?(messages, &match?({:stream_exit, _}, &1))
+      end
+    )
+
+    assert_received {:stream_exit, {:timeout, {Task.Supervised, :stream, [100]}}}
+  end
 end

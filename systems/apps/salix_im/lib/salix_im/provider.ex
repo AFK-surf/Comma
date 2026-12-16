@@ -61,16 +61,21 @@ defmodule SalixIM.Provider do
   end
 
   def list_connects(agent_id, context) do
-    with {:ok, scope} <- GroupDirectory.scope_for_agent(agent_id),
-         do: list_connects_in_scope(scope, SalixIM.TaskExecution.requests(scope, context))
+    with {:ok, scope} <- GroupDirectory.scope_for_agent(agent_id) do
+      {request_entries, _delegated_unknown} = task_grant_entries_with_status(scope, context)
+      list_connects_in_scope(scope, request_entries)
+    end
   end
 
   @doc "Resolve one activation's IM catalog with one Agent scope and Task authorization read."
   def discovery_catalog(agent_id, context) do
     with {:ok, scope} <- GroupDirectory.scope_for_agent(agent_id) do
-      requests = SalixIM.TaskExecution.requests(scope, context)
+      {request_entries, delegated_unknown} = task_grant_entries_with_status(scope, context)
 
-      with {:ok, connects} <- list_connects_in_scope(scope, requests) do
+      requests = Enum.map(request_entries, fn {request, _connect} -> request end)
+
+      with {:ok, connects, unknown_providers} <-
+             list_connects_in_scope_with_status(scope, request_entries, delegated_unknown) do
         non_member_providers =
           for %{"provider" => provider} = connect <- connects,
               connect["member_only"] != true,
@@ -98,12 +103,19 @@ defmodule SalixIM.Provider do
           end)
           |> Map.new()
 
-        {:ok, %{connects: connects, manuals: manuals}}
+        {:ok, %{connects: connects, manuals: manuals, unknown_providers: unknown_providers}}
       end
     end
   end
 
-  defp list_connects_in_scope(scope, requests) do
+  defp list_connects_in_scope(scope, request_entries) do
+    with {:ok, connects, _unknown_providers} <-
+           list_connects_in_scope_with_status(scope, request_entries, []) do
+      {:ok, connects}
+    end
+  end
+
+  defp list_connects_in_scope_with_status(scope, request_entries, delegated_unknown) do
     with {:ok, connects} <-
            ProviderConnects.list_tool_connects(
              scope.group_id,
@@ -112,36 +124,56 @@ defmodule SalixIM.Provider do
              agent_role(scope)
            ) do
       delegated =
-        requests
-        |> Enum.group_by(&{&1["connect_id"], &1["provider"]})
-        |> Enum.flat_map(fn {{id, provider}, requests} ->
-          case ProviderConnects.get_delegatable_connect_by_id(scope.group_id, id, provider) do
-            {:ok, connect} ->
-              [
-                connect
-                |> ProviderConnects.delegated_tool_summary()
-                |> Map.put(
-                  "task_execution_requests",
-                  Enum.map(requests, &Map.take(&1, ~w(api params)))
-                )
-              ]
+        request_entries
+        |> Enum.group_by(fn {request, _connect} ->
+          {request["connect_id"], request["provider"]}
+        end)
+        |> Enum.map(fn {_key, grouped} ->
+          {_first_req, connect} = hd(grouped)
 
-            _ ->
-              []
+          connect
+          |> ProviderConnects.delegated_tool_summary()
+          |> Map.put(
+            "task_execution_requests",
+            Enum.map(grouped, fn {request, _} -> Map.take(request, ~w(api params)) end)
+          )
+        end)
+
+      {members, member_unknown} =
+        Enum.reduce(Map.keys(@member_account_ports), {[], []}, fn provider, {acc, unknown} ->
+          case member_connect_with_status(scope, provider) do
+            {:ok, _connect} ->
+              entry = %{
+                "connect_id" => member_connect_id(provider),
+                "provider" => provider,
+                "member_only" => true
+              }
+
+              {[entry | acc], unknown}
+
+            {:error, :not_found} ->
+              {acc, unknown}
+
+            {:error, _reason} ->
+              {acc, [provider | unknown]}
           end
         end)
 
-      members =
-        for provider <- Map.keys(@member_account_ports),
-            {:ok, _connect} <- [member_connect(scope, provider)],
-            do: %{
-              "connect_id" => member_connect_id(provider),
-              "provider" => provider,
-              "member_only" => true
-            }
+      all_connects =
+        Enum.uniq_by(
+          delegated ++ [internal_connect() | connects] ++ Enum.reverse(members),
+          & &1["connect_id"]
+        )
 
-      {:ok,
-       Enum.uniq_by(delegated ++ [internal_connect() | connects] ++ members, & &1["connect_id"])}
+      confirmed_providers = MapSet.new(all_connects, & &1["provider"])
+
+      unknown_providers =
+        (delegated_unknown ++
+           Enum.reject(member_unknown, &MapSet.member?(confirmed_providers, &1)))
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      {:ok, all_connects, unknown_providers}
     end
   end
 
@@ -157,21 +189,38 @@ defmodule SalixIM.Provider do
   # as the signed-in member. Who may act as the member is decided when the
   # call resolves their token.
   defp member_connect(scope, provider) do
+    case member_connect_with_status(scope, provider) do
+      {:ok, connect} -> {:ok, connect}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp member_connect_with_status(scope, provider) do
     with {:ok, port} <- Map.fetch(@member_account_ports, provider),
          true <- external_provider_visible?(scope, provider),
          {:ok, group} <- GroupDirectory.get_group(scope.group_id, scope.tenant_id),
-         true <- group_connect_agent?(scope, group),
-         true <- port.member_connect?(scope.group_id) do
-      {:ok,
-       %{
-         "connect_id" => member_connect_id(provider),
-         "provider" => provider,
-         "group_id" => scope.group_id,
-         "tenant_id" => scope.tenant_id,
-         "status" => "connected",
-         "member_only" => true
-       }}
+         true <- group_connect_agent?(scope, group) do
+      case port.member_connect_status(scope.group_id) do
+        {:ok, true} ->
+          {:ok,
+           %{
+             "connect_id" => member_connect_id(provider),
+             "provider" => provider,
+             "group_id" => scope.group_id,
+             "tenant_id" => scope.tenant_id,
+             "status" => "connected",
+             "member_only" => true
+           }}
+
+        {:ok, false} ->
+          {:error, :not_found}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
     else
+      {:error, :not_found} -> {:error, :not_found}
+      {:error, reason} -> {:error, reason}
       _none -> {:error, :not_found}
     end
   end
@@ -213,9 +262,47 @@ defmodule SalixIM.Provider do
       manual_with_requests(
         to_string(platform),
         scope,
-        SalixIM.TaskExecution.requests(scope, context)
+        task_grants(scope, context)
       )
     end
+  end
+
+  defp task_grants(scope, context) do
+    SalixIM.TaskExecution.requests(scope, context) ++
+      SalixIM.QuickCuaTask.discovery_requests(scope, context)
+  end
+
+  defp task_grant_entries_with_status(scope, context) do
+    {task_entries, task_unknown} = SalixIM.TaskExecution.requests_with_status(scope, context)
+
+    {qcc_entries, qcc_unknown} =
+      SalixIM.QuickCuaTask.discovery_requests(scope, context)
+      |> Enum.reduce({[], []}, fn request, {acc, unknown} ->
+        case ProviderConnects.get_delegatable_connect_by_id_with_status(
+               scope.group_id,
+               request["connect_id"],
+               request["provider"]
+             ) do
+          {:ok, connect} ->
+            {[{request, connect} | acc], unknown}
+
+          {:error, :not_found} ->
+            {acc, unknown}
+
+          {:error, _reason} ->
+            provider = request["provider"]
+
+            unknown =
+              if is_binary(provider) and provider != "",
+                do: [provider | unknown],
+                else: unknown
+
+            {acc, unknown}
+        end
+      end)
+
+    {task_entries ++ Enum.reverse(qcc_entries),
+     (task_unknown ++ qcc_unknown) |> Enum.uniq() |> Enum.sort()}
   end
 
   defp manual_with_requests(platform, scope, requests),
@@ -779,24 +866,48 @@ defmodule SalixIM.Provider do
         baseline
 
       _ ->
-        case SalixIM.TaskExecution.authorize(
-               scope,
-               current_tool_context(),
-               provider,
-               api,
-               connect_id,
-               params
-             ) do
+        case authorize_quick_cua_present_file(scope, connect_id, provider, api, params) do
           {:ok, _} = allowed ->
             allowed
 
-          denied ->
-            if SalixIM.TaskExecution.active?(scope, current_tool_context()),
-              do: denied,
-              else: baseline
+          :skip ->
+            case SalixIM.TaskExecution.authorize(
+                   scope,
+                   current_tool_context(),
+                   provider,
+                   api,
+                   connect_id,
+                   params
+                 ) do
+              {:ok, _} = allowed ->
+                allowed
+
+              denied ->
+                if SalixIM.TaskExecution.active?(scope, current_tool_context()),
+                  do: denied,
+                  else: baseline
+            end
         end
     end
   end
+
+  defp authorize_quick_cua_present_file(scope, connect_id, "voice", "voice.present_file", params) do
+    with {:ok, %{connect_id: bound_connect_id}} <-
+           SalixIM.QuickCuaTask.authorize_present_file(
+             scope,
+             current_tool_context(),
+             connect_id,
+             params
+           ),
+         {:ok, connect} <-
+           ProviderConnects.get_active_connect_by_id(scope.group_id, bound_connect_id, "voice") do
+      {:ok, connect}
+    else
+      _ -> :skip
+    end
+  end
+
+  defp authorize_quick_cua_present_file(_scope, _connect_id, _provider, _api, _params), do: :skip
 
   defp baseline_external_connect(scope, connect_id, provider, api) do
     if external_provider_visible?(scope, provider) do

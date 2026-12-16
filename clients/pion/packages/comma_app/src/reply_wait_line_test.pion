@@ -84,3 +84,41 @@ test "Reply wait: Home awaiting on the conversation's own word shows nothing til
   debug_assert(t.query(view::Role::Status, label=msg("chat_timeout")) is Some(_), "150 s: no reply came")
   cas_done(t)
 }
+
+test "Reply wait: replaying the last round cannot interrupt Thinking before the next round starts" {
+  let messages = [rwl_said("u-9", "Plan the launch")]
+  let m = comma_app_state::AppModel::new(tasks=[], chat=messages)
+  let line = fn(status : Option[comma_app_state::ParticipantStatusFeed], activity : Option[comma_app_state::ActivityFeed]) {
+    cas_live(m, [comma_app_state::ChatLive::{
+      thread: "home", status, activity, older: false, older_cursor: "", reply: comma_app_state::ReplyWait::AwaitedHere,
+    }])
+    slot_line(m, "home", messages)
+  }
+  let expect = fn(value : SlotLine, words : String) {
+    match value {
+      SlotLine::SlotActive(summary, _, key) => debug_assert(summary == words && key == words, "expected " + words)
+      _ => debug_assert(false, "missing " + words)
+    }
+  }
+  let thinking = msg("chat_activity_thinking")
+  let running = cas_activity("messaging", "")
+  let completed = comma_app_state::ActivityFeed::{ ..running, status: "completed" }
+  expect(line(None, None), thinking)
+  expect(line(Some(cas_status("home", "stopped")), None), thinking)
+  expect(line(Some(cas_status("home", "idle")), None), thinking)
+  expect(line(None, Some(completed)), thinking)
+  expect(line(Some(cas_status("home", "stopped")), Some(completed)), thinking)
+  expect(line(Some(cas_status("home", "active", tool_goal="Reading notes")), None), "Reading notes")
+  expect(line(None, Some(running)), msg("chat_activity_typing"))
+  debug_assert(line(Some(cas_status("home", "error")), None) is SlotLine::SlotError(_, _), "error takes over")
+  let failed = comma_app_state::ActivityFeed::{ ..running, phase: "thinking", public: false, status: "failed" }
+  debug_assert(line(None, Some(failed)) is SlotLine::SlotError(_, _), "failure takes over")
+}
+
+test "Reply wait: a shared Task waits for its Worker even after a local send" {
+  let messages = [rwl_said("u-9", "Plan the launch")]
+  let m = cas_task_model("t-wait", messages)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Together(["t-wait"]))))
+  rwl_reply(m, "t-wait", comma_app_state::ReplyWait::AwaitedHere)
+  debug_assert(slot_line(m, "t-wait", messages) is SlotLine::SlotNone, "no optimistic Thinking")
+}

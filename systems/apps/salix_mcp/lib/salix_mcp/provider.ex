@@ -3,13 +3,51 @@ defmodule SalixMCP.Provider do
 
   @behaviour SalixAgent.Tools.MCP
 
-  alias SalixMCP.{Credentials, Gateway, HostedServices, Store}
+  alias SalixMCP.{Credentials, Gateway, HostedServices, SlackSendGuard, Store}
 
   # Targets of MCP servers in the Comma desktop app, reached through the device's
   # Connector (SalixMCP.Connection client_mcp).
   @client_target_prefix "client:"
   # Written only by a plugin's setup, never by an Agent's mcp_manager.
   @setup_owned ["owner_user_id", :owner_user_id]
+
+  @impl true
+  def snapshot(agent_id) do
+    with {:ok, scope} <- Store.scope_for_agent(agent_id) do
+      case Store.list_group_bindings_with_status(scope.tenant_id, scope.group_id,
+             include_disabled: true
+           ) do
+        {:ok, bindings} ->
+          provider_bindings = Enum.map(bindings, &provider_binding_state/1)
+
+          {:ok,
+           %{
+             status: :ok,
+             provider_state: %{
+               "revision" => provider_revision(provider_bindings),
+               "bindings" => provider_bindings
+             },
+             entries: Enum.flat_map(bindings, &binding_tool_entries/1)
+           }}
+
+        {:partial, bindings, _errors} ->
+          provider_bindings = Enum.map(bindings, &provider_binding_state/1)
+
+          {:ok,
+           %{
+             status: :partial,
+             provider_state: %{
+               "revision" => provider_revision(provider_bindings),
+               "bindings" => provider_bindings
+             },
+             entries: Enum.flat_map(bindings, &binding_tool_entries/1)
+           }}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
 
   @impl true
   def provider_state(agent_id) do
@@ -170,6 +208,17 @@ defmodule SalixMCP.Provider do
       end
 
       cond do
+        SlackSendGuard.guarded_tool?(binding, tool_name) ->
+          SlackSendGuard.call(
+            scope,
+            binding,
+            tool_name,
+            operation_id(binding["alias"] || binding_alias, tool_alias),
+            args,
+            ctx,
+            fn -> call.([]) end
+          )
+
         HostedServices.per_requester?(binding["mcp_id"]) ->
           call_as_requester(
             binding,

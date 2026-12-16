@@ -484,14 +484,18 @@ fn device_agent_row(card : view::View, a : (String, String, String, Bool, String
 // (Tailwind's `ease-out`: `--ease-out`, cubic-bezier(0, 0, 0.2, 1))
 let tw_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 0.2, y2: 1.0 }
 
+// (whose details are unfolded: its workspace and id, ("", "") none; kept while the page is made again for what its
+// computers say, let go as the page or the workspace changes)
+let device_facts_open : signals::Signal[(String, String)] = signals::signal(("", ""))
+
 // (the folded card of its facts (SettingsDisclosure): a 44px row with its title and a turning chevron, its facts under
 // a hairline, each label `text-tertiary` and its value at the end)
-fn device_facts(parent : view::View, facts : Array[(String, String)]) -> Unit {
-  let open = signals::signal(false)
+fn device_facts(parent : view::View, facts : Array[(String, String)], whose : (String, String)) -> Unit {
+  let is_open = fn() { device_facts_open.get() == whose }
   let _ = parent.box(fn(s : view::View) -> Unit {
     let _ = s.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0)))
     device_card(s, fn(card : view::View) {
-      let _ = plain_button(card, fn() { msg("settings_devices_details") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+      let _ = plain_button(card, fn() { msg("settings_devices_details") }, fn() { comma_ui::cause(fn() { device_facts_open.set(if signals::untracked(is_open) { ("", "") } else { whose }) }) }, fn(b : view::View) {
         let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl + comma_tokens::space_lg))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
         let _ = b.box(fn(w : view::View) -> Unit {
           let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -499,13 +503,13 @@ fn device_facts(parent : view::View, facts : Array[(String, String)]) -> Unit {
         })
         // (`rotate-180` over `--motion-duration-disclosure-turn`, Tailwind's `ease-out`, none under reduced motion)
         let chevron = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
-        let turned = comma_ui::eased_by(chevron, fn() { open.get() }, if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_disclosure_turn }, tw_ease_out)
+        let turned = comma_ui::eased_by(chevron, is_open, if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_disclosure_turn }, tw_ease_out)
         let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turned.shown(chevron) }))
       })
       // (Collapse/CollapseContent: in from the collapse content's scale, offset and opacity over its duration, out the same way)
-      card.show(fn() { open.get() }, leave=comma_tokens::css_collapse_content_duration, fn(body : view::View) -> Unit {
+      card.show(is_open, leave=comma_tokens::css_collapse_content_duration, fn(body : view::View) -> Unit {
         let e = comma_ui::Eased::new(0.0)
-        body.reacts(fn() { open.get() }, fn(now : Bool) -> Unit { e.go(body, if now { 1.0 } else { 0.0 }, comma_tokens::css_collapse_content_duration, comma_ui::collapse_content_ease()) })
+        body.reacts(is_open, fn(now : Bool) -> Unit { e.go(body, if now { 1.0 } else { 0.0 }, comma_tokens::css_collapse_content_duration, comma_ui::collapse_content_ease()) })
         let _ = body
         .alpha(view::Live::By(fn() { let s = e.shown(body); comma_tokens::css_collapse_content_opacity_hidden + (1.0 - comma_tokens::css_collapse_content_opacity_hidden) * s }))
         .scale(view::Live::By(fn() { let s = e.shown(body); comma_tokens::css_collapse_content_scale_hidden + (1.0 - comma_tokens::css_collapse_content_scale_hidden) * s }))
@@ -532,11 +536,15 @@ fn device_facts(parent : view::View, facts : Array[(String, String)]) -> Unit {
   })
 }
 
-// (what it reported of itself: source, host name where it differs from its name, chip, memory, system, its id, and when
-// it went offline)
-fn device_fact_rows(r : comma_app_state::DeviceRow) -> Array[(String, String)] {
+// (how this app reaches it, then what it reported of itself: source, host name where it differs from its name, chip,
+// memory, system, its id, and when it went offline)
+fn device_fact_rows(r : comma_app_state::DeviceRow, local~ : Bool = false) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   let add = fn(label : String, value : String) { if value != "" { out.push((label, value)) } }
+  // (how this app reaches it, first (DeviceSettings.tsx `facts`): another computer's station online, never this one's)
+  if !local && r.station_id != "" {
+    add(msg("settings_devices_fact_connection"), match r.link { "direct" => msg("settings_devices_link_direct"); "relay" => msg("settings_devices_link_relay"); "salix" => msg("settings_devices_link_salix"); _ => "" })
+  }
   if r.kind == "stillfail" {
     add(msg("settings_devices_device_id"), r.id)
     if !r.connected && r.disconnected_at > 0L {
@@ -722,9 +730,9 @@ fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r
       })
     })
     let _ = local || cloud
-    let facts = device_fact_rows(r)
+    let facts = device_fact_rows(r, local~)
     if facts.length() > 0 {
-      device_facts(page, facts)
+      device_facts(page, facts, (feed.workspace, r.id))
     }
     let err = devices_error(feed, held=signals::untracked(fn() { m.local_hold.get().0 }))
     if err != "" {
@@ -771,8 +779,10 @@ fn compute_page_key() -> (Bool, String) {
 /// Settings › Devices' body: the list, or the page of the computer open (gone from the list: the list again).
 fn devices_category(c : view::View, f : Frame) -> Unit {
   let m = f.model
-  // (Devices made again (Settings opened, another workspace while it was closed): recovery from before is let go)
+  // (Devices made again (Settings opened, another workspace while it was closed): recovery from before is let go, and
+  // what details were unfolded)
   compute_recovery_forget()
+  device_facts_open.set(("", ""))
   // (another workspace: the page of a computer of the one before is put away)
   let ws_seen = signals::signal(signals::untracked(fn() { m.devices.get().workspace }))
   c.reacts(fn() { m.devices.get().workspace }, fn(ws : String) -> Unit {
@@ -805,6 +815,11 @@ fn devices_category(c : view::View, f : Frame) -> Unit {
   })
   // (leaving this Mac's page closes its Sandbox settings; opening it reads the sandbox again)
   c.reacts(fn() { settings_subpage_now(comma_app_state::SettingsTab::Devices) }, fn(sub : Option[SettingsSubpage]) -> Unit {
+    // (another page: its details fold)
+    match sub {
+      Some(SettingsSubpage::Device(id)) if signals::untracked(fn() { device_facts_open.get() }).1 == id => ()
+      _ => device_facts_open.set(("", ""))
+    }
     match sub {
       Some(SettingsSubpage::Device(_)) =>
         if signals::untracked(fn() { compute_on_local_page(m) }) {

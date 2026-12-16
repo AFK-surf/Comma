@@ -1,0 +1,516 @@
+// Async PNG export tests for Share as Image (WebGPU non-blocking readback, sync fallback, cancel on close/reset).
+
+fn sh_async_capture_outside() -> (Int, Int, Int) -> Unit {
+  let h = hostapi::host()
+  let prev_set_outside = h.set_outside
+  let prev_embed_start = h.embed_start
+  let prev_set_back = h.set_back
+  let prev_set_window_key = h.set_window_key
+  let prev_set_app_state = h.set_app_state
+  let captured : signals::Ref[Option[(Int, Int, Int) -> Unit]] = signals::ref_new(None)
+  h.set_outside = fn(cb : (Int, Int, Int) -> Unit) -> Bool {
+    captured.v = Some(cb)
+    true
+  }
+  h.embed_start = None
+  h.set_back = fn(_) { () }
+  h.set_window_key = fn(_) { () }
+  h.set_app_state = fn(_) { () }
+  ui::embed_start(fn(_wid, _what) { fn(_root) { () } })
+  h.set_outside = prev_set_outside
+  h.embed_start = prev_embed_start
+  h.set_back = prev_set_back
+  h.set_window_key = prev_set_window_key
+  h.set_app_state = prev_set_app_state
+  match captured.v {
+    Some(cb) => cb
+    None => abort("failed to capture ui outside dispatcher")
+  }
+}
+
+fn sh_async_test_fill_rgba(out : FixedArray[Byte], max_len : Int) -> Int {
+  let mut i = 0
+  while i + 3 < max_len {
+    out[i] = 40.to_byte()
+    out[i + 1] = 120.to_byte()
+    out[i + 2] = 200.to_byte()
+    out[i + 3] = 255.to_byte()
+    i += 4
+  }
+  max_len
+}
+
+fn sh_async_test_is_png(b : Bytes) -> Bool {
+  b.length() > 33 &&
+  b[0].to_int() == 0x89 &&
+  b[1].to_int() == 0x50 &&
+  b[2].to_int() == 0x4E &&
+  b[3].to_int() == 0x47
+}
+
+fn sh_async_test_open(m : comma_app_state::AppModel, t : ui::Tester) -> Unit {
+  open_share_image(
+    m,
+    SharePayload::{
+      selected: "Async WebGPU share card export verified.",
+      before: "",
+      after: "",
+      before_join: ShareJoin::JoinParagraph,
+      after_join: ShareJoin::JoinParagraph,
+    },
+    "WebGPU Export",
+    comma_app_state::fixture_now_ms,
+  )
+  t.run_for(500.0)
+}
+
+test "share_image: sync fallback (WebGL2/native) encodes PNG and releases snapshot immediately" {
+  let (m, _fx, t) = task_with([agent_msg("m-sh-sync", "Sync fallback test.")])
+  let h = hostapi::host()
+  let ext = hostapi::host_ext()
+  let prev_save = h.save_file
+  let prev_clip = h.clipboard_set_image_then
+  let prev_destroy = ext.layer_destroy
+  let saved_names : Array[String] = []
+  let saved_ok = [false]
+  let copied_ok = [false]
+  let destroy_count = [0]
+  ext.layer_destroy = fn(id : Int) -> Unit {
+    destroy_count[0] = destroy_count[0] + 1
+    prev_destroy(id)
+  }
+  h.save_file = fn(name : String, data : Bytes) -> Bool {
+    saved_names.push(name)
+    saved_ok[0] = sh_async_test_is_png(data)
+    true
+  }
+  h.clipboard_set_image_then = Some(fn(data : Bytes, done : (Bool) -> Unit) -> Unit {
+    copied_ok[0] = sh_async_test_is_png(data)
+    done(true)
+  })
+  hostapi::reset_layer_read_hook()
+  hostapi::set_layer_read_hook(fn(_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+    sh_async_test_fill_rgba(out, max_len)
+  })
+
+  sh_async_test_open(m, t)
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  debug_assert(saved_names.length() == 1 && saved_ok[0], "sync fallback Save must deliver valid PNG")
+  debug_assert(!signals::untracked(fn() { sh_share_image_saving.get() }), "sync fallback Save must clear saving state")
+  debug_assert(sh_pending_save_snap.v is None, "sync fallback Save must release snapshot")
+  debug_assert(destroy_count[0] == 1, "sync fallback Save must destroy underlying snapshot layer exactly once")
+
+  t.click(view::Role::Button, label=msg("chat_share_image_copy"))
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(copied_ok[0], "sync fallback Copy must deliver valid PNG to clipboard")
+  debug_assert(sh_pending_copy_snap.v is None, "sync fallback Copy must release snapshot")
+  debug_assert(sh_pending_copy_clip.v is None, "sync fallback Copy must clear clipboard write slot")
+  debug_assert(destroy_count[0] == 2, "sync fallback Copy must destroy underlying snapshot layer exactly once")
+
+  hostapi::reset_layer_read_hook()
+  ext.layer_destroy = prev_destroy
+  h.save_file = prev_save
+  h.clipboard_set_image_then = prev_clip
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "share_image: async WebGPU readback holds snapshot live until completion for Save and Copy" {
+  let fire_outside = sh_async_capture_outside()
+  let (m, _fx, t) = task_with([agent_msg("m-sh-async", "Async readback test.")])
+  let h = hostapi::host()
+  let prev_save = h.save_file
+  let prev_clip = h.clipboard_set_image_then
+  let saved_count = [0]
+  let saved_ok = [false]
+  let copied_count = [0]
+  let copied_ok = [false]
+  h.save_file = fn(_name : String, data : Bytes) -> Bool {
+    saved_count[0] = saved_count[0] + 1
+    saved_ok[0] = sh_async_test_is_png(data)
+    true
+  }
+  h.clipboard_set_image_then = Some(fn(data : Bytes, done : (Bool) -> Unit) -> Unit {
+    copied_count[0] = copied_count[0] + 1
+    copied_ok[0] = sh_async_test_is_png(data)
+    done(true)
+  })
+  let next_req = [500]
+  let cancelled : Array[Int] = []
+  hostapi::reset_layer_read_hook()
+  hostapi::set_layer_read_async_hooks(
+    fn(_lid : Int) -> Int {
+      next_req[0] = next_req[0] + 1
+      next_req[0]
+    },
+    fn(_req_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+      sh_async_test_fill_rgba(out, max_len)
+    },
+    fn(req_id : Int) -> Unit { cancelled.push(req_id) },
+  )
+
+  sh_async_test_open(m, t)
+
+  // Save: stays saving and keeps snapshot live until outside_layer_read arrives
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { sh_share_image_saving.get() }), "Save must stay in saving state while async readback is pending")
+  debug_assert(saved_count[0] == 0, "Save must not call save_file before async readback completes")
+  let save_snap = match sh_pending_save_snap.v {
+    Some(s) => s
+    None => abort("Save snapshot must remain live while async readback is pending")
+  }
+  debug_assert(save_snap.is_live(), "Save snapshot must not be released before readback completes")
+  let (sw, sh) = save_snap.phys_size()
+  let save_req = next_req[0]
+  fire_outside(hostapi::outside_layer_read, save_req, sw * sh * 4)
+  t.frame(ms=16.0)
+  debug_assert(saved_count[0] == 1 && saved_ok[0], "Save must encode and write valid PNG once async readback resolves")
+  debug_assert(!save_snap.is_live(), "Save snapshot must be released after async readback resolves")
+  debug_assert(sh_pending_save_snap.v is None, "Save pending slot must clear after completion")
+  debug_assert(!signals::untracked(fn() { sh_share_image_saving.get() }), "Save must clear saving state after completion")
+
+  // Copy: keeps snapshot live until outside_layer_read arrives
+  t.click(view::Role::Button, label=msg("chat_share_image_copy"))
+  t.frame(ms=16.0)
+  debug_assert(copied_count[0] == 0, "Copy must wait for async readback")
+  let copy_snap = match sh_pending_copy_snap.v {
+    Some(s) => s
+    None => abort("Copy snapshot must remain live while async readback is pending")
+  }
+  debug_assert(copy_snap.is_live(), "Copy snapshot must not be released before readback completes")
+  let (cw, ch) = copy_snap.phys_size()
+  let copy_req = next_req[0]
+  fire_outside(hostapi::outside_layer_read, copy_req, cw * ch * 4)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(copied_count[0] == 1 && copied_ok[0], "Copy must deliver valid PNG to clipboard once async readback resolves")
+  debug_assert(!copy_snap.is_live(), "Copy snapshot must be released after async readback resolves")
+  debug_assert(sh_pending_copy_snap.v is None, "Copy pending slot must clear after completion")
+  debug_assert(cancelled.length() == 0, "completed readbacks must not be cancelled")
+
+  hostapi::reset_layer_read_hook()
+  h.save_file = prev_save
+  h.clipboard_set_image_then = prev_clip
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "share_image: closing dialog or readback failure cancels in-flight export without leaks or stale writes" {
+  let fire_outside = sh_async_capture_outside()
+  let (m, _fx, t) = task_with([agent_msg("m-sh-cancel", "Async cancel test.")])
+  let h = hostapi::host()
+  let prev_save = h.save_file
+  let prev_clip = h.clipboard_set_image_then
+  let saved_count = [0]
+  let copied_count = [0]
+  h.save_file = fn(_name : String, _data : Bytes) -> Bool {
+    saved_count[0] = saved_count[0] + 1
+    true
+  }
+  h.clipboard_set_image_then = Some(fn(_data : Bytes, done : (Bool) -> Unit) -> Unit {
+    copied_count[0] = copied_count[0] + 1
+    done(true)
+  })
+  let next_req = [700]
+  let cancelled : Array[Int] = []
+  hostapi::reset_layer_read_hook()
+  hostapi::set_layer_read_async_hooks(
+    fn(_lid : Int) -> Int {
+      next_req[0] = next_req[0] + 1
+      next_req[0]
+    },
+    fn(_req_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+      sh_async_test_fill_rgba(out, max_len)
+    },
+    fn(req_id : Int) -> Unit { cancelled.push(req_id) },
+  )
+
+  // 1) Close via Escape while Save is in-flight -> cancels readback, releases snapshot, clears saving, no stale write
+  sh_async_test_open(m, t)
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  let save_req = next_req[0]
+  let save_snap = match sh_pending_save_snap.v {
+    Some(s) => s
+    None => abort("expected pending save snapshot")
+  }
+  let (sw, sh) = save_snap.phys_size()
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(!save_snap.is_live(), "closing dialog must release in-flight save snapshot")
+  debug_assert(sh_pending_save_snap.v is None, "closing dialog must clear save slot")
+  debug_assert(!signals::untracked(fn() { sh_share_image_saving.get() }), "closing dialog must clear saving state")
+  debug_assert(cancelled.contains(save_req), "closing dialog must cancel host async readback")
+  // Late completion event must be ignored cleanly
+  fire_outside(hostapi::outside_layer_read, save_req, sw * sh * 4)
+  t.frame(ms=16.0)
+  debug_assert(saved_count[0] == 0, "cancelled save must never invoke save_file on late event")
+
+  // 2) Async readback failure (state = -1) releases snapshot, clears saving, and shows failure toast
+  sh_async_test_open(m, t)
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  let fail_req = next_req[0]
+  let fail_snap = match sh_pending_save_snap.v {
+    Some(s) => s
+    None => abort("expected pending save snapshot for failure case")
+  }
+  fire_outside(hostapi::outside_layer_read, fail_req, -1)
+  t.frame(ms=16.0)
+  debug_assert(!fail_snap.is_live(), "failed readback must release snapshot")
+  debug_assert(!signals::untracked(fn() { sh_share_image_saving.get() }), "failed readback must clear saving state")
+  debug_assert(saved_count[0] == 0 && shows(t, msg("chat_share_image_save_failed")), "failed readback must show save_failed toast")
+
+  // 3) Re-triggering Copy cancels previous Copy's snapshot without writing twice
+  t.click(view::Role::Button, label=msg("chat_share_image_copy"))
+  t.frame(ms=16.0)
+  let req1 = next_req[0]
+  let snap1 = match sh_pending_copy_snap.v {
+    Some(s) => s
+    None => abort("expected first copy snapshot")
+  }
+  let (w1, h1) = snap1.phys_size()
+  t.click(view::Role::Button, label=msg("chat_share_image_copy"))
+  t.frame(ms=16.0)
+  let req2 = next_req[0]
+  let snap2 = match sh_pending_copy_snap.v {
+    Some(s) => s
+    None => abort("expected second copy snapshot")
+  }
+  let (w2, h2) = snap2.phys_size()
+  debug_assert(!snap1.is_live() && cancelled.contains(req1), "second Copy must cancel and release first snapshot")
+  debug_assert(snap2.is_live(), "second Copy snapshot must remain live")
+  fire_outside(hostapi::outside_layer_read, req1, w1 * h1 * 4)
+  fire_outside(hostapi::outside_layer_read, req2, w2 * h2 * 4)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(copied_count[0] == 1 && !snap2.is_live(), "only second Copy must deliver to clipboard and release")
+
+  hostapi::reset_layer_read_hook()
+  h.save_file = prev_save
+  h.clipboard_set_image_then = prev_clip
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "share_image: deferred clipboard write begins synchronously on Copy click and cancels on close/re-trigger/error" {
+  let fire_outside = sh_async_capture_outside()
+  let (m, _fx, t) = task_with([agent_msg("m-sh-defer-clip", "Deferred clipboard gesture test.")])
+  let h = hostapi::host()
+  let prev_begin = h.clipboard_begin_image_then
+  let prev_finish = h.clipboard_finish_image
+  let prev_cancel = h.clipboard_cancel_image
+  let next_clip_id = [900]
+  let begun_ids : Array[Int] = []
+  let clip_dones : Array[(Int, (Bool) -> Unit)] = []
+  let finished : Array[(Int, Bool)] = []
+  let cancelled_clips : Array[Int] = []
+  h.clipboard_begin_image_then = Some(fn(done : (Bool) -> Unit) -> Int {
+    next_clip_id[0] = next_clip_id[0] + 1
+    let id = next_clip_id[0]
+    begun_ids.push(id)
+    clip_dones.push((id, done))
+    id
+  })
+  h.clipboard_finish_image = Some(fn(req_id : Int, data : Bytes) -> Unit {
+    let ok = sh_async_test_is_png(data)
+    finished.push((req_id, ok))
+    for pair in clip_dones {
+      if pair.0 == req_id {
+        (pair.1)(ok)
+      }
+    }
+  })
+  h.clipboard_cancel_image = Some(fn(req_id : Int) -> Unit {
+    cancelled_clips.push(req_id)
+  })
+  let next_read_req = [1100]
+  let cancelled_reads : Array[Int] = []
+  hostapi::reset_layer_read_hook()
+  hostapi::set_layer_read_async_hooks(
+    fn(_lid : Int) -> Int {
+      next_read_req[0] = next_read_req[0] + 1
+      next_read_req[0]
+    },
+    fn(_req_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+      sh_async_test_fill_rgba(out, max_len)
+    },
+    fn(req_id : Int) -> Unit { cancelled_reads.push(req_id) },
+  )
+
+  sh_async_test_open(m, t)
+
+  // 1) Synchronous clipboard_begin_image_then fires inside click BEFORE outside_layer_read
+  t.click(view::Role::Button, label=msg("chat_share_image_copy"))
+  t.frame(ms=16.0)
+  debug_assert(begun_ids.length() == 1, "clipboard_begin_image_then must be called synchronously on Copy click")
+  debug_assert(finished.length() == 0 && cancelled_clips.length() == 0, "clipboard must wait for async readback before finishing")
+  debug_assert(sh_pending_copy_clip.v is Some(_), "pending clipboard write handle must be slotted")
+  let clip1 = begun_ids[0]
+  let read1 = next_read_req[0]
+  let snap1 = match sh_pending_copy_snap.v { Some(s) => s; None => abort("expected snap1") }
+  let (w1, h1) = snap1.phys_size()
+  fire_outside(hostapi::outside_layer_read, read1, w1 * h1 * 4)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(finished.length() == 1 && finished[0].0 == clip1 && finished[0].1, "clipboard_finish_image must receive valid PNG for clip1")
+  debug_assert(sh_pending_copy_clip.v is None && sh_pending_copy_snap.v is None, "slots must clear after finish")
+  debug_assert(signals::untracked(fn() { sh_share_image_copied.get() }), "Copied state must turn on after finish")
+
+  // 2) Rapid re-trigger cancels old clipboard req_id and only lands the second copy
+  t.click(view::Role::Button, label=msg("chat_share_image_copied"))
+  t.frame(ms=16.0)
+  let clip2 = begun_ids[begun_ids.length() - 1]
+  let read2 = next_read_req[0]
+  let snap2 = match sh_pending_copy_snap.v { Some(s) => s; None => abort("expected snap2") }
+  let (w2, h2) = snap2.phys_size()
+  t.click(view::Role::Button, label=msg("chat_share_image_copied"))
+  t.frame(ms=16.0)
+  let clip3 = begun_ids[begun_ids.length() - 1]
+  let read3 = next_read_req[0]
+  let snap3 = match sh_pending_copy_snap.v { Some(s) => s; None => abort("expected snap3") }
+  let (w3, h3) = snap3.phys_size()
+  debug_assert(cancelled_clips.contains(clip2) && cancelled_reads.contains(read2), "second Copy must cancel previous clipboard write and readback")
+  fire_outside(hostapi::outside_layer_read, read2, w2 * h2 * 4)
+  fire_outside(hostapi::outside_layer_read, read3, w3 * h3 * 4)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(finished.length() == 2 && finished[1].0 == clip3 && finished[1].1, "only clip3 must finish; stale clip2 must never land")
+  t.run_for(400.0)
+
+  // 3) Readback failure (-1) cancels clipboard write silently and shows failure toast once
+  t.click(view::Role::Button, label=msg("chat_share_image_copied"))
+  t.frame(ms=16.0)
+  let clip4 = begun_ids[begun_ids.length() - 1]
+  let read4 = next_read_req[0]
+  fire_outside(hostapi::outside_layer_read, read4, -1)
+  t.frame(ms=16.0)
+  debug_assert(cancelled_clips.contains(clip4), "readback error must cancel deferred clipboard write")
+  debug_assert(sh_pending_copy_clip.v is None && sh_pending_copy_snap.v is None, "slots must clear on readback error")
+  debug_assert(shows(t, msg("chat_share_image_copy_failed")), "readback error must show copy_failed toast")
+  t.run_for(400.0)
+
+  // 4) Escape close cancels in-flight clipboard write and ignores late completion
+  t.click(view::Role::Button, label=msg("chat_share_image_copied"))
+  t.frame(ms=16.0)
+  let clip5 = begun_ids[begun_ids.length() - 1]
+  let read5 = next_read_req[0]
+  let snap5 = match sh_pending_copy_snap.v { Some(s) => s; None => abort("expected snap5") }
+  let (w5, h5) = snap5.phys_size()
+  t.key(ui::key_escape)
+  t.run_for(400.0)
+  debug_assert(cancelled_clips.contains(clip5) && cancelled_reads.contains(read5), "closing dialog must cancel in-flight clipboard write and readback")
+  debug_assert(sh_pending_copy_clip.v is None && !snap5.is_live(), "closing dialog must clear clip slot and release snap5")
+  fire_outside(hostapi::outside_layer_read, read5, w5 * h5 * 4)
+  t.frame(ms=16.0)
+  debug_assert(finished.length() == 2, "late completion after close must not call clipboard_finish_image")
+
+  hostapi::reset_layer_read_hook()
+  h.clipboard_begin_image_then = prev_begin
+  h.clipboard_finish_image = prev_finish
+  h.clipboard_cancel_image = prev_cancel
+  reset_chat_dialogs()
+  t.dispose()
+}
+
+test "share_image: concurrent Save and Copy cancelled by reset_share_image without corrupting reopened Save" {
+  let fire_outside = sh_async_capture_outside()
+  let (m, _fx, t) = task_with([agent_msg("m-sh-concurrent", "Concurrent Save + Copy reset test.")])
+  let h = hostapi::host()
+  let prev_save = h.save_file
+  let prev_begin = h.clipboard_begin_image_then
+  let prev_finish = h.clipboard_finish_image
+  let prev_cancel = h.clipboard_cancel_image
+  let saved_count = [0]
+  let saved_ok = [false]
+  h.save_file = fn(_name : String, data : Bytes) -> Bool {
+    saved_count[0] = saved_count[0] + 1
+    saved_ok[0] = sh_async_test_is_png(data)
+    true
+  }
+  let next_clip_id = [1300]
+  let finished_clips : Array[Int] = []
+  let cancelled_clips : Array[Int] = []
+  h.clipboard_begin_image_then = Some(fn(_done : (Bool) -> Unit) -> Int {
+    next_clip_id[0] = next_clip_id[0] + 1
+    next_clip_id[0]
+  })
+  h.clipboard_finish_image = Some(fn(req_id : Int, _data : Bytes) -> Unit {
+    finished_clips.push(req_id)
+  })
+  h.clipboard_cancel_image = Some(fn(req_id : Int) -> Unit {
+    cancelled_clips.push(req_id)
+  })
+  let next_read_req = [1500]
+  let cancelled_reads : Array[Int] = []
+  hostapi::reset_layer_read_hook()
+  hostapi::set_layer_read_async_hooks(
+    fn(_lid : Int) -> Int {
+      next_read_req[0] = next_read_req[0] + 1
+      next_read_req[0]
+    },
+    fn(_req_id : Int, out : FixedArray[Byte], max_len : Int) -> Int {
+      sh_async_test_fill_rgba(out, max_len)
+    },
+    fn(req_id : Int) -> Unit { cancelled_reads.push(req_id) },
+  )
+
+  sh_async_test_open(m, t)
+  // Put both Save and Copy in-flight concurrently
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  let save_req1 = next_read_req[0]
+  let save_snap1 = match sh_pending_save_snap.v { Some(s) => s; None => abort("expected save_snap1") }
+  let (sw1, sh1) = save_snap1.phys_size()
+
+  t.click(view::Role::Button, label=msg("chat_share_image_copy"))
+  t.frame(ms=16.0)
+  let copy_req1 = next_read_req[0]
+  let clip_req1 = next_clip_id[0]
+  let copy_snap1 = match sh_pending_copy_snap.v { Some(s) => s; None => abort("expected copy_snap1") }
+  let (cw1, ch1) = copy_snap1.phys_size()
+
+  debug_assert(save_snap1.is_live() && copy_snap1.is_live(), "both concurrent snapshots must stay live while pending")
+  debug_assert(sh_pending_copy_clip.v is Some(_), "copy clipboard handle must be live while pending")
+
+  // Reset immediately cancels both snapshots, both host reads, and the deferred clipboard write
+  reset_share_image()
+  t.run_for(400.0)
+  debug_assert(!save_snap1.is_live() && !copy_snap1.is_live(), "reset_share_image must release both concurrent snapshots")
+  debug_assert(cancelled_reads.contains(save_req1) && cancelled_reads.contains(copy_req1), "reset_share_image must cancel both host readbacks")
+  debug_assert(cancelled_clips.contains(clip_req1), "reset_share_image must cancel deferred clipboard write")
+  debug_assert(sh_pending_save_snap.v is None && sh_pending_copy_snap.v is None && sh_pending_copy_clip.v is None, "reset_share_image must clear all pending slots")
+  debug_assert(!signals::untracked(fn() { sh_share_image_saving.get() }), "reset_share_image must clear saving state")
+
+  // Reopen dialog and start a fresh Save, then deliver stale Save + Copy events
+  sh_async_test_open(m, t)
+  t.click(view::Role::Button, label=msg("chat_share_image_save"))
+  t.frame(ms=16.0)
+  let save_req2 = next_read_req[0]
+  let save_snap2 = match sh_pending_save_snap.v { Some(s) => s; None => abort("expected save_snap2") }
+  let (sw2, sh2) = save_snap2.phys_size()
+
+  fire_outside(hostapi::outside_layer_read, save_req1, sw1 * sh1 * 4)
+  fire_outside(hostapi::outside_layer_read, copy_req1, cw1 * ch1 * 4)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  debug_assert(saved_count[0] == 0 && finished_clips.length() == 0, "stale Save and Copy events must produce zero writes")
+  debug_assert(signals::untracked(fn() { sh_share_image_saving.get() }) && save_snap2.is_live(), "stale events must not disturb reopened Save")
+
+  // Now complete the reopened Save
+  fire_outside(hostapi::outside_layer_read, save_req2, sw2 * sh2 * 4)
+  t.frame(ms=16.0)
+  debug_assert(saved_count[0] == 1 && saved_ok[0], "reopened Save must succeed on its own readback event")
+  debug_assert(!save_snap2.is_live() && !signals::untracked(fn() { sh_share_image_saving.get() }), "reopened Save must release snapshot and clear saving state")
+
+  hostapi::reset_layer_read_hook()
+  h.save_file = prev_save
+  h.clipboard_begin_image_then = prev_begin
+  h.clipboard_finish_image = prev_finish
+  h.clipboard_cancel_image = prev_cancel
+  reset_chat_dialogs()
+  t.dispose()
+}

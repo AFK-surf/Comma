@@ -32,7 +32,7 @@ import {
   isGroupImagePreviewPath,
   isGroupUploadPath,
   isTaskFilePath,
-  taskFileTask,
+  taskFileOwner,
 } from "./chat/model/protocol.ts";
 import type { FileBytes, FileRange } from "./contract.ts";
 
@@ -573,21 +573,25 @@ export function fileRequest(
             path: `${groupPath}${route`/agents/${source.agent}/resources`}`,
             body: { ref: source.blobRef },
           }
-        : isTaskFilePath(source.path) && (source.task ?? taskFileTask(source.path))
-          ? {
-              // A Task together's file, read from its own folder by its host or a member.
-              method: "GET" as const,
-              path: `${collaborationTaskPath({ groupId: source.group, conversationId: (source.task ?? taskFileTask(source.path))! })}/files?${new URLSearchParams({ path: source.path })}`,
-            }
-          : isGroupImagePreviewPath(source.path)
-            ? {
+        : (() => {
+            const taskId = taskFileOwner(source.path, source.task);
+            if (taskId) {
+              return {
+                // A Task together's file, read from its own folder by its host or a member.
                 method: "GET" as const,
-                path: `${groupPath}/files?${new URLSearchParams({ path: source.path })}`,
-              }
-            : {
-                method: "GET" as const,
-                path: `${groupPath}${route`/uploads/${source.path.slice("/uploads/".length)}`}`,
+                path: `${collaborationTaskPath({ groupId: source.group, conversationId: taskId })}/files?${new URLSearchParams({ path: source.path })}`,
               };
+            }
+            return isGroupImagePreviewPath(source.path)
+              ? {
+                  method: "GET" as const,
+                  path: `${groupPath}/files?${new URLSearchParams({ path: source.path })}`,
+                }
+              : {
+                  method: "GET" as const,
+                  path: `${groupPath}${route`/uploads/${source.path.slice("/uploads/".length)}`}`,
+                };
+          })();
 }
 
 /**

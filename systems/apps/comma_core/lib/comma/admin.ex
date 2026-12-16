@@ -1937,6 +1937,11 @@ defmodule Comma.Admin do
   defp public_error_code({:revision_conflict, _current}), do: "revision_conflict"
   defp public_error_code({:sole_owner_must_transfer, _orgs}), do: "sole_owner_must_transfer"
   defp public_error_code(%Ecto.Changeset{}), do: "validation_failed"
+
+  # A validation refusal with its details (`CommaWeb.AdminHostedModelEndpoints`).
+  defp public_error_code({reason, details}) when is_atom(reason) and is_map(details),
+    do: Atom.to_string(reason)
+
   defp public_error_code(_reason), do: "internal_error"
 
   defp stringify(attrs) when is_map(attrs),

@@ -3338,6 +3338,61 @@ pub fn decode_station_enrollment(v : json::Json, path : String) -> Result[Statio
   })
 }
 
+///|
+/// A Linux server's one-time install command (`computeNode.installCommand`, compute-node-operations.ts): asked with
+/// `{}` and its `idempotency-key`, answered `{ command, expires_at }`.
+pub fn compute_install_commands_path(workspace : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/compute-nodes/agent-vmm/install-commands"
+}
+
+///|
+/// Its command and when it ends (epoch seconds).
+#derive(Eq)
+pub struct ComputeInstallCommand {
+  pub command : String
+  pub expires_at : Int64
+}
+
+///|
+/// `z.object({ command: z.string(), expires_at: z.string().datetime() })`: `expires_at` in UTC with its `Z`
+/// (`YYYY-MM-DDTHH:MM:SS(.s+)?Z`), no offset.
+pub fn decode_compute_install_command(v : json::Json, path : String) -> Result[ComputeInstallCommand, DecodeError] {
+  let _ = obj_of(v, path)?
+  let command = req_str(v, "command", path)?
+  let at = req_str(v, "expires_at", path)?
+  let bad = Err(DecodeError::new(path + ".expires_at", "expected an ISO 8601 UTC datetime"))
+  let n = at.length()
+  if n < 20 || at.code_unit_at(10) != 0x54 || at.code_unit_at(n - 1) != 0x5A || (n > 20 && (n == 21 || at.code_unit_at(19) != 0x2E)) {
+    return bad
+  }
+  for i in 20..<(n - 1) {
+    let c = at.code_unit_at(i)
+    if c < 0x30 || c > 0x39 {
+      return bad
+    }
+  }
+  // (a day its month has, leap years by the Gregorian rule, and seconds 00-59: never rolled into the next)
+  let num = fn(i : Int, n : Int) {
+    let mut v = 0
+    for k in i..<(i + n) {
+      let c = at.code_unit_at(k)
+      if c < 0x30 || c > 0x39 { return -1 }
+      v = v * 10 + (c - 0x30)
+    }
+    v
+  }
+  let (y, mo, d) = (num(0, 4), num(5, 2), num(8, 2))
+  let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+  let days = match mo { 2 => if leap { 29 } else { 28 }; 4 | 6 | 9 | 11 => 30; _ => 31 }
+  if y < 0 || d < 1 || d > days || num(17, 2) > 59 {
+    return bad
+  }
+  match parse_iso_timestamp_ms(at) {
+    Some(ms) => Ok(ComputeInstallCommand::{ command, expires_at: ms / 1000L })
+    None => bad
+  }
+}
+
 // --- Settings › Task requests: invites, chat account links, own requests, Comma for Teams links (task-requests.ts) ----
 
 ///|
@@ -3745,6 +3800,19 @@ pub fn swarm_requests_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/swarm-requests"
 }
 
+pub fn swarm_request_detail_path(workspace : String, id : String) -> String {
+  swarm_requests_path(workspace) + "/" + enc(id)
+}
+
+pub fn swarm_requests_before_path(workspace : String, cursor : String) -> String {
+  swarm_requests_path(workspace) + "?before=" + enc(cursor)
+}
+
+pub fn send_swarm_request_body(org : String, swarm : String, content : String, key : String) -> json::Json {
+  let title = scalars_cut(content.split("\n")[0], 200)
+  jobj([("org_id", jstr(org)), ("project_id", jstr(swarm)), ("title", jstr(title)), ("content", jstr(content)), ("client_request_id", jstr(key))])
+}
+
 pub fn cft_swarm_targets_path(workspace : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/cft-swarm-targets"
 }
@@ -3753,7 +3821,7 @@ pub fn cft_swarm_targets_path(workspace : String) -> String {
 /// The code the server answers while Swarm requests are switched off for the deployment (task-requests.ts `SWARM_OFF`).
 pub let SWARM_OFF : String = "swarm_task_requests_disabled"
 
-fn decode_swarm_request(v : json::Json, path : String) -> Result[SwarmRequest, DecodeError] {
+pub fn decode_swarm_request(v : json::Json, path : String) -> Result[SwarmRequest, DecodeError] {
   let _ = obj_of(v, path)?
   let who = match v.get("recipient") {
     Some(r) => r

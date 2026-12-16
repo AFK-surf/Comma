@@ -160,7 +160,7 @@ describe("InboxRoute (product inbox tracer bullet)", () => {
     renderInboxRoute(projection.controller);
 
     expect(await screen.findByTestId("inbox-banner")).toHaveTextContent(
-      "could not reach the ProductInbox authority"
+      "Can't reach Comma right now"
     );
   });
 

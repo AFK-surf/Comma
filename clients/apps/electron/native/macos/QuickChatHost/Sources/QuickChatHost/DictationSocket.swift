@@ -7,9 +7,15 @@ protocol DictationConnection: AnyObject {
     /// The socket's events in order. The stream ends after `done` or `unavailable`.
     var events: AsyncStream<DictationEvent> { get }
     func send(_ pcm: Data)
+    /// Explicitly seals `utterance` on an `utterances=1` socket and advances to the next utterance.
+    func cut(utterance: Int)
     /// The speaker is done: the last segments settle, then `done`.
     func end()
     func cancel()
+}
+
+extension DictationConnection {
+    func cut(utterance: Int) {}
 }
 
 /// Live dictation over `CommaWeb.DictationSocket`, opened with a ticket from Main.
@@ -19,11 +25,13 @@ final class DictationSocket: DictationConnection {
     private let continuation: AsyncStream<DictationEvent>.Continuation
     private let task: URLSessionWebSocketTask
 
-    /// `fast`: Salix keeps the live provider's words, with no second hearing (Quick CUA).
-    init?(ticket: DictationTicket, fast: Bool = false) {
+    /// `fast`: Salix keeps the live provider's words, with no second hearing.
+    /// `utterances`: enables explicit `cut` sealing and server-tagged `utterance` IDs on `partial`/`final`.
+    init?(ticket: DictationTicket, fast: Bool = false, utterances: Bool = false) {
         guard var components = URLComponents(string: ticket.url) else { return nil }
         components.queryItems = [URLQueryItem(name: "ticket", value: ticket.ticket)]
             + (fast ? [URLQueryItem(name: "fast", value: "1")] : [])
+            + (utterances ? [URLQueryItem(name: "utterances", value: "1")] : [])
         guard let url = components.url else { return nil }
         (events, continuation) = AsyncStream.makeStream(of: DictationEvent.self)
         task = URLSession.shared.webSocketTask(with: url)
@@ -36,6 +44,10 @@ final class DictationSocket: DictationConnection {
             guard error != nil else { return }
             Task { @MainActor in self?.fail() }
         }
+    }
+
+    func cut(utterance: Int) {
+        task.send(.string(#"{"type":"cut","utterance":\#(utterance)}"#)) { _ in }
     }
 
     func end() {

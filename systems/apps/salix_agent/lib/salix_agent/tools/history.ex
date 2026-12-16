@@ -262,7 +262,8 @@ defmodule SalixAgent.Tools.History do
            offset <- args["offset"] || 0,
            true <- (is_integer(offset) and offset >= 0) || {:error, :invalid_arguments},
            {:ok, state} <- Source.read(ctx.agent_id, ctx.session_id),
-           {:ok, record} <- Source.record(ctx.agent_id, state, seq) do
+           {:ok, record} <- Source.record(ctx.agent_id, state, seq),
+           true <- not Document.private_standing_memory?(record) || {:error, :not_found} do
         text = Document.text(record)
         length = String.length(text)
         part = String.slice(text, offset, 8000)

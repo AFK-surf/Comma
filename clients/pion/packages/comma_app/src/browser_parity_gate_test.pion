@@ -70,7 +70,7 @@ fn ScriptedBrowser::keep(self : ScriptedBrowser, now : SiteNow) -> Unit {
 }
 
 // (a host scripted: `clears` whether its clear does)
-fn bg_host(clears~ : Bool = true) -> ScriptedBrowser {
+fn bg_host(clears~ : Bool = true, native~ : Bool = false) -> ScriptedBrowser {
   let h = ScriptedBrowser::{ pages: signals::signal([]), mounts: [], loads: [], steps: [], sites: [], sets: [], resets: [], clears: [] }
   set_browser_view(Some(BrowserPort::{
     mount: fn(slot : view::View, tab : Int, url : String) -> Bool {
@@ -85,6 +85,8 @@ fn bg_host(clears~ : Bool = true) -> ScriptedBrowser {
         h.says(tab, bg_at(url))
       }
       let _ = slot.box(fn(v : view::View) -> Unit {
+        // Tester routes wheels through fake_view_under for page and site. All shown kinds share tell_covers.
+        if native { let _ = ui::native(v, ui::NativeView::page("<p>Example</p>")).fill().fills_across(view::Live::Is(true)) }
         let _ = v.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label="web view \{tab}"))))
       })
       true
@@ -334,8 +336,8 @@ test "browser P1-294, P1-298: what a site may use is read from the host, kept as
   set_browser_view(None)
 }
 
-test "browser P2-277: a page an Agent works in shows who drives it, 40 high under the toolbar; Take control and Return to agent" {
-  let _host = bg_host()
+test "browser P2-277, #7904: a page an Agent works in shows who drives it in a 40-high pill in the middle at its foot, the page behind it; Take control and Return to agent" {
+  let _host = bg_host(native=true)
   let m = comma_app_state::AppModel::new(tasks=[])
   rs_page(m, "https://example.com/")
   let id = bg_tab(m).id
@@ -346,10 +348,30 @@ test "browser P2-277: a page an Agent works in shows who drives it, 40 high unde
   let view_before = t.get(view::Role::Group, label="web view \{id}").rect
   m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, Some(comma_app_state::BrowserControl::ByAgent))))
   t.run_for(300.0)
-  let strip = t.get(view::Role::Toolbar, label=msg("chat_browser_status_agent")).rect
-  debug_assert((strip.3 - 40.0).abs() < 0.5 && (strip.1 - (bar.1 + bar.3)).abs() < 0.5 && (strip.2 - bar.2).abs() < 0.5, "h-10 under the toolbar, as wide: \{strip.1} \{strip.3}")
-  let view_under = t.get(view::Role::Group, label="web view \{id}").rect
-  debug_assert((view_under.1 - (strip.1 + strip.3)).abs() < 0.5 && (view_before.3 - view_under.3 - 40.0).abs() < 0.5, "the page under it")
+  let pill = t.get(view::Role::Toolbar, label=msg("chat_browser_status_agent")).rect
+  let view_over = t.get(view::Role::Group, label="web view \{id}").rect
+  let take = t.get(view::Role::Button, label=msg("chat_browser_take_control")).rect
+  debug_assert((pill.3 - 40.0).abs() < 0.5 && pill.2 < bar.2 - 24.0 && ((pill.0 + pill.2 * 0.5) - (bar.0 + bar.2 * 0.5)).abs() < 0.5, "h-10, w-fit, in the middle: \{pill.0} \{pill.2} \{pill.3}")
+  debug_assert((view_over.1 - (bar.1 + bar.3)).abs() < 0.5 && (view_over.1 + view_over.3 - pill.1 - pill.3 - 16.0).abs() < 0.5 && (view_before.3 - view_over.3).abs() < 0.5, "the pill floats 16 above the unchanged page bottom")
+  // NativeView::tell_covers reaches the Tester's private view_covers map. Probe the host's
+  // actual route on all four sides and in the non-button portion of the pill.
+  let wheels = fn() {
+    let mut n = 0
+    for line in t.views() { if line.starts_with("wheel ") { n = n + 1 } }
+    n
+  }
+  let mid = pill.0 + pill.2 * 0.5
+  let y = pill.1 + pill.3 * 0.5
+  let start = wheels()
+  t.wheel(pill.0 - 2.0, y, 1.0)
+  t.wheel(pill.0 + pill.2 + 2.0, y, 1.0)
+  t.wheel(mid, pill.1 - 2.0, 1.0)
+  t.wheel(mid, pill.1 + pill.3 + 2.0, 1.0)
+  debug_assert(wheels() == start + 4, "page receives wheels around the pill: \{t.views().join(" | ")}")
+  t.wheel(pill.0 + 10.0, y, 1.0)
+  t.wheel(take.0 + 8.0, y, 1.0)
+  debug_assert(wheels() == start + 4, "pill and button both cover the page")
+  debug_assert((take.3 - 28.0).abs() < 0.5 && ((take.1 + take.3 * 0.5) - (pill.1 + pill.3 * 0.5)).abs() < 0.5 && ((pill.0 + pill.2) - (take.0 + take.2) - 6.0).abs() < 0.5 && take.0 > pill.0, "h-7 in it, 6 from its end: one curve in the other")
   debug_assert(t.query(view::Role::Button, label=msg("chat_browser_return_control")) is None, "the Agent's: only Take control")
   t.click(view::Role::Button, label=msg("chat_browser_take_control"))
   t.run_for(300.0)
@@ -360,7 +382,19 @@ test "browser P2-277: a page an Agent works in shows who drives it, 40 high unde
   debug_assert(m.browser_control(id) == Some(comma_app_state::BrowserControl::ByAgent) && t.query(view::Role::Button, label=msg("chat_browser_take_control")) is Some(_), "handed back")
   m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, None)))
   t.run_for(300.0)
-  debug_assert(t.query(view::Role::Toolbar, label=msg("chat_browser_status_agent")) is None, "the Agent done: no strip")
+  debug_assert(t.query(view::Role::Toolbar, label=msg("chat_browser_status_agent")) is None && (t.get(view::Role::Group, label="web view \{id}").rect.3 - view_before.3).abs() < 0.5, "the Agent done: no pill, the page its height again")
+  // (at 320 and 540 wide, the pill and its words whole)
+  for w in [320.0, 540.0] {
+    m.sidebar_width.set(w)
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, Some(comma_app_state::BrowserControl::ByHuman))))
+    t.run_for(400.0)
+    let b2 = t.get(view::Role::Toolbar, label="Browser navigation").rect
+    let p2 = t.get(view::Role::Toolbar, label=msg("chat_browser_status_human")).rect
+    let r2 = t.get(view::Role::Button, label=msg("chat_browser_return_control")).rect
+    debug_assert((b2.2 - w).abs() < 1.0 && p2.0 >= b2.0 + 12.0 - 0.5 && p2.0 + p2.2 <= b2.0 + b2.2 - 12.0 + 0.5 && r2.0 + r2.2 <= p2.0 + p2.2 && (p2.3 - 40.0).abs() < 0.5 && shows(t, msg("chat_browser_status_human")) && shows(t, msg("chat_browser_return_control")), "\{w} wide: within px-lg, whole: \{b2.2} \{p2.0} \{p2.2}")
+    m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::PageControl(id, None)))
+    t.run_for(400.0)
+  }
   t.dispose()
   set_browser_view(None)
 }

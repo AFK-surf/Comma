@@ -15,6 +15,7 @@ export { projectionToChannelState } from "./view-state";
 export * from "./model/mentionSerialization";
 export * from "./model/visibleReplyPresentation";
 export * from "./model/inlineElementContract";
+export * from "./model/inlineMedia";
 export * from "./model/channelStateChange";
 export { taskActivity, transcriptMessages } from "./model/taskActivity";
 export {

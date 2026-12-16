@@ -331,19 +331,23 @@ config :comma_core, :mail,
   password: "",
   from: "no-reply@comma.local"
 
+local_allowed_origins = [
+  "http://127.0.0.1:5173",
+  "http://localhost:5173",
+  "http://127.0.0.1:5174",
+  "http://localhost:5174",
+  "http://127.0.0.1:4175",
+  "http://localhost:4175"
+]
+
+config :salix_web, allowed_origins: local_allowed_origins
+
 config :comma_web,
   port: 4200,
   web_cookie_origin: "http://127.0.0.1:5174",
   app_url_scheme: "comma-dev",
   admin_cookie_origin: "http://127.0.0.1:4175",
-  allowed_origins: [
-    "http://127.0.0.1:5173",
-    "http://localhost:5173",
-    "http://127.0.0.1:5174",
-    "http://localhost:5174",
-    "http://127.0.0.1:4175",
-    "http://localhost:4175"
-  ],
+  allowed_origins: local_allowed_origins,
   session_cookie: [secure: config_env() == :prod]
 
 config :comma_web, :telegram,
@@ -630,6 +634,8 @@ config :salix_im, cxo_dreaming_mod: Salix.Bindings.CxoDreaming
 # Group chat triage's model call and its read-only investigation Worker (SalixIM.GroupTriage).
 config :salix_im, group_triage_evaluator: SalixWeb.GroupTriageEvaluator
 config :salix_im, group_triage_intake_gate: SalixWeb.GroupTriageIntakeGate
+config :salix_im, group_triage_fork: SalixWeb.GroupTriageFork
+config :salix_im, group_triage_fork_providers: ~w(slack)
 config :salix_im, group_triage_workers_mod: Salix.Bindings.GroupTriageWorkers
 # Dynamic Task title refinement once conversation content crosses the threshold
 # (SalixIM.TaskTitleRefinement), using the Task agent's analyze model.
@@ -753,7 +759,8 @@ if File.exists?(Path.expand("#{config_env()}.exs", __DIR__)) do
   import_config "#{config_env()}.exs"
 end
 
-# Comma owns Router identity and the database policy. Other surfaces are unchanged.
-config :billing_core, llm_billing_policy: Comma.Billing.RouterModels
+# Comma owns Router identity, the free Router policy, and the hosted model
+# allowance (`Comma.Billing.HostedModels`). Other surfaces are unchanged.
+config :billing_core, llm_billing_policy: Comma.Billing.HostedModels
 
 config :salix_agent, compute_access_mod: Comma.ComputeAgentAccess

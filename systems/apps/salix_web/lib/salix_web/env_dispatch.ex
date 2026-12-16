@@ -251,6 +251,23 @@ defmodule SalixWeb.EnvDispatch do
 
   defp put_computer_use_session_id(params, _agent_id), do: params
 
+  def live_control(scope, {id, "desktop"}, params) do
+    environment = SalixStore.RuntimeIds.device_environment_id(id, "connector", "default")
+    live_control(scope, {id, environment}, params)
+  end
+
+  def live_control(scope, {id, environment}, params) do
+    with {:ok, device, env} <-
+           Control.get_command_environment(id, environment, scope.group_id, scope.tenant_id),
+         %{"status" => "connected"} <- entry(device, env),
+         %{"status" => "connected", "connector_run_id" => run} when is_binary(run) <- device do
+      timeout = if params.op in ["close", "heartbeat"], do: 1800, else: 9000
+      Connector.Live.dispatch(run, Protocol.request("live_control", params), timeout)
+    else
+      _ -> {:error, :no_environment}
+    end
+  end
+
   def android(agent_id, environment_ref, action) do
     with_android_operation(agent_id, environment_ref, fn target, policy, entry ->
       params =

@@ -95,6 +95,49 @@ defmodule BridgeForTeams.Models do
     end
   end
 
+  @doc """
+  The platform-served catalog models (`platform_catalog/0`) that the
+  hosted model allowance of the org's billing account allows
+  (`hosted_policy/1`): what the org may give its Agents as platform models.
+  The org's own allowed list cannot widen it.
+  """
+  @spec platform_catalog(Organization.t()) :: {:ok, [map()]} | {:error, term()}
+  def platform_catalog(%Organization{} = org) do
+    with {:ok, models} <- platform_catalog(),
+         {:ok, policy} <- hosted_policy(org) do
+      {:ok, Enum.filter(models, &hosted_allows?(policy, &1))}
+    end
+  end
+
+  @doc """
+  The hosted model allowance of the org's billing account
+  (`BillingCore.HostedModels.resolve/2`, docs/billing-models.md#hosted-model-allowance):
+  the override `account:ba_teams_<org_id>`, else the org's class.
+  """
+  @spec hosted_policy(Organization.t()) :: {:ok, map()} | {:error, term()}
+  def hosted_policy(%Organization{} = org) do
+    case BillingCore.HostedModels.resolve(org.billing_account_id || "ba_teams_" <> org.id) do
+      {:ok, %{policy: policy}} -> {:ok, policy}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc """
+  Whether a hosted model policy allows a catalog model (a catalog entry with
+  `id`, `vendor` and `family`): an unrestricted policy every model, an
+  allowlist the ids in `models` and the models of its `(vendor, family)`
+  pairs, matched exactly as `SalixAgent.Models.policy_allows?/2` does.
+  """
+  @spec hosted_allows?(map(), map()) :: boolean()
+  def hosted_allows?(%{"mode" => "unrestricted"}, _model), do: true
+
+  def hosted_allows?(%{"mode" => "allowlist"} = policy, %{"id" => id} = model) do
+    id in (policy["models"] || []) or
+      %{"vendor" => model["vendor"], "family" => model["family"]} in (policy["families"] || [])
+  end
+
+  def hosted_allows?(_policy, _model), do: false
+
   @doc "Platform-served catalog models as options for `tier` (`\"router\"` or `\"worker\"`)."
   @spec platform_options([map()], String.t()) :: [option()]
   def platform_options(models, tier) when is_list(models) and tier in @roles do
@@ -517,18 +560,45 @@ defmodule BridgeForTeams.Models do
   """
   @spec choose(Organization.t(), term(), {:ok, [option()]} | {:error, term()}) ::
           {:ok, choice()} | {:error, term()}
-  def choose(%Organization{salix_tenant_id: tenant_id}, choice, catalog_result)
+  def choose(%Organization{salix_tenant_id: tenant_id} = org, choice, catalog_result)
       when is_map(choice) do
     choice = normalize(choice)
 
     cond do
-      platform?(choice) -> {:error, :invalid_model_configuration}
-      in_catalog?(choice, catalog_result) -> {:ok, choice}
-      true -> Client.impl().choose_model(choice, tenant_id)
+      platform?(choice) ->
+        {:error, :invalid_model_configuration}
+
+      in_catalog?(choice, catalog_result) ->
+        {:ok, choice}
+
+      true ->
+        with :ok <- hosted_choice(org, choice), do: Client.impl().choose_model(choice, tenant_id)
     end
   end
 
   def choose(_org, _choice, _catalog_result), do: {:error, :invalid_model_configuration}
+
+  # A platform-served model the org stores must be in its hosted model
+  # allowance; the org's own Profiles are not limited.
+  defp hosted_choice(org, %{"kind" => "platform", "model" => id}) when is_binary(id) do
+    with {:ok, policy} <- hosted_policy(org) do
+      case policy do
+        %{"mode" => "unrestricted"} ->
+          :ok
+
+        _restricted ->
+          model =
+            case full_catalog_by_id() do
+              %{^id => model} -> model
+              _ -> %{"id" => id}
+            end
+
+          if hosted_allows?(policy, model), do: :ok, else: {:error, :model_not_in_plan}
+      end
+    end
+  end
+
+  defp hosted_choice(_org, _choice), do: :ok
 
   @doc """
   Whether `choice` is a plain catalog choice of the catalog, pay-per-use

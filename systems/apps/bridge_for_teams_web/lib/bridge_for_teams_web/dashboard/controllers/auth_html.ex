@@ -85,7 +85,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthHTML do
           <div class="mt-4 space-y-2 text-center">
             <div>
               <a
-                href={email_login_link(@org, @return_to)}
+                href={email_login_link(@return_to)}
                 class="text-xs font-medium text-brand-700 hover:text-brand-800"
               >
                 {gettext("Forgot your organization slug? Sign in with email")}
@@ -108,14 +108,24 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthHTML do
     """
   end
 
-  defp email_login_link(org, return_to) do
+  defp email_login_link(return_to) do
+    if is_binary(return_to) and return_to != "" do
+      "/auth/email?" <> URI.encode_query(%{"return_to" => return_to})
+    else
+      "/auth/email"
+    end
+  end
+
+  defp back_to_login_link(org_slug, return_to) do
     query =
       %{}
-      |> then(fn q -> if org, do: Map.put(q, "o", org.slug), else: q end)
+      |> then(fn q ->
+        if is_binary(org_slug) and org_slug != "", do: Map.put(q, "o", org_slug), else: q
+      end)
       |> then(fn q -> if return_to, do: Map.put(q, "return_to", return_to), else: q end)
       |> URI.encode_query()
 
-    if query == "", do: "/auth/email", else: "/auth/email?" <> query
+    if query == "", do: "/login", else: "/login?" <> query
   end
 
   def email_login(assigns) do
@@ -190,7 +200,7 @@ defmodule BridgeForTeamsWeb.Dashboard.AuthHTML do
 
           <div class="mt-4 text-center">
             <a
-              href={if @return_to, do: "/login?" <> URI.encode_query(%{"return_to" => @return_to}), else: "/login"}
+              href={back_to_login_link(@org_slug, @return_to)}
               class="text-xs font-medium text-brand-700 hover:text-brand-800"
             >
               {gettext("Back to sign in")}

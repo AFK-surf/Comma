@@ -61,7 +61,11 @@ async function objectStore(options: { rejectPuts?: boolean; failPuts?: number } 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const url = (key: string) => `${base}/${key}?signature=x`;
-  return { objects, puts, url, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  return {
+    objects, puts, url,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    closeConnections: () => server.closeAllConnections(),
+  };
 }
 
 /** The station's own state as the service gives it: one live database and its snapshot. */
@@ -529,7 +533,10 @@ test("the largest archive's start value is as small as the smallest: its 1024 pa
     const failed = await beforeStart(join(tempDir(), "workspace"), largest);
     assert.ok(Exit.isFailure(failed) && String(failed.cause).includes("signed archive read failed"), String(Exit.isFailure(failed) && failed.cause));
   } finally {
-    await store.close();
+    // A failed restore can leave other part requests open on the test server.
+    const closed = store.close();
+    store.closeConnections();
+    await closed;
   }
 });
 

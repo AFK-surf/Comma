@@ -70,6 +70,7 @@ function setup(
     holdCancel?: Promise<void>;
     failCancel?: boolean;
     local?: QuickCuaLocal;
+    canVoice?: (workspace: string) => boolean;
   } = {}
 ) {
   const clock = new ManualMainClock();
@@ -96,6 +97,7 @@ function setup(
   const quickCua = new QuickCua({
     clock,
     locale: "en",
+    ...(options.canVoice ? { canVoice: options.canVoice } : {}),
     call: async (name, params) => {
       calls.push({ name, params });
       switch (name) {
@@ -724,6 +726,58 @@ describe("Quick Control Computer", () => {
     expect(title).not.toMatch(/\p{Cs}/u);
   });
 
+  it("displays QuickCuaTask bounded action-category titles on both capsule and summary-less progress bubbles without echoing spoken words", async () => {
+    const longZh =
+      "帮我把桌面上名字叫年度采购合同终稿的那份文件整理成三段简明摘要然后打开邮箱新建一封草稿粘贴进去并且检查一下附件里有没有漏掉报价单和盖章扫描页最后保存草稿不要直接发给对方";
+    expect([...longZh]).toHaveLength(84);
+    const boundedLongApp = `${"VeryLongAppName".repeat(4).slice(0, 23)}… · Control`;
+
+    const cases = [
+      {
+        asked: "Reply to Bob on Slack about Friday dinner",
+        taskTitle: "Slack · Reply",
+        forbidden: "Bob",
+      },
+      {
+        asked: "帮我打开日历查一下明天的日程",
+        taskTitle: "电脑 · 查看内容",
+        forbidden: "日历",
+      },
+      {
+        asked: longZh,
+        taskTitle: "Safari · 回复消息",
+        forbidden: "年度采购合同",
+      },
+      {
+        asked: "Tidy up those windows neatly",
+        taskTitle: boundedLongApp,
+        forbidden: "Tidy",
+      },
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const t = setup();
+      t.show({
+        phase: "connected",
+        textOnly: true,
+        generation: index + 1,
+        workspace: "wsp_1",
+        routerCall: true,
+      });
+      await t.quickCua.submit("request-0000000001", entry.asked);
+      // Summary-less progress delegation: both capsule taskTitle and step bubble fall back to taskTitle without echoing spoken words.
+      t.show({
+        delegations: [
+          delegation("cmd_1", "progress", null, `task_${index + 1}`, entry.taskTitle),
+        ],
+      });
+      expect(t.titles().at(-1)).toBe(entry.taskTitle);
+      const stepText = t.statuses().at(-1)?.steps.at(-1)?.text;
+      expect(stepText).toBe(entry.taskTitle);
+      expect(stepText).not.toContain(entry.forbidden);
+    }
+  });
+
   it("never takes another call's delegation for a request's, after a core restart reuses its number", async () => {
     for (const workspace of ["wsp_2", "wsp_1"]) {
       const t = setup();
@@ -850,6 +904,11 @@ describe("Quick Control Computer", () => {
       running: 1,
       steps: [{ text: "Searching tables", state: "working", taskId: "task_1" }],
     });
+    // Even if the call subsequently drops to idle, A's superseded stop must NEVER cancel task_1.
+    t.show({ phase: "idle", generation: null, workspace: null, delegations: [] });
+    await t.settle();
+    expect(t.calls.filter((c) => c.name === "tasks.cancel")).toEqual([]);
+    expect(t.calls.filter((c) => c.name === "tasks.setStatus")).toEqual([]);
   });
 
   it("never ends a request asked after the stop with the Task the stop cancelled", async () => {
@@ -899,6 +958,31 @@ describe("Quick Control Computer", () => {
     });
     expect(t.statuses().at(-1)?.running).toBe(1);
     expect(JSON.stringify(t.told.slice(after))).not.toMatch(/"failed"/u);
+  });
+
+  it("keeps connected commands behind remote work and still opens bare commands", async () => {
+    const opened: string[] = [];
+    const t = setup({
+      local: {
+        match: async (text) =>
+          text.includes("打开") ? { name: text, path: text } : null,
+        open: async (app) => {
+          opened.push(app.name);
+        },
+      },
+    });
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("request-0000000001", "然后打开 Slack");
+    await t.quickCua.submit("request-0000000002", "check flights");
+    await t.quickCua.submit("request-0000000003", "然后打开微信");
+    await t.quickCua.submit("request-0000000004", "打开微信");
+    await t.settle();
+    expect(opened).toEqual(["然后打开 Slack", "打开微信"]);
+    expect(
+      t.calls
+        .filter((c) => c.name === "voiceCall.sendCommand")
+        .map((c) => c.params.text)
+    ).toEqual(["check flights", "然后打开微信"]);
   });
 
   it("opens a web address here at once, with no call", async () => {
@@ -2303,6 +2387,1142 @@ describe("Quick Control Computer", () => {
     await stopB;
     expect(calls.filter((c) => c.name === "tasks.setStatus")).toHaveLength(1);
     expect(calls.some((c) => c.name === "voiceCall.taskCancelled")).toBe(false);
+    expect(calls.find((c) => c.name === "tasks.refresh")?.params).toEqual({
+      workspace: "wsp_1",
+      conversations: ["tsk_shared"],
+    });
     quickCua.close();
+  });
+
+  it("never preempts an active personal voice call when canVoice returns false, and keeps #endingVoiceGen across #callFor failures", async () => {
+    let releaseEnd!: () => void;
+    const holdEnd = new Promise<void>((r) => {
+      releaseEnd = r;
+    });
+    const t = setup({
+      canVoice: (ws) => !ws.startsWith("team"),
+      failStart: { code: "unavailable" },
+      holdEnd,
+    });
+    t.show({
+      phase: "connected",
+      generation: 9,
+      workspace: "wsp_1",
+      textOnly: false,
+      routerCall: true,
+    });
+    t.focus("team_1");
+    t.quickCua.listen(1, "team_1");
+    await t.settle();
+    expect(t.calls.some((c) => c.name === "voiceCall.end")).toBe(false);
+    expect(t.calls.some((c) => c.name === "voiceCall.start")).toBe(false);
+
+    // On a voice-capable workspace, preemptVoiceCall hangs up gen 9; even if voiceCall.start fails
+    // while voiceCall.end is still in flight, a late topic update from dying gen 9 must NOT close QCC.
+    t.focus("wsp_1");
+    t.quickCua.listen(2, "wsp_1");
+    await t.settle();
+    expect(t.calls.some((c) => c.name === "voiceCall.end")).toBe(true);
+    t.show({
+      phase: "connected",
+      generation: 9,
+      workspace: "wsp_1",
+      textOnly: false,
+      routerCall: true,
+    });
+    expect(t.told.some((c) => c.type === "cuaClose")).toBe(false);
+    releaseEnd();
+    await t.settle();
+    t.quickCua.close();
+  });
+
+  it("hydrates in-flight steps and took flag when reopening the overlay without resending taken receipts", async () => {
+    const t = setup();
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("req-1", "Check mail", "wsp_1");
+    t.show({
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+      delegations: [
+        {
+          id: "del-1",
+          status: "progress",
+          summary: "Reading inbox",
+          taskId: "tsk_1",
+          taskTitle: "Inbox check",
+          clientRequestId: "req-1",
+        },
+      ],
+    });
+    const resultsBefore = t.told.filter((c) => c.type === "result").length;
+    t.quickCua.dismiss();
+    t.quickCua.listen(2, "wsp_1");
+    expect(t.told.filter((c) => c.type === "result").length).toBe(resultsBefore);
+    expect(t.statuses().at(-1)).toEqual({
+      running: 1,
+      steps: [{ text: "Reading inbox", state: "working", taskId: "tsk_1" }],
+    });
+    expect(t.titles().at(-1)).toBe("Inbox check");
+    // Call drops now: because took was hydrated, overlay reports failure instead of staying blank.
+    t.show({ phase: "idle", generation: null, workspace: null, delegations: [] });
+    expect(t.statuses().at(-1)).toMatchObject({
+      running: 0,
+      steps: expect.arrayContaining([expect.objectContaining({ state: "failed" })]),
+    });
+    t.quickCua.close();
+  });
+
+  it("does not keep workspace A's idle call alive when overlay is open in workspace B", async () => {
+    const t = setup();
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("req-a", "Do A", "wsp_1");
+    t.show({
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+      delegations: [
+        {
+          id: "del-a",
+          status: "done",
+          summary: "Done A",
+          taskId: "tsk_a",
+          taskTitle: "Task A",
+          clientRequestId: "req-a",
+        },
+      ],
+    });
+    // Switch overlay to workspace B: wsp_1's call is now idle and must hang up after LINGER_MS (60s).
+    t.focus("wsp_2");
+    t.quickCua.listen(2, "wsp_2");
+    await t.clock.advanceTo(t.clock.now() + 60_000);
+    await t.settle();
+    expect(
+      t.calls.some(
+        (c) =>
+          c.name === "voiceCall.end" &&
+          c.params.workspace === "wsp_1" &&
+          c.params.generation === 1
+      )
+    ).toBe(true);
+    t.quickCua.close();
+  });
+
+  it("still cancels a stopped Task if the voice call goes idle while resolving the Group", async () => {
+    let releaseGroup!: () => void;
+    const holdGroup = new Promise<void>((r) => {
+      releaseGroup = r;
+    });
+    const t = setup({ holdGroup });
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("req-stop", "Long task", "wsp_1");
+    t.show({
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+      delegations: [
+        {
+          id: "del-stop",
+          status: "progress",
+          summary: "Working",
+          taskId: "tsk_stop",
+          taskTitle: "Long task",
+          clientRequestId: "req-stop",
+        },
+      ],
+    });
+    const stopping = t.quickCua.stop("wsp_1");
+    await Promise.resolve();
+    // Voice call drops to idle before #group resolves.
+    t.show({ phase: "idle", generation: null, workspace: null, delegations: [] });
+    releaseGroup();
+    await stopping;
+    expect(t.calls.filter((c) => c.name === "tasks.cancel")).toEqual([
+      {
+        name: "tasks.cancel",
+        params: { group: "grp_1", conversation: "tsk_stop" },
+      },
+    ]);
+    // Because the call is idle, voiceCall.taskCancelled is NOT sent.
+    expect(t.calls.some((c) => c.name === "voiceCall.taskCancelled")).toBe(false);
+    t.quickCua.close();
+  });
+
+  it("converges a taken request when its delegation disappears from a complete snapshot of the same call", async () => {
+    const t = setup();
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("req-vanish", "Run build", "wsp_1");
+    t.show({
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+      delegations: [
+        {
+          id: "del-vanish",
+          status: "started",
+          summary: null,
+          taskId: "tsk_v",
+          taskTitle: "Build",
+          clientRequestId: "req-vanish",
+        },
+      ],
+    });
+    expect(t.statuses().at(-1)?.running).toBe(1);
+    // Delegation disappears from same call generation snapshot.
+    t.show({ delegations: [] });
+    expect(t.statuses().at(-1)?.running).toBe(0);
+    t.quickCua.close();
+  });
+
+  it("times out a hung voiceCall.start after 15s, isolates the abandoned generation in the same session, and resets #sending on sessionEnded", async () => {
+    let startCount = 0;
+    const firstStart = Promise.withResolvers<{ generation: number }>();
+    const firstStartEntered = Promise.withResolvers<void>();
+    const calls: { name: string; params: Record<string, unknown> }[] = [];
+    const clock = new ManualMainClock();
+    let listener: ((value: VoiceCallValue) => void) | undefined;
+    let call: VoiceCallValue = idle;
+    const show = (next: Partial<VoiceCallValue>) => {
+      call = { ...call, ...next };
+      listener?.(call);
+    };
+    const opened: string[] = [];
+    const local: QuickCuaLocal = {
+      match: async (text) =>
+        text === "open Safari"
+          ? { name: "Safari", path: "/Applications/Safari.app" }
+          : null,
+      open: async (app) => {
+        opened.push(app.name);
+      },
+    };
+    const quickCua = new QuickCua({
+      clock,
+      locale: "en",
+      local,
+      workspace: () => "wsp_1",
+      deviceId: () => "dev_mac",
+      openTask: () => undefined,
+      tell: () => undefined,
+      subscribeCall: (next) => {
+        listener = next;
+        next(call);
+        return () => {
+          listener = undefined;
+        };
+      },
+      call: async (name, params) => {
+        calls.push({ name, params });
+        if (name === "voiceCall.start") {
+          startCount += 1;
+          if (startCount === 1) {
+            // Simulates core publishing phase="calling" gen 1 before voiceCall.start resolves.
+            show({
+              phase: "calling",
+              generation: 1,
+              workspace: "wsp_1",
+              textOnly: true,
+            });
+            firstStartEntered.resolve();
+            return await firstStart.promise;
+          }
+          show({
+            phase: "calling",
+            generation: 2,
+            workspace: "wsp_1",
+            textOnly: true,
+          });
+          return { generation: 2 };
+        }
+        if (name === "voiceCall.end") {
+          if (params.generation === call.generation) show(idle);
+          return null;
+        }
+        return null;
+      },
+    });
+
+    // 1. Wait until voiceCall.start is actually entered, then advance 15s in the SAME session.
+    const hung = quickCua.submit("req-hung", "Do cloud work", "wsp_1");
+    await firstStartEntered.promise;
+    await clock.advanceTo(clock.now() + 15_000);
+    await hung;
+    expect(
+      calls.some((c) => c.name === "voiceCall.end" && c.params.generation === 1)
+    ).toBe(true);
+
+    // 2. A second request in the SAME session must NOT reuse abandoned gen 1; it dials fresh gen 2.
+    await quickCua.submit("req-next", "Next cloud work", "wsp_1");
+    expect(startCount).toBe(2);
+    expect(
+      calls.some((c) => c.name === "voiceCall.sendCommand" && c.params.generation === 2)
+    ).toBe(true);
+
+    // 3. Late resolution of firstStart hangs up gen 1 only and never harms gen 2.
+    firstStart.resolve({ generation: 1 });
+    await clock.advanceTo(clock.now());
+    expect(
+      calls.some((c) => c.name === "voiceCall.end" && c.params.generation === 2)
+    ).toBe(false);
+
+    // 4. sessionEnded resets #sending so local fast path runs immediately.
+    quickCua.sessionEnded();
+    await quickCua.submit("req-local", "open Safari", "wsp_1");
+    expect(opened).toEqual(["Safari"]);
+    quickCua.close();
+  });
+
+  it("records a sending request before withdraw resolves so idle during #group still cancels the Salix Task", async () => {
+    const withdrawGate = Promise.withResolvers<boolean>();
+    const groupGate = Promise.withResolvers<void>();
+    const calls: { name: string; params: Record<string, unknown> }[] = [];
+    const clock = new ManualMainClock();
+    let listener: ((value: VoiceCallValue) => void) | undefined;
+    let call: VoiceCallValue = {
+      ...idle,
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: null, // keeps request in "sending"
+    };
+    const show = (next: Partial<VoiceCallValue>) => {
+      call = { ...call, ...next };
+      listener?.(call);
+    };
+    const quickCua = new QuickCua({
+      clock,
+      locale: "en",
+      workspace: () => "wsp_1",
+      deviceId: () => "dev_mac",
+      openTask: () => undefined,
+      tell: () => undefined,
+      subscribeCall: (next) => {
+        listener = next;
+        next(call);
+        return () => {
+          listener = undefined;
+        };
+      },
+      call: async (name, params) => {
+        calls.push({ name, params });
+        if (name === "voiceCall.sendCommand") {
+          // Never resolves before stop, keeping request in "sending".
+          return await new Promise(() => undefined);
+        }
+        if (name === "voiceCall.withdrawCommand") return await withdrawGate.promise;
+        if (name === "chat.resolveWorkspaceChat") {
+          await groupGate.promise;
+          return { status: "ready", groupId: "grp_1" };
+        }
+        if (name === "tasks.setStatus") return true;
+        return null;
+      },
+      taskSummary: async () => ({
+        id: "tsk_sending",
+        group_id: "grp_1",
+        kind: "agent_task",
+        status: "active",
+        title: "Sending task",
+        updated_at: 42,
+      }),
+    });
+
+    quickCua.listen(1, "wsp_1");
+    await quickCua.submit("req-sending", "Run job", "wsp_1");
+    // Stop while request is still "sending" and withdraw is pending.
+    const stopping = quickCua.stop("wsp_1");
+    await Promise.resolve();
+    // Delegation with taskId arrives while withdraw is still pending.
+    show({
+      routerCall: true,
+      delegations: [
+        {
+          id: "del_sending",
+          status: "progress",
+          summary: "Working",
+          taskId: "tsk_sending",
+          taskTitle: "Sending task",
+          clientRequestId: "req-sending",
+        },
+      ],
+    });
+    await Promise.resolve();
+    // Call drops to idle while #group is pending; withdraw returns false.
+    show({ phase: "idle", generation: null, workspace: null, delegations: [] });
+    withdrawGate.resolve(false);
+    groupGate.resolve();
+    await stopping;
+    await clock.advanceTo(clock.now());
+    expect(calls.filter((c) => c.name === "tasks.setStatus")).toEqual([
+      {
+        name: "tasks.setStatus",
+        params: {
+          group: "grp_1",
+          conversation: "tsk_sending",
+          status: "cancelled",
+          version: 42,
+        },
+      },
+    ]);
+    quickCua.close();
+  });
+
+  it("refuses to treat a status_pending optimistic cancelled summary as committed terminal and never sends voiceCall.taskCancelled", async () => {
+    const calls: { name: string; params: Record<string, unknown> }[] = [];
+    const clock = new ManualMainClock();
+    let listener: ((value: VoiceCallValue) => void) | undefined;
+    let call: VoiceCallValue = {
+      ...idle,
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+    };
+    const quickCua = new QuickCua({
+      clock,
+      locale: "en",
+      workspace: () => "wsp_1",
+      deviceId: () => "dev_mac",
+      openTask: () => undefined,
+      tell: () => undefined,
+      subscribeCall: (next) => {
+        listener = next;
+        next(call);
+        return () => {
+          listener = undefined;
+        };
+      },
+      call: async (name, params) => {
+        calls.push({ name, params });
+        if (name === "chat.resolveWorkspaceChat")
+          return { status: "ready", groupId: "grp_1" };
+        return null;
+      },
+      taskSummary: async () => ({
+        id: "tsk_opt",
+        group_id: "grp_1",
+        kind: "agent_task",
+        status: "cancelled",
+        status_pending: true,
+        title: "Optimistic",
+        updated_at: 10,
+      }),
+    });
+
+    quickCua.listen(1, "wsp_1");
+    await quickCua.submit("req-opt", "Do work", "wsp_1");
+    call = {
+      ...call,
+      delegations: [
+        {
+          id: "del_opt",
+          status: "progress",
+          summary: "Working",
+          taskId: "tsk_opt",
+          taskTitle: "Optimistic",
+          clientRequestId: "req-opt",
+        },
+      ],
+    };
+    listener?.(call);
+    await quickCua.stop("wsp_1");
+    expect(calls.some((c) => c.name === "tasks.setStatus")).toBe(false);
+    expect(calls.some((c) => c.name === "voiceCall.taskCancelled")).toBe(false);
+    quickCua.close();
+  });
+
+  it("uses dedicated status copy for local volume/mute actions instead of Opened Mute", async () => {
+    const local: QuickCuaLocal = {
+      match: async (text) =>
+        text === "mute"
+          ? { name: "Mute", path: "", volume: { kind: "mute", muted: true } }
+          : null,
+      open: async () => undefined,
+    };
+    const t = setup({ local });
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("req-mute", "mute", "wsp_1");
+    const lastStep = t.statuses().at(-1)?.steps.at(-1);
+    expect(lastStep).toEqual({ text: "Muted", state: "done" });
+    t.quickCua.close();
+  });
+
+  it("never lets an expired stale #dial 15s timer hang up a newer QCC generation after phone preemption", async () => {
+    const startA = Promise.withResolvers<{ generation: number }>();
+    const startAEntered = Promise.withResolvers<void>();
+    const startB = Promise.withResolvers<{ generation: number }>();
+    const startBEntered = Promise.withResolvers<void>();
+    let startCount = 0;
+    const calls: { name: string; params: Record<string, unknown> }[] = [];
+    const clock = new ManualMainClock();
+    let listener: ((value: VoiceCallValue) => void) | undefined;
+    let call: VoiceCallValue = idle;
+    const show = (next: Partial<VoiceCallValue>) => {
+      call = { ...call, ...next };
+      listener?.(call);
+    };
+    const quickCua = new QuickCua({
+      clock,
+      locale: "en",
+      workspace: () => "wsp_1",
+      deviceId: () => "dev_mac",
+      openTask: () => undefined,
+      tell: () => undefined,
+      subscribeCall: (next) => {
+        listener = next;
+        next(call);
+        return () => {
+          listener = undefined;
+        };
+      },
+      call: async (name, params) => {
+        calls.push({ name, params });
+        if (name === "voiceCall.start") {
+          startCount += 1;
+          if (startCount === 1) {
+            show({
+              phase: "calling",
+              generation: 1,
+              workspace: "wsp_1",
+              textOnly: true,
+            });
+            startAEntered.resolve();
+            return await startA.promise;
+          }
+          show({ phase: "calling", generation: 5, workspace: "wsp_1", textOnly: true });
+          startBEntered.resolve();
+          return await startB.promise;
+        }
+        return null;
+      },
+    });
+
+    const t0 = clock.now();
+    // t=0s: QCC dials A (gen 1), hangs in voiceCall.start.
+    const reqA = quickCua.submit("req-a", "Step A", "wsp_1");
+    await startAEntered.promise;
+
+    // t=2s: Phone call (gen 3) preempts QCC.
+    await clock.advanceTo(t0 + 2_000);
+    show({ phase: "connected", generation: 3, workspace: "wsp_1", textOnly: false });
+
+    // t=3s: Phone ends, QCC dials B (gen 5, still calling).
+    await clock.advanceTo(t0 + 3_000);
+    show(idle);
+    quickCua.listen(2, "wsp_1");
+    await startBEntered.promise;
+
+    // t=15s: A's stale 15s timer fires -> must NEVER send voiceCall.end for gen 5.
+    await clock.advanceTo(t0 + 15_000);
+    await reqA;
+    expect(
+      calls.some((c) => c.name === "voiceCall.end" && c.params.generation === 5)
+    ).toBe(false);
+    startB.resolve({ generation: 5 });
+    startA.resolve({ generation: 1 });
+    await clock.advanceTo(clock.now());
+    quickCua.close();
+  });
+
+  it("permanently supersedes A's stop once B takes the same Task, so B finishing done never resurrects A's stop", async () => {
+    const groupGate = Promise.withResolvers<void>();
+    const calls: { name: string; params: Record<string, unknown> }[] = [];
+    const clock = new ManualMainClock();
+    let listener: ((value: VoiceCallValue) => void) | undefined;
+    let call: VoiceCallValue = {
+      ...idle,
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+    };
+    const show = (next: Partial<VoiceCallValue>) => {
+      call = { ...call, ...next };
+      listener?.(call);
+    };
+    const quickCua = new QuickCua({
+      clock,
+      locale: "en",
+      workspace: () => "wsp_1",
+      deviceId: () => "dev_mac",
+      openTask: () => undefined,
+      tell: () => undefined,
+      subscribeCall: (next) => {
+        listener = next;
+        next(call);
+        return () => {
+          listener = undefined;
+        };
+      },
+      call: async (name, params) => {
+        calls.push({ name, params });
+        if (name === "chat.resolveWorkspaceChat") {
+          await groupGate.promise;
+          return { status: "ready", groupId: "grp_1" };
+        }
+        if (name === "tasks.setStatus") return true;
+        return null;
+      },
+      taskSummary: async () => ({
+        id: "tsk_shared",
+        group_id: "grp_1",
+        kind: "agent_task",
+        status: "active",
+        title: "Shared",
+        updated_at: 19,
+      }),
+    });
+
+    quickCua.listen(1, "wsp_1");
+    await quickCua.submit("req-a", "Step A", "wsp_1");
+    show({
+      delegations: [
+        {
+          id: "del_a",
+          status: "progress",
+          summary: "Working A",
+          taskId: "tsk_shared",
+          taskTitle: "Shared",
+          clientRequestId: "req-a",
+        },
+      ],
+    });
+    const stopA = quickCua.stop("wsp_1");
+    // B joins the same Task while A's #group is pending.
+    await quickCua.submit("req-b", "Step B", "wsp_1");
+    show({
+      delegations: [
+        {
+          id: "del_a",
+          status: "progress",
+          summary: "Working A",
+          taskId: "tsk_shared",
+          taskTitle: "Shared",
+          clientRequestId: "req-a",
+        },
+        {
+          id: "del_b",
+          status: "progress",
+          summary: "Working B",
+          taskId: "tsk_shared",
+          taskTitle: "Shared",
+          clientRequestId: "req-b",
+        },
+      ],
+    });
+    groupGate.resolve();
+    await stopA;
+
+    // Connection stays alive and B finishes normally (progress -> done); A's old stop must NOT resurrect.
+    show({
+      delegations: [
+        {
+          id: "del_a",
+          status: "progress",
+          summary: "Working A",
+          taskId: "tsk_shared",
+          taskTitle: "Shared",
+          clientRequestId: "req-a",
+        },
+        {
+          id: "del_b",
+          status: "done",
+          summary: "Finished B",
+          taskId: "tsk_shared",
+          taskTitle: "Shared",
+          clientRequestId: "req-b",
+        },
+      ],
+    });
+    await clock.advanceTo(clock.now());
+    expect(calls.filter((c) => c.name === "tasks.setStatus")).toEqual([]);
+    expect(calls.filter((c) => c.name === "voiceCall.taskCancelled")).toEqual([]);
+    quickCua.close();
+  });
+
+  describe("#taskMinStop monotonic watermark matrix (group/taskSummary x done/stopB/idle)", () => {
+    for (const pauseAt of ["group", "taskSummary"] as const) {
+      for (const followUp of ["b_done", "b_stop", "idle"] as const) {
+        it(`pauses A at ${pauseAt}, B takes over, then ${followUp}`, async () => {
+          const groupGate = Promise.withResolvers<void>();
+          const summaryGate = Promise.withResolvers<void>();
+          const summaryEntered = Promise.withResolvers<void>();
+          let groupCalls = 0;
+          let summaryCalls = 0;
+          const calls: { name: string; params: Record<string, unknown> }[] = [];
+          const clock = new ManualMainClock();
+          let listener: ((value: VoiceCallValue) => void) | undefined;
+          let call: VoiceCallValue = {
+            ...idle,
+            phase: "connected",
+            generation: 1,
+            workspace: "wsp_1",
+            textOnly: true,
+            routerCall: true,
+          };
+          const show = (next: Partial<VoiceCallValue>) => {
+            call = { ...call, ...next };
+            listener?.(call);
+          };
+          const quickCua = new QuickCua({
+            clock,
+            locale: "en",
+            workspace: () => "wsp_1",
+            deviceId: () => "dev_mac",
+            openTask: () => undefined,
+            tell: () => undefined,
+            subscribeCall: (next) => {
+              listener = next;
+              next(call);
+              return () => {
+                listener = undefined;
+              };
+            },
+            call: async (name, params) => {
+              calls.push({ name, params });
+              if (name === "chat.resolveWorkspaceChat") {
+                groupCalls += 1;
+                if (pauseAt === "group" && groupCalls === 1) await groupGate.promise;
+                return { status: "ready", groupId: "grp_1" };
+              }
+              if (name === "tasks.setStatus") return true;
+              return null;
+            },
+            taskSummary: async () => {
+              summaryCalls += 1;
+              if (pauseAt === "taskSummary" && summaryCalls === 1) {
+                summaryEntered.resolve();
+                await summaryGate.promise;
+              }
+              return {
+                id: "tsk_m",
+                group_id: "grp_1",
+                kind: "agent_task",
+                status: "active",
+                title: "Matrix task",
+                updated_at: 19,
+              };
+            },
+          });
+
+          quickCua.listen(1, "wsp_1");
+          await quickCua.submit("req-a", "Step A", "wsp_1");
+          show({
+            delegations: [
+              {
+                id: "del_a",
+                status: "progress",
+                summary: "Working A",
+                taskId: "tsk_m",
+                taskTitle: "Matrix task",
+                clientRequestId: "req-a",
+              },
+            ],
+          });
+
+          // A presses Stop -> pauses at group or taskSummary.
+          const stopA = quickCua.stop("wsp_1");
+          if (pauseAt === "taskSummary") await summaryEntered.promise;
+          else await Promise.resolve();
+
+          // B takes over tsk_m -> advances #taskMinStop watermark past s_A.
+          await quickCua.submit("req-b", "Step B", "wsp_1");
+          show({
+            delegations: [
+              {
+                id: "del_a",
+                status: "progress",
+                summary: "Working A",
+                taskId: "tsk_m",
+                taskTitle: "Matrix task",
+                clientRequestId: "req-a",
+              },
+              {
+                id: "del_b",
+                status: "progress",
+                summary: "Working B",
+                taskId: "tsk_m",
+                taskTitle: "Matrix task",
+                clientRequestId: "req-b",
+              },
+            ],
+          });
+
+          let stopB: Promise<void> | undefined;
+          if (followUp === "b_done") {
+            show({
+              delegations: [
+                {
+                  id: "del_a",
+                  status: "progress",
+                  summary: "Working A",
+                  taskId: "tsk_m",
+                  taskTitle: "Matrix task",
+                  clientRequestId: "req-a",
+                },
+                {
+                  id: "del_b",
+                  status: "done",
+                  summary: "Done B",
+                  taskId: "tsk_m",
+                  taskTitle: "Matrix task",
+                  clientRequestId: "req-b",
+                },
+              ],
+            });
+          } else if (followUp === "b_stop") {
+            stopB = quickCua.stop("wsp_1");
+          } else {
+            show({ phase: "idle", generation: null, workspace: null, delegations: [] });
+          }
+
+          // Release A's wait point.
+          groupGate.resolve();
+          summaryGate.resolve();
+          await Promise.all([stopA, stopB]);
+          await clock.advanceTo(clock.now());
+
+          const writes = calls.filter(
+            (c) => c.name === "tasks.setStatus" || c.name === "tasks.cancel"
+          );
+          const released = calls.filter((c) => c.name === "voiceCall.taskCancelled");
+          if (followUp === "b_stop") {
+            expect(writes).toHaveLength(1);
+            expect(released.map((c) => c.params)).toEqual([
+              { delegationId: "del_b", taskId: "tsk_m", generation: 1 },
+            ]);
+          } else {
+            expect(writes).toEqual([]);
+            expect(released).toEqual([]);
+          }
+          quickCua.close();
+        });
+      }
+    }
+
+    for (const disconnectAfterStopB of [false, true] as const) {
+      it(`resumes B's stop even when superseded A's #group rejects (idle=${disconnectAfterStopB})`, async () => {
+        const groupGate = Promise.withResolvers<void>();
+        let groupCalls = 0;
+        const calls: { name: string; params: Record<string, unknown> }[] = [];
+        const clock = new ManualMainClock();
+        let listener: ((value: VoiceCallValue) => void) | undefined;
+        let call: VoiceCallValue = {
+          ...idle,
+          phase: "connected",
+          generation: 1,
+          workspace: "wsp_1",
+          textOnly: true,
+          routerCall: true,
+        };
+        const show = (next: Partial<VoiceCallValue>) => {
+          call = { ...call, ...next };
+          listener?.(call);
+        };
+        const quickCua = new QuickCua({
+          clock,
+          locale: "en",
+          workspace: () => "wsp_1",
+          deviceId: () => "dev_mac",
+          openTask: () => undefined,
+          tell: () => undefined,
+          subscribeCall: (next) => {
+            listener = next;
+            next(call);
+            return () => {
+              listener = undefined;
+            };
+          },
+          call: async (name, params) => {
+            calls.push({ name, params });
+            if (name === "chat.resolveWorkspaceChat") {
+              groupCalls += 1;
+              if (groupCalls === 1) {
+                await groupGate.promise;
+                throw new Error("transient group lookup failure");
+              }
+              return { status: "ready", groupId: "grp_1" };
+            }
+            if (name === "tasks.setStatus") return true;
+            return null;
+          },
+          taskSummary: async () => ({
+            id: "tsk_m",
+            group_id: "grp_1",
+            kind: "agent_task",
+            status: "active",
+            title: "Matrix task",
+            updated_at: 19,
+          }),
+        });
+
+        quickCua.listen(1, "wsp_1");
+        await quickCua.submit("req-a", "Step A", "wsp_1");
+        show({
+          delegations: [
+            {
+              id: "del_a",
+              status: "progress",
+              summary: "Working A",
+              taskId: "tsk_m",
+              taskTitle: "Matrix task",
+              clientRequestId: "req-a",
+            },
+          ],
+        });
+
+        const stopA = quickCua.stop("wsp_1");
+        await Promise.resolve();
+
+        await quickCua.submit("req-b", "Step B", "wsp_1");
+        show({
+          delegations: [
+            {
+              id: "del_a",
+              status: "progress",
+              summary: "Working A",
+              taskId: "tsk_m",
+              taskTitle: "Matrix task",
+              clientRequestId: "req-a",
+            },
+            {
+              id: "del_b",
+              status: "progress",
+              summary: "Working B",
+              taskId: "tsk_m",
+              taskTitle: "Matrix task",
+              clientRequestId: "req-b",
+            },
+          ],
+        });
+
+        const stopB = quickCua.stop("wsp_1");
+        if (disconnectAfterStopB) {
+          show({ phase: "idle", generation: null, workspace: null, delegations: [] });
+        }
+
+        // Release A's failing #group; #cancel must fall through past finally and run B's queued stop.
+        groupGate.resolve();
+        await Promise.all([stopA, stopB]);
+        await clock.advanceTo(clock.now());
+
+        expect(groupCalls).toBe(2);
+        const writes = calls.filter(
+          (c) => c.name === "tasks.setStatus" || c.name === "tasks.cancel"
+        );
+        expect(writes).toHaveLength(1);
+        expect(writes[0]?.params).toMatchObject({
+          conversation: "tsk_m",
+          status: "cancelled",
+        });
+        const released = calls.filter((c) => c.name === "voiceCall.taskCancelled");
+        if (disconnectAfterStopB) {
+          expect(released).toEqual([]);
+        } else {
+          expect(released.map((c) => c.params)).toEqual([
+            { delegationId: "del_b", taskId: "tsk_m", generation: 1 },
+          ]);
+        }
+        quickCua.close();
+      });
+    }
+
+    it("never evicts #taskMinStop for a task still referenced by a running request after 65 other tasks", async () => {
+      const groupGate = Promise.withResolvers<void>();
+      let groupCalls = 0;
+      const calls: { name: string; params: Record<string, unknown> }[] = [];
+      const clock = new ManualMainClock();
+      let listener: ((value: VoiceCallValue) => void) | undefined;
+      let call: VoiceCallValue = {
+        ...idle,
+        phase: "connected",
+        generation: 1,
+        workspace: "wsp_1",
+        textOnly: true,
+        routerCall: true,
+      };
+      const show = (next: Partial<VoiceCallValue>) => {
+        call = { ...call, ...next };
+        listener?.(call);
+      };
+      const quickCua = new QuickCua({
+        clock,
+        locale: "en",
+        workspace: () => "wsp_1",
+        deviceId: () => "dev_mac",
+        openTask: () => undefined,
+        tell: () => undefined,
+        subscribeCall: (next) => {
+          listener = next;
+          next(call);
+          return () => {
+            listener = undefined;
+          };
+        },
+        call: async (name, params) => {
+          calls.push({ name, params });
+          if (name === "chat.resolveWorkspaceChat") {
+            groupCalls += 1;
+            if (groupCalls === 1) await groupGate.promise;
+            return { status: "ready", groupId: "grp_1" };
+          }
+          if (name === "tasks.setStatus") return true;
+          return null;
+        },
+        taskSummary: async (_group, taskId) => ({
+          id: taskId,
+          group_id: "grp_1",
+          kind: "agent_task",
+          status: "active",
+          title: "Task",
+          updated_at: 19,
+        }),
+      });
+
+      quickCua.listen(1, "wsp_1");
+      await quickCua.submit("req-a", "Step A", "wsp_1");
+      const delA = {
+        id: "del_a",
+        status: "progress" as const,
+        summary: "Working A",
+        taskId: "tsk_m",
+        taskTitle: "Protected task",
+        clientRequestId: "req-a",
+      };
+      show({ delegations: [delA] });
+
+      const stopA = quickCua.stop("wsp_1");
+      await Promise.resolve();
+
+      await quickCua.submit("req-b", "Step B", "wsp_1");
+      show({
+        delegations: [
+          delA,
+          {
+            id: "del_b",
+            status: "progress",
+            summary: "Working B",
+            taskId: "tsk_m",
+            taskTitle: "Protected task",
+            clientRequestId: "req-b",
+          },
+        ],
+      });
+
+      groupGate.resolve();
+      await stopA;
+
+      // B finishes while A remains in progress on tsk_m.
+      show({
+        delegations: [
+          delA,
+          {
+            id: "del_b",
+            status: "done",
+            summary: "Done B",
+            taskId: "tsk_m",
+            taskTitle: "Protected task",
+            clientRequestId: "req-b",
+          },
+        ],
+      });
+
+      // Run and complete 65 other distinct tasks (> MAX_TASK_MIN_STOPS = 64).
+      for (let i = 0; i < 65; i += 1) {
+        const reqId = `req-other-${i}`;
+        const taskId = `tsk_other_${i}`;
+        const delId = `del_other_${i}`;
+        await quickCua.submit(reqId, `Other ${i}`, "wsp_1");
+        show({
+          delegations: [
+            delA,
+            {
+              id: delId,
+              status: "progress",
+              summary: `Working ${i}`,
+              taskId,
+              taskTitle: `Other ${i}`,
+              clientRequestId: reqId,
+            },
+          ],
+        });
+        show({
+          delegations: [
+            delA,
+            {
+              id: delId,
+              status: "done",
+              summary: `Done ${i}`,
+              taskId,
+              taskTitle: `Other ${i}`,
+              clientRequestId: reqId,
+            },
+          ],
+        });
+      }
+
+      await clock.advanceTo(clock.now());
+      const writes = calls.filter(
+        (c) => c.name === "tasks.setStatus" || c.name === "tasks.cancel"
+      );
+      const released = calls.filter((c) => c.name === "voiceCall.taskCancelled");
+      expect(writes).toEqual([]);
+      expect(released).toEqual([]);
+      quickCua.close();
+    });
+  });
+
+  it("shows a dedicated failed bubble when a local open fails while a cloud task is concurrently running", async () => {
+    const local: QuickCuaLocal = {
+      match: async (text) =>
+        text === "open Broken"
+          ? { name: "Broken", path: "/Applications/Broken.app" }
+          : null,
+      open: async () => {
+        throw new Error("Launch failed");
+      },
+    };
+    const t = setup({ local });
+    t.quickCua.listen(1, "wsp_1");
+    await t.quickCua.submit("req-cloud", "Check calendar", "wsp_1");
+    t.show({
+      phase: "connected",
+      generation: 1,
+      workspace: "wsp_1",
+      textOnly: true,
+      routerCall: true,
+      delegations: [
+        {
+          id: "del-cloud",
+          status: "progress",
+          summary: "Checking calendar",
+          taskId: "tsk_cloud",
+          taskTitle: "Calendar",
+          clientRequestId: "req-cloud",
+        },
+      ],
+    });
+    await t.quickCua.submit("req-local-fail", "open Broken", "wsp_1");
+    const steps = t.statuses().at(-1)?.steps ?? [];
+    expect(steps.some((s) => s.state === "failed")).toBe(true);
+    // Cloud task stays running and never received "open Broken" as a cloud fallback.
+    expect(t.statuses().at(-1)?.running).toBe(1);
+    expect(
+      t.calls.some(
+        (c) => c.name === "voiceCall.sendCommand" && c.params.text === "open Broken"
+      )
+    ).toBe(false);
+    t.quickCua.close();
   });
 });

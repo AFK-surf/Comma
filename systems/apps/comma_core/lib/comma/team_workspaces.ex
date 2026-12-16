@@ -67,15 +67,16 @@ defmodule Comma.TeamWorkspaces do
   def provision_for_member(params) when is_map(params) do
     with {:ok, req} <- validate_provision_params(params),
          {:ok, %{workspace: workspace, guest_collaborator_ids: guest_ids, notices: notices}} <-
-           provision_in_comma(req) do
+           provision_with_standing_memory_guard(req) do
       # Broadcast collaborator revocations immediately after commit so a
       # transient BillingCore failure never drops disconnect notifications.
       Enum.each(guest_ids, &CollaborationGuests.broadcast_revoked/1)
-      broadcast_suspend_notices(req.org_id, notices)
+      purge_res = broadcast_suspend_notices(req.org_id, notices)
       # A reactivated Workspace is active at once; a new one when its convergence ends.
       if workspace.status == "active", do: colleagues_changed(req.org_id)
 
-      with :ok <- ensure_billing_cap(req, workspace) do
+      with :ok <- purge_res,
+           :ok <- ensure_billing_cap(req, workspace) do
         Workspaces.get(workspace.id)
       end
     end
@@ -99,23 +100,30 @@ defmodule Comma.TeamWorkspaces do
           }} <-
            suspend_in_comma(req) do
       Enum.each(guest_ids, &CollaborationGuests.broadcast_revoked/1)
-      broadcast_suspend_notices(req.org_id, notices)
+      purge_res = broadcast_suspend_notices(req.org_id, notices)
       unless stale?, do: colleagues_changed(req.org_id)
 
-      if stale? do
-        :ok
-      else
-        case BillingCore.TeamWorkspacePools.suspend_member_cap(%{
-               org_id: req.org_id,
-               bft_user_id: req.bft_user_id,
-               workspace_id: ws_id,
-               binding_id: req.binding_id,
-               binding_version: req.binding_version
-             }) do
-          :ok -> :ok
-          {:error, :stale_binding_version} -> {:error, :stale_binding_version}
-          {:error, reason} -> {:error, reason}
+      cap_res =
+        if stale? do
+          :ok
+        else
+          case BillingCore.TeamWorkspacePools.suspend_member_cap(%{
+                 org_id: req.org_id,
+                 bft_user_id: req.bft_user_id,
+                 workspace_id: ws_id,
+                 binding_id: req.binding_id,
+                 binding_version: req.binding_version
+               }) do
+            :ok -> :ok
+            {:error, :stale_binding_version} -> {:error, :stale_binding_version}
+            {:error, reason} -> {:error, reason}
+          end
         end
+
+      case {purge_res, cap_res} do
+        {:ok, :ok} -> :ok
+        {{:error, _} = err, _} -> err
+        {_, err} -> err
       end
     end
   end
@@ -867,7 +875,29 @@ defmodule Comma.TeamWorkspaces do
         {:replay, ws_id} when is_binary(ws_id) ->
           case Repo.get(Workspace, ws_id) do
             %Workspace{} = ws ->
-              %{workspace: ws, guest_collaborator_ids: [], notices: empty_suspend_notices()}
+              # Rebuild standing_memory_purges for any suspended old team workspace
+              # under `(org_id, bft_user_id)` so a same-version replay completes any
+              # rebind auto-suspend purge that failed after the original commit.
+              suspended_old_workspaces =
+                Repo.all(
+                  from(w in Workspace,
+                    where:
+                      w.kind == "team" and w.org_id == ^req.org_id and
+                        w.bft_user_id == ^req.bft_user_id and w.id != ^ws.id and
+                        w.status == "suspended"
+                  )
+                )
+
+              replay_purges =
+                Enum.flat_map(suspended_old_workspaces, fn old_ws ->
+                  build_standing_memory_purge_target(old_ws, old_ws.binding_version)
+                end)
+
+              %{
+                workspace: ws,
+                guest_collaborator_ids: [],
+                notices: Map.put(empty_suspend_notices(), :standing_memory_purges, replay_purges)
+              }
 
             nil ->
               Repo.rollback(:workspace_not_found)
@@ -923,6 +953,10 @@ defmodule Comma.TeamWorkspaces do
             station_revocations:
               (bump_revocations ++
                  Enum.flat_map(suspended_results, &elem(&1, 1).station_revocations))
+              |> Enum.uniq(),
+            standing_memory_purges:
+              suspended_results
+              |> Enum.flat_map(&Map.get(elem(&1, 1), :standing_memory_purges, []))
               |> Enum.uniq()
           }
 
@@ -964,6 +998,29 @@ defmodule Comma.TeamWorkspaces do
           # Linearize reactivation against any in-flight TeamWorkspaceSuspension cleanup
           # for this workspace_id so old suspension jobs never tear down reactivated resources.
           advisory_lock_workspace_lifecycle!(ws.id)
+
+          # Invariant (P1-1): a suspended workspace at `binding_version = v` can NEVER
+          # transition to `active(v+1)` until Standing Memory is purged for `v`.
+          # Read-only check inside `Comma.Repo.transaction` (zero SalixStore writes here);
+          # if unpurged, roll back and purge outside `Comma.Repo.transaction`, then retry.
+          if is_binary(ws.salix_group_id) and ws.salix_group_id != "" do
+            case standing_memory_store().standing_memory_purged_for_version?(
+                   ws.salix_group_id,
+                   ws.binding_version
+                 ) do
+              {:ok, true} ->
+                :ok
+
+              {:ok, false} ->
+                Repo.rollback(
+                  {:standing_memory_purge_required, ws.id, ws.salix_group_id,
+                   ws.salix_router_agent_id, ws.binding_version}
+                )
+
+              {:error, reason} ->
+                Repo.rollback({:standing_memory_purge_failed, reason})
+            end
+          end
         end
 
         active_version_bump? =
@@ -1236,11 +1293,25 @@ defmodule Comma.TeamWorkspaces do
 
       case check_watermark(wm, :suspend, req) do
         {:replay, ws_id} ->
+          target_ws_id = ws_id || req.workspace_id
+
+          replay_purges =
+            case is_binary(target_ws_id) && Repo.get(Workspace, target_ws_id) do
+              %Workspace{status: "suspended"} = ws ->
+                build_standing_memory_purge_target(
+                  ws,
+                  max(ws.binding_version || 0, req.binding_version)
+                )
+
+              _ ->
+                []
+            end
+
           %{
-            workspace_id: ws_id || req.workspace_id,
+            workspace_id: target_ws_id,
             guest_collaborator_ids: [],
             stale_reclaim?: false,
-            notices: empty_suspend_notices()
+            notices: Map.put(empty_suspend_notices(), :standing_memory_purges, replay_purges)
           }
 
         :stale ->
@@ -1442,21 +1513,117 @@ defmodule Comma.TeamWorkspaces do
         (removed_member_user_ids ++ hosted_collab_user_ids)
         |> Enum.filter(&is_binary/1)
         |> Enum.uniq(),
-      station_revocations: build_station_revocation_target(ws, owner_user_id, suspended_at)
+      station_revocations: build_station_revocation_target(ws, owner_user_id, suspended_at),
+      standing_memory_purges:
+        build_standing_memory_purge_target(ws, max(ws.binding_version || 0, binding_version))
     }
 
     {collab_rows, notices}
   end
 
   defp empty_suspend_notices,
-    do: %{incoming_ws_ids: [], sent_user_ids: [], collab_user_ids: [], station_revocations: []}
+    do: %{
+      incoming_ws_ids: [],
+      sent_user_ids: [],
+      collab_user_ids: [],
+      station_revocations: [],
+      standing_memory_purges: []
+    }
+
+  defp provision_with_standing_memory_guard(req, attempts \\ 2) do
+    case provision_in_comma(req) do
+      {:error, {:standing_memory_purge_required, _ws_id, group_id, agent_id, suspended_v}}
+      when attempts > 1 ->
+        opts = standing_memory_purge_opts(agent_id, suspended_v)
+
+        case standing_memory_store().purge_group_standing_memories(group_id, opts) do
+          {:ok, _epoch} ->
+            provision_with_standing_memory_guard(req, attempts - 1)
+
+          {:error, reason} ->
+            {:error, {:standing_memory_purge_failed, reason}}
+        end
+
+      {:error, {:standing_memory_purge_required, _ws_id, _group_id, _agent_id, _suspended_v}} ->
+        {:error, {:standing_memory_purge_failed, :purge_still_incomplete}}
+
+      other ->
+        other
+    end
+  end
+
+  defp build_standing_memory_purge_target(
+         %Workspace{id: ws_id, salix_group_id: group_id, salix_router_agent_id: agent_id},
+         binding_version
+       )
+       when is_binary(ws_id) and is_binary(group_id) and group_id != "" do
+    [{ws_id, group_id, agent_id, binding_version}]
+  end
+
+  defp build_standing_memory_purge_target(_ws, _binding_version), do: []
+
+  defp commit_standing_memory_purges(targets) when is_list(targets) do
+    Enum.reduce_while(targets, :ok, fn {ws_id, group_id, agent_id, binding_version}, :ok ->
+      case Repo.get(Workspace, ws_id) do
+        %Workspace{kind: "team", status: "suspended", binding_version: current_v}
+        when not is_integer(binding_version) or current_v <= binding_version ->
+          case standing_memory_store().standing_memory_purged_for_version?(
+                 group_id,
+                 binding_version
+               ) do
+            {:ok, true} ->
+              {:cont, :ok}
+
+            {:ok, false} ->
+              opts = standing_memory_purge_opts(agent_id, binding_version)
+
+              case standing_memory_store().purge_group_standing_memories(group_id, opts) do
+                {:ok, _epoch} ->
+                  {:cont, :ok}
+
+                {:error, reason} ->
+                  {:halt, {:error, {:standing_memory_purge_failed, reason}}}
+              end
+
+            {:error, reason} ->
+              {:halt, {:error, {:standing_memory_purge_failed, reason}}}
+          end
+
+        _reactivated_or_deleted ->
+          {:cont, :ok}
+      end
+    end)
+  end
+
+  defp standing_memory_store do
+    SystemsRuntime.get_env(
+      :comma_core,
+      :standing_memory_store_mod,
+      SalixStore.CondensedWorkspaces
+    )
+  end
+
+  defp standing_memory_purge_opts(agent_id, binding_version) do
+    []
+    |> then(fn acc ->
+      if is_integer(binding_version),
+        do: Keyword.put(acc, :binding_version, binding_version),
+        else: acc
+    end)
+    |> then(fn acc ->
+      if is_binary(agent_id) and agent_id != "",
+        do: Keyword.put(acc, :agent_ids, [agent_id]),
+        else: acc
+    end)
+  end
 
   defp broadcast_suspend_notices(org_id, notices) do
     commit_station_revocations!(Map.get(notices, :station_revocations, []))
+    purge_res = commit_standing_memory_purges(Map.get(notices, :standing_memory_purges, []))
     Enum.each(notices.incoming_ws_ids, &TaskRequests.broadcast_incoming_changed/1)
     Enum.each(notices.sent_user_ids, &TaskRequests.broadcast_sent_changed(&1, org_id))
     Enum.each(notices.collab_user_ids, &Collaborations.broadcast_changed/1)
-    :ok
+    purge_res
   end
 
   defp find_target_workspace_locked(req, wm) do

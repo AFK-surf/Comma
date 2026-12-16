@@ -252,6 +252,12 @@ defmodule SalixIM.GroupTriageTest do
 
     Platform.route("/contact/v3/users/ou_alice", %{"user" => %{"name" => "王小明"}})
 
+    Platform.route("/im/v1/chats/#{@chat}", %{
+      "chat_id" => @chat,
+      "name" => "RD",
+      "chat_status" => "normal"
+    })
+
     {:ok, connects: connects, tenant: tenant}
   end
 
@@ -2795,6 +2801,307 @@ defmodule SalixIM.GroupTriageTest do
 
       refute_received :gate_called
       refute_received {:router_handoff, _, _, _, _, _}
+    end
+
+    test "CMFT :router rate limits bot-only batches once threshold is reached", %{
+      connects: connects
+    } do
+      connect = connects["lark"]
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      for i <- 0..1 do
+        :ok =
+          GroupTriage.store_ambient(
+            "lark",
+            connect["tenant_id"],
+            connect["connect_id"],
+            @chat,
+            "omt_bot_limit_#{i}",
+            %{
+              message_id: "om_bot_limit_#{i}",
+              sender_id: "cli_alert",
+              sender_type: "app",
+              sender_name: "AlertBot",
+              text: "Automated alert #{i}",
+              sent_at_ms: now_ms + i
+            }
+          )
+
+        assert [{_id, "applied"}] =
+                 run(
+                   voice_port: RouterVoice,
+                   provider_call:
+                     colleague_platform(
+                       Integer.to_string(now_ms),
+                       {:ok, %{"chat_id" => @chat, "external" => false}}
+                     ),
+                   router_handoff: colleague_handoff(),
+                   operator_bot_wake_limit: 2
+                 )
+
+        assert_received {:router_handoff, _, _, _, _, _}
+      end
+
+      :ok =
+        GroupTriage.store_ambient(
+          "lark",
+          connect["tenant_id"],
+          connect["connect_id"],
+          @chat,
+          "omt_bot_limit_2",
+          %{
+            message_id: "om_bot_limit_2",
+            sender_id: "cli_alert",
+            sender_type: "app",
+            sender_name: "AlertBot",
+            text: "Automated alert 2 (rate limited)",
+            sent_at_ms: now_ms + 2
+          }
+        )
+
+      assert [{limited_id, "applied"}] =
+               run(
+                 voice_port: RouterVoice,
+                 provider_call:
+                   colleague_platform(
+                     Integer.to_string(now_ms),
+                     {:ok, %{"chat_id" => @chat, "external" => false}}
+                   ),
+                 router_handoff: colleague_handoff(),
+                 operator_bot_wake_limit: 2
+               )
+
+      refute_received {:router_handoff, _, _, _, _, _}
+
+      assert [["applied", "silence", "bot_rate_limited", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
+                 [limited_id]
+               ).rows
+    end
+  end
+
+  describe "cloud :operator in-memory read-only fork and LarkSuite effect_started_at fencing" do
+    setup %{connects: connects} do
+      connect = connects["lark"]
+
+      on_exit(fn ->
+        Repo.query!(
+          "DELETE FROM lark_suite_triage_batches WHERE tenant_id = $1 AND connect_id = $2",
+          [connect["tenant_id"], connect["connect_id"]]
+        )
+      end)
+
+      :ok
+    end
+
+    test "Feishu/Lark stays on operator_wake by default when group_triage_fork_providers only enables slack",
+         %{connects: connects} do
+      connect = connects["lark"]
+      now_ms = SystemsClock.system_time(:millisecond)
+      owner = SystemsRuntime.Proc.self()
+
+      :ok =
+        GroupTriage.store_ambient(
+          "lark",
+          connect["tenant_id"],
+          connect["connect_id"],
+          @chat,
+          "omt_fork_default_wake",
+          %{
+            message_id: "om_fork_default_wake",
+            sender_id: "ou_alice",
+            sender_name: "Alice",
+            text: "staging deploy failing",
+            sent_at_ms: now_ms
+          }
+        )
+
+      SystemsRuntime.put_env(:salix_im, :lark_triage_test_decision, fn _req, _id ->
+        {:ok, %{"kind" => "silence", "reason_code" => "no_useful_addition"}}
+      end)
+
+      fork = fn _req, _id, _opts ->
+        SystemsRuntime.Proc.send(owner, :unexpected_fork_called)
+        {:ok, %{"kind" => "reply", "text" => "should not run"}}
+      end
+
+      assert [{_id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 provider_call:
+                   colleague_platform(
+                     Integer.to_string(now_ms),
+                     {:ok, %{"chat_id" => @chat, "external" => false}}
+                   )
+               )
+
+      refute_received :unexpected_fork_called
+    end
+
+    test "Feishu/Lark :operator fork reply posts once and records operator_fork_reply (Stage-1 effect_fence write off)",
+         %{connects: connects} do
+      connect = connects["lark"]
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      :ok =
+        GroupTriage.store_ambient(
+          "lark",
+          connect["tenant_id"],
+          connect["connect_id"],
+          @chat,
+          "omt_fork_reply_1",
+          %{
+            message_id: "om_fork_reply_1",
+            sender_id: "ou_alice",
+            sender_name: "Alice",
+            text: "staging deploy failing with exit 137",
+            sent_at_ms: now_ms
+          }
+        )
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == true
+        assert request["connect_id"] == connect["connect_id"]
+        {:ok, %{"kind" => "reply", "text" => "Exit 137 is OOM; bump staging memory to 4Gi."}}
+      end
+
+      assert [{id, "applied"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_providers: ~w(slack feishu lark),
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 provider_call:
+                   colleague_platform(
+                     Integer.to_string(now_ms),
+                     {:ok, %{"chat_id" => @chat, "external" => false}}
+                   )
+               )
+
+      assert_received {:wrote, "send_message", %{"reply_to" => "om_fork_reply_1"}}
+
+      assert [
+               [
+                 "applied",
+                 "reply",
+                 "operator_fork_reply",
+                 "Exit 137 is OOM; bump staging memory to 4Gi.",
+                 nil
+               ]
+             ] =
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, reply_text, effect_started_at FROM lark_suite_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+    end
+
+    test "Feishu/Lark :operator fork TOCTOU external member join settles stale/audience_changed with zero posts",
+         %{connects: connects} do
+      connect = connects["lark"]
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, ext_agent} = Agent.start_link(fn -> false end)
+
+      :ok =
+        GroupTriage.store_ambient(
+          "lark",
+          connect["tenant_id"],
+          connect["connect_id"],
+          @chat,
+          "omt_fork_toctou_1",
+          %{
+            message_id: "om_fork_toctou_1",
+            sender_id: "ou_alice",
+            sender_name: "Alice",
+            text: "what is our internal deploy checklist?",
+            sent_at_ms: now_ms
+          }
+        )
+
+      internal_platform =
+        colleague_platform(
+          Integer.to_string(now_ms),
+          {:ok, %{"chat_id" => @chat, "external" => false}}
+        )
+
+      provider_call = fn provider, agent, conn, op, params ->
+        case op do
+          "get_chat" ->
+            {:ok, %{"chat_id" => @chat, "external" => Agent.get(ext_agent, & &1)}}
+
+          _other ->
+            internal_platform.(provider, agent, conn, op, params)
+        end
+      end
+
+      fork = fn request, _identity, _opts ->
+        assert request["internal_chat?"] == true
+        Agent.update(ext_agent, fn _ -> true end)
+        {:ok, %{"kind" => "reply", "text" => "Secret internal checklist"}}
+      end
+
+      assert [{id, "stale"}] =
+               run(
+                 voice_port: OperatorVoice,
+                 fork_evaluator: fork,
+                 fork_providers: ~w(slack feishu lark),
+                 fork_opts: [billing_context: %{"billing_account_id" => "acct_test"}],
+                 provider_call: provider_call
+               )
+
+      refute_received {:wrote, "send_message", _}
+
+      assert [["stale", "reply", "audience_changed", nil]] ==
+               Repo.query!(
+                 "SELECT state, decision_kind, reason_code, error_code FROM lark_suite_triage_batches WHERE id = $1",
+                 [id]
+               ).rows
+    end
+
+    test "LarkSuite effect_started_at fences crash recovery as effect_unknown so a reply is never sent twice",
+         %{connects: connects} do
+      connect = connects["lark"]
+      t0 = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(t0, :millisecond)
+
+      :ok =
+        GroupTriage.store_ambient(
+          "lark",
+          connect["tenant_id"],
+          connect["connect_id"],
+          @chat,
+          "",
+          %{
+            message_id: "om_fence_1",
+            sender_id: "ou_lin",
+            sender_name: "Lin",
+            text: "need help with build",
+            sent_at_ms: now_ms
+          }
+        )
+
+      t_claim = DateTime.add(t0, 60, :second)
+      assert {:ok, [claimed]} = Store.claim_due_batches("node_a", 10, now: t_claim)
+
+      # Simulate a Stage-2 node writing effect_started_at before crashing.
+      Repo.query!(
+        "UPDATE lark_suite_triage_batches SET effect_started_at = $2 WHERE id = $1",
+        [claimed.id, t_claim]
+      )
+
+      # Worker crashes before complete_batch; after lease expiry (120s), Stage-1
+      # nodes must NOT re-claim this batch — they settle it as failed/effect_unknown.
+      t_after_lease = DateTime.add(t_claim, 130, :second)
+      assert {:ok, []} = Store.claim_due_batches("node_b", 10, now: t_after_lease)
+
+      assert [["failed", "effect_unknown", effect_started_at]] =
+               Repo.query!(
+                 "SELECT state, error_code, effect_started_at FROM lark_suite_triage_batches WHERE id = $1",
+                 [claimed.id]
+               ).rows
+
+      refute is_nil(effect_started_at)
     end
   end
 end

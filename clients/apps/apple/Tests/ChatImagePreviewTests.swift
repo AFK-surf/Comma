@@ -68,7 +68,7 @@ import XCTest
 
     func testSentImageUsesItsMessageAttachmentInsteadOfTheResourceEndpoint() throws {
         let item = try XCTUnwrap(ChatMediaItem(messageID: "sent-image", position: 0,
-            attachment: ChatAttachment(blockType: "image", index: 2, fileName: "photo.png", title: nil,
+            attachment: ChatAttachment(blockType: "file", index: 2, fileName: "photo.png", title: nil,
                                        mimeType: "image/png", size: 100, workspacePath: nil, width: nil, height: nil,
                                        blob: CoreJSON(value: ["kind": "blob", "uuid": "b", "hash": "a", "size": 100]), agentID: "a"),
             group: "g", conversation: "c"))
@@ -76,6 +76,94 @@ import XCTest
         XCTAssertEqual(source["source"] as? String, "attachment")
         XCTAssertEqual(source["message"] as? String, "sent-image")
         XCTAssertEqual(source["index"] as? Int, 2)
+    }
+
+    func testInlineMediaAllowlistRejectsSvgMismatchedMimeAndOversizedAndSupportsTaskUploads() throws {
+        // Active/mismatched/oversized attachments fail closed to file chips.
+        XCTAssertNil(ChatMediaItem(messageID: "m1", position: 0,
+            attachment: ChatAttachment(blockType: "file", index: 0, fileName: "diagram.svg", title: nil,
+                                       mimeType: "image/svg+xml", size: 120, workspacePath: nil, width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
+        XCTAssertNil(ChatMediaItem(messageID: "m2", position: 0,
+            attachment: ChatAttachment(blockType: "file", index: 0, fileName: "fake.png", title: nil,
+                                       mimeType: "application/pdf", size: 120, workspacePath: nil, width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
+        XCTAssertNil(ChatMediaItem(messageID: "m3", position: 0,
+            attachment: ChatAttachment(blockType: "file", index: 0, fileName: "huge.png", title: nil,
+                                       mimeType: "image/png", size: nil, workspacePath: nil, width: nil, height: nil,
+                                       blob: CoreJSON(value: ["kind": "blob", "uuid": "b", "hash": "a", "size": 10_000_001]), agentID: "a"),
+            group: "g", conversation: "c"))
+        // Leading delimiters, trailing slashes, trailing dots, and mismatched extension/MIME fail closed.
+        for (name, mime) in [
+            ("?cover.png", nil),
+            ("#cover.png", nil),
+            ("/dir.png/", nil),
+            ("notes", "; image/png"),
+            ("photo.", "image/png"),
+            ("clip.mov", "image/png"),
+            ("clip.mp4", "video/quicktime"),
+        ] as [(String, String?)] {
+            XCTAssertNil(ChatMediaItem(messageID: "m-reject", position: 0,
+                attachment: ChatAttachment(blockType: "file", index: 0, fileName: name, title: nil,
+                                           mimeType: mime, size: 64, workspacePath: nil, width: nil, height: nil,
+                                           blob: nil, agentID: nil),
+                group: "g", conversation: "c"), "Expected fail-closed for \(name) / \(mime ?? "nil")")
+        }
+        // Native QuickTime (.mov) and MP4 videos are admitted as inline videos without the 10 MB image cap.
+        for (name, mime, expected) in [
+            ("clip.mov", "video/quicktime", "video/quicktime"),
+            ("clip.mp4", "video/mp4", "video/mp4"),
+        ] {
+            let video = try XCTUnwrap(ChatMediaItem(messageID: "m-video", position: 0,
+                attachment: ChatAttachment(blockType: "file", index: 0, fileName: name, title: nil,
+                                           mimeType: mime, size: 25_000_000, workspacePath: nil, width: nil, height: nil,
+                                           blob: nil, agentID: nil),
+                group: "g", conversation: "c"))
+            XCTAssertEqual(video.kind, .video)
+            XCTAssertEqual(video.mediaType, expected)
+        }
+        // Dotfile with valid MIME parameter and collaborative /task/ upload path are admitted.
+        let dotfile = try XCTUnwrap(ChatMediaItem(messageID: "m4", position: 0,
+            attachment: ChatAttachment(blockType: "file", index: 1, fileName: ".screenshot", title: nil,
+                                       mimeType: "image/png; charset=binary", size: 64, workspacePath: nil, width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
+        XCTAssertEqual(dotfile.kind, .image)
+        XCTAssertEqual(dotfile.mediaType, "image/png")
+
+        let taskUpload = try XCTUnwrap(ChatMediaItem(messageID: "m5", position: 0,
+            attachment: ChatAttachment(blockType: "image", index: nil, fileName: "shot.png", title: nil,
+                                       mimeType: "image/png", size: 64, workspacePath: "/task/other-task/uploads/abc-shot.png", width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
+        let taskSource = try XCTUnwrap(taskUpload.source.value as? [String: Any])
+        XCTAssertEqual(taskSource["source"] as? String, "group-file")
+        XCTAssertEqual(taskSource["task"] as? String, "other-task")
+        XCTAssertEqual(taskSource["path"] as? String, "/task/other-task/uploads/abc-shot.png")
+
+        // Ordinary /task/ workspace path (not an upload token) falls back to the current conversation.
+        let taskDirImage = try XCTUnwrap(ChatMediaItem(messageID: "m6", position: 0,
+            attachment: ChatAttachment(blockType: "image", index: nil, fileName: "final.png", title: nil,
+                                       mimeType: "image/png", size: 64, workspacePath: "/task/design/uploads/final.png", width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
+        let taskDirSource = try XCTUnwrap(taskDirImage.source.value as? [String: Any])
+        XCTAssertEqual(taskDirSource["source"] as? String, "group-file")
+        XCTAssertEqual(taskDirSource["task"] as? String, "c")
+
+        // Invalid /task/ paths with spaces or traversal fail closed.
+        XCTAssertNil(ChatMediaItem(messageID: "m7", position: 0,
+            attachment: ChatAttachment(blockType: "image", index: nil, fileName: "shot.png", title: nil,
+                                       mimeType: "image/png", size: 64, workspacePath: "/task/bad dir/shot.png", width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
+        XCTAssertNil(ChatMediaItem(messageID: "m8", position: 0,
+            attachment: ChatAttachment(blockType: "image", index: nil, fileName: "shot.png", title: nil,
+                                       mimeType: "image/png", size: 64, workspacePath: "/task/../secret.png", width: nil, height: nil,
+                                       blob: nil, agentID: nil),
+            group: "g", conversation: "c"))
     }
 
     func testStalledPreviewsEndAndReleaseTheirReadSlotsForRetry() async throws {

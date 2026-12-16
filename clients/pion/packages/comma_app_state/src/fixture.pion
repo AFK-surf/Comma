@@ -200,6 +200,40 @@ pub fn find_task(tasks : Array[TaskItem], id : String) -> Option[TaskItem] {
 }
 
 ///|
+/// Resolve a Task referenced by a message: live Tasks list first, then message-embedded
+/// `conversation_ref` snapshot (`title`/`status`), and finally a placeholder card so a
+/// referenced Task never vanishes when it is absent from the loaded Tasks list.
+pub fn resolve_task_ref(
+  tasks : Array[TaskItem],
+  snapshots : Array[TaskItem],
+  id : String,
+  fallback_title : String,
+) -> TaskItem {
+  match find_task(tasks, id) {
+    Some(t) => t
+    None =>
+      match find_task(snapshots, id) {
+        Some(snap) =>
+          if snap.title != "" {
+            snap
+          } else {
+            TaskItem::{ ..snap, title: fallback_title }
+          }
+        None =>
+          TaskItem::{
+            id,
+            title: fallback_title,
+            state: TaskState::InProgress,
+            assignee: "",
+            priority: 0,
+            updated_ms: 0L,
+            report: "",
+          }
+      }
+  }
+}
+
+///|
 /// A person by id.
 pub fn find_person(id : String) -> Option[Person] {
   for p in fixture_people() {

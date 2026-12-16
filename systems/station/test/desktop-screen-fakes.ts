@@ -63,7 +63,18 @@ export function fakeScreen(stopped = "") {
   writeFileSync(script, FAKE_SCREEN);
   writeFileSync(log, "");
   const started: string[][] = [];
-  const start = (_binary: string, args: string[]) => (started.push(args), spawn(process.execPath, [script, args[0]!, log, stopped], { stdio: ["pipe", "pipe", "inherit"] }));
+  const closed: Promise<void>[] = [];
+  const start = (_binary: string, args: string[]) => {
+    started.push(args);
+    const child = spawn(process.execPath, [script, args[0]!, log, stopped], { stdio: ["pipe", "pipe", "inherit"] });
+    closed.push(new Promise<void>((resolve) => child.once("close", () => resolve())));
+    return child;
+  };
+  const done = async () => {
+    // Closing the view ends stdin. The helper can still append queued input to the log until it exits.
+    await Promise.all(closed);
+    rmSync(dir, { recursive: true, force: true });
+  };
   const lines = () => readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  return { start, started, lines, done: () => rmSync(dir, { recursive: true, force: true }) };
+  return { start, started, lines, done };
 }

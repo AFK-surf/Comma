@@ -189,7 +189,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             let _ = comma_ui::icon_node(slot, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary })
           })
           // (the title: what the window makes; a chip as PropertyChip's while the account has people to ask)
-          head.switch_by(fn() { people_of(m).length() > 0 }, fn(t : view::View, chip : Bool) -> Unit {
+          head.switch_by(fn() { can_switch_kind(m) }, fn(t : view::View, chip : Bool) -> Unit {
             if chip {
               kind_chip(t, mf, starting)
             } else {
@@ -231,6 +231,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
               let _ = words_node(er, fn() { why }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
             }
           })
+          swarm_destination(slot, m, true)
         })
         // (the footer: a Task's paperclip and model chip (raised) and Create task at the end; a request's Send, a Task
         // together's Start, each with its ⌘↵ keys)
@@ -897,6 +898,12 @@ fn model_chip(parent : view::View, f : Frame, field~ : Field = Field::Chip) -> U
   })
 }
 
+fn can_switch_kind(m : comma_app_state::AppModel) -> Bool {
+  let sf = m.settings_feed.get()
+  sf.swarm_targets.length() > 0 || sf.targets.length() > 0 || people_of(m).length() > 0 ||
+    (match m.new_task.get() { Some(d) => d.asking || d.collaborator_id != ""; None => false })
+}
+
 // (the title's chip: what the window makes, Task, Request or (where People is on) Together; a Task together from a
 // request is with the request's person)
 fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Field = Field::Chip) -> Unit {
@@ -915,14 +922,26 @@ fn kind_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ : Fie
       comma_ui::menu_item(msg("station_task_new"), fn() { m.act(comma_app_state::AppAction::NewTaskKind("task")) }, checked=!asking && !together),
       comma_ui::menu_item(msg("station_task_new_request"), fn() {
         m.act(comma_app_state::AppAction::NewTaskKind("request"))
-        // (the first who can take a request is chosen, NewStationTaskDialog.tsx:1048)
-        for t in signals::untracked(fn() { m.settings_feed.get().targets }) {
+        // Keep the chosen recipient while it is still offered, then try the first available grant.
+        let key = match m.new_task.get() { Some(d) => d.recipient; None => "" }
+        if m.chosen_swarm(key) is Some(_) { return }
+        let targets = m.settings_feed.get().targets
+        for t in targets {
+          if !t.full && t.grant == key { return }
+        }
+        for t in targets {
           if !t.full {
             m.act(comma_app_state::AppAction::NewTaskRecipient(t.grant, t.owner))
             return
           }
         }
-        for p in people_of(m) {
+        let people = people_of(m)
+        if targets.length() == 0 && key != "" {
+          for p in people {
+            if p.receives == key && !p.blocked { return }
+          }
+        }
+        for p in people {
           if p.receives != "" && !p.blocked {
             m.act(comma_app_state::AppAction::NewTaskRecipient(p.receives, person_words(p)))
             return
@@ -962,6 +981,34 @@ fn person_words(p : comma_app_state::PersonRow) -> String {
   if p.name != "" { p.name } else if p.email != "" { p.email } else { msg("task_requests_unknown_person") }
 }
 
+// The window names the Swarm above its organization. The card already names it in the field.
+fn swarm_destination(slot : view::View, m : comma_app_state::AppModel, window : Bool) -> Unit {
+  let chosen = nt_kept(m, fn() {
+    match m.new_task.get() {
+      Some(d) if d.asking => m.chosen_swarm(d.recipient)
+      _ => None
+    }
+  })
+  let shown = fn() { chosen() is Some(_) }
+  slot.show(shown, fn(dest : view::View) -> Unit {
+    comma_ui::fold_look(dest, shown)
+    // Keep the last words as the fold closes, and update both when changing Swarms.
+    let last = signals::ref_new(("", ""))
+    let words = fn() {
+      match chosen() {
+        Some((org, _, name)) => last.v = (name, org.name)
+        None => ()
+      }
+      last.v
+    }
+    let ink = fn() { if window { comma_ui::colors().text_secondary } else { comma_ui::colors().text_tertiary } }
+    if window {
+      let _ = words_node(dest, fn() { words().0 }, comma_tokens::type_mini, ink, weight=comma_tokens::weight_medium, wrap=true)
+    }
+    let _ = words_node(dest, fn() { msg("cft_swarm_group", args=[("org", words().1)]) }, comma_tokens::type_mini, ink, wrap=true)
+  })
+}
+
 // (a request's recipient (NewStationTaskDialog.tsx `targetItems`): the workspaces whose invite the person accepted, by
 // their owner (two of one name told apart by their workspace), each with what was sent through it today of its daily
 // limit (`task_requests_sent_today`), one that takes no request now not to be chosen; the one chosen ticked. Before
@@ -970,7 +1017,12 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ 
   let m = f.model
   let open = signals::signal(false)
   let words = nt_kept(m, fn() { match m.new_task.get() { Some(d) => if d.recipient_name != "" { d.recipient_name } else { msg("task_requests_recipient") }; None => msg("task_requests_recipient") } })
-  let chip = property_chip(parent, words, msg("task_requests_recipient"), field~, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
+  let chip = property_chip(parent, words, msg("task_requests_recipient"), field~, truncate=true, disabled=starting, fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } })
+  let pick = fn(key : String, name : String) {
+    // The breadcrumb moves its chevron with the recipient's new width.
+    if chip.can_resize_across() { let _ = chip.resizes(across=true) }
+    m.act(comma_app_state::AppAction::NewTaskRecipient(key, name))
+  }
   chip_menu(f.layer, chip, open, fn() {
     let now = match m.new_task.get() { Some(d) => d.recipient; None => "" }
     let rows : Array[comma_ui::MenuRow] = []
@@ -984,15 +1036,27 @@ fn recipient_chip(parent : view::View, f : Frame, starting : () -> Bool, field~ 
       }
       let sent = msg("task_requests_sent_today", args=[("count", "\{t.sent_today}"), ("limit", "\{t.daily_limit}")])
       let note = if twin && t.workspace != "" { t.workspace + " · " + sent } else { sent }
-      rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }, checked=grant == now, disabled=t.full, shortcut=note))
+      rows.push(comma_ui::menu_item(name, fn() { pick(grant, name) }, checked=grant == now, disabled=t.full, shortcut=note))
     }
     if targets.length() == 0 {
       for p in people_of(m) {
         if p.receives != "" {
           let grant = p.receives
           let name = person_words(p)
-          rows.push(comma_ui::menu_item(name, fn() { m.act(comma_app_state::AppAction::NewTaskRecipient(grant, name)) }, checked=grant == now, disabled=p.blocked))
+          rows.push(comma_ui::menu_item(name, fn() { pick(grant, name) }, checked=grant == now, disabled=p.blocked))
         }
+      }
+    }
+    let orgs = m.settings_feed.get().swarm_targets
+    if orgs.length() > 0 && rows.length() > 0 {
+      rows.insert(0, comma_ui::menu_heading(msg("cft_personal_group")))
+    }
+    for org in orgs {
+      rows.push(comma_ui::menu_heading(msg("cft_swarm_group", args=[("org", org.name)])))
+      for swarm in org.swarms {
+        let key = comma_app_state::swarm_key(org.id, swarm.0)
+        let name = swarm.1
+        rows.push(comma_ui::menu_item(name, fn() { pick(key, name) }, checked=key == now))
       }
     }
     rows
@@ -1499,8 +1563,15 @@ pub fn repos_matching(repos : Array[NewTaskRepo], query : String) -> Array[NewTa
 // turning while read, Retry once it failed), or why there are none (No matching repositories, No repositories); a row
 // chosen names the repository, its base branch the default one again (`selectRepo`), and closes the picker)
 fn repo_picker(layer : comma_ui::Layer, anchor : view::View, open : signals::Signal[Bool], m : comma_app_state::AppModel) -> Unit {
+  let opened = signals::signal(false)
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   let h = layer.holder(anchor)
+  h.reacts(fn() { open.get() }, fn(on : Bool) {
+    if !on { opened.set(false) }
+    browse_send(if on { comma_app_state::RepoBrowse::Open } else { comma_app_state::RepoBrowse::Close })
+  })
+  h.reacts(fn() { m.ui.workspace_id.get() }, fn(_ws : String) { close() }, at_start=false)
+  h.owns(fn() { if signals::untracked(fn() { open.get() }) { browse_send(comma_app_state::RepoBrowse::Close) } })
   comma_ui::escape_closes(h, fn() { open.get() }, close)
   h.show(fn() { open.get() }, fn(c : view::View) { comma_ui::closes_outside(c, close, "Close " + msg("coding_repo")) })
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
@@ -1508,36 +1579,127 @@ fn repo_picker(layer : comma_ui::Layer, anchor : view::View, open : signals::Sig
     let search = ui::Field::new()
     let e = comma_ui::opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit)
     let _ = p.beside(anchor.id(), side=view::Side::Bottom, along=view::Along::Start, offset=comma_tokens::space_xs)
-    let _ = p.width(view::Live::Is(Some(comma_ui::tw(80.0)))).clips(view::Live::Is(true))
+    let _ = p.width(view::Live::Is(Some(comma_ui::tw(80.0))))
     .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=msg("coding_repo")))))
     comma_ui::face(p, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_2xl, comma_tokens::shadow_dark_2xl) })
     let from = comma_tokens::motion_scale_menu_enter
     let _ = p.on_press(fn() { () }).scale(view::Live::By(fn() { from + (1.0 - from) * e.shown(p) })).alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(p)) }))
     let words = fn() { comma_ui::words_share(e.shown(p)) }
-    let visible = fn() { match nt_repos().list { Some(xs) => repos_matching(xs, query.get()); None => [] } }
-    let pick = fn(r : NewTaskRepo) {
-      close()
-      m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(r.owner, r.name, "")))
-    }
-    let _ = p.box(fn(top : view::View) -> Unit {
-      let _ = top.alpha(view::Live::By(words))
-      let input = comma_ui::input_node(top, search, placeholder=msg("coding_repo_search_placeholder"), label=msg("coding_repo_search_placeholder"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), flat=true, quiet=true, edited=fn(s : String) { comma_ui::cause(fn() { query.set(s) }) }, submitted=fn(_s : String) {
-        let left = visible()
-        if left.length() == 1 {
-          pick(left[0])
+    let login = signals::signal("")
+    let browse = p.memo(fn() { browse_read() })
+    let key = p.memo(fn() {
+      let mut kind = ""
+      let mut name = login.get()
+      if name != "" {
+        for o in browse().owners {
+          if folded(name) == folded(o.login) { kind = o.kind; name = o.login; break }
         }
-      })
-      let _ = input.ask_focus()
+      }
+      (name, kind, query.get().trim(" ").to_string())
     })
-    let _ = p.box(fn(body : view::View) -> Unit {
+    let request = fn() {
+      let (o, k, q) = signals::untracked(key)
+      if k != "" && signals::untracked(fn() { open.get() }) { browse_send(comma_app_state::RepoBrowse::Search(o, k, q)) }
+    }
+    // Exactly one timer per picker. Invalidate the previous read before waiting for the next term.
+    let cancel : signals::Ref[Option[() -> Unit]] = signals::ref_new(None)
+    p.reacts(fn() { (open.get(), key()) }, fn(now : (Bool, (String, String, String))) {
+      match cancel.v { Some(stop) => stop(); None => () }
+      cancel.v = None
+      let (on, term) = now
+      let (_, kind, q) = term
+      if !on { return }
+      if kind != "" && q == "" {
+        request()
+      } else {
+        if signals::untracked(browse).key.0 != "" { browse_send(comma_app_state::RepoBrowse::Search("", "", "")) }
+        if kind != "" { cancel.v = Some(ui::after(p, 300.0, request)) }
+      }
+    })
+    let current = p.memo(fn() {
+      let k = key()
+      if k.1 == "" { return nt_repos() }
+      let b = browse()
+      if b.key == k { return b.result }
+      NewTaskRepos::{ list: None, more: false, loading_more: false, more_failed: false, refusal: "", refusal_words: "" }
+    })
+    let visible = p.memo(fn() {
+      let k = key()
+      let r = current()
+      if k.1 != "" { return if r.refusal == "" { r.list.unwrap_or([]) } else { [] } }
+      let xs : Array[NewTaskRepo] = []
+      let selected = repo_named(m)
+      match selected {
+        Some((o, n, _)) if k.0 == "" || folded(o) == folded(k.0) => xs.push(NewTaskRepo::{ owner: o, name: n, default_branch: repo_default(o, n) })
+        _ => ()
+      }
+      for row in nt_repos().list.unwrap_or([]) {
+        if k.0 != "" && folded(row.owner) != folded(k.0) { continue }
+        match selected {
+          Some((o, n, _)) if folded(o) == folded(row.owner) && folded(n) == folded(row.name) => continue
+          _ => xs.push(row)
+        }
+      }
+      repos_matching(xs, query.get())
+    })
+    let pick = fn(r : NewTaskRepo) {
+      let base = if repo_default(r.owner, r.name) == "" { r.default_branch } else { "" }
+      close()
+      m.act(comma_app_state::AppAction::NewTaskSetTarget(comma_app_state::NewTaskTarget::TargetRepo(r.owner, r.name, base)))
+    }
+    // Clip rows and hover fills at the rounded edge without cutting the outer shadow.
+    let panel = p.box(fn(v : view::View) -> Unit {
+      let _ = v.radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true))
+    })
+    panel.switch_by(fn() { login.get() }, fn(top : view::View, owner : String) -> Unit {
+      let _ = top.alpha(view::Live::By(words)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let placeholder = if owner == "" { msg("coding_repo_search_placeholder") } else { msg("coding_repo_search_in_org", args=[("organization", owner)]) }
+      let _ = top.box(fn(field : view::View) -> Unit {
+        let _ = field.fill().min_width(view::Live::Is(Some(0.0)))
+        let input = comma_ui::input_node(field, search, placeholder~, label=placeholder, size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), flat=true, quiet=true, edited=fn(s : String) { comma_ui::cause(fn() { query.set(s) }) }, submitted=fn(_s : String) {
+          let left = visible()
+          if left.length() == 1 { pick(left[0]) }
+        })
+        let _ = input.margin(view::Live::Is((0.0, 0.0, comma_ui::tw(6.0), 0.0))).ask_focus()
+        top.show(fn() { query.get() != "" }, fn(clear : view::View) -> Unit {
+          let _ = clear.over(view::Live::Is(true), edges=(None, Some(0.0), Some(comma_tokens::space_lg), Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = comma_ui::plain_button_node(clear, fn() { msg("coding_repo_search_clear") }, fn() {
+            search.set("")
+            query.set("")
+            let _ = input.ask_focus()
+          }, fn(button : view::View) -> Unit {
+            let _ = button.width(view::Live::Is(Some(comma_ui::tw(5.0)))).height(view::Live::Is(Some(comma_ui::tw(5.0))))
+              .lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = comma_ui::icon_node(button, ic("XIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_quaternary })
+          })
+        })
+      })
+    })
+    owner_bar(panel, layer, m, login, opened, words)
+    let failed = fn() { key().1 != "" && current().refusal != "" }
+    panel.show(failed, fn(error : view::View) -> Unit {
+      let _ = error.lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = words_node(error, fn() { let s = current().refusal_words; if s == "" { msg("coding_repo_none") } else { s } }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true, max_lines=2)
+      let _ = comma_ui::button_node(error, fn() { msg("common_retry") }, request, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
+    })
+    let more = fn() { open.get() && current().more && (key().1 != "" || key().2 == "") }
+    let next = fn() { if key().1 != "" { browse_send(comma_app_state::RepoBrowse::MoreResults) } else { more_repos() } }
+    let _ = panel.box(fn(body : view::View) -> Unit {
       let _ = body.alpha(view::Live::By(words))
+      // A debounced result may arrive long after the last key. Ease the change
+      // from the loading row to the returned list, including its limited notice.
+      body.reacts(fn() { (current(), visible().length(), browse().limited) }, fn(_v : (NewTaskRepos, Int, Bool)) {
+        let _ = body.resizes(spec=(comma_tokens::ms_state_change, comma_ui::curve(comma_tokens::ease_surface_smooth_out)))
+      }, at_start=false)
       body.switch_by(fn() {
-        let r = nt_repos()
+        let r = current()
+        if failed() { return 3 }
         match r.list {
           None => 0
-          Some(_) => if visible().length() == 0 { 1 } else { 2 }
+          Some(_) => if visible().length() == 0 && !more() { 1 } else { 2 }
         }
       }, fn(v : view::View, kind : Int) -> Unit {
+        if kind == 3 { return }
         if kind == 0 {
           // (`output`: the loading mark and Loading…, `px-lg py-xl text-sm text-tertiary`)
           let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
@@ -1549,7 +1711,7 @@ fn repo_picker(layer : comma_ui::Layer, anchor : view::View, open : signals::Sig
           let _ = v.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl)))
           let _ = words_node(v, fn() { if query.get().trim(" ").to_string() != "" { msg("coding_repo_search_empty") } else { msg("coding_repo_none") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_disabled })
         } else {
-          repo_list(v, m, query, visible, pick)
+          repo_list(v, m, current, more, next, key, visible, pick)
         }
       })
     })
@@ -1557,7 +1719,7 @@ fn repo_picker(layer : comma_ui::Layer, anchor : view::View, open : signals::Sig
 }
 
 // (the picker's rows in their scroll area (`max-h-44`, `px-sm py-xs`, rows `gap-xxs`, each `h-8`) and its end)
-fn repo_list(v : view::View, m : comma_app_state::AppModel, query : signals::Signal[String], visible : () -> Array[NewTaskRepo], pick : (NewTaskRepo) -> Unit) -> Unit {
+fn repo_list(v : view::View, m : comma_app_state::AppModel, current : () -> NewTaskRepos, has_more : () -> Bool, next : () -> Unit, key : () -> (String, String, String), visible : () -> Array[NewTaskRepo], pick : (NewTaskRepo) -> Unit) -> Unit {
   let scroll = view::Scroll::new()
   let content : signals::Ref[Option[view::View]] = signals::ref_new(None)
   let _ = v.max_height(view::Live::Is(Some(comma_ui::tw(44.0))))
@@ -1582,17 +1744,21 @@ fn repo_list(v : view::View, m : comma_app_state::AppModel, query : signals::Sig
       })
     })
     // (ScrollAreaLoadMore: nothing at rest while a next page is there; the loading mark while it is read; Retry once
-    // it failed; while searching, none: the search runs over what is loaded)
-    sv.show(fn() { query.get().trim(" ").to_string() == "" && nt_repos().more }, fn(end : view::View) -> Unit {
+    // it failed; a local text query never requests the next page)
+    sv.show(fn() { has_more() }, fn(end : view::View) -> Unit {
       let _ = end.lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, comma_tokens::space_md)))
-      end.switch_by(fn() { let r = nt_repos(); if r.loading_more { 1 } else if r.more_failed { 2 } else { 0 } }, fn(x : view::View, k : Int) -> Unit {
+      end.switch_by(fn() { let r = current(); if r.loading_more { 1 } else if r.more_failed { 2 } else { 0 } }, fn(x : view::View, k : Int) -> Unit {
         if k == 1 {
           let _ = x.row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Status, label=msg("common_loading_more")))))
           spins(comma_ui::icon_node(x, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_primary }))
         } else if k == 2 {
-          let _ = comma_ui::button_node(x, fn() { msg("common_retry") }, more_repos, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
+          let _ = comma_ui::button_node(x, fn() { msg("common_retry") }, next, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm)
         }
       })
+    })
+    sv.show(fn() { let b = browse_read(); b.limited && b.key == key() }, fn(note : view::View) -> Unit {
+      let _ = note.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+      let _ = words_node(note, fn() { msg("coding_repo_search_limited") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
     })
   }, label=msg("coding_repo"), scroll~)
   // (the next page asked for as the list's end comes within one viewport of what shows, once per arrival: the end
@@ -1600,7 +1766,7 @@ fn repo_list(v : view::View, m : comma_app_state::AppModel, query : signals::Sig
   let armed = signals::ref_new(true)
   let was_loading = signals::ref_new(false)
   v.reacts(fn() {
-    let r = nt_repos()
+    let r = current()
     let near = match content.v {
       Some(c) =>
         match (port.laid_size_told(), c.laid_size_told()) {
@@ -1609,7 +1775,7 @@ fn repo_list(v : view::View, m : comma_app_state::AppModel, query : signals::Sig
         }
       None => None
     }
-    (r.more && query.get().trim(" ").to_string() == "", r.loading_more, r.more_failed, near)
+    (has_more(), r.loading_more, r.more_failed, near)
   }, fn(k : (Bool, Bool, Bool, Option[Bool])) -> Unit {
     let (more, loading, failed, near) = k
     if was_loading.v && !loading {
@@ -1624,7 +1790,7 @@ fn repo_list(v : view::View, m : comma_app_state::AppModel, query : signals::Sig
       Some(true) =>
         if armed.v {
           armed.v = false
-          more_repos()
+          next()
         }
       None => ()
     }
@@ -1779,6 +1945,7 @@ pub struct NewTaskRun {
 /// the computers that need their station); what can run a sandbox (and whether the catalog was read), the run chosen
 /// ("" none: the first) and choosing one.
 pub struct NewTaskSource {
+  pub picker : Option[RepoBrowsePort]
   pub repos : () -> NewTaskRepos
   pub more_repos : () -> Unit
   pub branches : (String, String) -> Option[Array[String]]
@@ -1939,7 +2106,7 @@ fn slash_choices(card : view::View, f : Frame, kind : () -> Int, sandbox : () ->
   // (`.comma-agent-card-task-head`: `padding lg xl 0`; the title `text-sm font-semibold`, `padding-block xs`)
   let _ = card.box(fn(h : view::View) -> Unit {
     let _ = h.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, 0.0)))
-    h.switch_by(fn() { people_of(m).length() > 0 }, fn(t : view::View, chip : Bool) -> Unit {
+    h.switch_by(fn() { can_switch_kind(m) }, fn(t : view::View, chip : Bool) -> Unit {
       if chip {
         kind_chip(t, f, starting, field=Field::Title)
       } else {
@@ -1984,6 +2151,9 @@ fn slash_choices(card : view::View, f : Frame, kind : () -> Int, sandbox : () ->
             let _ = v.row(view::Live::Is(true)).height(view::Live::Is(Some(line))).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0)))
             (r.1)(v)
           })
+        }
+        if at / 2 == 1 {
+          swarm_destination(values, m, false)
         }
       })
     })

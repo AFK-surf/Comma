@@ -407,8 +407,10 @@ fn repo_import_dialog(owner : view::View, f : Frame, id : String, open : signals
   })
 }
 
-// (DocImportDialog: the document's link, pasted; whose account reads it and who sees the snapshot; only Import sends it)
-fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals::Signal[Bool]) -> Unit {
+// (DocImportDialog: the document's link, pasted or the one the message holds (`seed`); whose account reads it and who
+// sees the snapshot; only Import sends it, while the Task still takes imports (`allowed`: closed once it does not), and
+// `imported` is told once it is in)
+fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals::Signal[Bool], seed~ : () -> String = fn() { "" }, imported~ : () -> Unit = fn() { () }, allowed~ : () -> Bool = fn() { true }) -> Unit {
   let m = f.model
   let field = ui::Field::new()
   let typed = signals::signal("")
@@ -418,17 +420,28 @@ fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals:
   let invalid = fn() { typed.get().trim(" \t\r\n").to_string() != "" && provider() == "" }
   owner.reacts(fn() { open.get() }, fn(on : Bool) {
     if on {
-      field.set("")
-      typed.set("")
+      let link = seed()
+      field.set(link)
+      typed.set(link)
       pending.set("")
       failure.set(None)
     }
   })
+  owner.reacts(allowed, fn(can : Bool) {
+    if !can && open.untracked() {
+      comma_ui::cause(fn() { open.set(false) })
+    }
+  }, at_start=false)
   owner.reacts(fn() { m.more.work.ended.get().0 }, fn(_n : Int) {
     match signals::untracked(fn() { m.more.work.ended.get().1 }) {
       Some(e) if e.op == "doc_import" && e.task == id && e.said("link") == signals::untracked(fn() { pending.get() }) => {
         pending.set("")
-        if e.ok { comma_ui::cause(fn() { open.set(false) }) } else { failure.set(Some(e)) }
+        if e.ok {
+          comma_ui::cause(fn() { open.set(false) })
+          imported()
+        } else {
+          failure.set(Some(e))
+        }
       }
       _ => ()
     }
@@ -477,7 +490,7 @@ fn doc_import_dialog(owner : view::View, f : Frame, id : String, open : signals:
     let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_cancel") }, fn() { comma_ui::cause(fn() { open.set(false) }) })
     let _ = comma_ui::dialog_action_node(a, fn() { msg("doc_import_confirm") }, fn() {
       let url = signals::untracked(fn() { typed.get() }).trim(" \t\r\n").to_string()
-      if signals::untracked(provider) != "" && signals::untracked(fn() { pending.get() }) == "" {
+      if signals::untracked(provider) != "" && signals::untracked(fn() { pending.get() }) == "" && signals::untracked(allowed) {
         pending.set(url)
         failure.set(None)
         m.ask_work(comma_app_state::WorkCmd::ImportDoc(id, url, false))
@@ -849,4 +862,76 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
       })
     })
   })
+}
+
+///|
+/// Over the composer of a Team Workspace's Task together, open (DocImportPrompt.tsx), while the message being written
+/// holds a Feishu or Lark document link (`find_doc_link`): one quiet line names the link (cut to the line) and offers to
+/// import it through the import dialog, the link in it; the message stays as it is. Closed, or imported, the line
+/// stays away until the message names another link.
+pub fn doc_import_prompt(parent : view::View, f : Frame, id : String) -> Unit {
+  let m = f.model
+  let dismissed = signals::signal("")
+  let confirming = signals::signal(false)
+  // (the link the line showed as Import was pressed: the one closed once imported, whatever the dialog sent)
+  let asked = signals::ref_new("")
+  let open_ = fn() { doc_imports_open(m, id) }
+  let link = fn() -> Option[(String, String)] {
+    if !open_() {
+      return None
+    }
+    match comma_app_state::find_doc_link(m.draft_for(id)) {
+      Some(l) if l.0 != dismissed.get() => Some(l)
+      _ => None
+    }
+  }
+  doc_import_dialog(parent, f, id, confirming, seed=fn() { asked.v }, imported=fn() { dismissed.set(asked.v) }, allowed=open_)
+  parent.switch_by(link, fn(slot : view::View, l : Option[(String, String)]) -> Unit {
+    let (url, provider) = match l { Some(x) => x; None => return }
+    let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md)))
+    let words = fn() { msg(if provider == "lark" { "doc_import_prompt_lark" } else { "doc_import_prompt_feishu" }) }
+    // (`.comma-chat-pr-prompt`, as the coding Task's: `gap-md`, `sm sm sm lg`, rounded-xl over bg-primary, a
+    // border-secondary edge and shadow-xs; its mark xl, then `.comma-doc-import-prompt-text` (`gap-sm`): its words
+    // text-sm primary, the link text-tertiary cut to the line; Import `secondary-gray xs` and the close. In a narrow
+    // sidebar the words keep `basis-40` and the actions go to a line of their own at its end, the link cut first)
+    let _ = slot.box(fn(card : view::View) -> Unit {
+      let _ = card.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_sm))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm))).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=words() + " " + url)) }))
+      comma_ui::face(card, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_primary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+      let _ = card.box(fn(lead : view::View) -> Unit {
+        let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(comma_ui::tw(40.0)))).min_width(view::Live::Is(Some(0.0)))
+        doc_mark(lead, provider, comma_tokens::space_xl)
+        let _ = lead.box(fn(t : view::View) -> Unit {
+          let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = t.box(fn(w : view::View) -> Unit {
+            let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(w, words, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+          })
+          let _ = t.box(fn(w : view::View) -> Unit {
+            let _ = w.shrink(view::Live::Is(1000.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = words_node(w, fn() { url }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+          })
+        })
+      })
+      let _ = card.box(fn(a : view::View) -> Unit {
+        // (alone on its line, at its end; beside the words, as wide as it is)
+        let _ = a.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End)).gap(view::Live::Is(comma_tokens::space_sm)).grow(view::Live::Is(0.001)).shrink(view::Live::Is(0.0))
+        let _ = comma_ui::button_node(a, fn() { msg("doc_import_action") }, fn() {
+          asked.v = url
+          comma_ui::cause(fn() { confirming.set(true) })
+        }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+        let _ = more_button(a, "XIcon", fn() { msg("doc_import_prompt_dismiss") }, fn() { dismissed.set(url) })
+      })
+    })
+  })
+}
+
+///|
+/// Whether document snapshots may be imported into Task `id` from its composer (ConversationView.tsx `docImportsOpen`):
+/// a Task known here, neither cancelled nor archived, that is a Team Workspace's Task together (its folder read as one,
+/// the import's access as the Files section's Import).
+pub fn doc_imports_open(m : comma_app_state::AppModel, id : String) -> Bool {
+  let live = match comma_app_state::find_task(m.tasks.get(), id) { Some(t) => t.state != comma_app_state::TaskState::Cancelled; None => false }
+  let archived = match m.task_detail_of(id) { Some(d) => d.status == "archived"; None => false }
+  let team = match m.task_files_view(id) { Some(v) => v.team; None => false }
+  live && !archived && team
 }

@@ -3071,7 +3071,7 @@ pub let z_index_picture_in_picture : Int = 40
 
 ///|
 /// zIndex `modalOverlay`.
-pub let z_index_modal_overlay : Int = 50
+pub let z_index_modal_overlay : Int = 100000
 
 ///|
 /// iconStrokeWidth `strokeWidth`.

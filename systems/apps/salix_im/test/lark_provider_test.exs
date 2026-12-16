@@ -271,8 +271,24 @@ defmodule SalixIM.LarkProviderTest do
     # One chat as Lark describes it, and its members: what a test put there.
     defp answer("GET", ["im", "v1", "chats", chat_id], _body) do
       case SystemsRuntime.get_env(:salix_im, :lark_test_chats, %{}) do
-        %{^chat_id => chat} -> {200, %{"code" => 0, "data" => Map.delete(chat, "members")}}
-        _unknown -> {404, %{"code" => 404, "msg" => "not found"}}
+        %{^chat_id => chat} ->
+          {200, %{"code" => 0, "data" => Map.delete(chat, "members")}}
+
+        _unknown
+        when chat_id in ["oc_group", "oc_private", "oc_other", "oc_direct", "oc_calendar"] ->
+          {200,
+           %{
+             "code" => 0,
+             "data" => %{
+               "chat_id" => chat_id,
+               "name" => chat_id,
+               "chat_mode" => if(chat_id == "oc_private", do: "p2p", else: "group"),
+               "chat_status" => "normal"
+             }
+           }}
+
+        _unknown ->
+          {404, %{"code" => 404, "msg" => "not found"}}
       end
     end
 
@@ -391,6 +407,16 @@ defmodule SalixIM.LarkProviderTest do
            }
          }
        }}
+    end
+
+    defp answer("POST", ["contact", "v3", "users", "batch_get_id"], body) do
+      users =
+        body
+        |> Map.get("emails", [])
+        |> List.wrap()
+        |> Enum.map(fn email -> %{"email" => email, "user_id" => "ou_alice"} end)
+
+      {200, %{"code" => 0, "data" => %{"user_list" => users}}}
     end
 
     defp answer("POST", ["im", "v1", "messages", _message_id, "reactions"], body) do
@@ -2419,16 +2445,16 @@ defmodule SalixIM.LarkProviderTest do
       assert_received {:lark_api, "POST", ["im", "v1", "messages"], %{"receive_id" => @user},
                        %{"receive_id_type" => "open_id"}}
 
-      # A person can be named by another kind of ID.
-      assert {:ok, %{"user_id" => "alice@example.com", "user_id_type" => "email"}} =
+      # A person can be named by email: verified via directory and sent to resolved open_id.
+      assert {:ok, %{"user_id" => @user, "user_id_type" => "open_id"}} =
                call(ctx, "lark.send_message", %{
-                 "user_id" => "alice@example.com",
+                 "user_id" => "alice@acme.test",
                  "user_id_type" => "email",
                  "text" => "A word."
                })
 
-      assert_received {:lark_api, "POST", ["im", "v1", "messages"],
-                       %{"receive_id" => "alice@example.com"}, %{"receive_id_type" => "email"}}
+      assert_received {:lark_api, "POST", ["im", "v1", "messages"], %{"receive_id" => @user},
+                       %{"receive_id_type" => "open_id"}}
 
       # It does not fall back to the chat of the source.
       assert {:ok, %{"user_id" => @user}} =

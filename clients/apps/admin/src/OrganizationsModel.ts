@@ -34,6 +34,10 @@ import {
   makeOrganizationSandboxesModel,
   type OrganizationSandboxesModel,
 } from "./OrganizationSandboxesModel";
+import {
+  makeOrganizationHostedModelsModel,
+  type OrganizationHostedModelsModel,
+} from "./HostedModelsModel";
 import { pageLocale } from "./adminUi";
 import { messages } from "@comma/i18n";
 
@@ -119,6 +123,8 @@ export interface OrganizationDetailModel {
   readonly confirmation: Confirmation;
   /** The Organization's always-on seats, live sandbox limit, and the sandboxes holding a seat. */
   readonly sandboxes: OrganizationSandboxesModel;
+  /** The Organization's hosted model override (`account:ba_teams_<org_id>`). */
+  readonly hostedModels: OrganizationHostedModelsModel;
   readonly reload: Effect.Effect<void>;
   readonly dismissNotice: Effect.Effect<void>;
   readonly openGrant: Effect.Effect<void>;
@@ -507,11 +513,16 @@ const makeOrganizationDetailModel = (
       ),
     }).pipe(Effect.provideContext(services));
 
+    const hostedModels = yield* makeOrganizationHostedModelsModel(orgId).pipe(
+      Effect.provideContext(services)
+    );
+
     const model: OrganizationDetailModel = {
       orgId,
       state,
       confirmation,
       sandboxes,
+      hostedModels,
       reload,
       dismissNotice: update((current) => ({ ...current, notice: undefined })),
       openGrant: Effect.gen(function* () {

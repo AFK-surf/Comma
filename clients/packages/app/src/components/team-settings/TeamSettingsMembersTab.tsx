@@ -1,8 +1,14 @@
 // Settings › Team Workspace › Members: the member directory with search and pages, and how many of the bought seats
-// are taken (the full seat accounting is on Usage). An owner or admin (`view: "admin"`, `can_manage_members`) also
-// invites and manages members; the row menu offers only the writes the server would take from the viewer's role
-// (`memberActions`).
-import { settingsCompactButtonClassName } from "@comma/ui/components/settings-panel";
+// are taken. An owner or admin (`view: "admin"`, `can_manage_members`) also invites and manages members; the row menu
+// offers only the writes the server would take from the viewer's role (`memberActions`). An org that sells its seats
+// itself also shows its seats card here (`can_manage_seats`): buy the first seats, add or remove seats, and the change
+// waiting for payment, so a full org adds seats where it invites.
+import {
+  settingsCompactButtonClassName,
+  SettingsSectionView,
+  type SettingsPanelItem,
+  type SettingsPanelSection,
+} from "@comma/ui/components/settings-panel";
 import {
   useCall,
   useTopic,
@@ -27,6 +33,14 @@ import {
   TeamRoleDialog,
 } from "./TeamMemberDialogs";
 import { TeamMembersDirectory } from "./TeamMembersDirectory";
+import { TeamSeatDialog } from "./TeamSeatDialog";
+import {
+  seatPriceLine,
+  seatState,
+  seatWriteError,
+  settleSeatIntent,
+  type SeatState,
+} from "./teamSeats";
 import {
   memberName,
   memberWriteError,
@@ -36,12 +50,15 @@ import {
 import {
   codeOf,
   formatCount,
+  meterItem,
   openExternal,
   roleLabel,
   teamCategoryIds,
   teamStateSections,
+  type Messages,
   type TeamSettingsContext,
 } from "./teamSettingsPrimitives";
+import { openNativePlatformExternalUrlFromUserAction } from "../../nativePlatformActions";
 
 /** Rows on one page of the directory. */
 export const memberPageSize = 20;
@@ -50,6 +67,7 @@ export const memberSearchDelayMs = 250;
 
 type Dialog =
   | { kind: "invite" }
+  | { kind: "seats"; initial?: number }
   | { kind: "cap"; member: TeamAdminMember }
   | { kind: "role"; member: TeamAdminMember; role: "owner" | "admin" | "member" }
   | { kind: "pause" | "remove"; member: TeamAdminMember };
@@ -64,6 +82,25 @@ export function useTeamSettingsMembersTab(
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [seatBusy, setSeatBusy] = useState<"portal" | "resume" | null>(null);
+
+  // Coming back from Stripe (checkout, portal, an invoice paid) reads the org again: the seats and a change under way
+  // show what the webhook settled. One read per return to the window while this page shows.
+  const refresh = ctx.refresh;
+  const watchesSeats =
+    shown && ctx.value?.overview?.permissions.capabilities.can_manage_seats === true;
+  useEffect(() => {
+    if (!watchesSeats || typeof window === "undefined") return undefined;
+    const back = () => {
+      if (document.visibilityState !== "hidden") refresh();
+    };
+    window.addEventListener("focus", back);
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      window.removeEventListener("focus", back);
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, [watchesSeats, refresh]);
 
   // One directory read per pause in typing; a new search starts on its first page.
   useEffect(() => {
@@ -109,15 +146,34 @@ export function useTeamSettingsMembersTab(
   const admin = myRole !== "member";
   const manage = admin && permissions.capabilities.can_manage_members;
   const count = (n: number) => formatCount(locale, n);
-  // An org without purchased seats (self-serve, or a pool funded only by
-  // manual or prepaid grants) shows no "N of 0 seats".
+  const sold = seatState(overview);
+  // The seats members may take: the seat limit where the org sells seats itself, else those bought. An org without
+  // any (a pool funded only by manual or prepaid grants) shows no "N of 0 seats".
+  const seatTotal = sold?.limit ?? seats.purchased_seats;
   const seatFact =
-    seats.purchased_seats === null || seats.purchased_seats <= 0
+    seatTotal === null || seatTotal <= 0
       ? null
       : m.team_settings_member_seats_fact({
           used: count(seats.occupied_seats),
-          total: count(seats.purchased_seats),
+          total: count(seatTotal),
         });
+  // A full org invites no one until it adds seats; an older server does not say (`can_invite` absent).
+  const inviteFull = permissions.capabilities.can_invite === false;
+  // A change under way takes no other until it settles: every way to add seats waits for it.
+  const seatChangeOpen = sold?.pending != null;
+  // Adding seats opens at one more than the org has in effect, or, before any are bought, with a seat for each
+  // member and the one to invite.
+  const openSeats =
+    sold?.manage && !seatChangeOpen
+      ? () =>
+          setDialog({
+            kind: "seats",
+            initial: sold.subscribed
+              ? Math.max(sold.current, sold.occupied) + 1
+              : sold.occupied + 1,
+          })
+      : undefined;
+  const fullWithSeats = manage && inviteFull && sold?.manage === true;
   const defaultCap = usage.pool?.default_member_cap_credits ?? null;
   const consoleUrl = general.cft_dashboard_url;
 
@@ -202,16 +258,72 @@ export function useTeamSettingsMembersTab(
               }
               hierarchy="primary"
               iconLeading={<PlusSmallIcon className="size-4" />}
-              onPress={() => setDialog({ kind: "invite" })}
+              isDisabled={fullWithSeats && !openSeats}
+              onPress={
+                fullWithSeats
+                  ? () => openSeats?.()
+                  : () => setDialog({ kind: "invite" })
+              }
               size="sm"
             >
-              {m.team_settings_invite()}
+              {fullWithSeats ? m.team_settings_seats_add() : m.team_settings_invite()}
             </Button>
           ) : null}
         </div>
       </header>
 
-      {admin && seats.over_purchased_seats ? (
+      {admin && sold?.manage ? (
+        <SettingsSectionView
+          section={seatSection(ctx, sold, {
+            busy: seatBusy,
+            open: (initial) =>
+              setDialog({
+                kind: "seats",
+                ...(initial !== undefined ? { initial } : {}),
+              }),
+            refresh: ctx.refresh,
+            portal: () => {
+              setSeatBusy("portal");
+              void openNativePlatformExternalUrlFromUserAction(async () => {
+                const session = await call("teamAdmin.seatPortal", {
+                  workspace: ctx.workspace,
+                });
+                return session.url;
+              })
+                .catch((failure: unknown) =>
+                  toast.error(seatWriteError(m, failure, sold.minimum))
+                )
+                .finally(() => setSeatBusy(null));
+            },
+            // The change under way, sent again under its own key: an answer that settles it settles this
+            // workspace's open intent too.
+            resume: (target, key) => {
+              setSeatBusy("resume");
+              void call("teamAdmin.changeSeats", {
+                workspace: ctx.workspace,
+                quantity: target,
+                operationKey: key,
+              })
+                .then((change) => {
+                  settleSeatIntent(ctx.workspace);
+                  if (change.pending)
+                    toast.info(m.team_settings_seats_payment_pending());
+                  else
+                    toast.success(
+                      m.team_settings_seats_changed({ count: count(change.quantity) })
+                    );
+                })
+                .catch((failure: unknown) => {
+                  settleSeatIntent(ctx.workspace, failure);
+                  toast.error(seatWriteError(m, failure, sold.minimum));
+                })
+                .finally(() => setSeatBusy(null));
+            },
+          })}
+        />
+      ) : null}
+
+      {admin && seats.over_purchased_seats && !sold?.manage ? (
         <output className="flex flex-wrap items-center gap-x-sm gap-y-xs px-xl text-sm text-utility-warning-700">
           <ExclamationTriangleIcon aria-hidden className="size-4 shrink-0" />
           <span>{m.team_settings_seats_over()}</span>
@@ -280,7 +392,18 @@ export function useTeamSettingsMembersTab(
       defaultCap={defaultCap}
       onClose={() => setDialog(null)}
       orgName={orgName}
+      {...(openSeats ? { onAddSeats: openSeats } : {})}
     />
+  ) : dialog.kind === "seats" ? (
+    sold ? (
+      <TeamSeatDialog
+        ctx={ctx}
+        onClose={() => setDialog(null)}
+        orgName={orgName}
+        seats={sold}
+        {...(dialog.initial !== undefined ? { initial: dialog.initial } : {})}
+      />
+    ) : null
   ) : dialog.kind === "cap" ? (
     <TeamCapDialog
       ctx={ctx}
@@ -307,4 +430,145 @@ export function useTeamSettingsMembersTab(
   );
 
   return { ...base, content, sections, ...(dialogNode ? { overlay: dialogNode } : {}) };
+}
+
+/**
+ * The seats card of an org that sells its seats itself: how many are taken of the limit and what a seat costs, the
+ * way to buy or change them, a change waiting for payment or renewal, and Stripe's portal for invoices.
+ */
+function seatSection(
+  ctx: TeamSettingsContext,
+  seats: SeatState,
+  actions: {
+    busy: "portal" | "resume" | null;
+    open: (initial?: number) => void;
+    portal: () => void;
+    refresh: () => void;
+    resume: (target: number, key: string) => void;
+  }
+): SettingsPanelSection {
+  const { m, locale } = ctx;
+  const count = (n: number) => formatCount(locale, n);
+  const price = seatPriceLine(m, locale);
+  const items: SettingsPanelItem[] = [];
+  if (!seats.subscribed && (seats.limit ?? 0) > 0) {
+    // Seats the organization was given without a seat subscription: what they are, nothing to buy or change here.
+    items.push(
+      meterItem(
+        "team.members.seats.used",
+        m.team_settings_seats_used(),
+        m.team_settings_member_seats_fact({
+          used: count(seats.occupied),
+          total: count(seats.limit ?? 0),
+        }),
+        seats.occupied,
+        seats.limit ?? 0,
+        { limit: "seats", description: m.team_settings_seats_assigned_detail() }
+      )
+    );
+  } else if (!seats.subscribed) {
+    items.push({
+      id: "team.members.seats.none",
+      title: m.team_settings_seats_none_title(),
+      description: `${m.team_settings_seats_none_detail()} ${price}`,
+      wholeDescription: true,
+      keywords: ["seats", "buy", "席位", "购买"],
+      control: {
+        type: "button",
+        label: m.team_settings_seats_buy(),
+        onPress: () => actions.open(),
+      },
+    });
+  } else {
+    const limit = seats.current;
+    items.push(
+      meterItem(
+        "team.members.seats.used",
+        m.team_settings_seats_used(),
+        m.team_settings_member_seats_fact({
+          used: count(seats.occupied),
+          total: count(limit),
+        }),
+        seats.occupied,
+        limit,
+        {
+          limit: "seats",
+          description: price,
+          keywords: ["seats", "add", "remove", "席位", "增加", "减少"],
+          ...(seats.pending
+            ? {}
+            : {
+                action: {
+                  label: m.team_settings_seats_change(),
+                  onPress: () => actions.open(),
+                },
+              }),
+        }
+      )
+    );
+    if (seats.pending) items.push(pendingItem(m, count, seats.pending, actions));
+    items.push({
+      id: "team.members.seats.billing",
+      title: m.team_settings_seats_billing(),
+      description: m.team_settings_seats_billing_detail(),
+      control: {
+        type: "button",
+        label: m.team_settings_seats_manage_billing(),
+        disabled: actions.busy === "portal",
+        onPress: actions.portal,
+      },
+    });
+  }
+  const full = seats.limit !== null && seats.limit > 0 && seats.occupied >= seats.limit;
+  const note = seats.overdue
+    ? m.team_settings_seats_past_due()
+    : full
+      ? m.team_settings_seats_full()
+      : undefined;
+  return {
+    id: "team.members.seats",
+    title: m.team_settings_seats(),
+    items,
+    ...(note ? { note } : {}),
+  };
+}
+
+/**
+ * The change under way, not confirmed yet (the server lets it go once it settles): an increase waiting for its
+ * invoice, or any other change whose answer did not land. With its key it is checked again under that key; without
+ * one the org is read again.
+ */
+function pendingItem(
+  m: Messages,
+  count: (n: number) => string,
+  pending: NonNullable<SeatState["pending"]>,
+  actions: {
+    busy: "portal" | "resume" | null;
+    refresh: () => void;
+    resume: (target: number, key: string) => void;
+  }
+): SettingsPanelItem {
+  const key = pending.key;
+  return {
+    id: "team.members.seats.pending",
+    title: pending.increase
+      ? m.team_settings_seats_pending_increase({ count: count(pending.target) })
+      : m.team_settings_seats_pending_decrease({ count: count(pending.target) }),
+    description: pending.increase
+      ? m.team_settings_seats_pending_increase_detail()
+      : m.team_settings_seats_pending_change_detail(),
+    status: {
+      label: pending.increase
+        ? m.team_settings_seats_pending_paying()
+        : m.team_settings_seats_pending_unconfirmed(),
+      color: "warning",
+      ...(actions.busy === "resume" ? { loading: true } : {}),
+    },
+    control: {
+      type: "button" as const,
+      label: m.team_settings_seats_pending_check(),
+      disabled: actions.busy === "resume",
+      onPress: key ? () => actions.resume(pending.target, key) : actions.refresh,
+    },
+  };
 }

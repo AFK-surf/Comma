@@ -412,6 +412,8 @@ pub struct TrayMenuHost {
   pub mut wid : Int
   pub mut open : Bool
   pub mut closed_at_ms : Int64
+  pub mut last_activate_reason : String
+  pub mut last_activate_since_close_ms : Int64
   pub mut last_anchor : Option[hostapi::TrayActivate]
   pub mut last_frame : (Double, Double, Double, Double)
   pub usage : TrayUsageRefresh
@@ -435,6 +437,8 @@ pub fn TrayMenuHost::new(ports~ : TrayPanelPorts = tray_panel_ports()) -> TrayMe
     wid: 0,
     open: false,
     closed_at_ms: -1L,
+    last_activate_reason: "",
+    last_activate_since_close_ms: -1L,
     last_anchor: None,
     last_frame: (0.0, 0.0, 0.0, 0.0),
     usage: TrayUsageRefresh::new(),
@@ -506,11 +510,15 @@ pub fn TrayMenuHost::on_activate(
   base_extras : comma_app::TrayMenuExtras,
   dispatch : (comma_core::CoreCmd) -> Unit,
 ) -> Bool {
+  let since = if self.closed_at_ms >= 0L { now_ms - self.closed_at_ms } else { -1L }
+  self.last_activate_since_close_ms = since
   if self.open {
+    self.last_activate_reason = "toggled_closed"
     self.hide(now_ms)
     return false
   }
-  if self.closed_at_ms >= 0L && now_ms - self.closed_at_ms >= 0L && now_ms - self.closed_at_ms < TRAY_RECLICK_DEBOUNCE_MS {
+  if since >= 0L && since < TRAY_RECLICK_DEBOUNCE_MS {
+    self.last_activate_reason = "debounced"
     return false
   }
   let _ = self.usage.on_open(now_ms, m, dispatch)
@@ -552,6 +560,7 @@ pub fn TrayMenuHost::on_activate(
     just_opened = true
   }
   if self.wid <= 0 {
+    self.last_activate_reason = "open_failed"
     if signals::untracked(fn() { self.open_sig.get() }) {
       self.open_sig.set(false)
     }
@@ -567,6 +576,7 @@ pub fn TrayMenuHost::on_activate(
   (self.ports.set_visible)(self.wid, true)
   (self.ports.ignores_mouse)(self.wid, false)
   (self.ports.focus_no_activate)(self.wid)
+  self.last_activate_reason = "opened"
   self.open = true
   self.last_anchor = Some(ev)
   self.last_frame = frame

@@ -353,6 +353,10 @@ pub struct TeamCapabilities {
   pub can_manage_models : Bool
   pub can_leave_org : Bool
   pub is_sole_owner : Bool
+  // Whether an invitation has a free seat now (None: an older server, which did not limit by seats), and whether the
+  // viewer may buy, add or remove self-serve seats (`team-admin/seats`).
+  pub can_invite : Option[Bool]
+  pub can_manage_seats : Bool
 }
 
 pub struct TeamPoolUsage {
@@ -402,6 +406,13 @@ pub struct TeamOverview {
   pub purchased_seats : Option[Int64]
   pub occupied_seats : Int64
   pub over_purchased_seats : Bool
+  // A self-serve org's seats: the most members it may have now (narrowed at once by a decrease waiting for renewal or
+  // an increase not paid yet), the count a change under way asks for and its key (an owner's or admin's, to resume
+  // it), and the Stripe status of its seat subscription (None: none runs, the first seats are bought by checkout).
+  pub seat_cap : Option[Int64]
+  pub pending_target : Option[Int64]
+  pub pending_operation_key : Option[String]
+  pub seat_subscription_status : Option[String]
   pub capabilities : TeamCapabilities
   // The model policy (None: not the viewer's to see): allowed models, default Router and Task models, as given.
   pub allowed_models : Option[Array[json::Json]]
@@ -489,6 +500,13 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
       (nullish_int(s, "purchased_seats", stp)?, nullish_int(s, "occupied_seats", stp)?.unwrap_or(0L), opt_bool(s, "over_purchased_seats", stp)?.unwrap_or(false))
     }
   }
+  let (seat_cap, pending_target, pending_operation_key) = match v.get("seats") {
+    None | Some(json::Json::Null) => (None, None, None)
+    Some(s) => {
+      let stp = path + ".seats"
+      (nullish_int(s, "seat_limit", stp)?, nullish_int(s, "pending_target", stp)?, nullish_str(s, "pending_operation_key", stp)?)
+    }
+  }
   let sp = path + ".security"
   let sso_enabled = req_bool(security, "sso_enabled", sp)?
   let allowed_domains : Array[String] = []
@@ -532,12 +550,18 @@ pub fn decode_team_overview(v : json::Json, path : String) -> Result[TeamOvervie
     purchased_seats,
     occupied_seats,
     over_purchased_seats,
+    seat_cap,
+    pending_target,
+    pending_operation_key,
+    seat_subscription_status: nullish_str(usage, "seat_subscription_status", usage_path)?,
     capabilities: TeamCapabilities::{
       can_update_org: req_bool(caps, "can_update_org", cp)?,
       can_manage_members: req_bool(caps, "can_manage_members", cp)?,
       can_manage_models: req_bool(caps, "can_manage_models", cp)?,
       can_leave_org: req_bool(caps, "can_leave_org", cp)?,
       is_sole_owner: req_bool(caps, "is_sole_owner", cp)?,
+      can_invite: opt_bool(caps, "can_invite", cp)?,
+      can_manage_seats: opt_bool(caps, "can_manage_seats", cp)?.unwrap_or(false),
     },
     allowed_models: allowed,
     default_router_model: router,
@@ -751,6 +775,38 @@ pub fn team_cap_body(cap_credits : Option[Int64]) -> Result[json::Json, String] 
     None => Ok(jobj([("reset_to_default", json::Json::Bool(true))]))
     Some(n) => if n < 0L { Err("capCredits is a whole number of credits") } else { Ok(jobj([("cap_credits", jint(n))])) }
   }
+}
+
+// --- Self-serve seats (`CommaWeb.TeamWorkspaceSeatEndpoints`) ----------------------------------------------------------
+
+pub fn team_seats_path(workspace : String) -> String {
+  team_admin_path(workspace) + "/seats"
+}
+
+/// A seat count the server takes (1..2^31-1) and, for a change of a running subscription, the key of the one intent
+/// (8–100 of `A-Za-z0-9_-`): trying that change again sends the same key, so it applies once.
+pub fn team_seats_body(quantity : Int64, operation_key : Option[String]) -> Result[json::Json, String] {
+  if quantity < 1L || quantity > 2147483647L {
+    return Err("quantity is a whole number of seats, at least 1")
+  }
+  match operation_key {
+    None => Ok(jobj([("quantity", jint(quantity))]))
+    Some(k) => if seat_operation_key_valid(k) { Ok(jobj([("quantity", jint(quantity)), ("operation_key", jstr(k))])) } else { Err("operationKey is 8 to 100 letters, digits, _ or -") }
+  }
+}
+
+pub fn seat_operation_key_valid(k : String) -> Bool {
+  if k.length() < 8 || k.length() > 100 {
+    return false
+  }
+  for i in 0..<k.length() {
+    let c = k.code_unit_at(i)
+    let ok = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D
+    if !ok {
+      return false
+    }
+  }
+  true
 }
 
 // --- A Task's always-on sandbox ------------------------------------------------------------------------------------------

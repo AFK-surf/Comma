@@ -520,6 +520,65 @@ defmodule BridgeForTeamsWeb.Dashboard.OrgTopupTest do
     assert [[5_000_000, nil, "active"]] = grant_rows(org, "pi_recovered")
   end
 
+  test "self-serve price synchronization stops recovering unsent and unknown top-up jobs",
+       %{org: org, user: user} do
+    SQL.query!(
+      BillingCore.Repo,
+      "UPDATE billing_accounts SET teams_self_serve = true, teams_subscription_required = false WHERE id = $1",
+      [org.billing_account_id]
+    )
+
+    enable(org, user)
+    StripeSandbox.set(:pay, fn _ -> {:error, :timeout} end)
+    assert {:error, :stripe_outcome_unknown} = OrgAutoTopupWorker.run(org.id, "unknown")
+    assert [_] = StripeSandbox.calls(:payment)
+
+    {package, version, lookup} = BillingCore.TeamsAccess.self_serve_seat_product()
+
+    assert {:ok, _} =
+             BillingCommerce.sync_local_pricing_catalog(
+               BridgeForTeams.TeamWorkspaceSeats.catalog()
+             )
+
+    assert {:ok, _} =
+             BillingCommerce.put_provider_price(%{
+               package_code: package,
+               package_version: version,
+               provider_lookup_key: lookup,
+               provider: "stripe",
+               provider_price_id: "price_self_serve",
+               currency: "usd",
+               amount_minor: 8_000
+             })
+
+    past = DateTime.add(SystemsClock.utc_now(), -360, :second)
+
+    SQL.query!(
+      BillingCore.Repo,
+      "UPDATE org_auto_topup_jobs SET updated_at = $2 WHERE org_id = $1",
+      [org.id, past]
+    )
+
+    assert :ok = OrgAutoTopupWorker.recover_one()
+
+    assert [%{status: "processing", failure_code: "stripe_outcome_unknown"}] =
+             OrgAutoTopupWorker.recent(org.id)
+
+    SQL.query!(
+      BillingCore.Repo,
+      "UPDATE org_auto_topup_jobs SET stripe_request_started_at = NULL, failure_code = NULL, updated_at = $2 WHERE org_id = $1",
+      [org.id, past]
+    )
+
+    assert :ok = OrgAutoTopupWorker.recover_one()
+
+    assert [%{status: "skipped", failure_code: "teams_self_serve_account"}] =
+             OrgAutoTopupWorker.recent(org.id)
+
+    assert :ok = OrgAutoTopupWorker.run(org.id, "next-charge")
+    assert [_] = StripeSandbox.calls(:payment)
+  end
+
   test "a real CFT pool debit dispatches once after the transaction commits" do
     {:ok, org} =
       BridgeForTeams.Orgs.create_org(

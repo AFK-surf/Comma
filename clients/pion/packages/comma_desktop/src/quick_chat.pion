@@ -193,11 +193,17 @@ let quick_chat_line_h : Double = 38.0 + 2.0 * comma_tokens::space_md
 // --- Pure Invar overlay window specs & ports ------------------------------------------------------------------------
 
 ///|
+// On macOS keep both panels visible to other apps while excluding them from our own display stream.
+fn quick_chat_capture(mac : Bool) -> String {
+  if mac { "\"excludeFromOwnCapture\":true" } else { "\"excludeFromCapture\":true" }
+}
+
+///|
 /// Window spec for the full-screen transparent click-through NameDrop GPU effect overlay (`invar#758` + `invar#760`).
-pub fn quick_chat_fx_spec(bounds : (Double, Double, Double, Double)) -> String {
+pub fn quick_chat_fx_spec(bounds : (Double, Double, Double, Double), mac~ : Bool = false) -> String {
   let (x, y, w, h) = bounds
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + quick_chat_fx_what + "\",\"role\":\"quick-chat-fx\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":true,\"excludeFromCapture\":true,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+  "{\"what\":\"" + quick_chat_fx_what + "\",\"role\":\"quick-chat-fx\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":true," + quick_chat_capture(mac) + ",\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
 }
 
 ///|
@@ -217,10 +223,10 @@ pub fn quick_chat_panel_rect(work : (Double, Double, Double, Double)) -> (Double
 /// Opens with `"noActivate":true` and acquires keyboard focus via `ui::window_front_here(wid, activate=false)`
 /// (`ui::window_focus_no_activate`) so macOS never activates Comma and Windows captures/restores the prior
 /// external foreground `HWND`.
-pub fn quick_chat_panel_spec(work : (Double, Double, Double, Double)) -> String {
+pub fn quick_chat_panel_spec(work : (Double, Double, Double, Double), mac~ : Bool = false) -> String {
   let (px, py, pw, ph) = quick_chat_panel_rect(work)
   let n = fn(d : Double) { d.to_string() }
-  "{\"what\":\"" + quick_chat_what + "\",\"role\":\"quick-chat\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false,\"excludeFromCapture\":true,\"x\":" + n(px) + ",\"y\":" + n(py) + ",\"w\":" + n(pw) + ",\"h\":" + n(ph) + "}"
+  "{\"what\":\"" + quick_chat_what + "\",\"role\":\"quick-chat\",\"title\":\"Quick Chat\",\"panel\":true,\"borderless\":true,\"clear\":true,\"noActivate\":true,\"level\":\"status\",\"ignoresMouseEvents\":false," + quick_chat_capture(mac) + ",\"x\":" + n(px) + ",\"y\":" + n(py) + ",\"w\":" + n(pw) + ",\"h\":" + n(ph) + "}"
 }
 
 ///|
@@ -230,7 +236,7 @@ pub let QUICK_CHAT_SILENCE_LIMIT_MS : Double = 30000.0
 
 ///|
 /// Explicit platform capability check for the full-screen transparent click-through NameDrop FX window.
-/// Invar's macOS and Windows hosts support transparent click-through `excludeFromCapture` overlays and display
+/// Invar's macOS and Windows hosts support transparent click-through overlays and display
 /// capture; Invar's Linux GTK host does not (`packages/host/DESKTOP.md:11-12`), so Linux opens only the usable
 /// interactive panel without creating a screen-blocking FX window.
 pub fn quick_chat_supports_fx_overlay(os : DesktopOs) -> Bool {
@@ -907,6 +913,7 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
     let mut eff_work = if work.2 > 0.0 && work.3 > 0.0 { work } else { full }
     active_quick_chat.v = Some(self)
 
+    let mac = self.bridge.model.platform == comma_app_state::Platform::MacOS
     // Only create the full-screen transparent click-through NameDrop FX window on hosts that support it
     // (macOS/Windows). On Linux GTK (`supports_fx == false`), open only the usable interactive panel. Nor, on Windows,
     // where there is no GPU and the device draws in software (`fx_needs_gpu` and `hostapi::thermal_throttled`): there
@@ -914,10 +921,10 @@ pub fn QuickChat::open(self : QuickChat) -> Unit {
     // and only to make a new FX window: one the last summons left that is still alive is used as it is, as a change
     // while the panel is open neither opens nor closes it.
     if self.ports.supports_fx && !(self.ports.fx_needs_gpu && hostapi::thermal_throttled()) && self.fx_wid == 0 {
-      self.fx_wid = (self.ports.open)(quick_chat_fx_spec(self.fx_bounds(full)))
+      self.fx_wid = (self.ports.open)(quick_chat_fx_spec(self.fx_bounds(full), mac~))
     }
     if self.panel_wid == 0 {
-      self.panel_wid = (self.ports.open)(quick_chat_panel_spec(eff_work))
+      self.panel_wid = (self.ports.open)(quick_chat_panel_spec(eff_work, mac~))
     }
     if self.panel_wid != 0 {
       if self.ports.supports_fx && self.fx_wid != 0 {
@@ -1439,7 +1446,7 @@ pub fn QuickChat::fx_window_tree(self : QuickChat, root : view::View) -> Unit {
   root.reacts(fn() { self.bridge.model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {
     self.hold_for_failure(st)
   }, at_start=false)
-  // What leaves of the words, where the panel showed them (`left_in_fx`: never on Windows).
+  // The transcript and hint, aligned with the interactive panel (`left_in_fx`: never on Windows).
   if self.bridge.model.platform == comma_app_state::Platform::Windows {
     return
   }
@@ -1447,6 +1454,7 @@ pub fn QuickChat::fx_window_tree(self : QuickChat, root : view::View) -> Unit {
     let _ = at
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
     .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() { if self.revealing.get() { 0.0 } else { 1.0 } }))
     .offset(view::Live::By(fn() { (self.words_at.get().0, self.words_at.get().1) }))
     .width(view::Live::By(fn() { Some(self.words_at.get().2) }))
     .height(view::Live::By(fn() { Some(self.words_at.get().3) }))

@@ -62,6 +62,9 @@ defmodule SalixAgent.InternalSessionActor do
     session_checkpoint: nil,
     round_config_cache: %SalixAgent.RoundConfigCache{},
     prompt_cache_keepalive: %SalixAgent.PromptCacheKeepalive{},
+    quick_cua: false,
+    screen_idle_timer: nil,
+    standing_memory_settled_seq: 0,
     # Start the round configuration build as soon as the actor is bound
     # (an actor born for a delivery), so it overlaps the delivery commit.
     prewarm_on_bind: false,
@@ -163,6 +166,18 @@ defmodule SalixAgent.InternalSessionActor do
     end
 
     :ok
+  end
+
+  # Called on the Agent owner. Never wait for the session actor here. It
+  # can itself be waiting for the Conversation owner that closed the Task.
+  @doc false
+  def release_quick_cua(agent_id, session_id) do
+    case SystemsRuntime.Registry.lookup(SalixAgent.Registry, key(agent_id, session_id)) do
+      [{pid, _}] -> SystemsRuntime.Proc.send(pid, :quick_cua_closed)
+      [] -> :ok
+    end
+
+    SalixAgent.DirectScreenComputerUse.release_session(agent_id, session_id, [])
   end
 
   @doc false
@@ -824,7 +839,10 @@ defmodule SalixAgent.InternalSessionActor do
 
     {result, data} =
       SalixStore.ReadScope.run(fn ->
-        prefetch_round_refresh(data)
+        # The previous round can still be active when the closing delivery arrives.
+        unless match?(%{payload: %{trusted_origin: %{"quick_cua_closed" => true}}}, entry),
+          do: prefetch_round_refresh(data)
+
         admit_conversation(data, entry)
       end)
 
@@ -955,6 +973,15 @@ defmodule SalixAgent.InternalSessionActor do
         %{control_prefetch: %Task{ref: ref}} = data
       ),
       do: noreply(%{data | control_prefetch: nil})
+
+  def handle_info(:quick_cua_closed, data) do
+    noreply(cancel_screen_idle(%{data | quick_cua: :closed}))
+  end
+
+  def handle_info({:screen_idle, token}, %{screen_idle_timer: {token, _}} = data) do
+    data = %{data | screen_idle_timer: nil}
+    noreply(if direct_screen_quiescent?(data), do: release_direct_screen(data), else: data)
+  end
 
   def handle_info(:process, data) do
     data = %{data | process_scheduled: false, wake_pending: true}
@@ -1090,14 +1117,6 @@ defmodule SalixAgent.InternalSessionActor do
     handle_dependency_event(data, token, :down, reason)
   end
 
-  # A Condensed Workspace check that finished between rounds. The next
-  # round's activation reads it (`CondensedWorkspace.Decision.reminder/2`).
-  def handle_info({ref, %{condensed_workspace_check: _} = reply}, data)
-      when SystemsRuntime.Proc.is_ref(ref) do
-    SalixAgent.CondensedWorkspace.Decision.settle(ref, reply)
-    noreply(data)
-  end
-
   def handle_info({ref, result}, data) when SystemsRuntime.Proc.is_ref(ref) and is_map(result) do
     SystemsRuntime.Proc.demonitor(ref, [:flush])
 
@@ -1120,9 +1139,20 @@ defmodule SalixAgent.InternalSessionActor do
 
   @impl true
   def terminate(_reason, data) do
+    release_direct_screen(data)
     SalixAgent.SessionResidency.unregister(SystemsRuntime.Proc.self())
     SalixAgent.RoundConfigCache.stop(data.round_config_cache)
     _ = PromptCacheKeepalive.cancel(data.prompt_cache_keepalive)
+
+    if is_integer(data.standing_memory_settled_seq) and data.standing_memory_settled_seq > 0 do
+      _ =
+        SalixAgent.StandingMemory.Scheduler.flush(
+          data.agent_id,
+          data.session_id,
+          settled_through_seq: data.standing_memory_settled_seq
+        )
+    end
+
     :ok
   end
 
@@ -1350,6 +1380,10 @@ defmodule SalixAgent.InternalSessionActor do
         # A direct round's options and result.
         ropts: [],
         result: nil,
+        # Single-activation handover shadow telemetry deduplication state.
+        handover_shadow_logged?: false,
+        handover_eval_snapshot: nil,
+        pending_handover_eval: nil,
         # The caller's runtime context (a direct round or an explicit
         # compaction), and a compaction's options, host, and continuation.
         ccontext: nil,
@@ -1503,8 +1537,12 @@ defmodule SalixAgent.InternalSessionActor do
     case resolve_round_config(ctx.data, ctx.rev.state, nil) do
       {:ok, config, data} ->
         case write_miniskills(%{ctx | data: data, config: config}, config) do
-          {:ok, ctx} -> answer(ctx, driver, {:ok, config_facts(ctx, config)})
-          {:error, reason, _ctx} -> answer(ctx, driver, {:error, reason})
+          {:ok, ctx} ->
+            {facts_map, ctx} = config_facts(ctx, config)
+            answer(ctx, driver, {:ok, facts_map})
+
+          {:error, reason, _ctx} ->
+            answer(ctx, driver, {:error, reason})
         end
 
       {:error, reason, data} ->
@@ -1703,10 +1741,27 @@ defmodule SalixAgent.InternalSessionActor do
           %{}
       end
 
-    %{
-      "prompt" => config.session_config.system_prompt,
-      "compaction" => Handover.facts(ctx.rev.state, config.llm_opts, touch)
+    already_captured? =
+      ctx.handover_shadow_logged? or not is_nil(ctx.pending_handover_eval)
+
+    {compaction, snapshot, pending_eval} =
+      Handover.eval_for_activation(ctx.rev.state, config.llm_opts, touch, %{
+        agent_id: ctx.data.agent_id,
+        session_id: ctx.data.session_id,
+        already_logged?: already_captured?,
+        system_prompt: config.session_config.system_prompt
+      })
+
+    ctx = %{
+      ctx
+      | handover_eval_snapshot: ctx.handover_eval_snapshot || snapshot,
+        pending_handover_eval: ctx.pending_handover_eval || pending_eval
     }
+
+    {%{
+       "prompt" => config.session_config.system_prompt,
+       "compaction" => compaction
+     }, ctx}
   end
 
   defp prepared_activation(%{config: nil}, _revision), do: nil
@@ -1728,6 +1783,7 @@ defmodule SalixAgent.InternalSessionActor do
   # owner's own rounds. Its caller gets the round's result, and a failure is
   # the caller's to handle, so it applies no recovery.
   defp direct_round(data, revision, context, opts) do
+    context = Map.put_new(context, :session_actor_pid, SystemsRuntime.Proc.self())
     ctx = driven(data, revision, :direct, %{ccontext: context, ropts: opts})
 
     case run(ctx, {:round_run, :normal}) do
@@ -2049,6 +2105,7 @@ defmodule SalixAgent.InternalSessionActor do
           |> retain(context)
           |> reset_session_retry()
           |> maybe_arm_prompt_cache_keepalive(ctx.llm, outcome)
+          |> maybe_schedule_standing_memory(ctx.llm, outcome)
           |> settle_round(context, outcome)
 
         answer(
@@ -2179,7 +2236,10 @@ defmodule SalixAgent.InternalSessionActor do
       }
 
       data
-      |> driven(revision, :response, %{llm: llm})
+      |> driven(revision, :response, %{
+        llm: llm,
+        handover_shadow_logged?: Map.get(pending, :handover_shadow_logged?, false)
+      })
       |> run(pending.driver, {:model, guard_response(revision, pending, response)})
       |> conclude()
     end)
@@ -2322,9 +2382,23 @@ defmodule SalixAgent.InternalSessionActor do
 
     opts =
       case ctx.config do
-        %{llm_opts: llm_opts} -> Keyword.put_new(opts, :llm_opts, llm_opts)
-        _ -> opts
+        %{llm_opts: llm_opts, session_config: %{system_prompt: system_prompt}} ->
+          opts
+          |> Keyword.put_new(:llm_opts, llm_opts)
+          |> Keyword.put_new(:system_prompt, system_prompt)
+
+        %{llm_opts: llm_opts} ->
+          Keyword.put_new(opts, :llm_opts, llm_opts)
+
+        _ ->
+          opts
       end
+
+    opts =
+      opts
+      |> Keyword.put_new(:shadow_eval_logged?, ctx.handover_shadow_logged?)
+      |> Keyword.put_new(:last_eval_snapshot, ctx.handover_eval_snapshot)
+      |> Keyword.put_new(:pending_shadow_eval, ctx.pending_handover_eval)
 
     Handover.host(context, state, opts)
   end
@@ -2354,7 +2428,18 @@ defmodule SalixAgent.InternalSessionActor do
 
   # Archiving writes the session again behind the committed revision; the
   # next step reads the archived state once.
-  defp with_chost(ctx, chost), do: %{ctx | chost: chost, rev: chost.context[:revision]}
+  defp with_chost(ctx, chost) do
+    logged? = ctx.handover_shadow_logged? or Map.get(chost, :shadow_eval_logged?, false)
+
+    %{
+      ctx
+      | chost: chost,
+        rev: chost.context[:revision],
+        handover_shadow_logged?: logged?,
+        pending_handover_eval: if(logged?, do: nil, else: Map.get(chost, :pending_shadow_eval)),
+        handover_eval_snapshot: ctx.handover_eval_snapshot || Map.get(chost, :last_eval_snapshot)
+    }
+  end
 
   # The newest keepalive that the provider confirmed, with the generation it
   # touched: `{at_ms, generation}` or `nil`.
@@ -2416,9 +2501,23 @@ defmodule SalixAgent.InternalSessionActor do
 
       # A model call is running; the driver continues when it answers.
       :await ->
+        emitted? =
+          if not ctx.handover_shadow_logged? and is_map(ctx.pending_handover_eval) do
+            Handover.emit_shadow_eval(ctx.pending_handover_eval)
+            true
+          else
+            ctx.handover_shadow_logged?
+          end
+
         data = retain(data, ctx.rev)
         "model" = driver["phase"]
-        %{data | pending_llm: Map.put(data.pending_llm, :driver, driver)}
+
+        pending_llm =
+          data.pending_llm
+          |> Map.put(:driver, driver)
+          |> Map.put(:handover_shadow_logged?, emitted?)
+
+        %{data | pending_llm: pending_llm}
 
       {:apply_recovery, recovery} ->
         apply_recovery(ctx, recovery).data
@@ -2554,10 +2653,11 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp prefetch_round_refresh(
          %{
-           round_config_cache: %{current: %{role: "router"} = snapshot},
+           round_config_cache: %{current: %{role: role} = snapshot},
            revision: %Revision{state: session}
          } = data
-       ) do
+       )
+       when role == "router" or (role == "worker" and data.quick_cua == true) do
     SalixAgent.RoundConfig.prefetch_round_refresh(
       data.agent_id,
       snapshot,
@@ -2568,6 +2668,7 @@ defmodule SalixAgent.InternalSessionActor do
   defp prefetch_round_refresh(_data), do: :ok
 
   defp resolve_round_config(data, projected, _previous) do
+    data = cancel_screen_idle(data)
     context = round_config_context(projected)
     miniskill_deadline = SystemsClock.monotonic_time(:millisecond) + 1_000
 
@@ -2576,16 +2677,26 @@ defmodule SalixAgent.InternalSessionActor do
            round_snapshot_builder(data.agent_id, context)
          ) do
       {:ok, snapshot, cache} ->
-        data = %{data | round_config_cache: cache}
+        direct = SalixAgent.RoundConfig.quick_cua_worker?(snapshot.role, context)
+
+        mode =
+          if data.quick_cua == :closed or
+               (direct and SalixAgent.RoundConfig.quick_cua_closed?(context)),
+             do: :closed,
+             else: direct
+
+        data = %{data | round_config_cache: cache, quick_cua: mode}
 
         miniskills =
-          SalixAgent.MiniskillSelector.start(
-            projected,
-            snapshot.session_config,
-            data.agent_id,
-            data.session_id,
-            miniskill_deadline
-          )
+          unless direct do
+            SalixAgent.MiniskillSelector.start(
+              projected,
+              snapshot.session_config,
+              data.agent_id,
+              data.session_id,
+              miniskill_deadline
+            )
+          end
 
         with {:ok, snapshot} <-
                SalixAgent.RoundConfig.join_round_refresh(data.agent_id, snapshot, context),
@@ -2595,7 +2706,8 @@ defmodule SalixAgent.InternalSessionActor do
                  snapshot,
                  context
                ) do
-          event = SalixAgent.MiniskillSelector.finish(miniskills, config.session_config)
+          event =
+            miniskills && SalixAgent.MiniskillSelector.finish(miniskills, config.session_config)
 
           config = put_in(config.session_config[:miniskill_timing], event && event["timing"])
 
@@ -2603,7 +2715,9 @@ defmodule SalixAgent.InternalSessionActor do
            %{data | round_config_cache: %{cache | current: snapshot}}}
         else
           {:error, reason} ->
-            SalixAgent.MiniskillSelector.finish(miniskills, snapshot.session_config)
+            if miniskills,
+              do: SalixAgent.MiniskillSelector.finish(miniskills, snapshot.session_config)
+
             {:error, reason, data}
         end
 
@@ -2775,13 +2889,132 @@ defmodule SalixAgent.InternalSessionActor do
 
   defp noreply(data) do
     data = maybe_schedule_process(data)
-    {:noreply, data, :infinity}
+    {:noreply, maybe_release_direct_screen_if_quiescent(data), :infinity}
   end
 
   defp reply(response, data) do
     data = maybe_schedule_process(data)
+
+    data =
+      case response do
+        {:ok, _, :round_boundary} -> cancel_screen_idle(data)
+        {:ok, _, {:llm_pending, _}} -> cancel_screen_idle(data)
+        {:ok, _, {:async_tools_started, _}} -> cancel_screen_idle(data)
+        _ -> maybe_release_direct_screen_if_quiescent(data)
+      end
+
     {:reply, response, data, :infinity}
   end
+
+  defp maybe_release_direct_screen_if_quiescent(data) do
+    cond do
+      not SalixAgent.DirectScreenComputerUse.session_tracked?(data.agent_id, data.session_id) ->
+        cancel_screen_idle(data)
+
+      data.quick_cua == :closed ->
+        release_direct_screen(data)
+
+      data.quick_cua == true and is_nil(data.revision) and idle?(data) ->
+        release_direct_screen(data)
+
+      not direct_screen_quiescent?(data) ->
+        cancel_screen_idle(data)
+
+      data.quick_cua != true ->
+        release_direct_screen(data)
+
+      data.screen_idle_timer != nil ->
+        data
+
+      true ->
+        # One timer per idle call with a lease. Read-only messages never extend it.
+        token = SystemsRuntime.Proc.make_ref()
+
+        ms =
+          case SystemsRuntime.get_env(:salix_agent, :quick_cua_idle_ms) do
+            n when is_integer(n) and n in 1..90_000 -> n
+            _ -> 90_000
+          end
+
+        timer = SystemsClock.send_after(SystemsRuntime.Proc.self(), {:screen_idle, token}, ms)
+        %{data | screen_idle_timer: {token, timer}}
+    end
+  end
+
+  defp cancel_screen_idle(%{screen_idle_timer: nil} = data), do: data
+
+  defp cancel_screen_idle(%{screen_idle_timer: {_, timer}} = data) do
+    SystemsClock.cancel_timer(timer)
+    %{data | screen_idle_timer: nil}
+  end
+
+  defp release_direct_screen(data) do
+    data = cancel_screen_idle(data)
+
+    SalixAgent.DirectScreenComputerUse.release_session(
+      data.agent_id,
+      data.session_id,
+      actor_pid: SystemsRuntime.Proc.self()
+    )
+
+    if data.quick_cua == true, do: %{data | quick_cua: false}, else: data
+  end
+
+  @direct_screen_passive_work_reasons MapSet.new([
+                                        "wait_deadline",
+                                        "external_callback_tool_call",
+                                        "capability_deadline"
+                                      ])
+
+  defp maybe_release_direct_screen_on_terminal_error(%{quick_cua: true} = data),
+    do: release_direct_screen(data)
+
+  defp maybe_release_direct_screen_on_terminal_error(
+         %{
+           wake_pending: false,
+           process_scheduled: false,
+           pending_llm: nil,
+           llm_retry_timer: nil,
+           session_retry_timer: nil,
+           admission_retry_timer: nil,
+           pending_async_tools: pending,
+           pending_async_tool_commits: commits
+         } = data
+       )
+       when map_size(pending) == 0 and map_size(commits) == 0,
+       do: release_direct_screen(data)
+
+  defp maybe_release_direct_screen_on_terminal_error(data), do: data
+
+  defp direct_screen_quiescent?(%{
+         wake_pending: false,
+         process_scheduled: false,
+         pending_llm: nil,
+         llm_retry_timer: nil,
+         session_retry_timer: nil,
+         admission_retry_timer: nil,
+         pending_async_tools: pending,
+         pending_async_tool_commits: commits,
+         revision: revision
+       })
+       when map_size(pending) == 0 and map_size(commits) == 0 do
+    case revision do
+      %Revision{pending: pending_commit} when not is_nil(pending_commit) ->
+        false
+
+      %Revision{state: state} ->
+        is_nil(InternalSession.llm_retry_at_ms(state)) and
+          Enum.all?(
+            InternalSession.work_reasons(state),
+            &MapSet.member?(@direct_screen_passive_work_reasons, &1)
+          )
+
+      _ ->
+        false
+    end
+  end
+
+  defp direct_screen_quiescent?(_data), do: false
 
   defp idle?(%{llm_retry_timer: timer}) when not is_nil(timer), do: false
 
@@ -2859,6 +3092,33 @@ defmodule SalixAgent.InternalSessionActor do
   defp maybe_arm_prompt_cache_keepalive(data, _llm, _outcome),
     do: cancel_prompt_cache_keepalive(data)
 
+  defp maybe_schedule_standing_memory(data, %{pending: %{role: "router"}}, :final) do
+    settled_seq = last_seq_of(data)
+
+    if is_integer(settled_seq) and settled_seq > 0 do
+      _ =
+        SalixAgent.StandingMemory.Scheduler.schedule(
+          data.agent_id,
+          data.session_id,
+          settled_through_seq: settled_seq
+        )
+
+      %{
+        data
+        | standing_memory_settled_seq: max(data.standing_memory_settled_seq || 0, settled_seq)
+      }
+    else
+      data
+    end
+  end
+
+  defp maybe_schedule_standing_memory(data, _llm, _outcome), do: data
+
+  defp last_seq_of(%{revision: %Revision{state: state}}) when not is_nil(state),
+    do: InternalSession.get(state, :last_seq) || 0
+
+  defp last_seq_of(_data), do: 0
+
   defp generation_of(%{revision: %Revision{state: state}}) when not is_nil(state),
     do: InternalSession.get(state, :summary_sequence) || 0
 
@@ -2893,6 +3153,11 @@ defmodule SalixAgent.InternalSessionActor do
   defp do_apply_session_recovery(data, %Recovery{action: :continue, checkpoint: checkpoint})
        when not is_nil(checkpoint) do
     cancel_session_retry_timer(data) |> Map.put(:session_recovery, checkpoint)
+  end
+
+  defp do_apply_session_recovery(data, %Recovery{action: :error}) do
+    data = reset_session_retry(data)
+    maybe_release_direct_screen_on_terminal_error(data)
   end
 
   defp do_apply_session_recovery(data, %Recovery{}),
@@ -4119,7 +4384,8 @@ defmodule SalixAgent.InternalSessionActor do
   defp runtime_context(data) do
     context = %{
       agent_id: data.agent_id,
-      session_id: data.session_id
+      session_id: data.session_id,
+      session_actor_pid: SystemsRuntime.Proc.self()
     }
 
     case data.revision do

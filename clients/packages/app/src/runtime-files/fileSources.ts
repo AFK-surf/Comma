@@ -1,5 +1,6 @@
 import { chatAttachmentDownloadMaxBytes } from "@comma/chat-contract";
 import type { CallFn, FileSource } from "@comma/core-client";
+import { taskFileOwner } from "@comma/core/chat";
 
 /**
  * A file of a message. An attachment keeps its original conversation as the byte authority. A file the person sent
@@ -45,13 +46,16 @@ export const groupFileSource = (
   groupId: string,
   conversationId: string,
   path: string
-): FileSource => ({
-  source: "group-file",
-  group: groupId,
-  path,
-  // A Task together's file is read through that Task's own route.
-  ...(path.startsWith("/task/") ? { task: conversationId } : {}),
-});
+): FileSource => {
+  const task = taskFileOwner(path, conversationId);
+  return {
+    source: "group-file",
+    group: groupId,
+    path,
+    // A Task together's file is read through that Task's own route.
+    ...(task ? { task } : {}),
+  };
+};
 
 /** Where the core reads the bytes of a message's file: its attachment, or the upload the person sent with it. */
 export const conversationFileSource = (source: ConversationFileSource): FileSource =>

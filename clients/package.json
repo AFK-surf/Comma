@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "prepare": "pnpm i18n:compile && node scripts/generate-native-capability-artifacts.mjs && (sh ../scripts/git-hooks/install.sh 2>/dev/null || true)",
+    "prepare": "node scripts/prepare.mjs && (sh ../scripts/git-hooks/install.sh 2>/dev/null || true)",
     "i18n:compile": "pnpm --filter @comma/i18n compile",
     "i18n:check": "pnpm --filter @comma/i18n check",
     "dev:admin": "pnpm --filter @comma/admin dev",

@@ -23,6 +23,7 @@
 // with it: the view closed, the decoder closed, its timers off.
 
 import "comma_app"
+import "comma_app_state"
 import "comma_core"
 import "comma_mesh"
 import "comma_protocol"
@@ -48,6 +49,8 @@ pub struct ScreenWay {
   open : (String, String, String, String, (Bytes) -> Unit, (String, String) -> Unit) -> Int
   write : (Int, Bytes) -> Unit
   close : (Int) -> Unit
+  screens : (Int) -> Array[comma_core::ListedScreen]
+  shutdown : (Int, String, (Bool) -> Unit) -> Unit
   listed : (Int) -> json::Json
   debug : (String, String, String, Array[(String, String)], (Bytes) -> Unit, (String, String) -> Unit, (Int64) -> Unit) -> Int
   finish : (Int) -> Unit
@@ -132,7 +135,9 @@ pub struct ScreenView {
   // The device's instance it first showed (its station's listing), asked for whenever it opens again: another in its
   // place is refused (`409`), not shown as this one.
   mut bound_instance : String
-  // Whether an agent's lease on the device lasts, as its station last said (None: not said).
+  shortcuts : Map[String, Bool]
+  // The same instance keeps its last reported pose and lease across reconnects.
+  pose : signals::Signal[String]
   agent : signals::Signal[Option[Bool]]
   // What the person (or a lease) wants of the open view, Watch or Control, and the one `control` frame sent for it and
   // not yet said back by its station: never a second while one is (the one wanted then is sent once it is said back).
@@ -167,7 +172,7 @@ pub fn ScreenView::new(way : ScreenWay, device : String, task : String, screen :
     stream: None, node: None, call: -1, gen: 0, reader: comma_mesh::ScreenFrameReader::new(), picture: (0, 0),
     shown: false, live: false, tries: 0, says: false, quiet: 0, silent: false, switches: None, opened: false, ended_said: None,
     closed: false, cancel_wait: fn() { () }, cancel_tick: fn() { () }, input: None, held: [], pending: 0, stalled: 0, codec: "",
-    played: false, failures: 0, let_go: 0, bound_instance: "", agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [],
+    played: false, failures: 0, let_go: 0, bound_instance: "", pose: signals::signal(""), shortcuts: Map::new(), agent: signals::signal(None), want_control: false, control_in_flight: None, debugs: Map::new(), apps: [],
     gone: false,
   }
 }
@@ -381,6 +386,7 @@ fn ScreenView::unhold(self : ScreenView, what : String) -> Unit {
 /// What is held down on the computer let go of (`letGo`): its buttons alone, or its keys too. A device's finger lifts
 /// where it last was: its move waiting for the next frame is dropped first, none after its lift.
 fn ScreenView::let_go(self : ScreenView, buttons_only : Bool) -> Unit {
+  if !buttons_only { self.shortcuts.clear() }
   if self.touch && self.holds("button:0") {
     match self.input { Some(f) => f.drop(); None => () }
   }
@@ -481,6 +487,7 @@ fn ScreenView::keyed(self : ScreenView, k : ui::KeyIn) -> Unit {
     ui::KeyIn::Text(t) => self.typed(t)
     ui::KeyIn::Key(down, key, code, mods) => {
       match self.input { Some(f) => f.now(); None => () }
+      if self.touch && self.device_shortcut(down, code, mods) { return }
       if down {
         self.hold("key:" + code, if self.touch { device_key(false, key, code, 0) } else { screen_key(false, key, code, 0) })
       } else {
@@ -623,6 +630,7 @@ fn ScreenView::bytes(self : ScreenView, b : Bytes) -> Unit {
 }
 
 fn ScreenView::state(self : ScreenView, st : comma_mesh::ScreenState) -> Unit {
+  if ["open", "closed", "book"].contains(st.pose) { self.pose.set(st.pose) }
   if st.alive {
     self.says = true
   }
@@ -976,13 +984,31 @@ pub fn remote_screen_port(way : ScreenWay, codecs~ : () -> Array[String] = scree
       }
     },
     copied: fn(device : String) { match of(device) { Some(v) => v.copies.get(); None => (0, false) } },
+    press: fn(device : String, screen : String, action : String) {
+      match of(device) { Some(v) if v.screen == screen => v.device_press(action); _ => () }
+    },
+    shutdown: fn(device : String, screen : String, instance : String, done : (Bool) -> Unit) {
+      match of(device) {
+        Some(v) if v.screen == screen && v.call >= 0 && v.bound_instance == instance && instance != "" =>
+          (way.shutdown)(v.call, instance, done)
+        _ => done(false)
+      }
+    },
     facts: fn(device : String) {
       match of(device) {
         Some(v) => {
           let _ = v.now.get()
           let listed = if v.call >= 0 { (v.way.listed)(v.call) } else { json::Json::Null }
           let phone = match listed.get("phone") { Some(json::Json::Bool(b)) => b; _ => false }
-          comma_app::ScreenFacts::{ agent: v.agent.get(), phone, can_control: v.drives_here() && (!v.touch || v.bound_instance != "") }
+          let choices : Array[comma_app_state::ScreenChoice] = []
+          if v.call >= 0 {
+            for row in (way.screens)(v.call) {
+              if row.id != v.screen || row.instance == v.bound_instance {
+                choices.push(screen_choice(row))
+              }
+            }
+          }
+          comma_app::ScreenFacts::{ choices, pose: v.pose.get(), agent: v.agent.get(), phone, can_control: v.drives_here() && (!v.touch || v.bound_instance != "") }
         }
         None => comma_app::screen_facts_none()
       }
@@ -1143,6 +1169,14 @@ pub fn core_screen_way(core : comma_core::Core, dispatch : (comma_core::CoreCmd)
         dispatch(comma_core::CoreCmd::DuplexClose(key))
       }
     },
+    screens: fn(id : Int) {
+      match core.station_duplex(key_of(id)) { Some(d) => d.screens; None => [] }
+    },
+    shutdown: fn(id : Int, instance : String, done : (Bool) -> Unit) {
+      let source = key_of(id)
+      let job = add("screen-shutdown-", fn(_b : Bytes) { () }, fn(code : String, _why : String) { done(code == "") }, fn(_n : Int64) { () })
+      dispatch(comma_core::CoreCmd::CloseScreenDevice(job.key, source, instance))
+    },
     listed: fn(id : Int) {
       match core.station_duplex(key_of(id)) {
         Some(d) => d.listed
@@ -1183,4 +1217,59 @@ fn drop_view(views : Array[CoreView], id : Int) -> Unit {
 /// The sidebar's screens on `way`; None where the app has no way to a station's screen (the panel says so).
 pub fn install_remote_screen(way : Option[ScreenWay], files~ : Option[ScreenFiles] = None) -> Unit {
   comma_app::set_screen_view(match way { Some(w) => Some(remote_screen_port(w, files~)); None => None })
+}
+
+fn screen_choice(row : comma_core::ListedScreen) -> comma_app_state::ScreenChoice {
+  comma_app_state::ScreenChoice::{ id: row.id, title: row.title, agent: row.agent, instance: row.instance, closable: row.closable, buttons: row.buttons, poses: row.poses }
+}
+
+fn ScreenView::device_actions(self : ScreenView) -> Array[String] {
+  if !self.touch || !self.control.untracked() || self.call < 0 || self.bound_instance == "" || self.closed { return [] }
+  let row = comma_core::listed_screen(self.screen, (self.way.listed)(self.call))
+  if row.instance != self.bound_instance { return [] }
+  screen_choice(row).actions(true, self.pose.untracked())
+}
+
+fn ScreenView::device_press(self : ScreenView, action : String) -> Unit {
+  if !self.device_actions().contains(action) { return }
+  if action == "home" || action == "lock" {
+    let home = action == "home"
+    for down in [true, false] {
+      self.send(device_key(down, if home { "h" } else { "l" }, if home { "KeyH" } else { "KeyL" }, if home { ui::key_in_meta | ui::key_in_shift } else { ui::key_in_meta }))
+    }
+    return
+  }
+  for pair in comma_app_state::screen_poses {
+    if pair.1 == action {
+      self.send(json::Json::obj([("t", json::Json::Str("pose")), ("name", json::Json::Str(pair.0))]))
+      return
+    }
+  }
+  self.send(json::Json::obj([("t", json::Json::Str("device")), ("name", json::Json::Str(action))]))
+}
+
+fn ScreenView::device_shortcut(self : ScreenView, down : Bool, code : String, mods : Int) -> Bool {
+  let held = self.shortcuts.get(code) is Some(_)
+  if !down {
+    self.shortcuts.remove(code)
+    return held
+  }
+  let primary = if desktop_os() == DesktopOs::MacOS { ui::key_in_meta } else { ui::key_in_ctrl }
+  let action = match code {
+    "KeyH" => "home"
+    "KeyL" => "lock"
+    "ArrowUp" => "volume_up"
+    "ArrowDown" => "volume_down"
+    "ArrowRight" => "rotate"
+    _ => return false
+  }
+  if mods != (if action == "home" { primary | ui::key_in_shift } else { primary }) || !self.device_actions().contains(action) {
+    self.shortcuts.remove(code)
+    return false
+  }
+  if !held {
+    self.shortcuts.set(code, true)
+    self.device_press(action)
+  }
+  true
 }

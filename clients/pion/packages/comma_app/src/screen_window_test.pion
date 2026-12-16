@@ -1,0 +1,148 @@
+// A computer's screen in a desktop window of its own (DeviceScreenPanel.tsx, ScreenStreamPanel.tsx, screenWindows.ts)
+// over a window host scripted here: Open in window, the tab's notice while it shows there, Show window, Move back, and
+// no button where windows cannot open.
+
+import "comma_app_state"
+import "comma_i18n"
+import "signals"
+import "ui"
+import "view"
+
+struct SwHost {
+  shown : Array[(String, Double, Double)]
+  open : signals::Signal[Array[String]]
+  backs : Array[String]
+}
+
+fn sw_host() -> SwHost {
+  SwHost::{ shown: [], open: signals::signal([]), backs: [] }
+}
+
+fn SwHost::windows(self : SwHost) -> ScreenWindows {
+  ScreenWindows::{
+    show: fn(key, _tab, w, h) {
+      self.shown.push((key, w, h))
+      let now = self.open.untracked()
+      if !now.contains(key) {
+        let next = now.copy()
+        next.push(key)
+        self.open.set(next)
+      }
+    },
+    elsewhere: fn(key) { self.open.get().contains(key) },
+    back: fn(key) {
+      self.backs.push(key)
+      let next : Array[String] = []
+      for k in self.open.untracked() {
+        if k != key { next.push(k) }
+      }
+      self.open.set(next)
+    },
+  }
+}
+
+fn sw_rig(sc : ScriptedScreen, m : comma_app_state::AppModel) -> ui::Tester {
+  set_locale(comma_i18n::Locale::En)
+  set_screen_view(Some(sc.port()))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_device_prefs(root, m)
+    let layer = own_layer(root, None)
+    side_screen_place(root, Frame::{ layer, model: m }, comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "display", apps: [] })
+  }, w=480.0, h=360.0)
+  t.set_a11y(true)
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.shows.v = true
+  t.run_for(200.0)
+  t
+}
+
+test "screen window size: the picture 960 on its long side under the toolbar; 16:10 where its shape is not known" {
+  debug_assert(screen_window_size(1600.0 / 1000.0, 48.0) == (960.0, 648.0), "a 16:10 display")
+  debug_assert(screen_window_size(0.5, 48.0) == (480.0, 1008.0), "a phone held upright: 960 high")
+  debug_assert(screen_window_size(0.0, 48.0) == (960.0, 648.0), "not known yet: 16:10")
+}
+
+test "P-146: Open in window shows the screen in a window of its own; its tab says so; Show window brings it forward; Move back brings it back" {
+  let host = sw_host()
+  set_screen_windows(Some(host.windows()))
+  let sc = scripted_screen()
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  let t = sw_rig(sc, m)
+  let open = msg("remote_screen_open_window")
+  debug_assert(t.query(view::Role::Button, label=open) is Some(_) && t.find(msg("remote_screen_live")).is_some(), "the screen in its tab, Open in window by its tools")
+  t.click(view::Role::Button, label=open)
+  t.run_for(300.0)
+  debug_assert(host.shown.length() == 1 && host.shown[0].0.starts_with("ws-one|") && host.shown[0].1 == 960.0, "one window, of the screen's shape, in this workspace")
+  debug_assert(t.find(msg("remote_screen_in_window_title")).is_some() && t.find(msg("remote_screen_live")).is_none() && t.query(view::Role::Button, label=open) is None, "the tab says where it is; the screen shows in one place only")
+  t.click(view::Role::Button, label=msg("window_show"))
+  t.run_for(300.0)
+  debug_assert(host.shown.length() == 2 && host.shown[1].0 == host.shown[0].0 && host.open.untracked().length() == 1, "Show window: the same window, brought forward")
+  t.click(view::Role::Button, label=msg("window_move_back_here"))
+  t.run_for(300.0)
+  debug_assert(host.backs == [host.shown[0].0] && t.find(msg("remote_screen_in_window_title")).is_none() && t.find(msg("remote_screen_live")).is_some(), "Move back: the window gone, the screen in its tab")
+  // (closed by the system: the same)
+  t.click(view::Role::Button, label=open)
+  t.run_for(300.0)
+  host.open.set([])
+  t.run_for(300.0)
+  debug_assert(t.find(msg("remote_screen_live")).is_some() && t.query(view::Role::Button, label=open) is Some(_), "the window closed by the system: the screen back in its tab")
+  t.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
+}
+
+test "P-146: no Open in window where windows cannot open (the browser, the phone) or outside a workspace" {
+  let sc = scripted_screen()
+  set_screen_windows(None)
+  let m = comma_app_state::AppModel::new(tasks=[])
+  m.ui.workspace_id.set("ws-one")
+  let t = sw_rig(sc, m)
+  debug_assert(t.query(view::Role::Button, label=msg("remote_screen_open_window")) is None && t.find(msg("remote_screen_live")).is_some(), "no host: the screen in its tab, no button")
+  t.dispose()
+  set_screen_windows(Some(sw_host().windows()))
+  let m2 = comma_app_state::AppModel::new(tasks=[])
+  let t2 = sw_rig(sc, m2)
+  debug_assert(t2.query(view::Role::Button, label=msg("remote_screen_open_window")) is None, "outside a workspace: no button")
+  t2.dispose()
+  set_screen_windows(None)
+  set_screen_view(None)
+}
+
+test "P-146: a screen's own window shows that screen only and gives it back even with no stream; the sidebar still picks" {
+  set_locale(comma_i18n::Locale::En)
+  let sc = scripted_screen()
+  sc.now.set(ScreenNow::ScreenLive)
+  sc.facts.set(ScreenFacts::{ ..screen_facts_none(), agent: Some(true) })
+  set_screen_view(Some(sc.port()))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let tab = comma_app_state::ScreenTab::{ device: "dev_1", task: "", screen: "simulator:A", apps: [] }
+  let side = screen_rig(sc, "", screen="simulator:A", m~)
+  side.set_a11y(true)
+  side.run_for(200.0)
+  debug_assert(side.query(view::Role::Button, label=msg("remote_screen_devices")) is Some(_), "the sidebar: another screen may be chosen")
+  side.dispose()
+  let backs : Array[Int] = []
+  let rig = fn() {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      let _ = root.fill()
+      follow_device_prefs(root, m)
+      desktop_screen_page(root, m, tab, fn() { backs.push(1) })
+    }, w=480.0, h=360.0)
+    t.set_a11y(true)
+    t.run_for(200.0)
+    t
+  }
+  let w = rig()
+  debug_assert(w.query(view::Role::Button, label=msg("remote_screen_devices")) is None, "its window: no other screen chosen there")
+  w.click(view::Role::Button, label=msg("window_move_back"))
+  debug_assert(backs.length() == 1, "Move back")
+  w.dispose()
+  // (no stream mounted: the toolbar still gives it back)
+  set_screen_view(None)
+  let w2 = rig()
+  w2.click(view::Role::Button, label=msg("window_move_back"))
+  debug_assert(backs.length() == 2, "Move back with no stream")
+  w2.dispose()
+}

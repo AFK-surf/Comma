@@ -642,7 +642,7 @@ const makeIssueCreditsModel = (options: {
       loading,
       readInto(
         failures,
-        api.listPackageVersions,
+        api.listWorkspaceCreditPackageVersions,
         messages.admin_packages_load_error(),
         (packages) =>
           SubscriptionRef.update(

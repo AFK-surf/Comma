@@ -84,6 +84,8 @@ export function meetingSubmissionError(
         return messages.meeting_submission_account_inactive({}, { locale });
       if (reason === "missing_account")
         return messages.meeting_submission_account_missing({}, { locale });
+      if (reason === "model_not_in_plan")
+        return messages.chat_billing_model_not_in_plan({}, { locale });
       return messages.meeting_submission_billing_unavailable({}, { locale });
     }
     if (error.status === 429 || error.code === "rate_limited")

@@ -174,18 +174,80 @@ defmodule Salix.Bindings.IMUserAccounts do
   """
   @spec member_connect?(String.t(), String.t()) :: boolean()
   def member_connect?(provider, group_id) do
-    alias_name = member_alias(provider)
-    require_dir_email? = require_directory_email_match?(group_id)
-
-    privacy?(group_id) == false and
-      Enum.any?(OAuthBindings.list(group_id), fn binding ->
-        binding["provider"] == provider and binding["alias"] == alias_name and
-          binding["enabled"] != false and
-          organization_app_grant?(binding["connection_id"], require_dir_email?)
-      end)
+    member_connect_status(provider, group_id) == {:ok, true}
   end
 
-  defp organization_app_grant?(connection_id, require_dir_email?) when is_binary(connection_id) do
+  @doc """
+  Honest status variant of `member_connect?/2` that propagates governance,
+  org policy, binding-list, and OAuth storage read errors instead of collapsing
+  them to `false`. Reads each matching target-provider connection at most once.
+  """
+  @spec member_connect_status(String.t(), String.t()) :: {:ok, boolean()} | {:error, term()}
+  def member_connect_status(provider, group_id) do
+    with {:ok, governed} <- governance(group_id) do
+      if governed == :privacy do
+        {:ok, false}
+      else
+        {require_dir_email?, policy_error} =
+          case SalixStore.OAuth.LarkSuite.OrgPolicy.for_group(group_id) do
+            {:ok, :not_team} -> {false, nil}
+            {:ok, {:team, %{require_directory_email_match: value}}} -> {value, nil}
+            {:error, reason} -> {true, {:org_policy_unavailable, reason}}
+          end
+
+        alias_name = member_alias(provider)
+
+        case OAuthBindings.list_records_with_status(group_id) do
+          {:error, reason} ->
+            {:error, reason}
+
+          {list_status, bindings_list} ->
+            eval_member_bindings(
+              bindings_list,
+              provider,
+              alias_name,
+              require_dir_email?,
+              policy_error || if(list_status == :partial, do: :partial_bindings)
+            )
+
+          {:partial, bindings_list, errors} ->
+            eval_member_bindings(
+              bindings_list,
+              provider,
+              alias_name,
+              require_dir_email?,
+              policy_error || {:partial_bindings, errors}
+            )
+        end
+      end
+    end
+  end
+
+  defp eval_member_bindings(bindings, provider, alias_name, require_dir_email?, initial_error) do
+    matching =
+      Enum.filter(bindings, fn binding ->
+        binding["provider"] == provider and binding["alias"] == alias_name and
+          binding["enabled"] != false
+      end)
+
+    result =
+      Enum.reduce_while(matching, {:ok, false, initial_error}, fn binding, {_ok, false, err} ->
+        case organization_app_grant_status(binding["connection_id"], require_dir_email?) do
+          {:ok, true} -> {:halt, {:ok, true, nil}}
+          {:ok, false} -> {:cont, {:ok, false, err}}
+          {:error, reason} -> {:cont, {:ok, false, err || reason}}
+        end
+      end)
+
+    case result do
+      {:ok, true, _} -> {:ok, true}
+      {:ok, false, nil} -> {:ok, false}
+      {:ok, false, reason} -> {:error, reason}
+    end
+  end
+
+  defp organization_app_grant_status(connection_id, require_dir_email?)
+       when is_binary(connection_id) do
     case SalixStore.OAuth.get(connection_id) do
       {:ok,
        %{
@@ -193,14 +255,20 @@ defmodule Salix.Bindings.IMUserAccounts do
          "comma_member" => %{"user_id" => uid, "workspace_id" => wid}
        } = conn}
       when is_binary(uid) and uid != "" and is_binary(wid) and wid != "" ->
-        not require_dir_email? or conn["verification_method"] == "device_directory_email"
+        {:ok, not require_dir_email? or conn["verification_method"] == "device_directory_email"}
 
-      _ ->
-        false
+      {:ok, _other} ->
+        {:ok, false}
+
+      {:error, :not_found} ->
+        {:ok, false}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
-  defp organization_app_grant?(_connection_id, _require_dir_email?), do: false
+  defp organization_app_grant_status(_connection_id, _require_dir_email?), do: {:ok, false}
 
   # The options the token resolves with: none for an account `list/3` gives
   # the read; in a `privacy` Group, the one binding read for the person,
@@ -424,8 +492,6 @@ defmodule Salix.Bindings.IMUserAccounts do
         error
     end
   end
-
-  defp privacy?(group_id), do: match?({:ok, :privacy}, governance(group_id))
 
   defp field(acting, key) when is_map(acting), do: acting[key]
   defp field(_acting, _key), do: nil

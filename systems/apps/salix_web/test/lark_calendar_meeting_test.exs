@@ -147,6 +147,18 @@ defmodule Salix.Bindings.LarkCalendarMeetingTest do
       end
     end
 
+    defp answer("GET", "/open-apis/contact/v3/users/" <> open_id, _request) do
+      decoded = URI.decode(open_id)
+
+      ok(%{
+        "user" => %{
+          "open_id" => decoded,
+          "name" => decoded,
+          "status" => %{"is_activated" => true}
+        }
+      })
+    end
+
     defp answer("GET", "/open-apis/im/v1/chats/oc_team", _request),
       do:
         ok(%{

@@ -1,8 +1,7 @@
 defmodule SalixAgent.CondensedWorkspaceTest do
   use SystemsClock.Case, async: false
 
-  alias SalixAgent.{CondensedWorkspace, DecideFixture, InternalSession}
-  alias SalixAgent.CondensedWorkspace.Decision
+  alias SalixAgent.CondensedWorkspace
   alias SalixStore.CondensedWorkspaces
 
   @session_id "ses1_0000000000000000981"
@@ -63,50 +62,6 @@ defmodule SalixAgent.CondensedWorkspaceTest do
       assert {[notice], %{}} = CondensedWorkspace.prepare(session, off, known)
       assert notice["content"] =~ "now disabled"
       assert {[], %{}} = CondensedWorkspace.prepare(session, off, %{})
-    end
-  end
-
-  describe "round check" do
-    setup %{agent_id: agent_id} do
-      DecideFixture.start_provider()
-
-      DecideFixture.put_env(:decide_noul_probabilities, %{
-        "needs_update" => 0.9,
-        "off_track" => 0.1
-      })
-
-      session =
-        agent_id
-        |> InternalSession.new(@session_id, %{"created_at" => 1})
-        |> InternalSession.apply_events([
-          %{
-            "type" => "delivery",
-            "from_queue" => true,
-            "message_id" => 1,
-            "role" => "user",
-            "content" => "Ship the release on Friday.",
-            "source_message_id" => "src-1",
-            "created_at" => 2
-          }
-        ])
-
-      {:ok, session: session}
-    end
-
-    defp check(session, attrs) do
-      :started =
-        Decision.start(%{
-          enabled: true,
-          session: session,
-          calls: [%{name: "fs.read_file", arguments: %{"path" => "/plan.md"}}],
-          agent_id: attrs.agent_id,
-          session_id: @session_id,
-          tenant_id: SalixStore.Ids.tenant_id_from_group!(attrs.group_id),
-          group_id: attrs.group_id
-        })
-
-      {reminder, _wait} = Decision.reminder(@session_id, attrs.config)
-      reminder
     end
   end
 end

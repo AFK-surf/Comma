@@ -19,13 +19,25 @@ defmodule BillingStripe.SubscriptionChanges do
   end
 
   def preview(attrs) do
-    owned(attrs, fn current, _local ->
+    owned(attrs, fn current, local ->
       if current["status"] != "active", do: repo().rollback(:subscription_payment_pending)
       {item, plan} = current_plan!(current)
-      {:ok, target} = target_plan(attrs)
+      target = target_plan!(attrs)
+      operation = Metadata.object(local)["change_operation"]
+
+      accepted? =
+        is_map(operation) and operation["key"] == attrs.idempotency_key and
+          operation["target_price_id"] == target.provider_price_id and
+          unchanged_quote(current, operation) == :ok
+
+      unless accepted?, do: admit_change!(attrs, current, plan, target)
       same_period!(plan, target)
-      purchasable_target!(plan, target)
-      at = SystemsClock.system_time(:second)
+
+      at =
+        if accepted?,
+          do:
+            get_in(operation, ["params", "proration_date"]) || SystemsClock.system_time(:second),
+          else: SystemsClock.system_time(:second)
 
       if target.grant_credits > plan.grant_credits do
         case api().preview_invoice(
@@ -131,15 +143,24 @@ defmodule BillingStripe.SubscriptionChanges do
       operation = metadata["change_operation"]
 
       if operation do
-        if operation["kind"] == "downgrade" or operation["key"] == attrs.idempotency_key,
-          do: %{operation: operation},
-          else: repo().rollback(:subscription_payment_pending)
+        same_key? = operation["key"] == attrs.idempotency_key
+
+        cond do
+          same_key? and operation["target_price_id"] != attrs.provider_price_id ->
+            repo().rollback(:subscription_quote_changed)
+
+          same_key? or operation["kind"] == "downgrade" ->
+            %{operation: operation}
+
+          true ->
+            repo().rollback(:subscription_payment_pending)
+        end
       else
         if current["status"] != "active", do: repo().rollback(:subscription_payment_pending)
         {item, plan} = current_plan!(current)
-        {:ok, target} = target_plan(attrs)
+        target = target_plan!(attrs)
+        admit_change!(attrs, current, plan, target)
         same_period!(plan, target)
-        purchasable_target!(plan, target)
         if current["pending_update"], do: repo().rollback(:subscription_payment_pending)
 
         if attrs[:current_price_id] != plan.provider_price_id or
@@ -517,10 +538,31 @@ defmodule BillingStripe.SubscriptionChanges do
         do: repo().rollback(:subscription_billing_period_change_unavailable)
       )
 
-  defp purchasable_target!(current, target) do
-    if current.provider_price_id != target.provider_price_id and
-         target.provider_metadata["comma_purchasable"] != true,
+  defp admit_change!(attrs, subscription, current, target) do
+    keys = Map.get(attrs, :purchasable_keys, [])
+    same_price? = current.provider_price_id == target.provider_price_id
+
+    cancels_downgrade? =
+      same_price? and
+        match?(
+          %{
+            "end_behavior" => "release",
+            "metadata" => %{"surface" => "comma", "purpose" => "downgrade"}
+          },
+          subscription["schedule"]
+        )
+
+    if not cancels_downgrade? and
+         (current.provider_lookup_key not in keys or target.provider_lookup_key not in keys or
+            target.provider_metadata["comma_purchasable"] != true),
        do: repo().rollback(:plan_not_purchasable)
+  end
+
+  defp target_plan!(attrs) do
+    case target_plan(attrs) do
+      {:ok, target} -> target
+      {:error, reason} -> repo().rollback(reason)
+    end
   end
 
   defp target_plan(attrs),

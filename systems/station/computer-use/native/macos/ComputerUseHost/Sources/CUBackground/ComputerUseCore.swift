@@ -12,6 +12,7 @@ public struct ComputerUseSnapshotMetadata: Codable, Equatable, Sendable {
     public var pid: pid_t
     public var windowTitle: String
     public var windowID: Int
+    public var windowLayer: Int?
     public var windowFrame: CGRectCodable
     public var screenshotPath: String?
     public var screenshotSize: CGSizeCodable?
@@ -32,6 +33,7 @@ public struct ComputerUseSnapshotMetadata: Codable, Equatable, Sendable {
         pid: pid_t,
         windowTitle: String,
         windowID: Int,
+        windowLayer: Int? = nil,
         windowFrame: CGRectCodable,
         screenshotPath: String?,
         screenshotSize: CGSizeCodable?,
@@ -46,6 +48,7 @@ public struct ComputerUseSnapshotMetadata: Codable, Equatable, Sendable {
         self.pid = pid
         self.windowTitle = windowTitle
         self.windowID = windowID
+        self.windowLayer = windowLayer
         self.windowFrame = windowFrame
         self.screenshotPath = screenshotPath
         self.screenshotSize = screenshotSize
@@ -135,7 +138,7 @@ public enum ComputerUseError: Error, CustomStringConvertible {
     case screenLocked
     case screenRecordingPermissionRequired
     case accessibilityPermissionDenied
-    case appNotRunning(String)
+    case appNotRunning(String, candidates: [String] = [])
     case windowNotFound(app: String, title: String?)
     case snapshotNotFound(String)
     case staleState(appName: String)
@@ -163,8 +166,9 @@ public enum ComputerUseError: Error, CustomStringConvertible {
             return "screenRecordingPermissionRequired: Allow Comma Computer Use in System Settings → Privacy & Security → Screen Recording."
         case .accessibilityPermissionDenied:
             return "Accessibility permission is required for this process"
-        case let .appNotRunning(app):
-            return "appNotRunning \(app)"
+        case let .appNotRunning(app, candidates):
+            let suffix = candidates.isEmpty ? "" : " (available apps: \(candidates.joined(separator: ", ")))"
+            return "appNotRunning \(app)\(suffix)"
         case let .windowNotFound(app, title):
             if let title, title.isEmpty == false {
                 return "windowNotFound app=\(app) title~\"\(title)\""
@@ -568,6 +572,7 @@ public enum ComputerUseSnapshotStore {
             pid: snapshot.app.processIdentifier,
             windowTitle: snapshot.windowTitle,
             windowID: snapshot.windowID,
+            windowLayer: snapshot.windowLayer,
             windowFrame: CGRectCodable(snapshot.windowFrame),
             screenshotPath: screenshotPath,
             screenshotSize: screenshotSize,
@@ -733,8 +738,10 @@ enum ComputerUseCore {
         metadata: ComputerUseSnapshotMetadata,
         diffAgainst previous: RuntimeAppSnapshot? = nil,
         previousID: String? = nil,
-        forceFull: Bool = false
+        forceFull: Bool = false,
+        includeHelp: Bool = true
     ) -> ComputerUseCommandOutput {
+        let maxChars = forceFull ? nil : ComputerUseStateFormatter.defaultBudget(includeHelp: includeHelp)
         let body: String
         if !forceFull,
            let previous,
@@ -742,7 +749,8 @@ enum ComputerUseCore {
            let diff = ComputerUseStateFormatter.formatDiff(
                previous: previous,
                previousID: previousID,
-               current: snapshot
+               current: snapshot,
+               maxChars: maxChars
            )
         {
             body = """
@@ -752,7 +760,7 @@ enum ComputerUseCore {
             </app_state_diff>
             """
         } else {
-            let stateDump = ComputerUseStateFormatter.format(snapshot: snapshot)
+            let stateDump = ComputerUseStateFormatter.format(snapshot: snapshot, maxChars: maxChars)
             body = """
             Computer Use state (ComputerUseNext Snapshot: \(metadata.id))
             <app_state>
@@ -909,7 +917,8 @@ enum ComputerUseCore {
         snapshot: RuntimeAppSnapshot,
         diffAgainst previous: RuntimeAppSnapshot? = nil,
         previousID: String? = nil,
-        forceFull: Bool = false
+        forceFull: Bool = false,
+        includeHelp: Bool = true
     ) throws -> ComputerUseCommandOutput {
         let metadata = try ComputerUseSnapshotStore.save(snapshot: snapshot)
         ComputerUseRevisionStore.shared.store(metadata: metadata, snapshot: snapshot)
@@ -918,7 +927,8 @@ enum ComputerUseCore {
             metadata: metadata,
             diffAgainst: previous,
             previousID: previousID,
-            forceFull: forceFull
+            forceFull: forceFull,
+            includeHelp: includeHelp
         )
     }
 
@@ -1046,18 +1056,17 @@ enum ComputerUseCore {
         try ScreenAccess.requireUnlocked()
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         configureAXMessagingTimeout(appElement)
-        ChromiumAccessibilityActivation.shared.activateIfNeeded(
-            pid: app.processIdentifier,
-            root: appElement
+        let resolveTarget = {
+            try resolveWindow(
+                in: appElement, app: app, titleSubstring: selection.titleSubstring,
+                preferredWindowID: preferredWindowID, preferredWindowFrame: preferredWindowFrame,
+                requireExactWindowID: requireExactWindowID
+            )
+        }
+        let readyWindow = ChromiumAccessibilityActivation.shared.activateIfNeeded(
+            pid: app.processIdentifier, root: appElement, resolveWindow: { try? resolveTarget() }, axElement: \.element
         )
-        let windowMatch = try resolveWindow(
-            in: appElement,
-            app: app,
-            titleSubstring: selection.titleSubstring,
-            preferredWindowID: preferredWindowID,
-            preferredWindowFrame: preferredWindowFrame,
-            requireExactWindowID: requireExactWindowID
-        )
+        let windowMatch = try readyWindow ?? resolveTarget()
 
         let focusedElement = cuAttribute(
             appElement,
@@ -1111,18 +1120,29 @@ enum ComputerUseCore {
         )
     }
 
-    private static func resolveRunningApplication(matching identifier: String) throws -> NSRunningApplication {
-        let runningApps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy != .prohibited }
-
-        if let index = AppIdentifierMatcher.bestMatchIndex(
-            for: identifier,
-            in: runningApps.map(AppIdentity.init(runningApp:))
-        ) {
-            return runningApps[index]
+    @MainActor
+    static func resolveTargetWindowPreview(
+        appIdentifier: String,
+        titleSubstring: String?
+    ) -> (windowID: Int, windowLayer: Int, windowFrame: CGRect)? {
+        guard AXIsProcessTrusted(), let app = try? resolveRunningApplication(matching: appIdentifier) else { return nil }
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        configureAXMessagingTimeout(appElement)
+        guard let match = try? resolveWindow(in: appElement, app: app, titleSubstring: titleSubstring, preferredWindowID: nil) else {
+            return nil
         }
+        return (match.cgWindow.windowID, match.cgWindow.layer, match.frame)
+    }
 
-        throw ComputerUseError.appNotRunning(identifier)
+    private static func resolveRunningApplication(matching identifier: String) throws -> NSRunningApplication {
+        let apps = NSWorkspace.shared.runningApplications
+        if let app = AppIdentifierMatcher.runningApplication(matching: identifier, in: apps) {
+            return app
+        }
+        let candidates = AppIdentifierMatcher.suggestCandidateAppNames(
+            for: identifier, runningApps: apps, installedAppNames: VirtualDesktopAppResolver.installedGUIAppNames()
+        )
+        throw ComputerUseError.appNotRunning(identifier, candidates: candidates)
     }
 
     private static func resolveWindow(
@@ -1610,38 +1630,107 @@ private enum ComputerUseActionSettleTiming {
 }
 
 enum ComputerUseStateFormatter {
-    static func format(snapshot: RuntimeAppSnapshot) -> String {
+    static let defaultMaxChars = 8_500
+    static let noHelpMaxChars = 13_000
+    private static let maxFieldChars = 240
+    private static let maxSelectedTextChars = 1_000
+    private static let compactMaxIndentDepth = 8
+    private static let compactNoiseSecondaryActions: Set<String> = [
+        "show menu", "scroll to visible",
+    ]
+    static func defaultBudget(includeHelp: Bool) -> Int {
+        includeHelp ? defaultMaxChars : noHelpMaxChars
+    }
+    private static let noiseContainerRoles: Set<String> = [
+        "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXLayoutItem", "AXUnknown",
+    ]
+    private static let semanticRoles: Set<String> = [
+        "AXButton", "AXTextField", "AXSearchField", "AXTextArea", "AXMenuItem", "AXMenuButton",
+        "AXLink", "AXTab", "AXCheckBox", "AXRadioButton", "AXComboBox", "AXPopUpButton",
+        "AXSlider", "AXStaticText", "AXSwitch", "AXIncrementor", "AXSegmentedControl",
+    ]
+
+    private static func truncate(_ text: String, maxChars limit: Int?) -> String {
+        guard let limit, text.count > limit else { return text }
+        return String(text.prefix(limit)) + "… [truncated]"
+    }
+
+    /// Double-JSON-escaped character cost so `{content: JSON.stringify({result})}` stays under Salix's 16k preview cap.
+    private static func doubleJsonCost(_ text: String) -> Int {
+        text.unicodeScalars.reduce(0) { n, s in
+            switch s.value {
+            case 0x09, 0x0A, 0x0D, 0x22, 0x5C: n + 4
+            case 0 ..< 0x20: n + 7
+            default: n + 1
+            }
+        }
+    }
+
+    private static func formatFooter(_ snapshot: RuntimeAppSnapshot, maxChars: Int?, includeSelectionNote: Bool) -> String {
+        let cut = snapshot.nodesCut ? "\nThe window has more elements than these \(snapshot.nodes.count): the rest are not listed." : ""
+        let focused = snapshot.focusedElementIndex.flatMap { i in
+            (try? snapshot.node(index: i)).map { "\nThe focused UI element is \(i) \(describeRole($0.role))." }
+        } ?? ""
+        guard let raw = snapshot.selectedText, !raw.isEmpty else { return "\(cut)\(focused)" }
+        let note = includeSelectionNote ? "\n\nNote: Pay special attention to the content selected by the user." : ""
+        return "\(cut)\(focused)\n\nSelected text: ```\n\(truncate(raw, maxChars: maxChars == nil ? nil : maxSelectedTextChars))\n```\(note)"
+    }
+
+    static func format(snapshot: RuntimeAppSnapshot, maxChars: Int? = defaultMaxChars) -> String {
+        let compact = maxChars != nil
+        let fieldCap = compact ? maxFieldChars : nil
         let appName = snapshot.app.localizedName ?? snapshot.app.bundleIdentifier ?? "Unknown"
-        let focusedLine = if let focusedIndex = snapshot.focusedElementIndex,
-                             let focusedNode = try? snapshot.node(index: focusedIndex)
-        {
-            "\nThe focused UI element is \(focusedIndex) \(describeRole(focusedNode.role))."
-        } else {
-            ""
+        let header = "App=\(snapshot.app.bundleIdentifier ?? appName) (pid \(snapshot.app.processIdentifier))\n"
+            + "Window: \"\(truncate(snapshot.windowTitle, maxChars: fieldCap))\", App: \(appName)."
+        let footer = formatFooter(snapshot, maxChars: maxChars, includeSelectionNote: true)
+        let allLines = snapshot.nodes.map { format(node: $0, maxFieldChars: fieldCap, compact: compact) }
+        let lineCosts = allLines.map { doubleJsonCost($0) + 4 }
+        let totalCost = doubleJsonCost(header) + 4 + lineCosts.reduce(0, +) + doubleJsonCost(footer)
+        guard let budget = maxChars, totalCost > budget else {
+            return "\(header)\n\(allLines.joined(separator: "\n"))\(footer)"
         }
-
-        let selectedTextLine = if let selectedText = snapshot.selectedText, selectedText.isEmpty == false {
-            """
-
-            Selected text: ```
-            \(selectedText)
-            ```
-
-            Note: Pay special attention to the content selected by the user. If the user asks a question or refers to the content they are looking at on-screen, they might be referring to the selected content (but they might be referring to something else that's visible, too).
-            """
-        } else {
-            ""
+        let available = max(0, budget - doubleJsonCost(header) - doubleJsonCost(footer) - 200)
+        var picked = Set<Int>(), used = 0
+        func tryPick(_ offset: Int) {
+            let cost = lineCosts[offset]
+            guard used + cost <= available, picked.insert(offset).inserted else { return }
+            used += cost
         }
+        if !snapshot.nodes.isEmpty { tryPick(0) }
+        if let fIdx = snapshot.focusedElementIndex, let fOff = snapshot.nodeIndexMap[fIdx] {
+            var chain = [fOff], d = snapshot.nodes[fOff].depth
+            for i in stride(from: fOff - 1, through: 0, by: -1) where d > 0 && snapshot.nodes[i].depth < d {
+                chain.append(i); d = snapshot.nodes[i].depth
+            }
+            chain.reversed().forEach(tryPick)
+        }
+        var tiers: [[Int]] = [[], [], []]
+        for (off, node) in snapshot.nodes.enumerated() where !picked.contains(off) && !isNoiseContainer(node) {
+            let inView = isInViewport(node, windowFrame: snapshot.windowFrame)
+            let sem = isSemanticOrInteractive(node)
+            if inView && sem { tiers[0].append(off) } else if inView { tiers[1].append(off) } else if sem { tiers[2].append(off) }
+        }
+        for off in tiers.joined() { tryPick(off); if used >= available { break } }
+        let body = picked.sorted().map { allLines[$0] }.joined(separator: "\n")
+        let omitted = snapshot.nodes.count - picked.count
+        let note = omitted > 0 ? "\n... (\(omitted) of \(snapshot.nodes.count) elements omitted; pass full=true for full tree.)" : ""
+        return "\(header)\n\(body)\(note)\(footer)"
+    }
 
-        let lines = snapshot.nodes.map(format(node:))
-        let cutLine = snapshot.nodesCut
-            ? "\nThe window has more elements than these \(snapshot.nodes.count): the rest are not listed."
-            : ""
-        return """
-        App=\(snapshot.app.bundleIdentifier ?? appName) (pid \(snapshot.app.processIdentifier))
-        Window: "\(snapshot.windowTitle)", App: \(appName).
-        \(lines.joined(separator: "\n"))\(cutLine)\(focusedLine)\(selectedTextLine)
-        """
+    private static func isInViewport(_ node: RuntimeAXNode, windowFrame: CGRect) -> Bool {
+        guard !windowFrame.isEmpty, let frame = node.frame else { return true }
+        return !frame.isEmpty && frame.intersects(windowFrame)
+    }
+
+    private static func isNoiseContainer(_ node: RuntimeAXNode) -> Bool {
+        noiseContainerRoles.contains(node.role)
+            && node.title.isEmpty && node.identifier.isEmpty && node.help.isEmpty
+            && node.url == nil && stringifyValue(node.value).isEmpty
+            && node.actions.isEmpty && !node.isValueSettable
+    }
+
+    private static func isSemanticOrInteractive(_ node: RuntimeAXNode) -> Bool {
+        semanticRoles.contains(node.role) || node.isValueSettable || !node.actions.isEmpty
     }
 
     /// Emits a compact structural diff (`+`/`-`/`~`) against `previous` on the
@@ -1650,7 +1739,8 @@ enum ComputerUseStateFormatter {
     static func formatDiff(
         previous: RuntimeAppSnapshot,
         previousID: String,
-        current: RuntimeAppSnapshot
+        current: RuntimeAppSnapshot,
+        maxChars: Int? = defaultMaxChars
     ) -> String? {
         guard previous.app.processIdentifier == current.app.processIdentifier,
               previous.windowID == current.windowID,
@@ -1659,10 +1749,13 @@ enum ComputerUseStateFormatter {
             return nil
         }
 
-        var prevLines: [Int: String] = [:]
-        prevLines.reserveCapacity(previous.nodes.count)
+        let compact = maxChars != nil
+        let fieldCap = compact ? maxFieldChars : nil
+        var prevFull: [Int: String] = [:], prevNodes: [Int: RuntimeAXNode] = [:]
+        prevFull.reserveCapacity(previous.nodes.count)
         for node in previous.nodes {
-            prevLines[node.index] = format(node: node)
+            prevFull[node.index] = format(node: node, maxFieldChars: nil, compact: compact)
+            prevNodes[node.index] = node
         }
 
         var currentIDs = Set<Int>()
@@ -1672,22 +1765,26 @@ enum ComputerUseStateFormatter {
 
         for node in current.nodes {
             currentIDs.insert(node.index)
-            let line = format(node: node)
-            if let oldLine = prevLines[node.index] {
-                if oldLine == line {
+            let fullLine = format(node: node, maxFieldChars: nil, compact: compact)
+            if let oldFull = prevFull[node.index] {
+                if oldFull == fullLine {
                     unchangedCount += 1
                 } else {
-                    diffLines.append("~ \(line)")
+                    var displayNew = format(node: node, maxFieldChars: fieldCap, compact: compact)
+                    if let oldNode = prevNodes[node.index],
+                       displayNew == format(node: oldNode, maxFieldChars: fieldCap, compact: compact)
+                    {
+                        displayNew += " [edited beyond truncation]"
+                    }
+                    diffLines.append("~ \(displayNew)")
                 }
             } else {
-                diffLines.append("+ \(line)")
+                diffLines.append("+ \(format(node: node, maxFieldChars: fieldCap, compact: compact))")
             }
         }
 
         for node in previous.nodes where !currentIDs.contains(node.index) {
-            if let oldLine = prevLines[node.index] {
-                diffLines.append("- \(oldLine)")
-            }
+            diffLines.append("- \(format(node: node, maxFieldChars: fieldCap, compact: compact))")
         }
 
         // If most of the tree changed (e.g., navigation to a new view), emit full state.
@@ -1697,41 +1794,36 @@ enum ComputerUseStateFormatter {
         }
 
         let appName = current.app.localizedName ?? current.app.bundleIdentifier ?? "Unknown"
-        let focusedLine = if let focusedIndex = current.focusedElementIndex,
-                             let focusedNode = try? current.node(index: focusedIndex)
-        {
-            "\nThe focused UI element is \(focusedIndex) \(describeRole(focusedNode.role))."
-        } else {
-            ""
+        let appID = current.app.bundleIdentifier ?? appName
+        let header = "App=\(appID) (pid \(current.app.processIdentifier))\n"
+            + "Window: \"\(truncate(current.windowTitle, maxChars: fieldCap))\", App: \(appName) (diff vs \(previousID), \(unchangedCount) unchanged)."
+        let footer = formatFooter(current, maxChars: maxChars, includeSelectionNote: false)
+        var keptLines = diffLines, omitNote = ""
+        if let budget = maxChars {
+            let available = max(0, budget - doubleJsonCost(header) - doubleJsonCost(footer) - 200)
+            var used = 0
+            keptLines = Array(diffLines.prefix { line in
+                let cost = doubleJsonCost(line) + 4
+                guard used + cost <= available else { return false }
+                used += cost; return true
+            })
+            if keptLines.count < diffLines.count {
+                omitNote = "\n... (\(diffLines.count - keptLines.count) diff lines omitted; pass full=true for full tree.)"
+            }
         }
-        let selectedTextLine = if let selectedText = current.selectedText, selectedText.isEmpty == false {
-            """
-
-            Selected text: ```
-            \(selectedText)
-            ```
-            """
-        } else {
-            ""
+        if diffLines.isEmpty {
+            return "\(header)\n(no accessibility tree changes)\(footer)"
         }
-        let cutLine = current.nodesCut
-            ? "\nThe window has more elements than these \(current.nodes.count): the rest are not listed."
-            : ""
-        let body = diffLines.isEmpty
-            ? "(no accessibility tree changes)"
-            : diffLines.joined(separator: "\n")
-
-        return """
-        App=\(current.app.bundleIdentifier ?? appName) (pid \(current.app.processIdentifier))
-        Window: "\(current.windowTitle)", App: \(appName) (diff vs \(previousID), \(unchangedCount) unchanged).
-        \(body)\(cutLine)\(focusedLine)\(selectedTextLine)
-        """
+        let body = keptLines.isEmpty ? "" : "\n" + keptLines.joined(separator: "\n")
+        return "\(header)\(body)\(omitNote)\(footer)"
     }
 
-    private static func format(node: RuntimeAXNode) -> String {
-        let indent = String(repeating: "\t", count: node.depth)
+    private static func format(node: RuntimeAXNode, maxFieldChars: Int? = nil, compact: Bool = false) -> String {
+        let indent = compact
+            ? String(repeating: " ", count: min(node.depth, compactMaxIndentDepth))
+            : String(repeating: "\t", count: node.depth)
         let stateDescription = describeStates(node)
-        let suffixParts = describeDetails(node)
+        let suffixParts = describeDetails(node, maxFieldChars: maxFieldChars, compact: compact)
         let suffix = suffixParts.isEmpty ? "" : " " + suffixParts.joined(separator: ", ")
         return "\(indent)\(node.index) \(describeRole(node.role))\(stateDescription)\(suffix)"
     }
@@ -1768,38 +1860,25 @@ enum ComputerUseStateFormatter {
             .replacingOccurrences(of: "\r", with: " ")
     }
 
-    private static func describeDetails(_ node: RuntimeAXNode) -> [String] {
+    private static func describeDetails(_ node: RuntimeAXNode, maxFieldChars: Int? = nil, compact: Bool = false) -> [String] {
         var details: [String] = []
 
-        let safeTitle = sanitizeSingleLine(node.title)
-        if safeTitle.isEmpty == false {
-            details.append(safeTitle)
-        }
-
-        let safeIdentifier = sanitizeSingleLine(node.identifier)
-        if safeIdentifier.isEmpty == false {
-            details.append("ID: \(safeIdentifier)")
-        }
-
-        let safeHelp = sanitizeSingleLine(node.help)
-        if safeHelp.isEmpty == false {
-            details.append("Help: \(safeHelp)")
-        }
-
-        if let url = node.url {
-            details.append("URL: \(sanitizeSingleLine(url.absoluteString))")
-        }
-
-        let valueString = sanitizeSingleLine(stringifyValue(node.value))
-        if valueString.isEmpty == false,
-           valueString != safeTitle
-        {
-            details.append("Value: \(valueString)")
-        }
+        let safeTitle = truncate(sanitizeSingleLine(node.title), maxChars: maxFieldChars)
+        if !safeTitle.isEmpty { details.append(safeTitle) }
+        let safeIdentifier = truncate(sanitizeSingleLine(node.identifier), maxChars: maxFieldChars)
+        if !safeIdentifier.isEmpty { details.append("ID: \(safeIdentifier)") }
+        let safeHelp = truncate(sanitizeSingleLine(node.help), maxChars: maxFieldChars)
+        if !safeHelp.isEmpty { details.append("Help: \(safeHelp)") }
+        if let url = node.url { details.append("URL: \(truncate(sanitizeSingleLine(url.absoluteString), maxChars: maxFieldChars))") }
+        let valueString = truncate(sanitizeSingleLine(stringifyValue(node.value)), maxChars: maxFieldChars)
+        if !valueString.isEmpty, valueString != safeTitle { details.append("Value: \(valueString)") }
 
         let secondaryActions = node.actions
             .map(displayName(forAction:))
-            .filter { $0.caseInsensitiveCompare("Press") != .orderedSame }
+            .filter { action in
+                guard action.caseInsensitiveCompare("Press") != .orderedSame else { return false }
+                return !compact || !compactNoiseSecondaryActions.contains(action.lowercased())
+            }
 
         if secondaryActions.isEmpty == false {
             details.append("Secondary Actions: \(secondaryActions.joined(separator: ", "))")

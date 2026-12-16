@@ -100,6 +100,7 @@ defmodule CommaWeb.ProactiveImage do
         allow_api_key: true,
         settlement: "record",
         entrypoint: "proactive_tr_image",
+        model_purpose: :proactive_image,
         receive_timeout: 60_000
       ]
 

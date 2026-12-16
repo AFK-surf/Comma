@@ -365,6 +365,7 @@ fn Bridge::chat_with_cards(self : Bridge, conv : String, refs : Map[String, Card
     None => ()
   }
   let msgs = thread_of(view, review_version~, collab_group~, collab_task~)
+  self.record_task_ref_snapshots(view)
   let group = match view {
     Some(v) => v.group_id
     None => ""
@@ -1622,7 +1623,7 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   match draft {
     Some(d) =>
       if d.stage == comma_app_state::NewTaskStage::NewTaskStarting {
-        self.start_told(d.key, d.asking)
+        self.start_told(d.key, d.asking, swarm=d.asking && d.recipient.starts_with("swarm:"))
       }
     None => ()
   }
@@ -1633,13 +1634,21 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
   }
 }
 
+fn swarm_failure(code : String, detail : String) -> String {
+  match code {
+    "inbound_whitelist_denied" => comma_app::msg("cft_swarm_request_whitelist_denied")
+    "forbidden" | "not_found" => comma_app::msg("cft_swarm_request_forbidden")
+    _ => if detail != "" { detail } else { comma_app::msg("task_requests_failed") }
+  }
+}
+
 // (what the core says of the Task under `key`, told the model once it is made or refused)
-fn Bridge::start_told(self : Bridge, key : String, asking : Bool) -> Unit {
+fn Bridge::start_told(self : Bridge, key : String, asking : Bool, swarm~ : Bool = false) -> Unit {
   match self.ports.core.started_task(key) {
     Some(comma_core::StartState::Started(_group, conv)) =>
       self.model_do(comma_app_state::AppAction::NewTaskStarted(key, conv))
     Some(comma_core::StartState::StartFailed(code, detail)) =>
-      self.model_do(comma_app_state::AppAction::NewTaskFailed(key, if asking { if detail != "" { detail } else { comma_app::msg("task_requests_failed") } } else { start_refusal_words(code, detail) }))
+      self.model_do(comma_app_state::AppAction::NewTaskFailed(key, if swarm { swarm_failure(code, detail) } else if asking { if detail != "" { detail } else { comma_app::msg("task_requests_failed") } } else { start_refusal_words(code, detail) }))
     _ => ()
   }
 }
@@ -1673,6 +1682,8 @@ pub fn together_refusal_words(code : String, detail : String) -> String {
       comma_app::msg("people_start_failed_account_inactive")
     } else if detail == "missing_account" {
       comma_app::msg("people_start_failed_account_missing")
+    } else if detail == "model_not_in_plan" {
+      comma_app::msg("chat_billing_model_not_in_plan")
     } else {
       comma_app::msg("people_start_failed_billing_unavailable")
     }
@@ -1700,6 +1711,8 @@ fn start_refusal_words(code : String, detail : String) -> String {
       comma_app::msg("station_task_create_account_missing")
     } else if detail == "sandbox_restricted" {
       comma_app::msg("sandbox_task_create_restricted")
+    } else if detail == "model_not_in_plan" {
+      comma_app::msg("chat_billing_model_not_in_plan")
     } else {
       comma_app::msg("station_task_create_billing_unavailable")
     }
@@ -1709,5 +1722,88 @@ fn start_refusal_words(code : String, detail : String) -> String {
     comma_app::msg("station_task_create_rate_limited")
   } else {
     comma_app::msg("station_task_create_failed")
+  }
+}
+
+fn task_ref_state_of(status : String) -> comma_app_state::TaskState {
+  match comma_protocol::task_status_bucket(status, None) {
+    comma_protocol::TaskBucket::InProgress => comma_app_state::TaskState::InProgress
+    comma_protocol::TaskBucket::NeedsReview => comma_app_state::TaskState::NeedsReview
+    comma_protocol::TaskBucket::Done => comma_app_state::TaskState::Done
+    comma_protocol::TaskBucket::Cancelled => comma_app_state::TaskState::Cancelled
+    comma_protocol::TaskBucket::Loops => comma_app_state::TaskState::Loops
+    comma_protocol::TaskBucket::Archived => comma_app_state::TaskState::Done
+  }
+}
+
+fn Bridge::record_task_ref_snapshots(self : Bridge, view : Option[comma_core::ChatView]) -> Unit {
+  let v = match view {
+    Some(x) => x
+    None => return
+  }
+  let mut changed = false
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Message(msg) => {
+        for p in msg.content {
+          match p {
+            comma_protocol::ContentPart::Other("conversation_ref", block) => {
+              if block.get_bool("unavailable").unwrap_or(false) {
+                continue
+              }
+              match block.get_str("conversation_id") {
+                Some(cid) if cid != "" => {
+                  let title = block.get_str("title").unwrap_or("").trim().to_string()
+                  let status = block.get_str("status").unwrap_or("")
+                  let updated_ms = match block.get_i64("updated_at") {
+                    Some(ts) => if ts < 100000000000L { ts * 1000L } else { ts }
+                    None => 0L
+                  }
+                  let candidate = comma_app_state::TaskItem::{
+                    id: cid,
+                    title,
+                    state: task_ref_state_of(status),
+                    assignee: "",
+                    priority: 0,
+                    updated_ms,
+                    report: "",
+                  }
+                  let should_update = match self.task_ref_snapshots.get(cid) {
+                    None => true
+                    Some(prev) =>
+                      if candidate == prev {
+                        false
+                      } else if candidate.updated_ms > prev.updated_ms {
+                        true
+                      } else if prev.title == "" && candidate.title != "" {
+                        true
+                      } else {
+                        false
+                      }
+                  }
+                  if should_update {
+                    self.task_ref_snapshots.set(cid, candidate)
+                    changed = true
+                  }
+                }
+                _ => ()
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  if changed {
+    let out : Array[comma_app_state::TaskItem] = []
+    for k in self.task_ref_snapshots.keys() {
+      match self.task_ref_snapshots.get(k) {
+        Some(item) => out.push(item)
+        None => ()
+      }
+    }
+    self.fed(comma_app_state::MoreFeed::TaskRefSnapshots(out))
   }
 }

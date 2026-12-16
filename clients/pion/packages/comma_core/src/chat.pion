@@ -1996,6 +1996,9 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
 
 fn Core::reopen_streams(self : Core) -> Unit {
   self.reopen_live()
+  if self.current_workspace.is_some() {
+    self.refresh_tasks()
+  }
   for conv in self.chats.keys() {
     match self.chats.get(conv) {
       Some(c) =>

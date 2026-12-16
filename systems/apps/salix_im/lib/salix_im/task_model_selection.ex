@@ -299,7 +299,7 @@ defmodule SalixIM.TaskModelSelection do
   def configure_ingress(spec, group, task_model, content) do
     with nil <- effective(group["task_model_selection"]),
          true <- task_model == @builtin,
-         %{} = policy <- platform_policy() do
+         %{} = policy <- platform_policy(group) do
       worker =
         Enum.find(
           spec["conversation"]["participants"],
@@ -325,9 +325,11 @@ defmodule SalixIM.TaskModelSelection do
     end
   end
 
+  # The platform route table cut to the hosted model allowance of the
+  # Group's billing account (`TaskCreate.govern_platform_routing/2`).
   defp configure_platform(spec, group, attrs, delegator_id, task_model)
        when task_model == @builtin do
-    case platform_policy() do
+    case platform_policy(group) do
       nil ->
         {:ok, spec}
 
@@ -343,6 +345,19 @@ defmodule SalixIM.TaskModelSelection do
   defp platform_policy do
     case effective(TaskCreate.platform_routing()) do
       %{"mode" => "routes"} = policy -> if validate(policy) == :ok, do: policy
+      _ -> nil
+    end
+  end
+
+  # The table with only the routes the Group's hosted model allowance
+  # allows; nil when none is left or one stays that is the allowance's
+  # default, so the built-in model runs without a routing decision.
+  defp platform_policy(group) do
+    with %{} = policy <- platform_policy(),
+         %{"entries" => [_ | _]} = governed <- TaskCreate.govern_platform_routing(group, policy),
+         :ok <- validate(governed) do
+      governed
+    else
       _ -> nil
     end
   end

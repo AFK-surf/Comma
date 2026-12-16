@@ -6,7 +6,7 @@ defmodule SalixIM.Provider.Feishu do
   import SalixIM.Provider.Util
 
   alias SalixIM.MessageRenderer.Input
-  alias SalixIM.Provider.LarkSuite.{Messages, Operations, Region}
+  alias SalixIM.Provider.LarkSuite.{Messages, Operations, Region, TargetVerification}
 
   alias SalixIM.Provider.Feishu.{
     API,
@@ -208,7 +208,8 @@ defmodule SalixIM.Provider.Feishu do
                |> maybe_put("uuid", message_uuid(api, params)),
              :ok <- MessageRenderer.validate_request(body),
              {:ok, response} <-
-               API.post(connect, "/im/v1/messages/#{segment(params["message_id"])}/reply", body),
+               API.post(connect, "/im/v1/messages/#{segment(params["message_id"])}/reply", body)
+               |> TargetVerification.wrap_native_write_result(),
              :ok <- maybe_record_thread_participation(connect, params, response),
              :ok <- maybe_record_reply_message(connect, params, response) do
           SalixIM.OpenQuestionCards.lark_suite_opened(
@@ -223,27 +224,35 @@ defmodule SalixIM.Provider.Feishu do
         end
       else
         with :ok <- require_param(params, "receive_id"),
+             {:ok, {resolved_id_type, resolved_receive_id}} <-
+               maybe_verify_send_target(
+                 connect,
+                 receive_id_type(params),
+                 str(params["receive_id"]),
+                 params
+               ),
              {:ok, params} <-
                SalixIM.OpenQuestionCards.resolve_assignee(
                  :feishu,
                  connect,
                  params,
-                 if(receive_id_type(params) == "chat_id", do: str(params["receive_id"]))
+                 if(resolved_id_type == "chat_id", do: resolved_receive_id)
                ),
              {:ok, rendered} <- outbound_content(params),
              body <-
                rendered
-               |> Map.put("receive_id", str(params["receive_id"]))
+               |> Map.put("receive_id", resolved_receive_id)
                |> maybe_put("uuid", message_uuid(api, params)),
              :ok <- MessageRenderer.validate_request(body),
              {:ok, response} <-
                API.post(
                  connect,
-                 "/im/v1/messages?receive_id_type=#{segment(receive_id_type(params))}",
+                 "/im/v1/messages?receive_id_type=#{segment(resolved_id_type)}",
                  body
-               ) do
-          if receive_id_type(params) == "chat_id",
-            do: maybe_record_group_send_participation(connect, params["receive_id"], response)
+               )
+               |> TargetVerification.wrap_native_write_result() do
+          if resolved_id_type == "chat_id",
+            do: maybe_record_group_send_participation(connect, resolved_receive_id, response)
 
           SalixIM.OpenQuestionCards.lark_suite_opened(
             :feishu,
@@ -270,6 +279,17 @@ defmodule SalixIM.Provider.Feishu do
          {:ok, upload} <-
            read_agent_upload_stream(agent_id, params["path"], params["blob_ref"]),
          :ok <- validate_upload_size(media_api, upload.size),
+         {:ok, resolved_target} <-
+           if(api == "feishu.reply_file",
+             do: {:ok, nil},
+             else:
+               maybe_verify_send_target(
+                 connect,
+                 receive_id_type(params),
+                 str(params["receive_id"]),
+                 params
+               )
+           ),
          {:ok, media_key} <-
            upload_media(connect, media_api, upload.filename, upload.stream, upload.size) do
       msg_type = if media_api == "feishu.send_image", do: "image", else: "file"
@@ -288,19 +308,23 @@ defmodule SalixIM.Provider.Feishu do
                  connect,
                  "/im/v1/messages/#{segment(params["message_id"])}/reply",
                  Map.put(body, "reply_in_thread", reply_in_thread?(params))
-               ) do
+               )
+               |> TargetVerification.wrap_native_write_result() do
           maybe_record_group_send_participation(connect, params["chat_id"], response)
           {:ok, response}
         end
       else
+        {resolved_id_type, resolved_receive_id} = resolved_target
+
         with {:ok, response} <-
                API.post(
                  connect,
-                 "/im/v1/messages?receive_id_type=#{segment(receive_id_type(params))}",
-                 Map.put(body, "receive_id", str(params["receive_id"]))
-               ) do
-          if receive_id_type(params) == "chat_id",
-            do: maybe_record_group_send_participation(connect, params["receive_id"], response)
+                 "/im/v1/messages?receive_id_type=#{segment(resolved_id_type)}",
+                 Map.put(body, "receive_id", resolved_receive_id)
+               )
+               |> TargetVerification.wrap_native_write_result() do
+          if resolved_id_type == "chat_id",
+            do: maybe_record_group_send_participation(connect, resolved_receive_id, response)
 
           {:ok, response}
         end
@@ -320,13 +344,40 @@ defmodule SalixIM.Provider.Feishu do
            {:ok, upload} <- send_upload_stream(agent_id, params),
            :ok <- ensure_content(params, upload),
            :ok <- ensure_reply_in_chat(connect, receive_id, params) do
-        with {:ok, sent} <- send_message_text(connect, target, params),
-             {:ok, file} <- send_message_upload(connect, target, params, upload) do
-          {:ok,
-           target
-           |> sent_to(sent || file)
-           |> maybe_put("message", strip_body(sent))
-           |> maybe_put("file_message", strip_body(file))}
+        with {:ok, sent} <- send_message_text(connect, target, params) do
+          case send_message_upload(connect, target, params, upload) do
+            {:ok, file} ->
+              {:ok,
+               target
+               |> sent_to(sent || file)
+               |> maybe_put("message", strip_body(sent))
+               |> maybe_put("file_message", strip_body(file))}
+
+            {:error, "unknown_delivery_outcome_do_not_retry:" <> _ = reason}
+            when is_map(sent) ->
+              text_msg_id = str(sent["message_id"])
+
+              {:error,
+               if(text_msg_id != "",
+                 do:
+                   "#{reason} Note: text message #{text_msg_id} was already sent; do NOT resend the text.",
+                 else: reason
+               )}
+
+            {:error, reason} when is_map(sent) ->
+              text_msg_id = str(sent["message_id"])
+
+              if text_msg_id != "" do
+                {:error,
+                 "unknown_delivery_outcome_do_not_retry: Text message #{text_msg_id} was already sent, " <>
+                   "but the attachment failed before posting (#{reason}). Do NOT resend the text; retry only the file if needed."}
+              else
+                {:error, reason}
+              end
+
+            {:error, reason} ->
+              {:error, reason}
+          end
         end
       else
         {:error, reason} -> {:error, control_error(reason)}
@@ -343,7 +394,7 @@ defmodule SalixIM.Provider.Feishu do
     result =
       with :ok <- require_param(params, "message_id"),
            :ok <- require_forward_target(params),
-           {:ok, {id_type, receive_id} = target} <- send_target(connect, params) do
+           {:ok, {id_type, receive_id} = target} <- send_target(connect, params, forward?: true) do
         query =
           URI.encode_query(
             maybe_put(
@@ -358,7 +409,8 @@ defmodule SalixIM.Provider.Feishu do
                  connect,
                  "/im/v1/messages/#{segment(params["message_id"])}/forward?#{query}",
                  %{"receive_id" => receive_id}
-               ) do
+               )
+               |> TargetVerification.wrap_native_write_result() do
           if id_type == "chat_id",
             do: maybe_record_group_send_participation(connect, receive_id, sent)
 
@@ -1154,10 +1206,12 @@ defmodule SalixIM.Provider.Feishu do
 
   # ---- feishu.send_message and feishu.forward_message ----
 
-  defp send_target(connect, params) do
+  defp send_target(connect, params, opts \\ []) do
     case str(params["user_id"]) do
       "" ->
-        with {:ok, chat_id} <- chat_id(connect, params), do: {:ok, {"chat_id", chat_id}}
+        with {:ok, chat_id} <- chat_id(connect, params) do
+          maybe_verify_send_target(connect, "chat_id", chat_id, params, opts)
+        end
 
       user_id ->
         id_type = blank_default(params["user_id_type"], "open_id")
@@ -1173,10 +1227,44 @@ defmodule SalixIM.Provider.Feishu do
             {:error, "user_id_type must be open_id, user_id, union_id or email"}
 
           true ->
-            {:ok, {id_type, user_id}}
+            maybe_verify_send_target(connect, id_type, user_id, params, opts)
         end
     end
   end
+
+  defp maybe_verify_send_target(connect, id_type, target_id, params, opts \\ [])
+
+  defp maybe_verify_send_target(connect, "chat_id", chat_id, params, opts) do
+    recipient =
+      case str(params["recipient"]) do
+        "" -> nil
+        value -> value
+      end
+
+    forward? = Keyword.get(opts, :forward?, false)
+    origin_chat_id = str(origin_context(connect)["chat_id"])
+    same_live_origin? = origin_chat_id != "" and chat_id == origin_chat_id
+
+    if same_live_origin? and is_nil(recipient) and not forward? do
+      {:ok, {"chat_id", chat_id}}
+    else
+      TargetVerification.verify_native_target(connect, "chat_id", chat_id, recipient, @region)
+    end
+  end
+
+  defp maybe_verify_send_target(connect, id_type, target_id, params, _opts)
+       when id_type in ["open_id", "user_id", "union_id", "email"] do
+    recipient =
+      case str(params["recipient"]) do
+        "" -> nil
+        value -> value
+      end
+
+    TargetVerification.verify_native_target(connect, id_type, target_id, recipient, @region)
+  end
+
+  defp maybe_verify_send_target(_connect, id_type, target_id, _params, _opts),
+    do: {:ok, {id_type, target_id}}
 
   defp require_forward_target(params) do
     if str(params["chat_id"]) == "" and str(params["user_id"]) == "",
@@ -1366,7 +1454,8 @@ defmodule SalixIM.Provider.Feishu do
                  connect,
                  "/im/v1/messages?receive_id_type=#{id_type}",
                  Map.put(body, "receive_id", receive_id)
-               ) do
+               )
+               |> TargetVerification.wrap_native_write_result() do
           if id_type == "chat_id",
             do: maybe_record_group_send_participation(connect, receive_id, sent)
 
@@ -1384,7 +1473,8 @@ defmodule SalixIM.Provider.Feishu do
                    "reply_in_thread",
                    send_reply_in_thread?(connect, receive_id, params)
                  )
-               ),
+               )
+               |> TargetVerification.wrap_native_write_result(),
              :ok <- maybe_record_thread_participation(connect, %{"chat_id" => receive_id}, sent),
              :ok <- maybe_record_group_send_participation(connect, receive_id, sent) do
           {:ok, sent}

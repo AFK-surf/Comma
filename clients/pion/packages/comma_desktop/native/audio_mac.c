@@ -5,6 +5,8 @@
  * - OS meeting presence: CoreAudio Process Object List (`kAudioHardwarePropertyProcessObjectList` +
  *   `kAudioProcessPropertyIsRunningInput`) reporting processes currently holding an active microphone input.
  * - Speaker output: AudioQueue output (`comma_audio_out_*`) with sample-time span tracking.
+ * - Route changes: a microphone queue whose default input device changes or whose queue stops by itself (device gone)
+ *   is made anew by its next `comma_audio_read`, on the same handle and ring; the listeners only mark it.
  * Slot allocation and close lifetime are protected by module-level mutexes + reference counts so concurrent meeting
  * recording (`audio_host.pion`) and voice calls (`voice_call_host.pion`) never collide on handle slots or race close
  * against in-flight read/write. */
@@ -136,6 +138,23 @@ typedef struct {
   int ending;
   pthread_mutex_t mu;
   pthread_cond_t cv;
+  /* (microphone only) Its slot and device; under `mu`: `qtok`, the current queue's listener token (slot and a
+   * process-wide count); `route_dirty`, a new queue wanted, `route_seq` counting the routes that asked for one;
+   * `check_running`, the queue's running state changed; `reconfig_err`, the remaking failed for good. `reconfig_mu`
+   * lets one reader remake it at a time, and guards `consec_fails`, the failed makings in a row for the route
+   * `fail_seq`. `bound_uid`, the named device's UID its open bound, is the only device its queues are bound to. */
+  int h;
+  int follow_default;
+  char device[256];
+  CFStringRef bound_uid;
+  uintptr_t qtok;
+  int route_dirty;
+  unsigned route_seq;
+  int check_running;
+  int reconfig_err;
+  int consec_fails;
+  unsigned fail_seq;
+  pthread_mutex_t reconfig_mu;
 } comma_stream;
 
 typedef struct {
@@ -166,13 +185,7 @@ static void ring_push_locked(comma_stream *s, short sample) {
   s->count++;
 }
 
-static void on_input(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf, const AudioTimeStamp *t, UInt32 n, const AudioStreamPacketDescription *d) {
-  (void)t;
-  (void)n;
-  (void)d;
-  comma_stream *s = (comma_stream *)ctx;
-  size_t samples = buf->mAudioDataByteSize / sizeof(short);
-  const short *in = (const short *)buf->mAudioData;
+static void in_push(comma_stream *s, const short *in, size_t samples) {
   pthread_mutex_lock(&s->mu);
   if (!s->ending) {
     for (size_t i = 0; i < samples; i++) {
@@ -181,6 +194,13 @@ static void on_input(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf, const 
     pthread_cond_signal(&s->cv);
   }
   pthread_mutex_unlock(&s->mu);
+}
+
+static void on_input(void *ctx, AudioQueueRef q, AudioQueueBufferRef buf, const AudioTimeStamp *t, UInt32 n, const AudioStreamPacketDescription *d) {
+  (void)t;
+  (void)n;
+  (void)d;
+  in_push((comma_stream *)ctx, (const short *)buf->mAudioData, buf->mAudioDataByteSize / sizeof(short));
   AudioQueueEnqueueBuffer(q, buf, 0, NULL);
 }
 
@@ -407,6 +427,286 @@ static void in_release(int h) {
   pthread_mutex_unlock(&in_table_mu);
 }
 
+/* --- Microphone route changes ---------------------------------------------------------------------------------------
+ * Two listeners only mark a stream and wake its reader: the system's default input device changed (one process-wide
+ * listener, for the streams that follow the default: `route_dirty`), or a stream's own queue changed its running state
+ * (`check_running`). Neither touches a queue: a queue's calls from a CoreAudio callback can deadlock on the HAL's lock,
+ * and an old callback's queue may be gone. The reader (`comma_audio_read`, holding its reference so `close` waits)
+ * asks its own queue whether it still runs and makes the queue anew on the same handle and ring. */
+static uintptr_t in_tok_seq;
+static unsigned in_default_gen;     /* (under in_table_mu) default input changes seen */
+static int in_default_listening;    /* (under in_listen_mu) */
+static pthread_mutex_t in_listen_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static OSStatus on_default_input(AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress *addrs, void *ctx);
+static void on_queue_running(void *ctx, AudioQueueRef q, AudioQueuePropertyID id);
+
+static OSStatus in_q_create(comma_stream *s, AudioQueueRef *out) {
+  AudioStreamBasicDescription fmt;
+  memset(&fmt, 0, sizeof(fmt));
+  fmt.mSampleRate = s->rate;
+  fmt.mFormatID = kAudioFormatLinearPCM;
+  fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+  fmt.mChannelsPerFrame = (UInt32)s->channels;
+  fmt.mBitsPerChannel = 16;
+  fmt.mBytesPerFrame = (UInt32)(2 * s->channels);
+  fmt.mFramesPerPacket = 1;
+  fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+  return AudioQueueNewInput(&fmt, on_input, s, NULL, kCFRunLoopCommonModes, 0, out);
+}
+
+static OSStatus in_q_bind(AudioQueueRef q, CFStringRef uid) {
+  return AudioQueueSetProperty(q, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid));
+}
+
+static OSStatus in_q_prime(comma_stream *s, AudioQueueRef q) {
+  UInt32 bytes = (UInt32)(s->rate / 50) * (UInt32)(2 * s->channels); /* 20 ms a buffer */
+  for (int i = 0; i < COMMA_AUDIO_BUFFERS; i++) {
+    AudioQueueBufferRef b = NULL;
+    OSStatus st = AudioQueueAllocateBuffer(q, bytes, &b);
+    if (st == noErr) st = AudioQueueEnqueueBuffer(q, b, 0, NULL);
+    if (st != noErr) return st;
+  }
+  return noErr;
+}
+
+static OSStatus in_q_listen(AudioQueueRef q, uintptr_t tok) {
+  return AudioQueueAddPropertyListener(q, kAudioQueueProperty_IsRunning, on_queue_running, (void *)tok);
+}
+
+static void in_q_unlisten(AudioQueueRef q, uintptr_t tok) {
+  AudioQueueRemovePropertyListener(q, kAudioQueueProperty_IsRunning, on_queue_running, (void *)tok);
+}
+
+static OSStatus in_q_start(AudioQueueRef q) { return AudioQueueStart(q, NULL); }
+
+static void in_q_dispose(AudioQueueRef q) {
+  AudioQueueStop(q, true);
+  AudioQueueDispose(q, true);
+}
+
+/* (1 running, 0 stopped, -1 not known) */
+static int in_q_running(AudioQueueRef q) {
+  UInt32 running = 0;
+  UInt32 size = sizeof(running);
+  if (AudioQueueGetProperty(q, kAudioQueueProperty_IsRunning, &running, &size) != noErr) return -1;
+  return running != 0;
+}
+
+static OSStatus in_listen_default_real(void) {
+  AudioObjectPropertyAddress a = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  return AudioObjectAddPropertyListener(kAudioObjectSystemObject, &a, on_default_input, NULL);
+}
+
+typedef struct {
+  OSStatus (*create)(comma_stream *s, AudioQueueRef *out);
+  CFStringRef (*uid)(const char *name);              /* the named device's UID, owned, or NULL if none has the name */
+  OSStatus (*bind)(AudioQueueRef q, CFStringRef uid); /* that UID as the queue's device */
+  OSStatus (*prime)(comma_stream *s, AudioQueueRef q);
+  OSStatus (*listen)(AudioQueueRef q, uintptr_t tok);
+  void (*unlisten)(AudioQueueRef q, uintptr_t tok);
+  OSStatus (*start)(AudioQueueRef q);
+  void (*dispose)(AudioQueueRef q);
+  int (*running)(AudioQueueRef q);
+  OSStatus (*listen_default)(void);
+} in_queue_ops;
+#ifdef COMMA_AUDIO_ROUTE_TEST
+static in_queue_ops
+#else
+static const in_queue_ops
+#endif
+    in_ops = {in_q_create, device_uid, in_q_bind, in_q_prime, in_q_listen, in_q_unlisten, in_q_start, in_q_dispose, in_q_running, in_listen_default_real};
+
+/* (a token for a stream's next queue: its slot in the low 5 bits; never one an earlier queue had) */
+static uintptr_t in_next_tok(int h) {
+  return (__atomic_add_fetch(&in_tok_seq, 1, __ATOMIC_RELAXED) << 5) | (uintptr_t)h;
+}
+
+/* (once per process, retried by the next open while it fails) */
+static void in_listen_default(void) {
+  pthread_mutex_lock(&in_listen_mu);
+  if (!in_default_listening && in_ops.listen_default() == noErr) in_default_listening = 1;
+  pthread_mutex_unlock(&in_listen_mu);
+}
+
+/* (under `s->mu`: a new route to follow) */
+static void in_mark_route_locked(comma_stream *s) {
+  if (s->ending) return;
+  s->route_dirty = 1;
+  s->route_seq++;
+  pthread_cond_broadcast(&s->cv);
+}
+
+static OSStatus on_default_input(AudioObjectID obj, UInt32 n, const AudioObjectPropertyAddress *addrs, void *ctx) {
+  (void)obj;
+  (void)n;
+  (void)addrs;
+  (void)ctx;
+  pthread_mutex_lock(&in_table_mu);
+  in_default_gen++;
+  for (int i = 1; i <= COMMA_AUDIO_MAX; i++) {
+    comma_stream *s = in_slots[i].st;
+    if (in_slots[i].state == SLOT_READY && s && !s->is_tap && s->follow_default) {
+      pthread_mutex_lock(&s->mu);
+      in_mark_route_locked(s);
+      pthread_mutex_unlock(&s->mu);
+    }
+  }
+  pthread_mutex_unlock(&in_table_mu);
+  return noErr;
+}
+
+static void on_queue_running(void *ctx, AudioQueueRef q, AudioQueuePropertyID id) {
+  (void)q; /* (maybe an old queue's: never touched here) */
+  if (id != kAudioQueueProperty_IsRunning) return;
+  uintptr_t tok = (uintptr_t)ctx;
+  int h = (int)(tok & 31u);
+  if (h <= 0 || h > COMMA_AUDIO_MAX) return;
+  pthread_mutex_lock(&in_table_mu);
+  int state = in_slots[h].state;
+  comma_stream *s = (state == SLOT_READY || state == SLOT_OPENING) ? in_slots[h].st : NULL;
+  if (s && !s->is_tap) {
+    pthread_mutex_lock(&s->mu);
+    if (!s->ending && s->qtok == tok) {
+      s->check_running = 1;
+      pthread_cond_broadcast(&s->cv);
+    }
+    pthread_mutex_unlock(&s->mu);
+  }
+  pthread_mutex_unlock(&in_table_mu);
+}
+
+static void in_queue_end(AudioQueueRef q, uintptr_t tok) {
+  in_ops.unlisten(q, tok);
+  in_ops.dispose(q);
+}
+
+/* (a queue made, listened to and started for `tok`. A named device no device has at the open (`first`) is the default,
+ * as an open always did, and followed. Otherwise its UID found at the open is kept, and every queue is bound to that
+ * UID only: failing to bind fails the making, never falls back to another device, nor to another with the same name) */
+static OSStatus in_queue_make(comma_stream *s, uintptr_t tok, int first, AudioQueueRef *out) {
+  AudioQueueRef q = NULL;
+  OSStatus st = in_ops.create(s, &q);
+  if (st != noErr) return st;
+  if (!s->follow_default && first) {
+    CFStringRef uid = in_ops.uid(s->device);
+    if (!uid) {
+      pthread_mutex_lock(&s->mu);
+      s->follow_default = 1;
+      pthread_mutex_unlock(&s->mu);
+    } else {
+      st = in_ops.bind(q, uid);
+      if (st == noErr) {
+        s->bound_uid = uid; /* (released at close, or by the failed open) */
+      } else {
+        CFRelease(uid);
+      }
+    }
+  } else if (!s->follow_default) {
+    st = s->bound_uid ? in_ops.bind(q, s->bound_uid) : kAudioHardwareBadDeviceError;
+  }
+  if (st == noErr) st = in_ops.prime(s, q);
+  if (st != noErr) {
+    in_ops.dispose(q);
+    return st;
+  }
+  st = in_ops.listen(q, tok);
+  if (st != noErr) {
+    in_ops.dispose(q);
+    return st;
+  }
+  st = in_ops.start(q);
+  if (st != noErr) {
+    in_queue_end(q, tok);
+    return st;
+  }
+  *out = q;
+  return noErr;
+}
+
+#define IN_REOPEN_TRIES 5      /* failed makings in a row for one route before the stream fails */
+#define IN_REOPEN_BACKOFF_MS 50
+#define IN_REOPEN_ROUNDS 16    /* makings at most in one read; a route still marked waits for the next */
+
+static int64_t in_mono_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* (under `s->mu`: wait out `ms` of backoff, a wake-up for nothing included, unless the stream ends or a new route comes) */
+static void in_backoff_locked(comma_stream *s, unsigned seq, int ms) {
+  int64_t until = in_mono_ms() + ms;
+  for (;;) {
+    int64_t left = until - in_mono_ms();
+    if (left <= 0 || s->ending || s->route_seq != seq) return;
+    struct timespec at;
+    clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_sec += (time_t)(left / 1000);
+    at.tv_nsec += (long)(left % 1000) * 1000000L;
+    if (at.tv_nsec >= 1000000000L) {
+      at.tv_sec += 1;
+      at.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(&s->cv, &s->mu, &at);
+  }
+}
+
+/* (the reader's: its queue asked whether it still runs, and a new queue for a marked stream, the ring and what it holds
+ * kept; a route whose makings fail IN_REOPEN_TRIES times in a row, a backoff between, fails the stream with why) */
+static void in_reopen(comma_stream *s) {
+  pthread_mutex_lock(&s->reconfig_mu);
+  pthread_mutex_lock(&s->mu);
+  int check = s->check_running;
+  s->check_running = 0;
+  AudioQueueRef cur = s->queue;
+  pthread_mutex_unlock(&s->mu);
+  if (check && cur && in_ops.running(cur) != 1) {
+    pthread_mutex_lock(&s->mu);
+    in_mark_route_locked(s);
+    pthread_mutex_unlock(&s->mu);
+  }
+  for (int rounds = 0; rounds < IN_REOPEN_ROUNDS; rounds++) {
+    pthread_mutex_lock(&s->mu);
+    if (s->ending || !s->route_dirty || s->reconfig_err) {
+      pthread_mutex_unlock(&s->mu);
+      break;
+    }
+    s->route_dirty = 0;
+    unsigned seq = s->route_seq;
+    if (seq != s->fail_seq) {
+      s->consec_fails = 0; /* (a new route, come in a backoff, between rounds or between reads: its own budget) */
+      s->fail_seq = seq;
+    }
+    AudioQueueRef old = s->queue;
+    uintptr_t old_tok = s->qtok;
+    s->queue = NULL;
+    uintptr_t tok = in_next_tok(s->h);
+    s->qtok = tok;
+    pthread_mutex_unlock(&s->mu);
+    if (old) in_queue_end(old, old_tok);
+    AudioQueueRef q = NULL;
+    OSStatus st = in_queue_make(s, tok, 0, &q);
+    pthread_mutex_lock(&s->mu);
+    if (st == noErr) {
+      s->queue = q; /* (`close` ends it if it came meanwhile) */
+      s->consec_fails = 0;
+    } else if (s->route_seq != seq) {
+      /* (a newer route came while this one failed: that one is tried, with its own budget) */
+    } else if (++s->consec_fails >= IN_REOPEN_TRIES) {
+      if (!s->ending) {
+        s->reconfig_err = st == kAudioQueueErr_Permissions ? COMMA_AUDIO_DENIED : COMMA_AUDIO_UNAVAILABLE;
+        pthread_cond_broadcast(&s->cv);
+      }
+    } else {
+      s->route_dirty = 1;
+      in_backoff_locked(s, seq, IN_REOPEN_BACKOFF_MS);
+    }
+    pthread_mutex_unlock(&s->mu);
+  }
+  pthread_mutex_unlock(&s->reconfig_mu);
+}
+
 int comma_audio_open(const char *device, int rate, int channels) {
   if (getenv("COMMA_AUDIO_NONE")) return COMMA_AUDIO_UNAVAILABLE;
   int h = 0;
@@ -432,16 +732,9 @@ int comma_audio_open(const char *device, int rate, int channels) {
   }
   s->rate = rate > 0 ? rate : 48000;
   s->channels = channels == 2 ? 2 : 1;
-  AudioStreamBasicDescription fmt;
-  memset(&fmt, 0, sizeof(fmt));
-  fmt.mSampleRate = s->rate;
-  fmt.mFormatID = kAudioFormatLinearPCM;
-  fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
-  fmt.mChannelsPerFrame = (UInt32)s->channels;
-  fmt.mBitsPerChannel = 16;
-  fmt.mBytesPerFrame = (UInt32)(2 * s->channels);
-  fmt.mFramesPerPacket = 1;
-  fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+  s->h = h;
+  s->follow_default = !(device && device[0] && strcmp(device, "default") != 0);
+  if (!s->follow_default) snprintf(s->device, sizeof(s->device), "%s", device);
   s->cap = (size_t)s->rate * (size_t)s->channels * COMMA_AUDIO_RING_SECONDS;
   s->ring = (short *)malloc(s->cap * sizeof(short));
   if (!s->ring) {
@@ -453,10 +746,23 @@ int comma_audio_open(const char *device, int rate, int channels) {
   }
   pthread_mutex_init(&s->mu, NULL);
   pthread_cond_init(&s->cv, NULL);
-  OSStatus made = AudioQueueNewInput(&fmt, on_input, s, NULL, kCFRunLoopCommonModes, 0, &s->queue);
+  pthread_mutex_init(&s->reconfig_mu, NULL);
+  in_listen_default();
+  /* (the slot holds the stream while it opens: its queue's stop is marked, and a default change is counted) */
+  s->qtok = in_next_tok(h);
+  pthread_mutex_lock(&in_table_mu);
+  in_slots[h].st = s;
+  unsigned gen = in_default_gen;
+  pthread_mutex_unlock(&in_table_mu);
+  OSStatus made = in_queue_make(s, s->qtok, 1, &s->queue);
   if (made != noErr) {
+    pthread_mutex_lock(&in_table_mu);
+    in_slots[h].st = NULL;
+    pthread_mutex_unlock(&in_table_mu);
+    if (s->bound_uid) CFRelease(s->bound_uid);
     pthread_mutex_destroy(&s->mu);
     pthread_cond_destroy(&s->cv);
+    pthread_mutex_destroy(&s->reconfig_mu);
     free(s->ring);
     free(s);
     pthread_mutex_lock(&in_table_mu);
@@ -464,32 +770,12 @@ int comma_audio_open(const char *device, int rate, int channels) {
     pthread_mutex_unlock(&in_table_mu);
     return made == kAudioQueueErr_Permissions ? COMMA_AUDIO_DENIED : COMMA_AUDIO_UNAVAILABLE;
   }
-  if (device && device[0] && strcmp(device, "default") != 0) {
-    CFStringRef uid = device_uid(device);
-    if (uid) {
-      AudioQueueSetProperty(s->queue, kAudioQueueProperty_CurrentDevice, &uid, sizeof(uid));
-      CFRelease(uid);
-    }
-  }
-  UInt32 bytes = (UInt32)(s->rate / 50) * fmt.mBytesPerFrame; /* 20 ms a buffer */
-  for (int i = 0; i < COMMA_AUDIO_BUFFERS; i++) {
-    AudioQueueBufferRef b = NULL;
-    if (AudioQueueAllocateBuffer(s->queue, bytes, &b) == noErr) AudioQueueEnqueueBuffer(s->queue, b, 0, NULL);
-  }
-  OSStatus st = AudioQueueStart(s->queue, NULL);
-  if (st != noErr) {
-    AudioQueueDispose(s->queue, true);
-    pthread_mutex_destroy(&s->mu);
-    pthread_cond_destroy(&s->cv);
-    free(s->ring);
-    free(s);
-    pthread_mutex_lock(&in_table_mu);
-    in_slots[h].state = SLOT_FREE;
-    pthread_mutex_unlock(&in_table_mu);
-    return st == kAudioQueueErr_Permissions ? COMMA_AUDIO_DENIED : COMMA_AUDIO_UNAVAILABLE;
-  }
   pthread_mutex_lock(&in_table_mu);
-  in_slots[h].st = s;
+  if (in_default_gen != gen) {
+    pthread_mutex_lock(&s->mu);
+    if (s->follow_default) in_mark_route_locked(s);
+    pthread_mutex_unlock(&s->mu);
+  }
   in_slots[h].state = SLOT_READY;
   pthread_mutex_unlock(&in_table_mu);
   return h;
@@ -712,7 +998,7 @@ int comma_audio_read(int h, short *out, int max_frames, int timeout_ms) {
   if (!s) return COMMA_AUDIO_FAILED;
   size_t want = (size_t)max_frames * (size_t)s->channels;
   pthread_mutex_lock(&s->mu);
-  if (s->count < (size_t)s->channels && !s->ending && timeout_ms > 0) {
+  if (s->count < (size_t)s->channels && !s->ending && !s->route_dirty && !s->check_running && !s->reconfig_err && timeout_ms > 0) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
     until.tv_sec += timeout_ms / 1000;
@@ -723,10 +1009,16 @@ int comma_audio_read(int h, short *out, int max_frames, int timeout_ms) {
     }
     pthread_cond_timedwait(&s->cv, &s->mu, &until);
   }
-  if (s->ending && s->count == 0) {
+  if (!s->is_tap && (s->route_dirty || s->check_running) && !s->ending && !s->reconfig_err) {
+    pthread_mutex_unlock(&s->mu);
+    in_reopen(s);
+    pthread_mutex_lock(&s->mu);
+  }
+  if ((s->ending || s->reconfig_err) && s->count < (size_t)s->channels) {
+    int err = s->ending ? COMMA_AUDIO_FAILED : s->reconfig_err;
     pthread_mutex_unlock(&s->mu);
     in_release(h);
-    return COMMA_AUDIO_FAILED;
+    return err;
   }
   size_t take = s->count < want ? s->count : want;
   take -= take % (size_t)s->channels;
@@ -787,8 +1079,9 @@ void comma_audio_close(int h) {
       if (destroy_tap) destroy_tap(s->tap_id);
     }
   } else {
-    AudioQueueStop(s->queue, true);
-    AudioQueueDispose(s->queue, true);
+    if (s->queue) in_queue_end(s->queue, s->qtok);
+    if (s->bound_uid) CFRelease(s->bound_uid);
+    pthread_mutex_destroy(&s->reconfig_mu);
   }
   pthread_mutex_destroy(&s->mu);
   pthread_cond_destroy(&s->cv);
@@ -992,6 +1285,9 @@ typedef struct {
   int rate;
   int channels;
   int closing;
+  /* The queue starts on the first write that enqueues audio (primed with all of that write's buffers), never empty:
+   * an empty running queue plays nothing and its timeline runs ahead of the first buffer. `clear` stops it again. */
+  int started;
   /* Submitted playback spans on the AudioQueue sample timeline: excludes idle gaps, pauses, and resets even when
    * `comma_audio_out_completed` is not polled during silence between utterances.
    * Frames written while `AudioQueueGetCurrentTime` failed accumulate in `unanchored_frames` and are conservatively
@@ -1120,7 +1416,7 @@ int comma_audio_out_open(const char *device, int rate, int channels) {
       s->free_bufs[s->free_count++] = b;
     }
   }
-  if (s->free_count == 0 || AudioQueueStart(s->queue, NULL) != noErr) {
+  if (s->free_count == 0) {
     AudioQueueDispose(s->queue, true);
     pthread_mutex_destroy(&s->mu);
     pthread_cond_destroy(&s->cv);
@@ -1289,8 +1585,10 @@ int comma_audio_out_write(int h, const short *samples, int frames) {
       pthread_mutex_lock(&s->mu);
       if (s->free_count < COMMA_OUT_BUFFERS) s->free_bufs[s->free_count++] = buf;
       pthread_mutex_unlock(&s->mu);
+      /* An accepted prefix still needs to start, even if the next buffer failed. */
+      if (written > 0) break;
       out_release(h);
-      return written > 0 ? written : COMMA_AUDIO_FAILED;
+      return COMMA_AUDIO_FAILED;
     }
     pthread_mutex_lock(&s->mu);
     if (have_t) {
@@ -1306,6 +1604,23 @@ int comma_audio_out_write(int h, const short *samples, int frames) {
     s->written_frames += (int64_t)take;
     pthread_mutex_unlock(&s->mu);
     written += take;
+  }
+  if (written > 0 && !s->started) {
+    /* Start with every buffer of this write already queued, so the device begins with this write's whole lead. */
+    AudioQueuePrime(s->queue, 0, NULL);
+    if (AudioQueueStart(s->queue, NULL) != noErr) {
+      out_release(h);
+      return COMMA_AUDIO_FAILED;
+    }
+    s->started = 1;
+    /* Anchor the frames queued before the start (no clock then) at the started timeline's first reading. */
+    double t_now = 0.0;
+    int disc = 0;
+    if (mac_sample_time_now(s->queue, &t_now, &disc)) {
+      pthread_mutex_lock(&s->mu);
+      mac_settle_locked(s, t_now, disc);
+      pthread_mutex_unlock(&s->mu);
+    }
   }
   out_release(h);
   return written;
@@ -1330,8 +1645,11 @@ int64_t comma_audio_out_completed(int h) {
 int comma_audio_out_clear(int h) {
   comma_out_stream *s = out_acquire(h);
   if (!s) return COMMA_AUDIO_FAILED;
-  OSStatus r1 = AudioQueueReset(s->queue);
+  /* Stopped, not restarted: the next write that enqueues audio primes and starts it again. */
+  OSStatus r1 = s->started ? AudioQueueStop(s->queue, true) : noErr;
+  if (r1 == noErr) r1 = AudioQueueReset(s->queue);
   pthread_mutex_lock(&s->mu);
+  s->started = 0;
   s->span_head = 0;
   s->span_count = 0;
   s->unanchored_frames = 0;
@@ -1343,9 +1661,8 @@ int comma_audio_out_clear(int h) {
   s->written_frames = 0;
   s->completed_frames = 0;
   pthread_mutex_unlock(&s->mu);
-  OSStatus r2 = (r1 == noErr) ? AudioQueueStart(s->queue, NULL) : r1;
   out_release(h);
-  return (r1 == noErr && r2 == noErr) ? 0 : COMMA_AUDIO_FAILED;
+  return r1 == noErr ? 0 : COMMA_AUDIO_FAILED;
 }
 
 void comma_audio_out_close(int h) {

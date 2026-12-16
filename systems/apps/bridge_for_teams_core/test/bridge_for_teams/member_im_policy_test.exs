@@ -33,20 +33,54 @@ defmodule BridgeForTeams.MemberImPolicyTest do
     assert MemberImPolicy.policy(org) == %{
              require_directory_email_match: false,
              personal_im_attribution_suffix: false,
-             disabled_personal_im_capabilities: []
+             disabled_personal_im_capabilities: [],
+             standing_memory_enabled: true
            }
 
     assert {:ok,
             %{
               require_directory_email_match: false,
               personal_im_attribution_suffix: false,
-              disabled_personal_im_capabilities: []
+              disabled_personal_im_capabilities: [],
+              standing_memory_enabled: true
             }} = TeamWorkspaceBridge.member_im_policy(org.id)
   end
 
   test "controllable_capabilities/0 stays strictly aligned with ScopeCatalog.capabilities/0" do
     assert MemberImPolicy.controllable_capabilities() ==
              SalixStore.OAuth.LarkSuite.ScopeCatalog.capabilities()
+  end
+
+  test "supports independent org-level standing_memory_enabled toggle without polluting disabled_personal_im_capabilities",
+       %{org: org, owner: owner} do
+    # Putting "standing_memory" into disabled_personal_im_capabilities is rejected.
+    assert {:error, :invalid_policy} =
+             MemberImPolicy.set(
+               org,
+               %{"disabled_personal_im_capabilities" => ["standing_memory"]},
+               actor_user_id: owner.id,
+               actor_label: owner.email
+             )
+
+    # Disabling standing_memory_enabled keeps disabled_personal_im_capabilities empty
+    # so Feishu/Lark MCP and HTTP capability gates stay completely unaffected.
+    assert {:ok,
+            %{
+              standing_memory_enabled: false,
+              disabled_personal_im_capabilities: []
+            }} =
+             MemberImPolicy.set(
+               org,
+               %{"standing_memory_enabled" => false},
+               actor_user_id: owner.id,
+               actor_label: owner.email
+             )
+
+    assert {:ok,
+            %{
+              standing_memory_enabled: false,
+              disabled_personal_im_capabilities: []
+            }} = TeamWorkspaceBridge.member_im_policy(org.id)
   end
 
   test "updates disabled_personal_im_capabilities with dedup, sort, validation, and audit", %{

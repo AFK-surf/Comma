@@ -7,17 +7,20 @@ import { startSessionProjectionStub } from "../../../e2e/helpers/session-fixture
 const BILLING_E2E_EMAIL = "billing-return-e2e@example.com";
 const WORKSPACE_ID = "billing-return-workspace";
 
+// The plan sold now: the Stripe-only monthly personal plan (a subscriber to an earlier plan keeps it: the
+// Usage & billing component tests cover that page).
 const proPlan = {
-  plan_key: "comma_pro_plus_v1",
-  package_code: "comma_pro_plus",
-  package_version: "v1",
+  plan_key: "comma_personal_monthly_v1",
+  package_code: "comma_personal",
+  package_version: "2026-12-monthly",
   mode: "subscription",
-  name: "Comma Pro Plus",
+  name: "Comma Personal",
   currency: "usd",
-  amount_minor: 8_000,
+  amount_minor: 990,
   grant_credits: 80_000_000,
   billing_period: "month",
   grant_period: "current_period",
+  apple_product_id: null,
 };
 
 // The Stripe webhook is server state: the summary flips once it "lands".

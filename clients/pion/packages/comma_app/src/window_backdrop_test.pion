@@ -194,3 +194,27 @@ test "settings slider field: detent snap, rubber-band shaping, and 400ms debounc
   debug_assert(commits.length() == base_commits + 1 && commits[base_commits] == start_v + 8.0, "debounced keyboard commit fires once with +8: \{commits.length()}")
   t.dispose()
 }
+
+test "cold-start brand boot uses the window ground until the login form opens" {
+  reset_backdrop_test_state()
+  for dark in [false, true] {
+    for supported in [false, true] {
+      let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login, tasks=[])
+      let t = ui::Tester::tree(fn(root : view::View) { login_page(root, m) },
+        w=1280.0, h=820.0, dark~, theme=comma_ui::ui_theme)
+      t.set_window_backdrop_supported(supported)
+      m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateBooting, false))
+      t.run_shown(100.0)
+      let ground = comma_ui::window_ground()
+      debug_assert(((ground & 0xFFL) < 0xFFL) == supported, "native backdrop controls boot opacity")
+      let boot = shell_ground_rect_colors(t, 1280.0, 820.0)
+      debug_assert(boot.length() == 1 && boot[0] == ground, "boot must paint window ground \{ground}, dark=\{dark}, supported=\{supported}")
+      m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateOpen, false))
+      t.run_shown(400.0)
+      let login = shell_ground_rect_colors(t, 1280.0, 820.0)
+      debug_assert(login.length() == 1 && login[0] == comma_ui::colors().bg_primary, "login keeps its opaque ground")
+      t.dispose()
+    }
+  }
+  reset_backdrop_test_state()
+}

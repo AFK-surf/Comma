@@ -1,0 +1,112 @@
+// CodingRepoPicker: remote owners first, then the current selection and loaded repositories.
+// The directory is optional. An old server still gets local filtering in every known owner.
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+///|
+#derive(Eq)
+pub struct RepoBrowseView {
+  pub owners : Array[comma_app_state::RepoOwner]
+  pub more : Bool
+  pub loading : Bool
+  pub failed : Bool
+  pub key : (String, String, String)
+  pub result : NewTaskRepos
+  pub limited : Bool
+}
+
+///|
+pub struct RepoBrowsePort {
+  pub read : () -> RepoBrowseView
+  pub send : (comma_app_state::RepoBrowse) -> Unit
+}
+
+fn browse_read() -> RepoBrowseView {
+  match new_task_source.v {
+    Some(s) => match s.picker { Some(p) => return (p.read)(); None => () }
+    None => ()
+  }
+  RepoBrowseView::{ owners: [], more: false, loading: false, failed: false, key: ("", "", ""), result: nt_repos(), limited: false }
+}
+
+fn browse_send(action : comma_app_state::RepoBrowse) -> Unit {
+  match new_task_source.v {
+    Some(s) => match s.picker { Some(p) => comma_ui::cause(fn() { (p.send)(action) }); None => () }
+    None => ()
+  }
+}
+
+fn owner_options(m : comma_app_state::AppModel) -> Array[comma_app_state::RepoOwner] {
+  let out : Array[comma_app_state::RepoOwner] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(o : comma_app_state::RepoOwner) {
+    let k = folded(o.login)
+    if k != "" && !seen.contains(k) {
+      out.push(o)
+      seen.set(k, true)
+    }
+  }
+  for o in browse_read().owners { add(o) }
+  let local = fn(login : String) { add(comma_app_state::RepoOwner::{ login, kind: "", avatar_ref: "" }) }
+  match repo_named(m) { Some((login, _, _)) => local(login); None => () }
+  for r in nt_repos().list.unwrap_or([]) { local(r.owner) }
+  out
+}
+
+fn owner_glyph(slot : view::View, m : comma_app_state::AppModel, o : comma_app_state::RepoOwner) -> Unit {
+  let picture = face_picture(slot, m, fn() { if o.avatar_ref == "" { "" } else { "repo-avatar:" + o.avatar_ref } })
+  slot.switch_by(fn() { picture() is Some(_) }, fn(g : view::View, loaded : Bool) -> Unit {
+    if loaded {
+      let _ = comma_ui::avatar_node(g, fn() { o.login }, size=comma_ui::AvatarSize::Avatar2xs, square=o.kind != "user", src=picture, ring=fn() { comma_ui::colors().border_primary })
+    } else {
+      let icon = if o.login == "" { "GlobeIcon" } else if o.kind == "user" { "PeopleCircleIcon" } else { "PeopleGroupIcon" }
+      let _ = comma_ui::icon_node(g, ic(icon), comma_ui::tw(4.0), fn() { comma_ui::colors().text_tertiary })
+    }
+  })
+}
+
+fn owner_bar(p : view::View, layer : comma_ui::Layer, m : comma_app_state::AppModel, login : signals::Signal[String], opened : signals::Signal[Bool], words : () -> Double) -> Unit {
+  let all = msg("coding_repo_organization_all")
+  let label = msg("coding_repo_organization")
+  let _ = p.box(fn(bar : view::View) -> Unit {
+    let _ = bar.row(view::Live::Is(true)).alpha(view::Live::By(words)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+    let _ = words_node(bar, fn() { label }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, weight=comma_tokens::weight_medium)
+    let _ = bar.box(fn(space : view::View) -> Unit { let _ = space.fill() })
+    let trigger = comma_ui::plain_button_node(bar, fn() { label }, fn() { comma_ui::cause(fn() { opened.set(true) }) }, fn(b : view::View) -> Unit {
+      // h-7 max-w-[12.5rem] min-w-0 gap-xs px-sm text-xs
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+        .height(view::Live::Is(Some(comma_ui::tw(7.0)))).max_width(view::Live::Is(Some(comma_ui::tw(50.0))))
+        .shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+      b.switch_by(fn() {
+        let who = login.get()
+        if who != "" {
+          for o in browse_read().owners { if folded(who) == folded(o.login) { return o } }
+        }
+        comma_app_state::RepoOwner::{ login: who, kind: "", avatar_ref: "" }
+      }, fn(g : view::View, o : comma_app_state::RepoOwner) { owner_glyph(g, m, o) })
+      let _ = words_node(b, fn() { if login.get() == "" { all } else { login.get() } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = comma_ui::icon_node(b, ic("ChevronDownSmallIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+    })
+    let items = fn() {
+      let rows = [comma_ui::menu_item(all, fn() { login.set("") }, checked=login.get() == "", icon=ic("GlobeIcon"))]
+      for item in owner_options(m) {
+        let o = item
+        let glyph = fn(slot : view::View) { owner_glyph(slot, m, o) }
+        rows.push(comma_ui::menu_item(o.login, fn() { login.set(o.login) }, checked=folded(login.get()) == folded(o.login), leading=glyph, divided=rows.length() == 1))
+      }
+      rows
+    }
+    comma_ui::menu_node(layer, trigger, opened, items, label~, width=comma_ui::tw(56.0), along=view::Along::End, rows_most=comma_ui::tw(44.0), ground_first=true, live=true, foot_visible=fn() { browse_read().more }, foot=fn(row : view::View) -> Unit {
+      let _ = comma_ui::button_node(row, fn() { let b = browse_read(); msg(if b.loading { "common_loading_more" } else if b.failed { "common_retry" } else { "common_load_more" }) },
+        fn() { browse_send(comma_app_state::RepoBrowse::MoreOwners) }, disabled=fn() { browse_read().loading }, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
+    })
+  })
+  let _ = p.box(fn(line : view::View) -> Unit {
+    let _ = line.height(view::Live::Is(Some(comma_tokens::border_width_0_5))).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  })
+}

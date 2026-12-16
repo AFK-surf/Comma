@@ -7,6 +7,7 @@ export type BillingFailureReason =
   | "account_inactive"
   | "missing_account"
   | "sandbox_restricted"
+  | "model_not_in_plan"
   | "billing_unavailable";
 
 /** Extracts an allowlisted billing refusal reason from a core RPC error, or undefined if not a billing refusal. */
@@ -33,6 +34,7 @@ export function billingFailureReason(
     case "account_inactive":
     case "missing_account":
     case "sandbox_restricted":
+    case "model_not_in_plan":
       return reason;
     default:
       return "billing_unavailable";
@@ -84,6 +86,8 @@ export function taskCreateBillingFailure(
     const team = teamExhaustionCopy(failure, m);
     if (team) return team;
   }
+  // The plan does not include the hosted model: retrying cannot help, another model or the person's own key can.
+  if (reason === "model_not_in_plan") return m.chat_billing_model_not_in_plan();
   if (kind === "sandbox") {
     switch (reason) {
       case "insufficient_credits":
@@ -124,6 +128,8 @@ export function taskRequestAcceptBillingFailure(
     if (team) return team;
   }
   switch (reason) {
+    case "model_not_in_plan":
+      return m.chat_billing_model_not_in_plan();
     case "insufficient_credits":
       return m.task_requests_accept_insufficient_credits();
     case "account_inactive":

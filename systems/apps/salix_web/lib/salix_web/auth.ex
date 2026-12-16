@@ -113,7 +113,8 @@ defmodule SalixWeb.Auth do
   # and a voice key is refused on the Router inbox.
   @doc false
   def voice_session_path?(path) do
-    Regex.match?(~r"^/v1/agent-groups/[^/]+/voice(/sessions|/http(/[0-9a-f]{32})?)?$", path)
+    Regex.match?(~r"^/v1/agent-groups/[^/]+/live-control/sessions$", path) or
+      Regex.match?(~r"^/v1/agent-groups/[^/]+/voice(/sessions|/http(/[0-9a-f]{32})?)?$", path)
   end
 
   defp authenticate_group_api_key(conn, token, kind) do

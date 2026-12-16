@@ -635,4 +635,156 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
       assert reason =~ "a person waiting in this activation"
     end
   end
+
+  test "qq, line, and wechat.reply_video targets are admitted and settle terminal decisions" do
+    for {provider, destination, expected_tool, expected_params} <- [
+          {"qq", %{"connect_id" => "qq-1", "chat_id" => "group:123"}, "im_api.qq.send_message",
+           %{"connect_id" => "qq-1", "chat_id" => "group:123"}},
+          {"line", %{"connect_id" => "line-1", "chat_id" => "U_line_99"},
+           "im_api.line.send_message", %{"connect_id" => "line-1", "chat_id" => "U_line_99"}},
+          {"wechat", %{"connect_id" => "wc-1", "wechat_id" => "peer-1"},
+           "im_api.wechat.reply_video", %{"connect_id" => "wc-1"}}
+        ] do
+      s = state(provider, destination)
+      ts = targets(s)
+      target = Enum.find(ts, &(&1["tool"] == expected_tool))
+      assert target != nil
+      assert target["params"] == expected_params
+
+      ctx = Map.put(context(s), :terminal_decision_outcome, "done")
+      reply = Map.delete(call(target), :reply_intent)
+
+      assert {:ok, prepared} = TerminalReply.authorize(reply, ctx)
+      assert prepared.terminal_reply["outcome"] == "done"
+      assert prepared.terminal_reply["reply_target"] == target
+
+      egress =
+        InternalSession.provider_egress_event(
+          "session",
+          expected_tool,
+          prepared.args,
+          nil,
+          "reply"
+        )
+
+      [completed] =
+        TerminalReply.stamp_results(
+          [%{id: "reply", status: "completed", events: [egress]}],
+          [prepared]
+        )
+
+      events = query(s, :terminal_settlement, {prepared, completed, [egress]})
+      assert Enum.any?(events, &(&1["kind"] == "terminal_reply_delivered"))
+      assert Enum.any?(events, &(&1["type"] == "ack"))
+    end
+  end
+
+  test "signal, qq, line, and wecom default omitted chat_id only when unambiguous on the connect" do
+    for {provider, tool} <- [
+          {"signal", "im_api.signal.send_message"},
+          {"qq", "im_api.qq.send_message"},
+          {"line", "im_api.line.send_message"},
+          {"wecom", "im_api.wecom.send_message"}
+        ] do
+      s = state(provider, %{"connect_id" => "c-1", "chat_id" => "chat-only"})
+      ctx = Map.put(context(s), :terminal_decision_outcome, "done")
+
+      # Omitting chat_id (or passing empty string) fills the single waiting chat_id.
+      for omitted_args <- [
+            %{"connect_id" => "c-1", "text" => "ok"},
+            %{"connect_id" => "c-1", "chat_id" => "", "text" => "ok"}
+          ] do
+        reply = %{id: "reply", name: tool, args: omitted_args}
+        assert {:ok, prepared} = TerminalReply.authorize(reply, ctx)
+        assert prepared.args["chat_id"] == "chat-only"
+        assert prepared.terminal_reply["outcome"] == "done"
+      end
+
+      # Wrong chat_id is still strictly refused.
+      wrong = %{
+        id: "reply",
+        name: tool,
+        args: %{"connect_id" => "c-1", "chat_id" => "wrong-chat", "text" => "ok"}
+      }
+
+      assert {:error, reason} = TerminalReply.authorize(wrong, ctx)
+      assert reason =~ "Valid reply target: #{tool}"
+      assert reason =~ "chat-only"
+
+      # Multiple different chats waiting on the same connect_id: omitting chat_id is refused.
+      second =
+        InternalSession.open(s)
+        |> InternalSession.apply_events([
+          %{
+            "type" => "delivery",
+            "from_queue" => true,
+            "message_id" => 4,
+            "role" => "user",
+            "source_message_id" => "source-2",
+            "content" => "second chat",
+            "trusted_origin" =>
+              origin(provider, %{"connect_id" => "c-1", "chat_id" => "chat-second"})
+              |> Map.put("source_message_id", "source-2")
+          }
+        ])
+        |> InternalSession.export()
+
+      ambiguous_ctx = Map.put(context(second), :terminal_decision_outcome, "done")
+      omitted = %{id: "reply", name: tool, args: %{"connect_id" => "c-1", "text" => "ok"}}
+      assert {:error, amb_reason} = TerminalReply.authorize(omitted, ambiguous_ctx)
+      assert amb_reason =~ "Valid reply targets:"
+    end
+  end
+
+  test "TerminalReply refusal includes valid target hint and survives sanitizePublic; ledgerWaiting exposes reply_target" do
+    s = state("wechat", %{"connect_id" => "imc1_wechat_test", "wechat_id" => "wx_peer_1"})
+    ctx = Map.put(context(s), :terminal_decision_outcome, "done")
+
+    wrong_reply = %{
+      id: "reply",
+      name: "im_api.internal.send_message",
+      args: %{"connect_id" => "internal", "conversation_id" => "cnv1_home", "text" => "oops"}
+    }
+
+    assert {:error, reason} = TerminalReply.authorize(wrong_reply, ctx)
+
+    assert String.starts_with?(
+             reason,
+             "A terminal decision reply must go to a person waiting in this activation."
+           )
+
+    assert reason =~ "Valid reply target: im_api.wechat.reply_text with params "
+    assert reason =~ "imc1_wechat_test"
+    assert byte_size(reason) <= 450
+
+    # Through VisibleReplyPolicy.sanitize_context (Presentation.sanitizePublic),
+    # the full hint remains intact and untruncated.
+    guidance =
+      SalixAgent.VisibleReplyPolicy.label_result(%{
+        id: "reply",
+        role: "tool",
+        name: "im_api.internal.send_message",
+        status: "guidance",
+        diagnostic_visibility: "user_reportable",
+        public_summary: reason,
+        content: reason
+      })
+
+    [sanitized] = SalixAgent.VisibleReplyPolicy.sanitize_context([guidance])
+    assert sanitized[:content] =~ "im_api.wechat.reply_text"
+    assert sanitized[:content] =~ "imc1_wechat_test"
+
+    # ledgerWaiting in output_preparation also exposes reply_target without internal source/participant fields.
+    {body, _effects} = query(s, :output_preparation, {:clean, "done"})
+    assert body["reason"] == "provider_reply_required"
+    assert [waiting_entry] = body["waiting"]
+
+    assert waiting_entry["reply_target"] == %{
+             "tool" => "im_api.wechat.reply_text",
+             "params" => %{"connect_id" => "imc1_wechat_test"}
+           }
+
+    refute Map.has_key?(waiting_entry["reply_target"], "source")
+    refute Map.has_key?(waiting_entry["reply_target"], "participant")
+  end
 end

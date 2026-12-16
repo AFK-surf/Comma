@@ -85,7 +85,7 @@ describe("Comma local dev seed", () => {
     assert.ok(calls.length > 0);
   });
 
-  it("is safe to rerun against an existing user, workspace, code, and grant", async () => {
+  it("is safe to rerun against an existing user, workspace, and grant", async () => {
     const calls = [];
     const fetchImpl = existingSeedFetch(calls);
 
@@ -103,7 +103,7 @@ describe("Comma local dev seed", () => {
     assert.equal(
       calls.some(
         (call) =>
-          call.pathName === "/v1/comma/admin/billing/redeem-codes/apply" &&
+          call.pathName === "/v1/comma/admin/users/usr_local/workspace-credits" &&
           call.body.idempotency_key ===
             "comma-local-dev:wsp_local_dev:credits-v1",
       ),
@@ -171,24 +171,15 @@ describe("Comma local dev seed", () => {
 
     await seedLocalDev({ creditGrantGeneration: 2, fetchImpl });
 
-    assert.equal(
-      calls.some(
-        (call) =>
-          call.pathName === "/v1/comma/admin/billing/redeem-codes" &&
-          call.body.code === "COMMA-LOCAL-DEV-20M-V2",
-      ),
-      true,
+    const grantCalls = calls.filter((call) =>
+      call.pathName.endsWith("/workspace-credits")
     );
-    assert.equal(
-      calls.some(
-        (call) =>
-          call.pathName === "/v1/comma/admin/billing/redeem-codes/apply" &&
-          call.body.code === "COMMA-LOCAL-DEV-20M-V2" &&
-          call.body.idempotency_key ===
-            "comma-local-dev:wsp_local_dev:credits-v2",
-      ),
-      true,
-    );
+    assert.equal(grantCalls.length, 1);
+    assert.deepEqual(grantCalls[0].body, {
+      local_dev: true,
+      workspace_id: "wsp_local_dev",
+      idempotency_key: "comma-local-dev:wsp_local_dev:credits-v2",
+    });
   });
 
   it("normalizes surrounding whitespace and case without collapsing plus addressing", async () => {
@@ -246,8 +237,8 @@ describe("Comma local dev seed", () => {
     assert.equal(
       calls.some(
         (call) =>
-          call.pathName === "/v1/comma/admin/billing/redeem-codes/apply" &&
-          call.body.billing_account_id === "example-ba-wsp_target" &&
+          call.pathName === "/v1/comma/admin/users/usr_local/workspace-credits" &&
+          call.body.workspace_id === "wsp_target" &&
           call.body.idempotency_key === "comma-local-dev:wsp_target:credits-v1",
       ),
       true,
@@ -385,22 +376,8 @@ describe("Comma local dev seed", () => {
       if (method === "PATCH" && pathName === "/v1/comma/workspaces/wsp_bootstrap") {
         return json(200, { id: "wsp_bootstrap", name: body.name });
       }
-      if (
-        method === "GET" &&
-        pathName === "/v1/comma/admin/billing/package-versions?surface=comma"
-      ) {
-        return json(200, {
-          data: [{ package_code: "comma_addon_20m", version: "2026-06" }],
-        });
-      }
-      if (method === "POST" && pathName === "/v1/comma/admin/billing/redeem-codes") {
-        return json(400, { error: "redeem_code_exists" });
-      }
-      if (
-        method === "POST" &&
-        pathName === "/v1/comma/admin/billing/redeem-codes/apply"
-      ) {
-        return json(409, { error: "redeem_code_account_limit_reached" });
+      if (method === "POST" && pathName.endsWith("/workspace-credits")) {
+        return json(201, { idempotent: true });
       }
       if (
         method === "POST" &&
@@ -541,22 +518,8 @@ function existingSeedFetch(calls, options = {}) {
         name: body.name,
       });
     }
-    if (
-      method === "GET" &&
-      pathName === "/v1/comma/admin/billing/package-versions?surface=comma"
-    ) {
-      return json(200, {
-        data: [{ package_code: "comma_addon_20m", version: "2026-06" }],
-      });
-    }
-    if (method === "POST" && pathName === "/v1/comma/admin/billing/redeem-codes") {
-      return json(400, { error: "redeem_code_exists" });
-    }
-    if (
-      method === "POST" &&
-      pathName === "/v1/comma/admin/billing/redeem-codes/apply"
-    ) {
-      return json(409, { error: "redeem_code_account_limit_reached" });
+    if (method === "POST" && pathName.endsWith("/workspace-credits")) {
+      return json(201, { idempotent: true });
     }
     if (
       method === "POST" &&

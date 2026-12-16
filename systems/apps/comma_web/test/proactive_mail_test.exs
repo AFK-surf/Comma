@@ -5251,13 +5251,10 @@ defmodule CommaWeb.ProactiveMailTest do
     # Round 1: Router immediately finishes in ONE LLM turn using end_turn(reply: im_api.internal.send_message).
     {llm_pid, round1_messages, _tools} = await_single_round_llm!()
 
-    # Evidence explicitly carries home_conversation_id (so fresh/compacted sessions never spin searching for Home)
-    # and instructs clickable Notebook deep links instead of plain-text Drive paths.
+    # Evidence explicitly carries home_conversation_id (so fresh/compacted sessions never spin searching for Home).
     assert Enum.any?(round1_messages, fn m ->
              content = to_string(m[:content] || m["content"] || "")
-
-             content =~ ~s("home_conversation_id":"#{home}") and
-               content =~ "comma:system-file/Comma/Notebook.md"
+             content =~ ~s("home_conversation_id":"#{home}")
            end)
 
     assert {:ok, %{"home_conversation_id" => ^home}} =

@@ -316,7 +316,7 @@ defmodule SalixWeb.LLMProxy do
 
   defp clamp_to(mt, _cap), do: mt
 
-  defp meter_context(agent_id, llm, opts) do
+  def meter_context(agent_id, llm, opts) do
     %{
       entrypoint: opts[:entrypoint] || "llm_proxy",
       actor_type: opts[:actor_type] || "system",
@@ -324,6 +324,7 @@ defmodule SalixWeb.LLMProxy do
       salix_agent_id: agent_id,
       provider: llm["provider"] || infer_provider_type(llm["base_url"]),
       credential_scope: llm["credential_scope"],
+      protocol: llm["protocol"],
       model: llm["model"],
       started_at_ms: SystemsClock.system_time(:millisecond)
     }

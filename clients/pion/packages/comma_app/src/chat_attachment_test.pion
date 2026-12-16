@@ -1,0 +1,166 @@
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "pixels"
+import "ui"
+import "view"
+
+fn attachment_fixture(i : Int, name : String) -> comma_app_state::ChatFile {
+  comma_app_state::ChatFile::{ message: "reply", index: i, name, mime: "image/png", kind: "file", path: "", size: 100L, local: false, hosted: false }
+}
+
+test "attachment cards wrap the action below a readable title only in narrow columns" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let file = "release-artifacts.png"
+  let title = "checkout-changes.png"
+  let old = comma_app_state::ChatFile::{ ..attachment_fixture(1, title), path: "/old.png" }
+  let changed = comma_app_state::ChatFile::{ ..old, index: 2, path: "/new.png" }
+  let zip = comma_app_state::ChatFile::{ ..attachment_fixture(4, "release.zip"), mime: "application/zip" }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([old, changed, attachment_fixture(3, file), zip]))
+  more_fed(m, comma_app_state::MoreFeed::Media("att:reply:3", comma_app_state::MediaState::MediaRefused("unavailable")))
+  for width in [480.0, 384.0, 220.0, 180.0, 110.0] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      message_files_node(root, m, "reply", md=fn() { ["![before](/old.png) ![after](/new.png)"] })
+    }, w=width, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.set_a11y(true)
+    t.run_for(300.0)
+    for item in [(zip.name, msg("drive_preview_download", args=[("fileName", zip.name)])), (file, msg("drive_preview_download", args=[("fileName", file)])), (title, msg("chat_image_compare_open", args=[("title", title)]))] {
+      let (text, label) = item
+      let (x, y, w, h) = t.rect_of(text).unwrap_or((0.0, 0.0, 0.0, 0.0))
+      let (ax, ay, aw, ah) = t.get(view::Role::Button, label~).rect
+      let detail = "\{text} at \{width}: title \{x},\{y} \{w}x\{h}, action \{ax},\{ay} \{aw}x\{ah}"
+      debug_assert(w > 40.0 && h > 0.0 && x >= 0.0 && x + w <= width, detail)
+      debug_assert(ax >= 0.0 && aw > 0.0 && ax + aw <= width && ax + aw >= width - comma_tokens::space_lg - 1.0, detail)
+      if width <= 220.0 {
+        debug_assert(ay >= y + h - 1.0, detail)
+      } else {
+        debug_assert(ax >= x + w - 1.0 && ay < y + h && ay + ah > y, detail)
+      }
+    }
+  }
+}
+
+test "attachment cards replace invalid image responses and dissolve their comparison" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let a = attachment_fixture(1, "old.png")
+  let b = comma_app_state::ChatFile::{ ..a, index: 2, name: "new.png", kind: "image" }
+  let files = [a, b]
+  let md = fn() { ["![before](old.png) ![after](new.png)"] }
+  let pairs = before_after_pairs(md(), files)
+  debug_assert(pairs == [(0, 1)], "a file and an image can form a pair")
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  let png = pixels::png(2, 2, FixedArray::make(16, b'\xFF'))
+  let feed = fn(i : Int, bytes : Bytes, mime : String) {
+    more_fed(m, comma_app_state::MoreFeed::Media("att:reply:" + i.to_string(), comma_app_state::MediaState::MediaHere(bytes, mime)))
+  }
+  feed(1, png, "application/octet-stream")
+  feed(2, png, "image/png")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    message_files_node(root, m, "reply", md~)
+  }, w=480.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  let card = fn(n : String) { t.query(view::Role::Button, label=msg("ui_file_preview", args=[("fileName", n)])) is Some(_) }
+  debug_assert(!card(a.name) && !card(b.name) && shows(t, msg("chat_image_compare_action")), "both inline")
+  feed(2, png, "image/jpeg")
+  t.run_for(300.0)
+  debug_assert(!card(a.name) && card(b.name) && comparisons_of(m, files, pairs).length() == 0, "only the mismatched image becomes a card")
+  feed(1, Bytes::new(0), "image/png")
+  t.run_for(300.0)
+  debug_assert(card(a.name) && card(b.name), "empty bytes become a card too")
+  debug_assert(before_after_pairs(md(), [a, comma_app_state::ChatFile::{ ..b, mime: "application/pdf" }]) == [], "a mislabeled image cannot form a pair")
+}
+
+test "attachment cards keep rejected user images in the file section" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let f = comma_app_state::ChatFile::{ ..attachment_fixture(0, "icon.svg"), kind: "image", mime: "image/svg+xml" }
+  let files = [f, comma_app_state::ChatFile::{ ..f, index: 1, name: "large.png", mime: "image/png", size: 10000001L }, comma_app_state::ChatFile::{ ..f, index: 2, name: "wrong.png", mime: "image/jpeg" }]
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles(files))
+  for section in [1, 2] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      message_files_node(root, m, "reply", mine=true, section~)
+    }, w=480.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.set_a11y(true)
+    t.run_for(300.0)
+    for file in files {
+      let label = msg("ui_file_preview", args=[("fileName", file.name)])
+      debug_assert((t.query(view::Role::Button, label~) is Some(_)) == (section == 2), file.name)
+    }
+  }
+}
+
+test "attachment cards follow the visible comparison at the message gap" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let file = comma_app_state::ChatFile::{ ..attachment_fixture(3, "release-notes.txt"), mime: "text/plain" }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([attachment_fixture(1, "old.png"), attachment_fixture(2, "new.png"), file]))
+  for width in [220.0, 110.0, 180.0, 384.0, 480.0] {
+    let t = ui::Tester::tree(fn(root : view::View) {
+      message_files_node(root, m, "reply", md=fn() { ["![before](old.png) ![after](new.png)"] })
+    }, w=width, h=900.0, theme=comma_ui::ui_theme, platform=0)
+    t.run_for(300.0)
+    let (_, by, _, _) = t.rect_of(msg("chat_image_compare_after")).unwrap_or((0.0, -1.0, 0.0, 0.0))
+    let (_, fy, _, _) = t.rect_of(file.name).unwrap_or((0.0, -1.0, 0.0, 0.0))
+    // The chip text and the filename have the same top inset (md + xxs).
+    // The picture has the default 16:10 ratio until its bytes arrive.
+    let gap = fy - by - width / 1.6
+    debug_assert(by > 0.0 && (gap - comma_tokens::space_md).abs() <= 1.0, "comparison to file at \{width}: gap \{gap}")
+    let mut chips = 0
+    for b in t.boxes_held() {
+      if b.bg == comma_ui::colors().markdown_sound_video_bg_player_bar && b.y <= by && b.y + b.h > by {
+        chips += 1
+        debug_assert(b.x >= 0.0 && b.x + b.w <= width && (b.x + b.w <= width / 2.0 || b.x >= width / 2.0), "chip at \{width}: \{b.x} + \{b.w}")
+      }
+    }
+    debug_assert(chips == 2, "both labels visible: \{chips}")
+  }
+}
+
+test "an attachment with no name of its own reads as an image or a file on its card" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let image = comma_app_state::ChatFile::{ ..attachment_fixture(5, ""), kind: "image" }
+  let file = comma_app_state::ChatFile::{ ..attachment_fixture(6, ""), mime: "application/octet-stream" }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([image, file]))
+  let t = ui::Tester::tree(fn(root : view::View) { message_files_node(root, m, "reply") }, w=480.0, h=600.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  for name in [msg("chat_attachment_image"), msg("chat_attachment_file")] {
+    debug_assert(name != "" && t.rect_of(name).unwrap_or((0.0, 0.0, 0.0, 0.0)).2 > 0.0, "the card names it: \{name}")
+    let _ = t.get(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", name)]))
+  }
+}
+
+test "the Chat Sidebar names a file with no name of its own in its Download and its picture's Save" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let image = comma_app_state::ChatFile::{ ..attachment_fixture(0, ""), message: "a1", kind: "image", size: 0L }
+  more_fed(m, comma_app_state::MoreFeed::ChatFiles([image]))
+  let key = "att:a1:0"
+  let label = msg("chat_attachment_image")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let layer = comma_ui::Layer::new()
+    comma_ui::layer_node(root, layer)
+    preview_tab_panel(root, m, key, layer)
+    let pic = plain_button(root, fn() { "picture" }, fn() { () }, fn(p : view::View) { let _ = p.width(view::Live::Is(Some(80.0))).height(view::Live::Is(Some(40.0))) })
+    chat_media_menu(pic, layer, m, key, image, Bytes::new(0))
+  }, w=480.0, h=700.0, theme=comma_ui::ui_theme, platform=0)
+  t.set_a11y(true)
+  t.run_for(300.0)
+  t.click(view::Role::Button, label=msg("drive_preview_download", args=[("fileName", label)]))
+  t.run_for(100.0)
+  let saves = fn() {
+    let mut n = 0
+    for e in fx {
+      if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DownloadChatFile(key, label)) {
+        n += 1
+      }
+    }
+    n
+  }
+  debug_assert(label != "" && saves() == 1, "the panel's Download names it: \{label}")
+  let r = t.get(view::Role::Button, label="picture").rect
+  t.right_click(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0)
+  t.run_for(300.0)
+  t.click(view::Role::MenuItem, label=msg("image_context_save"))
+  t.run_for(100.0)
+  debug_assert(saves() == 2, "the picture's Save names it")
+}

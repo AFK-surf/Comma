@@ -1,0 +1,407 @@
+// Pure state reducer for `comma.cua.v1` Live Control sessions (`COMMA_LIVE_CONTROL=1`).
+// Kept independent of `quick_cua.pion` so existing Quick CUA behavior is untouched.
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "json"
+
+pub let LIVE_CONTROL_MAX_STEPS : Int = 6
+let LC_PAUSED_SECURE_TEXT : String = "Paused for secure input"
+
+#derive(Eq)
+pub enum LiveControlPhase {
+  LcIdle; LcObserving; LcActing; LcPausedSecureInput; LcPausedUserTakeover; LcHandedOff; LcStopped
+}
+
+pub struct LiveControlReducer {
+  pub mut session_id : Option[String]; pub mut model : Option[String]; pub mut coord_space : Option[String]
+  pub mut ready : Bool; pub mut running : Bool; pub mut phase : LiveControlPhase
+  pub mut steps : Array[comma_app_state::QuickCuaStep]
+  pub mut last_say : Option[String]; pub mut last_error : Option[String]; pub mut handoff_summary : Option[String]
+}
+
+pub fn LiveControlReducer::new() -> LiveControlReducer {
+  LiveControlReducer::{
+    session_id: None, model: None, coord_space: None, ready: false, running: false,
+    phase: LiveControlPhase::LcIdle, steps: [], last_say: None, last_error: None, handoff_summary: None,
+  }
+}
+
+fn lc_step(text : String, state : comma_app_state::QuickCuaStepState) -> comma_app_state::QuickCuaStep {
+  comma_app_state::QuickCuaStep::{ text, said: "", state, task_id: "", workspace_id: "" }
+}
+
+fn lc_is_tok_byte(c : Int) -> Bool {
+  (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x2D || c == 0x2E || c == 0x3A
+}
+
+fn lc_is_ws(c : Int) -> Bool { c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D }
+
+fn lc_sanitize_display(s : String) -> String {
+  let sb1 = StringBuilder::new()
+  let n1 = s.length()
+  let low1 = comma_protocol::ascii_lower(s)
+  let mut i = 0
+  while i < n1 {
+    let rem = low1.slice(i, n1)
+    if rem.starts_with("https://") || rem.starts_with("http://") || rem.starts_with("wss://") || rem.starts_with("ws://") {
+      sb1.write_string("[link]"); while i < n1 && !lc_is_ws(s.code_unit_at(i)) { i = i + 1 }
+    } else { sb1.write_byte(s.code_unit_at(i).to_byte()); i = i + 1 }
+  }
+  let s1 = sb1.to_string()
+  let sb2 = StringBuilder::new()
+  let n2 = s1.length()
+  let mut j = 0
+  while j < n2 {
+    let rem = s1.slice(j, n2)
+    if rem.starts_with("salix_vk_") || rem.starts_with("salix_conn_") {
+      sb2.write_string("[redacted]"); while j < n2 && lc_is_tok_byte(s1.code_unit_at(j)) { j = j + 1 }
+    } else { sb2.write_byte(s1.code_unit_at(j).to_byte()); j = j + 1 }
+  }
+  comma_protocol::voice_bound_str(comma_protocol::js_trim(sb2.to_string()), 160)
+}
+fn LiveControlReducer::push_step(self : LiveControlReducer, step : comma_app_state::QuickCuaStep) -> Unit {
+  let next : Array[comma_app_state::QuickCuaStep] = []
+  for s in self.steps {
+    next.push(if s.state == comma_app_state::QuickCuaStepState::CuaWorking {
+      comma_app_state::QuickCuaStep::{ ..s, state: comma_app_state::QuickCuaStepState::CuaPast }
+    } else { s })
+  }
+  next.push(step)
+  let total = next.length()
+  if total <= LIVE_CONTROL_MAX_STEPS { self.steps = next } else {
+    let trimmed : Array[comma_app_state::QuickCuaStep] = []
+    for i in (total - LIVE_CONTROL_MAX_STEPS)..<total { trimmed.push(next[i]) }
+    self.steps = trimmed
+  }
+}
+
+fn live_control_error_text(code : String) -> String {
+  match code {
+    "secure_input" => LC_PAUSED_SECURE_TEXT; "user_takeover" => "Stopped: user took over"
+    "lease_lost" => "Stopped: screen control lease lost"; "permission_denied" => "Screen control permission denied"
+    "screen_locked" => "Stopped: screen is locked"
+    "outcome_unknown" => "Stopped: last action outcome unknown; verify before retrying"
+    "transport_error" => "Connection interrupted; verify screen before retrying"
+    "capture_failed" => "Screen capture failed"; "unsupported_action" => "Action not supported"
+    "command_timeout" => "Command timed out; verify screen before retrying"; "max_steps" => "Stopped: reached step limit"
+    "too_many_rejections" => "Stopped: target kept changing"; _ => "Live control error"
+  }
+}
+
+fn lc_reject_reason(reason : Option[String]) -> String {
+  match reason {
+    Some("stale_target") => "stale target"; Some("geom_changed") => "window moved"
+    Some("secure_input") => "secure input"; Some("user_takeover") => "user took over"
+    Some("lease_lost") => "lease lost"; Some("permission_denied") => "permission denied"
+    Some("screen_locked") => "screen locked"; _ => "rejected"
+  }
+}
+
+pub fn LiveControlReducer::apply(self : LiveControlReducer, frame : comma_protocol::LiveControlServerFrame) -> Unit {
+  match frame {
+    comma_protocol::LiveControlServerFrame::SessionStarted(sid, model, coord_space) => {
+      self.session_id = Some(sid); self.model = Some(model); self.coord_space = Some(coord_space)
+      self.ready = true; self.running = false; self.phase = LiveControlPhase::LcIdle
+      self.steps = []; self.last_say = None; self.last_error = None; self.handoff_summary = None
+    }
+    comma_protocol::LiveControlServerFrame::Status(state, _step, _detail) => match state {
+      "idle" => { self.running = false; if self.phase != LiveControlPhase::LcHandedOff { self.phase = LiveControlPhase::LcIdle } }
+      "observing" => { self.phase = LiveControlPhase::LcObserving; self.running = true }
+      "acting" => { self.phase = LiveControlPhase::LcActing; self.running = true }
+      "paused_secure_input" => {
+        self.phase = LiveControlPhase::LcPausedSecureInput; self.running = false
+        self.push_step(lc_step(LC_PAUSED_SECURE_TEXT, comma_app_state::QuickCuaStepState::CuaFailed))
+      }
+      "paused_user_takeover" => {
+        self.phase = LiveControlPhase::LcPausedUserTakeover; self.running = false; self.ready = false
+        self.push_step(lc_step("Stopped: user took over", comma_app_state::QuickCuaStepState::CuaStopped))
+      }
+      "handed_off" => { self.phase = LiveControlPhase::LcHandedOff; self.running = false }
+      "stopped" => { self.phase = LiveControlPhase::LcStopped; self.running = false; self.ready = false; self.session_id = None }
+      _ => ()
+    }
+    comma_protocol::LiveControlServerFrame::Step(_step, action_type, app_or_label, outcome, reason, _elapsed_ms) => {
+      let label = lc_sanitize_display(comma_protocol::live_control_step_label(action_type, app_or_label))
+      let (text, st) = match outcome {
+        Some("unknown") => (label + " (outcome unknown; verify before retrying)", comma_app_state::QuickCuaStepState::CuaFailed)
+        Some("rejected") => (label + " (" + lc_reject_reason(reason) + ")", comma_app_state::QuickCuaStepState::CuaFailed)
+        _ => (label, comma_app_state::QuickCuaStepState::CuaWorking)
+      }
+      self.push_step(lc_step(text, st))
+    }
+    comma_protocol::LiveControlServerFrame::Say(text) => {
+      let clean = lc_sanitize_display(text); if clean != "" { self.last_say = Some(clean) }
+    }
+    comma_protocol::LiveControlServerFrame::Done(_cmd_id, say, _steps) => {
+      self.running = false; self.phase = LiveControlPhase::LcIdle
+      let clean = lc_sanitize_display(say); if clean != "" { self.last_say = Some(clean) }
+      self.push_step(lc_step(if clean != "" { clean } else { "Done" }, comma_app_state::QuickCuaStepState::CuaDone))
+    }
+    comma_protocol::LiveControlServerFrame::Handoff(_cmd_id, _reason, summary) => {
+      self.running = false; self.phase = LiveControlPhase::LcHandedOff
+      let clean = lc_sanitize_display(summary); if clean != "" { self.handoff_summary = Some(clean) }
+      self.push_step(lc_step(if clean != "" { "Handed off: " + clean } else { "Handed off: Task accepted" }, comma_app_state::QuickCuaStepState::CuaDone))
+    }
+    comma_protocol::LiveControlServerFrame::Error(code, _message) => {
+      self.running = false; self.last_error = Some(code)
+      if code == "secure_input" {
+        let dup = self.phase == LiveControlPhase::LcPausedSecureInput &&
+          self.steps.length() > 0 && self.steps[self.steps.length() - 1].text == LC_PAUSED_SECURE_TEXT
+        self.phase = LiveControlPhase::LcPausedSecureInput
+        if !dup { self.push_step(lc_step(LC_PAUSED_SECURE_TEXT, comma_app_state::QuickCuaStepState::CuaFailed)) }
+      } else {
+        match code {
+          "user_takeover" => { self.phase = LiveControlPhase::LcPausedUserTakeover; self.ready = false }
+          "lease_lost" | "screen_locked" | "outcome_unknown" => { self.phase = LiveControlPhase::LcStopped; self.ready = false }
+          _ => ()
+        }
+        self.push_step(lc_step(live_control_error_text(code), comma_app_state::QuickCuaStepState::CuaFailed))
+      }
+    }
+    comma_protocol::LiveControlServerFrame::Pong => ()
+  }
+}
+
+pub fn LiveControlReducer::stop(self : LiveControlReducer) -> Unit {
+  self.session_id = None; self.model = None; self.coord_space = None
+  self.ready = false; self.running = false; self.phase = LiveControlPhase::LcStopped
+  self.steps = []; self.last_say = None; self.last_error = None; self.handoff_summary = None
+}
+
+pub fn LiveControlReducer::overlay_steps(self : LiveControlReducer) -> Array[comma_app_state::QuickCuaStep] { self.steps }
+
+// --- LiveControlClient runtime controller (`COMMA_LIVE_CONTROL=1`) ---
+let LC_UNAVAILABLE_TEXT : String = "Live Control is unavailable on this device."
+let LC_INTERRUPTED_TEXT : String = "Connection interrupted; verify screen before retrying"
+let LC_UNCERTAIN_TEXT : String = "Result unknown. Check the screen before trying again."
+fn lc_unknown_result(code : String) -> Bool {
+  code == "outcome_unknown" || code == "transport_error" || code == "command_timeout"
+}
+pub fn normalize_live_control_model(raw : String) -> Option[String] {
+  if raw == "claude-haiku-5-5" || raw == "gpt-6.1-terra" { Some(raw) } else { None }
+}
+fn lc_safe_for_cmd(raw : String, cmd_text : String, typed : Array[String], fallback : String) -> String {
+  if raw.length() > 4096 { return fallback }
+  let full = cua_fold(raw)
+  if full == "" || full.contains("salix_vk_") || full.contains("salix_conn_") { return fallback }
+  let f = cua_fold(cmd_text); let mut at = 0; let mut n = 0
+  while at < f.length() && n < 4 { let (_, w) = cua_cp(f, at); at = at + w; n = n + 1 }
+  if at > 0 && full.contains(f.slice(0, at)) { return fallback }
+  for t in typed { if t != "" && full.contains(t) { return fallback } }
+  let clean = lc_sanitize_display(raw); if clean == "" { fallback } else { clean }
+}
+fn lc_raw_str(raw_json : String, key : String, in_action~ : Bool = false) -> String {
+  match json::parse(raw_json) {
+    Ok(v) =>
+      if in_action { match v.get("action") { Some(a) => a.get_str(key).unwrap_or(""); None => "" } }
+      else { v.get_str(key).unwrap_or("") }
+    Err(_) => ""
+  }
+}
+pub struct LiveControlClient {
+  core : comma_core::Core; dispatch : (comma_core::CoreCmd) -> Unit; device_of : (String) -> Option[String]
+  pub reducer : LiveControlReducer; pub mut model_override : Option[String]
+  mut ws : String; mut device : String; mut core_gen : Int; mut started : Bool; mut seen_ver : Int; mut dismissed : Bool
+  mut cmd_id : String; mut cmd_text : String; mut cmd_sent : Bool; mut cancelled_cid : String; mut uncertain_halt : Bool
+  typed : Array[String]; mut deadline_at : Int64; mut ping_at : Int64; mut awaiting_pong : Bool
+  mut feedback : Option[String]; pub mut step_count : Int; pub mut step_elapsed_ms_total : Int
+}
+pub fn LiveControlClient::new(
+  core : comma_core::Core, dispatch : (comma_core::CoreCmd) -> Unit, device_of : (String) -> Option[String], model_override~ : Option[String] = None,
+) -> LiveControlClient {
+  LiveControlClient::{
+    core, dispatch, device_of, reducer: LiveControlReducer::new(), model_override, ws: "", device: "", core_gen: 0, started: false, seen_ver: -1, dismissed: false,
+    cmd_id: "", cmd_text: "", cmd_sent: false, cancelled_cid: "", uncertain_halt: false, typed: [],
+    deadline_at: -1L, ping_at: -1L, awaiting_pong: false, feedback: None, step_count: 0, step_elapsed_ms_total: 0,
+  }
+}
+pub fn LiveControlClient::workspace(self : LiveControlClient) -> String { self.ws }
+pub fn LiveControlClient::running_count(self : LiveControlClient) -> Int { if self.cmd_id != "" { 1 } else { 0 } }
+pub fn LiveControlClient::has_output(self : LiveControlClient) -> Bool { self.cmd_id != "" || self.reducer.steps.length() > 0 || self.feedback.is_some() }
+pub fn LiveControlClient::clear_steps(self : LiveControlClient) -> Unit { if self.cmd_id == "" { self.reducer.steps = []; self.feedback = None } }
+pub fn LiveControlClient::take_uncertain_halt(self : LiveControlClient) -> Bool {
+  let v = self.uncertain_halt; self.uncertain_halt = false; v
+}
+fn LiveControlClient::ws_valid(self : LiveControlClient) -> Bool {
+  self.core.current_workspace() == Some(self.ws) && self.core.voice_call_allowed(self.ws) && (self.device_of)(self.ws) == Some(self.device)
+}
+fn LiveControlClient::lc_send(self : LiveControlClient, j : String) -> Unit { (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::Send(j))) }
+fn LiveControlClient::fail_step(self : LiveControlClient, msg : String) -> Unit { self.reducer.push_step(lc_step(msg, comma_app_state::QuickCuaStepState::CuaFailed)) }
+fn LiveControlClient::clear_cmd(self : LiveControlClient) -> Unit { self.cmd_id = ""; self.cmd_text = ""; self.cmd_sent = false; self.feedback = None; self.typed.clear() }
+fn LiveControlClient::reset_conn(self : LiveControlClient) -> Unit {
+  self.core_gen = 0; self.ws = ""; self.device = ""; self.started = false; self.dismissed = false; self.cancelled_cid = ""
+  self.deadline_at = -1L; self.ping_at = -1L; self.awaiting_pong = false
+  self.clear_cmd(); self.reducer.ready = false; self.reducer.running = false
+}
+fn LiveControlClient::close_conn(self : LiveControlClient, send_stop : Bool) -> Unit {
+  if self.core_gen != 0 {
+    if send_stop && self.started { if comma_protocol::encode_live_control_stop() is Some(f) { self.lc_send(f) } }
+    (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::Close))
+  }
+  self.reset_conn()
+}
+pub fn LiveControlClient::steps(self : LiveControlClient) -> Array[comma_app_state::QuickCuaStep] {
+  if self.feedback is Some(f) {
+    let r = LiveControlReducer::{ ..self.reducer, steps: self.reducer.steps.copy() }; r.push_step(lc_step(f, comma_app_state::QuickCuaStepState::CuaWorking)); r.steps
+  } else { self.reducer.overlay_steps() }
+}
+pub fn LiveControlClient::ensure(self : LiveControlClient, ws : String, dev : String, now : Int64) -> Bool {
+  if ws == "" || dev == "" || !self.core.voice_call_allowed(ws) { return false }
+  self.dismissed = false
+  if self.core_gen != 0 && self.ws == ws && self.device == dev { if self.started { self.deadline_at = -1L }; return true }
+  if self.core_gen != 0 { self.close_conn(false) }
+  (self.dispatch)(comma_core::CoreCmd::LiveControl(comma_core::LiveControlCmd::Open(ws, dev, self.model_override)))
+  self.core_gen = self.core.live_control_gen(); self.ws = ws; self.device = dev; self.started = false
+  self.deadline_at = now + 10000L; self.ping_at = -1L; self.awaiting_pong = false; true
+}
+pub fn LiveControlClient::warm(
+  self : LiveControlClient, ws : String, dev : String, now : Int64, draft~ : Option[String] = None,
+) -> Unit {
+  if self.cmd_id != "" || !self.ensure(ws, dev, now) || !self.started { return }
+  let hint = match draft {
+    Some(d) => { let t = comma_protocol::js_trim(d); if t != "" && t.length() <= 4096 { Some(t) } else { None } }
+    None => None
+  }
+  self.lc_send(comma_protocol::encode_live_control_prefetch(draft=hint))
+}
+fn LiveControlClient::flush(self : LiveControlClient) -> Unit {
+  if self.cmd_id == "" || self.cmd_sent { return }
+  if !self.ws_valid() { self.close_conn(true); return }
+  if comma_protocol::encode_live_control_command(self.cmd_id, self.cmd_text) is Some(f) { self.lc_send(f); self.cmd_sent = true; self.reducer.running = true }
+  else { self.clear_cmd(); self.fail_step(LC_UNAVAILABLE_TEXT) }
+}
+pub fn LiveControlClient::submit(self : LiveControlClient, id : String, text : String, ws : String, dev : String, now : Int64) -> Bool {
+  let valid = ws != "" && dev != "" && self.core.voice_call_allowed(ws) && comma_protocol::encode_live_control_command(id, text) is Some(_)
+  if !valid || !self.ensure(ws, dev, now) { self.fail_step(LC_UNAVAILABLE_TEXT); return false }
+  self.cancelled_cid = ""
+  self.reducer.steps = []; self.feedback = None; self.typed.clear(); self.step_count = 0; self.step_elapsed_ms_total = 0
+  self.cmd_id = id; self.cmd_text = text; self.cmd_sent = false
+  if self.started { self.flush() } else { self.deadline_at = now + 10000L }; true
+}
+pub fn LiveControlClient::on_event(self : LiveControlClient, ev : comma_core::LiveControlEvent, now : Int64) -> Bool {
+  match ev {
+    comma_core::LiveControlEvent::Opened(_) => false
+    comma_core::LiveControlEvent::Closed(gen, _, _) => if gen != self.core_gen || self.core_gen == 0 { false } else {
+      let msg = if self.started { LC_INTERRUPTED_TEXT } else { LC_UNAVAILABLE_TEXT }
+      let active = self.cmd_id != "" || self.cancelled_cid != "" || (!self.dismissed && self.started)
+      let show = active || !self.started
+      if active { self.uncertain_halt = true }
+      self.reset_conn(); if show { self.fail_step(msg) }; show
+    }
+    comma_core::LiveControlEvent::Frame(gen, text) => if gen != self.core_gen || self.core_gen == 0 { false } else {
+      let frame = match comma_protocol::decode_live_control_server_frame(text) {
+        Some(f) => f
+        None => {
+          if self.cmd_id != "" || self.cancelled_cid != "" || (!self.dismissed && self.started) { self.uncertain_halt = true }
+          self.close_conn(false); self.fail_step(LC_INTERRUPTED_TEXT); return true
+        }
+      }
+      let fcid = lc_raw_str(text, "command_id")
+      let matches_cmd = self.cmd_sent && (fcid == "" || fcid == self.cmd_id)
+      match frame {
+        comma_protocol::LiveControlServerFrame::Pong => { self.awaiting_pong = false; false }
+        comma_protocol::LiveControlServerFrame::SessionStarted(_, _, _) => {
+          self.reducer.apply(frame)
+          if !self.started {
+            self.started = true; self.deadline_at = -1L; self.ping_at = now + 20000L; self.awaiting_pong = false; self.flush()
+            if self.core_gen != 0 && self.dismissed && self.cmd_id == "" { self.deadline_at = now + 15000L }
+          }
+          true
+        }
+        comma_protocol::LiveControlServerFrame::Error(code, _) => {
+          if lc_unknown_result(code) {
+            self.uncertain_halt = true; self.reducer.last_error = Some(code); self.close_conn(false); self.fail_step(LC_UNCERTAIN_TEXT); return true
+          }
+          let paused = code == "secure_input" || code == "user_takeover" || code == "screen_locked" || code == "lease_lost"
+          if paused || !self.started { self.reducer.apply(frame); self.close_conn(false); return true }
+          if !matches_cmd { if fcid != "" && fcid == self.cancelled_cid { self.cancelled_cid = "" }; return false }
+          self.reducer.apply(frame); self.clear_cmd()
+          if self.dismissed { self.deadline_at = now + 15000L }
+          true
+        }
+        comma_protocol::LiveControlServerFrame::Status(st, _, _) =>
+          if st.starts_with("paused_") || st == "stopped" { self.reducer.apply(frame); self.close_conn(false); true }
+          else if st == "idle" || st == "handed_off" {
+            if self.cmd_sent && fcid != "" && fcid == self.cmd_id { self.reducer.apply(frame); true } else { false }
+          } else if matches_cmd { self.reducer.apply(frame); true } else { false }
+        comma_protocol::LiveControlServerFrame::Step(n, atype, _label, outcome, reason, ms) => {
+          if outcome == Some("unknown") {
+            self.uncertain_halt = true; self.close_conn(false); self.fail_step(LC_UNCERTAIN_TEXT); return true
+          }
+          if !matches_cmd { return false }
+          self.step_count = self.step_count + 1; self.step_elapsed_ms_total = self.step_elapsed_ms_total + ms; self.feedback = None
+          if atype == "type" {
+            let t = cua_fold(lc_raw_str(text, "text", in_action=true))
+            if t != "" && !self.typed.contains(t) { self.typed.push(t) }
+          }
+          let safe_lbl = if atype == "open_app" {
+            let s = lc_safe_for_cmd(lc_raw_str(text, "name", in_action=true), self.cmd_text, self.typed, "")
+            if s == "" { None } else { Some(s) }
+          } else { None }
+          self.reducer.apply(comma_protocol::LiveControlServerFrame::Step(n, atype, safe_lbl, outcome, reason, ms))
+          true
+        }
+        comma_protocol::LiveControlServerFrame::Say(_) =>
+          if matches_cmd { self.feedback = Some(lc_safe_for_cmd(lc_raw_str(text, "text"), self.cmd_text, self.typed, "Working")); true } else { false }
+        comma_protocol::LiveControlServerFrame::Done(cid, _, steps) => if !self.cmd_sent || cid != self.cmd_id {
+          if cid == self.cancelled_cid { self.cancelled_cid = "" }; false
+        } else {
+          let c = lc_safe_for_cmd(lc_raw_str(text, "say"), self.cmd_text, self.typed, "Done"); self.clear_cmd()
+          if self.dismissed && self.started { self.deadline_at = now + 15000L }
+          self.reducer.apply(comma_protocol::LiveControlServerFrame::Done(cid, c, steps)); true
+        }
+        comma_protocol::LiveControlServerFrame::Handoff(cid, reason, _) => if !self.cmd_sent || cid != self.cmd_id {
+          if self.cmd_id == "" { self.close_conn(false) }; false
+        } else {
+          let c = lc_safe_for_cmd(lc_raw_str(text, "summary"), self.cmd_text, self.typed, "Task accepted")
+          self.reducer.apply(comma_protocol::LiveControlServerFrame::Handoff(cid, reason, c))
+          self.close_conn(false); true
+        }
+      }
+    }
+  }
+}
+pub fn LiveControlClient::poll(self : LiveControlClient, now : Int64) -> Bool {
+  if self.core_gen != 0 && !self.ws_valid() { let had = self.cmd_id != ""; self.close_conn(true); return had }
+  let mut changed = false
+  if self.core.version_live_control() != self.seen_ver {
+    self.seen_ver = self.core.version_live_control()
+    for ev in self.core.take_live_control_events() { if self.on_event(ev, now) { changed = true } }
+  }
+  if self.core_gen == 0 { return changed }
+  if self.deadline_at >= 0L && now >= self.deadline_at {
+    let was = self.started; self.close_conn(false); if !was { self.fail_step(LC_UNAVAILABLE_TEXT); return true }; return changed
+  }
+  if self.started && self.ping_at >= 0L && now >= self.ping_at {
+    if self.awaiting_pong {
+      if self.cmd_id != "" || self.cancelled_cid != "" || (!self.dismissed && self.started) { self.uncertain_halt = true }
+      self.close_conn(false); self.fail_step(LC_INTERRUPTED_TEXT); return true
+    }
+    self.awaiting_pong = true; self.ping_at = now + 20000L; self.lc_send(comma_protocol::encode_live_control_ping())
+  }
+  changed
+}
+pub fn LiveControlClient::next_due(self : LiveControlClient) -> Int64 {
+  if self.core_gen == 0 { return -1L }
+  let (a, b) = (self.deadline_at, if self.started { self.ping_at } else { -1L }); if a >= 0L && (b < 0L || a < b) { a } else { b }
+}
+pub fn LiveControlClient::cancel(self : LiveControlClient, now : Int64) -> Unit {
+  if self.cmd_id == "" { return }
+  if self.started && self.cmd_sent {
+    self.cancelled_cid = self.cmd_id
+    self.lc_send(comma_protocol::encode_live_control_cancel())
+  }
+  self.clear_cmd(); self.reducer.running = false
+  if self.dismissed && self.started { self.deadline_at = now + 15000L }
+  self.reducer.push_step(lc_step("Stopped", comma_app_state::QuickCuaStepState::CuaStopped))
+}
+pub fn LiveControlClient::stop(self : LiveControlClient) -> Unit {
+  let run = self.cmd_id != ""; self.close_conn(true); if run { self.reducer.push_step(lc_step("Stopped", comma_app_state::QuickCuaStepState::CuaStopped)) }
+}
+pub fn LiveControlClient::dismiss(self : LiveControlClient, now : Int64) -> Unit {
+  self.dismissed = true
+  if self.core_gen != 0 && self.cmd_id != "" && !self.cmd_sent { self.close_conn(false) }
+  else if self.core_gen != 0 && self.cmd_id == "" && self.started { self.deadline_at = now + 15000L }
+}
+pub fn LiveControlClient::close(self : LiveControlClient) -> Unit { self.close_conn(true); self.reducer.stop() }

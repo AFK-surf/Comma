@@ -80,6 +80,12 @@ struct HostWireTests {
             ["type": "cuaSubmit", "requestId": "r2", "text": "Reply to Bob", "epoch": 4, "activeApp": "Slack"])
         #expect(try encode(.cuaSubmit(requestId: "r3", text: "Empty app", epoch: 4, activeApp: "")) ==
             ["type": "cuaSubmit", "requestId": "r3", "text": "Empty app", "epoch": 4])
+        #expect(try encode(.cuaWarm(epoch: 3)) == ["type": "cuaWarm", "epoch": 3])
+        #expect(try encode(.cuaWarm(epoch: 3, draft: "")) == ["type": "cuaWarm", "epoch": 3])
+        #expect(try encode(.cuaWarm(epoch: 3, draft: "Open")) ==
+            ["type": "cuaWarm", "epoch": 3, "draft": "Open"])
+        #expect(try encode(.cuaStop(epoch: 3, keepListening: true)) ==
+            ["type": "cuaStop", "epoch": 3, "keepListening": true])
         #expect(try encode(.cuaStop(epoch: 3)) == ["type": "cuaStop", "epoch": 3])
         #expect(try encode(.cuaOpenTask(taskId: "t1")) == ["type": "cuaOpenTask", "taskId": "t1"])
         #expect(try encode(.cuaDismiss(epoch: 3)) == ["type": "cuaDismiss", "epoch": 3])

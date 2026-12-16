@@ -2581,7 +2581,7 @@ defmodule CommaWeb.CommaApiTest do
     assert victim_conversation_id == victim_conversation["id"]
   end
 
-  test "an App Store purchase is recorded for the workspace that started it" do
+  test "App Store transactions still record on their original workspace after sales stop" do
     unique = SystemsRuntime.Proc.unique_integer([:positive])
 
     user =
@@ -2601,24 +2601,8 @@ defmodule CommaWeb.CommaApiTest do
           do: SystemsRuntime.delete_env(:billing_apple, key)
     end)
 
-    plans =
-      CommaWeb.TestSupport.RouterClient.request!(:get, "/v1/comma/billing/plans")
-      |> expect_status(200)
-      |> Map.fetch!(:body)
-
-    assert %{"apple_product_id" => "comma_value_v1"} =
-             Enum.find(plans["data"], &(&1["plan_key"] == "comma_value_v1"))
-
     store = "/v1/comma/workspaces/#{workspace["id"]}/billing/store"
-
-    intent =
-      user_req(session["token"], :post, store <> "/intent",
-        json: %{"provider" => "apple", "plan_key" => "comma_value_v1"}
-      )
-      |> expect_status(201)
-      |> Map.fetch!(:body)
-
-    assert %{"product_id" => "comma_value_v1", "account_token" => token} = intent
+    {:ok, token} = existing_apple_account_token(workspace)
 
     tid = "#{8_000_000 + unique}"
     starts = SystemsClock.utc_now() |> DateTime.add(-1, :day) |> DateTime.truncate(:second)
@@ -2793,15 +2777,8 @@ defmodule CommaWeb.CommaApiTest do
     review_workspace = create_ready_workspace!(reviewer["id"], %{"name" => "Review"})
 
     review_session = admin_session!(reviewer)
-
     review_store = "/v1/comma/workspaces/#{review_workspace["id"]}/billing/store"
-
-    %{"account_token" => review_token} =
-      user_req(review_session["token"], :post, review_store <> "/intent",
-        json: %{"provider" => "apple", "plan_key" => "comma_value_v1"}
-      )
-      |> expect_status(201)
-      |> Map.fetch!(:body)
+    {:ok, review_token} = existing_apple_account_token(review_workspace)
 
     review_tx = sandbox_tx.(review_token)
 
@@ -2844,47 +2821,6 @@ defmodule CommaWeb.CommaApiTest do
              )
              |> expect_status(502)
              |> Map.fetch!(:body)
-
-    # A Stripe subscription blocks a new App Store subscription.
-    other_user =
-      admin_req(:post, "/v1/comma/admin/users",
-        json: %{"email" => "apple-stripe-#{unique}@example.com", "name" => "Stripe User"}
-      )
-      |> expect_status(201)
-      |> Map.fetch!(:body)
-
-    other = create_ready_workspace!(other_user["id"], %{"name" => "Apple Stripe"})
-    issue_billing_grant(other)
-
-    other_session = admin_session!(other_user)
-
-    {:ok, _} =
-      BillingCommerce.create_subscription(%{
-        billing_account_id: other["billing_account_id"],
-        surface: "comma",
-        product_owner_type: "workspace",
-        product_owner_id: other["id"],
-        package_code: "comma_value",
-        package_version: "2026-06",
-        source_type: "stripe_subscription",
-        source_id: "sub_apple_block_#{unique}",
-        source_event_id: "evt_apple_block_#{unique}",
-        idempotency_key: "stripe:subscription:sub_apple_block_#{unique}",
-        periods: [
-          %{cycle_key: "c1", valid_from: starts, expires_at: DateTime.add(starts, 30, :day)}
-        ]
-      })
-
-    blocked =
-      user_req(
-        other_session["token"],
-        :post,
-        "/v1/comma/workspaces/#{other["id"]}/billing/store/intent",
-        json: %{"provider" => "apple", "plan_key" => "comma_value_v1"}
-      )
-      |> expect_status(409)
-
-    assert blocked.body["error"] == "subscription_active_elsewhere"
   end
 
   test "a store subscription blocks Stripe checkout and Stripe management" do
@@ -2934,7 +2870,7 @@ defmodule CommaWeb.CommaApiTest do
         :post,
         "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
         json: %{
-          "plan_key" => "comma_value_v1",
+          "plan_key" => "comma_personal_monthly_v1",
           "success_url" => "https://comma.test/success",
           "cancel_url" => "https://comma.test/cancel",
           "client_request_id" => "store-checkout"
@@ -2957,6 +2893,120 @@ defmodule CommaWeb.CommaApiTest do
     assert cancel.body["error"] == "subscription_managed_by_store"
   end
 
+  test "an expired redeemed subscription disappears from billing summary and permits personal checkout" do
+    {workspace, token} = personal_billing_workspace("expired")
+    earlier = DateTime.shift(SystemsClock.utc_now(), month: -2)
+    redeem_legacy_subscription(workspace, earlier)
+
+    assert %{"active_subscription" => nil} =
+             user_req(token, :get, "/v1/comma/workspaces/#{workspace["id"]}/billing/summary")
+             |> expect_status(200)
+             |> Map.fetch!(:body)
+
+    assert %{"provider" => "stripe"} =
+             request_personal_checkout(workspace, token)
+             |> expect_status(201)
+             |> Map.fetch!(:body)
+  end
+
+  test "a current redeemed legacy subscription prevents personal checkout" do
+    {workspace, token} = personal_billing_workspace("current")
+    redeem_legacy_subscription(workspace, SystemsClock.utc_now())
+
+    assert %{"active_subscription" => %{"package_code" => "comma_value"}} =
+             user_req(token, :get, "/v1/comma/workspaces/#{workspace["id"]}/billing/summary")
+             |> expect_status(200)
+             |> Map.fetch!(:body)
+
+    assert %{"error" => "subscription_already_exists"} =
+             request_personal_checkout(workspace, token)
+             |> expect_status(409)
+             |> Map.fetch!(:body)
+
+    refute Enum.any?(stripe_calls(), &match?({:checkout, _, _}, &1))
+
+    assert %{"subscription" => %{"package_code" => "comma_pro"}} =
+             request_legacy_redemption(workspace, token, legacy_subscription_code("comma_pro"))
+             |> expect_status(201)
+             |> Map.fetch!(:body)
+  end
+
+  test "an active personal subscription prevents redemption of a legacy subscription code" do
+    {workspace, token} = personal_billing_workspace("personal")
+    starts = DateTime.add(SystemsClock.utc_now(), -1, :day)
+
+    {:ok, _} =
+      BillingCommerce.create_subscription(%{
+        billing_account_id: workspace["billing_account_id"],
+        surface: "comma",
+        product_owner_type: "workspace",
+        product_owner_id: workspace["id"],
+        package_code: "comma_personal",
+        package_version: "2026-12-monthly",
+        source_type: "stripe_subscription",
+        source_id: "sub_personal_cutover",
+        source_event_id: "in_personal_cutover",
+        idempotency_key: "subscription-personal-cutover",
+        periods: [
+          %{cycle_key: "c1", valid_from: starts, expires_at: DateTime.shift(starts, month: 1)}
+        ]
+      })
+
+    code = legacy_subscription_code()
+
+    assert %{"error" => "subscription_already_exists"} =
+             request_legacy_redemption(workspace, token, code)
+             |> expect_status(409)
+             |> Map.fetch!(:body)
+
+    assert {:ok, %{data: []}} =
+             BillingCommerce.list_redemptions(%{redeem_code_id: code.id})
+  end
+
+  test "a pending personal checkout holds its reservation until Stripe confirms expiry" do
+    {workspace, token} = personal_billing_workspace("pending")
+    code = legacy_subscription_code()
+
+    assert %{"id" => checkout_id} =
+             request_personal_checkout(workspace, token)
+             |> expect_status(201)
+             |> Map.fetch!(:body)
+
+    assert %{"error" => "subscription_checkout_pending"} =
+             request_legacy_redemption(workspace, token, code)
+             |> expect_status(409)
+             |> Map.fetch!(:body)
+
+    previous_sessions = SystemsRuntime.get_env(:billing_stripe, :test_checkout_sessions)
+    on_exit(fn -> restore_env(:billing_stripe, :test_checkout_sessions, previous_sessions) end)
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "UPDATE billing_accounts SET subscription_checkout = jsonb_set(subscription_checkout, '{request,expires_at}', to_jsonb($2::bigint)) WHERE id = $1",
+      [workspace["billing_account_id"], DateTime.to_unix(SystemsClock.utc_now()) - 300]
+    )
+
+    for status <- ["open", "complete", nil] do
+      SystemsRuntime.put_env(:billing_stripe, :test_checkout_sessions, %{
+        checkout_id => %{id: checkout_id, status: status}
+      })
+
+      assert %{"error" => "subscription_checkout_pending"} =
+               request_legacy_redemption(workspace, token, code)
+               |> expect_status(409)
+               |> Map.fetch!(:body)
+    end
+
+    SystemsRuntime.put_env(:billing_stripe, :test_checkout_sessions, %{
+      checkout_id => %{id: checkout_id, status: "expired"}
+    })
+
+    assert %{"subscription" => %{"package_code" => "comma_value"}} =
+             request_legacy_redemption(workspace, token, code)
+             |> expect_status(201)
+             |> Map.fetch!(:body)
+  end
+
   test "user can view billing plans, create checkout, open mapped portal, and read summary" do
     unique = SystemsRuntime.Proc.unique_integer([:positive])
 
@@ -2974,8 +3024,14 @@ defmodule CommaWeb.CommaApiTest do
     session = admin_session!(user)
 
     previous_portal = SystemsRuntime.get_env(:billing_stripe, :portal_configuration_id)
+    previous_tax = SystemsRuntime.get_env(:billing_stripe, :automatic_tax)
     SystemsRuntime.put_env(:billing_stripe, :portal_configuration_id, "bpc_comma")
-    on_exit(fn -> restore_env(:billing_stripe, :portal_configuration_id, previous_portal) end)
+    SystemsRuntime.put_env(:billing_stripe, :automatic_tax, true)
+
+    on_exit(fn ->
+      restore_env(:billing_stripe, :portal_configuration_id, previous_portal)
+      restore_env(:billing_stripe, :automatic_tax, previous_tax)
+    end)
 
     {:ok, old_mapping} =
       BillingCommerce.put_provider_price(%{
@@ -2995,8 +3051,16 @@ defmodule CommaWeb.CommaApiTest do
       |> expect_status(200)
       |> Map.fetch!(:body)
 
-    assert Enum.count(plans["data"], &(&1["plan_key"] == "comma_value_v1")) == 1
-    refute Enum.any?(plans["data"], &(&1["plan_key"] == "cue_value_v1"))
+    assert [
+             %{
+               "plan_key" => "comma_personal_monthly_v1",
+               "apple_product_id" => nil,
+               "amount_minor" => 990,
+               "grant_credits" => 80_000_000,
+               "billing_period" => "month",
+               "grant_period" => "current_period"
+             }
+           ] = plans["data"]
 
     user_req(session["token"], :post, "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
       json: %{
@@ -3023,7 +3087,7 @@ defmodule CommaWeb.CommaApiTest do
         :post,
         "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
         json: %{
-          "plan_key" => "comma_value_v1",
+          "plan_key" => "comma_personal_monthly_v1",
           "success_url" => "https://comma.test/success",
           "cancel_url" => "https://comma.test/cancel",
           "client_request_id" => "checkout-1"
@@ -3045,6 +3109,7 @@ defmodule CommaWeb.CommaApiTest do
     assert customer_params.metadata["billing_account_id"] == workspace["billing_account_id"]
     assert customer_opts[:idempotency_key] == "comma:customer:#{workspace["id"]}"
     assert checkout_params.customer =~ "cus_"
+    assert checkout_params.automatic_tax == %{enabled: true}
 
     retry_checkout =
       user_req(
@@ -3052,7 +3117,7 @@ defmodule CommaWeb.CommaApiTest do
         :post,
         "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
         json: %{
-          "plan_key" => "comma_value_v1",
+          "plan_key" => "comma_personal_monthly_v1",
           "success_url" => "https://comma.test/success",
           "cancel_url" => "https://comma.test/cancel",
           "client_request_id" => "checkout-2"
@@ -3115,7 +3180,7 @@ defmodule CommaWeb.CommaApiTest do
     Ecto.Adapters.SQL.query!(
       BillingCore.Repo,
       "UPDATE billing_provider_prices SET metadata = '{\"comma_purchasable\":false}'::jsonb WHERE provider_price_id = $1",
-      ["price_comma_value_v1"]
+      ["price_comma_personal_monthly_v1"]
     )
 
     hidden_plans =
@@ -3125,14 +3190,15 @@ defmodule CommaWeb.CommaApiTest do
 
     refute Enum.any?(
              hidden_plans["data"],
-             &(&1["package_code"] == "comma_value" and &1["package_version"] == "2026-06")
+             &(&1["package_code"] == "comma_personal" and
+                 &1["package_version"] == "2026-12-monthly")
            )
 
     before_calls = stripe_calls()
 
     user_req(session["token"], :post, "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
       json: %{
-        "plan_key" => "comma_value_v1",
+        "plan_key" => "comma_personal_monthly_v1",
         "success_url" => "https://comma.test/success",
         "cancel_url" => "https://comma.test/cancel",
         "client_request_id" => "hidden-new-checkout"
@@ -3176,6 +3242,184 @@ defmodule CommaWeb.CommaApiTest do
 
     assert current_summary["active_subscription"]["plan"]["plan_key"] == "cue_value_v1"
     refute Map.has_key?(current_summary["active_subscription"]["plan"], "provider_price_id")
+  end
+
+  test "legacy sales reject every retired version even with enabled Stripe metadata" do
+    user =
+      admin_req(:post, "/v1/comma/admin/users", json: %{"email" => "cutover@example.com"})
+      |> expect_status(201)
+      |> Map.fetch!(:body)
+
+    workspace = create_ready_workspace!(user["id"], %{"name" => "Cutover"})
+    session = admin_session!(user)
+    base = "/v1/comma/workspaces/#{workspace["id"]}/billing"
+
+    legacy =
+      Enum.reject(
+        Comma.Billing.PricingV1.catalog().versions,
+        &(&1.package_code == "comma_personal")
+      )
+
+    assert length(legacy) == 11
+
+    for version <- legacy do
+      key = version.provider_lookup_key
+
+      assert %{"error" => "plan_not_purchasable"} =
+               user_req(session["token"], :post, base <> "/checkout", json: %{"plan_key" => key})
+               |> expect_status(400)
+               |> Map.fetch!(:body)
+
+      assert %{"error" => "plan_not_purchasable"} =
+               user_req(session["token"], :post, base <> "/store/intent",
+                 json: %{"provider" => "apple", "plan_key" => key}
+               )
+               |> expect_status(409)
+               |> Map.fetch!(:body)
+
+      assert %{"error" => "plan_not_purchasable"} =
+               admin_req(:post, "/v1/comma/admin/billing/redeem-codes?purpose=workspace_credit",
+                 json: %{
+                   "code" => "retired-" <> key,
+                   "package_code" => version.package_code,
+                   "package_version" => version.version,
+                   "surface" => "comma",
+                   "code_type" =>
+                     if(version.kind == "one_time",
+                       do: "one_time_package",
+                       else: "internal_subscription"
+                     )
+                 }
+               )
+               |> expect_status(400)
+               |> Map.fetch!(:body)
+    end
+
+    assert %{"error" => "plan_not_purchasable"} =
+             user_req(session["token"], :post, base <> "/store/intent",
+               json: %{"provider" => "apple", "plan_key" => "comma_personal_monthly_v1"}
+             )
+             |> expect_status(409)
+             |> Map.fetch!(:body)
+
+    assert stripe_calls() == []
+
+    assert %{"data" => [%{"package_code" => "comma_personal"}]} =
+             admin_req(:get, "/v1/comma/admin/billing/package-versions", [])
+             |> expect_status(200)
+             |> Map.fetch!(:body)
+
+    assert %{"data" => support_versions} =
+             admin_req(
+               :get,
+               "/v1/comma/admin/billing/package-versions?purpose=workspace_credit",
+               []
+             )
+             |> expect_status(200)
+             |> Map.fetch!(:body)
+
+    assert Enum.any?(support_versions, &(&1["package_code"] == "comma_addon_20m"))
+
+    Ecto.Adapters.SQL.query!(
+      BillingCore.Repo,
+      "DELETE FROM billing_provider_prices WHERE provider_lookup_key = $1",
+      ["comma_personal_monthly_v1"]
+    )
+
+    assert %{"data" => []} =
+             admin_req(:get, "/v1/comma/admin/billing/package-versions", [])
+             |> expect_status(200)
+             |> Map.fetch!(:body)
+
+    assert %{"data" => []} =
+             CommaWeb.TestSupport.RouterClient.request!(:get, "/v1/comma/billing/plans")
+             |> expect_status(200)
+             |> Map.fetch!(:body)
+
+    assert %{"error" => "stripe_price_not_synced"} =
+             user_req(session["token"], :post, base <> "/checkout",
+               json: %{"plan_key" => "comma_personal_monthly_v1"}
+             )
+             |> expect_status(409)
+             |> Map.fetch!(:body)
+  end
+
+  test "ops bearer cannot grant local workspace credits with the developer gate off" do
+    with_local_credit_gate(nil)
+
+    assert %{"error" => "forbidden"} =
+             admin_req(:post, "/v1/comma/admin/users/unavailable/workspace-credits",
+               json: %{
+                 "local_dev" => true,
+                 "workspace_id" => "unavailable",
+                 "idempotency_key" => "unused"
+               }
+             )
+             |> expect_status(403)
+             |> Map.fetch!(:body)
+  end
+
+  test "local workspace credits grant a fixed 20M once and honor the existing seed key" do
+    with_local_credit_gate(3600)
+
+    user =
+      admin_req(:post, "/v1/comma/admin/users", json: %{"email" => "local-grant@example.com"})
+      |> expect_status(201)
+      |> Map.fetch!(:body)
+
+    workspace = create_ready_workspace!(user["id"], %{"name" => "Local"})
+    id = workspace["id"]
+    path = "/v1/comma/admin/users/#{user["id"]}/workspace-credits"
+
+    credit = fn generation ->
+      admin_req(:post, path,
+        json: %{
+          "local_dev" => true,
+          "workspace_id" => id,
+          "idempotency_key" => "comma-local-dev:#{id}:credits-v#{generation}"
+        }
+      )
+      |> expect_status(201)
+      |> Map.fetch!(:body)
+    end
+
+    {:ok, old_code} =
+      create_pre_cutover_code(%{
+        "code" => "local-grant-before-cutover",
+        "package_code" => "comma_addon_20m",
+        "package_version" => "2026-06",
+        "surface" => "comma",
+        "code_type" => "one_time_package"
+      })
+
+    assert {:ok, %{grant: %{id: old_grant_id}}} =
+             BillingCommerce.apply_redeem_code(%{
+               "code" => old_code.code,
+               "billing_account_id" => workspace["billing_account_id"],
+               "surface" => "comma",
+               "product_owner_type" => "workspace",
+               "product_owner_id" => id,
+               "idempotency_key" => "comma-local-dev:#{id}:credits-v1",
+               "operator" => %{
+                 "id" => "seed-fixture",
+                 "type" => "system",
+                 "reason" => "test cutover"
+               }
+             })
+
+    assert %{"idempotent" => true, "grant" => %{"id" => ^old_grant_id}} = credit.(1)
+
+    assert %{
+             "idempotent" => false,
+             "grant" => %{"id" => grant_id, "remaining_credits" => 20_000_000}
+           } =
+             credit.(2)
+
+    assert %{
+             "idempotent" => true,
+             "grant" => %{"id" => ^grant_id, "remaining_credits" => 20_000_000}
+           } =
+             credit.(2)
   end
 
   test "workspace member can redeem a code without choosing the billing target" do
@@ -3279,7 +3523,6 @@ defmodule CommaWeb.CommaApiTest do
   end
 
   test "checkout requests and paid checkouts report the payment funnel to product analytics" do
-    seed_stripe_package()
     unique = SystemsRuntime.Proc.unique_integer([:positive])
 
     user =
@@ -3314,27 +3557,21 @@ defmodule CommaWeb.CommaApiTest do
     end
 
     requested_at = SystemsClock.utc_now()
-    subscription = checkout.("comma_value_v1", "funnel-1", [], 201)
+    subscription = checkout.("comma_personal_monthly_v1", "funnel-1", [], 201)
     # A retry reuses the account's open session: the same created checkout.
-    assert checkout.("comma_value_v1", "funnel-2", [], 201)["id"] == subscription["id"]
+    assert checkout.("comma_personal_monthly_v1", "funnel-2", [], 201)["id"] == subscription["id"]
     checkout.("not-a-plan", "funnel-3", [], 400)
-    pack = checkout.("comma_addon_4m_v1", "funnel-4", [], 201)
-    private = checkout.("comma_addon_8m_v1", "funnel-5", [{"dnt", "1"}], 201)
 
-    # What Stripe echoes back on the session: the metadata the checkout set.
-    metadata_of = fn package_code ->
-      BillingStripe.TestAPI.Recorder
-      |> Agent.get(& &1)
-      |> Enum.find_value(fn
-        {:checkout, %{metadata: %{"package_code" => ^package_code} = metadata}, _opts} ->
-          metadata
+    old_metadata = %{
+      "surface" => "comma",
+      "product_owner_type" => "workspace",
+      "product_owner_id" => workspace["id"],
+      "billing_account_id" => workspace["billing_account_id"],
+      "package_code" => "comma_addon_4m",
+      "package_version" => "2026-06"
+    }
 
-        _ ->
-          nil
-      end)
-    end
-
-    deliver = fn session_id, package_code, event_id ->
+    deliver = fn session_id, metadata, event_id ->
       payload =
         Jason.encode!(%{
           "id" => event_id,
@@ -3346,7 +3583,7 @@ defmodule CommaWeb.CommaApiTest do
               "mode" => "payment",
               "payment_status" => "paid",
               "payment_intent" => "pi_funnel_#{event_id}",
-              "metadata" => metadata_of.(package_code)
+              "metadata" => metadata
             }
           }
         })
@@ -3360,12 +3597,12 @@ defmodule CommaWeb.CommaApiTest do
       |> expect_status(200)
     end
 
-    # Stripe delivers a webhook again until it is answered: the same completion.
-    deliver.(pack["id"], "comma_addon_4m", "evt_funnel_#{unique}")
-    deliver.(pack["id"], "comma_addon_4m", "evt_funnel_#{unique}")
-    refute Map.has_key?(metadata_of.("comma_addon_4m"), "analytics_opt_out")
-    assert metadata_of.("comma_addon_8m")["analytics_opt_out"] == "true"
-    deliver.(private["id"], "comma_addon_8m", "evt_funnel_private_#{unique}")
+    # A checkout created before the cutover can still complete and be replayed.
+    deliver.("cs_legacy", old_metadata, "evt_funnel_#{unique}")
+    deliver.("cs_legacy", old_metadata, "evt_funnel_#{unique}")
+
+    private_metadata = Map.put(old_metadata, "analytics_opt_out", "true")
+    deliver.("cs_legacy_private", private_metadata, "evt_funnel_private_#{unique}")
 
     events =
       worker
@@ -3376,7 +3613,6 @@ defmodule CommaWeb.CommaApiTest do
              %{"event" => "comma_checkout_created"} = started,
              %{"event" => "comma_checkout_created"} = retried,
              %{"event" => "comma_checkout_failed"} = failed,
-             %{"event" => "comma_checkout_created"} = pack_started,
              %{"event" => "comma_checkout_completed"} = completed,
              %{"event" => "comma_checkout_completed"} = replayed
            ] = events
@@ -3395,7 +3631,7 @@ defmodule CommaWeb.CommaApiTest do
 
     assert %{
              "workspace_id" => workspace_id,
-             "plan_key" => "comma_value_v1",
+             "plan_key" => "comma_personal_monthly_v1",
              "checkout_mode" => "subscription"
            } = started["properties"]
 
@@ -3403,10 +3639,6 @@ defmodule CommaWeb.CommaApiTest do
 
     assert %{"failure_kind" => "plan_unavailable"} = failed["properties"]
     refute Map.has_key?(failed["properties"], "plan_key")
-
-    # A created and a completed checkout of one purchase share its plan key.
-    assert %{"plan_key" => "comma_addon_4m_v1", "checkout_mode" => "payment"} =
-             pack_started["properties"]
 
     assert %{
              "plan_key" => "comma_addon_4m_v1",
@@ -3472,17 +3704,7 @@ defmodule CommaWeb.CommaApiTest do
 
     store = "/v1/comma/workspaces/#{workspace["id"]}/billing/store"
 
-    intent = fn ->
-      user_req(session["token"], :post, store <> "/intent",
-        json: %{"provider" => "apple", "plan_key" => "comma_value_v1"}
-      )
-      |> expect_status(201)
-      |> Map.fetch!(:body)
-    end
-
-    %{"account_token" => token} = intent.()
-    # The payment sheet cancelled and opened again the same day is the same start.
-    intent.()
+    {:ok, token} = existing_apple_account_token(workspace)
 
     tid = "#{6_000_000 + unique}"
     renewal_id = "#{6_500_000 + unique}"
@@ -3591,7 +3813,7 @@ defmodule CommaWeb.CommaApiTest do
     subscriber_session = admin_session!(subscriber)
 
     {:ok, subscription_code} =
-      BillingCommerce.create_redeem_code(%{
+      create_pre_cutover_code(%{
         "code" => "comma-redeemed-plan-#{unique}",
         "package_code" => "comma_value",
         "package_version" => "2026-06",
@@ -3614,15 +3836,12 @@ defmodule CommaWeb.CommaApiTest do
 
     assert [
              %{"event" => "comma_code_redeemed"} = redeemed,
-             %{"event" => "comma_store_purchase_started"} = started,
-             %{"event" => "comma_store_purchase_started"} = started_again,
              %{"event" => "comma_store_purchase_completed"} = completed,
              %{"event" => "comma_store_purchase_completed"} = reported_again,
              %{"event" => "comma_code_redeemed"} = redeemed_subscription
            ] = Enum.filter(events, &(&1["event"] =~ ~r/^comma_(code|store)_/))
 
-    assert Enum.all?([redeemed, started, completed], &(&1["distinct_id"] == user["id"]))
-    assert started_again["uuid"] == started["uuid"]
+    assert Enum.all?([redeemed, completed], &(&1["distinct_id"] == user["id"]))
 
     assert %{"package_code" => "comma_value", "redeem_kind" => "subscription"} =
              redeemed_subscription["properties"]
@@ -3645,7 +3864,6 @@ defmodule CommaWeb.CommaApiTest do
       "checkout_mode" => "subscription"
     }
 
-    assert Map.take(started["properties"], Map.keys(purchase)) == purchase
     assert Map.take(completed["properties"], Map.keys(purchase)) == purchase
     # The purchase's own time, so a transaction reported days later still dates the purchase.
     {:ok, completed_at, 0} = DateTime.from_iso8601(completed["timestamp"])
@@ -3674,20 +3892,18 @@ defmodule CommaWeb.CommaApiTest do
   end
 
   test "admin billing redeem API creates, audits, disables, and applies without listing plaintext codes" do
-    seed_redeem_package()
-
     packages =
       admin_req(:get, "/v1/comma/admin/billing/package-versions", json: %{})
       |> expect_status(200)
       |> Map.fetch!(:body)
 
     assert %{
-             "package_code" => "comma_api_redeem_once",
-             "package_name" => "Comma API Redeem Once",
-             "version" => "2026-06",
-             "grant_credits" => 700,
+             "package_code" => "comma_personal",
+             "package_name" => "Comma Personal",
+             "version" => "2026-12-monthly",
+             "grant_credits" => 80_000_000,
              "status" => "active"
-           } = Enum.find(packages["data"], &(&1["package_code"] == "comma_api_redeem_once"))
+           } = Enum.find(packages["data"], &(&1["package_code"] == "comma_personal"))
 
     user =
       admin_req(:post, "/v1/comma/admin/users",
@@ -3706,12 +3922,12 @@ defmodule CommaWeb.CommaApiTest do
       admin_req(:post, "/v1/comma/admin/billing/redeem-codes",
         json: %{
           "code" => raw_code,
-          "package_code" => "comma_api_redeem_once",
-          "package_version" => "2026-06",
-          "code_type" => "one_time_package",
+          "package_code" => "comma_personal",
+          "package_version" => "2026-12-monthly",
+          "code_type" => "internal_subscription",
           "surface" => "comma",
           "max_redemptions" => 1,
-          "valid_from" => "2026-06-01T00:00:00Z",
+          "valid_from" => "2026-12-01T00:00:00Z",
           "metadata" => %{"campaign" => "ops"}
         }
       )
@@ -3741,7 +3957,6 @@ defmodule CommaWeb.CommaApiTest do
           "product_owner_type" => "workspace",
           "product_owner_id" => workspace["id"],
           "idempotency_key" => "redeem-api-#{unique}-1",
-          "at" => "2026-06-15T00:00:00Z",
           "operator" => %{"id" => "ops-api", "reason" => "customer credit"}
         }
       )
@@ -3750,8 +3965,14 @@ defmodule CommaWeb.CommaApiTest do
 
     assert applied["redemption"]["redeem_code_id"] == created["id"]
     assert applied["redemption"]["billing_account_id"] == workspace["billing_account_id"]
-    assert applied["redemption"]["source_type"] == "redeem_one_time"
-    assert applied["grant"]["remaining_credits"] == 700
+    assert applied["redemption"]["source_type"] == "redeem_subscription"
+
+    assert [[80_000_000]] =
+             Ecto.Adapters.SQL.query!(
+               BillingCore.Repo,
+               "SELECT original_credits FROM credit_grants WHERE billing_account_id = $1 AND package_code = 'comma_personal'",
+               [workspace["billing_account_id"]]
+             ).rows
 
     duplicate =
       admin_req(:post, "/v1/comma/admin/billing/redeem-codes/apply",
@@ -3762,7 +3983,6 @@ defmodule CommaWeb.CommaApiTest do
           "product_owner_type" => "workspace",
           "product_owner_id" => workspace["id"],
           "idempotency_key" => "redeem-api-#{unique}-2",
-          "at" => "2026-06-15T00:00:00Z",
           "operator" => %{"id" => "ops-api", "reason" => "customer credit"}
         }
       )
@@ -4326,6 +4546,89 @@ defmodule CommaWeb.CommaApiTest do
     SystemsClock.utc_now()
     |> DateTime.add(30, :day)
     |> DateTime.truncate(:second)
+  end
+
+  defp personal_billing_workspace(suffix) do
+    user =
+      admin_req(:post, "/v1/comma/admin/users",
+        json: %{"email" => "billing-transition-#{suffix}@example.com", "name" => "Billing"}
+      )
+      |> expect_status(201)
+      |> Map.fetch!(:body)
+
+    {create_ready_workspace!(user["id"], %{"name" => "Billing"}), admin_session!(user)["token"]}
+  end
+
+  defp request_personal_checkout(workspace, token) do
+    user_req(token, :post, "/v1/comma/workspaces/#{workspace["id"]}/billing/checkout",
+      json: %{
+        "plan_key" => "comma_personal_monthly_v1",
+        "success_url" => "https://comma.test/success",
+        "cancel_url" => "https://comma.test/cancel",
+        "client_request_id" => "personal-cutover"
+      }
+    )
+  end
+
+  defp request_legacy_redemption(workspace, token, code) do
+    user_req(token, :post, "/v1/comma/workspaces/#{workspace["id"]}/billing/redeem",
+      json: %{"code" => code.code, "client_request_id" => "redeem-cutover"}
+    )
+  end
+
+  defp redeem_legacy_subscription(workspace, at) do
+    code = legacy_subscription_code()
+
+    assert {:ok, %{subscription: %{package_code: "comma_value"}}} =
+             BillingCommerce.apply_redeem_code(%{
+               "code" => code.code,
+               "surface" => "comma",
+               "billing_account_id" => workspace["billing_account_id"],
+               "product_owner_type" => "workspace",
+               "product_owner_id" => workspace["id"],
+               "at" => at,
+               "operator" => %{
+                 "id" => "test-admin",
+                 "type" => "ops",
+                 "reason" => "Legacy fixture"
+               }
+             })
+  end
+
+  defp legacy_subscription_code(package \\ "comma_value") do
+    {:ok, code} =
+      create_pre_cutover_code(%{
+        "code" => "legacy-plan-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+        "package_code" => package,
+        "package_version" => "2026-06",
+        "code_type" => "internal_subscription",
+        "surface" => "comma",
+        "valid_from" => "2026-06-01T00:00:00Z"
+      })
+
+    code
+  end
+
+  defp existing_apple_account_token(workspace) do
+    BillingApple.account_token(%{
+      billing_account_id: workspace["billing_account_id"],
+      surface: "comma",
+      product_owner_type: "workspace",
+      product_owner_id: workspace["id"]
+    })
+  end
+
+  defp create_pre_cutover_code(attrs) do
+    with {:ok, command} <- BillingCommerce.RedeemCodeCommands.legacy_create(attrs) do
+      BillingCommerce.RedeemCodes.create_code(command, fn _ -> :ok end)
+    end
+  end
+
+  defp with_local_credit_gate(value) do
+    key = :local_dev_session_ttl_seconds
+    previous = SystemsRuntime.get_env(:comma_core, key)
+    restore_env(:comma_core, key, value)
+    on_exit(fn -> restore_env(:comma_core, key, previous) end)
   end
 
   defp seed_redeem_package do

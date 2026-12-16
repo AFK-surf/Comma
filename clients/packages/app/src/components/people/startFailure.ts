@@ -44,6 +44,8 @@ export function startFailure(
         return m.people_start_failed_account_inactive();
       case "missing_account":
         return m.people_start_failed_account_missing();
+      case "model_not_in_plan":
+        return m.chat_billing_model_not_in_plan();
       default:
         return m.people_start_failed_billing_unavailable();
     }

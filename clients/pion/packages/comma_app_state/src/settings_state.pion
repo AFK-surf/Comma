@@ -688,6 +688,25 @@ pub struct RequestsPageView {
   pub people : Option[Array[PersonRow]]
 }
 
+#derive(Eq)
+pub struct SwarmOrg {
+  id : String
+  name : String
+  swarms : Array[(String, String)]
+}
+
+#derive(Eq)
+pub struct SwarmRow {
+  id : String
+  title : String
+  content : String
+  status : String
+  report : String
+  org : String
+  name : String
+  dashboard : String
+}
+
 ///|
 /// What the host read for Settings and People (None: not read yet; a `*_failed` the server's code, "" none).
 #derive(Eq)
@@ -773,11 +792,17 @@ pub struct SettingsFeed {
   condensed_failed : Bool
   enrollment : Option[DeviceEnrollmentView]
   enrollment_failed : Bool
+  // Add device › More options › Linux server: its command (Get command), and whether asking for it failed.
+  linux_command : Option[DeviceEnrollmentView]
+  linux_command_failed : Bool
   incoming_requests : Option[Array[IncomingRequestRow]]
   incoming_requests_failed : Bool
   // The workspace has more requests than were read; the requests the person sent (None: not read yet).
   incoming_requests_more : Bool
   incoming_page_gen : Int
+  swarm_targets : Array[SwarmOrg]
+  swarm_sent : Array[SwarmRow]
+  swarm_cursor : String
   sent_requests : Option[Array[SentRequestRow]]
   // Settings › Labels' proposals waiting; Settings › Task requests: the invite made (its link, when it ends in ms, 0
   // never said), the link pasted, the linked chat accounts, whether the person's own requests become Tasks at once,
@@ -886,10 +911,15 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   condensed_failed: false,
   enrollment: None,
   enrollment_failed: false,
+  linux_command: None,
+  linux_command_failed: false,
   incoming_requests: None,
   incoming_requests_failed: false,
   incoming_requests_more: false,
   incoming_page_gen: 0,
+  swarm_targets: [],
+  swarm_sent: [],
+  swarm_cursor: "",
   sent_requests: None,
   label_proposals: [],
   chat_label_proposals: [],
@@ -1021,6 +1051,8 @@ pub enum SettingsCmd {
   Block(String)
   Unblock(String)
   // (grant, key, words)
+  SwarmDetail(String)
+  MoreSwarmSent(String)
   SendRequest(String, String, String)
   // A waiting request accepted from its Review (its id, the title as typed: trimmed, none when nothing is left).
   AcceptTaskRequest(String, String)
@@ -1069,6 +1101,8 @@ pub enum SettingsCmd {
   RemoveCondensed(String)
   EnrollDevice
   ClearEnrollment
+  // Add device › More options › Linux server's Get command (busy as `devices:linux`); `ClearEnrollment` lets it go.
+  GetLinuxCommand
   // Settings › Apps: an app's capabilities taken back (`grants: []`), and an app added from elsewhere removed.
   RevokeAppGrants(String)
   RemoveApp(String)
@@ -1866,8 +1900,8 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
             None => ()
           }
         SettingsCmd::ClearEnrollment =>
-          if f.enrollment.is_some() || f.enrollment_failed {
-            self.settings_feed.set(SettingsFeed::{ ..f, enrollment: None, enrollment_failed: false })
+          if f.enrollment.is_some() || f.enrollment_failed || f.linux_command.is_some() || f.linux_command_failed {
+            self.settings_feed.set(SettingsFeed::{ ..f, enrollment: None, enrollment_failed: false, linux_command: None, linux_command_failed: false })
           }
         _ => ()
       }
